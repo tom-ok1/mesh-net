@@ -22,6 +22,7 @@ mesh-link-quinn = { path = "crates/mesh-link-quinn" }
 mesh-proto = { path = "crates/mesh-proto" }
 mesh-runtime = { path = "crates/mesh-runtime" }
 mesh-sim = { path = "crates/mesh-sim" }
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
