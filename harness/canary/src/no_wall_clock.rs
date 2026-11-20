@@ -10,6 +10,10 @@ pub fn since(start: std::time::Instant) -> std::time::Duration {
     start.elapsed()
 }
 
+pub fn tokio_monotonic() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+}
+
 pub fn age(t: std::time::SystemTime) -> Option<std::time::Duration> {
     t.elapsed().ok()
 }

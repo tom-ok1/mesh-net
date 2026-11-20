@@ -1,0 +1,311 @@
+//! The runtime over an in-memory transport, with tokio's clock paused so runs are
+//! deterministic and fast.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_link::{
+    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+};
+use mesh_proto::{Config, Node, Time};
+use mesh_runtime::{Deliveries, Delivery, HandleError, MeshHandle, Runtime, RuntimeConfig};
+use mesh_wire::{MAX_FRAME_LEN, NodeId};
+use tokio::sync::{mpsc, watch};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct MemSender {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    cut: watch::Receiver<bool>,
+}
+
+struct MemReceiver {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cut: watch::Receiver<bool>,
+}
+
+impl LinkSender for MemSender {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
+        if *self.cut.borrow() {
+            return Err(LinkError::new(LinkErrorKind::Closed));
+        }
+        if message.len() > MAX_MESSAGE_LEN {
+            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
+        }
+        self.tx
+            .send(message)
+            .map_err(|_| LinkError::new(LinkErrorKind::Closed))
+    }
+}
+
+impl LinkReceiver for MemReceiver {
+    async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
+        if *self.cut.borrow() {
+            return Err(LinkError::new(LinkErrorKind::Closed));
+        }
+        tokio::select! {
+            message = self.rx.recv() => message.ok_or(LinkError::new(LinkErrorKind::Closed)),
+            _ = self.cut.wait_for(|cut| *cut) => Err(LinkError::new(LinkErrorKind::Closed)),
+        }
+    }
+}
+
+type MemLink = Link<MemSender, MemReceiver>;
+
+#[derive(Default)]
+struct Net {
+    inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
+    cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
+}
+
+struct MemTransport {
+    me: usize,
+    keys: Vec<PeerKey>,
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<MemLink>>,
+    net: Arc<Mutex<Net>>,
+}
+
+impl Transport for MemTransport {
+    type Addr = usize;
+    type Sender = MemSender;
+    type Receiver = MemReceiver;
+
+    async fn accept(&self) -> Result<MemLink, LinkError> {
+        self.inbox
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(LinkError::new(LinkErrorKind::Closed))
+    }
+
+    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
+        let peer = *self
+            .keys
+            .get(*addr)
+            .ok_or(LinkError::new(LinkErrorKind::Transport))?;
+        let me = *self
+            .keys
+            .get(self.me)
+            .ok_or(LinkError::new(LinkErrorKind::Transport))?;
+        let (to_peer, from_me) = mpsc::unbounded_channel();
+        let (to_me, from_peer) = mpsc::unbounded_channel();
+        let (cut_tx, cut) = watch::channel(false);
+        let mut net = self
+            .net
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        let remote = Link {
+            peer: me,
+            sender: MemSender {
+                tx: to_me,
+                cut: cut.clone(),
+            },
+            receiver: MemReceiver {
+                rx: from_me,
+                cut: cut.clone(),
+            },
+        };
+        net.inboxes
+            .get(addr)
+            .ok_or(LinkError::new(LinkErrorKind::Transport))?
+            .send(remote)
+            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
+        let pair = (self.me.min(*addr), self.me.max(*addr));
+        net.cuts.entry(pair).or_default().push(cut_tx);
+        Ok(Link {
+            peer,
+            sender: MemSender {
+                tx: to_peer,
+                cut: cut.clone(),
+            },
+            receiver: MemReceiver { rx: from_peer, cut },
+        })
+    }
+}
+
+fn cut(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    for tx in net.cuts.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
+        tx.send_replace(true);
+    }
+    Ok(())
+}
+
+struct Mesh {
+    runtimes: Vec<Runtime<MemTransport>>,
+    handles: Vec<MeshHandle>,
+    deliveries: Vec<Deliveries>,
+    ids: Vec<NodeId>,
+    net: Arc<Mutex<Net>>,
+}
+
+fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
+    let seeds: Vec<[u8; 32]> = (0..n)
+        .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
+        .collect();
+    let ids: Vec<NodeId> = seeds
+        .iter()
+        .map(|s| NodeKey::from_seed(*s).node_id())
+        .collect();
+    let keys: Vec<PeerKey> = ids
+        .iter()
+        .map(|id| PeerKey::from_bytes(*id.as_bytes()))
+        .collect();
+    let trusted = TrustedKeys::new(ids.iter().copied())?;
+    let net = Arc::new(Mutex::new(Net::default()));
+    let config = Config {
+        hello_interval_ms: 100,
+        dead_interval_ms: 400,
+        lsa_refresh_ms: 2_000,
+        lsa_lifetime_ms: 6_000,
+        hop_decrement_ms: 100,
+        default_ttl: 16,
+    };
+    let mut out = Mesh {
+        runtimes: Vec::new(),
+        handles: Vec::new(),
+        deliveries: Vec::new(),
+        ids,
+        net: Arc::clone(&net),
+    };
+    for (i, seed) in seeds.iter().enumerate() {
+        let (inbox_tx, inbox) = mpsc::unbounded_channel();
+        net.lock()
+            .map_err(|_| "poisoned")?
+            .inboxes
+            .insert(i, inbox_tx);
+        let transport = MemTransport {
+            me: i,
+            keys: keys.clone(),
+            inbox: tokio::sync::Mutex::new(inbox),
+            net: Arc::clone(&net),
+        };
+        let node = Node::new(
+            NodeKey::from_seed(*seed),
+            trusted.clone(),
+            config,
+            Time::ZERO,
+        )?;
+        let dial = dials
+            .iter()
+            .filter(|(from, _)| *from == i)
+            .map(|(_, to)| *to)
+            .collect();
+        let runtime_config = RuntimeConfig {
+            redial_after_ms: 200,
+            ..RuntimeConfig::default()
+        };
+        let (runtime, handle, deliveries) = Runtime::new(node, transport, dial, runtime_config);
+        out.runtimes.push(runtime);
+        out.handles.push(handle);
+        out.deliveries.push(deliveries);
+    }
+    Ok(out)
+}
+
+async fn advance_until(
+    handle: &MeshHandle,
+    max_ms: u64,
+    done: impl Fn(&mesh_runtime::Status) -> bool,
+) -> bool {
+    for _ in 0..max_ms / 50 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        if handle.status().await.is_ok_and(|s| done(&s)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn link_message_limit_equals_frame_limit() {
+    assert_eq!(MAX_MESSAGE_LEN, MAX_FRAME_LEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_runtimes_in_a_line_relay_a_payload() {
+    let Mesh {
+        runtimes,
+        handles,
+        mut deliveries,
+        ids,
+        ..
+    } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1, r2) = (
+        runtimes.next().unwrap(),
+        runtimes.next().unwrap(),
+        runtimes.next().unwrap(),
+    );
+    let far = ids[2];
+    let driver = async {
+        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&far)).await);
+        handles[0]
+            .send(far, b"over the relay".to_vec())
+            .await
+            .unwrap();
+        let got = deliveries[2].next().await.unwrap();
+        assert_eq!(
+            got,
+            Delivery {
+                src: ids[0],
+                payload: b"over the relay".to_vec()
+            }
+        );
+        assert_eq!(
+            handles[0].send(ids[0], vec![0; MAX_FRAME_LEN]).await,
+            Err(HandleError::PayloadTooLarge)
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_link_is_detected_and_redialed() {
+    let Mesh {
+        runtimes,
+        handles,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
+    let peer = ids[1];
+    let driver = async {
+        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
+        cut(&net, 0, 1).unwrap();
+        assert!(advance_until(&handles[0], 2_000, |s| !s.adjacent.contains(&peer)).await);
+        assert!(
+            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)).await,
+            "never re-dialed"
+        );
+        handles[0]
+            .send(peer, b"after redial".to_vec())
+            .await
+            .unwrap();
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_stops_when_every_handle_is_dropped() {
+    let Mesh {
+        runtimes, handles, ..
+    } = mesh(1, &[]).unwrap();
+    drop(handles);
+    let result = runtimes.into_iter().next().unwrap().run().await;
+    assert!(result.is_ok());
+}

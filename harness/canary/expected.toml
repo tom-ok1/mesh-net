@@ -6,21 +6,21 @@ rule = "R-001"
 file = "src/no_wall_clock.rs"
 lint = "clippy::disallowed_methods"
 message_contains = ["R-001"]
-min_count = 4
+min_count = 5
 
 [[case]]
 rule = "R-002"
 file = "src/no_sleep.rs"
 lint = "clippy::disallowed_methods"
 message_contains = ["R-002"]
-min_count = 2
+min_count = 3
 
 [[case]]
 rule = "R-003"
 file = "src/no_raw_spawn.rs"
 lint = "clippy::disallowed_methods"
 message_contains = ["R-003"]
-min_count = 2
+min_count = 3
 
 [[case]]
 rule = "R-004"

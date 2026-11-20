@@ -8,9 +8,9 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 
 | ID | Rule | Enforced by | Proven by |
 |----|------|-------------|-----------|
-| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()` | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
-| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them | clippy `disallowed_methods` | canary `no_sleep.rs` |
-| <a id="r-003"></a>R-003 | Tasks and threads are spawned only through the runtime supervisor | clippy `disallowed_methods` | canary `no_raw_spawn.rs` |
+| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()`. The one real clock is `mesh-runtime/src/sys.rs` | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
+| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them (only in `mesh-runtime/src/sys.rs`) | clippy `disallowed_methods` | canary `no_sleep.rs` |
+| <a id="r-003"></a>R-003 | Tasks and threads are spawned only through the runtime supervisor (`Supervisor::spawn` in `mesh-runtime/src/sys.rs`) | clippy `disallowed_methods` | canary `no_raw_spawn.rs` |
 | <a id="r-004"></a>R-004 | Randomness comes from an injected, seedable RNG | clippy `disallowed_methods` | canary `no_os_rng.rs` |
 | <a id="r-005"></a>R-005 | Deterministic iteration order: no `HashMap`/`HashSet` with RandomState | clippy `disallowed_types` | canary `no_hash_collections.rs` |
 | <a id="r-006"></a>R-006 | Lints are silenced only with `#[expect(lint, reason = "...")]`, within a per-file budget | clippy `allow_attributes`, `allow_attributes_without_reason`; `xtask ratchet` | canary `no_allow_attribute.rs`, `no_expect_without_reason.rs`; xtask unit tests |
