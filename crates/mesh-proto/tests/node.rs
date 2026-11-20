@@ -1,0 +1,112 @@
+//! Single-node protocol rules that are hard to provoke through mesh-sim, checked by
+//! feeding one Node hand-made frames and inspecting what it emits.
+
+use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_proto::{Config, LinkId, Node, Output, Time};
+use mesh_wire::{Frame, Hello, NeighborList, NodeId};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Harness {
+    node: Node,
+    keys: Vec<NodeKey>,
+    now: Time,
+}
+
+impl Harness {
+    fn new(n: u8) -> TestResult<Self> {
+        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
+        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let me = NodeKey::from_seed([1; 32]);
+        let node = Node::new(me, trusted, Config::default(), Time::ZERO)?;
+        Ok(Self {
+            node,
+            keys,
+            now: Time::ZERO,
+        })
+    }
+
+    fn id(&self, i: usize) -> TestResult<NodeId> {
+        Ok(self.keys.get(i).ok_or("no such key")?.node_id())
+    }
+
+    fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
+        let link = LinkId::from_raw(link);
+        self.node.link_up(self.now, link);
+        let hello = Frame::Hello(Hello {
+            sender: self.id(peer)?,
+            heard: Some(self.node.node_id()),
+        });
+        self.node.receive(self.now, link, &hello.encode());
+        Ok(())
+    }
+
+    fn deliver_lsa(
+        &mut self,
+        link: u64,
+        origin: usize,
+        seq: u64,
+        neighbors: &[usize],
+        lifetime_ms: u32,
+    ) -> TestResult {
+        let ids = neighbors
+            .iter()
+            .map(|i| self.id(*i))
+            .collect::<TestResult<Vec<_>>>()?;
+        let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
+            seq,
+            NeighborList::new(ids)?,
+            lifetime_ms,
+        );
+        self.node.receive(
+            self.now,
+            LinkId::from_raw(link),
+            &Frame::Lsa(lsa.into_lsa()).encode(),
+        );
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Vec<Output> {
+        std::iter::from_fn(|| self.node.poll_output()).collect()
+    }
+}
+
+#[test]
+fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
+    let mut h = Harness::new(3).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.adjacent(2, 2).unwrap();
+    h.drain();
+
+    h.deliver_lsa(1, 1, 50, &[0], 50_000).unwrap();
+    let origin = h.id(1).unwrap();
+    let relayed: Vec<u32> = h
+        .drain()
+        .into_iter()
+        .filter_map(|out| match out {
+            Output::Transmit { link, bytes } if link == LinkId::from_raw(2) => Some(bytes),
+            _ => None,
+        })
+        .filter_map(|bytes| match Frame::decode(&bytes) {
+            Ok(Frame::Lsa(lsa)) if lsa.body.origin == origin => Some(lsa.lifetime_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(relayed.len(), 1, "LSA was not relayed exactly once");
+    assert!(relayed[0] <= 50_000 - Config::default().hop_decrement_ms);
+}
+
+#[test]
+fn edge_listed_by_only_one_end_is_not_routed() {
+    let mut h = Harness::new(3).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.drain();
+    let far = h.id(2).unwrap();
+
+    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000).unwrap();
+    h.deliver_lsa(1, 2, 50, &[], 50_000).unwrap();
+    assert_eq!(h.node.next_hop(&far), None, "one-way edge used for routing");
+
+    h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
+    assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
+}
