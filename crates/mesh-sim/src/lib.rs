@@ -27,11 +27,13 @@ use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{Config, LinkId, Node, Output, SendError, Time};
-use mesh_wire::{NodeId, Payload};
+use mesh_wire::{Frame, NodeId, Payload};
 
 use crate::rng::SplitMix64;
 
 const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
+const EVENTS_PER_NODE_MS: u64 = 1;
+const EVENT_BUDGET_SLACK_MS: u64 = 1_000;
 
 /// A check on the simulated mesh failed. The message says which and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,11 +53,16 @@ struct SimLink {
     b: usize,
     latency_ms: u64,
     up: bool,
+    silent: bool,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
 }
 
 impl SimLink {
+    fn usable(&self) -> bool {
+        self.up && !self.silent
+    }
+
     fn other(&self, from: usize) -> Option<usize> {
         if from == self.a {
             Some(self.b)
@@ -161,12 +168,12 @@ impl Sim {
         self.delivered.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Links that are currently up, as `(link, a, b)`.
+    /// Links that are up and not silenced, as `(link, a, b)`.
     #[must_use]
     pub fn up_links(&self) -> Vec<(LinkId, usize, usize)> {
         self.links
             .iter()
-            .filter(|(_, l)| l.up)
+            .filter(|(_, l)| l.usable())
             .map(|(id, l)| (*id, l.a, l.b))
             .collect()
     }
@@ -183,6 +190,7 @@ impl Sim {
                 b,
                 latency_ms,
                 up: false,
+                silent: false,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
             },
@@ -209,6 +217,59 @@ impl Sim {
             }
             self.drain(end);
         }
+    }
+
+    /// Silently drops every frame on `link` from now on, without telling either end:
+    /// the nodes must notice through missing Hellos. Frames already in flight still arrive.
+    pub fn silence(&mut self, link: LinkId) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.silent = true;
+        }
+    }
+
+    /// Undoes [`Sim::silence`].
+    pub fn unsilence(&mut self, link: LinkId) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.silent = false;
+        }
+    }
+
+    /// The private key of node `i`, for crafting frames a trusted node could send.
+    #[must_use]
+    pub fn node_key(&self, i: usize) -> Option<NodeKey> {
+        self.seeds.get(i).map(|s| NodeKey::from_seed(*s))
+    }
+
+    /// Hands `bytes` to node `to` as if it arrived on `link` now.
+    pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(to) {
+            node.receive(now, link, bytes);
+        }
+        self.drain(to);
+    }
+
+    /// Runs in 1 ms steps until no LSA frame is in flight, so that a following
+    /// [`Sim::check_converged`] does not observe a refresh half-way through flooding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] if LSAs are still in flight after `max_ms`.
+    pub fn run_until_lsa_quiet(&mut self, max_ms: u64) -> Result<(), Violation> {
+        for _ in 0..=max_ms {
+            let lsa_in_flight = self
+                .in_flight
+                .values()
+                .any(|f| matches!(Frame::decode(&f.bytes), Ok(Frame::Lsa(_))));
+            if !lsa_in_flight {
+                return Ok(());
+            }
+            self.run_for(1)?;
+        }
+        Err(Violation(format!(
+            "LSAs still in flight after {max_ms} ms at {:?}",
+            self.now
+        )))
     }
 
     /// Brings a previously disconnected link back up.
@@ -286,7 +347,19 @@ impl Sim {
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
         let mut at_instant = 0u64;
+        let budget = u64::try_from(self.nodes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(ms.saturating_add(EVENT_BUDGET_SLACK_MS))
+            .saturating_mul(EVENTS_PER_NODE_MS);
+        let mut events = 0u64;
         loop {
+            events += 1;
+            if events > budget {
+                return Err(Violation(format!(
+                    "more than {budget} events in {ms} ms before {:?}: re-origination or flooding storm",
+                    self.now
+                )));
+            }
             let next_arrival = self.in_flight.keys().next().map(|(t, _)| *t);
             let next_timer = self.nodes.iter().map(Node::poll_timeout).min();
             let Some(next) = next_arrival.into_iter().chain(next_timer).min() else {
@@ -395,7 +468,7 @@ impl Sim {
                     at = self
                         .links
                         .get(&link)
-                        .filter(|l| l.up)
+                        .filter(|l| l.usable())
                         .and_then(|l| l.other(at))
                         .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
                     hops += 1;
@@ -467,7 +540,7 @@ impl Sim {
     }
 
     fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>) {
-        let Some(l) = self.links.get_mut(&link).filter(|l| l.up) else {
+        let Some(l) = self.links.get_mut(&link).filter(|l| l.usable()) else {
             return;
         };
         let Some(to) = l.other(from) else {
@@ -505,7 +578,7 @@ impl Sim {
         let mut queue = VecDeque::from([start]);
         while let Some(u) = queue.pop_front() {
             let d = dist.get(&u).copied().unwrap_or_default();
-            for l in self.links.values().filter(|l| l.up) {
+            for l in self.links.values().filter(|l| l.usable()) {
                 if let Some(v) = l.other(u) {
                     dist.entry(v).or_insert_with(|| {
                         queue.push_back(v);

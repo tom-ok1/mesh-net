@@ -23,7 +23,8 @@ pub struct Config {
     pub lsa_lifetime_ms: u32,
     /// Subtracted from an LSA's remaining lifetime on every hop.
     pub hop_decrement_ms: u32,
-    /// The ttl of Data frames this node originates.
+    /// The ttl of Data frames this node originates. Also the largest network diameter,
+    /// in hops, that LSAs are guaranteed to reach before expiring.
     pub default_ttl: u8,
 }
 
@@ -34,8 +35,8 @@ impl Default for Config {
             dead_interval_ms: 4_000,
             lsa_refresh_ms: 30_000,
             lsa_lifetime_ms: 120_000,
-            hop_decrement_ms: 1_000,
-            default_ttl: 32,
+            hop_decrement_ms: 100,
+            default_ttl: 64,
         }
     }
 }
@@ -47,7 +48,8 @@ impl Config {
     ///
     /// Returns [`ConfigError`] naming the first violated constraint: intervals must be
     /// positive, the dead interval longer than the Hello interval, and the refresh
-    /// interval shorter than the LSA lifetime.
+    /// interval shorter than the LSA lifetime, with room for an LSA to cross
+    /// `default_ttl` hops of `hop_decrement_ms` each before the next refresh arrives.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             (
@@ -68,6 +70,13 @@ impl Config {
                 "hop_decrement_ms must be positive",
             ),
             (self.default_ttl > 0, "default_ttl must be positive"),
+            (
+                self.lsa_refresh_ms
+                    .saturating_add(u64::from(self.default_ttl) * u64::from(self.hop_decrement_ms))
+                    < u64::from(self.lsa_lifetime_ms),
+                "lsa_refresh_ms + default_ttl * hop_decrement_ms must be shorter than lsa_lifetime_ms, \
+                 or LSAs expire before a refresh crosses the network",
+            ),
         ];
         match checks.into_iter().find(|(ok, _)| !ok) {
             Some((_, reason)) => Err(ConfigError { reason }),

@@ -78,15 +78,24 @@ A frame is exactly one link message; the link provides boundaries.
   whenever that set changes, and refreshes it well before its lifetime runs out.
 - Flooding: an LSA with a higher seq than the stored one replaces it and is sent on
   every up adjacency except the one it came from. Equal or lower seq is dropped.
+  Seqs above `MAX_SEQ` (2^63 - 1) are dropped everywhere, so no copy, however it was
+  signed, can exhaust an origin's sequence space.
 - Ageing: each stored LSA expires at `received_at + lifetime_ms`. When re-sent, the
   lifetime is the remaining time minus a fixed per-hop decrement, so a copy can
   never outlive its first expiry; expired copies are not resurrected by peers.
+- Diameter: `default_ttl` is also the largest diameter in hops the protocol supports.
+  Config validation requires `lsa_refresh_ms + default_ttl * hop_decrement_ms <
+  lsa_lifetime_ms`, so a refresh always crosses the network before the previous copy
+  expires at its far end. Defaults: refresh 30 s, lifetime 120 s, decrement 100 ms,
+  ttl 64.
 - Healing: when an adjacency comes up, each side sends its whole LSDB to the other.
   At this scale this is simpler than a summary/request exchange and has the same result.
 - Restart: if a node receives an LSA claiming its own origin with a higher seq than
   its own, or the same seq with different content (a copy from before a restart), it
   jumps its seq above it and re-originates. An echo of its current LSA, which flooding
   routinely produces in meshes with cycles, is ignored.
+- Routes are recomputed whenever the LSDB or the set of up links changes (a lost
+  parallel link changes the next hop without changing any LSA).
 - Routing: shortest path by hop count over edges that both endpoints list (two-way),
   ties broken by lowest `NodeId` of the next hop so every run is deterministic.
 - Forwarding: Data whose dst is this node is delivered; otherwise ttl is decremented
@@ -114,4 +123,6 @@ Sans-IO and determinism of the protocol: R-001..R-005, R-011, R-016.
 The Phase 1 done criteria: crates/mesh-sim/tests/scenarios.rs, each over 20 seeds
 (convergence on line/ring/full mesh, relayed delivery, partition and heal, random
 link flaps to loop-free shortest paths, restart, no re-origination between refreshes,
-determinism).
+silent links and the dead interval, parallel links, TTL bounds, tie-break, diameter
+equal to the TTL, seq exhaustion, determinism). The simulator fails a run that
+exceeds an event budget, so storms are reported instead of hanging.

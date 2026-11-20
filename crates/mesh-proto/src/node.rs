@@ -73,6 +73,10 @@ impl fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// The highest LSA sequence number accepted. Higher ones are dropped so that no
+/// copy, however it was signed, can exhaust an origin's sequence space.
+pub const MAX_SEQ: u64 = u64::MAX / 2;
+
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     peer: Option<NodeId>,
@@ -314,6 +318,9 @@ impl Node {
         }
         let origin = lsa.body.origin;
         let seq = lsa.body.seq;
+        if seq > MAX_SEQ {
+            return;
+        }
         let me = self.node_id();
         if origin != me
             && self
@@ -369,7 +376,9 @@ impl Node {
     }
 
     fn after_adjacency_change(&mut self, now: Time, before: &BTreeSet<NodeId>) {
-        if self.adjacent_peers() != *before {
+        if self.adjacent_peers() == *before {
+            self.recompute_routes();
+        } else {
             self.originate(now);
         }
     }

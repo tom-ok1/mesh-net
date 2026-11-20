@@ -1,8 +1,10 @@
 //! Phase 1 done criteria from docs/adr/0003-mvp-link-state.md, as seeded simulations.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.
 
+use mesh_identity::NodeKey;
 use mesh_proto::{Config, LinkId};
 use mesh_sim::{Sim, Violation};
+use mesh_wire::{Frame, NeighborList};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -26,6 +28,7 @@ fn line(seed: u64, n: usize) -> TestResult<(Sim, Vec<LinkId>)> {
 
 fn settled_ok(sim: &mut Sim, ms: u64) -> Result<(), Violation> {
     sim.run_for(ms)?;
+    sim.run_until_lsa_quiet(1_000)?;
     sim.check_converged()?;
     sim.check_routes()
 }
@@ -225,6 +228,157 @@ fn settled_mesh_does_not_reoriginate_between_refreshes() -> Result<(), String> {
             before,
             "seed {seed}: re-originated without a change"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, FAST))?;
+        let first = sim.connect(0, 1);
+        let second = sim.connect(0, 1);
+        sim.connect(1, 2);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let id2 = sim.id(2).unwrap();
+        assert_eq!(
+            sim.node(0).unwrap().next_hop(&id2),
+            Some(first),
+            "seed {seed}: lowest link id"
+        );
+
+        sim.disconnect(first);
+        at(seed, sim.run_for(200))?;
+        at(seed, sim.check_routes())?;
+        assert_eq!(
+            sim.node(0).unwrap().next_hop(&id2),
+            Some(second),
+            "seed {seed}"
+        );
+        at(seed, sim.send(0, 2, b"x"))?;
+        at(seed, sim.run_for(200))?;
+        assert_eq!(sim.delivered(2).len(), 1, "seed {seed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn silent_link_is_detected_by_the_dead_interval_and_routed_around() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, FAST))?;
+        let direct = sim.connect(0, 1);
+        sim.connect(1, 2);
+        sim.connect(2, 0);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        sim.silence(direct);
+        at(
+            seed,
+            settled_ok(&mut sim, FAST.dead_interval_ms + 2 * FAST.hello_interval_ms),
+        )?;
+        assert!(
+            !sim.node(0)
+                .unwrap()
+                .adjacent_peers()
+                .contains(&sim.id(1).unwrap()),
+            "seed {seed}"
+        );
+        sim.unsilence(direct);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ttl_equal_to_hop_count_delivers_and_one_less_drops() -> Result<(), String> {
+    for seed in SEEDS {
+        for (ttl, expected) in [(4u8, 1usize), (3, 0)] {
+            let config = Config {
+                default_ttl: ttl,
+                ..FAST
+            };
+            let mut sim = at(seed, Sim::new(seed, 5, config))?;
+            for i in 1..5 {
+                sim.connect(i - 1, i);
+            }
+            at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+            at(seed, sim.send(0, 4, b"x"))?;
+            at(seed, sim.run_for(500))?;
+            assert_eq!(sim.delivered(4).len(), expected, "seed {seed} ttl {ttl}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 4, FAST))?;
+        let via1 = sim.connect(0, 1);
+        let via2 = sim.connect(0, 2);
+        sim.connect(1, 3);
+        sim.connect(2, 3);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let expected = if sim.id(1) < sim.id(2) { via1 } else { via2 };
+        assert_eq!(
+            sim.node(0).unwrap().next_hop(&sim.id(3).unwrap()),
+            Some(expected),
+            "seed {seed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn line_as_long_as_the_ttl_stays_reachable_across_refreshes() -> Result<(), String> {
+    let seed = 0;
+    let n = usize::from(FAST.default_ttl) + 1;
+    let (mut sim, _) = at(seed, line(seed, n))?;
+    at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+    for _ in 0..40 {
+        at(seed, sim.run_for(250))?;
+        at(seed, sim.check_routes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn config_rejects_a_ttl_the_lsa_lifetime_cannot_reach() {
+    let too_far = Config {
+        default_ttl: 45,
+        ..FAST
+    };
+    assert!(too_far.validate().is_err());
+    assert!(FAST.validate().is_ok());
+    assert!(Config::default().validate().is_ok());
+}
+
+#[test]
+fn restart_reclaims_a_seq_peers_hold_with_different_content() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, FAST))?;
+        sim.connect(1, 2);
+        let a = sim.connect(0, 1);
+        at(seed, sim.run_for(300))?;
+        sim.disconnect(a);
+        at(seed, sim.restart(0))?;
+        sim.connect(0, 2);
+        at(seed, sim.run_for(300))?;
+        at(seed, sim.check_routes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, FAST))?;
+        let a = sim.connect(0, 1);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let key: NodeKey = sim.node_key(0).unwrap();
+        let poisoned = key.sign_lsa(u64::MAX, NeighborList::default(), FAST.lsa_lifetime_ms);
+        sim.inject(0, a, &Frame::Lsa(poisoned.into_lsa()).encode());
+        sim.connect(0, 2);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
     }
     Ok(())
 }

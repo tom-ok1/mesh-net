@@ -27,5 +27,5 @@ mod spf;
 mod time;
 
 pub use config::{Config, ConfigError};
-pub use node::{LinkId, Node, Output, SendError};
+pub use node::{LinkId, MAX_SEQ, Node, Output, SendError};
 pub use time::Time;
