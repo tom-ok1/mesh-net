@@ -1,7 +1,7 @@
 # mesh
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Status: Phase 0 (harness only, no product code yet).
+Status: Phase 1 (protocol running in deterministic simulation; no sockets yet). See docs/adr/0003.
 
 ## Setup
 

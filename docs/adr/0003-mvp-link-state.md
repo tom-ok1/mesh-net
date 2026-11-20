@@ -83,8 +83,10 @@ A frame is exactly one link message; the link provides boundaries.
   never outlive its first expiry; expired copies are not resurrected by peers.
 - Healing: when an adjacency comes up, each side sends its whole LSDB to the other.
   At this scale this is simpler than a summary/request exchange and has the same result.
-- Restart: if a node receives an LSA claiming its own origin with seq >= its own,
-  it jumps its seq above it and re-originates.
+- Restart: if a node receives an LSA claiming its own origin with a higher seq than
+  its own, or the same seq with different content (a copy from before a restart), it
+  jumps its seq above it and re-originates. An echo of its current LSA, which flooding
+  routinely produces in meshes with cycles, is ignored.
 - Routing: shortest path by hop count over edges that both endpoints list (two-way),
   ties broken by lowest `NodeId` of the next hop so every run is deterministic.
 - Forwarding: Data whose dst is this node is delivered; otherwise ttl is decremented
@@ -109,5 +111,7 @@ A frame is exactly one link message; the link provides boundaries.
 
 Wire canonicality and bounds: types in mesh-wire plus its tests.
 Sans-IO and determinism of the protocol: R-001..R-005, R-011, R-016.
-The Phase 1 done criteria: mesh-sim tests (to be written). Until they exist,
-nothing enforces the protocol behaviour described here.
+The Phase 1 done criteria: crates/mesh-sim/tests/scenarios.rs, each over 20 seeds
+(convergence on line/ring/full mesh, relayed delivery, partition and heal, random
+link flaps to loop-free shortest paths, restart, no re-origination between refreshes,
+determinism).

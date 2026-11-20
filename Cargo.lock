@@ -342,7 +342,9 @@ dependencies = [
 name = "mesh-sim"
 version = "0.0.0"
 dependencies = [
+ "mesh-identity",
  "mesh-proto",
+ "mesh-wire",
 ]
 
 [[package]]

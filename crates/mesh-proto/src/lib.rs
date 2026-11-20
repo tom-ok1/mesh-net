@@ -1,1 +1,31 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
+//!
+//! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
+//! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
+//! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames.
+//!
+//! The caller feeds inputs (`link_up`, `link_down`, `receive`, `send`, `handle_timeout`),
+//! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
+//!
+//! ```
+//! use mesh_identity::{NodeKey, TrustedKeys};
+//! use mesh_proto::{Config, LinkId, Node, Output, Time};
+//!
+//! let key = NodeKey::from_seed([1; 32]);
+//! let trusted = TrustedKeys::new([key.node_id()])?;
+//! let mut node = Node::new(key, trusted, Config::default(), Time::ZERO)?;
+//!
+//! node.link_up(Time::ZERO, LinkId::from_raw(7));
+//! let first = node.poll_output();
+//! assert!(matches!(first, Some(Output::Transmit { link, .. }) if link == LinkId::from_raw(7)));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+mod config;
+mod node;
+mod spf;
+mod time;
+
+pub use config::{Config, ConfigError};
+pub use node::{LinkId, Node, Output, SendError};
+pub use time::Time;

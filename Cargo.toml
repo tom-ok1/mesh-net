@@ -51,3 +51,6 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 await_holding_lock = "deny"
 large_futures = "warn"
+
+[profile.dev.package."*"]
+opt-level = 3
