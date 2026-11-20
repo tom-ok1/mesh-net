@@ -4,7 +4,8 @@
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames.
 //!
-//! The caller feeds inputs (`link_up`, `link_down`, `receive`, `send`, `handle_timeout`),
+//! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
+//! `receive`, `send`, `handle_timeout`),
 //! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
 //!
 //! ```
@@ -12,10 +13,11 @@
 //! use mesh_proto::{Config, LinkId, Node, Output, Time};
 //!
 //! let key = NodeKey::from_seed([1; 32]);
-//! let trusted = TrustedKeys::new([key.node_id()])?;
+//! let peer = NodeKey::from_seed([2; 32]).node_id();
+//! let trusted = TrustedKeys::new([key.node_id(), peer])?;
 //! let mut node = Node::new(key, trusted, Config::default(), Time::ZERO)?;
 //!
-//! node.link_up(Time::ZERO, LinkId::from_raw(7));
+//! node.link_up(Time::ZERO, LinkId::from_raw(7), peer);
 //! let first = node.poll_output();
 //! assert!(matches!(first, Some(Output::Transmit { link, .. }) if link == LinkId::from_raw(7)));
 //! # Ok::<(), Box<dyn std::error::Error>>(())

@@ -297,16 +297,16 @@ impl Sim {
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = fresh;
         }
-        let attached: Vec<LinkId> = self
+        let attached: Vec<(LinkId, Option<NodeId>)> = self
             .links
             .iter()
-            .filter(|(_, l)| l.up && (l.a == i || l.b == i))
-            .map(|(id, _)| *id)
+            .filter(|(_, l)| l.up)
+            .filter_map(|(id, l)| l.other(i).map(|peer| (*id, self.id(peer))))
             .collect();
         let now = self.now;
-        for link in attached {
-            if let Some(node) = self.nodes.get_mut(i) {
-                node.link_up(now, link);
+        for (link, peer) in attached {
+            if let (Some(node), Some(peer)) = (self.nodes.get_mut(i), peer) {
+                node.link_up(now, link, peer);
             }
         }
         self.drain(i);
@@ -492,9 +492,10 @@ impl Sim {
         l.last_arrival_at_b = self.now;
         let (a, b) = (l.a, l.b);
         let now = self.now;
-        for end in [a, b] {
-            if let Some(node) = self.nodes.get_mut(end) {
-                node.link_up(now, link);
+        let ids = (self.id(b), self.id(a));
+        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+            if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
+                node.link_up(now, link, peer);
             }
         }
         for end in [a, b] {

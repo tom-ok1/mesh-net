@@ -32,7 +32,8 @@ impl Harness {
 
     fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
         let link = LinkId::from_raw(link);
-        self.node.link_up(self.now, link);
+        let peer_id = self.id(peer)?;
+        self.node.link_up(self.now, link, peer_id);
         let hello = Frame::Hello(Hello {
             sender: self.id(peer)?,
             heard: Some(self.node.node_id()),
@@ -109,4 +110,39 @@ fn edge_listed_by_only_one_end_is_not_routed() {
 
     h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
     assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
+}
+
+#[test]
+fn hello_from_someone_other_than_the_authenticated_peer_is_ignored() {
+    let mut h = Harness::new(3).unwrap();
+    let link = LinkId::from_raw(1);
+    let real = h.id(1).unwrap();
+    let impostor = h.id(2).unwrap();
+    h.node.link_up(h.now, link, real);
+    let forged = Frame::Hello(Hello {
+        sender: impostor,
+        heard: Some(h.node.node_id()),
+    });
+    h.node.receive(h.now, link, &forged.encode());
+    assert!(h.node.adjacent_peers().is_empty());
+
+    let genuine = Frame::Hello(Hello {
+        sender: real,
+        heard: Some(h.node.node_id()),
+    });
+    h.node.receive(h.now, link, &genuine.encode());
+    assert_eq!(
+        h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
+        vec![real]
+    );
+}
+
+#[test]
+fn link_to_an_untrusted_or_own_key_is_ignored() {
+    let mut h = Harness::new(2).unwrap();
+    let stranger = NodeKey::from_seed([99; 32]).node_id();
+    let me = h.node.node_id();
+    h.node.link_up(h.now, LinkId::from_raw(1), stranger);
+    h.node.link_up(h.now, LinkId::from_raw(2), me);
+    assert!(h.drain().is_empty(), "sent on a link that should not exist");
 }

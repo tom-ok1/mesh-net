@@ -79,7 +79,8 @@ pub const MAX_SEQ: u64 = u64::MAX / 2;
 
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
-    peer: Option<NodeId>,
+    peer: NodeId,
+    heard: bool,
     two_way: bool,
     last_heard: Time,
 }
@@ -142,17 +143,26 @@ impl Node {
         self.key.node_id()
     }
 
-    /// A link came up. A Hello is sent on it immediately.
-    pub fn link_up(&mut self, now: Time, link: LinkId) {
+    /// A link to the authenticated `peer` came up. A Hello is sent on it immediately.
+    ///
+    /// The link layer has proven `peer` holds that key (ADR 0002). A link to an
+    /// untrusted key or to this node itself is ignored.
+    pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
+        if peer == self.node_id() || !self.trusted.contains(&peer) {
+            return;
+        }
+        let before = self.adjacent_peers();
         self.links.insert(
             link,
             LinkState {
-                peer: None,
+                peer,
+                heard: false,
                 two_way: false,
                 last_heard: now,
             },
         );
         self.send_hello(link);
+        self.after_adjacency_change(now, &before);
     }
 
     /// A link went down.
@@ -204,8 +214,8 @@ impl Node {
         let before = self.adjacent_peers();
         let dead_ms = self.config.dead_interval_ms;
         for link in self.links.values_mut() {
-            if link.peer.is_some() && now.millis_since(link.last_heard) >= dead_ms {
-                link.peer = None;
+            if link.heard && now.millis_since(link.last_heard) >= dead_ms {
+                link.heard = false;
                 link.two_way = false;
             }
         }
@@ -240,7 +250,7 @@ impl Node {
         let dead = self
             .links
             .values()
-            .filter(|link| link.peer.is_some())
+            .filter(|link| link.heard)
             .map(|link| link.last_heard.plus_millis(dead_ms));
         let expiry = self
             .lsdb
@@ -273,24 +283,21 @@ impl Node {
         self.links
             .values()
             .filter(|link| link.two_way)
-            .filter_map(|link| link.peer)
+            .map(|link| link.peer)
             .collect()
     }
 
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
         let me = self.node_id();
-        if hello.sender == me || !self.trusted.contains(&hello.sender) {
-            return;
-        }
         let before = self.adjacent_peers();
         let Some(link) = self.links.get_mut(&link_id) else {
             return;
         };
-        let first_contact = link.peer != Some(hello.sender);
-        if first_contact {
-            link.peer = Some(hello.sender);
-            link.two_way = false;
+        if hello.sender != link.peer {
+            return;
         }
+        let first_contact = !link.heard;
+        link.heard = true;
         link.last_heard = now;
         let was_two_way = link.two_way;
         link.two_way = hello.heard == Some(me);
@@ -430,7 +437,7 @@ impl Node {
             .iter()
             .rev()
             .filter(|(_, link)| link.two_way)
-            .filter_map(|(id, link)| link.peer.map(|peer| (peer, *id)))
+            .map(|(id, link)| (link.peer, *id))
             .collect();
         self.routes = spf::first_hops(
             self.node_id(),
@@ -445,7 +452,7 @@ impl Node {
         };
         let hello = Hello {
             sender: self.node_id(),
-            heard: link.peer,
+            heard: link.heard.then_some(link.peer),
         };
         self.transmit(link_id, &Frame::Hello(hello));
     }
