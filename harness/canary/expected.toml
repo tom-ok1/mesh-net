@@ -6,7 +6,7 @@ rule = "R-001"
 file = "src/no_wall_clock.rs"
 lint = "clippy::disallowed_methods"
 message_contains = ["R-001"]
-min_count = 2
+min_count = 4
 
 [[case]]
 rule = "R-002"

@@ -31,7 +31,8 @@ and leaves as an output:
 - outputs: frames to send, timers to arm, payloads to deliver, links to open/close
 
 This is what makes deterministic simulation (mesh-sim) and model checking possible.
-Enforced by R-001..R-005 (lints) and R-011 (arch-check).
+Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
+(R-016, ast-grep), and forbidden calls anywhere outside sanctioned sites (R-001..R-005, clippy).
 
 ## <a id="links"></a>Links are swappable
 

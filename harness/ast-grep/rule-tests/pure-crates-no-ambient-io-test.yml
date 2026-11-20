@@ -1,0 +1,17 @@
+id: pure-crates-no-ambient-io
+valid:
+  - "use std::time::Duration;"
+  - "fn f(d: std::time::Duration) -> std::time::Duration { d }"
+  - "use core::cmp::Ordering;"
+  - "use std::collections::BTreeMap;"
+invalid:
+  - "use std::time::Instant;"
+  - "use std::time::{Duration, Instant};"
+  - "use std::net::UdpSocket;"
+  - "use std::fs;"
+  - "use std::{thread, time};"
+  - "fn f() -> std::time::Instant { todo() }"
+  - "fn f(t: std::time::SystemTime) {}"
+  - "fn f() { let s = std::net::UdpSocket::bind(\"0.0.0.0:0\"); }"
+  - "fn f() { std::thread::yield_now(); }"
+  - "fn f() { let v = std::env::var(\"X\"); }"

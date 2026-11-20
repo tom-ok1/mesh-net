@@ -1,20 +1,19 @@
-# Replace OWNER with the GitHub user or team that approves harness and core changes,
-# then enable "Require review from Code Owners" in branch protection for main.
+# Enable "Require review from Code Owners" in branch protection for main.
 
-/clippy.toml            @OWNER
-/deny.toml              @OWNER
-/rust-toolchain.toml    @OWNER
-/sgconfig.yml           @OWNER
-/Cargo.toml             @OWNER
-/harness/               @OWNER
-/xtask/                 @OWNER
-/.github/               @OWNER
-/.githooks/             @OWNER
-/.claude/settings.json  @OWNER
-/AGENTS.md              @OWNER
-/docs/rules.md          @OWNER
-/docs/adr/              @OWNER
-/crates/mesh-wire/      @OWNER
-/crates/mesh-identity/  @OWNER
-/crates/mesh-proto/     @OWNER
-/crates/mesh-link/      @OWNER
+/clippy.toml            @tom-ok1
+/deny.toml              @tom-ok1
+/rust-toolchain.toml    @tom-ok1
+/sgconfig.yml           @tom-ok1
+/Cargo.toml             @tom-ok1
+/harness/               @tom-ok1
+/xtask/                 @tom-ok1
+/.github/               @tom-ok1
+/.githooks/             @tom-ok1
+/.claude/settings.json  @tom-ok1
+/AGENTS.md              @tom-ok1
+/docs/rules.md          @tom-ok1
+/docs/adr/              @tom-ok1
+/crates/mesh-wire/      @tom-ok1
+/crates/mesh-identity/  @tom-ok1
+/crates/mesh-proto/     @tom-ok1
+/crates/mesh-link/      @tom-ok1
