@@ -13,23 +13,17 @@
       "Bash(grep *)",
       "Bash(wc *)"
     ],
-    "deny": [
+    "ask": [
       "Edit(/clippy.toml)",
       "Edit(/deny.toml)",
       "Edit(/rust-toolchain.toml)",
       "Edit(/sgconfig.yml)",
       "Edit(/harness/**)",
       "Edit(/.github/**)",
-      "Edit(/.githooks/**)",
-      "Edit(/.claude/settings.json)",
-      "Write(/clippy.toml)",
-      "Write(/deny.toml)",
-      "Write(/rust-toolchain.toml)",
-      "Write(/sgconfig.yml)",
-      "Write(/harness/**)",
-      "Write(/.github/**)",
-      "Write(/.githooks/**)",
-      "Write(/.claude/settings.json)"
+      "Edit(/.githooks/**)"
+    ],
+    "deny": [
+      "Edit(/.claude/settings.json)"
     ]
   },
   "hooks": {
