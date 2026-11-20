@@ -52,6 +52,13 @@ A frame is exactly one link message; the link provides boundaries.
     Lsa     = lifetime_ms:u32 origin:NodeId seq:u64 count:u16 neighbor:NodeId*count signature:[u8;64]
     Data    = src:NodeId dst:NodeId ttl:u8 payload:bytes (rest of frame)
 
+- Kind values: Hello = 1, Lsa = 2, Data = 3. All integers are big-endian.
+- `MAX_FRAME_LEN` = 65535 bytes. `MAX_NEIGHBORS` = 1024 (the largest LSA is
+  32880 bytes). Data payloads fill the rest of the frame, up to 65468 bytes.
+- LSA signing bytes = the ASCII tag `mesh-lsa-v1` (11 bytes, no terminator)
+  followed by origin, seq, count and neighbors exactly as encoded in the frame.
+- Golden byte strings for each kind live in mesh-wire's tests and must change
+  only together with this section.
 - Decoding rejects unknown versions and kinds, truncation, trailing bytes and
   frames longer than `MAX_FRAME_LEN`.
 - LSA neighbor lists are strictly ascending (sorted, no duplicates); anything else

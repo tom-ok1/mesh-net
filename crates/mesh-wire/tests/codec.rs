@@ -99,13 +99,6 @@ proptest! {
     }
 
     #[test]
-    fn decoded_bytes_re_encode_identically(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-        if let Ok(f) = Frame::decode(&bytes) {
-            prop_assert_eq!(f.encode(), bytes);
-        }
-    }
-
-    #[test]
     fn neighbor_list_is_sorted_and_deduplicated(ns in proptest::collection::vec(node_id(), 0..64)) {
         let list = NeighborList::new(ns.clone()).unwrap();
         prop_assert!(list.as_slice().windows(2).all(|w| w[0] < w[1]));
@@ -264,4 +257,153 @@ fn signing_bytes_are_tagged_body_encoding() {
     let mut expected = b"mesh-lsa-v1".to_vec();
     expected.extend_from_slice(body);
     assert_eq!(lsa.body.signing_bytes(), expected);
+}
+
+fn golden_lsa() -> Result<Frame, CapacityError> {
+    Ok(Frame::Lsa(Lsa {
+        lifetime_ms: 0x0102_0304,
+        body: LsaBody {
+            origin: id(0xaa),
+            seq: 0x0506_0708_090a_0b0c,
+            neighbors: NeighborList::new([id(0x22), id(0x11)])?,
+        },
+        signature: Signature::from_bytes([0x5c; 64]),
+    }))
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+#[test]
+fn hello_matches_the_adr_layout() {
+    let f = Frame::Hello(Hello {
+        sender: id(0xaa),
+        heard: Some(id(0xbb)),
+    });
+    let golden = cat(&[&[1, 1], &[0xaa; 32], &[1], &[0xbb; 32]]);
+    assert_eq!(f.encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), f);
+
+    let f = Frame::Hello(Hello {
+        sender: id(0xaa),
+        heard: None,
+    });
+    let golden = cat(&[&[1, 1], &[0xaa; 32], &[0]]);
+    assert_eq!(f.encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), f);
+}
+
+#[test]
+fn lsa_matches_the_adr_layout() {
+    let golden = cat(&[
+        &[1, 2],
+        &[1, 2, 3, 4],
+        &[0xaa; 32],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0, 2],
+        &[0x11; 32],
+        &[0x22; 32],
+        &[0x5c; 64],
+    ]);
+    assert_eq!(golden_lsa().unwrap().encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), golden_lsa().unwrap());
+}
+
+#[test]
+fn lsa_signing_bytes_match_the_adr() {
+    let Frame::Lsa(lsa) = golden_lsa().unwrap() else {
+        unreachable!()
+    };
+    let golden = cat(&[
+        b"mesh-lsa-v1",
+        &[0xaa; 32],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0, 2],
+        &[0x11; 32],
+        &[0x22; 32],
+    ]);
+    assert_eq!(lsa.body.signing_bytes(), golden);
+}
+
+#[test]
+fn data_matches_the_adr_layout() {
+    let f = Frame::Data(Data {
+        src: id(0xaa),
+        dst: id(0xbb),
+        ttl: 7,
+        payload: Payload::new(b"xyz".to_vec()).unwrap(),
+    });
+    let golden = cat(&[&[1, 3], &[0xaa; 32], &[0xbb; 32], &[7], b"xyz"]);
+    assert_eq!(f.encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), f);
+}
+
+#[test]
+fn limits_match_the_adr() {
+    assert_eq!(MAX_FRAME_LEN, 65_535);
+    assert_eq!(MAX_NEIGHBORS, 1024);
+    assert_eq!(MAX_PAYLOAD_LEN, 65_468);
+}
+
+#[test]
+fn oversized_non_data_frames_are_rejected_as_too_long() {
+    for f in [
+        Frame::Hello(Hello {
+            sender: id(1),
+            heard: None,
+        }),
+        golden_lsa().unwrap(),
+    ] {
+        let mut bytes = f.encode();
+        bytes.resize(MAX_FRAME_LEN + 1, 0);
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::TooLong
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Mutation {
+    Overwrite(usize, u8),
+    Insert(usize, u8),
+    Remove(usize),
+}
+
+fn mutation() -> impl Strategy<Value = Mutation> {
+    prop_oneof![
+        (any::<usize>(), any::<u8>()).prop_map(|(i, b)| Mutation::Overwrite(i, b)),
+        (any::<usize>(), any::<u8>()).prop_map(|(i, b)| Mutation::Insert(i, b)),
+        any::<usize>().prop_map(Mutation::Remove),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(5_000))]
+
+    #[test]
+    fn any_accepted_mutation_of_a_valid_frame_re_encodes_identically(
+        f in frame(),
+        m in mutation(),
+    ) {
+        let mut bytes = f.encode();
+        match m {
+            Mutation::Overwrite(i, b) => {
+                let i = i % bytes.len();
+                bytes[i] = b;
+            }
+            Mutation::Insert(i, b) => {
+                let i = i % (bytes.len() + 1);
+                bytes.insert(i, b);
+            }
+            Mutation::Remove(i) => {
+                let i = i % bytes.len();
+                bytes.remove(i);
+            }
+        }
+        if let Ok(decoded) = Frame::decode(&bytes) {
+            prop_assert_eq!(decoded.encode(), bytes);
+        }
+    }
 }
