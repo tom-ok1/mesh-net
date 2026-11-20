@@ -146,3 +146,38 @@ fn link_to_an_untrusted_or_own_key_is_ignored() {
     h.node.link_up(h.now, LinkId::from_raw(2), me);
     assert!(h.drain().is_empty(), "sent on a link that should not exist");
 }
+
+#[test]
+fn link_silent_for_the_dead_interval_is_closed() {
+    let mut h = Harness::new(2).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.drain();
+    assert_eq!(h.node.adjacent_peers().len(), 1);
+
+    let dead = Config::default().dead_interval_ms;
+    h.now = Time::from_millis(dead);
+    h.node.handle_timeout(h.now);
+    let outputs = h.drain();
+    assert!(
+        outputs.contains(&Output::Close {
+            link: LinkId::from_raw(1)
+        }),
+        "no Close in {outputs:?}"
+    );
+    assert!(h.node.adjacent_peers().is_empty());
+    h.node.receive(h.now, LinkId::from_raw(1), &[]);
+    assert!(h.drain().is_empty(), "closed link still active");
+}
+
+#[test]
+fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
+    let mut h = Harness::new(2).unwrap();
+    let peer = h.id(1).unwrap();
+    h.node.link_up(h.now, LinkId::from_raw(4), peer);
+    h.drain();
+    h.now = Time::from_millis(Config::default().dead_interval_ms);
+    h.node.handle_timeout(h.now);
+    assert!(h.drain().contains(&Output::Close {
+        link: LinkId::from_raw(4)
+    }));
+}

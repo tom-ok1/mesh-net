@@ -2,6 +2,7 @@
 //! deterministic and fast.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
+    muted: Arc<AtomicBool>,
 }
 
 struct MemReceiver {
@@ -33,6 +35,9 @@ impl LinkSender for MemSender {
         }
         if message.len() > MAX_MESSAGE_LEN {
             return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
+        }
+        if self.muted.load(Ordering::SeqCst) {
+            return Ok(());
         }
         self.tx
             .send(message)
@@ -58,6 +63,7 @@ type MemLink = Link<MemSender, MemReceiver>;
 struct Net {
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
+    mutes: BTreeMap<(usize, usize), Vec<Arc<AtomicBool>>>,
 }
 
 struct MemTransport {
@@ -93,6 +99,7 @@ impl Transport for MemTransport {
         let (to_peer, from_me) = mpsc::unbounded_channel();
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
+        let muted = Arc::new(AtomicBool::new(false));
         let mut net = self
             .net
             .lock()
@@ -102,6 +109,7 @@ impl Transport for MemTransport {
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
+                muted: Arc::clone(&muted),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -115,11 +123,13 @@ impl Transport for MemTransport {
             .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
         let pair = (self.me.min(*addr), self.me.max(*addr));
         net.cuts.entry(pair).or_default().push(cut_tx);
+        net.mutes.entry(pair).or_default().push(Arc::clone(&muted));
         Ok(Link {
             peer,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
+                muted,
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -130,6 +140,14 @@ fn cut(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     let mut net = net.lock().map_err(|_| "poisoned")?;
     for tx in net.cuts.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
         tx.send_replace(true);
+    }
+    Ok(())
+}
+
+fn mute(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    for flag in net.mutes.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
+        flag.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -308,4 +326,32 @@ async fn runtime_stops_when_every_handle_is_dropped() {
     drop(handles);
     let result = runtimes.into_iter().next().unwrap().run().await;
     assert!(result.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() {
+    let Mesh {
+        runtimes,
+        handles,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
+    let peer = ids[1];
+    let driver = async {
+        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
+        mute(&net, 0, 1).unwrap();
+        assert!(advance_until(&handles[0], 2_000, |s| !s.adjacent.contains(&peer)).await);
+        assert!(
+            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)).await,
+            "silent link was never replaced"
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
 }

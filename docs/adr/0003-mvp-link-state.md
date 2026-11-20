@@ -73,7 +73,11 @@ A frame is exactly one link message; the link provides boundaries.
 
 - Adjacency: each link sends Hello periodically, carrying the last `NodeId` heard
   on that link. An adjacency is up when the peer reports having heard us (two-way),
-  and down after the dead interval without a Hello or when the link goes down.
+  and down after the dead interval without a Hello or when the link goes down. A link
+  silent for the dead interval is also forgotten and reported as `Output::Close`, so
+  the runtime tears it down and re-dials: a peer that dies without closing its
+  transport (crash, power loss) is otherwise invisible to the transport for its idle
+  timeout.
 - Origination: a node originates a new LSA (seq + 1) listing its up adjacencies
   whenever that set changes, and refreshes it well before its lifetime runs out.
 - Flooding: an LSA with a higher seq than the stored one replaces it and is sent on

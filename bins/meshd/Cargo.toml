@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 mesh-runtime.workspace = true
 mesh-link-quinn.workspace = true
+mesh-proto.workspace = true
+mesh-identity.workspace = true
+mesh-wire.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util", "sync"] }
 
 [lints]
 workspace = true

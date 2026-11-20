@@ -1,7 +1,20 @@
 # mesh
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Status: Phase 1 (protocol running in deterministic simulation; no sockets yet). See docs/adr/0003.
+Status: Phase 2 (meshd runs the protocol over authenticated QUIC links). See docs/adr/0002 and 0003.
+
+## Try it
+
+Three nodes on localhost, A - B - C, where A reaches C only through B:
+
+    cargo build -p meshd
+    for n in a b c; do head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > $n.seed; done
+    T=$(for n in a b c; do target/debug/meshd id $n.seed; done | paste -sd,)
+    target/debug/meshd run --seed-file c.seed --listen 127.0.0.1:7103 --trust $T &
+    target/debug/meshd run --seed-file b.seed --listen 127.0.0.1:7102 --dial 127.0.0.1:7103 --trust $T &
+    target/debug/meshd run --seed-file a.seed --listen 127.0.0.1:7101 --dial 127.0.0.1:7102 --trust $T
+
+Then type `status` or `send <id-of-c> hello` into A; C prints `deliver <id-of-a> hello`.
 
 ## Setup
 

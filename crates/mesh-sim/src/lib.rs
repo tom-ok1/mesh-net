@@ -54,6 +54,7 @@ struct SimLink {
     latency_ms: u64,
     up: bool,
     silent: bool,
+    redial_when_heard: bool,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
 }
@@ -191,6 +192,7 @@ impl Sim {
                 latency_ms,
                 up: false,
                 silent: false,
+                redial_when_heard: false,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
             },
@@ -227,10 +229,14 @@ impl Sim {
         }
     }
 
-    /// Undoes [`Sim::silence`].
+    /// Undoes [`Sim::silence`]. A link a node closed while it was silent is re-dialed.
     pub fn unsilence(&mut self, link: LinkId) {
-        if let Some(l) = self.links.get_mut(&link) {
+        let redial = self.links.get_mut(&link).is_some_and(|l| {
             l.silent = false;
+            std::mem::take(&mut l.redial_when_heard)
+        });
+        if redial {
+            self.set_up(link);
         }
     }
 
@@ -503,6 +509,19 @@ impl Sim {
         }
     }
 
+    fn close_by_node(&mut self, link: LinkId) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        let redial_now = l.up && !l.silent;
+        let was_up = l.up;
+        l.redial_when_heard = l.silent;
+        self.disconnect(link);
+        if was_up && redial_now {
+            self.set_up(link);
+        }
+    }
+
     fn deliver_next(&mut self) {
         let Some((_, frame)) = self.in_flight.pop_first() else {
             return;
@@ -531,6 +550,7 @@ impl Sim {
         while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
             match output {
                 Output::Transmit { link, bytes } => self.enqueue(i, link, bytes),
+                Output::Close { link } => self.close_by_node(link),
                 Output::Deliver { src, payload } => {
                     if let Some(log) = self.delivered.get_mut(i) {
                         log.push((src, payload.into_bytes()));

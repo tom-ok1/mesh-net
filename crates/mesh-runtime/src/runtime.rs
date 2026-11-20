@@ -347,6 +347,7 @@ impl<T: Transport> Runtime<T> {
                         stuck.push(link);
                     }
                 }
+                Output::Close { link } => stuck.push(link),
                 Output::Deliver { src, payload } => {
                     drop(self.deliveries.try_send(Delivery {
                         src,

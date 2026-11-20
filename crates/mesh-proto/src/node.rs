@@ -42,6 +42,12 @@ pub enum Output {
         /// One encoded frame.
         bytes: Vec<u8>,
     },
+    /// Close `link`: nothing was heard on it for the dead interval. The node has
+    /// already forgotten it; the caller should tear it down and may re-dial.
+    Close {
+        /// The link to close.
+        link: LinkId,
+    },
     /// A payload addressed to this node arrived.
     Deliver {
         /// The node that originated it (not authenticated in the MVP).
@@ -213,11 +219,15 @@ impl Node {
     pub fn handle_timeout(&mut self, now: Time) {
         let before = self.adjacent_peers();
         let dead_ms = self.config.dead_interval_ms;
-        for link in self.links.values_mut() {
-            if link.heard && now.millis_since(link.last_heard) >= dead_ms {
-                link.heard = false;
-                link.two_way = false;
-            }
+        let dead: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, link)| now.millis_since(link.last_heard) >= dead_ms)
+            .map(|(id, _)| *id)
+            .collect();
+        for link in dead {
+            self.links.remove(&link);
+            self.outputs.push_back(Output::Close { link });
         }
         self.after_adjacency_change(now, &before);
 
@@ -250,7 +260,6 @@ impl Node {
         let dead = self
             .links
             .values()
-            .filter(|link| link.heard)
             .map(|link| link.last_heard.plus_millis(dead_ms));
         let expiry = self
             .lsdb
