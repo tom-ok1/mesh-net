@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Same gate for humans, Claude Code and Codex. Install with `cargo xtask install-git-hooks`.
+set -euo pipefail
+exec cargo xtask check

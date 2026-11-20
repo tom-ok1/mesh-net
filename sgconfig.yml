@@ -1,0 +1,4 @@
+ruleDirs:
+  - harness/ast-grep/rules
+testConfigs:
+  - testDir: harness/ast-grep/rule-tests

@@ -1,0 +1,8 @@
+id: no-block-comments
+valid:
+  - "/** Block doc comment. */\nfn f() {}"
+  - "/*! Inner block doc. */"
+invalid:
+  - "/* explain the hack */\nfn f() {}"
+  - "fn f(/* unused */ x: u8) {}"
+  - "/**/\nfn f() {}"

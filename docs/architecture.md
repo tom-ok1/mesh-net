@@ -1,0 +1,47 @@
+# Architecture
+
+Status: boundaries only. Protocol design and MVP scope are decided separately
+(see docs/adr/). Crate names and boundaries are enforced by `harness/arch.toml`.
+
+## Crates
+
+| Crate | Role | May depend on (workspace) |
+|-------|------|---------------------------|
+| mesh-wire | Frame encoding/decoding. Pure. | — |
+| mesh-identity | Node keys, signed peer assertions. Pure. | mesh-wire |
+| mesh-proto | Protocol state machines. Sans-IO. | mesh-wire, mesh-identity |
+| mesh-link | Link contract (traits/types) every transport implements | — |
+| mesh-link-quinn | QUIC implementation of mesh-link | mesh-link, mesh-wire, mesh-identity |
+| mesh-runtime | Drives mesh-proto over any mesh-link | mesh-proto, mesh-link, mesh-wire, mesh-identity |
+| mesh-sim | Deterministic simulator driving mesh-proto directly | mesh-proto, mesh-wire, mesh-identity |
+| meshd | Composition root; picks concrete link(s) | all product crates |
+
+```
+mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← meshd
+                                 ↑            ↑           ↑
+                              mesh-sim    mesh-link ← mesh-link-quinn
+```
+
+## <a id="sans-io"></a>Sans-IO
+
+mesh-proto contains state machines only. Everything nondeterministic enters as an input
+and leaves as an output:
+
+- inputs: received frames, link up/down events, timer expiries, the current time, random values
+- outputs: frames to send, timers to arm, payloads to deliver, links to open/close
+
+This is what makes deterministic simulation (mesh-sim) and model checking possible.
+Enforced by R-001..R-005 (lints) and R-011 (arch-check).
+
+## <a id="links"></a>Links are swappable
+
+A *link* is a point-to-point connection between two neighbouring nodes. QUIC (quinn)
+is the first implementation; others (raw UDP, radio, serial, in-memory) must be addable
+without touching mesh-proto or mesh-runtime.
+
+- mesh-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
+- mesh-runtime is generic over the contract and may not depend on any concrete link (R-012).
+- Only meshd (the composition root) names a concrete link.
+- mesh-sim does not use links at all; it models the network below mesh-proto (R-013).
+
+The shape of the contract itself is an open design question (see docs/adr/0002).

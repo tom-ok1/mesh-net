@@ -1,0 +1,17 @@
+id: no-line-comments
+language: rust
+severity: error
+message: "R-020: line comments are banned. Express intent with names, types and tests."
+note: |
+  Public API explanations go in `///` doc comments, ideally with a doctest.
+  Lint exceptions are justified only inside `#[expect(lint, reason = "...")]`.
+  Design rationale goes in docs/adr/. See docs/rules.md#r-020.
+rule:
+  kind: line_comment
+  regex: '^//([^/!]|$|//)'
+files:
+  - crates/**/*.rs
+  - bins/**/*.rs
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"

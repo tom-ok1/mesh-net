@@ -1,0 +1,10 @@
+id: no-line-comments
+valid:
+  - "/// Public API docs are allowed.\nfn documented() {}"
+  - "//! Crate docs are allowed."
+  - "fn f() { let url = \"http://example.com\"; }"
+invalid:
+  - "fn f() {\n    // quick fix: retry because the peer is flaky\n    g();\n}"
+  - "//\nfn f() {}"
+  - "//// four slashes is a plain comment\nfn f() {}"
+  - "fn f() { g(); // trailing justification\n}"

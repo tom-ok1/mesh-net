@@ -1,0 +1,67 @@
+# Every rule enforced by rustc/clippy must have a case here.
+# lint-selftest fails if a case produces no matching diagnostic.
+
+[[case]]
+rule = "R-001"
+file = "src/no_wall_clock.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-001"]
+min_count = 2
+
+[[case]]
+rule = "R-002"
+file = "src/no_sleep.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-002"]
+min_count = 2
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003"]
+min_count = 2
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004"]
+min_count = 1
+
+[[case]]
+rule = "R-005"
+file = "src/no_hash_collections.rs"
+lint = "clippy::disallowed_types"
+message_contains = ["R-005"]
+min_count = 1
+
+[[case]]
+rule = "R-006"
+file = "src/no_allow_attribute.rs"
+lint = "clippy::allow_attributes"
+min_count = 1
+
+[[case]]
+rule = "R-006"
+file = "src/no_expect_without_reason.rs"
+lint = "clippy::allow_attributes_without_reason"
+min_count = 1
+
+[[case]]
+rule = "R-007"
+file = "src/no_panicking_unwrap.rs"
+lint = "clippy::unwrap_used"
+min_count = 1
+
+[[case]]
+rule = "R-007"
+file = "src/no_panicking_unwrap.rs"
+lint = "clippy::indexing_slicing"
+min_count = 1
+
+[[case]]
+rule = "R-008"
+file = "src/no_panicking_unwrap.rs"
+lint = "clippy::as_conversions"
+min_count = 1

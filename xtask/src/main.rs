@@ -1,0 +1,92 @@
+//! Single entry point for every gate. The same commands run locally, in agent
+//! hooks, in the git pre-push hook and in CI.
+
+mod arch;
+mod hooks;
+mod ratchet;
+mod run;
+mod selftest;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+cargo xtask <command>
+
+Gates:
+  check            fast gate: fmt, ast-grep, arch-check, ratchet, clippy, tests, doctests
+  ci               check + lint-selftest + ast-grep rule tests + cargo-deny
+
+Individual steps:
+  fmt              format the workspace
+  arch-check       enforce crate dependency rules from harness/arch.toml
+  ratchet          enforce lint-exception budget from harness/expect-baseline.toml
+  lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
+  comments         ast-grep scan (R-020)
+
+Plumbing:
+  hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
+  hook stop        Claude Code Stop hook (reads hook JSON on stdin)
+  install-git-hooks  point git at .githooks/
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let root = workspace_root();
+    let result = match args.as_slice() {
+        ["check"] => run::check(&root),
+        ["ci"] => run::ci(&root),
+        ["fmt"] => run::fmt(&root),
+        ["arch-check"] => arch::run(&root),
+        ["ratchet"] => ratchet::run(&root),
+        ["lint-selftest"] => selftest::run(&root),
+        ["comments"] => run::comments(&root, &[]),
+        ["hook", "post-edit"] => hooks::post_edit(&root),
+        ["hook", "stop"] => hooks::stop(&root),
+        ["install-git-hooks"] => run::install_git_hooks(&root),
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(64);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("\n{failure}");
+            failure.exit_code()
+        }
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map_or(manifest_dir.clone(), std::path::Path::to_path_buf)
+}
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Gate(String),
+    Blocking(String),
+}
+
+impl Failure {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Failure::Gate(_) => ExitCode::FAILURE,
+            Failure::Blocking(_) => ExitCode::from(2),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Gate(msg) | Failure::Blocking(msg) => f.write_str(msg),
+        }
+    }
+}
+
+pub(crate) type Outcome = Result<(), Failure>;

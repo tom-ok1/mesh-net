@@ -1,0 +1,42 @@
+# Rules
+
+Every rule names what enforces it. A rule whose enforcer is "prose" is debt:
+the second time it is broken, move it up a level with `/correct`.
+Delete a rule once its mistake can no longer happen.
+
+Enforcement levels, strongest first: architecture/types → lint/CI → tests → verification → prose.
+
+| ID | Rule | Enforced by | Proven by |
+|----|------|-------------|-----------|
+| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now` | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
+| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them | clippy `disallowed_methods` | canary `no_sleep.rs` |
+| <a id="r-003"></a>R-003 | Tasks and threads are spawned only through the runtime supervisor | clippy `disallowed_methods` | canary `no_raw_spawn.rs` |
+| <a id="r-004"></a>R-004 | Randomness comes from an injected, seedable RNG | clippy `disallowed_methods` | canary `no_os_rng.rs` |
+| <a id="r-005"></a>R-005 | Deterministic iteration order: no `HashMap`/`HashSet` with RandomState | clippy `disallowed_types` | canary `no_hash_collections.rs` |
+| <a id="r-006"></a>R-006 | Lints are silenced only with `#[expect(lint, reason = "...")]`, within a per-file budget | clippy `allow_attributes`, `allow_attributes_without_reason`; `xtask ratchet` | canary `no_allow_attribute.rs`, `no_expect_without_reason.rs`; xtask unit tests |
+| <a id="r-007"></a>R-007 | No panics on input: no `unwrap`/`expect`/`panic!`/indexing in non-test code | clippy restriction lints (Cargo.toml) | canary `no_panicking_unwrap.rs` |
+| <a id="r-008"></a>R-008 | No silent `as` casts | clippy `as_conversions` | canary `no_panicking_unwrap.rs` |
+| <a id="r-010"></a>R-010 | mesh-wire and mesh-identity are pure (no I/O, no async runtime) | `xtask arch-check` (harness/arch.toml) | xtask arch unit tests |
+| <a id="r-011"></a>R-011 | mesh-proto is sans-IO | `xtask arch-check` | xtask arch unit tests |
+| <a id="r-012"></a>R-012 | Links are swappable: only the composition root (meshd) depends on a concrete link | `xtask arch-check` | xtask arch unit test `concrete_link_leaking_into_runtime_is_rejected` |
+| <a id="r-013"></a>R-013 | mesh-sim is deterministic: no runtime, sockets or OS randomness | `xtask arch-check` | xtask arch unit tests |
+| <a id="r-014"></a>R-014 | Every workspace crate declares its allowed dependencies | `xtask arch-check` | xtask arch unit test `every_member_must_be_declared...` |
+| <a id="r-015"></a>R-015 | Supply chain: known licenses, crates.io only, no OpenSSL, no yanked/advisory crates | cargo-deny (deny.toml) | — |
+| <a id="r-020"></a>R-020 | No `//` or `/* */` comments in product code; `///` docs (with doctests) for public API only | ast-grep (harness/ast-grep/rules) | ast-grep rule tests |
+| <a id="r-021"></a>R-021 | `unsafe` is forbidden | rustc `unsafe_code = "forbid"` | — |
+| R-100 | Prefer making mistakes impossible over runtime checks | prose (AGENTS.md) | — |
+| R-101 | Never weaken a check to get green | prose + CODEOWNERS on harness files | — |
+
+## Why R-020 bans comments
+
+Comments go stale, cannot be enforced, and give agents a place to justify shortcuts
+("quick fix because..."). Intent belongs in names and types; behaviour in tests;
+rationale in docs/adr/. `///` survives because doctests execute.
+
+## Adding or changing a rule
+
+1. Enforce it at the highest level that works (see `/correct`).
+2. Add a deliberate violation to `harness/canary` (clippy rules) or a rule test in
+   `harness/ast-grep/rule-tests` (ast-grep rules) or a unit test in xtask (arch rules).
+3. Make the error message name the rule ID and the fix.
+4. Add the row above.

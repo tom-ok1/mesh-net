@@ -1,0 +1,6 @@
+# Budget of `#[expect(lint, reason = "...")]` lint exceptions per file (R-006).
+# `cargo xtask ratchet` fails if a file exceeds its budget, and also if a file
+# drops below it (so the budget is lowered and can never silently grow back).
+# Raising a budget is a human decision (CODEOWNERS).
+
+[files]
