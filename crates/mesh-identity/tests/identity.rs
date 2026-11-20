@@ -1,0 +1,166 @@
+use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
+use mesh_wire::{Frame, Lsa, NeighborList, NodeId};
+use proptest::prelude::*;
+
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn hex32(s: &str) -> TestResult<[u8; 32]> {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        let pair = s.get(2 * i..2 * i + 2).ok_or("hex too short")?;
+        *b = u8::from_str_radix(pair, 16)?;
+    }
+    Ok(out)
+}
+
+fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, TrustedKeys, Lsa)> {
+    let key = NodeKey::from_seed([seed; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let lsa = key
+        .sign_lsa(seq, NeighborList::new(neighbors.iter().copied())?, 30_000)
+        .into_lsa();
+    Ok((key, trusted, lsa))
+}
+
+#[test]
+fn node_id_matches_rfc8032_test_vector_1() {
+    let key = NodeKey::from_seed(
+        hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap(),
+    );
+    assert_eq!(
+        key.node_id(),
+        NodeId::from_bytes(
+            hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+        )
+    );
+}
+
+#[test]
+fn signed_lsa_verifies_after_a_wire_round_trip() {
+    let neighbor = NodeKey::from_seed([2; 32]).node_id();
+    let (key, trusted, lsa) = signed(1, 7, &[neighbor]).unwrap();
+    let Frame::Lsa(received) = Frame::decode(&Frame::Lsa(lsa).encode()).unwrap() else {
+        unreachable!()
+    };
+    let verified = trusted.verify(received).unwrap();
+    assert_eq!(verified.body().origin, key.node_id());
+    assert_eq!(verified.body().seq, 7);
+    assert!(verified.body().neighbors.contains(&neighbor));
+}
+
+#[test]
+fn changing_the_lifetime_keeps_the_signature_valid() {
+    let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
+    lsa.lifetime_ms = 1;
+    assert!(trusted.verify(lsa).is_ok());
+}
+
+#[test]
+fn changed_seq_is_rejected() {
+    let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
+    lsa.body.seq = 2;
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
+fn changed_neighbors_are_rejected() {
+    let extra = NodeKey::from_seed([3; 32]).node_id();
+    let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
+    lsa.body.neighbors = NeighborList::new([extra]).unwrap();
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
+fn lsa_claiming_another_trusted_origin_is_rejected() {
+    let mallory = NodeKey::from_seed([9; 32]);
+    let (alice, _, _) = signed(1, 1, &[]).unwrap();
+    let trusted = TrustedKeys::new([alice.node_id(), mallory.node_id()]).unwrap();
+    let mut forged = mallory
+        .sign_lsa(1, NeighborList::default(), 1_000)
+        .into_lsa();
+    forged.body.origin = alice.node_id();
+    let err = trusted.verify(forged).unwrap_err();
+    assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
+    assert_eq!(err.origin(), alice.node_id());
+}
+
+#[test]
+fn untrusted_origin_is_rejected_even_with_a_valid_signature() {
+    let (_, _, lsa) = signed(1, 1, &[]).unwrap();
+    let other = TrustedKeys::new([NodeKey::from_seed([2; 32]).node_id()]).unwrap();
+    assert_eq!(
+        other.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::UntrustedOrigin
+    );
+}
+
+#[test]
+fn malleated_signature_is_rejected() {
+    let group_order_le: [u8; 32] =
+        hex32("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010").unwrap();
+    let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
+    let mut sig = *lsa.signature.as_bytes();
+    let mut carry = 0u16;
+    for (s, l) in sig[32..].iter_mut().zip(group_order_le) {
+        let sum = u16::from(*s) + u16::from(l) + carry;
+        *s = u8::try_from(sum & 0xff).unwrap();
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+    lsa.signature = mesh_wire::Signature::from_bytes(sig);
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
+fn weak_and_invalid_keys_cannot_be_trusted() {
+    let identity_point = {
+        let mut b = [0u8; 32];
+        b[0] = 1;
+        NodeId::from_bytes(b)
+    };
+    assert!(TrustedKeys::new([identity_point]).is_err());
+    let not_on_curve = NodeId::from_bytes(
+        hex32("0200000000000000000000000000000000000000000000000000000000000000").unwrap(),
+    );
+    assert!(TrustedKeys::new([not_on_curve]).is_err());
+}
+
+#[test]
+fn debug_output_does_not_contain_the_secret() {
+    let seed = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+    let printed = format!("{:?}", NodeKey::from_seed(seed));
+    assert!(!printed.contains("9d61b1"));
+    assert!(printed.contains("d75a98"));
+}
+
+proptest! {
+    #[test]
+    fn any_bit_flip_in_signed_bytes_or_signature_is_rejected(
+        seq in any::<u64>(),
+        bit in 0usize..(8 * (32 + 8 + 64)),
+    ) {
+        let (_, trusted, mut lsa) = signed(1, seq, &[]).unwrap();
+        let (field, index) = (bit / 8, bit % 8);
+        if field < 32 {
+            let mut origin = *lsa.body.origin.as_bytes();
+            origin[field] ^= 1 << index;
+            lsa.body.origin = NodeId::from_bytes(origin);
+        } else if field < 40 {
+            lsa.body.seq ^= 1 << (8 * (field - 32) + index);
+        } else {
+            let mut sig = *lsa.signature.as_bytes();
+            sig[field - 40] ^= 1 << index;
+            lsa.signature = mesh_wire::Signature::from_bytes(sig);
+        }
+        prop_assert!(trusted.verify(lsa).is_err());
+    }
+}

@@ -23,6 +23,7 @@ mesh-proto = { path = "crates/mesh-proto" }
 mesh-runtime = { path = "crates/mesh-runtime" }
 mesh-sim = { path = "crates/mesh-sim" }
 proptest = "1"
+ed25519-dalek = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

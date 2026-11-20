@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 mesh-wire.workspace = true
+ed25519-dalek.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

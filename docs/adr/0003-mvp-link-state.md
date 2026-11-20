@@ -94,6 +94,11 @@ A frame is exactly one link message; the link provides boundaries.
   needs summaries, rate limits or areas and a new ADR.
 - Data frames are not signed: a relay can forge `src`. Accepted for the MVP because
   links are mutually authenticated in Phase 2; end-to-end authenticity is future work.
+- `lifetime_ms` is outside the LSA signature, so a malicious trusted relay can
+  shorten or extend a copy's lifetime. It cannot alter topology (origin, seq,
+  neighbors are signed), and outsiders cannot reach the field once links run over
+  TLS. Accepted for the MVP; the worst case is premature expiry or a stale LSA
+  lingering until the origin's next refresh replaces it.
 - Binding the link's TLS identity to `NodeId` (ADR 0002, open) is decided in Phase 2.
   Until then mesh-proto trusts the `sender` in Hello as reported by the link.
 
