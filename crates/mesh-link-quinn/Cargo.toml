@@ -12,10 +12,13 @@ mesh-identity.workspace = true
 mesh-wire.workspace = true
 quinn.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "macros"] }
+futures-util.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net"] }
+quinn.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true

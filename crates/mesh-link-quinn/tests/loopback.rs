@@ -8,6 +8,8 @@ use mesh_link_quinn::QuinnTransport;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn key(seed: u8) -> PeerKey {
     PeerKey::from_bytes(*NodeKey::from_seed([seed; 32]).node_id().as_bytes())
 }
@@ -50,8 +52,14 @@ async fn server_refuses_an_untrusted_dialer() {
     let stranger = transport(9, &[1, 9]).unwrap();
     let b = transport(1, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
-    let (_dialed, accepted) = tokio::join!(stranger.connect(&b_addr), b.accept());
-    assert!(accepted.is_err(), "server accepted an untrusted dialer");
+    let (_dialed, accepted) = tokio::join!(
+        stranger.connect(&b_addr),
+        tokio::time::timeout(PATIENCE, b.accept())
+    );
+    assert!(
+        !matches!(accepted, Ok(Ok(_))),
+        "server accepted an untrusted dialer"
+    );
 }
 
 #[tokio::test]
@@ -59,7 +67,10 @@ async fn dialer_refuses_an_untrusted_server() {
     let a = transport(1, &[1, 2]).unwrap();
     let stranger = transport(9, &[1, 9]).unwrap();
     let addr = stranger.local_addr().unwrap();
-    let (dialed, _accepted) = tokio::join!(a.connect(&addr), stranger.accept());
+    let (dialed, _accepted) = tokio::join!(
+        a.connect(&addr),
+        tokio::time::timeout(PATIENCE, stranger.accept())
+    );
     assert!(dialed.is_err(), "dialer accepted an untrusted server");
 }
 

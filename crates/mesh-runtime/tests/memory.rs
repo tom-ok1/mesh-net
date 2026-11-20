@@ -21,6 +21,7 @@ struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
     muted: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
 }
 
 struct MemReceiver {
@@ -38,6 +39,9 @@ impl LinkSender for MemSender {
         }
         if self.muted.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         self.tx
             .send(message)
@@ -64,6 +68,7 @@ struct Net {
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
     mutes: BTreeMap<(usize, usize), Vec<Arc<AtomicBool>>>,
+    stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
 }
 
 struct MemTransport {
@@ -100,6 +105,7 @@ impl Transport for MemTransport {
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
         let muted = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicBool::new(false));
         let mut net = self
             .net
             .lock()
@@ -110,6 +116,7 @@ impl Transport for MemTransport {
                 tx: to_me,
                 cut: cut.clone(),
                 muted: Arc::clone(&muted),
+                stalled: Arc::new(AtomicBool::new(false)),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -124,12 +131,17 @@ impl Transport for MemTransport {
         let pair = (self.me.min(*addr), self.me.max(*addr));
         net.cuts.entry(pair).or_default().push(cut_tx);
         net.mutes.entry(pair).or_default().push(Arc::clone(&muted));
+        net.stalls
+            .entry(self.me)
+            .or_default()
+            .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
                 muted,
+                stalled,
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -152,6 +164,14 @@ fn mute(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     Ok(())
 }
 
+fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    for flag in net.stalls.remove(&dialer).unwrap_or_default() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 struct Mesh {
     runtimes: Vec<Runtime<MemTransport>>,
     handles: Vec<MeshHandle>,
@@ -161,6 +181,10 @@ struct Mesh {
 }
 
 fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
+    mesh_with(n, dials, RuntimeConfig::default().writer_queue)
+}
+
+fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
         .collect();
@@ -214,7 +238,7 @@ fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
             .collect();
         let runtime_config = RuntimeConfig {
             redial_after_ms: 200,
-            ..RuntimeConfig::default()
+            writer_queue,
         };
         let (runtime, handle, deliveries) = Runtime::new(node, transport, dial, runtime_config);
         out.runtimes.push(runtime);
@@ -347,6 +371,37 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() {
         assert!(
             advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)).await,
             "silent link was never replaced"
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn link_whose_writer_queue_overflows_is_dropped() {
+    let Mesh {
+        runtimes,
+        handles,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
+    let peer = ids[1];
+    let driver = async {
+        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
+        stall_dialed_links_of(&net, 0).unwrap();
+        for _ in 0..8 {
+            drop(handles[0].send(peer, b"x".to_vec()).await);
+        }
+        let status = handles[0].status().await.unwrap();
+        assert!(
+            !status.adjacent.contains(&peer),
+            "link with a full writer queue was kept"
         );
     };
     tokio::select! {

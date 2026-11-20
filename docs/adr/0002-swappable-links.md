@@ -53,6 +53,11 @@ stream multiplexing, unreliable datagrams and connection migration. Target envir
 
 - A slow peer only fills its own writer queue; it cannot stall the protocol task.
   The queue is bounded and a full queue ends the link, as ADR 0003 has no flow control.
+- Inbound handshakes must not serialize: one host that sends a single packet and goes
+  quiet must not delay other peers. mesh-link-quinn runs up to 64 handshakes
+  concurrently inside `accept` and bounds each by quinn's 10 s idle timeout. A flood
+  of 64 stalled handshakes still delays new inbound links by up to 10 s; outbound
+  dials are unaffected.
 - Every link type must authenticate its peer before reporting it, so a transport
   without built-in authentication (raw UDP, serial) needs its own handshake.
 

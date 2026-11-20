@@ -206,6 +206,7 @@ impl Sim {
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
+        l.redial_when_heard = false;
         if !l.up {
             return;
         }
@@ -515,8 +516,11 @@ impl Sim {
         };
         let redial_now = l.up && !l.silent;
         let was_up = l.up;
-        l.redial_when_heard = l.silent;
+        let silent = l.silent;
         self.disconnect(link);
+        if let Some(l) = self.links.get_mut(&link) {
+            l.redial_when_heard = was_up && silent;
+        }
         if was_up && redial_now {
             self.set_up(link);
         }

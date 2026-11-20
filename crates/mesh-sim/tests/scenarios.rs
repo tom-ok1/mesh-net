@@ -382,3 +382,38 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn link_disconnected_while_silent_stays_down_after_unsilence() {
+    let mut sim = Sim::new(0, 2, FAST).unwrap();
+    let link = sim.connect(0, 1);
+    sim.run_for(1_000).unwrap();
+    sim.silence(link);
+    sim.run_for(1_000).unwrap();
+    sim.disconnect(link);
+    sim.unsilence(link);
+    sim.run_for(1_000).unwrap();
+    let peer = sim.id(1).unwrap();
+    assert!(
+        !sim.node(0).unwrap().adjacent_peers().contains(&peer),
+        "a disconnected link came back up on unsilence"
+    );
+}
+
+#[test]
+fn link_closed_while_silent_is_redialed_after_unsilence() {
+    let mut sim = Sim::new(0, 2, FAST).unwrap();
+    let link = sim.connect(0, 1);
+    sim.run_for(1_000).unwrap();
+    sim.silence(link);
+    sim.run_for(1_000).unwrap();
+    assert!(sim.node(0).unwrap().adjacent_peers().is_empty());
+    sim.unsilence(link);
+    sim.run_for(1_000).unwrap();
+    assert!(
+        sim.node(0)
+            .unwrap()
+            .adjacent_peers()
+            .contains(&sim.id(1).unwrap())
+    );
+}

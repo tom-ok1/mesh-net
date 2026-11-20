@@ -397,6 +397,7 @@ version = "0.0.0"
 name = "mesh-link-quinn"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "mesh-identity",
  "mesh-link",
  "mesh-wire",

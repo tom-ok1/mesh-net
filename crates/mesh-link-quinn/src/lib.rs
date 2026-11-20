@@ -8,8 +8,14 @@
 mod tls;
 
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_link::{
@@ -21,6 +27,11 @@ use rustls::pki_types::CertificateDer;
 
 const SERVER_NAME: &str = "mesh";
 const STREAM_PREAMBLE: u8 = 0x6d;
+const MAX_PENDING_HANDSHAKES: usize = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
+type QuinnLink = Link<QuinnSender, QuinnReceiver>;
 
 /// Why a [`QuinnTransport`] could not be set up.
 #[derive(Debug)]
@@ -45,15 +56,20 @@ impl fmt::Display for SetupError {
 impl std::error::Error for SetupError {}
 
 /// A UDP endpoint that accepts and dials authenticated QUIC links.
+///
+/// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
+/// so a peer that stalls its handshake cannot hold up others; quinn's idle timeout
+/// (10 s) bounds how long a stalled one is kept.
 pub struct QuinnTransport {
     endpoint: Endpoint,
+    pending: tokio::sync::Mutex<FuturesUnordered<Handshake>>,
 }
 
 impl fmt::Debug for QuinnTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuinnTransport")
             .field("local_addr", &self.endpoint.local_addr().ok())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -79,15 +95,23 @@ impl QuinnTransport {
         let server = tls::server_config(&provider, Arc::clone(&key), Arc::clone(&verifier))
             .map_err(SetupError::new)?;
         let client = tls::client_config(&provider, key, verifier).map_err(SetupError::new)?;
-        let server = quinn::ServerConfig::with_crypto(Arc::new(
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
+        let transport_config = Arc::new(transport_config);
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server).map_err(SetupError::new)?,
         ));
-        let client = quinn::ClientConfig::new(Arc::new(
+        server.transport_config(Arc::clone(&transport_config));
+        let mut client = quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(client).map_err(SetupError::new)?,
         ));
+        client.transport_config(transport_config);
         let mut endpoint = Endpoint::server(server, addr).map_err(SetupError::new)?;
         endpoint.set_default_client_config(client);
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
+        })
     }
 
     /// The address the endpoint is bound to.
@@ -127,23 +151,21 @@ impl Transport for QuinnTransport {
     type Sender = QuinnSender;
     type Receiver = QuinnReceiver;
 
-    async fn accept(&self) -> Result<Link<QuinnSender, QuinnReceiver>, LinkError> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or_else(|| LinkError::new(LinkErrorKind::Closed))?;
-        let connection = incoming.await.map_err(transport_error)?;
-        let peer = authenticated_peer(&connection)?;
-        let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
-        let mut preamble = [0u8; 1];
-        recv.read_exact(&mut preamble)
-            .await
-            .map_err(transport_error)?;
-        if preamble != [STREAM_PREAMBLE] {
-            return Err(LinkError::new(LinkErrorKind::Transport));
+    async fn accept(&self) -> Result<QuinnLink, LinkError> {
+        let mut pending = self.pending.lock().await;
+        loop {
+            tokio::select! {
+                incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let incoming = incoming.ok_or_else(|| LinkError::new(LinkErrorKind::Closed))?;
+                    pending.push(Box::pin(inbound_handshake(incoming)));
+                }
+                Some(finished) = pending.next(), if !pending.is_empty() => {
+                    if let Ok(link) = finished {
+                        return Ok(link);
+                    }
+                }
+            }
         }
-        Ok(link(peer, connection, send, recv))
     }
 
     async fn connect(
@@ -163,6 +185,20 @@ impl Transport for QuinnTransport {
             .map_err(transport_error)?;
         Ok(link(peer, connection, send, recv))
     }
+}
+
+async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkError> {
+    let connection = incoming.await.map_err(transport_error)?;
+    let peer = authenticated_peer(&connection)?;
+    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let mut preamble = [0u8; 1];
+    recv.read_exact(&mut preamble)
+        .await
+        .map_err(transport_error)?;
+    if preamble != [STREAM_PREAMBLE] {
+        return Err(LinkError::new(LinkErrorKind::Transport));
+    }
+    Ok(link(peer, connection, send, recv))
 }
 
 fn link(
