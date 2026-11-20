@@ -16,9 +16,9 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-link
 
 [crate.mesh-identity]
 rule = "R-010"
-why = "mesh-identity is pure: keys and signatures only, no I/O or async runtime."
+why = "mesh-identity is pure: keys and signatures only, no I/O, async runtime or OS randomness (seeds are inputs)."
 workspace-deps = ["mesh-wire"]
-forbid-transitive = ["tokio", "mio", "socket2", "quinn"]
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 
 [crate.mesh-proto]
 rule = "R-011"
