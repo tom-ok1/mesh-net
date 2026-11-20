@@ -164,3 +164,64 @@ proptest! {
         prop_assert!(trusted.verify(lsa).is_err());
     }
 }
+
+#[test]
+fn every_key_in_a_multi_key_trust_list_verifies() {
+    let keys: Vec<NodeKey> = (1..=3).map(|s| NodeKey::from_seed([s; 32])).collect();
+    let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id)).unwrap();
+    assert_eq!(trusted.ids().count(), 3);
+    for key in &keys {
+        let lsa = key.sign_lsa(1, NeighborList::default(), 1_000).into_lsa();
+        assert!(trusted.verify(lsa).is_ok(), "{:?} rejected", key.node_id());
+    }
+}
+
+#[test]
+fn signature_with_small_order_r_is_rejected() {
+    use curve25519_dalek::scalar::{Scalar, clamp_integer};
+    use sha2::{Digest, Sha512};
+
+    let seed = [1u8; 32];
+    let key = NodeKey::from_seed(seed);
+    let trusted = TrustedKeys::new([key.node_id()]).unwrap();
+    let mut lsa = key.sign_lsa(5, NeighborList::default(), 1_000).into_lsa();
+
+    let expanded = Sha512::digest(seed);
+    let a = Scalar::from_bytes_mod_order(clamp_integer(expanded[..32].try_into().unwrap()));
+    let mut identity_r = [0u8; 32];
+    identity_r[0] = 1;
+    let mut h = Sha512::new();
+    h.update(identity_r);
+    h.update(key.node_id().as_bytes());
+    h.update(lsa.body.signing_bytes());
+    let k = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
+
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&identity_r);
+    sig[32..].copy_from_slice((k * a).as_bytes());
+    lsa.signature = mesh_wire::Signature::from_bytes(sig);
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
+fn non_canonical_key_encoding_cannot_be_trusted() {
+    let mut p_plus_3 = [0xffu8; 32];
+    p_plus_3[0] = 0xf0;
+    p_plus_3[31] = 0x7f;
+    assert!(TrustedKeys::new([NodeId::from_bytes(p_plus_3)]).is_err());
+}
+
+#[test]
+fn key_with_a_torsion_component_cannot_be_trusted() {
+    use curve25519_dalek::constants::EIGHT_TORSION;
+    use curve25519_dalek::edwards::CompressedEdwardsY;
+
+    let honest = NodeKey::from_seed([1; 32]).node_id();
+    let point = CompressedEdwardsY(*honest.as_bytes()).decompress().unwrap();
+    let mixed = NodeId::from_bytes((point + EIGHT_TORSION[1]).compress().to_bytes());
+    assert!(TrustedKeys::new([honest]).is_ok());
+    assert!(TrustedKeys::new([mixed]).is_err());
+}

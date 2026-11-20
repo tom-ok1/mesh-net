@@ -27,14 +27,16 @@ impl TrustedKeys {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidKeyError`] for the first id that is not a valid Ed25519 public
-    /// key or is a weak (small-order) key, which could validate forged signatures.
+    /// Returns [`InvalidKeyError`] for the first id that is not the canonical encoding
+    /// of a prime-order Ed25519 public key. Weak (small-order) keys could validate
+    /// forged signatures; non-canonical or torsion-carrying encodings would let one key
+    /// appear under several ids.
     pub fn new(ids: impl IntoIterator<Item = NodeId>) -> Result<Self, InvalidKeyError> {
         let mut keys = BTreeMap::new();
         for id in ids {
             let key = VerifyingKey::from_bytes(id.as_bytes())
                 .ok()
-                .filter(|key| !key.is_weak())
+                .filter(|key| is_usable_identity(key, &id))
                 .ok_or_else(|| InvalidKeyError::new(id))?;
             keys.insert(id, key);
         }
@@ -84,6 +86,11 @@ impl TrustedKeys {
             .map_err(|_| VerifyError::new(VerifyErrorKind::BadSignature, origin))?;
         Ok(VerifiedLsa::new(lsa))
     }
+}
+
+fn is_usable_identity(key: &VerifyingKey, id: &NodeId) -> bool {
+    let point = key.to_edwards();
+    !key.is_weak() && point.is_torsion_free() && point.compress().as_bytes() == id.as_bytes()
 }
 
 /// An LSA whose signature is known to be valid: signed locally or checked by

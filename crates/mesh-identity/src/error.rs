@@ -31,7 +31,11 @@ impl InvalidKeyError {
 
 impl fmt::Display for InvalidKeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} is not a valid, non-weak Ed25519 public key", self.id)
+        write!(
+            f,
+            "{} is not a canonical, prime-order Ed25519 public key",
+            self.id
+        )
     }
 }
 

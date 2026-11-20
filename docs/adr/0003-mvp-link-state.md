@@ -38,6 +38,9 @@ multipath, QoS, flooding rate limits, hierarchical areas.
 - A node is identified by its Ed25519 public key; `NodeId` is those 32 bytes.
   A hash would shorten nothing that matters at this scale and would force every
   LSA to carry the key anyway.
+- A trusted `NodeId` must be the canonical encoding of a prime-order point, so
+  each key has exactly one id and small-order keys cannot validate forgeries.
+  LSA signatures are verified strictly (no small-order R, canonical S).
 - Every node is configured with the same set of trusted `NodeId`s. Frames naming
   an untrusted origin or sender are dropped.
 
