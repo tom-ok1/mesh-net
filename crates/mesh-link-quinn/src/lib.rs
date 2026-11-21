@@ -4,8 +4,14 @@
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
 //! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
+//!
+//! [`MulticastBeacon`] announces a transport's address to the L2 segment by UDP
+//! multicast so predefined nodes find each other (docs/adr/0004).
 
+mod beacon;
 mod tls;
+
+pub use beacon::{DEFAULT_GROUP, MulticastBeacon, decode_addr, encode_addr};
 
 use std::fmt;
 use std::future::Future;

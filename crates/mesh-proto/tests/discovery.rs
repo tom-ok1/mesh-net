@@ -480,3 +480,59 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut higher = discovery(high, &[1, 2])?;
+    let t = Time::from_millis(100);
+    higher.handle_timeout(t);
+    drain(&mut higher);
+    assert!(higher.poll_timeout().millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100);
+
+    higher.receive(t, &announcement(low, 1, "low")?);
+    let soon = higher.poll_timeout();
+    assert!(
+        soon.millis_since(t) < CONFIG.startup_interval_ms,
+        "next announcement still {} ms away",
+        soon.millis_since(t)
+    );
+    higher.handle_timeout(soon);
+    let announced = drain(&mut higher)
+        .iter()
+        .any(|o| matches!(o, DiscoveryOutput::Announce { .. }));
+    assert!(announced);
+
+    higher.link_up(soon, key(low).node_id());
+    higher.receive(soon, &announcement(low, 2, "low")?);
+    assert!(
+        higher.poll_timeout().millis_since(soon) >= CONFIG.announce_interval_ms / 2 - 100,
+        "announced early for a peer it is already linked to"
+    );
+    Ok(())
+}
+
+#[test]
+fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut higher = discovery(high, &[1, 2])?;
+    let mut now = Time::from_millis(100);
+    higher.handle_timeout(now);
+    drain(&mut higher);
+    let mut announcements = 0;
+    for seq in 1..=40 {
+        higher.receive(now, &announcement(low, seq, "unreachable")?);
+        now = now.plus_millis(100);
+        higher.handle_timeout(now);
+        announcements += drain(&mut higher)
+            .iter()
+            .filter(|o| matches!(o, DiscoveryOutput::Announce { .. }))
+            .count();
+    }
+    let elapsed_intervals = 4_000 / CONFIG.announce_interval_ms;
+    assert!(
+        announcements <= 2 * usize::try_from(elapsed_intervals)? + 1,
+        "{announcements} announcements in 4 s"
+    );
+    Ok(())
+}

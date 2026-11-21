@@ -44,6 +44,9 @@ without touching mesh-proto or mesh-runtime.
 - mesh-runtime is generic over the contract and may not depend on any concrete link (R-012).
 - Only meshd (the composition root) names a concrete link.
 - mesh-sim does not use links at all; it models the network below mesh-proto (R-013).
+- Finding peers on the segment (ADR 0004) follows the same split: mesh-link defines the
+  `Beacon` contract, mesh-proto's `Discovery` decides whom to dial, mesh-runtime wires
+  them, and the concrete beacon (UDP multicast in mesh-link-quinn) is chosen by meshd.
 
 The contract is decided in docs/adr/0002: a link is one reliable, ordered, message-oriented
 channel to one peer, and exists only once that peer is authenticated and trusted.

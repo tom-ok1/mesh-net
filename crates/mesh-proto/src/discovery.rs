@@ -164,10 +164,12 @@ pub struct Discovery {
     known: BTreeMap<NodeId, Known>,
     links: BTreeMap<NodeId, usize>,
     targets: BTreeMap<NodeId, Target>,
+    partners: BTreeSet<NodeId>,
     in_flight: BTreeSet<NodeId>,
     dialed: BTreeSet<NodeId>,
     retiring: BTreeMap<NodeId, Time>,
     next_announce: Time,
+    early_allowed_at: Time,
     startup_left: u8,
     rng: u64,
     outputs: VecDeque<DiscoveryOutput>,
@@ -202,10 +204,12 @@ impl Discovery {
             known: BTreeMap::new(),
             links: BTreeMap::new(),
             targets: BTreeMap::new(),
+            partners: BTreeSet::new(),
             in_flight: BTreeSet::new(),
             dialed: BTreeSet::new(),
             retiring: BTreeMap::new(),
             next_announce: now,
+            early_allowed_at: now,
             startup_left: config.startup_announces,
             rng: rng_seed,
             outputs: VecDeque::new(),
@@ -215,6 +219,11 @@ impl Discovery {
     }
 
     /// One announcement datagram arrived. Invalid, untrusted, own or stale ones are dropped.
+    ///
+    /// An announcement from a peer this node should be linked to but is not brings this
+    /// node's next announcement forward to within `startup_interval_ms`, at most once per
+    /// `announce_interval_ms`, so a node that just started learns quickly about the
+    /// peers it must dial.
     pub fn receive(&mut self, now: Time, bytes: &[u8]) {
         let Ok(announce) = Announce::decode(bytes) else {
             return;
@@ -241,6 +250,16 @@ impl Discovery {
         );
         if newly_known {
             self.reselect(now);
+        }
+        if self.partners.contains(&origin)
+            && !self.links.contains_key(&origin)
+            && now >= self.early_allowed_at
+        {
+            let soon = now.plus_millis(jittered(&mut self.rng, self.config.startup_interval_ms));
+            if soon < self.next_announce {
+                self.next_announce = soon;
+                self.early_allowed_at = now.plus_millis(self.config.announce_interval_ms);
+            }
         }
         if let Some(target) = self.targets.get_mut(&origin)
             && target.retry_on_announce
@@ -374,9 +393,12 @@ impl Discovery {
     fn reselect(&mut self, now: Time) {
         let me = self.key.node_id();
         let ring: BTreeSet<NodeId> = self.known.keys().copied().chain([me]).collect();
-        let chosen: BTreeSet<NodeId> = link_targets(me, &ring)
-            .into_iter()
-            .filter(|peer| me < *peer)
+        self.partners = link_targets(me, &ring);
+        let chosen: BTreeSet<NodeId> = self
+            .partners
+            .iter()
+            .filter(|peer| me < **peer)
+            .copied()
             .collect();
         let dropped: Vec<NodeId> = self
             .targets

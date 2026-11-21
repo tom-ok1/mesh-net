@@ -329,7 +329,9 @@ async fn lost_link_is_detected_and_redialed() {
         cut(&net, 0, 1).unwrap();
         assert!(advance_until(&handles[0], 2_000, |s| !s.adjacent.contains(&peer)).await);
         assert!(
-            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)).await,
+            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)
+                && s.reachable.contains(&peer))
+            .await,
             "never re-dialed"
         );
         handles[0]

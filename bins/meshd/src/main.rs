@@ -2,8 +2,14 @@
 //!
 //! ```text
 //! meshd id <seed-file>
-//! meshd run --seed-file <path> --listen <ip:port> --trust <id>[,<id>...] [--dial <ip:port>]...
+//! meshd run --seed-file <path> --listen <ip:port> --trust <id>[,<id>...]
+//!           [--dial <ip:port>]... [--group <ip:port> | --no-discovery]
 //! ```
+//!
+//! By default meshd announces `--listen` to the L2 segment by UDP multicast on
+//! `--group` (239.255.77.1:7700) and links to the trusted nodes it finds there
+//! (docs/adr/0004); `--listen` must then be a concrete IPv4 address. `--dial` adds
+//! static links, for peers discovery cannot reach.
 //!
 //! A seed file holds 64 hex characters (32 random bytes), for example from
 //! `head -c 32 /dev/urandom | xxd -p -c 64`. While running, meshd reads commands from
@@ -15,10 +21,13 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_link_quinn::QuinnTransport;
-use mesh_proto::{Config, Node, Time};
-use mesh_runtime::{Deliveries, MeshHandle, Runtime, RuntimeConfig, Status};
-use mesh_wire::NodeId;
+use std::net::SocketAddrV4;
+
+use mesh_link::Beacon;
+use mesh_link_quinn::{DEFAULT_GROUP, MulticastBeacon, QuinnTransport};
+use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
+use mesh_runtime::{Deliveries, MeshHandle, Runtime, RuntimeConfig, Status, wall_clock_ms};
+use mesh_wire::{AddrList, NodeId};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 type Error = Box<dyn std::error::Error>;
@@ -29,6 +38,8 @@ struct RunArgs {
     listen: Option<SocketAddr>,
     trust: Vec<NodeId>,
     dial: Vec<SocketAddr>,
+    group: Option<SocketAddrV4>,
+    no_discovery: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -41,7 +52,7 @@ async fn main() -> Result<(), Error> {
             emit(&format!("{id}"))
         }
         Some((command, rest)) if command == "run" => run(parse_run(rest)?).await,
-        _ => Err("usage: meshd id <seed-file> | meshd run --seed-file <path> --listen <addr> --trust <ids> [--dial <addr>]...".into()),
+        _ => Err("usage: meshd id <seed-file> | meshd run --seed-file <path> --listen <addr> --trust <ids> [--dial <addr>]... [--group <addr> | --no-discovery]".into()),
     }
 }
 
@@ -49,11 +60,16 @@ fn parse_run(args: &[String]) -> Result<RunArgs, Error> {
     let mut out = RunArgs::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag == "--no-discovery" {
+            out.no_discovery = true;
+            continue;
+        }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--seed-file" => out.seed_file = Some(value.clone()),
             "--listen" => out.listen = Some(value.parse()?),
             "--dial" => out.dial.push(value.parse()?),
+            "--group" => out.group = Some(value.parse()?),
             "--trust" => {
                 for id in value.split(',').filter(|s| !s.is_empty()) {
                     out.trust.push(NodeId::from_bytes(parse_hex32(id)?));
@@ -72,10 +88,37 @@ async fn run(args: RunArgs) -> Result<(), Error> {
     let me = key.node_id();
     let trusted = TrustedKeys::new(args.trust.iter().copied().chain([me]))?;
     let transport = QuinnTransport::bind(listen, seed, &trusted)?;
-    let node = Node::new(key, trusted, Config::default(), Time::ZERO)?;
-    let (runtime, handle, deliveries) =
-        Runtime::new(node, transport, args.dial, RuntimeConfig::default());
-    emit(&format!("ready {me} {listen}"))?;
+    let node = Node::new(key, trusted.clone(), Config::default(), Time::ZERO)?;
+    if args.no_discovery {
+        let (runtime, handle, deliveries) =
+            Runtime::new(node, transport, args.dial, RuntimeConfig::default());
+        emit(&format!("ready {me} {listen}"))?;
+        return tokio::select! {
+            result = runtime.run() => result.map_err(Error::from),
+            result = console(handle, deliveries) => result,
+        };
+    }
+    let group = args.group.unwrap_or(DEFAULT_GROUP);
+    let beacon = MulticastBeacon::join(group, listen)?;
+    let started = wall_clock_ms();
+    let discovery = Discovery::new(
+        NodeKey::from_seed(seed),
+        trusted,
+        DiscoveryConfig::default(),
+        AddrList::new(beacon.local_addrs())?,
+        started,
+        started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8])),
+        Time::ZERO,
+    )?;
+    let (runtime, handle, deliveries) = Runtime::with_discovery(
+        node,
+        transport,
+        args.dial,
+        discovery,
+        beacon,
+        RuntimeConfig::default(),
+    );
+    emit(&format!("ready {me} {listen} group={group}"))?;
     tokio::select! {
         result = runtime.run() => result.map_err(Error::from),
         result = console(handle, deliveries) => result,
@@ -122,11 +165,12 @@ fn describe(status: &Status) -> String {
             .join(",")
     };
     format!(
-        "status {} adjacent=[{}] reachable=[{}] known={}",
+        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}]",
         short(status.node_id),
         list(&status.adjacent),
         list(&status.reachable),
-        status.known.len()
+        status.known.len(),
+        list(&status.discovered)
     )
 }
 

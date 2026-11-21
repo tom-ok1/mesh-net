@@ -50,7 +50,11 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
 - **How addresses are found.** Each node periodically sends an announcement by UDP
   multicast scoped to the link (IPv6 `ff02::/16`, or IPv4 with TTL 1), on every
   interface, more often right after start. It does not use raw L2 frames: they need
-  privileges, differ per OS, and QUIC runs over IP anyway.
+  privileges, differ per OS, and QUIC runs over IP anyway. The first implementation
+  (`mesh_link_quinn::MulticastBeacon`) is IPv4 only: group 239.255.77.1:7700, TTL 1,
+  loopback on so several processes on one host share the group, and the announced
+  address is the transport's `--listen` address, which must therefore be a concrete
+  IPv4 address. IPv6 link-local announcements are not implemented yet.
 - **Announcements are signed and carry their own addresses.** An announcement holds
   the `NodeId`, the node's listening addresses, a sequence number and an Ed25519
   signature over all of them. A receiver dials only the signed addresses, never the
@@ -87,6 +91,11 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
   success. After a failed dial, the peer's next announcement triggers one retry at
   once, so recovery after a restart does not wait for the backoff; a peer that keeps
   announcing but cannot be dialed is retried at most once per announcement.
+- **Early announcement.** A node that hears a peer it should be linked to but is not
+  sends its own next announcement within the startup interval, at most once per
+  announce interval. A node that just started thus learns within a fraction of a
+  second about the peers it must dial, instead of waiting for their periodic
+  announcement; in steady state every chosen peer is linked and nothing extra is sent.
 - **Where the logic lives.** Peer selection, dial direction, backoff and hold-down are
   pure and sans-IO (`mesh_proto::Discovery`, `mesh_proto::link_targets`), tested in
   mesh-sim. mesh-runtime executes the dials, generic over the link contract. Sending

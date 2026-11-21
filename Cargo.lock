@@ -403,6 +403,7 @@ dependencies = [
  "mesh-wire",
  "quinn",
  "rustls",
+ "socket2",
  "tokio",
 ]
 
@@ -447,6 +448,7 @@ name = "meshd"
 version = "0.0.0"
 dependencies = [
  "mesh-identity",
+ "mesh-link",
  "mesh-link-quinn",
  "mesh-proto",
  "mesh-runtime",
