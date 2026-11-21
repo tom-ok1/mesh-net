@@ -26,14 +26,20 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_proto::{Config, LinkId, Node, Output, SendError, Time};
-use mesh_wire::{Frame, NodeId, Payload};
+use mesh_proto::{
+    Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, Node, Output, SendError, Time,
+    link_targets,
+};
+use mesh_wire::{AddrList, Frame, NodeId, Payload};
 
 use crate::rng::SplitMix64;
 
 const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
 const EVENTS_PER_NODE_MS: u64 = 1;
 const EVENT_BUDGET_SLACK_MS: u64 = 1_000;
+const SEGMENT_LATENCY_MS: u64 = 2;
+const DIAL_MS: u64 = 5;
+const NEVER: Time = Time::from_millis(u64::MAX);
 
 /// A check on the simulated mesh failed. The message says which and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,19 @@ impl SimLink {
 }
 
 #[derive(Debug, Clone)]
+enum Datagram {
+    Announce {
+        to: usize,
+        bytes: Vec<u8>,
+    },
+    Dial {
+        from: usize,
+        to: usize,
+        peer: NodeId,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct InFlight {
     to: usize,
     link: LinkId,
@@ -94,6 +113,10 @@ pub struct Sim {
     links: BTreeMap<LinkId, SimLink>,
     next_link: u64,
     in_flight: BTreeMap<(Time, u64), InFlight>,
+    datagrams: BTreeMap<(Time, u64), Datagram>,
+    discovery: Option<DiscoveryConfig>,
+    discoveries: Vec<Option<Discovery>>,
+    alive: Vec<bool>,
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
     timers: BTreeSet<(Time, usize)>,
@@ -131,12 +154,122 @@ impl Sim {
             links: BTreeMap::new(),
             next_link: 0,
             in_flight: BTreeMap::new(),
+            datagrams: BTreeMap::new(),
+            discovery: None,
+            discoveries: (0..n).map(|_| None).collect(),
+            alive: vec![true; n],
             next_event: 0,
             delivered: vec![Vec::new(); n],
             timers,
             timer_of,
             rng,
         })
+    }
+
+    /// Creates `n` mutually trusting nodes on one L2 segment with no links. Each node
+    /// runs [`Discovery`]: announcements reach every other running node, and the
+    /// links that exist are exactly the ones discovery dials (docs/adr/0004).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `config` or `discovery` is invalid.
+    pub fn on_segment(
+        seed: u64,
+        n: usize,
+        config: Config,
+        discovery: DiscoveryConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sim = Self::new(seed, n, config)?;
+        sim.discovery = Some(discovery);
+        for i in 0..n {
+            sim.start_discovery(i)?;
+        }
+        Ok(sim)
+    }
+
+    /// Stops node `i` as if its process died: every link to it goes down and it sends
+    /// and receives nothing until [`Sim::revive`].
+    pub fn crash(&mut self, i: usize) {
+        if let Some(alive) = self.alive.get_mut(i) {
+            *alive = false;
+        }
+        let attached: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.up && l.other(i).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for link in attached {
+            self.disconnect(link);
+        }
+        self.datagrams.retain(|_, d| match d {
+            Datagram::Announce { to, .. } => *to != i,
+            Datagram::Dial { from, .. } => *from != i,
+        });
+        self.refresh_timer(i);
+    }
+
+    /// Starts a crashed node again with fresh protocol and discovery state and the
+    /// same key. Its announcement sequence starts from the current time, as a real
+    /// process starts it from the wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after creation.
+    pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(seed) = self.seeds.get(i).copied() else {
+            return Ok(());
+        };
+        let fresh = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            self.config,
+            self.now,
+        )?;
+        if let Some(slot) = self.nodes.get_mut(i) {
+            *slot = fresh;
+        }
+        if let Some(alive) = self.alive.get_mut(i) {
+            *alive = true;
+        }
+        self.start_discovery(i)?;
+        self.drain(i);
+        Ok(())
+    }
+
+    /// Checks that the up links between running nodes are exactly the pairs
+    /// [`link_targets`] chooses over the running nodes, one link per pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] naming the first missing, extra or duplicate link.
+    pub fn check_links_follow_selection(&self) -> Result<(), Violation> {
+        let running: BTreeSet<usize> = (0..self.nodes.len())
+            .filter(|i| self.alive.get(*i).copied().unwrap_or(false))
+            .collect();
+        let ring: BTreeSet<NodeId> = running.iter().filter_map(|i| self.id(*i)).collect();
+        let mut expected = BTreeSet::new();
+        for &i in &running {
+            let Some(me) = self.id(i) else { continue };
+            for peer in link_targets(me, &ring) {
+                if let Some(j) = self.ids.iter().position(|id| *id == peer) {
+                    expected.insert((i.min(j), i.max(j)));
+                }
+            }
+        }
+        let mut actual = BTreeSet::new();
+        for (_, a, b) in self.up_links() {
+            if !actual.insert((a.min(b), a.max(b))) {
+                return Err(Violation(format!("two links between {a} and {b}")));
+            }
+        }
+        if let Some(missing) = expected.difference(&actual).next() {
+            return Err(Violation(format!("no link for chosen pair {missing:?}")));
+        }
+        if let Some(extra) = actual.difference(&expected).next() {
+            return Err(Violation(format!("link for unchosen pair {extra:?}")));
+        }
+        Ok(())
     }
 
     /// The current simulated time.
@@ -185,6 +318,12 @@ impl Sim {
             .collect()
     }
 
+    /// How many links have been created so far, including ones since closed.
+    #[must_use]
+    pub fn links_created(&self) -> u64 {
+        self.next_link
+    }
+
     /// Connects nodes `a` and `b` with a new link of seeded latency (1..=10 ms).
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
@@ -220,9 +359,13 @@ impl Sim {
         let (a, b) = (l.a, l.b);
         self.in_flight.retain(|_, f| f.link != link);
         let now = self.now;
-        for end in [a, b] {
+        let ids = (self.id(b), self.id(a));
+        for (end, peer) in [(a, ids.0), (b, ids.1)] {
             if let Some(node) = self.nodes.get_mut(end) {
                 node.link_down(now, link);
+            }
+            if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
+                d.link_down(now, peer);
             }
             self.drain(end);
         }
@@ -373,7 +516,18 @@ impl Sim {
                     self.now
                 )));
             }
-            let next_arrival = self.in_flight.keys().next().map(|(t, _)| *t);
+            let next_frame = self.in_flight.keys().next().copied();
+            let next_datagram = self.datagrams.keys().next().copied();
+            let datagram_first = match (next_frame, next_datagram) {
+                (Some(f), Some(d)) => d < f,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+            let next_arrival = next_frame
+                .into_iter()
+                .chain(next_datagram)
+                .map(|(t, _)| t)
+                .min();
             let next_timer = self.timers.first().map(|(t, _)| *t);
             let Some(next) = next_arrival.into_iter().chain(next_timer).min() else {
                 break;
@@ -390,7 +544,9 @@ impl Sim {
                 at_instant = 0;
             }
             self.now = next;
-            if next_arrival == Some(next) {
+            if next_arrival == Some(next) && datagram_first {
+                self.deliver_datagram();
+            } else if next_arrival == Some(next) {
                 self.deliver_next();
             } else {
                 self.fire_timers();
@@ -448,9 +604,9 @@ impl Sim {
     /// Returns a [`Violation`] describing the first loop, black hole or detour found.
     pub fn check_routes(&self) -> Result<(), Violation> {
         let n = self.nodes.len();
-        for src in 0..n {
+        for src in (0..n).filter(|i| self.is_running(*i)) {
             let distances = self.hop_distances(src);
-            for dst in (0..n).filter(|d| *d != src) {
+            for dst in (0..n).filter(|d| *d != src && self.is_running(*d)) {
                 let Some(dst_id) = self.id(dst) else {
                     continue;
                 };
@@ -510,6 +666,9 @@ impl Sim {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
                 node.link_up(now, link, peer);
             }
+            if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
+                d.link_up(now, peer);
+            }
         }
         for end in [a, b] {
             self.drain(end);
@@ -554,6 +713,9 @@ impl Sim {
             if let Some(node) = self.nodes.get_mut(i) {
                 node.handle_timeout(now);
             }
+            if let Some(Some(d)) = self.discoveries.get_mut(i) {
+                d.handle_timeout(now);
+            }
             self.drain(i);
         }
     }
@@ -570,14 +732,122 @@ impl Sim {
                 }
             }
         }
+        while let Some(output) = self
+            .discoveries
+            .get_mut(i)
+            .and_then(Option::as_mut)
+            .and_then(Discovery::poll_output)
+        {
+            self.on_discovery_output(i, output);
+        }
         self.refresh_timer(i);
+    }
+
+    fn on_discovery_output(&mut self, from: usize, output: DiscoveryOutput) {
+        match output {
+            DiscoveryOutput::Announce { bytes } => {
+                let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
+                for to in (0..self.nodes.len()).filter(|to| *to != from) {
+                    let bytes = bytes.clone();
+                    self.datagrams
+                        .insert((arrival, self.next_event), Datagram::Announce { to, bytes });
+                    self.next_event += 1;
+                }
+            }
+            DiscoveryOutput::Close { peer } => {
+                let Some(to) = self.ids.iter().position(|id| *id == peer) else {
+                    return;
+                };
+                let link = self
+                    .links
+                    .iter()
+                    .find(|(_, l)| l.up && l.other(from) == Some(to))
+                    .map(|(id, _)| *id);
+                if let Some(link) = link {
+                    self.disconnect(link);
+                }
+            }
+            DiscoveryOutput::Dial { peer, addrs } => {
+                let Some(to) = self.ids.iter().position(|id| *id == peer) else {
+                    return;
+                };
+                let signed_by_peer = Some(addrs) == segment_addrs(to);
+                let to = if signed_by_peer { to } else { usize::MAX };
+                let arrival = self.now.plus_millis(DIAL_MS);
+                self.datagrams.insert(
+                    (arrival, self.next_event),
+                    Datagram::Dial { from, to, peer },
+                );
+                self.next_event += 1;
+            }
+        }
+    }
+
+    fn deliver_datagram(&mut self) {
+        let Some((_, datagram)) = self.datagrams.pop_first() else {
+            return;
+        };
+        let now = self.now;
+        match datagram {
+            Datagram::Announce { to, bytes } => {
+                if !self.alive.get(to).copied().unwrap_or(false) {
+                    return;
+                }
+                if let Some(Some(d)) = self.discoveries.get_mut(to) {
+                    d.receive(now, &bytes);
+                }
+                self.drain(to);
+            }
+            Datagram::Dial { from, to, peer } => {
+                let reachable = self.alive.get(to).copied().unwrap_or(false)
+                    && self.alive.get(from).copied().unwrap_or(false);
+                if reachable {
+                    self.connect(from, to);
+                } else if let Some(Some(d)) = self.discoveries.get_mut(from) {
+                    d.dial_failed(now, peer);
+                    self.drain(from);
+                }
+            }
+        }
+    }
+
+    fn start_discovery(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(config), Some(seed), Some(addrs)) =
+            (self.discovery, self.seeds.get(i).copied(), segment_addrs(i))
+        else {
+            return Ok(());
+        };
+        let discovery = Discovery::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            config,
+            addrs,
+            self.now.as_millis().saturating_add(1),
+            self.rng.next_u64(),
+            self.now,
+        )?;
+        if let Some(slot) = self.discoveries.get_mut(i) {
+            *slot = Some(discovery);
+        }
+        self.drain(i);
+        Ok(())
     }
 
     fn refresh_timer(&mut self, i: usize) {
         let (Some(node), Some(slot)) = (self.nodes.get(i), self.timer_of.get_mut(i)) else {
             return;
         };
-        let next = node.poll_timeout();
+        let running = self.alive.get(i).copied().unwrap_or(false);
+        let discovery = self
+            .discoveries
+            .get(i)
+            .and_then(Option::as_ref)
+            .map(Discovery::poll_timeout);
+        let next = if running {
+            discovery.into_iter().fold(node.poll_timeout(), Time::min)
+        } else {
+            NEVER
+        };
         self.timers.remove(&(*slot, i));
         *slot = next;
         self.timers.insert((next, i));
@@ -603,10 +873,14 @@ impl Sim {
         self.next_event += 1;
     }
 
+    fn is_running(&self, i: usize) -> bool {
+        self.alive.get(i).copied().unwrap_or(false)
+    }
+
     fn components(&self) -> Vec<BTreeSet<usize>> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        for start in 0..self.nodes.len() {
+        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
             if seen.contains(&start) {
                 continue;
             }
@@ -633,4 +907,8 @@ impl Sim {
         }
         dist
     }
+}
+
+fn segment_addrs(i: usize) -> Option<AddrList> {
+    AddrList::new([format!("segment-{i}").into_bytes()]).ok()
 }

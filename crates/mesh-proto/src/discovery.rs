@@ -1,0 +1,517 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_wire::{AddrList, Announce, NodeId};
+
+use crate::time::Time;
+
+/// Timing of announcements, expiry and re-dialing (docs/adr/0004).
+///
+/// ```
+/// use mesh_proto::DiscoveryConfig;
+///
+/// assert!(DiscoveryConfig::default().validate().is_ok());
+/// let broken = DiscoveryConfig { expiry_ms: 1, ..DiscoveryConfig::default() };
+/// assert!(broken.validate().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryConfig {
+    /// How often a node announces itself once started.
+    pub announce_interval_ms: u64,
+    /// How many extra announcements are sent right after start, before settling to
+    /// `announce_interval_ms`.
+    pub startup_announces: u8,
+    /// Spacing of the startup announcements.
+    pub startup_interval_ms: u64,
+    /// How long a node is remembered without hearing from it. Forgetting it also
+    /// forgets its last sequence number.
+    pub expiry_ms: u64,
+    /// The first re-dial delay after a failure.
+    pub backoff_min_ms: u64,
+    /// The longest re-dial delay.
+    pub backoff_max_ms: u64,
+    /// How long a peer must stay chosen before it is dialed, and stay unchosen before
+    /// a link this node dialed to it is closed. Absorbs the changing view right after
+    /// start and while a node joins or leaves.
+    pub select_hold_ms: u64,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            announce_interval_ms: 5_000,
+            startup_announces: 3,
+            startup_interval_ms: 250,
+            expiry_ms: 15_000,
+            backoff_min_ms: 500,
+            backoff_max_ms: 30_000,
+            select_hold_ms: 1_000,
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// Checks that the parameters can work together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryConfigError`] naming the first violated constraint: intervals
+    /// must be positive, a node must be remembered for at least two announcement
+    /// intervals, and the backoff range must not be empty.
+    pub fn validate(&self) -> Result<(), DiscoveryConfigError> {
+        let checks = [
+            (
+                self.announce_interval_ms > 0,
+                "announce_interval_ms must be positive",
+            ),
+            (
+                self.startup_interval_ms > 0,
+                "startup_interval_ms must be positive",
+            ),
+            (
+                self.expiry_ms >= self.announce_interval_ms.saturating_mul(2),
+                "expiry_ms must be at least two announce intervals",
+            ),
+            (self.backoff_min_ms > 0, "backoff_min_ms must be positive"),
+            (
+                self.backoff_max_ms >= self.backoff_min_ms,
+                "backoff_max_ms must be at least backoff_min_ms",
+            ),
+            (
+                self.select_hold_ms < self.expiry_ms,
+                "select_hold_ms must be shorter than expiry_ms",
+            ),
+        ];
+        match checks.into_iter().find(|(ok, _)| !ok) {
+            Some((_, reason)) => Err(DiscoveryConfigError { reason }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A [`DiscoveryConfig`] whose parameters cannot work together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryConfigError {
+    reason: &'static str,
+}
+
+impl DiscoveryConfigError {
+    /// The violated constraint.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl fmt::Display for DiscoveryConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid discovery config: {}", self.reason)
+    }
+}
+
+impl std::error::Error for DiscoveryConfigError {}
+
+/// Something the caller must do on discovery's behalf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryOutput {
+    /// Send `bytes` as one announcement datagram to the segment.
+    Announce {
+        /// One encoded, signed announcement.
+        bytes: Vec<u8>,
+    },
+    /// Dial `peer` at one of `addrs`, in order. Report the outcome with
+    /// [`Discovery::link_up`] or [`Discovery::dial_failed`].
+    Dial {
+        /// The node to link to.
+        peer: NodeId,
+        /// The addresses `peer` signed, in its order of preference.
+        addrs: AddrList,
+    },
+    /// Close the link this node dialed to `peer`: the pair is no longer chosen.
+    /// Links that came from elsewhere (inbound, static configuration) stay.
+    Close {
+        /// The peer whose dialed link to close.
+        peer: NodeId,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Known {
+    addrs: AddrList,
+    seq: u64,
+    last_heard: Time,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    next_attempt: Time,
+    backoff_ms: u64,
+    retry_on_announce: bool,
+}
+
+/// Finds predefined nodes on the segment and decides whom to dial (docs/adr/0004).
+///
+/// Sans-IO like [`crate::Node`]: announcements arrive as bytes with no source
+/// address, so only addresses the origin signed can ever be dialed.
+#[derive(Debug)]
+pub struct Discovery {
+    key: NodeKey,
+    trusted: TrustedKeys,
+    config: DiscoveryConfig,
+    addrs: AddrList,
+    seq: u64,
+    known: BTreeMap<NodeId, Known>,
+    links: BTreeMap<NodeId, usize>,
+    targets: BTreeMap<NodeId, Target>,
+    in_flight: BTreeSet<NodeId>,
+    dialed: BTreeSet<NodeId>,
+    retiring: BTreeMap<NodeId, Time>,
+    next_announce: Time,
+    startup_left: u8,
+    rng: u64,
+    outputs: VecDeque<DiscoveryOutput>,
+}
+
+impl Discovery {
+    /// Starts discovery and queues the first announcement.
+    ///
+    /// `start_seq` must exceed every sequence number a previous run of this node
+    /// announced; the wall-clock time at process start in milliseconds does (ADR 0004).
+    /// `rng_seed` drives the jitter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryConfigError`] if `config` fails [`DiscoveryConfig::validate`].
+    pub fn new(
+        key: NodeKey,
+        trusted: TrustedKeys,
+        config: DiscoveryConfig,
+        addrs: AddrList,
+        start_seq: u64,
+        rng_seed: u64,
+        now: Time,
+    ) -> Result<Self, DiscoveryConfigError> {
+        config.validate()?;
+        let mut discovery = Self {
+            key,
+            trusted,
+            config,
+            addrs,
+            seq: start_seq,
+            known: BTreeMap::new(),
+            links: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
+            dialed: BTreeSet::new(),
+            retiring: BTreeMap::new(),
+            next_announce: now,
+            startup_left: config.startup_announces,
+            rng: rng_seed,
+            outputs: VecDeque::new(),
+        };
+        discovery.handle_timeout(now);
+        Ok(discovery)
+    }
+
+    /// One announcement datagram arrived. Invalid, untrusted, own or stale ones are dropped.
+    pub fn receive(&mut self, now: Time, bytes: &[u8]) {
+        let Ok(announce) = Announce::decode(bytes) else {
+            return;
+        };
+        let origin = announce.body.origin;
+        let seq = announce.body.seq;
+        if origin == self.key.node_id()
+            || self.known.get(&origin).is_some_and(|held| held.seq >= seq)
+        {
+            return;
+        }
+        let Ok(verified) = self.trusted.verify_announce(announce) else {
+            return;
+        };
+        let addrs = verified.into_announce().body.addrs;
+        let newly_known = !self.known.contains_key(&origin);
+        self.known.insert(
+            origin,
+            Known {
+                addrs,
+                seq,
+                last_heard: now,
+            },
+        );
+        if newly_known {
+            self.reselect(now);
+        }
+        if let Some(target) = self.targets.get_mut(&origin)
+            && target.retry_on_announce
+        {
+            target.next_attempt = now;
+            target.retry_on_announce = false;
+        }
+        self.dial_due(now);
+    }
+
+    /// A link to `peer` came up, from any source: a dial, an inbound link or static
+    /// configuration.
+    pub fn link_up(&mut self, now: Time, peer: NodeId) {
+        *self.links.entry(peer).or_default() += 1;
+        if self.in_flight.remove(&peer) {
+            self.dialed.insert(peer);
+            if !self.targets.contains_key(&peer) {
+                self.retiring.entry(peer).or_insert(now);
+            }
+        }
+        if let Some(target) = self.targets.get_mut(&peer) {
+            *target = Target {
+                next_attempt: now,
+                backoff_ms: self.config.backoff_min_ms,
+                retry_on_announce: false,
+            };
+        }
+    }
+
+    /// A link to `peer` went down. If `peer` is one this node dials, it is re-dialed.
+    pub fn link_down(&mut self, now: Time, peer: NodeId) {
+        let remaining = self.links.get(&peer).map_or(0, |n| n.saturating_sub(1));
+        if remaining == 0 {
+            self.links.remove(&peer);
+            self.dialed.remove(&peer);
+            self.retiring.remove(&peer);
+        } else {
+            self.links.insert(peer, remaining);
+        }
+        self.dial_due(now);
+    }
+
+    /// A [`DiscoveryOutput::Dial`] for `peer` failed at every address. It is retried
+    /// after a jittered, doubling backoff, or as soon as `peer`'s next announcement
+    /// arrives, whichever is first.
+    pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
+        self.in_flight.remove(&peer);
+        let max = self.config.backoff_max_ms;
+        let Some(target) = self.targets.get_mut(&peer) else {
+            return;
+        };
+        let delay = jittered(&mut self.rng, target.backoff_ms);
+        *target = Target {
+            next_attempt: now.plus_millis(delay),
+            backoff_ms: target.backoff_ms.saturating_mul(2).min(max),
+            retry_on_announce: true,
+        };
+    }
+
+    /// Runs every timer due at or before `now`. Calling it early is harmless.
+    pub fn handle_timeout(&mut self, now: Time) {
+        if now >= self.next_announce {
+            self.announce();
+            let interval = if self.startup_left > 0 {
+                self.startup_left -= 1;
+                self.config.startup_interval_ms
+            } else {
+                self.config.announce_interval_ms
+            };
+            self.next_announce = now.plus_millis(jittered(&mut self.rng, interval));
+        }
+        let expiry = self.config.expiry_ms;
+        let before = self.known.len();
+        self.known
+            .retain(|_, known| now.millis_since(known.last_heard) < expiry);
+        if self.known.len() != before {
+            self.reselect(now);
+        }
+        let hold = self.config.select_hold_ms;
+        let retired: Vec<NodeId> = self
+            .retiring
+            .iter()
+            .filter(|(_, since)| now.millis_since(**since) >= hold)
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in retired {
+            self.retiring.remove(&peer);
+            self.dialed.remove(&peer);
+            self.outputs.push_back(DiscoveryOutput::Close { peer });
+        }
+        self.dial_due(now);
+    }
+
+    /// The earliest time [`Discovery::handle_timeout`] has work to do.
+    #[must_use]
+    pub fn poll_timeout(&self) -> Time {
+        let expiry = self
+            .known
+            .values()
+            .map(|known| known.last_heard.plus_millis(self.config.expiry_ms));
+        let redial = self
+            .targets
+            .iter()
+            .filter(|(peer, _)| !self.links.contains_key(peer) && !self.in_flight.contains(peer))
+            .map(|(_, target)| target.next_attempt);
+        let retire = self
+            .retiring
+            .values()
+            .map(|since| since.plus_millis(self.config.select_hold_ms));
+        expiry
+            .chain(redial)
+            .chain(retire)
+            .fold(self.next_announce, Time::min)
+    }
+
+    /// The next thing the caller must do, if any.
+    pub fn poll_output(&mut self) -> Option<DiscoveryOutput> {
+        self.outputs.pop_front()
+    }
+
+    /// Nodes currently known on the segment, other than this one.
+    pub fn known(&self) -> impl Iterator<Item = &NodeId> {
+        self.known.keys()
+    }
+
+    /// The peers this node dials: chosen by [`link_targets`] and higher than this node.
+    pub fn dial_targets(&self) -> impl Iterator<Item = &NodeId> {
+        self.targets.keys()
+    }
+
+    fn reselect(&mut self, now: Time) {
+        let me = self.key.node_id();
+        let ring: BTreeSet<NodeId> = self.known.keys().copied().chain([me]).collect();
+        let chosen: BTreeSet<NodeId> = link_targets(me, &ring)
+            .into_iter()
+            .filter(|peer| me < *peer)
+            .collect();
+        let dropped: Vec<NodeId> = self
+            .targets
+            .keys()
+            .filter(|peer| !chosen.contains(peer))
+            .copied()
+            .collect();
+        for peer in dropped {
+            self.targets.remove(&peer);
+            if self.dialed.contains(&peer) {
+                self.retiring.entry(peer).or_insert(now);
+            }
+        }
+        let first_attempt = now.plus_millis(self.config.select_hold_ms);
+        let backoff_ms = self.config.backoff_min_ms;
+        for peer in chosen {
+            self.retiring.remove(&peer);
+            self.targets.entry(peer).or_insert(Target {
+                next_attempt: first_attempt,
+                backoff_ms,
+                retry_on_announce: false,
+            });
+        }
+    }
+
+    fn dial_due(&mut self, now: Time) {
+        let due: Vec<NodeId> = self
+            .targets
+            .iter()
+            .filter(|(peer, target)| {
+                target.next_attempt <= now
+                    && !self.links.contains_key(peer)
+                    && !self.in_flight.contains(peer)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in due {
+            let Some(known) = self.known.get(&peer) else {
+                continue;
+            };
+            self.outputs.push_back(DiscoveryOutput::Dial {
+                peer,
+                addrs: known.addrs.clone(),
+            });
+            self.in_flight.insert(peer);
+        }
+    }
+
+    fn announce(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+        let announce = self.key.sign_announce(self.seq, self.addrs.clone());
+        self.outputs.push_back(DiscoveryOutput::Announce {
+            bytes: announce.as_announce().encode(),
+        });
+    }
+}
+
+/// The peers `me` links to, given every node on the segment (`ring`, including `me`).
+///
+/// For each k in 1..=256, a node's k-th finger is the first node at or after
+/// `id + 2^(256 - k)` on the ring of all ids modulo 2^256. A pair is chosen if either
+/// node is a finger of the other. Every node computes the same pairs from the same
+/// ring; the result is connected (the immediate successor is always a finger), has
+/// O(log n) links per node and an O(log n) diameter for random ids, and a node joining
+/// or leaving changes O(log n) pairs.
+///
+/// ```
+/// use std::collections::BTreeSet;
+/// use mesh_proto::link_targets;
+/// use mesh_wire::NodeId;
+///
+/// let ring: BTreeSet<NodeId> = [0x10u8, 0x50, 0x90, 0xd0].iter().map(|b| NodeId::from_bytes([*b; 32])).collect();
+/// let me = NodeId::from_bytes([0x10; 32]);
+/// let targets = link_targets(me, &ring);
+/// assert!(!targets.contains(&me));
+/// assert_eq!(targets.len(), 3);
+/// ```
+#[must_use]
+pub fn link_targets(me: NodeId, ring: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+    let ids: Vec<NodeId> = ring.iter().copied().collect();
+    let Some(at) = ids.iter().position(|id| *id == me) else {
+        return BTreeSet::new();
+    };
+    let predecessor = |index: usize| -> Option<NodeId> {
+        ids.get(index.checked_sub(1).unwrap_or(ids.len().saturating_sub(1)))
+            .copied()
+    };
+    let Some(my_predecessor) = predecessor(at) else {
+        return BTreeSet::new();
+    };
+    ids.iter()
+        .enumerate()
+        .filter(|(_, peer)| **peer != me)
+        .filter(|(index, peer)| {
+            predecessor(*index).is_some_and(|pred| is_finger(me, pred, **peer))
+                || is_finger(**peer, my_predecessor, me)
+        })
+        .map(|(_, peer)| *peer)
+        .collect()
+}
+
+fn is_finger(of: NodeId, target_predecessor: NodeId, target: NodeId) -> bool {
+    let near = distance(of, target_predecessor);
+    let far = distance(of, target);
+    match (highest_bit(&near), highest_bit(&far)) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(near_bit), Some(far_bit)) => near_bit < far_bit,
+    }
+}
+
+fn distance(from: NodeId, to: NodeId) -> [u8; 32] {
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    let mut out = [0u8; 32];
+    let mut borrow = 0i16;
+    for ((o, x), y) in out.iter_mut().zip(b.iter()).zip(a.iter()).rev() {
+        let diff = i16::from(*x) - i16::from(*y) - borrow;
+        borrow = i16::from(diff < 0);
+        *o = u8::try_from(diff.rem_euclid(256)).unwrap_or(0);
+    }
+    out
+}
+
+fn highest_bit(value: &[u8; 32]) -> Option<u32> {
+    let (index, byte) = value.iter().enumerate().find(|(_, b)| **b != 0)?;
+    let byte_bits = u32::try_from(31usize.saturating_sub(index)).unwrap_or(0) * 8;
+    Some(byte_bits + (7 - byte.leading_zeros()))
+}
+
+fn jittered(rng: &mut u64, base_ms: u64) -> u64 {
+    *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let half = base_ms / 2;
+    half + z % (base_ms - half).max(1)
+}

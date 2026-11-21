@@ -412,6 +412,7 @@ version = "0.0.0"
 dependencies = [
  "mesh-identity",
  "mesh-wire",
+ "proptest",
 ]
 
 [[package]]

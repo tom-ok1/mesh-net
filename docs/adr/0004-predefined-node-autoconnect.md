@@ -64,25 +64,40 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
   not on the trust list are ignored. The link handshake still authenticates the peer
   independently (ADR 0002). An IPv6 link-local address is dialed on the interface
   the announcement arrived on.
-- **Which pairs link.** A node does not link to every peer it discovers. It links to a
-  bounded set chosen deterministically from `NodeId` order, so every node with the
-  same view makes the same choice.
+- **Which pairs link.** A node does not link to every peer it discovers. Ids are
+  points on a ring modulo 2^256; a node's k-th finger (k = 1..256) is the first node
+  at or after `id + 2^(256-k)`, and a pair is chosen if either node is a finger of the
+  other (Chord-style). Every node with the same view makes the same choice. The
+  immediate successor is always a finger, so the links are connected; for random ids
+  a node has O(log n) links, the diameter is O(log n) hops, and a node joining or
+  leaving changes O(log n) pairs. A choice by rank on the ring was rejected because
+  one join or leave shifts every rank and re-chooses about half of all pairs.
 - **Who dials.** For each chosen pair, the lower `NodeId` dials and the higher only
   accepts, so a pair never holds two links from discovery.
+- **Selection hold.** A newly chosen peer is dialed only after it has stayed chosen
+  for `select_hold_ms`, and a link this node dialed to a peer that is no longer
+  chosen is closed after it has stayed unchosen for the same time. Links from other
+  sources (inbound, static `--dial`) are never closed by discovery. Without the hold,
+  nodes dial from a partial view right after start and open links they later close.
 - **Origination hold-down.** mesh-proto coalesces adjacency changes within a
   hold-down interval into one LSA origination, so links coming up together do not
   cause a storm. This narrows the ADR 0003 exclusion of flooding rate limits to this
   one mechanism.
 - **Re-dial.** Exponential backoff with jitter drawn from the injected RNG, reset on
-  success. An announcement from a peer triggers a dial at once, so recovery after a
-  restart does not wait for the backoff.
+  success. After a failed dial, the peer's next announcement triggers one retry at
+  once, so recovery after a restart does not wait for the backoff; a peer that keeps
+  announcing but cannot be dialed is retried at most once per announcement.
 - **Where the logic lives.** Peer selection, dial direction, backoff and hold-down are
-  pure and sans-IO, tested in mesh-sim. mesh-runtime executes the dials, generic over
-  the link contract. Sending and receiving announcements on the network is a
-  transport-specific component that only meshd chooses, like a concrete link.
+  pure and sans-IO (`mesh_proto::Discovery`, `mesh_proto::link_targets`), tested in
+  mesh-sim. mesh-runtime executes the dials, generic over the link contract. Sending
+  and receiving announcements on the network is a transport-specific component that
+  only meshd chooses, like a concrete link.
 
-The degree bound, the hold-down interval and the backoff limits are set by the done
-criterion below, not chosen in advance.
+Defaults, set by the done criterion: LSA hold-down 1 s; announce every 5 s (jittered
+to 2.5-5 s) plus 3 announcements 250 ms apart at start; expiry 15 s; selection hold
+1 s; backoff 0.5 s doubling to 30 s. Every node verifies every announcement on its
+segment, so the announce interval bounds that cost (about 20 verifications per
+second per node at 100 nodes).
 
 ### Announcement wire format
 

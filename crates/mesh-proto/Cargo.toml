@@ -10,5 +10,8 @@ publish.workspace = true
 mesh-wire.workspace = true
 mesh-identity.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

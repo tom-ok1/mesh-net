@@ -1,5 +1,8 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
 //!
+//! [`Discovery`] finds predefined nodes on the segment and decides whom to dial
+//! (docs/adr/0004-predefined-node-autoconnect.md).
+//!
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames.
@@ -24,10 +27,14 @@
 //! ```
 
 mod config;
+mod discovery;
 mod node;
 mod spf;
 mod time;
 
 pub use config::{Config, ConfigError};
+pub use discovery::{
+    Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, link_targets,
+};
 pub use node::{LinkId, MAX_SEQ, Node, Output, SendError};
 pub use time::Time;
