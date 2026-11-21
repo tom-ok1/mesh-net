@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mesh_proto::Time;
 use tokio::task::{AbortHandle, JoinError, JoinSet};
@@ -38,12 +38,28 @@ impl Clock {
     }
 }
 
+fn read_clock() -> Instant {
+    read_clocks().0
+}
+
+/// Milliseconds since the Unix epoch by the wall clock. Only for values that must
+/// grow across process restarts, such as the first announcement sequence number
+/// (docs/adr/0004); protocol timing uses the monotonic [`Clock`].
+#[must_use]
+pub fn wall_clock_ms() -> u64 {
+    let since_epoch = read_clocks()
+        .1
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "R-001: the runtime clock is the single place mesh reads time"
+    reason = "R-001: the runtime is the single place mesh reads time, monotonic and wall"
 )]
-fn read_clock() -> Instant {
-    Instant::now()
+fn read_clocks() -> (Instant, SystemTime) {
+    (Instant::now(), SystemTime::now())
 }
 
 #[expect(

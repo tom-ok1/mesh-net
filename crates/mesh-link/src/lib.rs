@@ -2,7 +2,8 @@
 //!
 //! A [`Link`] is one reliable, ordered, message-oriented channel to one authenticated
 //! peer, split into a [`LinkSender`] and a [`LinkReceiver`] (docs/adr/0002-swappable-links.md).
-//! A [`Transport`] produces links by accepting and dialing. This crate knows no
+//! A [`Transport`] produces links by accepting and dialing; a [`Beacon`] finds peers on
+//! the local segment (docs/adr/0004-predefined-node-autoconnect.md). This crate knows no
 //! concrete transport and no protocol.
 //!
 //! ```
@@ -166,4 +167,75 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         addr: &Self::Addr,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
+}
+
+/// A way to reach every node on the local L2 segment with small datagrams, used to
+/// find predefined nodes (docs/adr/0004-predefined-node-autoconnect.md).
+///
+/// A beacon belongs to a transport: it announces that transport's listening addresses
+/// and decodes announced addresses into that transport's [`Transport::Addr`]. It never
+/// reports where a datagram came from, so only addresses a node signed are dialed.
+pub trait Beacon: Send + Sync + 'static {
+    /// The address type of the transport this beacon announces for.
+    type Addr: Clone + fmt::Debug + Send + Sync + 'static;
+
+    /// This node's listening addresses, encoded for an announcement, in order of
+    /// preference.
+    fn local_addrs(&self) -> Vec<Vec<u8>>;
+
+    /// Decodes an announced address, or `None` if this beacon cannot dial it.
+    fn decode_addr(&self, bytes: &[u8]) -> Option<Self::Addr>;
+
+    /// Sends one datagram to every node on the segment. Delivery is best effort.
+    fn send(&self, datagram: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send;
+
+    /// Waits for the next datagram from the segment.
+    fn recv(&self) -> impl Future<Output = Result<Vec<u8>, LinkError>> + Send;
+}
+
+/// A [`Beacon`] that announces nothing and never receives, for nodes without discovery.
+///
+/// ```
+/// use mesh_link::{Beacon, NoBeacon};
+///
+/// let beacon = NoBeacon::<u16>::default();
+/// assert!(beacon.local_addrs().is_empty());
+/// assert_eq!(beacon.decode_addr(b"anything"), None);
+/// ```
+pub struct NoBeacon<A> {
+    addr: std::marker::PhantomData<fn() -> A>,
+}
+
+impl<A> Default for NoBeacon<A> {
+    fn default() -> Self {
+        Self {
+            addr: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<A> fmt::Debug for NoBeacon<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NoBeacon")
+    }
+}
+
+impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
+    type Addr = A;
+
+    fn local_addrs(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    fn decode_addr(&self, _bytes: &[u8]) -> Option<A> {
+        None
+    }
+
+    async fn send(&self, _datagram: Vec<u8>) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, LinkError> {
+        std::future::pending().await
+    }
 }

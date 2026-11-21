@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    Beacon, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
+    Transport,
 };
-use mesh_proto::{Config, Node, Time};
+use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
 use mesh_runtime::{Deliveries, Delivery, HandleError, MeshHandle, Runtime, RuntimeConfig};
-use mesh_wire::{MAX_FRAME_LEN, NodeId};
+use mesh_wire::{AddrList, MAX_FRAME_LEN, NodeId};
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -404,6 +405,236 @@ async fn link_whose_writer_queue_overflows_is_dropped() {
             !status.adjacent.contains(&peer),
             "link with a full writer queue was kept"
         );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[derive(Default)]
+struct Bus {
+    members: BTreeMap<usize, mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+struct MemBeacon {
+    me: usize,
+    bus: Arc<Mutex<Bus>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+impl Beacon for MemBeacon {
+    type Addr = usize;
+
+    fn local_addrs(&self) -> Vec<Vec<u8>> {
+        vec![self.me.to_be_bytes().to_vec()]
+    }
+
+    fn decode_addr(&self, bytes: &[u8]) -> Option<usize> {
+        Some(usize::from_be_bytes(bytes.try_into().ok()?))
+    }
+
+    async fn send(&self, datagram: Vec<u8>) -> Result<(), LinkError> {
+        let bus = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        for (_, member) in bus.members.iter().filter(|(i, _)| **i != self.me) {
+            drop(member.send(datagram.clone()));
+        }
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, LinkError> {
+        self.rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(LinkError::new(LinkErrorKind::Closed))
+    }
+}
+
+const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+    announce_interval_ms: 500,
+    startup_announces: 3,
+    startup_interval_ms: 100,
+    expiry_ms: 2_000,
+    backoff_min_ms: 100,
+    backoff_max_ms: 1_000,
+    select_hold_ms: 200,
+};
+
+struct Segment {
+    seeds: Vec<[u8; 32]>,
+    ids: Vec<NodeId>,
+    keys: Vec<PeerKey>,
+    trusted: TrustedKeys,
+    net: Arc<Mutex<Net>>,
+    bus: Arc<Mutex<Bus>>,
+}
+
+impl Segment {
+    fn new(n: usize) -> TestResult<Self> {
+        let seeds: Vec<[u8; 32]> = (0..n)
+            .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
+            .collect();
+        let ids: Vec<NodeId> = seeds
+            .iter()
+            .map(|s| NodeKey::from_seed(*s).node_id())
+            .collect();
+        let keys = ids
+            .iter()
+            .map(|id| PeerKey::from_bytes(*id.as_bytes()))
+            .collect();
+        let trusted = TrustedKeys::new(ids.iter().copied())?;
+        Ok(Self {
+            seeds,
+            ids,
+            keys,
+            trusted,
+            net: Arc::new(Mutex::new(Net::default())),
+            bus: Arc::new(Mutex::new(Bus::default())),
+        })
+    }
+
+    fn start(
+        &self,
+        i: usize,
+        start_seq: u64,
+    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MeshHandle)> {
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        let (inbox_tx, inbox) = mpsc::unbounded_channel();
+        self.net
+            .lock()
+            .map_err(|_| "poisoned")?
+            .inboxes
+            .insert(i, inbox_tx);
+        let (bus_tx, bus_rx) = mpsc::unbounded_channel();
+        self.bus
+            .lock()
+            .map_err(|_| "poisoned")?
+            .members
+            .insert(i, bus_tx);
+        let transport = MemTransport {
+            me: i,
+            keys: self.keys.clone(),
+            inbox: tokio::sync::Mutex::new(inbox),
+            net: Arc::clone(&self.net),
+        };
+        let beacon = MemBeacon {
+            me: i,
+            bus: Arc::clone(&self.bus),
+            rx: tokio::sync::Mutex::new(bus_rx),
+        };
+        let config = Config {
+            hello_interval_ms: 100,
+            dead_interval_ms: 400,
+            lsa_refresh_ms: 2_000,
+            lsa_lifetime_ms: 6_000,
+            hop_decrement_ms: 100,
+            lsa_holddown_ms: 200,
+            default_ttl: 16,
+        };
+        let node = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            config,
+            Time::ZERO,
+        )?;
+        let discovery = Discovery::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            FAST_DISCOVERY,
+            AddrList::new(beacon.local_addrs())?,
+            start_seq,
+            u64::try_from(i)?,
+            Time::ZERO,
+        )?;
+        let (runtime, handle, _) = Runtime::with_discovery(
+            node,
+            transport,
+            Vec::new(),
+            discovery,
+            beacon,
+            RuntimeConfig::default(),
+        );
+        Ok((runtime, handle))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtimes_on_a_segment_find_each_other_without_static_dials() {
+    let segment = Segment::new(4).unwrap();
+    let mut started: Vec<_> = (0..4).map(|i| segment.start(i, 1).unwrap()).collect();
+    let (r3, h3) = started.pop().unwrap();
+    let (r2, h2) = started.pop().unwrap();
+    let (r1, h1) = started.pop().unwrap();
+    let (r0, h0) = started.pop().unwrap();
+    let everyone = segment.ids.clone();
+    let driver = async {
+        for handle in [&h0, &h1, &h2, &h3] {
+            assert!(
+                advance_until(handle, 5_000, |s| {
+                    s.discovered.len() == 3
+                        && everyone
+                            .iter()
+                            .all(|id| *id == s.node_id || s.reachable.contains(id))
+                })
+                .await,
+                "{:?} did not find and reach everyone",
+                handle.status().await
+            );
+        }
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+        r = r3.run() => panic!("runtime 3 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_runtime_is_found_and_linked_again() {
+    let segment = Segment::new(3).unwrap();
+    let (r0, h0) = segment.start(0, 1).unwrap();
+    let (r1, h1) = segment.start(1, 1).unwrap();
+    let victim = segment.ids[2];
+    let driver = async {
+        {
+            let (r2, _h2) = segment.start(2, 1).unwrap();
+            let reached = async {
+                for handle in [&h0, &h1] {
+                    assert!(advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await);
+                }
+            };
+            tokio::select! {
+                r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+                () = reached => {}
+            }
+        }
+        for handle in [&h0, &h1] {
+            assert!(
+                advance_until(handle, 5_000, |s| !s.reachable.contains(&victim)).await,
+                "stopped runtime still reachable"
+            );
+        }
+        let (r2, _h2) = segment.start(2, 1_000_000).unwrap();
+        let rejoined = async {
+            for handle in [&h0, &h1] {
+                assert!(
+                    advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await,
+                    "restarted runtime never rejoined"
+                );
+            }
+        };
+        tokio::select! {
+            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+            () = rejoined => {}
+        }
     };
     tokio::select! {
         r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
