@@ -1,13 +1,14 @@
 use std::fmt;
 
 use crate::error::CapacityError;
-use crate::frame::{DATA_HEADER_LEN, MAX_FRAME_LEN};
+use crate::frame::{FLOOD_HEADER_LEN, MAX_FRAME_LEN};
 
 /// The largest number of neighbors one LSA may list.
 pub const MAX_NEIGHBORS: usize = 1024;
 
-/// The largest Data payload that fits in one frame.
-pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - DATA_HEADER_LEN;
+/// The largest application payload, the same for Data and Flood: what fits in a Flood
+/// frame, whose header is the longer one (ADR 0005).
+pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - FLOOD_HEADER_LEN;
 
 /// A node's identity: the 32 bytes of its Ed25519 public key.
 ///
@@ -160,7 +161,7 @@ impl NeighborList {
     }
 }
 
-/// Opaque application bytes carried by a Data frame, at most [`MAX_PAYLOAD_LEN`].
+/// Opaque application bytes carried by a Data or Flood frame, at most [`MAX_PAYLOAD_LEN`].
 ///
 /// ```
 /// use mesh_wire::Payload;
@@ -194,6 +195,30 @@ impl Payload {
     /// Unwraps the payload bytes.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// A publish topic: a number chosen by applications that the mesh never interprets.
+///
+/// ```
+/// use mesh_wire::Topic;
+///
+/// assert_eq!(Topic::from_raw(7).as_raw(), 7);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Topic(u16);
+
+impl Topic {
+    /// Wraps the application's number.
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// The application's number.
+    #[must_use]
+    pub const fn as_raw(self) -> u16 {
         self.0
     }
 }

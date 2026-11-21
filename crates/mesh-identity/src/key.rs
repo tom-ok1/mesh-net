@@ -1,9 +1,12 @@
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};
-use mesh_wire::{AddrList, Announce, AnnounceBody, Lsa, LsaBody, NeighborList, NodeId, Signature};
+use mesh_wire::{
+    AddrList, Announce, AnnounceBody, Flood, FloodBody, Lsa, LsaBody, NeighborList, NodeId,
+    Payload, Signature, Topic,
+};
 
-use crate::trust::{VerifiedAnnounce, VerifiedLsa};
+use crate::trust::{VerifiedAnnounce, VerifiedFlood, VerifiedLsa};
 
 /// A node's private signing key.
 ///
@@ -88,6 +91,34 @@ impl NodeKey {
         };
         let signature = self.signing.sign(&body.signing_bytes());
         VerifiedAnnounce::new(Announce {
+            body,
+            signature: Signature::from_bytes(signature.to_bytes()),
+        })
+    }
+
+    /// Signs a payload this node publishes to every node (docs/adr/0005).
+    ///
+    /// ```
+    /// use mesh_identity::NodeKey;
+    /// use mesh_wire::{Payload, Topic};
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let flood = key.sign_flood(4, Topic::from_raw(1), Payload::new(b"hi".to_vec())?, 8);
+    /// assert_eq!(flood.body().origin, key.node_id());
+    /// assert_eq!(flood.ttl(), 8);
+    /// # Ok::<(), mesh_wire::CapacityError>(())
+    /// ```
+    #[must_use]
+    pub fn sign_flood(&self, seq: u64, topic: Topic, payload: Payload, ttl: u8) -> VerifiedFlood {
+        let body = FloodBody {
+            origin: self.id,
+            seq,
+            topic,
+            payload,
+        };
+        let signature = self.signing.sign(&body.signing_bytes());
+        VerifiedFlood::new(Flood {
+            ttl,
             body,
             signature: Signature::from_bytes(signature.to_bytes()),
         })

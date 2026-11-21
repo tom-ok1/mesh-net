@@ -1,6 +1,6 @@
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::reader::Reader;
-use crate::types::{MAX_NEIGHBORS, NeighborList, NodeId, Payload, Signature};
+use crate::types::{MAX_NEIGHBORS, NeighborList, NodeId, Payload, Signature, Topic};
 
 /// The only wire version this crate speaks.
 pub const VERSION: u8 = 1;
@@ -9,13 +9,17 @@ pub const VERSION: u8 = 1;
 pub const MAX_FRAME_LEN: usize = 65_535;
 
 const FRAME_HEADER_LEN: usize = 2;
-pub(crate) const DATA_HEADER_LEN: usize = FRAME_HEADER_LEN + 2 * NodeId::LEN + 1;
+const DATA_HEADER_LEN: usize = FRAME_HEADER_LEN + 2 * NodeId::LEN + 1;
+pub(crate) const FLOOD_HEADER_LEN: usize =
+    FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 2 + Signature::LEN;
 
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
+const KIND_FLOOD: u8 = 5;
 
 const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v1";
+const FLOOD_SIGNING_TAG: &[u8] = b"mesh-flood-v1";
 
 /// One message on a link.
 ///
@@ -34,6 +38,8 @@ pub enum Frame {
     Lsa(Lsa),
     /// Application payload being relayed towards `dst`.
     Data(Data),
+    /// A signed application payload published to every node.
+    Flood(Flood),
 }
 
 /// Sent periodically on every link to establish and keep a two-way adjacency.
@@ -133,6 +139,60 @@ pub struct Data {
     pub payload: Payload,
 }
 
+/// The signed part of a Flood (docs/adr/0005-flooding-and-application-contract.md).
+///
+/// ```
+/// use mesh_wire::{FloodBody, NodeId, Payload, Topic};
+///
+/// let body = FloodBody {
+///     origin: NodeId::from_bytes([1; 32]),
+///     seq: 7,
+///     topic: Topic::from_raw(2),
+///     payload: Payload::new(b"hi".to_vec())?,
+/// };
+/// assert!(body.signing_bytes().starts_with(b"mesh-flood-v1"));
+/// # Ok::<(), mesh_wire::CapacityError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FloodBody {
+    /// The node that published the payload.
+    pub origin: NodeId,
+    /// Distinguishes the origin's publishes; receivers drop a seq they have seen.
+    pub seq: u64,
+    /// Chosen by the application; the mesh never interprets it.
+    pub topic: Topic,
+    /// Opaque application bytes.
+    pub payload: Payload,
+}
+
+impl FloodBody {
+    /// The exact bytes the origin signs: a domain tag, then origin, seq, topic and payload.
+    #[must_use]
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let payload = self.payload.as_bytes();
+        let mut out =
+            Vec::with_capacity(FLOOD_SIGNING_TAG.len() + NodeId::LEN + 8 + 2 + payload.len());
+        out.extend_from_slice(FLOOD_SIGNING_TAG);
+        out.extend_from_slice(self.origin.as_bytes());
+        out.extend_from_slice(&self.seq.to_be_bytes());
+        out.extend_from_slice(&self.topic.as_raw().to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+}
+
+/// A published payload as it travels: the signed body plus a hop-rewritten ttl.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flood {
+    /// Remaining hops before the frame is no longer forwarded. Not signed; every hop
+    /// rewrites it.
+    pub ttl: u8,
+    /// The signed content.
+    pub body: FloodBody,
+    /// The origin's signature over [`FloodBody::signing_bytes`].
+    pub signature: Signature,
+}
+
 impl Frame {
     /// Encodes the frame. Never longer than [`MAX_FRAME_LEN`].
     #[must_use]
@@ -166,6 +226,17 @@ impl Frame {
                 out.extend_from_slice(data.dst.as_bytes());
                 out.push(data.ttl);
                 out.extend_from_slice(data.payload.as_bytes());
+                out
+            }
+            Frame::Flood(flood) => {
+                let payload = flood.body.payload.as_bytes();
+                let mut out = header(KIND_FLOOD, FLOOD_HEADER_LEN + payload.len());
+                out.extend_from_slice(flood.body.origin.as_bytes());
+                out.extend_from_slice(&flood.body.seq.to_be_bytes());
+                out.push(flood.ttl);
+                out.extend_from_slice(&flood.body.topic.as_raw().to_be_bytes());
+                out.extend_from_slice(flood.signature.as_bytes());
+                out.extend_from_slice(payload);
                 out
             }
         }
@@ -219,6 +290,25 @@ impl Frame {
                     dst,
                     ttl,
                     payload,
+                })
+            }
+            KIND_FLOOD => {
+                let origin = NodeId::from_bytes(r.array()?);
+                let seq = r.u64()?;
+                let ttl = r.u8()?;
+                let topic = Topic::from_raw(r.u16()?);
+                let signature = Signature::from_bytes(r.array()?);
+                let payload = Payload::new(r.take_rest().to_vec())
+                    .map_err(|_| DecodeError::new(DecodeErrorKind::TooLong))?;
+                Frame::Flood(Flood {
+                    ttl,
+                    body: FloodBody {
+                        origin,
+                        seq,
+                        topic,
+                        payload,
+                    },
+                    signature,
                 })
             }
             kind => return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind))),

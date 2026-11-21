@@ -191,7 +191,7 @@ impl Node {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(data),
-            Err(_) => {}
+            Ok(Frame::Flood(_)) | Err(_) => {}
         }
     }
 

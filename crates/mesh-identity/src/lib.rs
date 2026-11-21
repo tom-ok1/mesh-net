@@ -1,4 +1,4 @@
-//! Node identity: Ed25519 keys, LSA and announcement signing, and verification against
+//! Node identity: Ed25519 keys, LSA, announcement and Flood signing, and verification against
 //! a static trust list.
 //!
 //! Pure: key material arrives as bytes chosen by the caller, so randomness stays injectable.
@@ -24,4 +24,4 @@ mod trust;
 
 pub use error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 pub use key::NodeKey;
-pub use trust::{TrustedKeys, VerifiedAnnounce, VerifiedLsa};
+pub use trust::{TrustedKeys, VerifiedAnnounce, VerifiedFlood, VerifiedLsa};

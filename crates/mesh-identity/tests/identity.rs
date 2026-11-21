@@ -1,5 +1,8 @@
 use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
-use mesh_wire::{AddrList, Announce, AnnounceBody, Frame, Lsa, NeighborList, NodeId};
+use mesh_wire::{
+    AddrList, Announce, AnnounceBody, Flood, FloodBody, Frame, Lsa, NeighborList, NodeId, Payload,
+    Topic,
+};
 use proptest::prelude::*;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -285,6 +288,96 @@ fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestRe
     };
     assert_eq!(
         trusted.verify_announce(forged).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    Ok(())
+}
+
+fn flooded(seed: u8, seq: u64, payload: &[u8]) -> TestResult<(TrustedKeys, Flood)> {
+    let key = NodeKey::from_seed([seed; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let payload = Payload::new(payload.to_vec())?;
+    let flood = key.sign_flood(seq, Topic::from_raw(3), payload, 8);
+    Ok((trusted, flood.into_flood()))
+}
+
+#[test]
+fn signed_flood_verifies_after_a_wire_round_trip() -> TestResult<()> {
+    let (trusted, flood) = flooded(1, 7, b"state")?;
+    let Frame::Flood(decoded) = Frame::decode(&Frame::Flood(flood.clone()).encode())? else {
+        return Err("not a flood".into());
+    };
+    assert_eq!(trusted.verify_flood(decoded)?.as_flood(), &flood);
+    Ok(())
+}
+
+#[test]
+fn changing_the_flood_ttl_keeps_the_signature_valid() -> TestResult<()> {
+    let (trusted, mut flood) = flooded(1, 7, b"state")?;
+    flood.ttl = 0;
+    assert_eq!(trusted.verify_flood(flood)?.ttl(), 0);
+    Ok(())
+}
+
+#[test]
+fn flood_with_changed_seq_topic_or_payload_is_rejected() -> TestResult<()> {
+    let (trusted, flood) = flooded(1, 7, b"state")?;
+    let mut bumped = flood.clone();
+    bumped.body.seq = u64::MAX / 2;
+    let mut moved = flood.clone();
+    moved.body.topic = Topic::from_raw(4);
+    let mut rewritten = flood;
+    rewritten.body.payload = Payload::new(b"other".to_vec())?;
+    for forged in [bumped, moved, rewritten] {
+        assert_eq!(
+            trusted.verify_flood(forged).unwrap_err().kind(),
+            VerifyErrorKind::BadSignature
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn flood_claiming_another_trusted_origin_is_rejected() -> TestResult<()> {
+    let (_, mut flood) = flooded(1, 7, b"state")?;
+    let victim = NodeKey::from_seed([2; 32]).node_id();
+    let trusted = TrustedKeys::new([NodeKey::from_seed([1; 32]).node_id(), victim])?;
+    flood.body.origin = victim;
+    assert_eq!(
+        trusted.verify_flood(flood).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    Ok(())
+}
+
+#[test]
+fn flood_from_an_untrusted_key_is_rejected() -> TestResult<()> {
+    let (_, flood) = flooded(1, 7, b"")?;
+    let other = TrustedKeys::new([NodeKey::from_seed([2; 32]).node_id()])?;
+    assert_eq!(
+        other.verify_flood(flood).unwrap_err().kind(),
+        VerifyErrorKind::UntrustedOrigin
+    );
+    Ok(())
+}
+
+#[test]
+fn an_lsa_signature_is_not_valid_for_a_flood() -> TestResult<()> {
+    let key = NodeKey::from_seed([1; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let lsa = key.sign_lsa(7, NeighborList::default(), 1_000).into_lsa();
+    let forged = Flood {
+        ttl: 8,
+        body: FloodBody {
+            origin: key.node_id(),
+            seq: 7,
+            topic: Topic::from_raw(0),
+            payload: Payload::default(),
+        },
+        signature: lsa.signature,
+    };
+    assert_eq!(
+        trusted.verify_flood(forged).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
     );
     Ok(())

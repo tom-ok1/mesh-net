@@ -1,6 +1,6 @@
 use mesh_wire::{
-    CapacityError, Data, DecodeErrorKind, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, MAX_NEIGHBORS,
-    MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature,
+    CapacityError, Data, DecodeErrorKind, Flood, FloodBody, Frame, Hello, Lsa, LsaBody,
+    MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature, Topic,
 };
 use proptest::prelude::*;
 
@@ -64,7 +64,39 @@ fn frame() -> impl Strategy<Value = Frame> {
                 payload: Payload::new(bytes).ok()?,
             }))
         });
-    prop_oneof![hello, lsa, data]
+    let flood = (
+        any::<u8>(),
+        node_id(),
+        any::<u64>(),
+        any::<u16>(),
+        any::<[u8; 32]>(),
+        proptest::collection::vec(any::<u8>(), 0..512),
+    )
+        .prop_filter_map(
+            "payload fits",
+            |(ttl, origin, seq, topic, sig_half, bytes)| {
+                let mut sig = [0u8; 64];
+                sig[32..].copy_from_slice(&sig_half);
+                Some(Frame::Flood(Flood {
+                    ttl,
+                    body: FloodBody {
+                        origin,
+                        seq,
+                        topic: Topic::from_raw(topic),
+                        payload: Payload::new(bytes).ok()?,
+                    },
+                    signature: Signature::from_bytes(sig),
+                }))
+            },
+        );
+    prop_oneof![hello, lsa, data, flood]
+}
+
+const DATA_HEADER_LEN: usize = 2 + 32 + 32 + 1;
+const FLOOD_HEADER_LEN: usize = 2 + 32 + 8 + 1 + 2 + 64;
+
+fn has_payload(f: &Frame) -> bool {
+    matches!(f, Frame::Data(_) | Frame::Flood(_))
 }
 
 proptest! {
@@ -78,8 +110,11 @@ proptest! {
     #[test]
     fn every_strict_prefix_is_rejected(f in frame()) {
         let bytes = f.encode();
-        let is_data = matches!(f, Frame::Data(_));
-        let min_len = if is_data { 2 + 32 + 32 + 1 } else { bytes.len() };
+        let min_len = match f {
+            Frame::Data(_) => DATA_HEADER_LEN,
+            Frame::Flood(_) => FLOOD_HEADER_LEN,
+            _ => bytes.len(),
+        };
         for cut in 0..min_len.min(bytes.len()) {
             prop_assert!(Frame::decode(&bytes[..cut]).is_err(), "prefix {cut} accepted");
         }
@@ -87,7 +122,7 @@ proptest! {
 
     #[test]
     fn a_trailing_byte_is_rejected_for_fixed_length_frames(f in frame(), extra in any::<u8>()) {
-        prop_assume!(!matches!(f, Frame::Data(_)));
+        prop_assume!(!has_payload(&f));
         let mut bytes = f.encode();
         bytes.push(extra);
         prop_assert_eq!(Frame::decode(&bytes).unwrap_err().kind(), DecodeErrorKind::TrailingBytes);
@@ -131,6 +166,10 @@ fn unknown_kind_is_rejected() {
     assert_eq!(
         Frame::decode(&[1, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
+    );
+    assert_eq!(
+        Frame::decode(&[1, 6]).unwrap_err().kind(),
+        DecodeErrorKind::UnknownKind(6)
     );
 }
 
@@ -209,8 +248,29 @@ fn too_many_neighbors_cannot_be_built() {
     );
 }
 
+fn flood_frame(payload: Vec<u8>) -> Result<Frame, CapacityError> {
+    Ok(Frame::Flood(Flood {
+        ttl: 1,
+        body: FloodBody {
+            origin: id(1),
+            seq: 2,
+            topic: Topic::from_raw(3),
+            payload: Payload::new(payload)?,
+        },
+        signature: Signature::from_bytes([4; 64]),
+    }))
+}
+
 #[test]
-fn largest_payload_fills_the_frame_exactly() {
+fn largest_payload_fills_a_flood_frame_exactly() {
+    let f = flood_frame(vec![0xee; MAX_PAYLOAD_LEN]).unwrap();
+    let bytes = f.encode();
+    assert_eq!(bytes.len(), MAX_FRAME_LEN);
+    assert_eq!(Frame::decode(&bytes).unwrap(), f);
+}
+
+#[test]
+fn largest_payload_round_trips_in_a_data_frame() {
     let f = Frame::Data(Data {
         src: id(1),
         dst: id(2),
@@ -218,12 +278,12 @@ fn largest_payload_fills_the_frame_exactly() {
         payload: Payload::new(vec![0xee; MAX_PAYLOAD_LEN]).unwrap(),
     });
     let bytes = f.encode();
-    assert_eq!(bytes.len(), MAX_FRAME_LEN);
+    assert_eq!(bytes.len(), DATA_HEADER_LEN + MAX_PAYLOAD_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
 
 #[test]
-fn frame_longer_than_limit_is_rejected() {
+fn data_payload_above_the_shared_limit_is_rejected() {
     let mut bytes = Frame::Data(Data {
         src: id(1),
         dst: id(2),
@@ -231,6 +291,17 @@ fn frame_longer_than_limit_is_rejected() {
         payload: Payload::new(vec![0; MAX_PAYLOAD_LEN]).unwrap(),
     })
     .encode();
+    bytes.push(0);
+    assert!(bytes.len() < MAX_FRAME_LEN);
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::TooLong
+    );
+}
+
+#[test]
+fn frame_longer_than_limit_is_rejected() {
+    let mut bytes = flood_frame(vec![0; MAX_PAYLOAD_LEN]).unwrap().encode();
     bytes.push(0);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
@@ -339,11 +410,64 @@ fn data_matches_the_adr_layout() {
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
 
+fn golden_flood() -> Result<Frame, CapacityError> {
+    Ok(Frame::Flood(Flood {
+        ttl: 9,
+        body: FloodBody {
+            origin: id(0xaa),
+            seq: 0x0506_0708_090a_0b0c,
+            topic: Topic::from_raw(0x0d0e),
+            payload: Payload::new(b"xyz".to_vec())?,
+        },
+        signature: Signature::from_bytes([0x5c; 64]),
+    }))
+}
+
+#[test]
+fn flood_matches_the_adr_layout() {
+    let golden = cat(&[
+        &[1, 5],
+        &[0xaa; 32],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[9],
+        &[0x0d, 0x0e],
+        &[0x5c; 64],
+        b"xyz",
+    ]);
+    assert_eq!(golden_flood().unwrap().encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), golden_flood().unwrap());
+}
+
+#[test]
+fn flood_signing_bytes_match_the_adr() {
+    let Frame::Flood(flood) = golden_flood().unwrap() else {
+        unreachable!()
+    };
+    let golden = cat(&[
+        b"mesh-flood-v1",
+        &[0xaa; 32],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0x0d, 0x0e],
+        b"xyz",
+    ]);
+    assert_eq!(flood.body.signing_bytes(), golden);
+}
+
+#[test]
+fn flood_signature_does_not_cover_ttl() {
+    let Frame::Flood(mut flood) = golden_flood().unwrap() else {
+        unreachable!()
+    };
+    let before = flood.body.signing_bytes();
+    flood.ttl = 0;
+    assert_eq!(flood.body.signing_bytes(), before);
+}
+
 #[test]
 fn limits_match_the_adr() {
     assert_eq!(MAX_FRAME_LEN, 65_535);
     assert_eq!(MAX_NEIGHBORS, 1024);
-    assert_eq!(MAX_PAYLOAD_LEN, 65_468);
+    assert_eq!(MAX_PAYLOAD_LEN, 65_426);
 }
 
 #[test]

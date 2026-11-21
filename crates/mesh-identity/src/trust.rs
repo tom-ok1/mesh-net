@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::VerifyingKey;
-use mesh_wire::{Announce, AnnounceBody, Lsa, LsaBody, NodeId, Signature};
+use mesh_wire::{Announce, AnnounceBody, Flood, FloodBody, Lsa, LsaBody, NodeId, Signature};
 
 use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 
@@ -108,6 +108,35 @@ impl TrustedKeys {
             &announce.signature,
         )?;
         Ok(VerifiedAnnounce::new(announce))
+    }
+
+    /// Checks that `flood` was signed by its trusted origin, as [`TrustedKeys::verify`]
+    /// does for LSAs. Its signing tag differs from the LSA and announcement tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VerifyError`] if the origin is not trusted or the signature does not
+    /// match the signed fields.
+    ///
+    /// ```
+    /// use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
+    /// use mesh_wire::{Payload, Topic};
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let trusted = TrustedKeys::new([key.node_id()])?;
+    /// let mut flood = key.sign_flood(1, Topic::from_raw(1), Payload::default(), 8).into_flood();
+    /// flood.body.topic = Topic::from_raw(2);
+    /// let err = trusted.verify_flood(flood).unwrap_err();
+    /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn verify_flood(&self, flood: Flood) -> Result<VerifiedFlood, VerifyError> {
+        self.check(
+            flood.body.origin,
+            &flood.body.signing_bytes(),
+            &flood.signature,
+        )?;
+        Ok(VerifiedFlood::new(flood))
     }
 
     fn check(
@@ -222,5 +251,59 @@ impl VerifiedAnnounce {
     #[must_use]
     pub fn into_announce(self) -> Announce {
         self.announce
+    }
+}
+
+/// A Flood whose signature is known to be valid: signed locally or checked by
+/// [`TrustedKeys::verify_flood`].
+///
+/// Only the unsigned ttl can change.
+///
+/// ```
+/// use mesh_identity::NodeKey;
+/// use mesh_wire::{Payload, Topic};
+///
+/// let flood = NodeKey::from_seed([1; 32]).sign_flood(1, Topic::from_raw(3), Payload::default(), 8);
+/// assert_eq!(flood.with_ttl(7).ttl(), 7);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFlood {
+    flood: Flood,
+}
+
+impl VerifiedFlood {
+    pub(crate) fn new(flood: Flood) -> Self {
+        Self { flood }
+    }
+
+    /// The signed content.
+    #[must_use]
+    pub fn body(&self) -> &FloodBody {
+        &self.flood.body
+    }
+
+    /// The remaining hops.
+    #[must_use]
+    pub fn ttl(&self) -> u8 {
+        self.flood.ttl
+    }
+
+    /// The same Flood with a rewritten ttl; the signature stays valid.
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: u8) -> Self {
+        self.flood.ttl = ttl;
+        self
+    }
+
+    /// The wire form, for sending.
+    #[must_use]
+    pub fn as_flood(&self) -> &Flood {
+        &self.flood
+    }
+
+    /// Unwraps the wire form.
+    #[must_use]
+    pub fn into_flood(self) -> Flood {
+        self.flood
     }
 }

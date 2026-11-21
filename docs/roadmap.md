@@ -14,18 +14,33 @@ only orders them. An item moves into an ADR when work on it starts.
 
 - ADR 0004 (accepted): predefined nodes on the same L2 segment find each other and
   link automatically, and recover after a restart.
+- ADR 0005 (proposed): signed flooding to every node, the application contract
+  (`send`, `publish`, deliveries) and mesh-node, an embeddable library, so drone-mesh
+  can run on this mesh. Only its mesh-wire step can start before ADR 0004 lands; the
+  rest touches the same crates.
 
 ## Future (not scheduled, each needs its own ADR)
 
+- **Entity and Task layer.** drone-mesh's meshd (its docs/meshd-api.md) defines
+  entities (state, newest source time wins) and tasks (commands with a forward-only
+  state machine whose versions only the owner node writes) over HTTP, on top of a
+  delivery layer. The plan is to bring that layer into this repository later. AGENTS.md
+  keeps Entity/Task out of scope today, so this first needs an ADR that changes the
+  scope. Agreed so far (2026-11-21): the owner of an entity is the node that publishes
+  it; a task is created by `send` to that node and fails at once if the entity is
+  unknown or unreachable; task kinds and their parameters are static types, and an
+  agent declares which kinds it accepts in its entity; no task definitions at run time.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
-  Consequences). Sign Data at the origin so the destination can verify it.
+  Consequences). Sign Data at the origin so the destination can verify it. Floods
+  are already signed (ADR 0005).
 - **Gossip-based membership.** Replace the static trust list with membership that
   changes at run time, spread by gossip. This also makes key distribution dynamic
   (admission, revocation), so it subsumes key revocation from the ADR 0003 exclusions.
 - **Publish/subscribe dissemination.** Applications publish to and subscribe to
   topics instead of addressing a node. A publish is sent into the mesh as is; a
-  subscribe fetches current data from neighbours. Start with flooding. Payloads stay
-  opaque bytes; topics are a dissemination concept, not an entity model.
+  subscribe fetches current data from neighbours. ADR 0005 is the first step
+  (flooding, no retention); fetching on subscribe and routing by subscription remain.
+  Payloads stay opaque bytes; topics are a dissemination concept, not an entity model.
 
 Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, QoS,
 flooding rate limits, hierarchical areas.

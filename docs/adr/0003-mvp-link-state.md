@@ -58,6 +58,7 @@ A frame is exactly one link message; the link provides boundaries.
 - Kind values: Hello = 1, Lsa = 2, Data = 3. All integers are big-endian.
 - `MAX_FRAME_LEN` = 65535 bytes. `MAX_NEIGHBORS` = 1024 (the largest LSA is
   32880 bytes). Data payloads fill the rest of the frame, up to 65468 bytes.
+  ADR 0005 lowers this to 65426 bytes, the limit shared with Flood (kind 5).
 - LSA signing bytes = the ASCII tag `mesh-lsa-v1` (11 bytes, no terminator)
   followed by origin, seq, count and neighbors exactly as encoded in the frame.
 - Golden byte strings for each kind live in mesh-wire's tests and must change
