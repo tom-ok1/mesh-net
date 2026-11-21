@@ -1,7 +1,8 @@
 # mesh
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Status: Phase 2 (meshd runs the protocol over authenticated QUIC links). See docs/adr/0002 and 0003.
+Status: MVP done (Phase 1 and 2: meshd runs the protocol over authenticated QUIC links).
+See docs/adr/0002 and 0003; what comes next is in docs/roadmap.md.
 
 ## Try it
 

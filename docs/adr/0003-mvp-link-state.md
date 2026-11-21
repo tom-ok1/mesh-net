@@ -117,8 +117,9 @@ A frame is exactly one link message; the link provides boundaries.
   neighbors are signed), and outsiders cannot reach the field once links run over
   TLS. Accepted for the MVP; the worst case is premature expiry or a stale LSA
   lingering until the origin's next refresh replaces it.
-- Binding the link's TLS identity to `NodeId` (ADR 0002, open) is decided in Phase 2.
-  Until then mesh-proto trusts the `sender` in Hello as reported by the link.
+- Binding the link's TLS identity to `NodeId` was decided in ADR 0002 (Peer
+  authentication binding): `link_up` takes the authenticated peer, and a Hello whose
+  sender is not that peer is dropped.
 
 ## Enforced by
 

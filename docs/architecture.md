@@ -1,7 +1,7 @@
 # Architecture
 
-Status: boundaries only. Protocol design and MVP scope are decided separately
-(see docs/adr/). Crate names and boundaries are enforced by `harness/arch.toml`.
+Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
+contract in docs/adr/0002. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Crates
 
@@ -45,4 +45,5 @@ without touching mesh-proto or mesh-runtime.
 - Only meshd (the composition root) names a concrete link.
 - mesh-sim does not use links at all; it models the network below mesh-proto (R-013).
 
-The shape of the contract itself is an open design question (see docs/adr/0002).
+The contract is decided in docs/adr/0002: a link is one reliable, ordered, message-oriented
+channel to one peer, and exists only once that peer is authenticated and trusted.

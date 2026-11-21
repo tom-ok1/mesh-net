@@ -1,0 +1,111 @@
+# 0004: Automatic connection among predefined nodes
+
+Status: accepted
+
+## Context
+
+After the MVP (ADR 0003), every node is started with a trust list of `NodeId`s and a
+separate list of `--dial` addresses. The operator must decide by hand which node dials
+which, and keep the two lists consistent. Only the dialing side re-dials after a
+failure; a node that is only ever dialed waits until its peer comes back to it.
+
+The goal of this phase is that a set of nodes defined in advance connects by itself
+and recovers by itself: if a node's process is running and reachable, the mesh links
+to it without per-node wiring, and after a crash or restart it rejoins without
+manual action.
+
+Peers, in the sense of a direct link, are machines on the same L2 segment. A node
+reaches nodes beyond its segment through relays (ADR 0003 routing); no node is
+expected to link directly to every other node.
+
+A simulation with all links coming up at once (time-shortened config, seed 1)
+exceeded mesh-sim's storm budget for a full mesh at 30 nodes and for a log-degree
+topology at 60 nodes. Every adjacency change re-originates and floods, and every
+adjacency-up sends the whole LSDB. Manual `--dial` never brought many links up at the
+same moment; automatic connection does.
+
+## Scope
+
+In:
+
+- Finding the addresses of predefined nodes on the local L2 segment.
+- Connecting automatically to the predefined nodes found there, and re-establishing
+  links when a process restarts or a link fails.
+
+Out (see docs/roadmap.md):
+
+- Membership that changes at run time, gossip, dynamic key distribution.
+- End-to-end authenticity of Data.
+- Publish/subscribe dissemination.
+- Discovery beyond the L2 segment and NAT traversal. Explicit `--dial` stays
+  available for links that discovery cannot find.
+
+The trust model of ADR 0003 is unchanged: only predefined, trusted keys may connect.
+
+## Decision
+
+- **What is shared.** The predefined nodes are described by `NodeId`s only: the
+  existing trust list. Addresses are not configured; they are learned at run time
+  from announcements on the L2 segment.
+- **How addresses are found.** Each node periodically sends an announcement by UDP
+  multicast scoped to the link (IPv6 `ff02::/16`, or IPv4 with TTL 1), on every
+  interface, more often right after start. It does not use raw L2 frames: they need
+  privileges, differ per OS, and QUIC runs over IP anyway.
+- **Announcements are signed and carry their own addresses.** An announcement holds
+  the `NodeId`, the node's listening addresses, a sequence number and an Ed25519
+  signature over all of them. A receiver dials only the signed addresses, never the
+  packet's source address, so replaying a genuine announcement from another host
+  only repeats the true addresses. An announcement whose sequence number is not
+  higher than the last one accepted from that node is dropped. So that a restarted
+  node is not dropped, its sequence numbers start from the wall-clock time at process
+  start (passed in by the runtime, R-001), and a receiver forgets a node's last
+  sequence number once the node has been silent for an expiry interval, which also
+  readmits a node whose clock went backwards. Announcements from keys
+  not on the trust list are ignored. The link handshake still authenticates the peer
+  independently (ADR 0002). An IPv6 link-local address is dialed on the interface
+  the announcement arrived on.
+- **Which pairs link.** A node does not link to every peer it discovers. It links to a
+  bounded set chosen deterministically from `NodeId` order, so every node with the
+  same view makes the same choice.
+- **Who dials.** For each chosen pair, the lower `NodeId` dials and the higher only
+  accepts, so a pair never holds two links from discovery.
+- **Origination hold-down.** mesh-proto coalesces adjacency changes within a
+  hold-down interval into one LSA origination, so links coming up together do not
+  cause a storm. This narrows the ADR 0003 exclusion of flooding rate limits to this
+  one mechanism.
+- **Re-dial.** Exponential backoff with jitter drawn from the injected RNG, reset on
+  success. An announcement from a peer triggers a dial at once, so recovery after a
+  restart does not wait for the backoff.
+- **Where the logic lives.** Peer selection, dial direction, backoff and hold-down are
+  pure and sans-IO, tested in mesh-sim. mesh-runtime executes the dials, generic over
+  the link contract. Sending and receiving announcements on the network is a
+  transport-specific component that only meshd chooses, like a concrete link.
+
+The degree bound, the hold-down interval and the backoff limits are set by the done
+criterion below, not chosen in advance.
+
+### Done when
+
+- mesh-sim: 100 nodes started at once, with links chosen by the selection rule,
+  converge within the storm budget over 20 seeds, and a restarted node rejoins.
+- Tests: a genuine announcement replayed from another host never makes a node dial
+  an address the announcement does not sign; a forged or untrusted one is ignored; a
+  restarted node's announcements are accepted.
+- A command transcript: three or more meshd processes on one host, started with the
+  trust list only (no `--dial`), link up and relay, and a killed and restarted
+  process rejoins without manual action.
+
+## Consequences
+
+- The crate placement of the announcement component and its contract change
+  harness/arch.toml; that change lands with the implementation.
+- On one segment, nodes whose views of the discovered set differ may briefly choose
+  different pairs; links converge once the views agree.
+- The hold-down delays topology changes by up to its interval.
+- A node whose wall clock went backwards across a restart rejoins only after the
+  expiry interval.
+
+## Enforced by
+
+To be written with the implementation: mesh-sim scenarios for the done criterion,
+arch-check entries for the announcement component, R-004 for the backoff jitter.
