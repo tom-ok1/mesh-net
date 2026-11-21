@@ -1,9 +1,9 @@
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};
-use mesh_wire::{Lsa, LsaBody, NeighborList, NodeId, Signature};
+use mesh_wire::{AddrList, Announce, AnnounceBody, Lsa, LsaBody, NeighborList, NodeId, Signature};
 
-use crate::trust::VerifiedLsa;
+use crate::trust::{VerifiedAnnounce, VerifiedLsa};
 
 /// A node's private signing key.
 ///
@@ -61,6 +61,33 @@ impl NodeKey {
         let signature = self.signing.sign(&body.signing_bytes());
         VerifiedLsa::new(Lsa {
             lifetime_ms,
+            body,
+            signature: Signature::from_bytes(signature.to_bytes()),
+        })
+    }
+}
+
+impl NodeKey {
+    /// Signs an announcement of this node's own addresses (docs/adr/0004).
+    ///
+    /// ```
+    /// use mesh_identity::NodeKey;
+    /// use mesh_wire::AddrList;
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let announce = key.sign_announce(5, AddrList::new([b"here".to_vec()])?);
+    /// assert_eq!(announce.body().origin, key.node_id());
+    /// # Ok::<(), mesh_wire::CapacityError>(())
+    /// ```
+    #[must_use]
+    pub fn sign_announce(&self, seq: u64, addrs: AddrList) -> VerifiedAnnounce {
+        let body = AnnounceBody {
+            origin: self.id,
+            seq,
+            addrs,
+        };
+        let signature = self.signing.sign(&body.signing_bytes());
+        VerifiedAnnounce::new(Announce {
             body,
             signature: Signature::from_bytes(signature.to_bytes()),
         })

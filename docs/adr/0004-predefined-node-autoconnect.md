@@ -84,6 +84,24 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
 The degree bound, the hold-down interval and the backoff limits are set by the done
 criterion below, not chosen in advance.
 
+### Announcement wire format
+
+One announcement is one datagram, in the ADR 0003 style (big-endian, hand-written):
+
+    announce = version:u8 (=1) kind:u8 (=4) origin:NodeId seq:u64
+               count:u8 (len:u8 addr:[u8; len])*count signature:[u8;64]
+
+- Kind 4 is never a link frame: `Frame::decode` rejects it, and `Announce::decode`
+  rejects every link frame kind.
+- At most 8 addresses of at most 64 bytes each, so the largest announcement is 627
+  bytes. Addresses are opaque to mesh-wire and mesh-proto; the announcing transport
+  encodes them, in order of preference.
+- Signing bytes = the ASCII tag `mesh-announce-v1` followed by origin, seq, count and
+  addresses exactly as encoded. The tag differs from the LSA tag, so a signature for
+  one is never valid for the other.
+- Golden bytes live in mesh-wire's tests (`announce_matches_the_adr_layout`) and
+  change only together with this section.
+
 ### Done when
 
 - mesh-sim: 100 nodes started at once, with links chosen by the selection rule,

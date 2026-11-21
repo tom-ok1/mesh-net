@@ -36,6 +36,10 @@ pub enum DecodeErrorKind {
     NeighborsNotCanonical,
     /// Bytes remain after the last field.
     TrailingBytes,
+    /// The announcement lists more than [`crate::MAX_ANNOUNCE_ADDRS`] addresses.
+    TooManyAddrs,
+    /// An announced address is longer than [`crate::MAX_ADDR_LEN`] bytes.
+    AddrTooLong,
 }
 
 impl DecodeError {
@@ -74,6 +78,16 @@ impl fmt::Display for DecodeError {
                 f.write_str("LSA neighbors are not strictly ascending")
             }
             DecodeErrorKind::TrailingBytes => f.write_str("trailing bytes after frame"),
+            DecodeErrorKind::TooManyAddrs => write!(
+                f,
+                "announcement lists more than {} addresses",
+                crate::MAX_ANNOUNCE_ADDRS
+            ),
+            DecodeErrorKind::AddrTooLong => write!(
+                f,
+                "announced address longer than {} bytes",
+                crate::MAX_ADDR_LEN
+            ),
         }
     }
 }

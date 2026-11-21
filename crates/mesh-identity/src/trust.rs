@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::VerifyingKey;
-use mesh_wire::{Lsa, LsaBody, NodeId};
+use mesh_wire::{Announce, AnnounceBody, Lsa, LsaBody, NodeId, Signature};
 
 use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 
@@ -76,15 +76,53 @@ impl TrustedKeys {
     /// # Ok::<(), mesh_identity::InvalidKeyError>(())
     /// ```
     pub fn verify(&self, lsa: Lsa) -> Result<VerifiedLsa, VerifyError> {
-        let origin = lsa.body.origin;
+        self.check(lsa.body.origin, &lsa.body.signing_bytes(), &lsa.signature)?;
+        Ok(VerifiedLsa::new(lsa))
+    }
+
+    /// Checks that `announce` was signed by its trusted origin, as [`TrustedKeys::verify`]
+    /// does for LSAs. The two use different signing tags, so neither signature is
+    /// valid for the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VerifyError`] if the origin is not trusted or the signature does not
+    /// match the signed fields.
+    ///
+    /// ```
+    /// use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
+    /// use mesh_wire::AddrList;
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let trusted = TrustedKeys::new([key.node_id()])?;
+    /// let mut announce = key.sign_announce(1, AddrList::default()).into_announce();
+    /// announce.body.addrs = AddrList::new([b"elsewhere".to_vec()])?;
+    /// let err = trusted.verify_announce(announce).unwrap_err();
+    /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn verify_announce(&self, announce: Announce) -> Result<VerifiedAnnounce, VerifyError> {
+        self.check(
+            announce.body.origin,
+            &announce.body.signing_bytes(),
+            &announce.signature,
+        )?;
+        Ok(VerifiedAnnounce::new(announce))
+    }
+
+    fn check(
+        &self,
+        origin: NodeId,
+        signed: &[u8],
+        signature: &Signature,
+    ) -> Result<(), VerifyError> {
         let key = self
             .keys
             .get(&origin)
             .ok_or_else(|| VerifyError::new(VerifyErrorKind::UntrustedOrigin, origin))?;
-        let signature = ed25519_dalek::Signature::from_bytes(lsa.signature.as_bytes());
-        key.verify_strict(&lsa.body.signing_bytes(), &signature)
-            .map_err(|_| VerifyError::new(VerifyErrorKind::BadSignature, origin))?;
-        Ok(VerifiedLsa::new(lsa))
+        let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
+        key.verify_strict(signed, &signature)
+            .map_err(|_| VerifyError::new(VerifyErrorKind::BadSignature, origin))
     }
 }
 
@@ -145,5 +183,44 @@ impl VerifiedLsa {
     #[must_use]
     pub fn into_lsa(self) -> Lsa {
         self.lsa
+    }
+}
+
+/// An announcement whose signature is known to be valid: signed locally or checked by
+/// [`TrustedKeys::verify_announce`].
+///
+/// ```
+/// use mesh_identity::NodeKey;
+/// use mesh_wire::AddrList;
+///
+/// let announce = NodeKey::from_seed([1; 32]).sign_announce(2, AddrList::default());
+/// assert_eq!(announce.body().seq, 2);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAnnounce {
+    announce: Announce,
+}
+
+impl VerifiedAnnounce {
+    pub(crate) fn new(announce: Announce) -> Self {
+        Self { announce }
+    }
+
+    /// The signed content.
+    #[must_use]
+    pub fn body(&self) -> &AnnounceBody {
+        &self.announce.body
+    }
+
+    /// The wire form, for sending.
+    #[must_use]
+    pub fn as_announce(&self) -> &Announce {
+        &self.announce
+    }
+
+    /// Unwraps the wire form.
+    #[must_use]
+    pub fn into_announce(self) -> Announce {
+        self.announce
     }
 }

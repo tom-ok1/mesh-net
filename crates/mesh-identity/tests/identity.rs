@@ -1,5 +1,5 @@
 use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
-use mesh_wire::{Frame, Lsa, NeighborList, NodeId};
+use mesh_wire::{AddrList, Announce, AnnounceBody, Frame, Lsa, NeighborList, NodeId};
 use proptest::prelude::*;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -224,4 +224,68 @@ fn key_with_a_torsion_component_cannot_be_trusted() {
     let mixed = NodeId::from_bytes((point + EIGHT_TORSION[1]).compress().to_bytes());
     assert!(TrustedKeys::new([honest]).is_ok());
     assert!(TrustedKeys::new([mixed]).is_err());
+}
+
+fn announced(seed: u8, seq: u64, addrs: &[&[u8]]) -> TestResult<(TrustedKeys, Announce)> {
+    let key = NodeKey::from_seed([seed; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let addrs = AddrList::new(addrs.iter().map(|a| a.to_vec()))?;
+    Ok((trusted, key.sign_announce(seq, addrs).into_announce()))
+}
+
+#[test]
+fn signed_announce_verifies_after_a_wire_round_trip() -> TestResult<()> {
+    let (trusted, announce) = announced(1, 7, &[b"a", b"bb"])?;
+    let decoded = Announce::decode(&announce.encode())?;
+    assert_eq!(trusted.verify_announce(decoded)?.as_announce(), &announce);
+    Ok(())
+}
+
+#[test]
+fn announce_with_changed_addresses_or_seq_is_rejected() -> TestResult<()> {
+    let (trusted, announce) = announced(1, 7, &[b"real"])?;
+    let mut moved = announce.clone();
+    moved.body.addrs = AddrList::new([b"attacker".to_vec()])?;
+    assert_eq!(
+        trusted.verify_announce(moved).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    let mut bumped = announce;
+    bumped.body.seq = 8;
+    assert_eq!(
+        trusted.verify_announce(bumped).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    Ok(())
+}
+
+#[test]
+fn announce_from_an_untrusted_key_is_rejected() -> TestResult<()> {
+    let (_, announce) = announced(1, 7, &[])?;
+    let other = TrustedKeys::new([NodeKey::from_seed([2; 32]).node_id()])?;
+    assert_eq!(
+        other.verify_announce(announce).unwrap_err().kind(),
+        VerifyErrorKind::UntrustedOrigin
+    );
+    Ok(())
+}
+
+#[test]
+fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestResult<()> {
+    let key = NodeKey::from_seed([1; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let lsa = key.sign_lsa(7, NeighborList::default(), 1_000).into_lsa();
+    let forged = Announce {
+        body: AnnounceBody {
+            origin: key.node_id(),
+            seq: 7,
+            addrs: AddrList::default(),
+        },
+        signature: lsa.signature,
+    };
+    assert_eq!(
+        trusted.verify_announce(forged).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    Ok(())
 }
