@@ -54,3 +54,15 @@ fn addresses_round_trip_and_garbage_decodes_to_none() {
         assert_eq!(decode_addr(garbage), None, "{garbage:?}");
     }
 }
+
+#[tokio::test]
+async fn a_unicast_datagram_to_the_group_port_is_not_received() {
+    let group = SocketAddrV4::new(Ipv4Addr::new(239, 255, 77, 10), 47_710);
+    let beacon = MulticastBeacon::join(group, local(7_103)).unwrap();
+    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    sender
+        .send_to(b"unicast", (Ipv4Addr::LOCALHOST, group.port()))
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_millis(500), beacon.recv()).await;
+    assert!(got.is_err(), "beacon accepted a unicast datagram: {got:?}");
+}

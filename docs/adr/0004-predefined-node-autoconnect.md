@@ -54,20 +54,32 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
   (`mesh_link_quinn::MulticastBeacon`) is IPv4 only: group 239.255.77.1:7700, TTL 1,
   loopback on so several processes on one host share the group, and the announced
   address is the transport's `--listen` address, which must therefore be a concrete
-  IPv4 address. IPv6 link-local announcements are not implemented yet.
+  IPv4 address. The receiving socket is bound to the group address, so unicast
+  datagrams to the group port from anywhere are not received. IPv6 link-local
+  announcements are not implemented yet.
 - **Announcements are signed and carry their own addresses.** An announcement holds
   the `NodeId`, the node's listening addresses, a sequence number and an Ed25519
   signature over all of them. A receiver dials only the signed addresses, never the
   packet's source address, so replaying a genuine announcement from another host
   only repeats the true addresses. An announcement whose sequence number is not
-  higher than the last one accepted from that node is dropped. So that a restarted
-  node is not dropped, its sequence numbers start from the wall-clock time at process
-  start (passed in by the runtime, R-001), and a receiver forgets a node's last
-  sequence number once the node has been silent for an expiry interval, which also
-  readmits a node whose clock went backwards. Announcements from keys
-  not on the trust list are ignored. The link handshake still authenticates the peer
-  independently (ADR 0002). An IPv6 link-local address is dialed on the interface
-  the announcement arrived on.
+  higher than the last one accepted from that node is dropped, and a receiver keeps
+  that last sequence number for as long as it runs, even after it forgets the node
+  (one number per trusted key). Forgetting it on expiry would let anyone who captured
+  a genuine announcement replay it after the node dies and bring it back, displacing
+  live pairs. So that a restarted node is not dropped, its sequence numbers start from
+  the wall-clock time at process start (passed in by the runtime, R-001). Sequence
+  numbers above `MAX_SEQ` (the LSA ceiling, 2^63 - 1) are dropped, and a node refuses
+  to start with less than 2^32 announcements of room below it. Announcements from
+  keys not on the trust list are ignored. The link handshake still authenticates the
+  peer independently (ADR 0002).
+- **Bounded verification.** Before checking a signature, a receiver drops an
+  announcement for an origin whose signature it checked less than half the startup
+  interval ago. Honest announcements are never that close together, so this bounds
+  the cost of a flood of forged announcements to a few checks per trusted key per
+  second.
+- **Linked peers are not forgotten.** While a link to a peer is up, the peer counts as
+  heard; its expiry starts when the last link goes down. Lost multicast alone never
+  closes a working link.
 - **Which pairs link.** A node does not link to every peer it discovers. Ids are
   points on a ring modulo 2^256; a node's k-th finger (k = 1..256) is the first node
   at or after `id + 2^(256-k)`, and a pair is chosen if either node is a finger of the
@@ -104,9 +116,9 @@ The trust model of ADR 0003 is unchanged: only predefined, trusted keys may conn
 
 Defaults, set by the done criterion: LSA hold-down 1 s; announce every 5 s (jittered
 to 2.5-5 s) plus 3 announcements 250 ms apart at start; expiry 15 s; selection hold
-1 s; backoff 0.5 s doubling to 30 s. Every node verifies every announcement on its
-segment, so the announce interval bounds that cost (about 20 verifications per
-second per node at 100 nodes).
+1 s; backoff 0.5 s doubling to 30 s. Every node verifies every honest announcement
+on its segment, so the announce interval bounds that cost (about 20 verifications
+per second per node at 100 nodes); forged ones are bounded as above.
 
 ### Announcement wire format
 
@@ -144,8 +156,13 @@ One announcement is one datagram, in the ADR 0003 style (big-endian, hand-writte
 - On one segment, nodes whose views of the discovered set differ may briefly choose
   different pairs; links converge once the views agree.
 - The hold-down delays topology changes by up to its interval.
-- A node whose wall clock went backwards across a restart rejoins only after the
-  expiry interval.
+- A node whose wall clock went backwards across a restart is not readmitted by peers
+  that remember a higher sequence number until its clock passes it, or until those
+  peers restart. Accepted: replay protection matters more than a backwards clock.
+- An attacker who can send to the group can send a forged announcement for a trusted
+  origin just before each genuine one and have the genuine one dropped by the
+  verification bound. That only delays discovery of peers that are not yet linked;
+  linked peers are not forgotten.
 
 ## Enforced by
 

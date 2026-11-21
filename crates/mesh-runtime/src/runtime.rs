@@ -348,7 +348,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                             links.insert(id, Attached { out, reader, writer, peer, source });
                             self.node.link_up(now, id, peer);
                             if let Some(d) = &mut self.discovering {
-                                d.discovery.link_up(now, peer);
+                                if source == Source::Discovered(peer) {
+                                    d.discovery.dial_succeeded(now, peer);
+                                } else {
+                                    d.discovery.link_up(now, peer);
+                                }
                             }
                         }
                         Event::DialFailed { peer } => {

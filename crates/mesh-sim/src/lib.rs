@@ -61,6 +61,7 @@ struct SimLink {
     up: bool,
     silent: bool,
     redial_when_heard: bool,
+    dialer: Option<usize>,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
 }
@@ -326,6 +327,14 @@ impl Sim {
 
     /// Connects nodes `a` and `b` with a new link of seeded latency (1..=10 ms).
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
+        self.new_link(a, b, None)
+    }
+
+    fn connect_dialed(&mut self, from: usize, to: usize) -> LinkId {
+        self.new_link(from, to, Some(from))
+    }
+
+    fn new_link(&mut self, a: usize, b: usize, dialer: Option<usize>) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
@@ -338,6 +347,7 @@ impl Sim {
                 up: false,
                 silent: false,
                 redial_when_heard: false,
+                dialer,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
             },
@@ -659,7 +669,7 @@ impl Sim {
         l.up = true;
         l.last_arrival_at_a = self.now;
         l.last_arrival_at_b = self.now;
-        let (a, b) = (l.a, l.b);
+        let (a, b, dialer) = (l.a, l.b, l.dialer);
         let now = self.now;
         let ids = (self.id(b), self.id(a));
         for (end, peer) in [(a, ids.0), (b, ids.1)] {
@@ -667,7 +677,11 @@ impl Sim {
                 node.link_up(now, link, peer);
             }
             if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
-                d.link_up(now, peer);
+                if dialer == Some(end) {
+                    d.dial_succeeded(now, peer);
+                } else {
+                    d.link_up(now, peer);
+                }
             }
         }
         for end in [a, b] {
@@ -802,7 +816,7 @@ impl Sim {
                 let reachable = self.alive.get(to).copied().unwrap_or(false)
                     && self.alive.get(from).copied().unwrap_or(false);
                 if reachable {
-                    self.connect(from, to);
+                    self.connect_dialed(from, to);
                 } else if let Some(Some(d)) = self.discoveries.get_mut(from) {
                     d.dial_failed(now, peer);
                     self.drain(from);

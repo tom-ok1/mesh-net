@@ -18,10 +18,13 @@ const RECV_BUFFER: usize = 2_048;
 /// Announces a [`crate::QuinnTransport`]'s address to the L2 segment by UDP multicast
 /// and receives other nodes' announcements (docs/adr/0004).
 ///
-/// Several processes on one host can share the group: the socket reuses the port and
-/// loops multicast back. Sources of received datagrams are discarded.
+/// Several processes on one host can share the group: the receiving socket reuses the
+/// port and multicast is looped back. The receiving socket is bound to the group
+/// address, so datagrams sent to the port by unicast are not received. Sources of
+/// received datagrams are discarded.
 pub struct MulticastBeacon {
-    socket: UdpSocket,
+    receiver: UdpSocket,
+    sender: UdpSocket,
     group: SocketAddrV4,
     advertised: SocketAddr,
 }
@@ -54,26 +57,33 @@ impl MulticastBeacon {
                 "the listen address must name the interface to announce, not 0.0.0.0",
             ));
         }
-        let socket =
+        let receiver =
             Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(SetupError::new)?;
-        socket.set_reuse_address(true).map_err(SetupError::new)?;
-        socket.set_reuse_port(true).map_err(SetupError::new)?;
-        socket.set_nonblocking(true).map_err(SetupError::new)?;
-        let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, group.port());
-        socket.bind(&any.into()).map_err(SetupError::new)?;
-        socket
+        receiver.set_reuse_address(true).map_err(SetupError::new)?;
+        receiver.set_reuse_port(true).map_err(SetupError::new)?;
+        receiver.set_nonblocking(true).map_err(SetupError::new)?;
+        receiver.bind(&group.into()).map_err(SetupError::new)?;
+        receiver
             .join_multicast_v4(group.ip(), &interface)
             .map_err(SetupError::new)?;
-        socket
+        let sender =
+            Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(SetupError::new)?;
+        sender.set_nonblocking(true).map_err(SetupError::new)?;
+        sender
+            .bind(&SocketAddrV4::new(interface, 0).into())
+            .map_err(SetupError::new)?;
+        sender
             .set_multicast_if_v4(&interface)
             .map_err(SetupError::new)?;
-        socket.set_multicast_ttl_v4(1).map_err(SetupError::new)?;
-        socket
+        sender.set_multicast_ttl_v4(1).map_err(SetupError::new)?;
+        sender
             .set_multicast_loop_v4(true)
             .map_err(SetupError::new)?;
-        let socket = UdpSocket::from_std(socket.into()).map_err(SetupError::new)?;
+        let receiver = UdpSocket::from_std(receiver.into()).map_err(SetupError::new)?;
+        let sender = UdpSocket::from_std(sender.into()).map_err(SetupError::new)?;
         Ok(Self {
-            socket,
+            receiver,
+            sender,
             group,
             advertised,
         })
@@ -92,7 +102,7 @@ impl Beacon for MulticastBeacon {
     }
 
     async fn send(&self, datagram: Vec<u8>) -> Result<(), LinkError> {
-        self.socket
+        self.sender
             .send_to(&datagram, SocketAddr::V4(self.group))
             .await
             .map(drop)
@@ -102,7 +112,7 @@ impl Beacon for MulticastBeacon {
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
         let mut buffer = vec![0u8; RECV_BUFFER];
         let (len, _source) = self
-            .socket
+            .receiver
             .recv_from(&mut buffer)
             .await
             .map_err(|e| LinkError::with_source(LinkErrorKind::Transport, e))?;

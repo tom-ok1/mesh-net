@@ -4,7 +4,10 @@ use std::fmt;
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_wire::{AddrList, Announce, NodeId};
 
+use crate::node::MAX_SEQ;
 use crate::time::Time;
+
+const START_SEQ_HEADROOM: u64 = 1 << 32;
 
 /// Timing of announcements, expiry and re-dialing (docs/adr/0004).
 ///
@@ -24,8 +27,8 @@ pub struct DiscoveryConfig {
     pub startup_announces: u8,
     /// Spacing of the startup announcements.
     pub startup_interval_ms: u64,
-    /// How long a node is remembered without hearing from it. Forgetting it also
-    /// forgets its last sequence number.
+    /// How long a node with no link up is remembered without hearing from it. Its last
+    /// sequence number is kept even after it is forgotten, so replays stay stale.
     pub expiry_ms: u64,
     /// The first re-dial delay after a failure.
     pub backoff_min_ms: u64,
@@ -139,7 +142,6 @@ pub enum DiscoveryOutput {
 #[derive(Debug, Clone)]
 struct Known {
     addrs: AddrList,
-    seq: u64,
     last_heard: Time,
 }
 
@@ -162,6 +164,8 @@ pub struct Discovery {
     addrs: AddrList,
     seq: u64,
     known: BTreeMap<NodeId, Known>,
+    seqs: BTreeMap<NodeId, u64>,
+    last_check: BTreeMap<NodeId, Time>,
     links: BTreeMap<NodeId, usize>,
     targets: BTreeMap<NodeId, Target>,
     partners: BTreeSet<NodeId>,
@@ -172,6 +176,7 @@ pub struct Discovery {
     early_allowed_at: Time,
     startup_left: u8,
     rng: u64,
+    signature_checks: u64,
     outputs: VecDeque<DiscoveryOutput>,
 }
 
@@ -195,6 +200,11 @@ impl Discovery {
         now: Time,
     ) -> Result<Self, DiscoveryConfigError> {
         config.validate()?;
+        if start_seq > MAX_SEQ - START_SEQ_HEADROOM {
+            return Err(DiscoveryConfigError {
+                reason: "start_seq leaves no room below MAX_SEQ for further announcements",
+            });
+        }
         let mut discovery = Self {
             key,
             trusted,
@@ -202,6 +212,8 @@ impl Discovery {
             addrs,
             seq: start_seq,
             known: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+            last_check: BTreeMap::new(),
             links: BTreeMap::new(),
             targets: BTreeMap::new(),
             partners: BTreeSet::new(),
@@ -212,6 +224,7 @@ impl Discovery {
             early_allowed_at: now,
             startup_left: config.startup_announces,
             rng: rng_seed,
+            signature_checks: 0,
             outputs: VecDeque::new(),
         };
         discovery.handle_timeout(now);
@@ -230,21 +243,30 @@ impl Discovery {
         };
         let origin = announce.body.origin;
         let seq = announce.body.seq;
+        let check_gap = self.config.startup_interval_ms / 2;
         if origin == self.key.node_id()
-            || self.known.get(&origin).is_some_and(|held| held.seq >= seq)
+            || seq > MAX_SEQ
+            || !self.trusted.contains(&origin)
+            || self.seqs.get(&origin).is_some_and(|held| *held >= seq)
+            || self
+                .last_check
+                .get(&origin)
+                .is_some_and(|at| now.millis_since(*at) < check_gap)
         {
             return;
         }
+        self.last_check.insert(origin, now);
+        self.signature_checks += 1;
         let Ok(verified) = self.trusted.verify_announce(announce) else {
             return;
         };
         let addrs = verified.into_announce().body.addrs;
+        self.seqs.insert(origin, seq);
         let newly_known = !self.known.contains_key(&origin);
         self.known.insert(
             origin,
             Known {
                 addrs,
-                seq,
                 last_heard: now,
             },
         );
@@ -270,16 +292,10 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// A link to `peer` came up, from any source: a dial, an inbound link or static
-    /// configuration.
+    /// A link to `peer` came up that discovery did not dial: an inbound link or static
+    /// configuration. While any link to `peer` is up, `peer` is not forgotten.
     pub fn link_up(&mut self, now: Time, peer: NodeId) {
         *self.links.entry(peer).or_default() += 1;
-        if self.in_flight.remove(&peer) {
-            self.dialed.insert(peer);
-            if !self.targets.contains_key(&peer) {
-                self.retiring.entry(peer).or_insert(now);
-            }
-        }
         if let Some(target) = self.targets.get_mut(&peer) {
             *target = Target {
                 next_attempt: now,
@@ -289,6 +305,25 @@ impl Discovery {
         }
     }
 
+    /// The link from a [`DiscoveryOutput::Dial`] for `peer` came up. Call this instead
+    /// of [`Discovery::link_up`] for that link: only links reported here can be closed
+    /// by [`DiscoveryOutput::Close`], and only this ends the dial.
+    pub fn dial_succeeded(&mut self, now: Time, peer: NodeId) {
+        self.link_up(now, peer);
+        if self.in_flight.remove(&peer) {
+            self.dialed.insert(peer);
+            if !self.targets.contains_key(&peer) {
+                self.retiring.entry(peer).or_insert(now);
+            }
+        }
+    }
+
+    /// How many announcement signatures this node has checked, for monitoring.
+    #[must_use]
+    pub fn signature_checks(&self) -> u64 {
+        self.signature_checks
+    }
+
     /// A link to `peer` went down. If `peer` is one this node dials, it is re-dialed.
     pub fn link_down(&mut self, now: Time, peer: NodeId) {
         let remaining = self.links.get(&peer).map_or(0, |n| n.saturating_sub(1));
@@ -296,6 +331,9 @@ impl Discovery {
             self.links.remove(&peer);
             self.dialed.remove(&peer);
             self.retiring.remove(&peer);
+            if let Some(known) = self.known.get_mut(&peer) {
+                known.last_heard = known.last_heard.max(now);
+            }
         } else {
             self.links.insert(peer, remaining);
         }
@@ -333,8 +371,10 @@ impl Discovery {
         }
         let expiry = self.config.expiry_ms;
         let before = self.known.len();
-        self.known
-            .retain(|_, known| now.millis_since(known.last_heard) < expiry);
+        let links = &self.links;
+        self.known.retain(|peer, known| {
+            links.contains_key(peer) || now.millis_since(known.last_heard) < expiry
+        });
         if self.known.len() != before {
             self.reselect(now);
         }
@@ -358,8 +398,9 @@ impl Discovery {
     pub fn poll_timeout(&self) -> Time {
         let expiry = self
             .known
-            .values()
-            .map(|known| known.last_heard.plus_millis(self.config.expiry_ms));
+            .iter()
+            .filter(|(peer, _)| !self.links.contains_key(peer))
+            .map(|(_, known)| known.last_heard.plus_millis(self.config.expiry_ms));
         let redial = self
             .targets
             .iter()

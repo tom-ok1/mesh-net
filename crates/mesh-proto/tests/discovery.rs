@@ -145,39 +145,19 @@ fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> T
     assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("first")?)]);
     d.dial_failed(Time::ZERO, peer);
 
-    d.receive(Time::ZERO, &announcement(high, 10, "replayed")?);
-    d.receive(Time::ZERO, &announcement(high, 9, "older")?);
+    d.receive(Time::from_millis(200), &announcement(high, 10, "replayed")?);
+    d.receive(Time::from_millis(400), &announcement(high, 9, "older")?);
     assert_eq!(
         drain(&mut d),
         vec![],
         "a stale announcement triggered a dial"
     );
 
-    d.receive(Time::ZERO, &announcement(high, 50_000, "restarted")?);
-    assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("restarted")?)]);
-    Ok(())
-}
-
-#[test]
-fn a_silent_node_is_forgotten_after_expiry_and_then_any_seq_is_accepted() -> TestResult {
-    let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
-    let mut d = discovery(low, &[1, 2])?;
-    d.receive(Time::ZERO, &announcement(high, 1_000, "before")?);
-    drain(&mut d);
-    d.dial_failed(Time::ZERO, peer);
-
-    let later = Time::from_millis(CONFIG.expiry_ms);
-    d.handle_timeout(later);
-    assert_eq!(d.known().count(), 0);
-    assert_eq!(d.dial_targets().count(), 0);
-    drain(&mut d);
-
-    d.receive(later, &announcement(high, 3, "clock-went-back")?);
-    assert_eq!(
-        dials(&drain(&mut d)),
-        vec![(peer, addrs("clock-went-back")?)]
+    d.receive(
+        Time::from_millis(600),
+        &announcement(high, 50_000, "restarted")?,
     );
+    assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("restarted")?)]);
     Ok(())
 }
 
@@ -213,7 +193,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         base = (base * 2).min(CONFIG.backoff_max_ms);
     }
 
-    d.link_up(now, peer);
+    d.dial_succeeded(now, peer);
     d.link_down(now, peer);
     assert_eq!(
         dials(&drain(&mut d)).len(),
@@ -235,9 +215,9 @@ fn an_announcement_after_a_failed_dial_retries_once_without_waiting() -> TestRes
     for _ in 0..4 {
         d.dial_failed(Time::ZERO, peer);
     }
-    d.receive(Time::ZERO, &announcement(high, 2, "a")?);
+    d.receive(Time::from_millis(200), &announcement(high, 2, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
-    d.receive(Time::ZERO, &announcement(high, 3, "a")?);
+    d.receive(Time::from_millis(400), &announcement(high, 3, "a")?);
     assert_eq!(
         dials(&drain(&mut d)).len(),
         0,
@@ -360,7 +340,7 @@ fn a_dialed_link_to_a_peer_no_longer_chosen_is_closed_after_the_hold() -> TestRe
     let t = Time::from_millis(HELD.select_hold_ms);
     d.handle_timeout(t);
     assert_eq!(dials(&drain(&mut d)), vec![(peer_id, addrs("peer")?)]);
-    d.link_up(t, peer_id);
+    d.dial_succeeded(t, peer_id);
 
     for other in crowd.iter().filter(|s| **s != me && **s != peer) {
         d.receive(t, &announcement(*other, 1, "other")?);
@@ -399,7 +379,7 @@ fn a_dial_that_completes_after_the_peer_was_unchosen_is_closed() -> TestResult {
         d.receive(Time::ZERO, &announcement(*other, 1, "other")?);
     }
     drain(&mut d);
-    d.link_up(Time::ZERO, peer_id);
+    d.dial_succeeded(Time::ZERO, peer_id);
     d.handle_timeout(Time::ZERO);
     assert_eq!(closes(&drain(&mut d)), vec![peer_id]);
     Ok(())
@@ -503,10 +483,13 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
         .any(|o| matches!(o, DiscoveryOutput::Announce { .. }));
     assert!(announced);
 
-    higher.link_up(soon, key(low).node_id());
-    higher.receive(soon, &announcement(low, 2, "low")?);
+    let mut linked = discovery(high, &[1, 2])?;
+    linked.handle_timeout(t);
+    drain(&mut linked);
+    linked.link_up(t, key(low).node_id());
+    linked.receive(t, &announcement(low, 1, "low")?);
     assert!(
-        higher.poll_timeout().millis_since(soon) >= CONFIG.announce_interval_ms / 2 - 100,
+        linked.poll_timeout().millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100,
         "announced early for a peer it is already linked to"
     );
     Ok(())
@@ -534,5 +517,138 @@ fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
         announcements <= 2 * usize::try_from(elapsed_intervals)? + 1,
         "{announcements} announcements in 4 s"
     );
+    Ok(())
+}
+
+#[test]
+fn a_replayed_announcement_never_readmits_a_forgotten_node() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let captured = announcement(high, 5_000, "genuine")?;
+    d.receive(Time::ZERO, &captured);
+    drain(&mut d);
+    let mut now = Time::ZERO;
+    for _ in 0..3 {
+        now = now.plus_millis(CONFIG.expiry_ms);
+        d.handle_timeout(now);
+        assert_eq!(d.known().count(), 0, "silent node not forgotten");
+        d.receive(now, &captured);
+        assert_eq!(d.known().count(), 0, "replay readmitted a silent node");
+        drain(&mut d);
+    }
+    d.receive(now, &announcement(high, 5_001, "restarted")?);
+    assert_eq!(
+        d.known().count(),
+        1,
+        "a genuinely newer announcement was refused"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = key(high).node_id();
+    let mut d = discovery(low, &[1, 2])?;
+    d.receive(Time::ZERO, &announcement(high, 10, "high")?);
+    assert_eq!(dials(&drain(&mut d)).len(), 1);
+    d.link_up(Time::from_millis(1), peer);
+    d.link_down(Time::from_millis(2), peer);
+    assert_eq!(
+        dials(&drain(&mut d)),
+        vec![],
+        "second dial while the first runs"
+    );
+    d.dial_succeeded(Time::from_millis(3), peer);
+    d.link_down(Time::from_millis(4), peer);
+    assert_eq!(
+        dials(&drain(&mut d)).len(),
+        1,
+        "lost dialed link not re-dialed"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let mut forged = Announce::decode(&announcement(high, mesh_proto::MAX_SEQ, "x")?)?;
+    forged.body.addrs = addrs("y")?;
+    let forged = forged.encode();
+    let mut over = Announce::decode(&announcement(high, u64::MAX, "x")?)?;
+    over.body.addrs = addrs("y")?;
+    let over = over.encode();
+    let before = d.signature_checks();
+    let mut now = Time::ZERO;
+    for _ in 0..1_000 {
+        d.receive(now, &forged);
+        d.receive(now, &over);
+        now = now.plus_millis(1);
+    }
+    let checks = d.signature_checks() - before;
+    let per_gap = 1_000 / (CONFIG.startup_interval_ms / 2) + 1;
+    assert!(
+        checks <= per_gap,
+        "{checks} signature checks for 2000 forged datagrams in 1 s"
+    );
+    assert_eq!(d.known().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_dropped() -> TestResult {
+    let refused = Discovery::new(
+        key(1),
+        trusted(&[1])?,
+        CONFIG,
+        addrs("x")?,
+        u64::MAX - 1,
+        0,
+        Time::ZERO,
+    );
+    assert!(refused.is_err());
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let before = d.signature_checks();
+    d.receive(
+        Time::ZERO,
+        &announcement(high, mesh_proto::MAX_SEQ + 1, "x")?,
+    );
+    assert_eq!(d.known().count(), 0);
+    assert_eq!(
+        d.signature_checks(),
+        before,
+        "verified a seq above the ceiling"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = key(high).node_id();
+    let mut d = discovery(low, &[1, 2])?;
+    d.receive(Time::ZERO, &announcement(high, 10, "high")?);
+    drain(&mut d);
+    d.dial_succeeded(Time::ZERO, peer);
+    let later = Time::from_millis(3 * CONFIG.expiry_ms);
+    d.handle_timeout(later);
+    assert_eq!(closes(&drain(&mut d)), vec![], "closed a link that is up");
+    assert_eq!(d.known().count(), 1);
+    assert!(
+        d.poll_timeout() > later,
+        "a linked peer keeps the timer due"
+    );
+
+    d.link_down(later, peer);
+    d.handle_timeout(later.plus_millis(CONFIG.expiry_ms - 1));
+    assert_eq!(
+        d.known().count(),
+        1,
+        "forgotten before a full expiry after the link went down"
+    );
+    d.handle_timeout(later.plus_millis(CONFIG.expiry_ms));
+    assert_eq!(d.known().count(), 0);
     Ok(())
 }
