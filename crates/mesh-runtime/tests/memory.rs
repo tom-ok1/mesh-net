@@ -204,6 +204,7 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
         lsa_refresh_ms: 2_000,
         lsa_lifetime_ms: 6_000,
         hop_decrement_ms: 100,
+        lsa_holddown_ms: 200,
         default_ttl: 16,
     };
     let mut out = Mesh {
@@ -393,7 +394,7 @@ async fn link_whose_writer_queue_overflows_is_dropped() {
     let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let peer = ids[1];
     let driver = async {
-        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
+        assert!(advance_until(&handles[0], 2_000, |s| s.reachable.contains(&peer)).await);
         stall_dialed_links_of(&net, 0).unwrap();
         for _ in 0..8 {
             drop(handles[0].send(peer, b"x".to_vec()).await);

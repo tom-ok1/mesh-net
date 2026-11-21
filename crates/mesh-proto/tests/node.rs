@@ -100,6 +100,7 @@ fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
 #[test]
 fn edge_listed_by_only_one_end_is_not_routed() {
     let mut h = Harness::new(3).unwrap();
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
     h.adjacent(1, 1).unwrap();
     h.drain();
     let far = h.id(2).unwrap();
@@ -180,4 +181,38 @@ fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
     assert!(h.drain().contains(&Output::Close {
         link: LinkId::from_raw(4)
     }));
+}
+
+#[test]
+fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() -> TestResult {
+    let mut h = Harness::new(4)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    let own_seq = |h: &Harness| -> Option<u64> {
+        let me = h.node.node_id();
+        h.node.lsdb().find(|b| b.origin == me).map(|b| b.seq)
+    };
+    h.now = Time::from_millis(holddown);
+    h.adjacent(1, 1)?;
+    let after_first = own_seq(&h).ok_or("no own LSA")?;
+    h.adjacent(2, 2)?;
+    h.adjacent(3, 3)?;
+    assert_eq!(
+        own_seq(&h),
+        Some(after_first),
+        "re-originated inside the hold-down"
+    );
+    assert!(h.node.poll_timeout() <= h.now.plus_millis(holddown));
+
+    h.now = h.now.plus_millis(holddown);
+    h.node.handle_timeout(h.now);
+    assert_eq!(own_seq(&h), Some(after_first + 1));
+    let me = h.node.node_id();
+    let neighbors = h
+        .node
+        .lsdb()
+        .find(|b| b.origin == me)
+        .map(|b| b.neighbors.len())
+        .ok_or("no own LSA")?;
+    assert_eq!(neighbors, 3);
+    Ok(())
 }

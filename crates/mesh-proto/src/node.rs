@@ -111,6 +111,8 @@ pub struct Node {
     routes: BTreeMap<NodeId, LinkId>,
     next_hello: Time,
     next_refresh: Time,
+    last_originated: Time,
+    origination_pending: bool,
     outputs: VecDeque<Output>,
 }
 
@@ -137,6 +139,8 @@ impl Node {
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.hello_interval_ms),
             next_refresh: now,
+            last_originated: now,
+            origination_pending: false,
             outputs: VecDeque::new(),
         };
         node.originate(now);
@@ -157,7 +161,7 @@ impl Node {
         if peer == self.node_id() || !self.trusted.contains(&peer) {
             return;
         }
-        let before = self.adjacent_peers();
+        let before = self.two_way_links();
         self.links.insert(
             link,
             LinkState {
@@ -173,7 +177,7 @@ impl Node {
 
     /// A link went down.
     pub fn link_down(&mut self, now: Time, link: LinkId) {
-        let before = self.adjacent_peers();
+        let before = self.two_way_links();
         self.links.remove(&link);
         self.after_adjacency_change(now, &before);
     }
@@ -217,7 +221,7 @@ impl Node {
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
-        let before = self.adjacent_peers();
+        let before = self.two_way_links();
         let dead_ms = self.config.dead_interval_ms;
         let dead: Vec<LinkId> = self
             .links
@@ -239,7 +243,7 @@ impl Node {
             self.next_hello = now.plus_millis(self.config.hello_interval_ms);
         }
 
-        if now >= self.next_refresh {
+        if now >= self.next_refresh || (self.origination_pending && now >= self.holddown_ends()) {
             self.originate(now);
         }
 
@@ -266,7 +270,9 @@ impl Node {
             .iter()
             .filter(|(origin, _)| **origin != me)
             .map(|(_, entry)| entry.expires_at);
+        let holddown = self.origination_pending.then(|| self.holddown_ends());
         dead.chain(expiry)
+            .chain(holddown)
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
@@ -298,7 +304,7 @@ impl Node {
 
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
         let me = self.node_id();
-        let before = self.adjacent_peers();
+        let before = self.two_way_links();
         let Some(link) = self.links.get_mut(&link_id) else {
             return;
         };
@@ -391,12 +397,34 @@ impl Node {
         );
     }
 
-    fn after_adjacency_change(&mut self, now: Time, before: &BTreeSet<NodeId>) {
-        if self.adjacent_peers() == *before {
-            self.recompute_routes();
-        } else {
-            self.originate(now);
+    fn after_adjacency_change(&mut self, now: Time, before: &BTreeMap<LinkId, NodeId>) {
+        let after = self.two_way_links();
+        if after == *before {
+            return;
         }
+        let peers_unchanged =
+            after.values().collect::<BTreeSet<_>>() == before.values().collect::<BTreeSet<_>>();
+        if peers_unchanged {
+            self.recompute_routes();
+        } else if now >= self.holddown_ends() {
+            self.originate(now);
+        } else {
+            self.origination_pending = true;
+            self.recompute_routes();
+        }
+    }
+
+    fn two_way_links(&self) -> BTreeMap<LinkId, NodeId> {
+        self.links
+            .iter()
+            .filter(|(_, link)| link.two_way)
+            .map(|(id, link)| (*id, link.peer))
+            .collect()
+    }
+
+    fn holddown_ends(&self) -> Time {
+        self.last_originated
+            .plus_millis(self.config.lsa_holddown_ms)
     }
 
     fn originate(&mut self, now: Time) {
@@ -412,6 +440,8 @@ impl Node {
         self.flood(now, &entry, None);
         self.lsdb.insert(self.node_id(), entry);
         self.next_refresh = now.plus_millis(self.config.lsa_refresh_ms);
+        self.last_originated = now;
+        self.origination_pending = false;
         self.recompute_routes();
     }
 

@@ -14,6 +14,7 @@ const FAST: Config = Config {
     lsa_refresh_ms: 2_000,
     lsa_lifetime_ms: 6_000,
     hop_decrement_ms: 100,
+    lsa_holddown_ms: 200,
     default_ttl: 32,
 };
 const SETTLE_MS: u64 = 3_000;
@@ -416,4 +417,30 @@ fn link_closed_while_silent_is_redialed_after_unsilence() {
             .adjacent_peers()
             .contains(&sim.id(1).unwrap())
     );
+}
+
+fn finger_pairs(n: usize) -> std::collections::BTreeSet<(usize, usize)> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for a in 0..n {
+        let mut distance = 1;
+        while distance < n {
+            let b = (a + distance) % n;
+            pairs.insert((a.min(b), a.max(b)));
+            distance *= 2;
+        }
+    }
+    pairs
+}
+
+#[test]
+fn hundred_nodes_linking_at_once_converge_within_the_storm_budget() -> Result<(), String> {
+    for seed in SEEDS {
+        let n = 100;
+        let mut sim = at(seed, Sim::new(seed, n, Config::default()))?;
+        for (a, b) in finger_pairs(n) {
+            sim.connect(a, b);
+        }
+        at(seed, settled_ok(&mut sim, 10_000))?;
+    }
+    Ok(())
 }

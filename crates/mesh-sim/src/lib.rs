@@ -96,6 +96,8 @@ pub struct Sim {
     in_flight: BTreeMap<(Time, u64), InFlight>,
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
+    timers: BTreeSet<(Time, usize)>,
+    timer_of: Vec<Time>,
     rng: SplitMix64,
 }
 
@@ -117,6 +119,8 @@ impl Sim {
             .iter()
             .map(|s| Node::new(NodeKey::from_seed(*s), trusted.clone(), config, Time::ZERO))
             .collect::<Result<Vec<_>, _>>()?;
+        let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
+        let timers = timer_of.iter().copied().zip(0..).collect();
         Ok(Self {
             now: Time::ZERO,
             config,
@@ -129,6 +133,8 @@ impl Sim {
             in_flight: BTreeMap::new(),
             next_event: 0,
             delivered: vec![Vec::new(); n],
+            timers,
+            timer_of,
             rng,
         })
     }
@@ -368,7 +374,7 @@ impl Sim {
                 )));
             }
             let next_arrival = self.in_flight.keys().next().map(|(t, _)| *t);
-            let next_timer = self.nodes.iter().map(Node::poll_timeout).min();
+            let next_timer = self.timers.first().map(|(t, _)| *t);
             let Some(next) = next_arrival.into_iter().chain(next_timer).min() else {
                 break;
             };
@@ -539,14 +545,16 @@ impl Sim {
 
     fn fire_timers(&mut self) {
         let now = self.now;
-        for i in 0..self.nodes.len() {
-            let due = self.nodes.get(i).is_some_and(|n| n.poll_timeout() <= now);
-            if due {
-                if let Some(node) = self.nodes.get_mut(i) {
-                    node.handle_timeout(now);
-                }
-                self.drain(i);
+        let due: Vec<usize> = self
+            .timers
+            .range(..=(now, usize::MAX))
+            .map(|(_, i)| *i)
+            .collect();
+        for i in due {
+            if let Some(node) = self.nodes.get_mut(i) {
+                node.handle_timeout(now);
             }
+            self.drain(i);
         }
     }
 
@@ -562,6 +570,17 @@ impl Sim {
                 }
             }
         }
+        self.refresh_timer(i);
+    }
+
+    fn refresh_timer(&mut self, i: usize) {
+        let (Some(node), Some(slot)) = (self.nodes.get(i), self.timer_of.get_mut(i)) else {
+            return;
+        };
+        let next = node.poll_timeout();
+        self.timers.remove(&(*slot, i));
+        *slot = next;
+        self.timers.insert((next, i));
     }
 
     fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>) {

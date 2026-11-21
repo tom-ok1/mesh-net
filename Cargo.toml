@@ -58,3 +58,15 @@ large_futures = "warn"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.dev.package.mesh-wire]
+opt-level = 2
+
+[profile.dev.package.mesh-identity]
+opt-level = 2
+
+[profile.dev.package.mesh-proto]
+opt-level = 2
+
+[profile.dev.package.mesh-sim]
+opt-level = 2

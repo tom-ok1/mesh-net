@@ -23,6 +23,10 @@ pub struct Config {
     pub lsa_lifetime_ms: u32,
     /// Subtracted from an LSA's remaining lifetime on every hop.
     pub hop_decrement_ms: u32,
+    /// The shortest time between two LSA originations caused by adjacency changes.
+    /// Changes inside this window are coalesced into one origination at its end, so
+    /// many links coming up together do not flood one LSA each.
+    pub lsa_holddown_ms: u64,
     /// The ttl of Data frames this node originates. Also the largest network diameter,
     /// in hops, that LSAs are guaranteed to reach before expiring.
     pub default_ttl: u8,
@@ -36,6 +40,7 @@ impl Default for Config {
             lsa_refresh_ms: 30_000,
             lsa_lifetime_ms: 120_000,
             hop_decrement_ms: 100,
+            lsa_holddown_ms: 1_000,
             default_ttl: 64,
         }
     }
@@ -47,7 +52,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ConfigError`] naming the first violated constraint: intervals must be
-    /// positive, the dead interval longer than the Hello interval, and the refresh
+    /// positive, the dead interval longer than the Hello interval, the hold-down shorter
+    /// than the refresh interval, and the refresh
     /// interval shorter than the LSA lifetime, with room for an LSA to cross
     /// `default_ttl` hops of `hop_decrement_ms` each before the next refresh arrives.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -70,6 +76,10 @@ impl Config {
                 "hop_decrement_ms must be positive",
             ),
             (self.default_ttl > 0, "default_ttl must be positive"),
+            (
+                self.lsa_holddown_ms < self.lsa_refresh_ms,
+                "lsa_holddown_ms must be shorter than lsa_refresh_ms",
+            ),
             (
                 self.lsa_refresh_ms
                     .saturating_add(u64::from(self.default_ttl) * u64::from(self.hop_decrement_ms))
