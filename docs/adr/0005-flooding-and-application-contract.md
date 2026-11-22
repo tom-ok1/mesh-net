@@ -1,6 +1,6 @@
 # 0005: Flooding to every node, and the application contract
 
-Status: proposed
+Status: accepted
 
 ## Context
 

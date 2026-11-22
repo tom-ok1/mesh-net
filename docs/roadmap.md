@@ -9,15 +9,15 @@ only orders them. An item moves into an ADR when work on it starts.
 - Phase 1: link-state protocol in deterministic simulation (ADR 0003).
 - Phase 2: link contract, QUIC links, runtime and meshd; three processes relay A to C
   through B (ADR 0002, ADR 0003).
+- Signed flooding to every node, the application contract (`send`, `publish`,
+  deliveries) and mesh-node, an embeddable library, so drone-mesh can run on this
+  mesh; three meshd in a line flood through the middle one (ADR 0005,
+  scripts/flood-demo.sh).
 
 ## Next
 
 - ADR 0004 (accepted): predefined nodes on the same L2 segment find each other and
   link automatically, and recover after a restart.
-- ADR 0005 (proposed): signed flooding to every node, the application contract
-  (`send`, `publish`, deliveries) and mesh-node, an embeddable library, so drone-mesh
-  can run on this mesh. Only its mesh-wire step can start before ADR 0004 lands; the
-  rest touches the same crates.
 
 ## Future (not scheduled, each needs its own ADR)
 
