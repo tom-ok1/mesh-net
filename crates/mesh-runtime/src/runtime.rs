@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use mesh_link::{Beacon, Link, LinkReceiver, LinkSender, NoBeacon, Transport};
-use mesh_proto::{Discovery, DiscoveryOutput, LinkId, Node, Output};
-use mesh_wire::{NodeId, Payload};
+use mesh_proto::{Addressed, Discovery, DiscoveryOutput, LinkId, Node, Output};
+use mesh_wire::{NodeId, Payload, Topic};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -33,17 +33,22 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// A payload delivered to this node.
+/// A payload delivered to this node (docs/adr/0005).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Delivery {
-    /// The node that originated it (not authenticated in the MVP).
+    /// The node that originated it. Verified for a publish; not authenticated for a
+    /// send (ADR 0003).
     pub src: NodeId,
+    /// Whether it was sent to this node or published on a topic.
+    pub to: Addressed,
     /// The application bytes.
     pub payload: Vec<u8>,
 }
 
 /// A snapshot of the node's view of the mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Status {
     /// This node.
     pub node_id: NodeId,
@@ -55,6 +60,10 @@ pub struct Status {
     pub known: Vec<NodeId>,
     /// Nodes discovery currently knows on the segment; empty without discovery.
     pub discovered: Vec<NodeId>,
+    /// Flood frames dropped because a link's writer queue was full, since start.
+    pub floods_dropped: u64,
+    /// Deliveries dropped because the application did not read them fast enough.
+    pub deliveries_dropped: u64,
 }
 
 /// Why a [`MeshHandle`] request failed.
@@ -101,6 +110,11 @@ enum Command {
         payload: Payload,
         reply: oneshot::Sender<Result<(), HandleError>>,
     },
+    Publish {
+        topic: Topic,
+        payload: Payload,
+        reply: oneshot::Sender<()>,
+    },
     Status {
         reply: oneshot::Sender<Status>,
     },
@@ -118,6 +132,7 @@ impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Send { dst, .. } => write!(f, "Send({dst})"),
+            Command::Publish { topic, .. } => write!(f, "Publish({})", topic.as_raw()),
             Command::Status { .. } => f.write_str("Status"),
         }
     }
@@ -142,6 +157,27 @@ impl MeshHandle {
             .await
             .map_err(|_| HandleError::Stopped)?;
         answer.await.map_err(|_| HandleError::Stopped)?
+    }
+
+    /// Publishes `payload` on `topic` to every node that has a path from this one
+    /// (docs/adr/0005). It is not delivered to this node. Succeeds even when no node
+    /// is reachable: publishing reports nothing about who received it.
+    ///
+    /// # Errors
+    ///
+    /// [`HandleError::PayloadTooLarge`] or [`HandleError::Stopped`].
+    pub async fn publish(&self, topic: Topic, payload: Vec<u8>) -> Result<(), HandleError> {
+        let payload = Payload::new(payload).map_err(|_| HandleError::PayloadTooLarge)?;
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Publish {
+                topic,
+                payload,
+                reply,
+            })
+            .await
+            .map_err(|_| HandleError::Stopped)?;
+        answer.await.map_err(|_| HandleError::Stopped)
     }
 
     /// The node's current view of the mesh.
@@ -215,6 +251,8 @@ pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     config: RuntimeConfig,
     commands: mpsc::Receiver<Command>,
     deliveries: mpsc::Sender<Delivery>,
+    floods_dropped: u64,
+    deliveries_dropped: u64,
 }
 
 impl<T: Transport, B> fmt::Debug for Runtime<T, B> {
@@ -277,6 +315,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             config,
             commands,
             deliveries,
+            floods_dropped: 0,
+            deliveries_dropped: 0,
         };
         (
             runtime,
@@ -396,6 +436,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     .map_err(|e| HandleError::NoRoute(e.dst()));
                 drop(reply.send(result));
             }
+            Command::Publish {
+                topic,
+                payload,
+                reply,
+            } => {
+                self.node.publish(topic, payload);
+                reply.send(()).ok();
+            }
             Command::Status { reply } => {
                 let known: Vec<NodeId> = self.node.lsdb().map(|body| body.origin).collect();
                 let reachable = known
@@ -414,6 +462,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     reachable,
                     known,
                     discovered,
+                    floods_dropped: self.floods_dropped,
+                    deliveries_dropped: self.deliveries_dropped,
                 }));
             }
         }
@@ -504,19 +554,31 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         while let Some(output) = self.node.poll_output() {
             progressed = true;
             match output {
-                Output::Transmit { link, bytes } => {
+                Output::Transmit {
+                    link,
+                    bytes,
+                    droppable,
+                } => {
                     if let Some(attached) = links.get(&link)
                         && attached.out.try_send(bytes).is_err()
                     {
-                        stuck.push(link);
+                        if droppable {
+                            self.floods_dropped += 1;
+                        } else {
+                            stuck.push(link);
+                        }
                     }
                 }
                 Output::Close { link } => stuck.push(link),
-                Output::Deliver { src, payload } => {
-                    drop(self.deliveries.try_send(Delivery {
+                Output::Deliver { src, to, payload } => {
+                    let delivery = Delivery {
                         src,
+                        to,
                         payload: payload.into_bytes(),
-                    }));
+                    };
+                    if self.deliveries.try_send(delivery).is_err() {
+                        self.deliveries_dropped += 1;
+                    }
                 }
             }
         }

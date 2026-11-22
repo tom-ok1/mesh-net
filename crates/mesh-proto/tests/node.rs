@@ -18,7 +18,7 @@ impl Harness {
         let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
         let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
         let me = NodeKey::from_seed([1; 32]);
-        let node = Node::new(me, trusted, Config::default(), Time::ZERO)?;
+        let node = Node::new(me, trusted, Config::default(), 1, Time::ZERO)?;
         Ok(Self {
             node,
             keys,
@@ -85,7 +85,7 @@ fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
         .drain()
         .into_iter()
         .filter_map(|out| match out {
-            Output::Transmit { link, bytes } if link == LinkId::from_raw(2) => Some(bytes),
+            Output::Transmit { link, bytes, .. } if link == LinkId::from_raw(2) => Some(bytes),
             _ => None,
         })
         .filter_map(|bytes| match Frame::decode(&bytes) {

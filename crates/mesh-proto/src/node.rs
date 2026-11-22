@@ -2,11 +2,29 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys, VerifiedLsa};
-use mesh_wire::{Data, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload};
+use mesh_wire::{Data, Flood, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Topic};
 
 use crate::config::{Config, ConfigError};
+use crate::flood::SeenWindow;
 use crate::spf;
 use crate::time::Time;
+
+/// How a delivered payload was addressed.
+///
+/// ```
+/// use mesh_proto::Addressed;
+/// use mesh_wire::Topic;
+///
+/// assert_ne!(Addressed::Node, Addressed::Topic(Topic::from_raw(1)));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Addressed {
+    /// Sent to this node with [`Node::send`].
+    Node,
+    /// Published to every node with [`Node::publish`] on this topic.
+    Topic(Topic),
+}
 
 /// A point-to-point link, named by the caller. Only meaningful to the node that holds it.
 ///
@@ -41,6 +59,9 @@ pub enum Output {
         link: LinkId,
         /// One encoded frame.
         bytes: Vec<u8>,
+        /// The caller may drop this frame instead of ending the link when the link
+        /// cannot take it (a Flood). Other frames must be sent or the link ended.
+        droppable: bool,
     },
     /// Close `link`: nothing was heard on it for the dead interval. The node has
     /// already forgotten it; the caller should tear it down and may re-dial.
@@ -48,10 +69,13 @@ pub enum Output {
         /// The link to close.
         link: LinkId,
     },
-    /// A payload addressed to this node arrived.
+    /// A payload for this node arrived: sent to it, or published to every node.
     Deliver {
-        /// The node that originated it (not authenticated in the MVP).
+        /// The node that originated it. Verified for a publish; not authenticated for
+        /// a send (ADR 0003).
         src: NodeId,
+        /// How it was addressed.
+        to: Addressed,
         /// The application bytes.
         payload: Payload,
     },
@@ -113,11 +137,17 @@ pub struct Node {
     next_refresh: Time,
     last_originated: Time,
     origination_pending: bool,
+    flood_seq: u64,
+    seen: BTreeMap<NodeId, SeenWindow>,
     outputs: VecDeque<Output>,
 }
 
 impl Node {
     /// Creates a node with no links and originates its first LSA.
+    ///
+    /// `started_ms` is the wall-clock time at process start in milliseconds since the
+    /// Unix epoch, read once by the caller. Publishes number from `started_ms * 1000`,
+    /// so a restarted node continues above its previous seqs (ADR 0005).
     ///
     /// # Errors
     ///
@@ -126,6 +156,7 @@ impl Node {
         key: NodeKey,
         trusted: TrustedKeys,
         config: Config,
+        started_ms: u64,
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
@@ -141,6 +172,8 @@ impl Node {
             next_refresh: now,
             last_originated: now,
             origination_pending: false,
+            flood_seq: started_ms.saturating_mul(1000),
+            seen: BTreeMap::new(),
             outputs: VecDeque::new(),
         };
         node.originate(now);
@@ -191,7 +224,8 @@ impl Node {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(data),
-            Ok(Frame::Flood(_)) | Err(_) => {}
+            Ok(Frame::Flood(flood)) => self.on_flood(now, link, flood),
+            Err(_) => {}
         }
     }
 
@@ -203,7 +237,11 @@ impl Node {
     pub fn send(&mut self, dst: NodeId, payload: Payload) -> Result<(), SendError> {
         let me = self.node_id();
         if dst == me {
-            self.outputs.push_back(Output::Deliver { src: me, payload });
+            self.outputs.push_back(Output::Deliver {
+                src: me,
+                to: Addressed::Node,
+                payload,
+            });
             return Ok(());
         }
         let link = *self.routes.get(&dst).ok_or(SendError { dst })?;
@@ -217,6 +255,18 @@ impl Node {
             }),
         );
         Ok(())
+    }
+
+    /// Publishes `payload` on `topic` to every node with a path from this one, signed
+    /// by this node. It is never delivered here, and nothing reports who received it:
+    /// a node with no neighbours publishes to nobody.
+    pub fn publish(&mut self, topic: Topic, payload: Payload) {
+        self.flood_seq = self.flood_seq.saturating_add(1);
+        let flood = self
+            .key
+            .sign_flood(self.flood_seq, topic, payload, self.config.default_ttl)
+            .into_flood();
+        self.forward_flood(&flood, None);
     }
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
@@ -254,6 +304,8 @@ impl Node {
         if self.lsdb.len() != expired_before {
             self.recompute_routes();
         }
+
+        self.seen.retain(|_, window| window.expires_at() > now);
     }
 
     /// The earliest time [`Node::handle_timeout`] has work to do.
@@ -271,8 +323,10 @@ impl Node {
             .filter(|(origin, _)| **origin != me)
             .map(|(_, entry)| entry.expires_at);
         let holddown = self.origination_pending.then(|| self.holddown_ends());
+        let forget = self.seen.values().map(SeenWindow::expires_at);
         dead.chain(expiry)
             .chain(holddown)
+            .chain(forget)
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
@@ -374,10 +428,63 @@ impl Node {
         self.recompute_routes();
     }
 
+    fn on_flood(&mut self, now: Time, from: LinkId, flood: Flood) {
+        let origin = flood.body.origin;
+        let seq = flood.body.seq;
+        if origin == self.node_id() || !self.trusted.contains(&origin) {
+            return;
+        }
+        if self.seen.get(&origin).is_some_and(|w| !w.is_new(seq)) {
+            return;
+        }
+        let Ok(verified) = self.trusted.verify_flood(flood) else {
+            return;
+        };
+        self.seen
+            .entry(origin)
+            .or_insert_with(|| SeenWindow::new(now))
+            .accept(seq, now);
+        let flood = verified.into_flood();
+        self.outputs.push_back(Output::Deliver {
+            src: origin,
+            to: Addressed::Topic(flood.body.topic),
+            payload: flood.body.payload.clone(),
+        });
+        if flood.ttl > 1 {
+            let arrived_from = self.links.get(&from).map(|link| link.peer);
+            let onward = Flood {
+                ttl: flood.ttl - 1,
+                ..flood
+            };
+            self.forward_flood(&onward, arrived_from);
+        }
+    }
+
+    /// Sends `flood` once to every neighbour with a two-way adjacency except `except`,
+    /// on its lowest link.
+    fn forward_flood(&mut self, flood: &Flood, except: Option<NodeId>) {
+        let mut targets: BTreeMap<NodeId, LinkId> = BTreeMap::new();
+        for (id, link) in self.links.iter().filter(|(_, link)| link.two_way) {
+            targets.entry(link.peer).or_insert(*id);
+        }
+        if let Some(peer) = except {
+            targets.remove(&peer);
+        }
+        let bytes = Frame::Flood(flood.clone()).encode();
+        for link in targets.into_values() {
+            self.outputs.push_back(Output::Transmit {
+                link,
+                bytes: bytes.clone(),
+                droppable: true,
+            });
+        }
+    }
+
     fn on_data(&mut self, data: Data) {
         if data.dst == self.node_id() {
             self.outputs.push_back(Output::Deliver {
                 src: data.src,
+                to: Addressed::Node,
                 payload: data.payload,
             });
             return;
@@ -500,6 +607,7 @@ impl Node {
         self.outputs.push_back(Output::Transmit {
             link,
             bytes: frame.encode(),
+            droppable: false,
         });
     }
 }

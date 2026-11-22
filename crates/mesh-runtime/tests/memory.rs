@@ -12,7 +12,7 @@ use mesh_link::{
     Transport,
 };
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
-use mesh_runtime::{Deliveries, Delivery, HandleError, MeshHandle, Runtime, RuntimeConfig};
+use mesh_runtime::{Addressed, Deliveries, HandleError, MeshHandle, Runtime, RuntimeConfig, Topic};
 use mesh_wire::{AddrList, MAX_FRAME_LEN, NodeId};
 use tokio::sync::{mpsc, watch};
 
@@ -231,6 +231,7 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
             NodeKey::from_seed(*seed),
             trusted.clone(),
             config,
+            1,
             Time::ZERO,
         )?;
         let dial = dials
@@ -292,13 +293,9 @@ async fn three_runtimes_in_a_line_relay_a_payload() {
             .await
             .unwrap();
         let got = deliveries[2].next().await.unwrap();
-        assert_eq!(
-            got,
-            Delivery {
-                src: ids[0],
-                payload: b"over the relay".to_vec()
-            }
-        );
+        assert_eq!(got.src, ids[0]);
+        assert_eq!(got.to, Addressed::Node);
+        assert_eq!(got.payload, b"over the relay".to_vec());
         assert_eq!(
             handles[0].send(ids[0], vec![0; MAX_FRAME_LEN]).await,
             Err(HandleError::PayloadTooLarge)
@@ -407,6 +404,87 @@ async fn link_whose_writer_queue_overflows_is_dropped() {
             !status.adjacent.contains(&peer),
             "link with a full writer queue was kept"
         );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn publish_reaches_every_other_node_and_not_the_origin() {
+    let Mesh {
+        runtimes,
+        handles,
+        mut deliveries,
+        ids,
+        ..
+    } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1, r2) = (
+        runtimes.next().unwrap(),
+        runtimes.next().unwrap(),
+        runtimes.next().unwrap(),
+    );
+    let topic = Topic::from_raw(3);
+    let driver = async {
+        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[2])).await);
+        handles[0].publish(topic, b"to all".to_vec()).await.unwrap();
+        for d in deliveries.iter_mut().skip(1) {
+            let got = d.next().await.unwrap();
+            assert_eq!(got.src, ids[0]);
+            assert_eq!(got.to, Addressed::Topic(topic));
+            assert_eq!(got.payload, b"to all".to_vec());
+        }
+        assert!(advance_until(&handles[1], 1_000, |s| s.reachable.contains(&ids[0])).await);
+        handles[1].send(ids[0], b"marker".to_vec()).await.unwrap();
+        let first = deliveries[0].next().await.unwrap();
+        assert_eq!(
+            first.payload,
+            b"marker".to_vec(),
+            "origin got its own publish"
+        );
+        assert_eq!(
+            handles[0].publish(topic, vec![0; MAX_FRAME_LEN]).await,
+            Err(HandleError::PayloadTooLarge)
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_writer_queue_drops_floods_and_keeps_the_link() {
+    let Mesh {
+        runtimes,
+        handles,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
+    let peer = ids[1];
+    let driver = async {
+        assert!(advance_until(&handles[0], 2_000, |s| s.reachable.contains(&peer)).await);
+        stall_dialed_links_of(&net, 0).unwrap();
+        for _ in 0..8 {
+            handles[0]
+                .publish(Topic::from_raw(1), b"x".to_vec())
+                .await
+                .unwrap();
+        }
+        let status = handles[0].status().await.unwrap();
+        assert!(
+            status.adjacent.contains(&peer),
+            "a full queue of floods ended the link"
+        );
+        assert!(status.floods_dropped > 0, "no flood was counted as dropped");
     };
     tokio::select! {
         r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
@@ -543,6 +621,7 @@ impl Segment {
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             config,
+            1,
             Time::ZERO,
         )?;
         let discovery = Discovery::new(

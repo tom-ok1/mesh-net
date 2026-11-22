@@ -112,8 +112,9 @@ Out (see docs/roadmap.md):
   messages. An origin with nothing accepted for an expiry interval is forgotten.
 - **Forwarding.** An accepted Flood is delivered locally and sent with ttl - 1 to
   every neighbour with an up adjacency except the one it arrived from, on one link
-  per neighbour (the lowest `LinkId`). Ttl 0 is not forwarded. The first ttl is
-  `default_ttl`, the supported diameter (ADR 0003).
+  per neighbour (the lowest `LinkId`). As for Data, a Flood arriving with ttl 1 is
+  delivered but not forwarded. The first ttl is `default_ttl`, the supported diameter
+  (ADR 0003), so a publish reaches nodes up to that many hops away.
 - **Droppable frames.** `Output::Transmit` says whether a frame may be dropped.
   Floods may; Hello, LSA and Data may not. A runtime whose writer queue for a link is
   full drops a droppable frame and counts it, and ends the link for any other frame
@@ -124,7 +125,10 @@ Out (see docs/roadmap.md):
   the LSDB), and nothing is retransmitted.
 - Memory is one window per trusted origin, bounded by the trust list.
 
-The window size and the expiry interval are set by the done criterion below.
+The window is 1024 seqs (`FLOOD_WINDOW`) and an origin is forgotten after 60 s with
+nothing accepted (`FLOOD_ORIGIN_EXPIRY_MS`). Both are constants, not configuration:
+1024 covers far more reordering than paths of different length produce at the
+target scale, and 60 s is long against any republish interval.
 
 ### Runtime
 

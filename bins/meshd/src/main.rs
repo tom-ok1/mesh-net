@@ -13,8 +13,9 @@
 //!
 //! A seed file holds 64 hex characters (32 random bytes), for example from
 //! `head -c 32 /dev/urandom | xxd -p -c 64`. While running, meshd reads commands from
-//! stdin (`send <node-id> <text>`, `status`) and writes events to stdout
-//! (`deliver <src> <text>`, `status ...`, `error ...`).
+//! stdin (`send <node-id> <text>`, `publish <topic> <text>`, `status`) and writes events
+//! to stdout (`deliver <src> <text>`, `deliver <src> topic=<topic> <text>`, `status ...`,
+//! `error ...`). A publish reaches every node with a path from this one (docs/adr/0005).
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -26,7 +27,10 @@ use std::net::SocketAddrV4;
 use mesh_link::Beacon;
 use mesh_link_quinn::{DEFAULT_GROUP, MulticastBeacon, QuinnTransport};
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
-use mesh_runtime::{Deliveries, MeshHandle, Runtime, RuntimeConfig, Status, wall_clock_ms};
+use mesh_runtime::{
+    Addressed, Deliveries, Delivery, MeshHandle, Runtime, RuntimeConfig, Status, Topic,
+    wall_clock_ms,
+};
 use mesh_wire::{AddrList, NodeId};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -88,7 +92,8 @@ async fn run(args: RunArgs) -> Result<(), Error> {
     let me = key.node_id();
     let trusted = TrustedKeys::new(args.trust.iter().copied().chain([me]))?;
     let transport = QuinnTransport::bind(listen, seed, &trusted)?;
-    let node = Node::new(key, trusted.clone(), Config::default(), Time::ZERO)?;
+    let started = wall_clock_ms();
+    let node = Node::new(key, trusted.clone(), Config::default(), started, Time::ZERO)?;
     if args.no_discovery {
         let (runtime, handle, deliveries) =
             Runtime::new(node, transport, args.dial, RuntimeConfig::default());
@@ -100,7 +105,6 @@ async fn run(args: RunArgs) -> Result<(), Error> {
     }
     let group = args.group.unwrap_or(DEFAULT_GROUP);
     let beacon = MulticastBeacon::join(group, listen)?;
-    let started = wall_clock_ms();
     let discovery = Discovery::new(
         NodeKey::from_seed(seed),
         trusted,
@@ -138,9 +142,17 @@ async fn console(handle: MeshHandle, mut deliveries: Deliveries) -> Result<(), E
             },
             delivery = deliveries.next() => match delivery {
                 None => return Ok(()),
-                Some(d) => emit(&format!("deliver {} {}", d.src, String::from_utf8_lossy(&d.payload)))?,
+                Some(d) => emit(&describe_delivery(&d))?,
             },
         }
+    }
+}
+
+fn describe_delivery(d: &Delivery) -> String {
+    let text = String::from_utf8_lossy(&d.payload);
+    match d.to {
+        Addressed::Topic(topic) => format!("deliver {} topic={} {text}", d.src, topic.as_raw()),
+        _ => format!("deliver {} {text}", d.src),
     }
 }
 
@@ -152,8 +164,13 @@ async fn command(handle: &MeshHandle, line: &str) -> Result<String, Error> {
             handle.send(dst, text.as_bytes().to_vec()).await?;
             Ok(format!("sent {dst}"))
         }
+        (Some("publish"), Some(topic), Some(text)) => {
+            let topic = Topic::from_raw(topic.parse()?);
+            handle.publish(topic, text.as_bytes().to_vec()).await?;
+            Ok(format!("published topic={}", topic.as_raw()))
+        }
         (Some("status"), None, None) => Ok(describe(&handle.status().await?)),
-        _ => Err("commands: send <node-id> <text> | status".into()),
+        _ => Err("commands: send <node-id> <text> | publish <topic> <text> | status".into()),
     }
 }
 
@@ -165,12 +182,14 @@ fn describe(status: &Status) -> String {
             .join(",")
     };
     format!(
-        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}]",
+        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}] floods_dropped={} deliveries_dropped={}",
         short(status.node_id),
         list(&status.adjacent),
         list(&status.reachable),
         status.known.len(),
-        list(&status.discovered)
+        list(&status.discovered),
+        status.floods_dropped,
+        status.deliveries_dropped
     )
 }
 

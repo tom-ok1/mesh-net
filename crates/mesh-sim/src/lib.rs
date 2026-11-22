@@ -8,6 +8,7 @@
 //! ```
 //! use mesh_proto::Config;
 //! use mesh_sim::Sim;
+//! use mesh_wire::Topic;
 //!
 //! let mut sim = Sim::new(7, 3, Config::default())?;
 //! sim.connect(0, 1);
@@ -17,6 +18,11 @@
 //! sim.send(0, 2, b"hi")?;
 //! sim.run_for(1_000)?;
 //! assert_eq!(sim.delivered(2), &[(sim.id(0).unwrap(), b"hi".to_vec())]);
+//!
+//! sim.publish(1, Topic::from_raw(4), b"all")?;
+//! sim.run_for(1_000)?;
+//! assert_eq!(sim.flooded(0), &[(sim.id(1).unwrap(), Topic::from_raw(4), b"all".to_vec())]);
+//! assert!(sim.flooded(1).is_empty());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -27,10 +33,10 @@ use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{
-    Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, Node, Output, SendError, Time,
-    link_targets,
+    Addressed, Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, Node, Output,
+    SendError, Time, link_targets,
 };
-use mesh_wire::{AddrList, Frame, NodeId, Payload};
+use mesh_wire::{AddrList, Frame, NodeId, Payload, Topic};
 
 use crate::rng::SplitMix64;
 
@@ -100,6 +106,7 @@ struct InFlight {
     to: usize,
     link: LinkId,
     bytes: Vec<u8>,
+    droppable: bool,
 }
 
 /// A simulated mesh of [`Node`]s, addressed by index `0..n`.
@@ -120,6 +127,9 @@ pub struct Sim {
     alive: Vec<bool>,
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
+    flooded: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
+    publishes: u64,
+    flood_transmissions: u64,
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
     rng: SplitMix64,
@@ -141,7 +151,16 @@ impl Sim {
         let trusted = TrustedKeys::new(ids.iter().copied())?;
         let nodes = seeds
             .iter()
-            .map(|s| Node::new(NodeKey::from_seed(*s), trusted.clone(), config, Time::ZERO))
+            .map(|s| {
+                let key = NodeKey::from_seed(*s);
+                Node::new(
+                    key,
+                    trusted.clone(),
+                    config,
+                    wall_clock_ms(Time::ZERO),
+                    Time::ZERO,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
         let timers = timer_of.iter().copied().zip(0..).collect();
@@ -161,6 +180,9 @@ impl Sim {
             alive: vec![true; n],
             next_event: 0,
             delivered: vec![Vec::new(); n],
+            flooded: vec![Vec::new(); n],
+            publishes: 0,
+            flood_transmissions: 0,
             timers,
             timer_of,
             rng,
@@ -225,6 +247,7 @@ impl Sim {
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             self.config,
+            wall_clock_ms(self.now),
             self.now,
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
@@ -307,6 +330,20 @@ impl Sim {
     #[must_use]
     pub fn delivered(&self, i: usize) -> &[(NodeId, Vec<u8>)] {
         self.delivered.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Payloads published by other nodes and delivered to node `i` so far, with their
+    /// verified origin and topic.
+    #[must_use]
+    pub fn flooded(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
+        self.flooded.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many Flood frames have been put on links so far, by publishers and relays.
+    /// Counted apart from the storm budget of [`Sim::run_for`].
+    #[must_use]
+    pub fn flood_transmissions(&self) -> u64 {
+        self.flood_transmissions
     }
 
     /// Links that are up and not silenced, as `(link, a, b)`.
@@ -458,6 +495,7 @@ impl Sim {
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             self.config,
+            wall_clock_ms(self.now),
             self.now,
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
@@ -505,11 +543,35 @@ impl Sim {
         Ok(())
     }
 
+    /// Asks node `from` to publish `payload` on `topic` to every node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] for a bad index or oversized payload.
+    pub fn publish(
+        &mut self,
+        from: usize,
+        topic: Topic,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
+        let node = self
+            .nodes
+            .get_mut(from)
+            .ok_or_else(|| Violation(format!("no node {from}")))?;
+        node.publish(topic, payload);
+        self.publishes += 1;
+        self.drain(from);
+        Ok(())
+    }
+
     /// Advances simulated time by `ms`, processing every frame arrival and timer on the way.
     ///
     /// # Errors
     ///
     /// Returns a [`Violation`] if the nodes keep generating work without time advancing.
+    /// Flood frame arrivals do not count towards that budget; instead, more flood
+    /// transmissions than two per link ever created per publish is a flooding storm.
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
         let mut at_instant = 0u64;
@@ -519,11 +581,14 @@ impl Sim {
             .saturating_mul(EVENTS_PER_NODE_MS);
         let mut events = 0u64;
         loop {
-            events += 1;
-            if events > budget {
+            let flood_bound = self
+                .publishes
+                .saturating_mul(2)
+                .saturating_mul(self.next_link);
+            if self.flood_transmissions > flood_bound {
                 return Err(Violation(format!(
-                    "more than {budget} events in {ms} ms before {:?}: re-origination or flooding storm",
-                    self.now
+                    "{} flood transmissions for {} publishes over {} links by {:?}: flooding storm",
+                    self.flood_transmissions, self.publishes, self.next_link, self.now
                 )));
             }
             let next_frame = self.in_flight.keys().next().copied();
@@ -552,6 +617,21 @@ impl Sim {
                 }
             } else {
                 at_instant = 0;
+            }
+            let flood_arrival = next_arrival == Some(next)
+                && !datagram_first
+                && self
+                    .in_flight
+                    .first_key_value()
+                    .is_some_and(|(_, f)| f.droppable);
+            if !flood_arrival {
+                events += 1;
+                if events > budget {
+                    return Err(Violation(format!(
+                        "more than {budget} events in {ms} ms before {:?}: re-origination or flooding storm",
+                        self.now
+                    )));
+                }
             }
             self.now = next;
             if next_arrival == Some(next) && datagram_first {
@@ -737,9 +817,22 @@ impl Sim {
     fn drain(&mut self, i: usize) {
         while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
             match output {
-                Output::Transmit { link, bytes } => self.enqueue(i, link, bytes),
+                Output::Transmit {
+                    link,
+                    bytes,
+                    droppable,
+                } => self.enqueue(i, link, bytes, droppable),
                 Output::Close { link } => self.close_by_node(link),
-                Output::Deliver { src, payload } => {
+                Output::Deliver {
+                    src,
+                    to: Addressed::Topic(topic),
+                    payload,
+                } => {
+                    if let Some(log) = self.flooded.get_mut(i) {
+                        log.push((src, topic, payload.into_bytes()));
+                    }
+                }
+                Output::Deliver { src, payload, .. } => {
                     if let Some(log) = self.delivered.get_mut(i) {
                         log.push((src, payload.into_bytes()));
                     }
@@ -836,7 +929,7 @@ impl Sim {
             self.trusted.clone(),
             config,
             addrs,
-            self.now.as_millis().saturating_add(1),
+            wall_clock_ms(self.now),
             self.rng.next_u64(),
             self.now,
         )?;
@@ -867,10 +960,13 @@ impl Sim {
         self.timers.insert((next, i));
     }
 
-    fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>) {
+    fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>, droppable: bool) {
         let Some(l) = self.links.get_mut(&link).filter(|l| l.usable()) else {
             return;
         };
+        if droppable {
+            self.flood_transmissions += 1;
+        }
         let Some(to) = l.other(from) else {
             return;
         };
@@ -882,8 +978,15 @@ impl Sim {
         };
         let arrival = earliest.max(*last);
         *last = arrival;
-        self.in_flight
-            .insert((arrival, self.next_event), InFlight { to, link, bytes });
+        self.in_flight.insert(
+            (arrival, self.next_event),
+            InFlight {
+                to,
+                link,
+                bytes,
+                droppable,
+            },
+        );
         self.next_event += 1;
     }
 
@@ -921,6 +1024,12 @@ impl Sim {
         }
         dist
     }
+}
+
+/// The wall clock a node started at `now` would read: simulated milliseconds plus one,
+/// so it is never zero and grows across restarts, as the real clock does.
+fn wall_clock_ms(now: Time) -> u64 {
+    now.as_millis().saturating_add(1)
 }
 
 fn segment_addrs(i: usize) -> Option<AddrList> {
