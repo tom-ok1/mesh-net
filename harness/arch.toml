@@ -40,7 +40,7 @@ forbid-transitive = ["mesh-proto", "mesh-runtime"]
 
 [crate.mesh-runtime]
 rule = "R-012"
-why = "mesh-runtime is generic over mesh-link; only the composition root (bins) picks a concrete link (docs/architecture.md#links)."
+why = "mesh-runtime is generic over mesh-link; only the composition (mesh-node) picks a concrete link (docs/architecture.md#links)."
 workspace-deps = ["mesh-proto", "mesh-link", "mesh-wire", "mesh-identity"]
 forbid-transitive = ["quinn", "mesh-link-quinn"]
 
@@ -50,10 +50,15 @@ why = "mesh-sim must be deterministic: it drives mesh-proto directly over a mode
 workspace-deps = ["mesh-proto", "mesh-wire", "mesh-identity"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-runtime", "mesh-link"]
 
+[crate.mesh-node]
+rule = "R-012"
+why = "mesh-node is the composition: the only crate that chooses concrete implementations, embedded by meshd and by other processes (docs/adr/0005)."
+workspace-deps = ["mesh-runtime", "mesh-link", "mesh-link-quinn", "mesh-proto", "mesh-wire", "mesh-identity"]
+
 [crate.meshd]
 rule = "R-012"
-why = "meshd is the composition root: the only place that chooses concrete implementations."
-workspace-deps = ["mesh-runtime", "mesh-link", "mesh-link-quinn", "mesh-proto", "mesh-wire", "mesh-identity"]
+why = "meshd is a thin command-line wrapper over mesh-node; it composes nothing itself."
+workspace-deps = ["mesh-node"]
 
 [crate.xtask]
 rule = "R-014"

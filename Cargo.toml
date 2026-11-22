@@ -22,6 +22,7 @@ mesh-link-quinn = { path = "crates/mesh-link-quinn" }
 mesh-proto = { path = "crates/mesh-proto" }
 mesh-runtime = { path = "crates/mesh-runtime" }
 mesh-sim = { path = "crates/mesh-sim" }
+mesh-node = { path = "crates/mesh-node" }
 proptest = "1"
 ed25519-dalek = "3"
 curve25519-dalek = "5"

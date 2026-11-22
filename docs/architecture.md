@@ -14,13 +14,18 @@ contract in docs/adr/0002. Crate names and boundaries are enforced by `harness/a
 | mesh-link-quinn | QUIC implementation of mesh-link | mesh-link, mesh-wire, mesh-identity |
 | mesh-runtime | Drives mesh-proto over any mesh-link | mesh-proto, mesh-link, mesh-wire, mesh-identity |
 | mesh-sim | Deterministic simulator driving mesh-proto directly | mesh-proto, mesh-wire, mesh-identity |
-| meshd | Composition root; picks concrete link(s) | all product crates |
+| mesh-node | The composition: builds a running node, picks concrete link(s); embeddable (ADR 0005) | all product crates except mesh-sim |
+| meshd | Command-line wrapper over mesh-node | mesh-node |
 
 ```
-mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← meshd
+mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← meshd
                                  ↑            ↑           ↑
                               mesh-sim    mesh-link ← mesh-link-quinn
 ```
+
+Applications program against mesh-node's re-exported contract (`MeshHandle`,
+`Deliveries`, `Delivery`, `Addressed`, `Topic`, `Status`): `send` to one node and
+`publish` to every node (docs/adr/0005). They embed mesh-node in their own process.
 
 ## <a id="sans-io"></a>Sans-IO
 
@@ -42,11 +47,11 @@ without touching mesh-proto or mesh-runtime.
 
 - mesh-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
 - mesh-runtime is generic over the contract and may not depend on any concrete link (R-012).
-- Only meshd (the composition root) names a concrete link.
+- Only mesh-node (the composition, which meshd wraps) names a concrete link.
 - mesh-sim does not use links at all; it models the network below mesh-proto (R-013).
 - Finding peers on the segment (ADR 0004) follows the same split: mesh-link defines the
   `Beacon` contract, mesh-proto's `Discovery` decides whom to dial, mesh-runtime wires
-  them, and the concrete beacon (UDP multicast in mesh-link-quinn) is chosen by meshd.
+  them, and the concrete beacon (UDP multicast in mesh-link-quinn) is chosen by mesh-node.
 
 The contract is decided in docs/adr/0002: a link is one reliable, ordered, message-oriented
 channel to one peer, and exists only once that peer is authenticated and trusted.

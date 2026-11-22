@@ -408,6 +408,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-node"
+version = "0.0.0"
+dependencies = [
+ "mesh-identity",
+ "mesh-link",
+ "mesh-link-quinn",
+ "mesh-proto",
+ "mesh-runtime",
+ "mesh-wire",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-proto"
 version = "0.0.0"
 dependencies = [
@@ -447,12 +460,7 @@ dependencies = [
 name = "meshd"
 version = "0.0.0"
 dependencies = [
- "mesh-identity",
- "mesh-link",
- "mesh-link-quinn",
- "mesh-proto",
- "mesh-runtime",
- "mesh-wire",
+ "mesh-node",
  "tokio",
 ]
 

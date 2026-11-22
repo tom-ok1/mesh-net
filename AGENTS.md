@@ -18,11 +18,11 @@ Done means `cargo xtask check` passes **and** you have evidence the behaviour wo
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← meshd
-                                                        mesh-link ← mesh-link-quinn ← meshd
+    mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
+                                                        mesh-link ← mesh-link-quinn ← mesh-node
 
 - mesh-proto never touches time, randomness, sockets or tasks; they are inputs and outputs.
-- mesh-runtime is generic over the mesh-link contract. Only meshd picks a concrete link.
+- mesh-runtime is generic over the mesh-link contract. Only mesh-node (embedded by meshd) picks a concrete link.
 
 ## Rules
 
