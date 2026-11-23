@@ -15,7 +15,7 @@ mesh-identity.workspace = true
 mesh-wire.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "test-util"] }
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
+use mesh_identity::{LinkTranscript, NodeKey, TrustedKeys, VerifyErrorKind};
 use mesh_wire::{
     AddrList, Announce, AnnounceBody, Flood, FloodBody, Frame, Lsa, NeighborList, NodeId, Payload,
     Topic,
@@ -379,6 +379,89 @@ fn an_lsa_signature_is_not_valid_for_a_flood() -> TestResult<()> {
     assert_eq!(
         trusted.verify_flood(forged).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
+    );
+    Ok(())
+}
+
+fn transcript(d: u8, a: u8) -> LinkTranscript {
+    LinkTranscript {
+        dialer_nonce: [d; 32],
+        acceptor_nonce: [a; 32],
+    }
+}
+
+#[test]
+fn link_proof_verifies_only_for_its_signer_peer_and_transcript() -> TestResult<()> {
+    let (a, b, c) = (
+        NodeKey::from_seed([1; 32]),
+        NodeKey::from_seed([2; 32]),
+        NodeKey::from_seed([3; 32]),
+    );
+    let trusted = TrustedKeys::new([a.node_id(), b.node_id(), c.node_id()])?;
+    let t = transcript(7, 8);
+    let proof = a.sign_link_proof(b.node_id(), &t);
+    trusted.verify_link_proof(a.node_id(), b.node_id(), &t, &proof)?;
+
+    let bad = |signer: NodeId, me: NodeId, t: &LinkTranscript| {
+        trusted
+            .verify_link_proof(signer, me, t, &proof)
+            .map_err(|e| e.kind())
+    };
+    assert_eq!(
+        bad(b.node_id(), a.node_id(), &t),
+        Err(VerifyErrorKind::BadSignature),
+        "a proof reflected back to its signer must not verify"
+    );
+    assert_eq!(
+        bad(a.node_id(), c.node_id(), &t),
+        Err(VerifyErrorKind::BadSignature),
+        "a proof replayed to another peer must not verify"
+    );
+    assert_eq!(
+        bad(a.node_id(), b.node_id(), &transcript(7, 9)),
+        Err(VerifyErrorKind::BadSignature),
+        "a proof from an earlier handshake must not verify"
+    );
+    assert_eq!(
+        bad(a.node_id(), b.node_id(), &transcript(8, 7)),
+        Err(VerifyErrorKind::BadSignature),
+        "swapping the dialer and acceptor nonces must not verify"
+    );
+    Ok(())
+}
+
+#[test]
+fn link_proof_from_an_untrusted_key_is_refused() -> TestResult<()> {
+    let (a, b) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    let trusted = TrustedKeys::new([b.node_id()])?;
+    let t = transcript(1, 2);
+    let proof = a.sign_link_proof(b.node_id(), &t);
+    let err = trusted
+        .verify_link_proof(a.node_id(), b.node_id(), &t, &proof)
+        .map_err(|e| e.kind());
+    assert_eq!(err, Err(VerifyErrorKind::UntrustedOrigin));
+    Ok(())
+}
+
+#[test]
+fn link_proofs_are_domain_separated_from_flood_signatures() -> TestResult<()> {
+    let (a, b) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    let trusted = TrustedKeys::new([a.node_id(), b.node_id()])?;
+    let t = transcript(4, 5);
+    let proof = a.sign_link_proof(b.node_id(), &t);
+    let mut payload = b.node_id().as_bytes().to_vec();
+    payload.extend_from_slice(&t.dialer_nonce);
+    payload.extend_from_slice(&t.acceptor_nonce);
+    let mut flood = a
+        .sign_flood(0, Topic::from_raw(0), Payload::new(payload)?, 1)
+        .into_flood();
+    flood.signature = proof;
+    assert_eq!(
+        trusted
+            .verify_flood(flood)
+            .map(|_| ())
+            .map_err(|e| e.kind()),
+        Err(VerifyErrorKind::BadSignature)
     );
     Ok(())
 }

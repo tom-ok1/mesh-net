@@ -1,5 +1,5 @@
-//! Node identity: Ed25519 keys, LSA, announcement and Flood signing, and verification against
-//! a static trust list.
+//! Node identity: Ed25519 keys, LSA, announcement, Flood and link-proof signing, and
+//! verification against a static trust list.
 //!
 //! Pure: key material arrives as bytes chosen by the caller, so randomness stays injectable.
 //! An LSA becomes a [`VerifiedLsa`] only by being signed here or verified by
@@ -20,8 +20,10 @@
 
 mod error;
 mod key;
+mod link;
 mod trust;
 
 pub use error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 pub use key::NodeKey;
+pub use link::LinkTranscript;
 pub use trust::{TrustedKeys, VerifiedAnnounce, VerifiedFlood, VerifiedLsa};

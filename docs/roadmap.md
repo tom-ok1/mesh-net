@@ -24,6 +24,8 @@ only orders them. An item moves into an ADR when work on it starts.
   the neighbours heard, first come first served up to 10, so nodes join and leave as
   radio range and interfaces change, and dual-homed nodes relay between segments.
   Replaces the ADR 0004 Chord selection and the IPv4 beacon.
+- ADR 0008 (accepted): embedders plug their own link and beacon into mesh-node with
+  `start_with`, authenticating links with mesh-identity link proofs.
 
 ## Future (not scheduled, each needs its own ADR)
 

@@ -55,5 +55,9 @@ without touching mesh-proto or mesh-runtime.
   them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
   mesh-link-quinn) is chosen by mesh-node.
 
+An embedder can also supply its own link and beacon through mesh-node's
+`start_with` (docs/adr/0008); the link lives in the embedder's crate, and mesh-node
+still names no concrete link there.
+
 The contract is decided in docs/adr/0002: a link is one reliable, ordered, message-oriented
 channel to one peer, and exists only once that peer is authenticated and trusted.

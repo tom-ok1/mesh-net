@@ -6,6 +6,7 @@ use mesh_wire::{
     Payload, Signature, Topic,
 };
 
+use crate::link::{LinkTranscript, link_proof_bytes};
 use crate::trust::{VerifiedAnnounce, VerifiedFlood, VerifiedLsa};
 
 /// A node's private signing key.
@@ -122,6 +123,30 @@ impl NodeKey {
             body,
             signature: Signature::from_bytes(signature.to_bytes()),
         })
+    }
+}
+
+impl NodeKey {
+    /// Proves to `peer` that this node holds its key, for a link handshake whose nonces
+    /// are `transcript` (docs/adr/0008). The proof names both ends, so it cannot be
+    /// replayed to another peer, reflected back, or reused in a later handshake.
+    ///
+    /// ```
+    /// use mesh_identity::{LinkTranscript, NodeKey, TrustedKeys};
+    ///
+    /// let (a, b) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    /// let t = LinkTranscript { dialer_nonce: [3; 32], acceptor_nonce: [4; 32] };
+    /// let proof = a.sign_link_proof(b.node_id(), &t);
+    /// let trusted = TrustedKeys::new([a.node_id(), b.node_id()])?;
+    /// assert!(trusted.verify_link_proof(a.node_id(), b.node_id(), &t, &proof).is_ok());
+    /// # Ok::<(), mesh_identity::InvalidKeyError>(())
+    /// ```
+    #[must_use]
+    pub fn sign_link_proof(&self, peer: NodeId, transcript: &LinkTranscript) -> Signature {
+        let signature = self
+            .signing
+            .sign(&link_proof_bytes(self.id, peer, transcript));
+        Signature::from_bytes(signature.to_bytes())
     }
 }
 

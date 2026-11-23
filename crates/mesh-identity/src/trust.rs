@@ -4,6 +4,7 @@ use ed25519_dalek::VerifyingKey;
 use mesh_wire::{Announce, AnnounceBody, Flood, FloodBody, Lsa, LsaBody, NodeId, Signature};
 
 use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
+use crate::link::{LinkTranscript, link_proof_bytes};
 
 /// The static set of nodes allowed in the mesh (ADR 0003).
 ///
@@ -137,6 +138,40 @@ impl TrustedKeys {
             &flood.signature,
         )?;
         Ok(VerifiedFlood::new(flood))
+    }
+
+    /// Checks that `signer` is trusted and that `proof` is its
+    /// [`NodeKey::sign_link_proof`](crate::NodeKey::sign_link_proof) for `me` over
+    /// `transcript` (docs/adr/0008). Only after this may a transport report `signer`
+    /// as a link's peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VerifyError`] if `signer` is not trusted or the proof was not made by
+    /// `signer` for `me` over exactly this transcript.
+    ///
+    /// ```
+    /// use mesh_identity::{LinkTranscript, NodeKey, TrustedKeys, VerifyErrorKind};
+    ///
+    /// let a = NodeKey::from_seed([1; 32]);
+    /// let (b, c) = (NodeKey::from_seed([2; 32]), NodeKey::from_seed([3; 32]));
+    /// let t = LinkTranscript { dialer_nonce: [5; 32], acceptor_nonce: [6; 32] };
+    /// let trusted = TrustedKeys::new([a.node_id(), b.node_id(), c.node_id()])?;
+    /// let for_b = a.sign_link_proof(b.node_id(), &t);
+    /// let err = trusted
+    ///     .verify_link_proof(a.node_id(), c.node_id(), &t, &for_b)
+    ///     .unwrap_err();
+    /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
+    /// # Ok::<(), mesh_identity::InvalidKeyError>(())
+    /// ```
+    pub fn verify_link_proof(
+        &self,
+        signer: NodeId,
+        me: NodeId,
+        transcript: &LinkTranscript,
+        proof: &Signature,
+    ) -> Result<(), VerifyError> {
+        self.check(signer, &link_proof_bytes(signer, me, transcript), proof)
     }
 
     fn check(
