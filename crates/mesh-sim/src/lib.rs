@@ -204,8 +204,9 @@ impl Sim {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
         sim.discovery = Some(discovery);
+        let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
-            sim.start_discovery(i)?;
+            sim.start_discovery(i, started_ms)?;
         }
         Ok(sim)
     }
@@ -240,6 +241,21 @@ impl Sim {
     ///
     /// Fails only if the configuration became invalid, which cannot happen after creation.
     pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.revive_with_clock(i, wall_clock_ms(self.now))
+    }
+
+    /// Like [`Sim::revive`], but the restarted process reads `started_ms` from its wall
+    /// clock: a value below the previous run's models a clock that went backwards or a
+    /// restored VM (docs/adr/0006).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after creation.
+    pub fn revive_with_clock(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(seed) = self.seeds.get(i).copied() else {
             return Ok(());
         };
@@ -247,7 +263,7 @@ impl Sim {
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             self.config,
-            wall_clock_ms(self.now),
+            started_ms,
             self.now,
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
@@ -256,7 +272,7 @@ impl Sim {
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = true;
         }
-        self.start_discovery(i)?;
+        self.start_discovery(i, started_ms)?;
         self.drain(i);
         Ok(())
     }
@@ -918,7 +934,11 @@ impl Sim {
         }
     }
 
-    fn start_discovery(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+    fn start_discovery(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (Some(config), Some(seed), Some(addrs)) =
             (self.discovery, self.seeds.get(i).copied(), segment_addrs(i))
         else {
@@ -929,7 +949,7 @@ impl Sim {
             self.trusted.clone(),
             config,
             addrs,
-            wall_clock_ms(self.now),
+            started_ms,
             self.rng.next_u64(),
             self.now,
         )?;

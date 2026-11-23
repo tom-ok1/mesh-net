@@ -95,6 +95,28 @@ fn a_node_started_after_the_others_is_found_and_linked() -> Result<(), String> {
 }
 
 #[test]
+fn a_node_restarted_with_its_clock_far_behind_links_again() -> Result<(), String> {
+    for seed in SEEDS {
+        let n = 12;
+        let mut sim = at(
+            seed,
+            Sim::on_segment(seed, n, Config::default(), DiscoveryConfig::default()),
+        )?;
+        at(seed, settled(&mut sim, SETTLE_MS))?;
+        let victim = usize::try_from(seed).unwrap_or(0) % n;
+        sim.crash(victim);
+        at(
+            seed,
+            sim.run_for(DiscoveryConfig::default().expiry_ms + SETTLE_MS),
+        )?;
+        at(seed, sim.check_links_follow_selection())?;
+        at(seed, sim.revive_with_clock(victim, 1))?;
+        at(seed, settled(&mut sim, SETTLE_MS))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn same_seed_gives_the_same_links() {
     let run = |seed| -> Result<Vec<(usize, usize)>, Box<dyn std::error::Error>> {
         let mut sim = Sim::on_segment(seed, 16, Config::default(), DiscoveryConfig::default())?;

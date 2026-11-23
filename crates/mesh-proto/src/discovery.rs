@@ -4,7 +4,7 @@ use std::fmt;
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_wire::{AddrList, Announce, NodeId};
 
-use crate::node::MAX_SEQ;
+use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
 
 const START_SEQ_HEADROOM: u64 = 1 << 32;
@@ -28,7 +28,8 @@ pub struct DiscoveryConfig {
     /// Spacing of the startup announcements.
     pub startup_interval_ms: u64,
     /// How long a node with no link up is remembered without hearing from it. Its last
-    /// sequence number is kept even after it is forgotten, so replays stay stale.
+    /// announcement is kept even after it is forgotten, so replays stay stale and a
+    /// restart below it can be given the copy back (docs/adr/0006).
     pub expiry_ms: u64,
     /// The first re-dial delay after a failure.
     pub backoff_min_ms: u64,
@@ -145,6 +146,12 @@ struct Known {
     last_heard: Time,
 }
 
+#[derive(Debug, Clone)]
+struct Held {
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Target {
     next_attempt: Time,
@@ -162,9 +169,13 @@ pub struct Discovery {
     trusted: TrustedKeys,
     config: DiscoveryConfig,
     addrs: AddrList,
-    seq: u64,
+    seq: OwnSeq,
+    sent: Vec<u8>,
+    jump_announce_allowed_at: Time,
     known: BTreeMap<NodeId, Known>,
-    seqs: BTreeMap<NodeId, u64>,
+    held: BTreeMap<NodeId, Held>,
+    give_back_due: BTreeMap<NodeId, Time>,
+    give_back_allowed_at: BTreeMap<NodeId, Time>,
     last_check: BTreeMap<NodeId, Time>,
     links: BTreeMap<NodeId, usize>,
     targets: BTreeMap<NodeId, Target>,
@@ -210,9 +221,13 @@ impl Discovery {
             trusted,
             config,
             addrs,
-            seq: start_seq,
+            seq: OwnSeq::starting_at(start_seq),
+            sent: Vec::new(),
+            jump_announce_allowed_at: now,
             known: BTreeMap::new(),
-            seqs: BTreeMap::new(),
+            held: BTreeMap::new(),
+            give_back_due: BTreeMap::new(),
+            give_back_allowed_at: BTreeMap::new(),
             last_check: BTreeMap::new(),
             links: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -231,37 +246,54 @@ impl Discovery {
         Ok(discovery)
     }
 
-    /// One announcement datagram arrived. Invalid, untrusted, own or stale ones are dropped.
+    /// One announcement datagram arrived. Invalid, untrusted and stale ones are dropped.
     ///
     /// An announcement from a peer this node should be linked to but is not brings this
     /// node's next announcement forward to within `startup_interval_ms`, at most once per
     /// `announce_interval_ms`, so a node that just started learns quickly about the
     /// peers it must dial.
+    ///
+    /// A stale announcement from a trusted origin makes this node send the newer copy it
+    /// holds back to the segment, and a copy of this node's own announcement above its
+    /// seq makes it jump over that copy (docs/adr/0006).
     pub fn receive(&mut self, now: Time, bytes: &[u8]) {
         let Ok(announce) = Announce::decode(bytes) else {
             return;
         };
         let origin = announce.body.origin;
         let seq = announce.body.seq;
-        let check_gap = self.config.startup_interval_ms / 2;
-        if origin == self.key.node_id()
-            || seq > MAX_SEQ
-            || !self.trusted.contains(&origin)
-            || self.seqs.get(&origin).is_some_and(|held| *held >= seq)
-            || self
-                .last_check
-                .get(&origin)
-                .is_some_and(|at| now.millis_since(*at) < check_gap)
-        {
+        if seq > MAX_SEQ {
             return;
         }
-        self.last_check.insert(origin, now);
-        self.signature_checks += 1;
+        if origin == self.key.node_id() {
+            self.receive_own(now, announce, bytes);
+            return;
+        }
+        if !self.trusted.contains(&origin) {
+            return;
+        }
+        if let Some(held) = self.held.get(&origin)
+            && held.seq >= seq
+        {
+            let identical = held.seq == seq && held.bytes == bytes;
+            self.on_stale(now, origin, identical);
+            return;
+        }
+        if !self.may_check(now, origin) {
+            return;
+        }
         let Ok(verified) = self.trusted.verify_announce(announce) else {
             return;
         };
         let addrs = verified.into_announce().body.addrs;
-        self.seqs.insert(origin, seq);
+        self.held.insert(
+            origin,
+            Held {
+                seq,
+                bytes: bytes.to_vec(),
+            },
+        );
+        self.give_back_due.remove(&origin);
         let newly_known = !self.known.contains_key(&origin);
         self.known.insert(
             origin,
@@ -359,6 +391,22 @@ impl Discovery {
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
+        let due: Vec<NodeId> = self
+            .give_back_due
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(origin, _)| *origin)
+            .collect();
+        for origin in due {
+            self.give_back_due.remove(&origin);
+            if let Some(held) = self.held.get(&origin) {
+                self.outputs.push_back(DiscoveryOutput::Announce {
+                    bytes: held.bytes.clone(),
+                });
+            }
+            self.give_back_allowed_at
+                .insert(origin, now.plus_millis(self.config.announce_interval_ms));
+        }
         if now >= self.next_announce {
             self.announce();
             let interval = if self.startup_left > 0 {
@@ -413,6 +461,7 @@ impl Discovery {
         expiry
             .chain(redial)
             .chain(retire)
+            .chain(self.give_back_due.values().copied())
             .fold(self.next_announce, Time::min)
     }
 
@@ -429,6 +478,71 @@ impl Discovery {
     /// The peers this node dials: chosen by [`link_targets`] and higher than this node.
     pub fn dial_targets(&self) -> impl Iterator<Item = &NodeId> {
         self.targets.keys()
+    }
+
+    /// Whether a signature from `origin` may be checked now: at most one per origin per
+    /// half startup interval (ADR 0004). Counts the check if so.
+    fn may_check(&mut self, now: Time, origin: NodeId) -> bool {
+        let check_gap = self.config.startup_interval_ms / 2;
+        if self
+            .last_check
+            .get(&origin)
+            .is_some_and(|at| now.millis_since(*at) < check_gap)
+        {
+            return false;
+        }
+        self.last_check.insert(origin, now);
+        self.signature_checks += 1;
+        true
+    }
+
+    /// A stale announcement from `origin` arrived. An `identical` copy of the held one
+    /// means someone already gave it back, so a scheduled copy is cancelled; anything
+    /// else schedules giving the held copy back, once per origin per announce interval.
+    fn on_stale(&mut self, now: Time, origin: NodeId, identical: bool) {
+        let interval = self.config.announce_interval_ms;
+        if identical {
+            if self.give_back_due.remove(&origin).is_some() {
+                self.give_back_allowed_at
+                    .insert(origin, now.plus_millis(interval));
+            }
+            return;
+        }
+        let allowed = self
+            .give_back_allowed_at
+            .get(&origin)
+            .is_none_or(|at| now >= *at);
+        if allowed && !self.give_back_due.contains_key(&origin) {
+            let delay = jittered(&mut self.rng, self.config.startup_interval_ms);
+            self.give_back_due.insert(origin, now.plus_millis(delay));
+        }
+    }
+
+    /// A copy of this node's own announcement arrived. One above the current seq, or at
+    /// it with other bytes, is verified against this node's key and makes it jump. The
+    /// next announcement is sent one startup interval after the first jump, at most once
+    /// per announce interval, and not earlier, so copies that several peers give back
+    /// are all overtaken by one announcement.
+    fn receive_own(&mut self, now: Time, announce: Announce, bytes: &[u8]) {
+        let me = self.key.node_id();
+        let seq = announce.body.seq;
+        if bytes == self.sent || !self.seq.could_jump(seq) || !self.may_check(now, me) {
+            return;
+        }
+        let Ok(own) = TrustedKeys::new([me]) else {
+            return;
+        };
+        if own.verify_announce(announce).is_err() || !self.seq.observe(seq, false) {
+            return;
+        }
+        self.sent = bytes.to_vec();
+        self.last_check.remove(&me);
+        if now >= self.jump_announce_allowed_at {
+            self.jump_announce_allowed_at = now.plus_millis(self.config.announce_interval_ms);
+            let settled = now.plus_millis(self.config.startup_interval_ms);
+            self.next_announce = settled;
+            self.early_allowed_at = self.early_allowed_at.max(settled);
+        }
     }
 
     fn reselect(&mut self, now: Time) {
@@ -489,10 +603,11 @@ impl Discovery {
     }
 
     fn announce(&mut self) {
-        self.seq = self.seq.saturating_add(1);
-        let announce = self.key.sign_announce(self.seq, self.addrs.clone());
+        let seq = self.seq.advance();
+        let announce = self.key.sign_announce(seq, self.addrs.clone());
+        self.sent = announce.as_announce().encode();
         self.outputs.push_back(DiscoveryOutput::Announce {
-            bytes: announce.as_announce().encode(),
+            bytes: self.sent.clone(),
         });
     }
 }

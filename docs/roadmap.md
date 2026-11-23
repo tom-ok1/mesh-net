@@ -18,6 +18,8 @@ only orders them. An item moves into an ADR when work on it starts.
 
 - ADR 0004 (accepted): predefined nodes on the same L2 segment find each other and
   link automatically, and recover after a restart.
+- ADR 0006 (proposed): sequence numbers heal from copies held by peers, so a restart
+  with a clock that went backwards or a restored VM is readmitted.
 
 ## Future (not scheduled, each needs its own ADR)
 

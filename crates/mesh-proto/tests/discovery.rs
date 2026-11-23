@@ -652,3 +652,386 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     assert_eq!(d.known().count(), 0);
     Ok(())
 }
+
+// Sequence numbers that heal from copies held by peers (docs/adr/0006).
+
+fn announces(outputs: &[DiscoveryOutput]) -> Vec<Vec<u8>> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            DiscoveryOutput::Announce { bytes } => Some(bytes.clone()),
+            DiscoveryOutput::Dial { .. } | DiscoveryOutput::Close { .. } => None,
+        })
+        .collect()
+}
+
+fn announces_of(outputs: &[DiscoveryOutput], seed: u8) -> Vec<Vec<u8>> {
+    let origin = key(seed).node_id();
+    announces(outputs)
+        .into_iter()
+        .filter(|bytes| Announce::decode(bytes).is_ok_and(|a| a.body.origin == origin))
+        .collect()
+}
+
+fn own_seqs(outputs: &[DiscoveryOutput]) -> TestResult<Vec<u64>> {
+    announces(outputs)
+        .iter()
+        .map(|bytes| Ok(Announce::decode(bytes)?.body.seq))
+        .collect()
+}
+
+fn run(d: &mut Discovery, from: Time, to: Time, step_ms: u64) -> Vec<DiscoveryOutput> {
+    let mut outputs = Vec::new();
+    let mut now = from;
+    while now <= to {
+        d.handle_timeout(now);
+        outputs.extend(drain(d));
+        now = now.plus_millis(step_ms);
+    }
+    outputs
+}
+
+#[test]
+fn a_peer_gives_back_the_copy_it_holds_when_an_origin_announces_below_it() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let held = announcement(high, 5_000, "before-restart")?;
+    d.receive(Time::ZERO, &held);
+    drain(&mut d);
+
+    let stale_at = Time::from_millis(100);
+    d.receive(stale_at, &announcement(high, 10, "after-restart")?);
+    let half = stale_at.plus_millis(CONFIG.startup_interval_ms / 2 - 1);
+    assert_eq!(
+        announces_of(&run(&mut d, stale_at, half, 1), high),
+        Vec::<Vec<u8>>::new(),
+        "gave the copy back before half a startup interval"
+    );
+    let due = stale_at.plus_millis(CONFIG.startup_interval_ms);
+    let given_back = announces_of(&run(&mut d, half, due, 1), high);
+    assert_eq!(given_back, vec![held]);
+    Ok(())
+}
+
+#[test]
+fn a_copy_with_the_held_seq_but_other_bytes_is_answered_too() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let held = announcement(high, 5_000, "before-restore")?;
+    d.receive(Time::ZERO, &held);
+    drain(&mut d);
+    d.receive(
+        Time::from_millis(100),
+        &announcement(high, 5_000, "restored-vm")?,
+    );
+    let out = run(&mut d, Time::from_millis(100), Time::from_millis(400), 10);
+    assert_eq!(announces_of(&out, high), vec![held]);
+    Ok(())
+}
+
+#[test]
+fn an_identical_copy_heard_first_cancels_giving_it_back() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let held = announcement(high, 5_000, "x")?;
+    d.receive(Time::ZERO, &held);
+    drain(&mut d);
+    d.receive(Time::from_millis(100), &announcement(high, 10, "y")?);
+    d.receive(Time::from_millis(110), &held);
+    let out = run(&mut d, Time::from_millis(110), Time::from_millis(1_000), 10);
+    assert_eq!(announces_of(&out, high), Vec::<Vec<u8>>::new());
+    Ok(())
+}
+
+#[test]
+fn copies_are_given_back_at_most_once_per_origin_per_announce_interval() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let held = announcement(high, 5_000, "x")?;
+    d.receive(Time::ZERO, &held);
+    drain(&mut d);
+    let stale = announcement(high, 10, "replayed")?;
+    let mut given_back = 0;
+    let mut now = Time::ZERO;
+    let span_ms = 3 * CONFIG.announce_interval_ms;
+    while now.millis_since(Time::ZERO) < span_ms {
+        d.receive(now, &stale);
+        d.handle_timeout(now);
+        given_back += announces(&drain(&mut d))
+            .iter()
+            .filter(|b| **b == held)
+            .count();
+        now = now.plus_millis(10);
+    }
+    assert!(
+        given_back <= 3,
+        "{given_back} copies given back in three intervals"
+    );
+    assert!(given_back >= 2, "only {given_back} copies given back");
+    Ok(())
+}
+
+#[test]
+fn an_origin_that_hears_its_own_higher_copy_announces_one_above_it_within_a_startup_interval()
+-> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let heard = Time::from_millis(10);
+    d.receive(heard, &announcement(1, 5_000, "old-run")?);
+    let settle = heard.plus_millis(CONFIG.startup_interval_ms);
+    let early = run(&mut d, heard, settle, 1);
+    assert_eq!(own_seqs(&early)?, vec![5_001]);
+    Ok(())
+}
+
+#[test]
+fn an_origin_that_hears_its_seq_with_other_addresses_announces_one_above_it() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let current = 1_001;
+    let heard = Time::from_millis(10);
+    d.receive(heard, &announcement(1, current, "restored-vm")?);
+    let settle = heard.plus_millis(CONFIG.startup_interval_ms);
+    assert_eq!(own_seqs(&run(&mut d, heard, settle, 1))?, vec![current + 1]);
+    Ok(())
+}
+
+#[test]
+fn own_current_forged_and_over_ceiling_copies_change_nothing() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let now = Time::from_millis(10);
+    d.receive(now, &announcement(1, 1_001, "addr-1")?);
+    d.receive(now.plus_millis(200), &announcement(1, 500, "older")?);
+    let mut forged = Announce::decode(&announcement(1, 9_000, "x")?)?;
+    forged.body.addrs = addrs("forged")?;
+    d.receive(now.plus_millis(400), &forged.encode());
+    d.receive(
+        now.plus_millis(600),
+        &announcement(1, mesh_proto::MAX_SEQ + 1, "x")?,
+    );
+    assert_eq!(drain(&mut d), vec![]);
+    let regular = run(
+        &mut d,
+        now,
+        Time::from_millis(CONFIG.announce_interval_ms),
+        10,
+    );
+    assert_eq!(own_seqs(&regular)?, vec![1_002]);
+    Ok(())
+}
+
+#[test]
+fn repeated_jumps_announce_at_once_at_most_once_per_announce_interval() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let mut now = Time::from_millis(10);
+    let mut seq = 5_000;
+    let mut announced = 0;
+    let span_ms = 3 * CONFIG.announce_interval_ms;
+    while now.millis_since(Time::ZERO) < span_ms {
+        d.receive(now, &announcement(1, seq, "twin")?);
+        d.handle_timeout(now);
+        announced += announces(&drain(&mut d)).len();
+        seq += 10;
+        now = now.plus_millis(CONFIG.startup_interval_ms);
+    }
+    let intervals = usize::try_from(span_ms / CONFIG.announce_interval_ms)?;
+    assert!(
+        announced <= 2 * intervals + 1,
+        "{announced} announcements in {intervals} intervals while jumping"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut peer = discovery(low, &[1, 2])?;
+    peer.receive(Time::ZERO, &announcement(high, 5_000, "before")?);
+    drain(&mut peer);
+    peer.dial_failed(Time::ZERO, key(high).node_id());
+
+    let mut restarted = Discovery::new(
+        key(high),
+        trusted(&[1, 2])?,
+        CONFIG,
+        addrs("after")?,
+        10,
+        7,
+        Time::from_millis(100),
+    )?;
+    let mut now = Time::from_millis(100);
+    let mut dialed = Vec::new();
+    while now.millis_since(Time::ZERO) < 2 * CONFIG.announce_interval_ms {
+        for bytes in announces(&drain(&mut restarted)) {
+            peer.receive(now, &bytes);
+        }
+        let out = drain(&mut peer);
+        for (to, at) in dials(&out) {
+            peer.dial_failed(now, to);
+            dialed.push((to, at));
+        }
+        for bytes in announces(&out) {
+            restarted.receive(now, &bytes);
+        }
+        restarted.handle_timeout(now);
+        peer.handle_timeout(now);
+        now = now.plus_millis(10);
+    }
+    assert!(
+        dialed.contains(&(key(high).node_id(), addrs("after")?)),
+        "the restarted node was never dialed at its new address: {dialed:?}"
+    );
+    Ok(())
+}
+
+fn seeds_by_id(seeds: [u8; 3]) -> [u8; 3] {
+    let mut sorted = seeds;
+    sorted.sort_by_key(|s| key(*s).node_id());
+    sorted
+}
+
+#[test]
+fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals() -> TestResult {
+    let [p2_seed, p1_seed, r_seed] = seeds_by_id([1, 2, 3]);
+    let r_id = key(r_seed).node_id();
+    for rng in 0..40 {
+        let mut p1 = Discovery::new(
+            key(p1_seed),
+            trusted(&[1, 2, 3])?,
+            CONFIG,
+            addrs("p1")?,
+            1_000,
+            rng,
+            Time::ZERO,
+        )?;
+        let mut p2 = Discovery::new(
+            key(p2_seed),
+            trusted(&[1, 2, 3])?,
+            CONFIG,
+            addrs("p2")?,
+            1_000,
+            rng + 100,
+            Time::ZERO,
+        )?;
+        p1.receive(Time::ZERO, &announcement(r_seed, 5_000, "before")?);
+        p2.receive(Time::ZERO, &announcement(r_seed, 5_010, "before")?);
+        let start = Time::from_millis(100);
+        let r = Discovery::new(
+            key(r_seed),
+            trusted(&[1, 2, 3])?,
+            CONFIG,
+            addrs("after")?,
+            10,
+            rng + 200,
+            start,
+        )?;
+        let mut nodes = [p1, p2, r];
+        let mut now = start;
+        let mut p2_has_new_addrs = false;
+        while now.millis_since(start) <= 2 * CONFIG.startup_interval_ms + 10 && !p2_has_new_addrs {
+            for node in &mut nodes {
+                node.handle_timeout(now);
+            }
+            let mut sent = Vec::new();
+            for (i, node) in nodes.iter_mut().enumerate() {
+                for output in drain(node) {
+                    match output {
+                        DiscoveryOutput::Announce { bytes } => sent.push((i, bytes)),
+                        DiscoveryOutput::Dial { peer, addrs: at } if peer == r_id && i == 1 => {
+                            p2_has_new_addrs |= at == addrs("after")?;
+                            node.dial_failed(now, peer);
+                        }
+                        DiscoveryOutput::Dial { peer, .. } => node.dial_failed(now, peer),
+                        DiscoveryOutput::Close { .. } => {}
+                    }
+                }
+            }
+            for (from, bytes) in sent {
+                for (to, node) in nodes.iter_mut().enumerate() {
+                    if to != from {
+                        node.receive(now, &bytes);
+                    }
+                }
+            }
+            now = now.plus_millis(1);
+        }
+        assert!(
+            p2_has_new_addrs,
+            "rng {rng}: the holder of the higher copy still dials the old address"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn accepting_a_newer_announcement_cancels_giving_the_copy_back() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    d.receive(Time::ZERO, &announcement(high, 5_000, "x")?);
+    drain(&mut d);
+    d.receive(Time::from_millis(100), &announcement(high, 10, "y")?);
+    d.receive(Time::from_millis(130), &announcement(high, 5_001, "z")?);
+    let out = run(&mut d, Time::from_millis(130), Time::from_millis(1_000), 10);
+    assert_eq!(announces_of(&out, high), Vec::<Vec<u8>>::new());
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_copy_counts_toward_the_rate() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    let held = announcement(high, 5_000, "x")?;
+    d.receive(Time::ZERO, &held);
+    drain(&mut d);
+    d.receive(Time::from_millis(100), &announcement(high, 10, "y")?);
+    d.receive(Time::from_millis(110), &held);
+    d.receive(Time::from_millis(120), &announcement(high, 11, "y")?);
+    let before_allowed = Time::from_millis(110 + CONFIG.announce_interval_ms - 1);
+    let out = run(&mut d, Time::from_millis(120), before_allowed, 10);
+    assert_eq!(announces_of(&out, high), Vec::<Vec<u8>>::new());
+    Ok(())
+}
+
+#[test]
+fn a_scheduled_copy_keeps_the_timer_due() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2])?;
+    d.receive(Time::ZERO, &announcement(high, 5_000, "x")?);
+    drain(&mut d);
+    let stale_at = Time::from_millis(100);
+    d.receive(stale_at, &announcement(high, 10, "y")?);
+    assert!(d.poll_timeout() <= stale_at.plus_millis(CONFIG.startup_interval_ms));
+    Ok(())
+}
+
+#[test]
+fn a_flood_of_forged_own_copies_costs_few_signature_checks() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let before = d.signature_checks();
+    let mut now = Time::ZERO;
+    for seq in 0..1_000 {
+        let mut forged = Announce::decode(&announcement(1, 9_000 + seq, "x")?)?;
+        forged.body.addrs = addrs("forged")?;
+        d.receive(now, &forged.encode());
+        now = now.plus_millis(1);
+    }
+    let checks = d.signature_checks() - before;
+    let per_gap = 1_000 / (CONFIG.startup_interval_ms / 2) + 1;
+    assert!(
+        checks <= per_gap,
+        "{checks} checks for 1000 forged own copies in 1 s"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
+    let mut d = discovery(1, &[1, 2])?;
+    let copy = announcement(1, 5_000, "old-run")?;
+    let before = d.signature_checks();
+    let mut now = Time::from_millis(10);
+    for _ in 0..100 {
+        d.receive(now, &copy);
+        now = now.plus_millis(CONFIG.startup_interval_ms);
+    }
+    assert_eq!(d.signature_checks() - before, 1);
+    Ok(())
+}

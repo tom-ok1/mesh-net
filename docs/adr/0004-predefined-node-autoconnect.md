@@ -159,6 +159,7 @@ One announcement is one datagram, in the ADR 0003 style (big-endian, hand-writte
 - A node whose wall clock went backwards across a restart is not readmitted by peers
   that remember a higher sequence number until its clock passes it, or until those
   peers restart. Accepted: replay protection matters more than a backwards clock.
+  ADR 0006 removes this: peers give the newer copy back and the node jumps over it.
 - An attacker who can send to the group can send a forged announcement for a trusted
   origin just before each genuine one and have the genuine one dropped by the
   verification bound. That only delays discovery of peers that are not yet linked;

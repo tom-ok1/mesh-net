@@ -723,3 +723,49 @@ async fn a_restarted_runtime_is_found_and_linked_again() {
         () = driver => {}
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_runtime_restarted_with_a_lower_start_seq_is_linked_again() {
+    let segment = Segment::new(3).unwrap();
+    let (r0, h0) = segment.start(0, 1).unwrap();
+    let (r1, h1) = segment.start(1, 1).unwrap();
+    let victim = segment.ids[2];
+    let driver = async {
+        {
+            let (r2, _h2) = segment.start(2, 1_000_000).unwrap();
+            let reached = async {
+                for handle in [&h0, &h1] {
+                    assert!(advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await);
+                }
+            };
+            tokio::select! {
+                r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+                () = reached => {}
+            }
+        }
+        for handle in [&h0, &h1] {
+            assert!(
+                advance_until(handle, 10_000, |s| !s.discovered.contains(&victim)).await,
+                "stopped runtime never forgotten"
+            );
+        }
+        let (r2, _h2) = segment.start(2, 1).unwrap();
+        let rejoined = async {
+            for handle in [&h0, &h1] {
+                assert!(
+                    advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await,
+                    "runtime restarted with a lower start seq never rejoined"
+                );
+            }
+        };
+        tokio::select! {
+            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+            () = rejoined => {}
+        }
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}

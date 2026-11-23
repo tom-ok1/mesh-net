@@ -6,6 +6,7 @@ use mesh_wire::{Data, Flood, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, P
 
 use crate::config::{Config, ConfigError};
 use crate::flood::SeenWindow;
+use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
 
@@ -103,10 +104,6 @@ impl fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
-/// The highest LSA sequence number accepted. Higher ones are dropped so that no
-/// copy, however it was signed, can exhaust an origin's sequence space.
-pub const MAX_SEQ: u64 = u64::MAX / 2;
-
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     peer: NodeId,
@@ -131,7 +128,7 @@ pub struct Node {
     config: Config,
     links: BTreeMap<LinkId, LinkState>,
     lsdb: BTreeMap<NodeId, Entry>,
-    seq: u64,
+    seq: OwnSeq,
     routes: BTreeMap<NodeId, LinkId>,
     next_hello: Time,
     next_refresh: Time,
@@ -166,7 +163,7 @@ impl Node {
             config,
             links: BTreeMap::new(),
             lsdb: BTreeMap::new(),
-            seq: 0,
+            seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
             next_hello: now.plus_millis(config.hello_interval_ms),
             next_refresh: now,
@@ -398,6 +395,9 @@ impl Node {
             return;
         }
         let me = self.node_id();
+        if origin == me && !self.seq.could_jump(seq) {
+            return;
+        }
         if origin != me
             && self
                 .lsdb
@@ -410,11 +410,8 @@ impl Node {
             return;
         };
         if origin == me {
-            let current = self.lsdb.get(&me).map(|entry| entry.lsa.body());
-            let stale_instance_of_me =
-                seq > self.seq || (seq == self.seq && current != Some(verified.body()));
-            if stale_instance_of_me {
-                self.seq = seq;
+            let sent = self.lsdb.get(&me).map(|entry| entry.lsa.body());
+            if self.seq.observe(seq, sent == Some(verified.body())) {
                 self.originate(now);
             }
             return;
@@ -535,11 +532,11 @@ impl Node {
     }
 
     fn originate(&mut self, now: Time) {
-        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq.advance();
         let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
         let lsa = self
             .key
-            .sign_lsa(self.seq, neighbors, self.config.lsa_lifetime_ms);
+            .sign_lsa(seq, neighbors, self.config.lsa_lifetime_ms);
         let entry = Entry {
             expires_at: now.plus_millis(u64::from(self.config.lsa_lifetime_ms)),
             lsa,
