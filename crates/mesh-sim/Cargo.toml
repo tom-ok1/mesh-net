@@ -11,5 +11,8 @@ mesh-proto.workspace = true
 mesh-identity.workspace = true
 mesh-wire.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

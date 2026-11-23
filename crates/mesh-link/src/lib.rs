@@ -3,7 +3,8 @@
 //! A [`Link`] is one reliable, ordered, message-oriented channel to one authenticated
 //! peer, split into a [`LinkSender`] and a [`LinkReceiver`] (docs/adr/0002-swappable-links.md).
 //! A [`Transport`] produces links by accepting and dialing; a [`Beacon`] finds peers on
-//! the local segment (docs/adr/0004-predefined-node-autoconnect.md). This crate knows no
+//! the links of every interface (docs/adr/0004-predefined-node-autoconnect.md,
+//! docs/adr/0007-neighbour-mesh-on-every-interface.md). This crate knows no
 //! concrete transport and no protocol.
 //!
 //! ```
@@ -169,38 +170,95 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 }
 
-/// A way to reach every node on the local L2 segment with small datagrams, used to
-/// find predefined nodes (docs/adr/0004-predefined-node-autoconnect.md).
+/// One network interface of this node, as the OS numbers it (the interface index).
+///
+/// ```
+/// use mesh_link::Interface;
+///
+/// assert_eq!(Interface::from_index(3).index(), 3);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Interface(u32);
+
+impl Interface {
+    /// Wraps an OS interface index.
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// The OS interface index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Something a [`Beacon`] observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BeaconEvent {
+    /// A datagram arrived on `interface`. Its source is not reported.
+    Datagram {
+        /// The interface it arrived on.
+        interface: Interface,
+        /// The datagram.
+        bytes: Vec<u8>,
+    },
+    /// `interface` is usable, or its addresses changed. `addrs` are this node's
+    /// listening addresses on it, encoded for an announcement, in order of preference.
+    InterfaceUp {
+        /// The interface.
+        interface: Interface,
+        /// This node's dialable addresses on it.
+        addrs: Vec<Vec<u8>>,
+    },
+    /// `interface` is no longer usable.
+    InterfaceDown {
+        /// The interface.
+        interface: Interface,
+    },
+}
+
+/// A way to reach every node on the links of this node's interfaces with small
+/// datagrams, used to find trusted neighbours (docs/adr/0004, docs/adr/0007).
 ///
 /// A beacon belongs to a transport: it announces that transport's listening addresses
-/// and decodes announced addresses into that transport's [`Transport::Addr`]. It never
-/// reports where a datagram came from, so only addresses a node signed are dialed.
+/// per interface and decodes announced addresses into that transport's
+/// [`Transport::Addr`]. It never reports where a datagram came from, so only addresses
+/// a node signed are dialed. It reports every usable interface with
+/// [`BeaconEvent::InterfaceUp`] before any datagram on it. It never waits on a timer
+/// itself (R-002): the runtime calls [`Beacon::rescan`] periodically.
 pub trait Beacon: Send + Sync + 'static {
     /// The address type of the transport this beacon announces for.
     type Addr: Clone + fmt::Debug + Send + Sync + 'static;
 
-    /// This node's listening addresses, encoded for an announcement, in order of
-    /// preference.
-    fn local_addrs(&self) -> Vec<Vec<u8>>;
+    /// Decodes an address heard on `interface`, or `None` if this beacon cannot dial
+    /// it. The interface gives a link-local address its scope.
+    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<Self::Addr>;
 
-    /// Decodes an announced address, or `None` if this beacon cannot dial it.
-    fn decode_addr(&self, bytes: &[u8]) -> Option<Self::Addr>;
+    /// Sends one datagram to every node on `interface`'s link. Delivery is best effort.
+    fn send(
+        &self,
+        interface: Interface,
+        datagram: Vec<u8>,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send;
 
-    /// Sends one datagram to every node on the segment. Delivery is best effort.
-    fn send(&self, datagram: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send;
+    /// Re-reads the interfaces now. Changes since the last rescan are reported through
+    /// [`Beacon::recv`]; the first rescan reports every usable interface.
+    fn rescan(&self) -> impl Future<Output = Result<(), LinkError>> + Send;
 
-    /// Waits for the next datagram from the segment.
-    fn recv(&self) -> impl Future<Output = Result<Vec<u8>, LinkError>> + Send;
+    /// Waits for the next event.
+    fn recv(&self) -> impl Future<Output = Result<BeaconEvent, LinkError>> + Send;
 }
 
-/// A [`Beacon`] that announces nothing and never receives, for nodes without discovery.
+/// A [`Beacon`] that has no interfaces and never receives, for nodes without discovery.
 ///
 /// ```
-/// use mesh_link::{Beacon, NoBeacon};
+/// use mesh_link::{Beacon, Interface, NoBeacon};
 ///
 /// let beacon = NoBeacon::<u16>::default();
-/// assert!(beacon.local_addrs().is_empty());
-/// assert_eq!(beacon.decode_addr(b"anything"), None);
+/// assert_eq!(beacon.decode_addr(Interface::from_index(1), b"anything"), None);
 /// ```
 pub struct NoBeacon<A> {
     addr: std::marker::PhantomData<fn() -> A>,
@@ -223,19 +281,19 @@ impl<A> fmt::Debug for NoBeacon<A> {
 impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
     type Addr = A;
 
-    fn local_addrs(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
-    fn decode_addr(&self, _bytes: &[u8]) -> Option<A> {
+    fn decode_addr(&self, _interface: Interface, _bytes: &[u8]) -> Option<A> {
         None
     }
 
-    async fn send(&self, _datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, _interface: Interface, _datagram: Vec<u8>) -> Result<(), LinkError> {
         Ok(())
     }
 
-    async fn recv(&self) -> Result<Vec<u8>, LinkError> {
+    async fn rescan(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
         std::future::pending().await
     }
 }

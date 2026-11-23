@@ -2,14 +2,18 @@
 //!
 //! ```text
 //! meshd id <seed-file>
-//! meshd run --seed-file <path> --listen <ip:port> --trust <id>[,<id>...]
-//!           [--dial <ip:port>]... [--group <ip:port> | --no-discovery]
+//! meshd run --seed-file <path> --trust <id>[,<id>...] [--port <port>]
+//!           [--interface <name>]... [--beacon-port <port>] [--max-neighbors <n>]
+//!           [--dial <ip:port>]... [--no-discovery]
 //! ```
 //!
-//! By default meshd announces `--listen` to the L2 segment by UDP multicast on
-//! `--group` (239.255.77.1:7700) and links to the trusted nodes it finds there
-//! (docs/adr/0004); `--listen` must then be a concrete IPv4 address. `--dial` adds
-//! static links, for peers discovery cannot reach.
+//! meshd listens for QUIC on `[::]:--port` (7300, dual-stack). By default it announces
+//! itself by IPv6 link-local multicast (`ff02::114`, UDP `--beacon-port` 7700) on every
+//! non-loopback interface, or on each `--interface` named (loopback included), follows
+//! interfaces as they come and go, and links to the trusted neighbours it hears there,
+//! first come first served up to `--max-neighbors` (10); the rest are reached through
+//! relays (docs/adr/0007). A link beyond the limit is refused and logged. `--dial` adds
+//! static links, for peers discovery cannot reach; they are never refused.
 //!
 //! A seed file holds 64 hex characters (32 random bytes), for example from
 //! `head -c 32 /dev/urandom | xxd -p -c 64`. While running, meshd reads commands from
@@ -18,12 +22,12 @@
 //! `error ...`). A publish reaches every node with a path from this one (docs/adr/0005).
 
 use std::io::Write;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use mesh_node::{
-    Addressed, DEFAULT_GROUP, Deliveries, Delivery, Discovery, MeshHandle, NodeConfig, NodeId,
-    Status, Topic, node_id,
+    Addressed, DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection,
+    MeshHandle, NodeConfig, NodeId, Notices, Status, Topic, node_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -32,10 +36,12 @@ type Error = Box<dyn std::error::Error>;
 #[derive(Debug, Default)]
 struct RunArgs {
     seed_file: Option<String>,
-    listen: Option<SocketAddr>,
+    port: Option<u16>,
     trust: Vec<NodeId>,
     dial: Vec<SocketAddr>,
-    group: Option<SocketAddrV4>,
+    interfaces: Vec<String>,
+    beacon_port: Option<u16>,
+    max_neighbors: Option<usize>,
     no_discovery: bool,
 }
 
@@ -48,7 +54,7 @@ async fn main() -> Result<(), Error> {
             emit(&format!("{}", node_id(read_seed(Path::new(path))?)))
         }
         Some((command, rest)) if command == "run" => run(parse_run(rest)?).await,
-        _ => Err("usage: meshd id <seed-file> | meshd run --seed-file <path> --listen <addr> --trust <ids> [--dial <addr>]... [--group <addr> | --no-discovery]".into()),
+        _ => Err("usage: meshd id <seed-file> | meshd run --seed-file <path> --trust <ids> [--port <port>] [--interface <name>]... [--beacon-port <port>] [--max-neighbors <n>] [--dial <addr>]... [--no-discovery]".into()),
     }
 }
 
@@ -63,9 +69,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, Error> {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--seed-file" => out.seed_file = Some(value.clone()),
-            "--listen" => out.listen = Some(value.parse()?),
+            "--port" => out.port = Some(value.parse()?),
             "--dial" => out.dial.push(value.parse()?),
-            "--group" => out.group = Some(value.parse()?),
+            "--interface" => out.interfaces.push(value.clone()),
+            "--beacon-port" => out.beacon_port = Some(value.parse()?),
+            "--max-neighbors" => out.max_neighbors = Some(value.parse()?),
             "--trust" => {
                 for id in value.split(',').filter(|s| !s.is_empty()) {
                     out.trust.push(NodeId::from_bytes(parse_hex32(id)?));
@@ -79,29 +87,54 @@ fn parse_run(args: &[String]) -> Result<RunArgs, Error> {
 
 async fn run(args: RunArgs) -> Result<(), Error> {
     let seed = read_seed(Path::new(&args.seed_file.ok_or("--seed-file is required")?))?;
-    let listen = args.listen.ok_or("--listen is required")?;
+    let listen = SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port.unwrap_or(DEFAULT_PORT)));
     let mut config = NodeConfig::new(seed, listen, args.trust);
     config.dial = args.dial;
-    let group = args.group.unwrap_or(DEFAULT_GROUP);
+    if let Some(max) = args.max_neighbors {
+        config.neighbours.max_neighbors = max;
+    }
+    let beacon_port = args.beacon_port.unwrap_or(DEFAULT_BEACON_PORT);
+    let interfaces = if args.interfaces.is_empty() {
+        InterfaceSelection::All
+    } else {
+        InterfaceSelection::Named(args.interfaces.clone())
+    };
     config.discovery = if args.no_discovery {
         Discovery::Off
     } else {
-        Discovery::Multicast(group)
+        Discovery::LinkLocal {
+            interfaces,
+            port: beacon_port,
+        }
     };
     let node = mesh_node::start(config)?;
     let me = node.node_id;
+    let local = node.local_addr;
     if args.no_discovery {
-        emit(&format!("ready {me} {listen}"))?;
+        emit(&format!("ready {me} {local}"))?;
     } else {
-        emit(&format!("ready {me} {listen} group={group}"))?;
+        let on = if args.interfaces.is_empty() {
+            "all".to_owned()
+        } else {
+            args.interfaces.join(",")
+        };
+        emit(&format!(
+            "ready {me} {local} interfaces={on} beacon-port={beacon_port}"
+        ))?;
     }
     tokio::select! {
         result = node.runner.run() => result.map_err(Error::from),
-        result = console(node.handle, node.deliveries) => result,
+        result = console(node.handle, node.deliveries, node.notices) => result,
     }
 }
 
-async fn console(handle: MeshHandle, mut deliveries: Deliveries) -> Result<(), Error> {
+const DEFAULT_PORT: u16 = 7_300;
+
+async fn console(
+    handle: MeshHandle,
+    mut deliveries: Deliveries,
+    mut notices: Notices,
+) -> Result<(), Error> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         tokio::select! {
@@ -116,6 +149,7 @@ async fn console(handle: MeshHandle, mut deliveries: Deliveries) -> Result<(), E
                 None => return Ok(()),
                 Some(d) => emit(&describe_delivery(&d))?,
             },
+            Some(notice) = notices.next() => emit(&notice.to_string())?,
         }
     }
 }
@@ -154,12 +188,13 @@ fn describe(status: &Status) -> String {
             .join(",")
     };
     format!(
-        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}] floods_dropped={} deliveries_dropped={}",
+        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}] refused={} floods_dropped={} deliveries_dropped={}",
         short(status.node_id),
         list(&status.adjacent),
         list(&status.reachable),
         status.known.len(),
         list(&status.discovered),
+        status.links_refused,
         status.floods_dropped,
         status.deliveries_dropped
     )

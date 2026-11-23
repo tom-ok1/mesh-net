@@ -20,6 +20,11 @@ only orders them. An item moves into an ADR when work on it starts.
   link automatically, and recover after a restart.
 - ADR 0006 (proposed): sequence numbers heal from copies held by peers, so a restart
   with a clock that went backwards or a restored VM is readmitted.
+- ADR 0007 (accepted): discover on every interface over IPv6 link-local and link to
+  the neighbours heard, first come first served up to 10, so nodes join and leave as
+  radio range and interfaces change, and dual-homed nodes relay between segments.
+  Replaces the ADR 0004 Chord selection and the IPv4 beacon. Its Linux
+  network-namespace transcript is still to be run.
 
 ## Future (not scheduled, each needs its own ADR)
 
@@ -35,6 +40,9 @@ only orders them. An item moves into an ADR when work on it starts.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
   are already signed (ADR 0005).
+- **Choosing neighbours.** ADR 0007 links first come first served up to a limit, so
+  the links can partition although radio connects everyone. Prefer neighbours that
+  keep the graph connected or have better links, and hold back unstable ones.
 - **Gossip-based membership.** Replace the static trust list with membership that
   changes at run time, spread by gossip. This also makes key distribution dynamic
   (admission, revocation), so it subsumes key revocation from the ADR 0003 exclusions.

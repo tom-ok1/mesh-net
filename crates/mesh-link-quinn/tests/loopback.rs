@@ -88,3 +88,72 @@ async fn oversized_message_is_refused_before_sending() {
         .unwrap_err();
     assert_eq!(err.kind(), LinkErrorKind::MessageTooLarge);
 }
+
+fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
+    let trusted = TrustedKeys::new(
+        trusted
+            .iter()
+            .map(|s| NodeKey::from_seed([*s; 32]).node_id()),
+    )?;
+    Ok(QuinnTransport::bind(addr.parse()?, [seed; 32], &trusted)?)
+}
+
+async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAddr) -> TestResult {
+    let (dialed, accepted) = tokio::join!(
+        tokio::time::timeout(PATIENCE, from.connect(&to)),
+        tokio::time::timeout(PATIENCE, listener.accept())
+    );
+    let mut at_dialer = dialed??;
+    let mut at_listener = accepted??;
+    at_dialer.sender.send(b"ping".to_vec()).await?;
+    assert_eq!(at_listener.receiver.recv().await?, b"ping", "{to}");
+    at_listener.sender.send(b"pong".to_vec()).await?;
+    assert_eq!(at_dialer.receiver.recv().await?, b"pong", "{to}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dual_stack_listener_accepts_ipv4_and_ipv6_dials() {
+    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let v4_dialer = transport_at("127.0.0.1:0", 1, &[1, 2]).unwrap();
+    let dual_dialer = transport_at("[::]:0", 1, &[1, 2]).unwrap();
+    exchange(
+        &v4_dialer,
+        &listener,
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    )
+    .await
+    .unwrap();
+    exchange(
+        &dual_dialer,
+        &listener,
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    )
+    .await
+    .unwrap();
+    exchange(
+        &dual_dialer,
+        &listener,
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
+    let lo0 = nix::net::if_::if_nametoindex("lo0").unwrap();
+    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dialer = transport_at("[::]:0", 1, &[1, 2]).unwrap();
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+        std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        port,
+        0,
+        lo0,
+    ));
+    assert_eq!(scoped.to_string(), format!("[fe80::1%{lo0}]:{port}"));
+    exchange(&dialer, &listener, scoped).await.unwrap();
+}

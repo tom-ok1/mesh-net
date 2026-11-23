@@ -1,7 +1,8 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
 //!
-//! [`Discovery`] finds predefined nodes on the segment and decides whom to dial
-//! (docs/adr/0004-predefined-node-autoconnect.md).
+//! [`Discovery`] finds trusted nodes on this node's segments and decides whom to dial,
+//! up to a neighbour limit (docs/adr/0004-predefined-node-autoconnect.md,
+//! docs/adr/0007-neighbour-mesh-on-every-interface.md).
 //!
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
@@ -38,7 +39,7 @@ mod time;
 
 pub use config::{Config, ConfigError};
 pub use discovery::{
-    Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, link_targets,
+    Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
 pub use flood::{FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW};
 pub use node::{Addressed, LinkId, Node, Output, SendError};

@@ -1,7 +1,8 @@
 //! A running mesh node, built from its configuration: the embeddable composition of
 //! docs/adr/0005-flooding-and-application-contract.md.
 //!
-//! This is the only crate that names a concrete link (QUIC) and beacon (UDP multicast).
+//! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
+//! link-local multicast, docs/adr/0007).
 //! `meshd` is a thin binary over it; another process embeds it the same way and talks
 //! to the mesh through [`MeshHandle`] and [`Deliveries`].
 //!
@@ -11,7 +12,7 @@
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! let seed = [7; 32];
 //! let peer = node_id([8; 32]);
-//! let config = NodeConfig::new(seed, "192.168.1.10:7300".parse()?, vec![peer]);
+//! let config = NodeConfig::new(seed, "[::]:7300".parse()?, vec![peer]);
 //! let node = mesh_node::start(config)?;
 //! let (handle, mut deliveries) = (node.handle.clone(), node.deliveries);
 //! let running = node.runner.run();
@@ -22,31 +23,35 @@
 //! ```
 
 use std::fmt;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 
 use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_link::Beacon;
-use mesh_link_quinn::{MulticastBeacon, QuinnTransport};
-use mesh_proto::{Discovery as SegmentDiscovery, DiscoveryConfig, Node, Time};
+use mesh_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
+use mesh_proto::{Discovery as NeighbourDiscovery, Node, Time};
 use mesh_runtime::{Runtime, wall_clock_ms};
-use mesh_wire::AddrList;
 
-pub use mesh_link_quinn::DEFAULT_GROUP;
-pub use mesh_proto::Config;
+pub use mesh_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
+pub use mesh_proto::{Config, DiscoveryConfig};
 pub use mesh_runtime::{
-    Addressed, Deliveries, Delivery, HandleError, MeshHandle, RuntimeConfig, RuntimeError, Status,
-    Topic,
+    Addressed, Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, RuntimeConfig,
+    RuntimeError, Status, Topic,
 };
 pub use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
 
-/// How a node finds its peers besides the static `dial` list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a node finds its neighbours besides the static `dial` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Discovery {
     /// Only static dials and inbound links.
     Off,
-    /// Announce on, and listen to, this UDP multicast group on the segment (ADR 0004).
-    Multicast(SocketAddrV4),
+    /// Announce on, and listen to, the IPv6 link-local group on `interfaces`, on UDP
+    /// port `port` (docs/adr/0007).
+    LinkLocal {
+        /// The interfaces to discover on.
+        interfaces: InterfaceSelection,
+        /// The UDP port of the announcement group; [`DEFAULT_BEACON_PORT`] by default.
+        port: u16,
+    },
 }
 
 /// Everything needed to start a node. Build it with [`NodeConfig::new`] and adjust
@@ -56,15 +61,18 @@ pub enum Discovery {
 pub struct NodeConfig {
     /// The 32-byte Ed25519 secret seed of this node's key.
     pub seed: [u8; 32],
-    /// The QUIC listen address. With multicast discovery it is also the announced
-    /// address, so it must be a concrete IPv4 address.
+    /// The QUIC listen address, normally `[::]:port` (dual-stack). With discovery, its
+    /// port is announced with each interface's link-local address.
     pub listen: SocketAddr,
     /// The other trusted nodes. This node's own id is always trusted.
     pub trust: Vec<NodeId>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
-    /// Peer discovery; [`DEFAULT_GROUP`] by default.
+    /// Neighbour discovery; every non-loopback interface on [`DEFAULT_BEACON_PORT`]
+    /// by default.
     pub discovery: Discovery,
+    /// Discovery timing and the neighbour limit (10 by default).
+    pub neighbours: DiscoveryConfig,
     /// Protocol timing.
     pub protocol: Config,
     /// Runtime tuning.
@@ -73,7 +81,7 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     /// A node with the given key, listen address and trusted peers, discovering on
-    /// [`DEFAULT_GROUP`] with default timing and no static dials.
+    /// every non-loopback interface with default timing and no static dials.
     #[must_use]
     pub fn new(seed: [u8; 32], listen: SocketAddr, trust: Vec<NodeId>) -> Self {
         Self {
@@ -81,7 +89,11 @@ impl NodeConfig {
             listen,
             trust,
             dial: Vec::new(),
-            discovery: Discovery::Multicast(DEFAULT_GROUP),
+            discovery: Discovery::LinkLocal {
+                interfaces: InterfaceSelection::All,
+                port: DEFAULT_BEACON_PORT,
+            },
+            neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
         }
@@ -113,6 +125,9 @@ pub struct Started {
     pub handle: MeshHandle,
     /// Payloads delivered to this node.
     pub deliveries: Deliveries,
+    /// Things the node reports about itself, such as a link refused at the neighbour
+    /// limit.
+    pub notices: Notices,
     /// Drives the node.
     pub runner: Runner,
 }
@@ -124,7 +139,7 @@ pub struct Runner(Inner);
 #[derive(Debug)]
 enum Inner {
     Static(Runtime<QuinnTransport>),
-    Discovering(Runtime<QuinnTransport, MulticastBeacon>),
+    Discovering(Runtime<QuinnTransport, LinkLocalBeacon>),
 }
 
 impl Runner {
@@ -167,15 +182,16 @@ impl std::error::Error for StartError {
     }
 }
 
-/// Builds the node: binds the QUIC listener, joins the multicast group if discovery is
-/// on, and reads the wall clock once for the start time that both flood seqs and
-/// announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a tokio
-/// runtime; nothing is sent until [`Runner::run`] is polled.
+/// Builds the node: binds the QUIC listener, opens the announcement socket if
+/// discovery is on, and reads the wall clock once for the start time that both flood
+/// seqs and announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a
+/// tokio runtime; nothing is sent until [`Runner::run`] is polled, and interfaces are
+/// joined from then on.
 ///
 /// # Errors
 ///
 /// Returns [`StartError`] if a trusted id is not a usable key, the configuration is
-/// invalid, or a socket cannot be bound or joined.
+/// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let key = NodeKey::from_seed(config.seed);
     let me = key.node_id();
@@ -187,28 +203,32 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let started = wall_clock_ms();
     let node = Node::new(key, trusted.clone(), config.protocol, started, Time::ZERO)
         .map_err(StartError::new)?;
-    let (runner, handle, deliveries) = match config.discovery {
+    let (runner, handle, deliveries, notices) = match config.discovery {
         Discovery::Off => {
-            let (runtime, handle, deliveries) =
+            let (mut runtime, handle, deliveries) =
                 Runtime::new(node, transport, config.dial, config.runtime);
-            (Inner::Static(runtime), handle, deliveries)
+            let notices = runtime.take_notices();
+            (Inner::Static(runtime), handle, deliveries, notices)
         }
-        Discovery::Multicast(group) => {
-            let beacon = MulticastBeacon::join(group, config.listen).map_err(StartError::new)?;
-            let addrs = AddrList::new(beacon.local_addrs()).map_err(StartError::new)?;
+        Discovery::LinkLocal { interfaces, port } => {
+            let beacon = LinkLocalBeacon::bind(BeaconConfig {
+                interfaces,
+                port,
+                quic_port: local_addr.port(),
+            })
+            .map_err(StartError::new)?;
             let rng_seed =
                 started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8]));
-            let discovery = SegmentDiscovery::new(
+            let discovery = NeighbourDiscovery::new(
                 NodeKey::from_seed(config.seed),
                 trusted,
-                DiscoveryConfig::default(),
-                addrs,
+                config.neighbours,
                 started,
                 rng_seed,
                 Time::ZERO,
             )
             .map_err(StartError::new)?;
-            let (runtime, handle, deliveries) = Runtime::with_discovery(
+            let (mut runtime, handle, deliveries) = Runtime::with_discovery(
                 node,
                 transport,
                 config.dial,
@@ -216,14 +236,17 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
                 beacon,
                 config.runtime,
             );
-            (Inner::Discovering(runtime), handle, deliveries)
+            let notices = runtime.take_notices();
+            (Inner::Discovering(runtime), handle, deliveries, notices)
         }
     };
+    let notices = notices.ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(Started {
         node_id: me,
         local_addr,
         handle,
         deliveries,
+        notices,
         runner: Runner(runner),
     })
 }

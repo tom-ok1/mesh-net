@@ -2,9 +2,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use mesh_link::{Beacon, Link, LinkReceiver, LinkSender, NoBeacon, Transport};
-use mesh_proto::{Addressed, Discovery, DiscoveryOutput, LinkId, Node, Output};
-use mesh_wire::{NodeId, Payload, Topic};
+use mesh_link::{
+    Beacon, BeaconEvent, Interface, Link, LinkReceiver, LinkSender, NoBeacon, Transport,
+};
+use mesh_proto::{
+    Addressed, Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId,
+};
+use mesh_wire::{AddrList, NodeId, Payload, Topic};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -14,6 +18,7 @@ const EVENT_QUEUE: usize = 1024;
 const COMMAND_QUEUE: usize = 64;
 const DELIVERY_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
+const NOTICE_QUEUE: usize = 64;
 
 /// Runtime tuning that does not affect the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +27,8 @@ pub struct RuntimeConfig {
     pub redial_after_ms: u64,
     /// Messages queued per link before the link is considered stuck and dropped.
     pub writer_queue: usize,
+    /// How often the beacon re-reads this node's interfaces, with discovery on.
+    pub interface_poll_ms: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -29,6 +36,7 @@ impl Default for RuntimeConfig {
         Self {
             redial_after_ms: 1_000,
             writer_queue: 1_024,
+            interface_poll_ms: 2_000,
         }
     }
 }
@@ -58,12 +66,38 @@ pub struct Status {
     pub reachable: Vec<NodeId>,
     /// Origins of every LSA held, including this node's own.
     pub known: Vec<NodeId>,
-    /// Nodes discovery currently knows on the segment; empty without discovery.
+    /// Nodes discovery currently knows on some interface, or linked; empty without
+    /// discovery.
     pub discovered: Vec<NodeId>,
     /// Flood frames dropped because a link's writer queue was full, since start.
     pub floods_dropped: u64,
     /// Deliveries dropped because the application did not read them fast enough.
     pub deliveries_dropped: u64,
+    /// Links closed at once because this node was at its neighbour limit, since start
+    /// (docs/adr/0007).
+    pub links_refused: u64,
+    /// Notices dropped because the application did not read them fast enough.
+    pub notices_dropped: u64,
+}
+
+/// Something noteworthy the runtime did on its own, for logging (docs/adr/0007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// A link to `peer` was closed at once, without reaching the protocol, because this
+    /// node already links to as many neighbours as it may.
+    LinkRefused {
+        /// The peer of the refused link.
+        peer: NodeId,
+    },
+}
+
+impl fmt::Display for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Notice::LinkRefused { peer } => write!(f, "refused {peer} neighbour-limit"),
+        }
+    }
 }
 
 /// Why a [`MeshHandle`] request failed.
@@ -208,17 +242,32 @@ impl Deliveries {
     }
 }
 
+/// [`Notice`]s from a [`Runtime`], in the order they happened. When the application
+/// does not keep up, further notices are dropped and counted in
+/// [`Status::notices_dropped`] rather than slowing the runtime down.
+#[derive(Debug)]
+pub struct Notices {
+    inner: mpsc::Receiver<Notice>,
+}
+
+impl Notices {
+    /// Waits for the next notice; `None` once the runtime has stopped.
+    pub async fn next(&mut self) -> Option<Notice> {
+        self.inner.recv().await
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Accepted,
     Static(usize),
-    Discovered(NodeId),
+    Discovered,
 }
 
 enum Event<S, R> {
     Up { link: Link<S, R>, source: Source },
     DialFailed { peer: NodeId },
-    Announced { bytes: Vec<u8> },
+    Beacon(BeaconEvent),
     Received { link: LinkId, bytes: Vec<u8> },
     Down { link: LinkId },
 }
@@ -234,15 +283,25 @@ struct Attached {
 struct Discovering<B> {
     discovery: Discovery,
     beacon: Arc<B>,
-    announcements: Option<mpsc::Sender<Vec<u8>>>,
+    announcements: Option<mpsc::Sender<(Interface, Vec<u8>)>>,
+}
+
+fn segment_of(interface: Interface) -> SegmentId {
+    SegmentId::from_raw(interface.index())
+}
+
+fn interface_of(segment: SegmentId) -> Interface {
+    Interface::from_index(segment.as_raw())
 }
 
 /// Drives one [`Node`] over a [`Transport`] (docs/adr/0002-swappable-links.md).
 ///
 /// It accepts inbound links, keeps a link to every configured address (re-dialing
 /// after failures), feeds link events and timers to the node and carries out its outputs.
-/// With [`Runtime::with_discovery`] it also finds predefined nodes on the segment
-/// through a [`Beacon`] and dials the ones [`Discovery`] chooses (docs/adr/0004).
+/// With [`Runtime::with_discovery`] it also finds predefined nodes on every interface
+/// through a [`Beacon`], dials the ones [`Discovery`] chooses and refuses links beyond
+/// the neighbour limit, reporting each refusal as a [`Notice`] (docs/adr/0004,
+/// docs/adr/0007).
 pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     node: Node,
     transport: Arc<T>,
@@ -251,8 +310,12 @@ pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     config: RuntimeConfig,
     commands: mpsc::Receiver<Command>,
     deliveries: mpsc::Sender<Delivery>,
+    notices: mpsc::Sender<Notice>,
+    notices_rx: Option<Notices>,
     floods_dropped: u64,
     deliveries_dropped: u64,
+    links_refused: u64,
+    notices_dropped: u64,
 }
 
 impl<T: Transport, B> fmt::Debug for Runtime<T, B> {
@@ -307,6 +370,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
     ) -> (Self, MeshHandle, Deliveries) {
         let (commands_tx, commands) = mpsc::channel(COMMAND_QUEUE);
         let (deliveries, deliveries_rx) = mpsc::channel(DELIVERY_QUEUE);
+        let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let runtime = Self {
             node,
             transport: Arc::new(transport),
@@ -315,8 +379,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             config,
             commands,
             deliveries,
+            notices,
+            notices_rx: Some(Notices { inner: notices_rx }),
             floods_dropped: 0,
             deliveries_dropped: 0,
+            links_refused: 0,
+            notices_dropped: 0,
         };
         (
             runtime,
@@ -327,6 +395,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                 inner: deliveries_rx,
             },
         )
+    }
+
+    /// The runtime's [`Notices`]; `Some` only on the first call. Notices are counted as
+    /// dropped while nobody reads them.
+    pub fn take_notices(&mut self) -> Option<Notices> {
+        self.notices_rx.take()
     }
 
     /// Runs until every [`MeshHandle`] is dropped.
@@ -356,6 +430,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                 Arc::clone(&discovering.beacon),
                 events.clone(),
             ));
+            tasks.spawn(beacon_rescan_loop(
+                Arc::clone(&discovering.beacon),
+                clock,
+                self.config.interface_poll_ms,
+            ));
         }
         self.flush(&mut links, &mut tasks, clock, &events);
 
@@ -379,20 +458,18 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     let now = clock.now();
                     match event {
                         Event::Up { link, source } => {
-                            let id = LinkId::from_raw(next_link);
-                            next_link += 1;
                             let peer = NodeId::from_bytes(*link.peer.as_bytes());
-                            let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
-                            let reader = tasks.spawn(read_loop(id, link.receiver, events.clone()));
-                            let writer = tasks.spawn(write_loop(id, link.sender, out_rx, events.clone()));
-                            links.insert(id, Attached { out, reader, writer, peer, source });
-                            self.node.link_up(now, id, peer);
-                            if let Some(d) = &mut self.discovering {
-                                if source == Source::Discovered(peer) {
-                                    d.discovery.dial_succeeded(now, peer);
-                                } else {
-                                    d.discovery.link_up(now, peer);
-                                }
+                            if self.admit(now, peer, source) {
+                                let id = LinkId::from_raw(next_link);
+                                next_link += 1;
+                                let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
+                                let reader = tasks.spawn(read_loop(id, link.receiver, events.clone()));
+                                let writer = tasks.spawn(write_loop(id, link.sender, out_rx, events.clone()));
+                                links.insert(id, Attached { out, reader, writer, peer, source });
+                                self.node.link_up(now, id, peer);
+                            } else {
+                                drop(link);
+                                self.refused(peer);
                             }
                         }
                         Event::DialFailed { peer } => {
@@ -400,11 +477,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                                 d.discovery.dial_failed(now, peer);
                             }
                         }
-                        Event::Announced { bytes } => {
-                            if let Some(d) = &mut self.discovering {
-                                d.discovery.receive(now, &bytes);
-                            }
-                        }
+                        Event::Beacon(event) => self.on_beacon(now, event),
                         Event::Received { link, bytes } => self.node.receive(now, link, &bytes),
                         Event::Down { link } => {
                             self.detach(&mut links, &mut tasks, clock, &events, link);
@@ -420,6 +493,45 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                 }
             }
             self.flush(&mut links, &mut tasks, clock, &events);
+        }
+    }
+
+    fn admit(&mut self, now: mesh_proto::Time, peer: NodeId, source: Source) -> bool {
+        let Some(d) = &mut self.discovering else {
+            return true;
+        };
+        let kind = match source {
+            Source::Accepted => LinkKind::Accepted,
+            Source::Static(_) => LinkKind::Static,
+            Source::Discovered => LinkKind::Dialed,
+        };
+        d.discovery.link_up(now, peer, kind)
+    }
+
+    fn refused(&mut self, peer: NodeId) {
+        self.links_refused += 1;
+        if self.notices.try_send(Notice::LinkRefused { peer }).is_err() {
+            self.notices_dropped += 1;
+        }
+    }
+
+    fn on_beacon(&mut self, now: mesh_proto::Time, event: BeaconEvent) {
+        let Some(d) = &mut self.discovering else {
+            return;
+        };
+        match event {
+            BeaconEvent::Datagram { interface, bytes } => {
+                d.discovery.receive(now, segment_of(interface), &bytes);
+            }
+            BeaconEvent::InterfaceUp { interface, addrs } => {
+                if let Ok(addrs) = AddrList::new(addrs) {
+                    d.discovery.segment_up(now, segment_of(interface), addrs);
+                }
+            }
+            BeaconEvent::InterfaceDown { interface } => {
+                d.discovery.segment_down(now, segment_of(interface));
+            }
+            _ => {}
         }
     }
 
@@ -464,6 +576,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     discovered,
                     floods_dropped: self.floods_dropped,
                     deliveries_dropped: self.deliveries_dropped,
+                    links_refused: self.links_refused,
+                    notices_dropped: self.notices_dropped,
                 }));
             }
         }
@@ -477,8 +591,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
     ) {
         loop {
-            let progressed = self.flush_node(links, tasks, clock, events)
-                | self.flush_discovery(links, tasks, clock, events);
+            let progressed =
+                self.flush_node(links, tasks, clock, events) | self.flush_discovery(tasks, events);
             if !progressed {
                 return;
             }
@@ -494,9 +608,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
 
     fn flush_discovery(
         &mut self,
-        links: &mut BTreeMap<LinkId, Attached>,
         tasks: &mut Supervisor<()>,
-        clock: Clock,
         events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
     ) -> bool {
         let mut progressed = false;
@@ -509,17 +621,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             };
             progressed = true;
             match output {
-                DiscoveryOutput::Announce { bytes } => {
+                DiscoveryOutput::Announce { segment, bytes } => {
                     if let Some(queue) = &d.announcements {
-                        drop(queue.try_send(bytes));
+                        drop(queue.try_send((interface_of(segment), bytes)));
                     }
                 }
                 DiscoveryOutput::Dial { peer, addrs } => {
-                    let beacon = Arc::clone(&d.beacon);
+                    let beacon = &d.beacon;
                     let addrs: Vec<T::Addr> = addrs
-                        .as_slice()
                         .iter()
-                        .filter_map(|bytes| beacon.decode_addr(bytes))
+                        .flat_map(|(segment, list)| {
+                            let interface = interface_of(*segment);
+                            list.as_slice()
+                                .iter()
+                                .filter_map(move |bytes| beacon.decode_addr(interface, bytes))
+                        })
                         .collect();
                     tasks.spawn(discovered_dial(
                         Arc::clone(&self.transport),
@@ -527,16 +643,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                         addrs,
                         events.clone(),
                     ));
-                }
-                DiscoveryOutput::Close { peer } => {
-                    let dialed: Vec<LinkId> = links
-                        .iter()
-                        .filter(|(_, a)| a.source == Source::Discovered(peer))
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for link in dialed {
-                        self.detach(links, tasks, clock, events, link);
-                    }
                 }
             }
         }
@@ -716,7 +822,7 @@ async fn discovered_dial<T: Transport>(
         }
         let up = Event::Up {
             link,
-            source: Source::Discovered(peer),
+            source: Source::Discovered,
         };
         drop(events.send(up).await);
         return;
@@ -724,17 +830,27 @@ async fn discovered_dial<T: Transport>(
     drop(events.send(Event::DialFailed { peer }).await);
 }
 
-async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<Vec<u8>>) {
-    while let Some(datagram) = queue.recv().await {
-        drop(beacon.send(datagram).await);
+async fn beacon_send_loop<B: Beacon>(
+    beacon: Arc<B>,
+    mut queue: mpsc::Receiver<(Interface, Vec<u8>)>,
+) {
+    while let Some((interface, datagram)) = queue.recv().await {
+        drop(beacon.send(interface, datagram).await);
+    }
+}
+
+async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, every_ms: u64) {
+    loop {
+        drop(beacon.rescan().await);
+        clock.sleep_for(every_ms.max(1)).await;
     }
 }
 
 async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<Event<S, R>>) {
     loop {
         match beacon.recv().await {
-            Ok(bytes) => {
-                if events.send(Event::Announced { bytes }).await.is_err() {
+            Ok(event) => {
+                if events.send(Event::Beacon(event)).await.is_err() {
                     return;
                 }
             }

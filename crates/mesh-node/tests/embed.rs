@@ -82,3 +82,88 @@ async fn bad_trust_list_is_refused_before_anything_is_bound() {
     let err = mesh_node::start(config).unwrap_err();
     assert!(err.to_string().contains("could not start"), "{err}");
 }
+
+#[cfg(target_os = "macos")]
+fn on_lo0(
+    seed: [u8; 32],
+    trust: Vec<mesh_node::NodeId>,
+    beacon_port: u16,
+) -> Result<NodeConfig, std::net::AddrParseError> {
+    let mut config = NodeConfig::new(seed, "[::]:0".parse()?, trust);
+    config.discovery = Discovery::LinkLocal {
+        interfaces: mesh_node::InterfaceSelection::Named(vec!["lo0".to_owned()]),
+        port: beacon_port,
+    };
+    Ok(config)
+}
+
+#[cfg(target_os = "macos")]
+async fn pause() {
+    drop(tokio::time::timeout(PROBE, std::future::pending::<()>()).await);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "current_thread")]
+async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and_reported()
+-> TestResult {
+    let beacon_port = 7_731;
+    let seeds = [[21; 32], [22; 32], [23; 32]];
+    let ids: Vec<_> = seeds.iter().map(|s| node_id(*s)).collect();
+    let others = |i: usize| {
+        ids.iter()
+            .copied()
+            .filter(|id| *id != ids[i])
+            .collect::<Vec<_>>()
+    };
+    let mut full = on_lo0(seeds[0], others(0), beacon_port)?;
+    full.neighbours.max_neighbors = 1;
+    let full = mesh_node::start(full)?;
+    let first = mesh_node::start(on_lo0(seeds[1], others(1), beacon_port)?)?;
+    let mut late = on_lo0(seeds[2], others(2), beacon_port)?;
+    late.dial = vec![std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        full.local_addr.port(),
+    ))];
+    let late = mesh_node::start(late)?;
+
+    let (full_handle, mut full_notices) = (full.handle.clone(), full.notices);
+    let (late_gate, late_start) = tokio::sync::oneshot::channel::<()>();
+    let driver = async {
+        while full_handle.status().await?.adjacent != vec![ids[1]] {
+            pause().await;
+        }
+        late_gate.send(()).map_err(|()| "late node gone")?;
+        let notice = full_notices.next().await.ok_or("notices ended")?;
+        assert_eq!(notice, mesh_node::Notice::LinkRefused { peer: ids[2] });
+        assert_eq!(
+            notice.to_string(),
+            format!("refused {} neighbour-limit", ids[2])
+        );
+        loop {
+            let status = full_handle.status().await?;
+            assert_eq!(status.adjacent, vec![ids[1]], "the limit was exceeded");
+            if status.reachable.contains(&ids[2]) {
+                assert!(status.links_refused >= 1, "{status:?}");
+                break;
+            }
+            pause().await;
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let late_runner = async {
+        late_start.await.map_err(|_| "never started")?;
+        late.runner.run().await.map_err(|e| e.to_string())?;
+        Err::<(), String>("late node stopped".to_owned())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            r = Box::pin(full.runner.run()) => Err(format!("node stopped: {r:?}").into()),
+            r = Box::pin(first.runner.run()) => Err(format!("node stopped: {r:?}").into()),
+            r = Box::pin(late_runner) => Err(format!("late node: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await?;
+    drop((full_handle, full.handle, first.handle, late.handle));
+    result
+}

@@ -10,7 +10,7 @@ T=$(for n in a b c; do $M id $D/$n.seed; done | paste -sd, -)
 start() {
   local n=$1 port=$2 fd=$3; shift 3
   rm -f $D/$n.in; mkfifo $D/$n.in
-  $M run --seed-file $D/$n.seed --listen 127.0.0.1:$port --trust $T --no-discovery "$@" \
+  $M run --seed-file $D/$n.seed --port $port --trust $T --no-discovery "$@" \
     < $D/$n.in >> $D/$n.out 2>&1 &
   echo $! > $D/$n.pid
   eval "exec $fd>$D/$n.in"; eval "FD_$n=$fd"

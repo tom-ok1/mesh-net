@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ae13bf156c100ad15edbe0a1ea2f1d4e27a1612385f25217f05245d99bc11139 # shrinks to seed = 0, n = 16, in_range = {(0, 13), (1, 9), (1, 13), (1, 26), (2, 27), (3, 4), (3, 23), (4, 4), (4, 5), (4, 7), (4, 22), (4, 27), (5, 11), (5, 17), (5, 29), (6, 22), (6, 26), (7, 17), (8, 18), (9, 25), (9, 28), (10, 11), (10, 25), (10, 28), (11, 17), (11, 24), (12, 2), (12, 12), (13, 13), (13, 18), (13, 20), (14, 1), (14, 5), (14, 15), (14, 19), (15, 15), (15, 25), (16, 8), (17, 0), (17, 20), (18, 4), (18, 11), (18, 26), (19, 1), (19, 19), (19, 29), (20, 8), (21, 12), (21, 27), (22, 4), (22, 17), (22, 25), (23, 19), (23, 21), (23, 24), (23, 26), (24, 22), (25, 3), (25, 13), (28, 6), (28, 9), (28, 10), (28, 28)}, ops = [Detach(275, 799), Move(325, 888, 419), Detach(253, 755)]
+cc 7d278c421fdd57906f223889322f2d0317e9af38189033e84348d7166c0e3a24 # shrinks to seed = 0, n = 12, segments = 1, homes = [(0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (0, None), (1, Some(0)), (2, None), (2, None), (2, None), (0, None), (2, None), (0, None), (3, Some(1)), (0, Some(2)), (1, Some(0)), (0, None), (0, None), (0, None), (0, None), (2, Some(1))], ops = [Attach(978, 592), Move(184, 616, 715), Attach(653, 427), Detach(500, 725)]

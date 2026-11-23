@@ -5,13 +5,18 @@
 //! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
 //!
-//! [`MulticastBeacon`] announces a transport's address to the L2 segment by UDP
-//! multicast so predefined nodes find each other (docs/adr/0004).
+//! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
+//! selected interface by multicast so trusted neighbours find each other
+//! (docs/adr/0004, docs/adr/0007).
 
 mod beacon;
+mod interfaces;
 mod tls;
 
-pub use beacon::{DEFAULT_GROUP, MulticastBeacon, decode_addr, encode_addr};
+pub use beacon::{
+    BeaconConfig, DEFAULT_PORT, GROUP, InterfaceSelection, LinkLocalBeacon, decode_addr,
+    encode_addr,
+};
 
 use std::fmt;
 use std::future::Future;
@@ -83,6 +88,9 @@ impl QuinnTransport {
     /// Binds a UDP socket at `addr` and prepares TLS with the node key derived from
     /// `seed`, accepting only peers in `trusted`. Must be called inside a tokio runtime.
     ///
+    /// An IPv6 `addr` is dual-stack: bound to `[::]`, the transport accepts and dials
+    /// IPv4 as well as IPv6, including link-local addresses with a scope.
+    ///
     /// # Errors
     ///
     /// Returns [`SetupError`] if the socket cannot be bound or TLS cannot be configured.
@@ -112,7 +120,14 @@ impl QuinnTransport {
             QuicClientConfig::try_from(client).map_err(SetupError::new)?,
         ));
         client.transport_config(transport_config);
-        let mut endpoint = Endpoint::server(server, addr).map_err(SetupError::new)?;
+        let socket = dual_stack_socket(addr).map_err(SetupError::new)?;
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(SetupError::new)?;
         endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
@@ -133,6 +148,16 @@ impl QuinnTransport {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
+}
+
+fn dual_stack_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }
 
 fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> LinkError {

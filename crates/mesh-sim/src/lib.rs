@@ -25,6 +25,28 @@
 //! assert!(sim.flooded(1).is_empty());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! With discovery, nodes attach interfaces to media and link to whom they hear
+//! (docs/adr/0007):
+//!
+//! ```
+//! use mesh_proto::{Config, DiscoveryConfig};
+//! use mesh_sim::{MediumKind, Sim};
+//!
+//! let mut sim = Sim::with_discovery(1, 3, Config::default(), DiscoveryConfig::default())?;
+//! let air = sim.add_medium(MediumKind::Radio);
+//! for i in 0..3 {
+//!     sim.attach(i, air);
+//! }
+//! sim.set_in_range(air, 0, 1, true);
+//! sim.set_in_range(air, 1, 2, true);
+//! sim.run_for(10_000)?;
+//! sim.check_links_maximal()?;
+//! sim.check_converged()?;
+//! assert_eq!(sim.linked_peers(1).len(), 2);
+//! assert!(sim.linked_peers(0).contains(&1) && !sim.linked_peers(0).contains(&2));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod rng;
 
@@ -33,8 +55,8 @@ use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{
-    Addressed, Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, Node, Output,
-    SendError, Time, link_targets,
+    Addressed, Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, LinkKind, Node, Output,
+    SegmentId, SendError, Time,
 };
 use mesh_wire::{AddrList, Frame, NodeId, Payload, Topic};
 
@@ -59,15 +81,33 @@ impl fmt::Display for Violation {
 
 impl std::error::Error for Violation {}
 
+/// How a medium decides which attached nodes hear each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediumKind {
+    /// Every attached node hears every other attached node, like an L2 switch.
+    Switched,
+    /// Only pairs set in range with [`Sim::set_in_range`] hear each other, both ways.
+    Radio,
+}
+
+#[derive(Debug, Clone)]
+struct Medium {
+    kind: MediumKind,
+    attached: BTreeSet<usize>,
+    in_range: BTreeSet<(usize, usize)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SimLink {
     a: usize,
     b: usize,
     latency_ms: u64,
     up: bool,
+    epoch: u64,
     silent: bool,
     redial_when_heard: bool,
     dialer: Option<usize>,
+    medium: Option<usize>,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
 }
@@ -92,12 +132,18 @@ impl SimLink {
 enum Datagram {
     Announce {
         to: usize,
+        segment: SegmentId,
         bytes: Vec<u8>,
     },
     Dial {
         from: usize,
-        to: usize,
+        to: Option<usize>,
         peer: NodeId,
+        addrs: Vec<(SegmentId, AddrList)>,
+    },
+    Expire {
+        link: LinkId,
+        epoch: u64,
     },
 }
 
@@ -117,6 +163,7 @@ pub struct Sim {
     trusted: TrustedKeys,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
+    index_of: BTreeMap<NodeId, usize>,
     nodes: Vec<Node>,
     links: BTreeMap<LinkId, SimLink>,
     next_link: u64,
@@ -124,6 +171,13 @@ pub struct Sim {
     datagrams: BTreeMap<(Time, u64), Datagram>,
     discovery: Option<DiscoveryConfig>,
     discoveries: Vec<Option<Discovery>>,
+    media: Vec<Medium>,
+    blocked: BTreeSet<(usize, usize)>,
+    lifetimes: BTreeMap<(usize, usize), u64>,
+    dial_attempts: BTreeMap<(usize, usize), u64>,
+    refusals: u64,
+    lsa_originations: Vec<u64>,
+    last_own_lsa: Vec<Option<u64>>,
     alive: Vec<bool>,
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
@@ -164,12 +218,14 @@ impl Sim {
             .collect::<Result<Vec<_>, _>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
         let timers = timer_of.iter().copied().zip(0..).collect();
+        let index_of = ids.iter().copied().zip(0..).collect();
         Ok(Self {
             now: Time::ZERO,
             config,
             trusted,
             seeds,
             ids,
+            index_of,
             nodes,
             links: BTreeMap::new(),
             next_link: 0,
@@ -177,6 +233,13 @@ impl Sim {
             datagrams: BTreeMap::new(),
             discovery: None,
             discoveries: (0..n).map(|_| None).collect(),
+            media: Vec::new(),
+            blocked: BTreeSet::new(),
+            lifetimes: BTreeMap::new(),
+            dial_attempts: BTreeMap::new(),
+            refusals: 0,
+            lsa_originations: vec![0; n],
+            last_own_lsa: vec![None; n],
             alive: vec![true; n],
             next_event: 0,
             delivered: vec![Vec::new(); n],
@@ -189,14 +252,15 @@ impl Sim {
         })
     }
 
-    /// Creates `n` mutually trusting nodes on one L2 segment with no links. Each node
-    /// runs [`Discovery`]: announcements reach every other running node, and the
-    /// links that exist are exactly the ones discovery dials (docs/adr/0004).
+    /// Creates `n` mutually trusting nodes, each running [`Discovery`], attached to no
+    /// medium yet. Add media with [`Sim::add_medium`] and attach nodes with
+    /// [`Sim::attach`]; the links that exist are the ones discovery dials, plus any made
+    /// with [`Sim::connect`] (docs/adr/0007).
     ///
     /// # Errors
     ///
     /// Fails if `config` or `discovery` is invalid.
-    pub fn on_segment(
+    pub fn with_discovery(
         seed: u64,
         n: usize,
         config: Config,
@@ -211,8 +275,194 @@ impl Sim {
         Ok(sim)
     }
 
+    /// Creates `n` mutually trusting nodes running [`Discovery`], all attached to one
+    /// switched medium (medium 0), with no links.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `config` or `discovery` is invalid.
+    pub fn on_segment(
+        seed: u64,
+        n: usize,
+        config: Config,
+        discovery: DiscoveryConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sim = Self::with_discovery(seed, n, config, discovery)?;
+        let segment = sim.add_medium(MediumKind::Switched);
+        for i in 0..n {
+            sim.attach(i, segment);
+        }
+        Ok(sim)
+    }
+
+    /// Adds a medium no node is attached to and returns its index, which is also the
+    /// [`SegmentId`] every attached node sees it as.
+    pub fn add_medium(&mut self, kind: MediumKind) -> usize {
+        self.media.push(Medium {
+            kind,
+            attached: BTreeSet::new(),
+            in_range: BTreeSet::new(),
+        });
+        self.media.len().saturating_sub(1)
+    }
+
+    /// Attaches an interface of `node` to `medium`. A running node's discovery sees the
+    /// segment come up with an address naming the node and medium.
+    pub fn attach(&mut self, node: usize, medium: usize) {
+        if node >= self.nodes.len() {
+            return;
+        }
+        let Some(m) = self.media.get_mut(medium) else {
+            return;
+        };
+        if !m.attached.insert(node) {
+            return;
+        }
+        if self.is_running(node) {
+            let now = self.now;
+            if let (Some(Some(d)), Some(segment), Some(addrs)) = (
+                self.discoveries.get_mut(node),
+                segment_of(medium),
+                node_addrs(node, medium),
+            ) {
+                d.segment_up(now, segment, addrs);
+            }
+            self.drain(node);
+        }
+    }
+
+    /// Detaches `node`'s interface from `medium`: its discovery sees the segment go
+    /// down, and links on that medium stop carrying frames.
+    pub fn detach(&mut self, node: usize, medium: usize) {
+        let Some(m) = self.media.get_mut(medium) else {
+            return;
+        };
+        if !m.attached.remove(&node) {
+            return;
+        }
+        if self.is_running(node) {
+            let now = self.now;
+            if let (Some(Some(d)), Some(segment)) =
+                (self.discoveries.get_mut(node), segment_of(medium))
+            {
+                d.segment_down(now, segment);
+            }
+            self.drain(node);
+        }
+    }
+
+    /// Whether `node` has an interface on `medium`.
+    #[must_use]
+    pub fn is_attached(&self, node: usize, medium: usize) -> bool {
+        self.media
+            .get(medium)
+            .is_some_and(|m| m.attached.contains(&node))
+    }
+
+    /// Puts `a` and `b` in or out of range of each other on radio `medium`. Has no
+    /// effect on a switched medium. Links between them on it stop carrying frames when
+    /// out of range, so they end by the dead interval.
+    pub fn set_in_range(&mut self, medium: usize, a: usize, b: usize, in_range: bool) {
+        if a == b {
+            return;
+        }
+        if let Some(m) = self.media.get_mut(medium) {
+            if in_range {
+                m.in_range.insert(pair(a, b));
+            } else {
+                m.in_range.remove(&pair(a, b));
+            }
+        }
+    }
+
+    /// Whether `a` and `b` are both attached to `medium` and hear each other on it.
+    #[must_use]
+    pub fn hears(&self, medium: usize, a: usize, b: usize) -> bool {
+        a != b
+            && self.media.get(medium).is_some_and(|m| {
+                m.attached.contains(&a)
+                    && m.attached.contains(&b)
+                    && (m.kind == MediumKind::Switched || m.in_range.contains(&pair(a, b)))
+            })
+    }
+
+    /// Blocks unicast between `a` and `b`: announcements still arrive, dials between
+    /// them fail and links between them carry nothing.
+    pub fn block_unicast(&mut self, a: usize, b: usize) {
+        self.blocked.insert(pair(a, b));
+    }
+
+    /// Undoes [`Sim::block_unicast`].
+    pub fn unblock_unicast(&mut self, a: usize, b: usize) {
+        self.blocked.remove(&pair(a, b));
+    }
+
+    /// Makes every link between `a` and `b` that comes up from now on go down at both
+    /// ends `lifetime_ms` after it came up, or lifts that with `None`.
+    pub fn set_link_lifetime(&mut self, a: usize, b: usize, lifetime_ms: Option<u64>) {
+        match lifetime_ms {
+            Some(ms) => self.lifetimes.insert(pair(a, b), ms),
+            None => self.lifetimes.remove(&pair(a, b)),
+        };
+    }
+
+    /// How many dials discovery made between `a` and `b` so far, in either direction.
+    #[must_use]
+    pub fn dial_attempts(&self, a: usize, b: usize) -> u64 {
+        let one = self.dial_attempts.get(&(a, b)).copied().unwrap_or(0);
+        let other = self.dial_attempts.get(&(b, a)).copied().unwrap_or(0);
+        if a == b { one } else { one + other }
+    }
+
+    /// How many dials discovery made so far, over all pairs.
+    #[must_use]
+    pub fn dial_attempts_total(&self) -> u64 {
+        self.dial_attempts.values().sum()
+    }
+
+    /// How many links an end refused at its neighbour limit so far.
+    #[must_use]
+    pub fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// How many LSAs node `i` originated and sent on some link so far, counting each
+    /// own seq once per run of the node.
+    #[must_use]
+    pub fn lsa_originations_of(&self, i: usize) -> u64 {
+        self.lsa_originations.get(i).copied().unwrap_or(0)
+    }
+
+    /// [`Sim::lsa_originations_of`] summed over every node.
+    #[must_use]
+    pub fn lsa_originations(&self) -> u64 {
+        self.lsa_originations.iter().sum()
+    }
+
+    /// Node `i`'s discovery state, for inspection.
+    #[must_use]
+    pub fn discovery(&self, i: usize) -> Option<&Discovery> {
+        self.discoveries.get(i).and_then(Option::as_ref)
+    }
+
+    /// The distinct nodes `i` has an up, carrying link to.
+    #[must_use]
+    pub fn linked_peers(&self, i: usize) -> BTreeSet<usize> {
+        self.links
+            .values()
+            .filter(|l| self.carries(l))
+            .filter_map(|l| l.other(i))
+            .collect()
+    }
+
+    /// Whether node `i` is running.
+    #[must_use]
+    pub fn is_running(&self, i: usize) -> bool {
+        self.alive.get(i).copied().unwrap_or(false)
+    }
+
     /// Stops node `i` as if its process died: every link to it goes down and it sends
-    /// and receives nothing until [`Sim::revive`].
+    /// and receives nothing until [`Sim::revive`]. Its interfaces stay attached.
     pub fn crash(&mut self, i: usize) {
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = false;
@@ -229,13 +479,14 @@ impl Sim {
         self.datagrams.retain(|_, d| match d {
             Datagram::Announce { to, .. } => *to != i,
             Datagram::Dial { from, .. } => *from != i,
+            Datagram::Expire { .. } => true,
         });
         self.refresh_timer(i);
     }
 
     /// Starts a crashed node again with fresh protocol and discovery state and the
-    /// same key. Its announcement sequence starts from the current time, as a real
-    /// process starts it from the wall clock.
+    /// same key, on the media it is attached to. Its announcement sequence starts from
+    /// the current time, as a real process starts it from the wall clock.
     ///
     /// # Errors
     ///
@@ -269,6 +520,9 @@ impl Sim {
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = fresh;
         }
+        if let Some(last) = self.last_own_lsa.get_mut(i) {
+            *last = None;
+        }
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = true;
         }
@@ -277,37 +531,80 @@ impl Sim {
         Ok(())
     }
 
-    /// Checks that the up links between running nodes are exactly the pairs
-    /// [`link_targets`] chooses over the running nodes, one link per pair.
+    /// Checks the neighbour rule of docs/adr/0007 over running nodes: no node links to
+    /// more than `max_neighbors` distinct peers beyond its static ones, no pair has two
+    /// links, every dialed link joins a pair that hears each other on its medium with
+    /// unicast open, and no two nodes that hear each other on some medium with unicast
+    /// open, no link lifetime set, and both below the limit are left unlinked.
+    /// Without discovery only the duplicate check applies.
     ///
     /// # Errors
     ///
-    /// Returns a [`Violation`] naming the first missing, extra or duplicate link.
-    pub fn check_links_follow_selection(&self) -> Result<(), Violation> {
-        let running: BTreeSet<usize> = (0..self.nodes.len())
-            .filter(|i| self.alive.get(*i).copied().unwrap_or(false))
-            .collect();
-        let ring: BTreeSet<NodeId> = running.iter().filter_map(|i| self.id(*i)).collect();
-        let mut expected = BTreeSet::new();
-        for &i in &running {
-            let Some(me) = self.id(i) else { continue };
-            for peer in link_targets(me, &ring) {
-                if let Some(j) = self.ids.iter().position(|id| *id == peer) {
-                    expected.insert((i.min(j), i.max(j)));
+    /// Returns a [`Violation`] naming the first offending node or pair.
+    pub fn check_links_maximal(&self) -> Result<(), Violation> {
+        let n = self.nodes.len();
+        let mut pairs = BTreeSet::new();
+        let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        let mut static_peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for l in self.links.values().filter(|l| l.usable()) {
+            let (a, b) = (l.a, l.b);
+            if !pairs.insert(pair(a, b)) {
+                return Err(Violation(format!("two links between {a} and {b}")));
+            }
+            if let Some(m) = l.medium {
+                if !self.hears(m, a, b) {
+                    return Err(Violation(format!(
+                        "link between {a} and {b} on medium {m}, where they do not hear each other"
+                    )));
+                }
+                if self.blocked.contains(&pair(a, b)) {
+                    return Err(Violation(format!(
+                        "link between {a} and {b} whose unicast is blocked"
+                    )));
+                }
+            }
+            for (end, peer) in [(a, b), (b, a)] {
+                if let Some(set) = peers.get_mut(end) {
+                    set.insert(peer);
+                }
+                if l.dialer.is_none()
+                    && let Some(set) = static_peers.get_mut(end)
+                {
+                    set.insert(peer);
                 }
             }
         }
-        let mut actual = BTreeSet::new();
-        for (_, a, b) in self.up_links() {
-            if !actual.insert((a.min(b), a.max(b))) {
-                return Err(Violation(format!("two links between {a} and {b}")));
+        let Some(config) = self.discovery else {
+            return Ok(());
+        };
+        let max = config.max_neighbors;
+        let count = |i: usize| peers.get(i).map_or(0, BTreeSet::len);
+        for i in (0..n).filter(|i| self.is_running(*i)) {
+            let statics = static_peers.get(i).map_or(0, BTreeSet::len);
+            if count(i) > max + statics {
+                return Err(Violation(format!(
+                    "node {i} links to {} peers, limit {max} plus {statics} static",
+                    count(i)
+                )));
             }
         }
-        if let Some(missing) = expected.difference(&actual).next() {
-            return Err(Violation(format!("no link for chosen pair {missing:?}")));
-        }
-        if let Some(extra) = actual.difference(&expected).next() {
-            return Err(Violation(format!("link for unchosen pair {extra:?}")));
+        for a in (0..n).filter(|i| self.is_running(*i) && count(*i) < max) {
+            for b in (a + 1..n).filter(|i| self.is_running(*i) && count(*i) < max) {
+                if pairs.contains(&(a, b))
+                    || self.blocked.contains(&(a, b))
+                    || self.lifetimes.contains_key(&(a, b))
+                {
+                    continue;
+                }
+                if let Some(m) = (0..self.media.len()).find(|m| self.hears(*m, a, b)) {
+                    return Err(Violation(format!(
+                        "{a} ({} peers) and {b} ({} peers) hear each other on medium {m} at {:?}, are below the limit {max} and unlinked",
+                        count(a),
+                        count(b),
+                        self.now
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -362,32 +659,37 @@ impl Sim {
         self.flood_transmissions
     }
 
-    /// Links that are up and not silenced, as `(link, a, b)`.
+    /// Links that are up and carry frames (not silenced, unicast open, and on a medium
+    /// where their pair hears each other), as `(link, a, b)`.
     #[must_use]
     pub fn up_links(&self) -> Vec<(LinkId, usize, usize)> {
         self.links
             .iter()
-            .filter(|(_, l)| l.usable())
+            .filter(|(_, l)| self.carries(l))
             .map(|(id, l)| (*id, l.a, l.b))
             .collect()
     }
 
-    /// How many links have been created so far, including ones since closed.
+    /// How many links have been created so far, including ones since closed. A dial
+    /// refused by either end creates none.
     #[must_use]
     pub fn links_created(&self) -> u64 {
         self.next_link
     }
 
-    /// Connects nodes `a` and `b` with a new link of seeded latency (1..=10 ms).
+    /// Connects nodes `a` and `b` with a new static link of seeded latency (1..=10 ms),
+    /// on no medium. With discovery it is reported as [`LinkKind::Static`].
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        self.new_link(a, b, None)
+        self.new_link(a, b, None, None)
     }
 
-    fn connect_dialed(&mut self, from: usize, to: usize) -> LinkId {
-        self.new_link(from, to, Some(from))
-    }
-
-    fn new_link(&mut self, a: usize, b: usize, dialer: Option<usize>) -> LinkId {
+    fn new_link(
+        &mut self,
+        a: usize,
+        b: usize,
+        dialer: Option<usize>,
+        medium: Option<usize>,
+    ) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
@@ -398,9 +700,11 @@ impl Sim {
                 b,
                 latency_ms,
                 up: false,
+                epoch: 0,
                 silent: false,
                 redial_when_heard: false,
                 dialer,
+                medium,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
             },
@@ -442,7 +746,8 @@ impl Sim {
         }
     }
 
-    /// Undoes [`Sim::silence`]. A link a node closed while it was silent is re-dialed.
+    /// Undoes [`Sim::silence`]. A static link a node closed while it was silent is
+    /// re-dialed.
     pub fn unsilence(&mut self, link: LinkId) {
         let redial = self.links.get_mut(&link).is_some_and(|l| {
             l.silent = false;
@@ -491,9 +796,14 @@ impl Sim {
         )))
     }
 
-    /// Brings a previously disconnected link back up.
+    /// Brings a previously disconnected static link back up. Links discovery dialed
+    /// are never brought back this way; discovery dials anew.
     pub fn reconnect(&mut self, link: LinkId) {
-        if self.links.get(&link).is_some_and(|l| !l.up) {
+        if self
+            .links
+            .get(&link)
+            .is_some_and(|l| !l.up && l.dialer.is_none())
+        {
             self.set_up(link);
         }
     }
@@ -516,6 +826,9 @@ impl Sim {
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = fresh;
+        }
+        if let Some(last) = self.last_own_lsa.get_mut(i) {
+            *last = None;
         }
         let attached: Vec<(LinkId, Option<NodeId>)> = self
             .links
@@ -743,7 +1056,7 @@ impl Sim {
                     at = self
                         .links
                         .get(&link)
-                        .filter(|l| l.usable())
+                        .filter(|l| self.carries(l))
                         .and_then(|l| l.other(at))
                         .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
                     hops += 1;
@@ -758,26 +1071,58 @@ impl Sim {
         Ok(())
     }
 
+    /// The sets of running nodes joined by carrying links, each sorted, in order of
+    /// their lowest member.
+    #[must_use]
+    pub fn components(&self) -> Vec<BTreeSet<usize>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
+            if seen.contains(&start) {
+                continue;
+            }
+            let component: BTreeSet<usize> = self.hop_distances(start).into_keys().collect();
+            seen.extend(component.iter().copied());
+            out.push(component);
+        }
+        out
+    }
+
+    fn carries(&self, l: &SimLink) -> bool {
+        l.usable() && self.reaches(l)
+    }
+
+    fn reaches(&self, l: &SimLink) -> bool {
+        !self.blocked.contains(&pair(l.a, l.b)) && l.medium.is_none_or(|m| self.hears(m, l.a, l.b))
+    }
+
     fn set_up(&mut self, link: LinkId) {
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
         l.up = true;
+        l.epoch += 1;
         l.last_arrival_at_a = self.now;
         l.last_arrival_at_b = self.now;
-        let (a, b, dialer) = (l.a, l.b, l.dialer);
+        let (a, b, dialer, epoch) = (l.a, l.b, l.dialer, l.epoch);
         let now = self.now;
+        if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
+            self.datagrams.insert(
+                (now.plus_millis(*ms), self.next_event),
+                Datagram::Expire { link, epoch },
+            );
+            self.next_event += 1;
+        }
         let ids = (self.id(b), self.id(a));
         for (end, peer) in [(a, ids.0), (b, ids.1)] {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
                 node.link_up(now, link, peer);
             }
-            if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
-                if dialer == Some(end) {
-                    d.dial_succeeded(now, peer);
-                } else {
-                    d.link_up(now, peer);
-                }
+            if dialer.is_none()
+                && let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer)
+                && !d.link_up(now, peer, LinkKind::Static)
+            {
+                self.refusals += 1;
             }
         }
         for end in [a, b] {
@@ -786,9 +1131,13 @@ impl Sim {
     }
 
     fn close_by_node(&mut self, link: LinkId) {
-        let Some(l) = self.links.get_mut(&link) else {
+        let Some(l) = self.links.get(&link) else {
             return;
         };
+        if l.dialer.is_some() {
+            self.disconnect(link);
+            return;
+        }
         let redial_now = l.up && !l.silent;
         let was_up = l.up;
         let silent = l.silent;
@@ -805,6 +1154,9 @@ impl Sim {
         let Some((_, frame)) = self.in_flight.pop_first() else {
             return;
         };
+        if !self.links.get(&frame.link).is_some_and(|l| self.reaches(l)) {
+            return;
+        }
         let now = self.now;
         if let Some(node) = self.nodes.get_mut(frame.to) {
             node.receive(now, frame.link, &frame.bytes);
@@ -837,7 +1189,12 @@ impl Sim {
                     link,
                     bytes,
                     droppable,
-                } => self.enqueue(i, link, bytes, droppable),
+                } => {
+                    if !droppable {
+                        self.count_origination(i, &bytes);
+                    }
+                    self.enqueue(i, link, bytes, droppable);
+                }
                 Output::Close { link } => self.close_by_node(link),
                 Output::Deliver {
                     src,
@@ -866,40 +1223,65 @@ impl Sim {
         self.refresh_timer(i);
     }
 
+    fn count_origination(&mut self, i: usize, bytes: &[u8]) {
+        let Ok(Frame::Lsa(lsa)) = Frame::decode(bytes) else {
+            return;
+        };
+        if self.id(i) != Some(lsa.body.origin) {
+            return;
+        }
+        let Some(last) = self.last_own_lsa.get_mut(i) else {
+            return;
+        };
+        if *last != Some(lsa.body.seq) {
+            *last = Some(lsa.body.seq);
+            if let Some(count) = self.lsa_originations.get_mut(i) {
+                *count += 1;
+            }
+        }
+    }
+
     fn on_discovery_output(&mut self, from: usize, output: DiscoveryOutput) {
         match output {
-            DiscoveryOutput::Announce { bytes } => {
+            DiscoveryOutput::Announce { segment, bytes } => {
+                let Some(medium) = medium_of(segment) else {
+                    return;
+                };
                 let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
-                for to in (0..self.nodes.len()).filter(|to| *to != from) {
+                let hearers: Vec<usize> = self
+                    .media
+                    .get(medium)
+                    .map(|m| {
+                        m.attached
+                            .iter()
+                            .copied()
+                            .filter(|to| self.is_running(*to) && self.hears(medium, from, *to))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for to in hearers {
                     let bytes = bytes.clone();
-                    self.datagrams
-                        .insert((arrival, self.next_event), Datagram::Announce { to, bytes });
+                    self.datagrams.insert(
+                        (arrival, self.next_event),
+                        Datagram::Announce { to, segment, bytes },
+                    );
                     self.next_event += 1;
                 }
             }
-            DiscoveryOutput::Close { peer } => {
-                let Some(to) = self.ids.iter().position(|id| *id == peer) else {
-                    return;
-                };
-                let link = self
-                    .links
-                    .iter()
-                    .find(|(_, l)| l.up && l.other(from) == Some(to))
-                    .map(|(id, _)| *id);
-                if let Some(link) = link {
-                    self.disconnect(link);
-                }
-            }
             DiscoveryOutput::Dial { peer, addrs } => {
-                let Some(to) = self.ids.iter().position(|id| *id == peer) else {
-                    return;
-                };
-                let signed_by_peer = Some(addrs) == segment_addrs(to);
-                let to = if signed_by_peer { to } else { usize::MAX };
+                let to = self.index_of.get(&peer).copied();
+                if let Some(to) = to {
+                    *self.dial_attempts.entry((from, to)).or_default() += 1;
+                }
                 let arrival = self.now.plus_millis(DIAL_MS);
                 self.datagrams.insert(
                     (arrival, self.next_event),
-                    Datagram::Dial { from, to, peer },
+                    Datagram::Dial {
+                        from,
+                        to,
+                        peer,
+                        addrs,
+                    },
                 );
                 self.next_event += 1;
             }
@@ -912,26 +1294,90 @@ impl Sim {
         };
         let now = self.now;
         match datagram {
-            Datagram::Announce { to, bytes } => {
-                if !self.alive.get(to).copied().unwrap_or(false) {
+            Datagram::Announce { to, segment, bytes } => {
+                if !self.is_running(to) {
                     return;
                 }
                 if let Some(Some(d)) = self.discoveries.get_mut(to) {
-                    d.receive(now, &bytes);
+                    d.receive(now, segment, &bytes);
                 }
                 self.drain(to);
             }
-            Datagram::Dial { from, to, peer } => {
-                let reachable = self.alive.get(to).copied().unwrap_or(false)
-                    && self.alive.get(from).copied().unwrap_or(false);
-                if reachable {
-                    self.connect_dialed(from, to);
-                } else if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                    d.dial_failed(now, peer);
+            Datagram::Dial {
+                from,
+                to,
+                peer,
+                addrs,
+            } => {
+                let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, &addrs)?)));
+                if let Some((to, medium)) = reached {
+                    self.admit(from, to, medium);
+                } else {
+                    if let Some(Some(d)) = self.discoveries.get_mut(from) {
+                        d.dial_failed(now, peer);
+                    }
                     self.drain(from);
                 }
             }
+            Datagram::Expire { link, epoch } => {
+                if self
+                    .links
+                    .get(&link)
+                    .is_some_and(|l| l.up && l.epoch == epoch)
+                {
+                    self.disconnect(link);
+                }
+            }
         }
+    }
+
+    fn dial_medium(
+        &self,
+        from: usize,
+        to: usize,
+        addrs: &[(SegmentId, AddrList)],
+    ) -> Option<usize> {
+        if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
+        {
+            return None;
+        }
+        addrs.iter().find_map(|(segment, signed)| {
+            let medium = medium_of(*segment)?;
+            (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
+                .then_some(medium)
+        })
+    }
+
+    fn admit(&mut self, from: usize, to: usize, medium: usize) {
+        let now = self.now;
+        let (Some(from_id), Some(to_id)) = (self.id(from), self.id(to)) else {
+            return;
+        };
+        let dialer_admits = self
+            .discoveries
+            .get_mut(from)
+            .and_then(Option::as_mut)
+            .is_none_or(|d| d.link_up(now, to_id, LinkKind::Dialed));
+        if !dialer_admits {
+            self.refusals += 1;
+            self.drain(from);
+            return;
+        }
+        let target_admits = self
+            .discoveries
+            .get_mut(to)
+            .and_then(Option::as_mut)
+            .is_none_or(|d| d.link_up(now, from_id, LinkKind::Accepted));
+        if !target_admits {
+            self.refusals += 1;
+            if let Some(Some(d)) = self.discoveries.get_mut(from) {
+                d.link_down(now, to_id);
+            }
+            self.drain(from);
+            self.drain(to);
+            return;
+        }
+        self.new_link(from, to, Some(from), Some(medium));
     }
 
     fn start_discovery(
@@ -939,20 +1385,24 @@ impl Sim {
         i: usize,
         started_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (Some(config), Some(seed), Some(addrs)) =
-            (self.discovery, self.seeds.get(i).copied(), segment_addrs(i))
-        else {
+        let (Some(config), Some(seed)) = (self.discovery, self.seeds.get(i).copied()) else {
             return Ok(());
         };
-        let discovery = Discovery::new(
+        let mut discovery = Discovery::new(
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             config,
-            addrs,
             started_ms,
             self.rng.next_u64(),
             self.now,
         )?;
+        for (index, medium) in self.media.iter().enumerate() {
+            if medium.attached.contains(&i)
+                && let (Some(segment), Some(addrs)) = (segment_of(index), node_addrs(i, index))
+            {
+                discovery.segment_up(self.now, segment, addrs);
+            }
+        }
         if let Some(slot) = self.discoveries.get_mut(i) {
             *slot = Some(discovery);
         }
@@ -981,7 +1431,10 @@ impl Sim {
     }
 
     fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>, droppable: bool) {
-        let Some(l) = self.links.get_mut(&link).filter(|l| l.usable()) else {
+        if !self.links.get(&link).is_some_and(|l| self.carries(l)) {
+            return;
+        }
+        let Some(l) = self.links.get_mut(&link) else {
             return;
         };
         if droppable {
@@ -1010,30 +1463,13 @@ impl Sim {
         self.next_event += 1;
     }
 
-    fn is_running(&self, i: usize) -> bool {
-        self.alive.get(i).copied().unwrap_or(false)
-    }
-
-    fn components(&self) -> Vec<BTreeSet<usize>> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
-            if seen.contains(&start) {
-                continue;
-            }
-            let component: BTreeSet<usize> = self.hop_distances(start).into_keys().collect();
-            seen.extend(component.iter().copied());
-            out.push(component);
-        }
-        out
-    }
-
     fn hop_distances(&self, start: usize) -> BTreeMap<usize, usize> {
         let mut dist = BTreeMap::from([(start, 0usize)]);
         let mut queue = VecDeque::from([start]);
+        let carrying: Vec<&SimLink> = self.links.values().filter(|l| self.carries(l)).collect();
         while let Some(u) = queue.pop_front() {
             let d = dist.get(&u).copied().unwrap_or_default();
-            for l in self.links.values().filter(|l| l.usable()) {
+            for l in &carrying {
                 if let Some(v) = l.other(u) {
                     dist.entry(v).or_insert_with(|| {
                         queue.push_back(v);
@@ -1052,6 +1488,18 @@ fn wall_clock_ms(now: Time) -> u64 {
     now.as_millis().saturating_add(1)
 }
 
-fn segment_addrs(i: usize) -> Option<AddrList> {
-    AddrList::new([format!("segment-{i}").into_bytes()]).ok()
+fn pair(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+fn segment_of(medium: usize) -> Option<SegmentId> {
+    u32::try_from(medium).ok().map(SegmentId::from_raw)
+}
+
+fn medium_of(segment: SegmentId) -> Option<usize> {
+    usize::try_from(segment.as_raw()).ok()
+}
+
+fn node_addrs(node: usize, medium: usize) -> Option<AddrList> {
+    AddrList::new([format!("n{node}m{medium}").into_bytes()]).ok()
 }

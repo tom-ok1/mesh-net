@@ -1,41 +1,169 @@
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::time::Duration;
+//! IPv6 link-local beacons. Socket tests run over macOS `lo0`, which has `fe80::1` and
+//! carries multicast; Linux `lo` has neither.
 
-use mesh_link::Beacon;
-use mesh_link_quinn::{MulticastBeacon, decode_addr, encode_addr};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
-const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 77, 9), 47_709);
+use mesh_link::{Beacon, BeaconEvent, Interface};
+use mesh_link_quinn::{
+    BeaconConfig, InterfaceSelection, LinkLocalBeacon, decode_addr, encode_addr,
+};
 
-fn local(port: u16) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+#[cfg(target_os = "macos")]
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const LO0_LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+fn config(interfaces: &[&str], port: u16, quic_port: u16) -> BeaconConfig {
+    BeaconConfig {
+        interfaces: InterfaceSelection::Named(interfaces.iter().map(|s| (*s).to_owned()).collect()),
+        port,
+        quic_port,
+    }
 }
 
-#[tokio::test]
-async fn beacons_on_one_host_hear_each_other_and_report_their_listen_address() {
-    let a = MulticastBeacon::join(GROUP, local(7_101)).unwrap();
-    let b = MulticastBeacon::join(GROUP, local(7_102)).unwrap();
-    a.send(b"from a".to_vec()).await.unwrap();
-    let heard = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let datagram = b.recv().await.unwrap();
-            if datagram == b"from a" {
-                return datagram;
-            }
-        }
-    })
-    .await
-    .expect("b never heard a");
-    assert_eq!(heard, b"from a");
-    assert_eq!(a.local_addrs(), vec![encode_addr(local(7_101))]);
-    assert_eq!(b.decode_addr(&a.local_addrs()[0]), Some(local(7_101)));
+#[cfg(target_os = "macos")]
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "macos")]
+async fn next(beacon: &LinkLocalBeacon) -> TestResult<BeaconEvent> {
+    Ok(tokio::time::timeout(PATIENCE, beacon.recv()).await??)
 }
 
+#[cfg(target_os = "macos")]
+async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, Interface)> {
+    let beacon = LinkLocalBeacon::bind(config(&["lo0"], port, quic_port))?;
+    beacon.rescan().await?;
+    match next(&beacon).await? {
+        BeaconEvent::InterfaceUp { interface, .. } => Ok((beacon, interface)),
+        other => Err(format!("expected lo0 to come up first, got {other:?}").into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn next_datagram(beacon: &LinkLocalBeacon) -> TestResult<(Interface, Vec<u8>)> {
+    match next(beacon).await? {
+        BeaconEvent::Datagram { interface, bytes } => Ok((interface, bytes)),
+        other => Err(format!("expected a datagram, got {other:?}").into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn drain(beacon: &LinkLocalBeacon) -> TestResult<Vec<BeaconEvent>> {
+    let mut events = Vec::new();
+    while let Ok(event) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), beacon.recv()).await
+    {
+        events.push(event?);
+    }
+    Ok(events)
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn an_unspecified_or_ipv6_listen_address_cannot_be_announced() {
-    assert!(
-        MulticastBeacon::join(GROUP, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 7_101))).is_err()
+async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once() {
+    let beacon = LinkLocalBeacon::bind(config(&["lo0"], 47_721, 7_101)).unwrap();
+    beacon.rescan().await.unwrap();
+    let BeaconEvent::InterfaceUp { interface, addrs } = next(&beacon).await.unwrap() else {
+        panic!("expected InterfaceUp");
+    };
+    assert_ne!(interface.index(), 0);
+    assert_eq!(
+        addrs,
+        vec![encode_addr(SocketAddr::from((LO0_LINK_LOCAL, 7_101)))]
     );
-    assert!(MulticastBeacon::join(GROUP, "[::1]:7101".parse().unwrap()).is_err());
+    assert_eq!(
+        beacon.decode_addr(interface, &addrs[0]),
+        Some(SocketAddr::V6(SocketAddrV6::new(
+            LO0_LINK_LOCAL,
+            7_101,
+            0,
+            interface.index()
+        )))
+    );
+
+    beacon.rescan().await.unwrap();
+    beacon.send(interface, b"marker".to_vec()).await.unwrap();
+    assert_eq!(
+        next_datagram(&beacon).await.unwrap(),
+        (interface, b"marker".to_vec()),
+        "an unchanged interface was reported again"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn two_beacons_on_lo0_hear_each_other_with_the_arrival_interface() {
+    let (a, lo0) = on_lo0(47_722, 7_101).await.unwrap();
+    let (b, b_lo0) = on_lo0(47_722, 7_102).await.unwrap();
+    assert_eq!(lo0, b_lo0);
+
+    a.send(lo0, b"from a".to_vec()).await.unwrap();
+    assert_eq!(next_datagram(&b).await.unwrap(), (lo0, b"from a".to_vec()));
+    assert_eq!(next_datagram(&a).await.unwrap(), (lo0, b"from a".to_vec()));
+
+    b.send(lo0, b"from b".to_vec()).await.unwrap();
+    assert_eq!(next_datagram(&a).await.unwrap(), (lo0, b"from b".to_vec()));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_unicast_datagram_to_the_group_port_is_not_received() {
+    let port = 47_723;
+    let (beacon, lo0) = on_lo0(port, 7_101).await.unwrap();
+    let sender = std::net::UdpSocket::bind("[::1]:0").unwrap();
+    sender.send_to(b"unicast", ("::1", port)).unwrap();
+    sender
+        .send_to(
+            b"unicast",
+            SocketAddrV6::new(LO0_LINK_LOCAL, port, 0, lo0.index()),
+        )
+        .unwrap();
+    beacon.send(lo0, b"multicast".to_vec()).await.unwrap();
+    assert_eq!(
+        next_datagram(&beacon).await.unwrap(),
+        (lo0, b"multicast".to_vec()),
+        "a unicast datagram was received"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
+    let all = LinkLocalBeacon::bind(BeaconConfig {
+        port: 47_724,
+        ..BeaconConfig::new(7_101)
+    })
+    .unwrap();
+    let unknown = LinkLocalBeacon::bind(config(&["no-such-if0"], 47_724, 7_101)).unwrap();
+    let (_lo0_beacon, lo0) = on_lo0(47_724, 7_101).await.unwrap();
+    all.rescan().await.unwrap();
+    unknown.rescan().await.unwrap();
+    let all_events = drain(&all).await.unwrap();
+    assert!(
+        all_events.iter().all(|event| matches!(
+            event,
+            BeaconEvent::InterfaceUp { interface, .. } if *interface != lo0
+        )),
+        "{all_events:?}"
+    );
+    assert_eq!(drain(&unknown).await.unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() {
+    let beacon = LinkLocalBeacon::bind(config(&[], 47_725, 7_101)).unwrap();
+    let on = Interface::from_index(7);
+    let link_local: SocketAddr = "[fe80::abcd]:7101".parse().unwrap();
+    assert_eq!(
+        beacon.decode_addr(on, &encode_addr(link_local)),
+        Some("[fe80::abcd%7]:7101".parse().unwrap())
+    );
+    let global: SocketAddr = "[2001:db8::1]:7101".parse().unwrap();
+    assert_eq!(beacon.decode_addr(on, &encode_addr(global)), Some(global));
+    let v4: SocketAddr = "192.0.2.1:7101".parse().unwrap();
+    assert_eq!(beacon.decode_addr(on, &encode_addr(v4)), None);
+    assert_eq!(beacon.decode_addr(on, &[6; 18]), None);
 }
 
 #[test]
@@ -53,16 +181,4 @@ fn addresses_round_trip_and_garbage_decodes_to_none() {
     ] {
         assert_eq!(decode_addr(garbage), None, "{garbage:?}");
     }
-}
-
-#[tokio::test]
-async fn a_unicast_datagram_to_the_group_port_is_not_received() {
-    let group = SocketAddrV4::new(Ipv4Addr::new(239, 255, 77, 10), 47_710);
-    let beacon = MulticastBeacon::join(group, local(7_103)).unwrap();
-    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    sender
-        .send_to(b"unicast", (Ipv4Addr::LOCALHOST, group.port()))
-        .unwrap();
-    let got = tokio::time::timeout(Duration::from_millis(500), beacon.recv()).await;
-    assert!(got.is_err(), "beacon accepted a unicast datagram: {got:?}");
 }

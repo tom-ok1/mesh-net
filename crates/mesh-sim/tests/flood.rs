@@ -115,7 +115,7 @@ fn hundred_nodes_on_a_segment(seeds: std::ops::Range<u64>) -> Result<(), String>
             Sim::on_segment(seed, n, Config::default(), DiscoveryConfig::default()),
         )?;
         at(seed, sim.run_for(8_000))?;
-        at(seed, sim.check_links_follow_selection())?;
+        at(seed, sim.check_links_maximal())?;
         let sent = at(
             seed,
             publish_round(&mut sim, &[0, 17, 42, 63, 99], &all(n), "segment"),

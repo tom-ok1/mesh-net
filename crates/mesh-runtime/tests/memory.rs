@@ -1,19 +1,21 @@
 //! The runtime over an in-memory transport, with tokio's clock paused so runs are
 //! deterministic and fast.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_link::{
-    Beacon, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
-    Transport,
+    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
-use mesh_runtime::{Addressed, Deliveries, HandleError, MeshHandle, Runtime, RuntimeConfig, Topic};
-use mesh_wire::{AddrList, MAX_FRAME_LEN, NodeId};
+use mesh_runtime::{
+    Addressed, Deliveries, HandleError, MeshHandle, Notice, Runtime, RuntimeConfig, Topic,
+};
+use mesh_wire::{MAX_FRAME_LEN, NodeId};
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -242,6 +244,7 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
         let runtime_config = RuntimeConfig {
             redial_after_ms: 200,
             writer_queue,
+            ..RuntimeConfig::default()
         };
         let (runtime, handle, deliveries) = Runtime::new(node, transport, dial, runtime_config);
         out.runtimes.push(runtime);
@@ -493,40 +496,99 @@ async fn full_writer_queue_drops_floods_and_keeps_the_link() {
     }
 }
 
+struct Member {
+    events: mpsc::UnboundedSender<BeaconEvent>,
+    wanted: BTreeSet<u32>,
+    reported: BTreeSet<u32>,
+    dialable: bool,
+    sent: BTreeMap<u32, u64>,
+}
+
 #[derive(Default)]
 struct Bus {
-    members: BTreeMap<usize, mpsc::UnboundedSender<Vec<u8>>>,
+    members: BTreeMap<usize, Member>,
 }
 
 struct MemBeacon {
     me: usize,
     bus: Arc<Mutex<Bus>>,
-    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
+}
+
+fn addr_on(interface: u32, node: usize) -> Vec<u8> {
+    let mut bytes = interface.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&node.to_be_bytes());
+    bytes
 }
 
 impl Beacon for MemBeacon {
     type Addr = usize;
 
-    fn local_addrs(&self) -> Vec<Vec<u8>> {
-        vec![self.me.to_be_bytes().to_vec()]
+    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<usize> {
+        let (scope, node) = bytes.split_at_checked(4)?;
+        if scope != interface.index().to_be_bytes() {
+            return None;
+        }
+        Some(usize::from_be_bytes(node.try_into().ok()?))
     }
 
-    fn decode_addr(&self, bytes: &[u8]) -> Option<usize> {
-        Some(usize::from_be_bytes(bytes.try_into().ok()?))
-    }
-
-    async fn send(&self, datagram: Vec<u8>) -> Result<(), LinkError> {
-        let bus = self
+    async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
+        let mut bus = self
             .bus
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        for (_, member) in bus.members.iter().filter(|(i, _)| **i != self.me) {
-            drop(member.send(datagram.clone()));
+        let index = interface.index();
+        let me = bus
+            .members
+            .get_mut(&self.me)
+            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
+        *me.sent.entry(index).or_default() += 1;
+        if !me.reported.contains(&index) {
+            return Ok(());
+        }
+        let hearers = bus
+            .members
+            .iter()
+            .filter(|(i, m)| **i != self.me && m.reported.contains(&index));
+        for (_, member) in hearers {
+            drop(member.events.send(BeaconEvent::Datagram {
+                interface,
+                bytes: datagram.clone(),
+            }));
         }
         Ok(())
     }
 
-    async fn recv(&self) -> Result<Vec<u8>, LinkError> {
+    async fn rescan(&self) -> Result<(), LinkError> {
+        let mut bus = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        let me = bus
+            .members
+            .get_mut(&self.me)
+            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
+        for index in me.wanted.difference(&me.reported) {
+            let addrs = if me.dialable {
+                vec![addr_on(*index, self.me)]
+            } else {
+                Vec::new()
+            };
+            drop(me.events.send(BeaconEvent::InterfaceUp {
+                interface: Interface::from_index(*index),
+                addrs,
+            }));
+        }
+        for index in me.reported.difference(&me.wanted) {
+            drop(me.events.send(BeaconEvent::InterfaceDown {
+                interface: Interface::from_index(*index),
+            }));
+        }
+        me.reported = me.wanted.clone();
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
         self.rx
             .lock()
             .await
@@ -544,7 +606,41 @@ const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
     backoff_min_ms: 100,
     backoff_max_ms: 1_000,
     select_hold_ms: 200,
+    max_neighbors: 10,
+    stable_link_ms: 1_000,
 };
+
+const FAST_PROTO: Config = Config {
+    hello_interval_ms: 100,
+    dead_interval_ms: 400,
+    lsa_refresh_ms: 2_000,
+    lsa_lifetime_ms: 6_000,
+    hop_decrement_ms: 100,
+    lsa_holddown_ms: 200,
+    default_ttl: 16,
+};
+
+struct Spec {
+    start_seq: u64,
+    interfaces: Vec<u32>,
+    dialable: bool,
+    max_neighbors: usize,
+    dial: Vec<usize>,
+    interface_poll_ms: u64,
+}
+
+impl Spec {
+    fn on_interface_1(start_seq: u64) -> Self {
+        Self {
+            start_seq,
+            interfaces: vec![1],
+            dialable: true,
+            max_neighbors: FAST_DISCOVERY.max_neighbors,
+            dial: Vec::new(),
+            interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
+        }
+    }
+}
 
 struct Segment {
     seeds: Vec<[u8; 32]>,
@@ -579,69 +675,116 @@ impl Segment {
         })
     }
 
-    fn start(
-        &self,
-        i: usize,
-        start_seq: u64,
-    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MeshHandle)> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
+    fn transport(&self, i: usize) -> TestResult<MemTransport> {
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         self.net
             .lock()
             .map_err(|_| "poisoned")?
             .inboxes
             .insert(i, inbox_tx);
-        let (bus_tx, bus_rx) = mpsc::unbounded_channel();
-        self.bus
-            .lock()
-            .map_err(|_| "poisoned")?
-            .members
-            .insert(i, bus_tx);
-        let transport = MemTransport {
+        Ok(MemTransport {
             me: i,
             keys: self.keys.clone(),
             inbox: tokio::sync::Mutex::new(inbox),
             net: Arc::clone(&self.net),
-        };
+        })
+    }
+
+    fn node(&self, i: usize) -> TestResult<Node> {
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        Ok(Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            FAST_PROTO,
+            1,
+            Time::ZERO,
+        )?)
+    }
+
+    fn start(
+        &self,
+        i: usize,
+        start_seq: u64,
+    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MeshHandle)> {
+        self.start_with(i, Spec::on_interface_1(start_seq))
+    }
+
+    fn start_with(
+        &self,
+        i: usize,
+        spec: Spec,
+    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MeshHandle)> {
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        let (events, rx) = mpsc::unbounded_channel();
+        self.bus.lock().map_err(|_| "poisoned")?.members.insert(
+            i,
+            Member {
+                events,
+                wanted: spec.interfaces.into_iter().collect(),
+                reported: BTreeSet::new(),
+                dialable: spec.dialable,
+                sent: BTreeMap::new(),
+            },
+        );
         let beacon = MemBeacon {
             me: i,
             bus: Arc::clone(&self.bus),
-            rx: tokio::sync::Mutex::new(bus_rx),
+            rx: tokio::sync::Mutex::new(rx),
         };
-        let config = Config {
-            hello_interval_ms: 100,
-            dead_interval_ms: 400,
-            lsa_refresh_ms: 2_000,
-            lsa_lifetime_ms: 6_000,
-            hop_decrement_ms: 100,
-            lsa_holddown_ms: 200,
-            default_ttl: 16,
-        };
-        let node = Node::new(
-            NodeKey::from_seed(seed),
-            self.trusted.clone(),
-            config,
-            1,
-            Time::ZERO,
-        )?;
         let discovery = Discovery::new(
             NodeKey::from_seed(seed),
             self.trusted.clone(),
-            FAST_DISCOVERY,
-            AddrList::new(beacon.local_addrs())?,
-            start_seq,
+            DiscoveryConfig {
+                max_neighbors: spec.max_neighbors,
+                ..FAST_DISCOVERY
+            },
+            spec.start_seq,
             u64::try_from(i)?,
             Time::ZERO,
         )?;
         let (runtime, handle, _) = Runtime::with_discovery(
-            node,
-            transport,
-            Vec::new(),
+            self.node(i)?,
+            self.transport(i)?,
+            spec.dial,
             discovery,
             beacon,
-            RuntimeConfig::default(),
+            RuntimeConfig {
+                redial_after_ms: 200,
+                interface_poll_ms: spec.interface_poll_ms,
+                ..RuntimeConfig::default()
+            },
         );
         Ok((runtime, handle))
+    }
+
+    fn start_plain(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+    ) -> TestResult<(Runtime<MemTransport>, MeshHandle)> {
+        let config = RuntimeConfig {
+            redial_after_ms: 200,
+            ..RuntimeConfig::default()
+        };
+        let (runtime, handle, _) = Runtime::new(self.node(i)?, self.transport(i)?, dial, config);
+        Ok((runtime, handle))
+    }
+
+    fn set_interface(&self, i: usize, interface: u32, up: bool) -> TestResult {
+        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get_mut(&i).ok_or("no such member")?;
+        if up {
+            member.wanted.insert(interface);
+        } else {
+            member.wanted.remove(&interface);
+        }
+        Ok(())
+    }
+
+    fn sent(&self, i: usize, interface: u32) -> TestResult<u64> {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get(&i).ok_or("no such member")?;
+        Ok(member.sent.get(&interface).copied().unwrap_or(0))
     }
 }
 
@@ -761,6 +904,144 @@ async fn a_runtime_restarted_with_a_lower_start_seq_is_linked_again() {
         tokio::select! {
             r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
             () = rejoined => {}
+        }
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interface_events_reach_discovery() {
+    let segment = Segment::new(2).unwrap();
+    let quiet = |interfaces: Vec<u32>| Spec {
+        interfaces,
+        dialable: false,
+        interface_poll_ms: 100,
+        ..Spec::on_interface_1(1)
+    };
+    let (r0, h0) = segment.start_with(0, quiet(vec![1])).unwrap();
+    let (r1, h1) = segment.start_with(1, quiet(Vec::new())).unwrap();
+    let (id0, id1) = (segment.ids[0], segment.ids[1]);
+    let driver = async {
+        assert!(
+            !advance_until(&h1, 2_000, |s| !s.discovered.is_empty()).await,
+            "a node without interfaces discovered someone"
+        );
+        assert!(h0.status().await.unwrap().discovered.is_empty());
+
+        segment.set_interface(1, 1, true).unwrap();
+        assert!(advance_until(&h1, 2_000, |s| s.discovered == vec![id0]).await);
+        assert!(advance_until(&h0, 2_000, |s| s.discovered == vec![id1]).await);
+
+        segment.set_interface(1, 1, false).unwrap();
+        assert!(
+            advance_until(&h1, 1_000, |s| s.discovered.is_empty()).await,
+            "a peer heard only on a downed interface was not forgotten"
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let sent_before = segment.sent(1, 1).unwrap();
+        let peer_sent_before = segment.sent(0, 1).unwrap();
+        assert!(
+            advance_until(&h0, 4_000, |s| s.discovered.is_empty()).await,
+            "a peer that stopped announcing was never forgotten"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            segment.sent(1, 1).unwrap(),
+            sent_before,
+            "announced on an interface that is down"
+        );
+        assert!(segment.sent(0, 1).unwrap() > peer_sent_before);
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() {
+    let segment = Segment::new(2).unwrap();
+    let on = |interfaces: Vec<u32>| Spec {
+        interfaces,
+        interface_poll_ms: 100,
+        ..Spec::on_interface_1(1)
+    };
+    let (r0, h0) = segment.start_with(0, on(vec![1, 2])).unwrap();
+    let (r1, _h1) = segment.start_with(1, on(vec![2])).unwrap();
+    let peer = segment.ids[1];
+    let driver = async {
+        assert!(
+            advance_until(&h0, 5_000, |s| s.reachable.contains(&peer)).await,
+            "{:?}: never linked over interface 2",
+            h0.status().await
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() {
+    let segment = Segment::new(4).unwrap();
+    let ids = segment.ids.clone();
+    let (mut r0, h0) = segment
+        .start_with(
+            0,
+            Spec {
+                interfaces: Vec::new(),
+                max_neighbors: 1,
+                dial: vec![3],
+                ..Spec::on_interface_1(1)
+            },
+        )
+        .unwrap();
+    let mut notices = r0.take_notices().unwrap();
+    assert!(r0.take_notices().is_none(), "notices taken twice");
+    let (r1, _h1) = segment.start_plain(1, vec![0]).unwrap();
+    let driver = async {
+        assert!(advance_until(&h0, 2_000, |s| s.adjacent == vec![ids[1]]).await);
+        let (r2, _h2) = segment.start_plain(2, vec![0]).unwrap();
+        let refused = async {
+            assert!(
+                advance_until(&h0, 2_000, |s| s.links_refused > 0).await,
+                "the second inbound link was not refused"
+            );
+            assert_eq!(
+                notices.next().await,
+                Some(Notice::LinkRefused { peer: ids[2] })
+            );
+            assert!(
+                advance_until(&h0, 2_000, |s| s.links_refused >= 2).await,
+                "a re-dial was not refused"
+            );
+            assert_eq!(h0.status().await.unwrap().adjacent, vec![ids[1]]);
+
+            let (r3, _h3) = segment.start_plain(3, Vec::new()).unwrap();
+            let admitted = async {
+                assert!(
+                    advance_until(&h0, 2_000, |s| s.adjacent.contains(&ids[3])).await,
+                    "the static link was refused at the limit"
+                );
+                let status = h0.status().await.unwrap();
+                assert!(status.adjacent.contains(&ids[1]));
+                assert!(!status.adjacent.contains(&ids[2]));
+            };
+            tokio::select! {
+                r = r3.run() => panic!("runtime 3 stopped: {r:?}"),
+                () = admitted => {}
+            }
+        };
+        tokio::select! {
+            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+            () = refused => {}
         }
     };
     tokio::select! {
