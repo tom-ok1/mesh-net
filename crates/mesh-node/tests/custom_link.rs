@@ -2,7 +2,8 @@
 //! `start_with`, using only what mesh-node re-exports. The link here is an in-memory
 //! radio: links authenticate with signed nonces, and a range table decides which
 //! frames and beacon datagrams arrive, so taking a node out of range silences its
-//! links and the mesh routes around it.
+//! links for good (a link may go silent, never resume after a gap) and the mesh
+//! routes around it, then relinks once the node is back in range.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -66,6 +67,7 @@ struct RadioSender {
     peer: usize,
     air: Shared,
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    silenced: bool,
 }
 
 struct RadioReceiver {
@@ -77,7 +79,8 @@ impl LinkSender for RadioSender {
         if message.len() > MAX_MESSAGE_LEN {
             return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
         }
-        if !lock(&self.air)?.in_range(self.me, self.peer) {
+        if self.silenced || !lock(&self.air)?.in_range(self.me, self.peer) {
+            self.silenced = true;
             return Ok(());
         }
         self.tx
@@ -167,6 +170,7 @@ impl LinkTransport for RadioTransport {
                     peer: offer.dialer,
                     air: Arc::clone(&self.air),
                     tx: done.to_dialer,
+                    silenced: false,
                 },
                 receiver: RadioReceiver {
                     rx: done.from_dialer,
@@ -226,6 +230,7 @@ impl LinkTransport for RadioTransport {
                 peer: *addr,
                 air: Arc::clone(&self.air),
                 tx: to_acceptor,
+                silenced: false,
             },
             receiver: RadioReceiver { rx: from_acceptor },
         })
