@@ -29,7 +29,7 @@ for n in a b c; do say $n status; done; sleep 0.5
 say c "send $($M id $D/b.seed) hello-after-restart"; sleep 0.5
 echo "[demo] start d with --max-neighbors 1, then e dialing d statically"
 lo0 d 7204 6 --max-neighbors 1; sleep 4
-start e 7205 7 --no-discovery --dial "[::1]:7204"; sleep 3
+start e 7205 7 --no-discovery --dial "[::1]:7204"; sleep 20
 for n in d e; do say $n status; done; sleep 0.5
 for n in a b c d e; do echo "=== $n ($($M id $D/$n.seed | cut -c1-8))"; cat $D/$n.out; done
 for n in a b c d e; do kill $(cat $D/$n.pid) 2>/dev/null; done

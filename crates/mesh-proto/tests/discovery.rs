@@ -1329,3 +1329,51 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
     );
     Ok(())
 }
+
+#[test]
+fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = key(high).node_id();
+    let mut d = discovery(low, &[1, 2])?;
+    assert!(d.link_up(Time::ZERO, peer, LinkKind::Static));
+    d.receive(Time::ZERO, SEG, &announcement(high, 10, "a")?);
+    assert_eq!(dials(&drain(&mut d)), vec![]);
+    d.link_down(Time::from_millis(20_000), peer);
+    let later = Time::from_millis(20_000 + CONFIG.backoff_max_ms);
+    let out = run(&mut d, Time::from_millis(20_000), later, 100);
+    assert_eq!(
+        dials(&out),
+        vec![],
+        "discovery dialed a peer the static dialer owns"
+    );
+    Ok(())
+}
+
+#[test]
+fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored() -> TestResult {
+    let mut d = discovery(1, &[1])?;
+    d.segment_up(Time::ZERO, SEG2, addrs("on-2")?);
+    let out = drain(&mut d);
+    let on2 = out
+        .iter()
+        .rev()
+        .find_map(|o| match o {
+            DiscoveryOutput::Announce { segment, bytes } if *segment == SEG2 => Some(bytes.clone()),
+            _ => None,
+        })
+        .ok_or("no announcement on segment 2")?;
+    let checks = d.signature_checks();
+    let next = d.poll_timeout();
+    d.receive(Time::from_millis(1), SEG, &on2);
+    assert_eq!(
+        d.signature_checks(),
+        checks,
+        "own current announcement was checked again"
+    );
+    assert_eq!(
+        d.poll_timeout(),
+        next,
+        "own current announcement moved the schedule"
+    );
+    Ok(())
+}

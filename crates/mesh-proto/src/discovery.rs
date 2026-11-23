@@ -229,6 +229,7 @@ pub struct Discovery {
     last_check: BTreeMap<PerSegment, Time>,
     links: BTreeMap<NodeId, usize>,
     dialed_up_at: BTreeMap<NodeId, Time>,
+    static_peers: BTreeSet<NodeId>,
     targets: BTreeMap<NodeId, Target>,
     in_flight: BTreeSet<NodeId>,
     next_announce: Time,
@@ -282,6 +283,7 @@ impl Discovery {
             last_check: BTreeMap::new(),
             links: BTreeMap::new(),
             dialed_up_at: BTreeMap::new(),
+            static_peers: BTreeSet::new(),
             targets: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             next_announce: now,
@@ -411,7 +413,9 @@ impl Discovery {
     /// A link to `peer` came up. Returns whether it is admitted: a link to a peer
     /// beyond the neighbour limit is refused, and the caller must close it without
     /// handing it to the protocol. A [`LinkKind::Static`] link is always admitted, and
-    /// a further link to an already linked peer adds no neighbour. While any link to
+    /// its peer is from then on left to the static dialer and never dialed by
+    /// discovery, so a dropped static link does not come back twice. A further link to
+    /// an already linked peer adds no neighbour. While any link to
     /// `peer` is up, `peer` is not forgotten.
     #[must_use]
     pub fn link_up(&mut self, now: Time, peer: NodeId, kind: LinkKind) -> bool {
@@ -421,6 +425,9 @@ impl Discovery {
             return false;
         }
         *self.links.entry(peer).or_default() += 1;
+        if kind == LinkKind::Static {
+            self.static_peers.insert(peer);
+        }
         if dialed {
             self.dialed_up_at.entry(peer).or_insert(now);
         }
@@ -659,7 +666,10 @@ impl Discovery {
     }
 
     fn may_dial(&self, peer: &NodeId) -> bool {
-        !self.links.contains_key(peer) && !self.in_flight.contains(peer) && self.has_addrs(peer)
+        !self.links.contains_key(peer)
+            && !self.in_flight.contains(peer)
+            && !self.static_peers.contains(peer)
+            && self.has_addrs(peer)
     }
 
     fn has_addrs(&self, peer: &NodeId) -> bool {

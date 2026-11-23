@@ -8,7 +8,13 @@
 # reaches every other through them. Then b's seg2 leg goes down: a still reaches d and
 # e through c. It comes back and b relinks on seg2.
 #
-# Not yet run: written on a Mac, where segments cannot be created without root.
+# On a Mac, run it in Docker Desktop's Linux VM with a Linux meshd:
+#   docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/linux \
+#     rust:1-bookworm cargo build -p meshd
+#   printf 'FROM rust:1-bookworm\nRUN apt-get update && apt-get install -y iproute2\n' \
+#     | docker build -t mesh-net/netns-demo:local -
+#   docker run --rm --privileged -v "$PWD":/src -w /src -e MESHD=target/linux/debug/meshd \
+#     -e TMPDIR=/tmp mesh-net/netns-demo:local bash scripts/netns-demo.sh
 set -u
 M=$(realpath "${MESHD:-target/debug/meshd}")
 D=$(mktemp -d "${TMPDIR:-/tmp}/netns-demo.XXXXXX")
@@ -31,6 +37,7 @@ for s in 1 2 3; do
 done
 for n in $NODES; do
   ip netns add mesh-$n
+  ip netns exec mesh-$n sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0
   ip netns exec mesh-$n sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0
   ip -n mesh-$n link set lo up
   for s in ${SEGS[$n]}; do

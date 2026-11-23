@@ -85,8 +85,13 @@ Out (see docs/roadmap.md):
   inbound link, or a dial of its own that completes after it reached the limit, by
   closing it at once without handing it to the protocol. The runtime reports each
   refusal as a notice (`refused <peer> neighbour-limit` in meshd) and counts it in
-  `Status`. A static `--dial` link is never refused, so the operator can always add
-  one, and a node can therefore exceed the limit by its static links.
+  `Status`. A static `--dial` link is never refused by the node that dialed it, so
+  the operator can always add one, and a node can therefore exceed the limit by its
+  static links. The node dialed may still refuse it: a static link that goes down
+  within `stable_link_ms` (runtime, default 10 s) is re-dialed after a doubling delay
+  from `redial_after_ms` (1 s) up to `redial_max_ms` (30 s) instead of every second, so
+  a static dial into a full node costs one refusal and one log line per 30 s at most
+  once it has backed off. A static link that stayed up resets the delay.
 - A node at the limit announces with an empty address list. Its neighbours still
   learn that it is alive (and its seq, ADR 0006), but have nothing to dial, so they
   stop trying. When it drops below the limit it announces its addresses again, and
@@ -218,9 +223,10 @@ Out (see docs/roadmap.md):
    survive `kill -9` and rejoin (scripts/discovery-demo.sh moved to IPv6), and a
    node started with `--max-neighbors 1` refuses its second neighbour and logs it.
 6. **Command transcript** on Linux network namespaces (scripts/netns-demo.sh): five
-   meshd on three bridges, two of them dual-homed, every node reaching every other;
-   one dual-homed node's leg taken down and back. Pending a Linux host: the
-   development machine is a Mac, where segments cannot be created without root.
+   meshd on three bridges, three of them dual-homed, every node reaching every other;
+   one dual-homed node's leg taken down and back. Run on a Mac inside Docker
+   Desktop's Linux VM (aarch64, kernel 7.0) with a privileged container; the script
+   header has the commands.
 
 ## Consequences
 

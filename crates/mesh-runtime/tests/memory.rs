@@ -1050,3 +1050,81 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() {
         () = driver => {}
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() {
+    let segment = Segment::new(3).unwrap();
+    let ids = segment.ids.clone();
+    let (r0, h0) = segment
+        .start_with(
+            0,
+            Spec {
+                interfaces: Vec::new(),
+                max_neighbors: 1,
+                ..Spec::on_interface_1(1)
+            },
+        )
+        .unwrap();
+    let (r1, _h1) = segment.start_plain(1, vec![0]).unwrap();
+    let driver = async {
+        assert!(advance_until(&h0, 2_000, |s| s.adjacent == vec![ids[1]]).await);
+        let (r2, _h2) = segment.start_plain(2, vec![0]).unwrap();
+        let refused = async {
+            assert!(advance_until(&h0, 2_000, |s| s.links_refused > 0).await);
+            let window_ms = 60_000;
+            advance_until(&h0, window_ms, |_| false).await;
+            let refused = h0.status().await.unwrap().links_refused;
+            let config = RuntimeConfig {
+                redial_after_ms: 200,
+                ..RuntimeConfig::default()
+            };
+            let doublings = (config.redial_max_ms / config.redial_after_ms).ilog2();
+            let at_max = window_ms / config.redial_max_ms;
+            let bound = u64::from(doublings) + at_max + 2;
+            assert!(
+                refused <= bound,
+                "{refused} refusals of one static dial in {window_ms} ms (bound {bound})"
+            );
+            assert_eq!(h0.status().await.unwrap().adjacent, vec![ids[1]]);
+        };
+        tokio::select! {
+            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
+            () = refused => {}
+        }
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_on_twenty_interfaces_is_announced_on_every_one() {
+    let segment = Segment::new(2).unwrap();
+    let on = |interfaces: Vec<u32>| Spec {
+        interfaces,
+        interface_poll_ms: 100,
+        ..Spec::on_interface_1(1)
+    };
+    let (r0, _h0) = segment.start_with(0, on((1..=20).collect())).unwrap();
+    let (r1, h1) = segment.start_with(1, on(vec![20])).unwrap();
+    let id0 = segment.ids[0];
+    let driver = async {
+        assert!(
+            advance_until(&h1, 10_000, |s| s.discovered.contains(&id0)).await,
+            "node 1 never heard node 0 on its twentieth interface"
+        );
+        for interface in 1..=20 {
+            assert!(
+                segment.sent(0, interface).unwrap() > 0,
+                "nothing announced on interface {interface}"
+            );
+        }
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}

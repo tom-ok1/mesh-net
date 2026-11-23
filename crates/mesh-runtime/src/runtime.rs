@@ -23,8 +23,15 @@ const NOTICE_QUEUE: usize = 64;
 /// Runtime tuning that does not affect the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
-    /// Delay before re-dialing an address whose link failed or could not be established.
+    /// Delay before re-dialing a static address whose link failed or could not be
+    /// established, and the first delay after a link that did not stay up.
     pub redial_after_ms: u64,
+    /// The longest delay before re-dialing a static address whose links keep going
+    /// down within `stable_link_ms`, such as a peer refusing at its neighbour limit
+    /// (docs/adr/0007).
+    pub redial_max_ms: u64,
+    /// A static link that stays up this long resets its re-dial delay.
+    pub stable_link_ms: u64,
     /// Messages queued per link before the link is considered stuck and dropped.
     pub writer_queue: usize,
     /// How often the beacon re-reads this node's interfaces, with discovery on.
@@ -35,6 +42,8 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             redial_after_ms: 1_000,
+            redial_max_ms: 30_000,
+            stable_link_ms: 10_000,
             writer_queue: 1_024,
             interface_poll_ms: 2_000,
         }
@@ -78,6 +87,9 @@ pub struct Status {
     pub links_refused: u64,
     /// Notices dropped because the application did not read them fast enough.
     pub notices_dropped: u64,
+    /// Batches of announcements dropped because the beacon could not send them fast
+    /// enough, since start.
+    pub announcements_dropped: u64,
 }
 
 /// Something noteworthy the runtime did on its own, for logging (docs/adr/0007).
@@ -278,12 +290,15 @@ struct Attached {
     writer: AbortHandle,
     peer: NodeId,
     source: Source,
+    up_at: mesh_proto::Time,
 }
+
+type AnnounceBatch = Vec<(Interface, Vec<u8>)>;
 
 struct Discovering<B> {
     discovery: Discovery,
     beacon: Arc<B>,
-    announcements: Option<mpsc::Sender<(Interface, Vec<u8>)>>,
+    announcements: Option<mpsc::Sender<AnnounceBatch>>,
 }
 
 fn segment_of(interface: Interface) -> SegmentId {
@@ -316,6 +331,8 @@ pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     deliveries_dropped: u64,
     links_refused: u64,
     notices_dropped: u64,
+    announcements_dropped: u64,
+    static_backoff: Vec<u64>,
 }
 
 impl<T: Transport, B> fmt::Debug for Runtime<T, B> {
@@ -371,6 +388,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         let (commands_tx, commands) = mpsc::channel(COMMAND_QUEUE);
         let (deliveries, deliveries_rx) = mpsc::channel(DELIVERY_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
+        let static_backoff = vec![config.redial_after_ms; dial.len()];
         let runtime = Self {
             node,
             transport: Arc::new(transport),
@@ -385,6 +403,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             deliveries_dropped: 0,
             links_refused: 0,
             notices_dropped: 0,
+            announcements_dropped: 0,
+            static_backoff,
         };
         (
             runtime,
@@ -465,7 +485,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                                 let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
                                 let reader = tasks.spawn(read_loop(id, link.receiver, events.clone()));
                                 let writer = tasks.spawn(write_loop(id, link.sender, out_rx, events.clone()));
-                                links.insert(id, Attached { out, reader, writer, peer, source });
+                                links.insert(id, Attached { out, reader, writer, peer, source, up_at: now });
                                 self.node.link_up(now, id, peer);
                             } else {
                                 drop(link);
@@ -578,6 +598,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     deliveries_dropped: self.deliveries_dropped,
                     links_refused: self.links_refused,
                     notices_dropped: self.notices_dropped,
+                    announcements_dropped: self.announcements_dropped,
                 }));
             }
         }
@@ -612,19 +633,24 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
     ) -> bool {
         let mut progressed = false;
+        let mut batch = Vec::new();
         loop {
             let Some(d) = &mut self.discovering else {
                 return progressed;
             };
             let Some(output) = d.discovery.poll_output() else {
+                if !batch.is_empty()
+                    && let Some(queue) = &d.announcements
+                    && queue.try_send(batch).is_err()
+                {
+                    self.announcements_dropped += 1;
+                }
                 return progressed;
             };
             progressed = true;
             match output {
                 DiscoveryOutput::Announce { segment, bytes } => {
-                    if let Some(queue) = &d.announcements {
-                        drop(queue.try_send((interface_of(segment), bytes)));
-                    }
+                    batch.push((interface_of(segment), bytes));
                 }
                 DiscoveryOutput::Dial { peer, addrs } => {
                     let beacon = &d.beacon;
@@ -713,9 +739,22 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             d.discovery.link_down(now, attached.peer);
         }
         if let Source::Static(index) = attached.source {
-            let delay = self.config.redial_after_ms;
+            let delay = self.static_redial_delay(index, now.millis_since(attached.up_at));
             self.spawn_dialer(tasks, clock, events, index, delay);
         }
+    }
+
+    fn static_redial_delay(&mut self, index: usize, lived_ms: u64) -> u64 {
+        let (min, max) = (self.config.redial_after_ms, self.config.redial_max_ms);
+        let Some(delay) = self.static_backoff.get_mut(index) else {
+            return min;
+        };
+        if lived_ms >= self.config.stable_link_ms {
+            *delay = min;
+        }
+        let current = (*delay).max(min);
+        *delay = current.saturating_mul(2).min(max.max(min));
+        current
     }
 
     fn spawn_dialer(
@@ -830,12 +869,11 @@ async fn discovered_dial<T: Transport>(
     drop(events.send(Event::DialFailed { peer }).await);
 }
 
-async fn beacon_send_loop<B: Beacon>(
-    beacon: Arc<B>,
-    mut queue: mpsc::Receiver<(Interface, Vec<u8>)>,
-) {
-    while let Some((interface, datagram)) = queue.recv().await {
-        drop(beacon.send(interface, datagram).await);
+async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {
+    while let Some(batch) = queue.recv().await {
+        for (interface, datagram) in batch {
+            drop(beacon.send(interface, datagram).await);
+        }
     }
 }
 
