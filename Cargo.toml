@@ -19,6 +19,7 @@ mesh-wire = { path = "crates/mesh-wire" }
 mesh-identity = { path = "crates/mesh-identity" }
 mesh-link = { path = "crates/mesh-link" }
 mesh-link-quinn = { path = "crates/mesh-link-quinn" }
+mesh-link-tls = { path = "crates/mesh-link-tls" }
 mesh-proto = { path = "crates/mesh-proto" }
 mesh-runtime = { path = "crates/mesh-runtime" }
 mesh-sim = { path = "crates/mesh-sim" }

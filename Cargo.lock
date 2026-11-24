@@ -409,11 +409,23 @@ dependencies = [
  "futures-util",
  "mesh-identity",
  "mesh-link",
+ "mesh-link-tls",
  "mesh-wire",
  "nix",
  "quinn",
  "rustls",
  "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-link-tls"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "mesh-identity",
+ "mesh-link",
+ "rustls",
  "tokio",
 ]
 
@@ -424,6 +436,7 @@ dependencies = [
  "mesh-identity",
  "mesh-link",
  "mesh-link-quinn",
+ "mesh-link-tls",
  "mesh-proto",
  "mesh-runtime",
  "mesh-wire",

@@ -2,7 +2,9 @@
 //!
 //! A [`Link`] is one reliable, ordered, message-oriented channel to one authenticated
 //! peer, split into a [`LinkSender`] and a [`LinkReceiver`] (docs/adr/0002-swappable-links.md).
-//! A [`Transport`] produces links by accepting and dialing; a [`Beacon`] finds peers on
+//! A [`Transport`] produces links by accepting and dialing. A [`RawTransport`] produces
+//! unauthenticated channels that the mesh secures itself before they become links
+//! (docs/adr/0009-mesh-secures-raw-links.md). A [`Beacon`] finds peers on
 //! the links of every interface (docs/adr/0004-predefined-node-autoconnect.md,
 //! docs/adr/0007-neighbour-mesh-on-every-interface.md). This crate knows no
 //! concrete transport and no protocol.
@@ -168,6 +170,63 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         addr: &Self::Addr,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
+}
+
+/// A way to open unauthenticated message channels, for links the mesh secures itself
+/// (docs/adr/0009-mesh-secures-raw-links.md).
+///
+/// A raw channel knows no keys. It carries messages of at most [`MAX_MESSAGE_LEN`]
+/// bytes in order, or fails; any error ends the channel. It need not detect tampering,
+/// reordering or loss, because the mesh's TLS session over it does and closes the link.
+/// It must fail rather than wait forever when its peer goes silent, at least until
+/// the session is up: no mesh timer watches a channel before then.
+///
+/// ```
+/// use mesh_link::{LinkError, LinkReceiver, LinkSender, RawTransport};
+///
+/// struct Nowhere;
+/// struct Tx;
+/// struct Rx;
+/// impl LinkSender for Tx {
+///     async fn send(&mut self, _message: Vec<u8>) -> Result<(), LinkError> {
+///         Ok(())
+///     }
+/// }
+/// impl LinkReceiver for Rx {
+///     async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
+///         Err(LinkError::new(mesh_link::LinkErrorKind::Closed))
+///     }
+/// }
+/// impl RawTransport for Nowhere {
+///     type Addr = u16;
+///     type Sender = Tx;
+///     type Receiver = Rx;
+///     async fn accept(&self) -> Result<(Tx, Rx), LinkError> {
+///         Err(LinkError::new(mesh_link::LinkErrorKind::Closed))
+///     }
+///     async fn connect(&self, _addr: &u16) -> Result<(Tx, Rx), LinkError> {
+///         Ok((Tx, Rx))
+///     }
+/// }
+/// ```
+pub trait RawTransport: Send + Sync + 'static {
+    /// Where a peer can be dialed.
+    type Addr: Clone + fmt::Debug + Send + Sync + 'static;
+    /// The sending half of this transport's channels.
+    type Sender: LinkSender;
+    /// The receiving half of this transport's channels.
+    type Receiver: LinkReceiver;
+
+    /// Waits for the next inbound channel. Whoever is at the other end is unknown.
+    fn accept(
+        &self,
+    ) -> impl Future<Output = Result<(Self::Sender, Self::Receiver), LinkError>> + Send;
+
+    /// Opens a channel to `addr`.
+    fn connect(
+        &self,
+        addr: &Self::Addr,
+    ) -> impl Future<Output = Result<(Self::Sender, Self::Receiver), LinkError>> + Send;
 }
 
 /// One network interface of this node, as the OS numbers it (the interface index).

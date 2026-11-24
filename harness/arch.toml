@@ -32,10 +32,16 @@ why = "mesh-link is the transport-agnostic link contract; it must not know any c
 workspace-deps = []
 forbid-transitive = ["quinn", "rustls", "socket2"]
 
+[crate.mesh-link-tls]
+rule = "R-012"
+why = "TLS for links (docs/adr/0009): shared by QUIC and by the layer that secures raw links; it implements mesh-link and nothing above it, and names no concrete link."
+workspace-deps = ["mesh-link", "mesh-identity"]
+forbid-transitive = ["mesh-proto", "mesh-runtime", "quinn", "mesh-link-quinn"]
+
 [crate.mesh-link-quinn]
 rule = "R-012"
 why = "Concrete links implement mesh-link and nothing above it."
-workspace-deps = ["mesh-link", "mesh-wire", "mesh-identity"]
+workspace-deps = ["mesh-link", "mesh-link-tls", "mesh-wire", "mesh-identity"]
 forbid-transitive = ["mesh-proto", "mesh-runtime"]
 
 [crate.mesh-runtime]
@@ -53,7 +59,7 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-runt
 [crate.mesh-node]
 rule = "R-012"
 why = "mesh-node is the composition: the only crate that chooses concrete implementations, embedded by meshd and by other processes (docs/adr/0005)."
-workspace-deps = ["mesh-runtime", "mesh-link", "mesh-link-quinn", "mesh-proto", "mesh-wire", "mesh-identity"]
+workspace-deps = ["mesh-runtime", "mesh-link", "mesh-link-quinn", "mesh-link-tls", "mesh-proto", "mesh-wire", "mesh-identity"]
 
 [crate.meshd]
 rule = "R-012"

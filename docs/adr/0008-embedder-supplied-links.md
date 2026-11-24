@@ -1,6 +1,8 @@
 # 0008: Embedders supply their own link and beacon
 
-Status: accepted
+Status: accepted. Its authentication part (the link proof, and links that
+authenticate themselves) is superseded by ADR 0009: embedders now supply raw channels
+and the mesh secures them.
 
 ## Context
 

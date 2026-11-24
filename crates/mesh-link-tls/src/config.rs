@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_link::PeerKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{
@@ -10,7 +12,7 @@ use rustls::pki_types::{
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    DigitallySignedStruct, DistinguishedName, Error, PeerIncompatible, SignatureScheme,
+    DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
     client::AlwaysResolvesClientRawPublicKeys, server::AlwaysResolvesServerRawPublicKeys,
 };
 
@@ -28,20 +30,20 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 
-pub(crate) fn provider() -> Arc<CryptoProvider> {
+fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub(crate) fn spki_of(key: &[u8; 32]) -> Vec<u8> {
+fn spki_of(key: &[u8; 32]) -> Vec<u8> {
     [ED25519_SPKI_PREFIX.as_slice(), key.as_slice()].concat()
 }
 
-pub(crate) fn key_of_spki(spki: &[u8]) -> Option<[u8; 32]> {
+fn key_of_spki(spki: &[u8]) -> Option<[u8; 32]> {
     let key = spki.strip_prefix(ED25519_SPKI_PREFIX.as_slice())?;
     key.try_into().ok()
 }
 
-pub(crate) fn certified_key(
+fn certified_key(
     provider: &CryptoProvider,
     seed: &[u8; 32],
     public: &[u8; 32],
@@ -57,13 +59,13 @@ pub(crate) fn certified_key(
 }
 
 #[derive(Debug)]
-pub(crate) struct TrustListVerifier {
+struct TrustListVerifier {
     trusted: BTreeSet<[u8; 32]>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl TrustListVerifier {
-    pub(crate) fn new(trusted: BTreeSet<[u8; 32]>, provider: &CryptoProvider) -> Self {
+    fn new(trusted: BTreeSet<[u8; 32]>, provider: &CryptoProvider) -> Self {
         Self {
             trusted,
             algorithms: provider.signature_verification_algorithms,
@@ -114,7 +116,7 @@ impl ServerCertVerifier for TrustListVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(PeerIncompatible::Tls13RequiredForQuic.into())
+        Err(Error::General("only TLS 1.3 is offered".into()))
     }
 
     fn verify_tls13_signature(
@@ -156,7 +158,7 @@ impl ClientCertVerifier for TrustListVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(PeerIncompatible::Tls13RequiredForQuic.into())
+        Err(Error::General("only TLS 1.3 is offered".into()))
     }
 
     fn verify_tls13_signature(
@@ -177,31 +179,71 @@ impl ClientCertVerifier for TrustListVerifier {
     }
 }
 
-pub(crate) const ALPN: &[u8] = b"mesh/1";
-
-pub(crate) fn client_config(
-    provider: &Arc<CryptoProvider>,
-    key: Arc<CertifiedKey>,
-    verifier: Arc<TrustListVerifier>,
-) -> Result<rustls::ClientConfig, Error> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(key)));
-    config.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(config)
+/// The TLS 1.3 configurations a node uses on its links: both ends present the node's
+/// Ed25519 key as a raw public key (RFC 7250) and accept a peer only if its key is in
+/// the trust list (docs/adr/0002, docs/adr/0009).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TlsConfigs {
+    /// For links this node dials.
+    pub client: rustls::ClientConfig,
+    /// For links this node accepts.
+    pub server: rustls::ServerConfig,
 }
 
-pub(crate) fn server_config(
-    provider: &Arc<CryptoProvider>,
-    key: Arc<CertifiedKey>,
-    verifier: Arc<TrustListVerifier>,
-) -> Result<rustls::ServerConfig, Error> {
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
+/// Builds the client and server configurations for the node whose key derives from
+/// `seed`, trusting `trusted` and speaking the application protocol `alpn`.
+///
+/// # Errors
+///
+/// Returns [`rustls::Error`] if the key cannot be loaded.
+///
+/// ```
+/// use mesh_identity::{NodeKey, TrustedKeys};
+///
+/// let me = NodeKey::from_seed([1; 32]).node_id();
+/// let trusted = TrustedKeys::new([me])?;
+/// let configs = mesh_link_tls::tls_configs([1; 32], &trusted, b"mesh/1")?;
+/// assert_eq!(configs.client.alpn_protocols, [b"mesh/1".to_vec()]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn tls_configs(
+    seed: [u8; 32],
+    trusted: &TrustedKeys,
+    alpn: &[u8],
+) -> Result<TlsConfigs, Error> {
+    let public = *NodeKey::from_seed(seed).node_id().as_bytes();
+    let provider = provider();
+    let key = certified_key(&provider, &seed, &public)?;
+    let verifier = Arc::new(TrustListVerifier::new(
+        trusted.ids().map(|id| *id.as_bytes()).collect(),
+        &provider,
+    ));
+    let mut client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+            Arc::clone(&key),
+        )));
+    client.alpn_protocols = vec![alpn.to_vec()];
+    let mut server = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key)));
-    config.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(config)
+    server.alpn_protocols = vec![alpn.to_vec()];
+    Ok(TlsConfigs { client, server })
+}
+
+/// The node key a peer presented in its handshake, if it is an Ed25519 raw public key.
+/// The verifiers in [`tls_configs`] have already checked it against the trust list.
+///
+/// ```
+/// use rustls::pki_types::CertificateDer;
+///
+/// assert!(mesh_link_tls::peer_key(&CertificateDer::from(vec![0u8; 3])).is_none());
+/// ```
+#[must_use]
+pub fn peer_key(certificate: &CertificateDer<'_>) -> Option<PeerKey> {
+    key_of_spki(certificate.as_ref()).map(PeerKey::from_bytes)
 }

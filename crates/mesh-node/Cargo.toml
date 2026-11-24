@@ -10,6 +10,7 @@ publish.workspace = true
 mesh-runtime.workspace = true
 mesh-link.workspace = true
 mesh-link-quinn.workspace = true
+mesh-link-tls.workspace = true
 mesh-proto.workspace = true
 mesh-identity.workspace = true
 mesh-wire.workspace = true

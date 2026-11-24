@@ -11,7 +11,6 @@
 
 mod beacon;
 mod interfaces;
-mod tls;
 
 pub use beacon::{
     BeaconConfig, DEFAULT_PORT, GROUP, InterfaceSelection, LinkLocalBeacon, decode_addr,
@@ -28,15 +27,17 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
-use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_identity::TrustedKeys;
 use mesh_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
+use mesh_link_tls::{TlsConfigs, peer_key, tls_configs};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::CertificateDer;
 
 const SERVER_NAME: &str = "mesh";
+const ALPN: &[u8] = b"mesh/1";
 const STREAM_PREAMBLE: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -99,16 +100,8 @@ impl QuinnTransport {
         seed: [u8; 32],
         trusted: &TrustedKeys,
     ) -> Result<Self, SetupError> {
-        let public = *NodeKey::from_seed(seed).node_id().as_bytes();
-        let provider = tls::provider();
-        let key = tls::certified_key(&provider, &seed, &public).map_err(SetupError::new)?;
-        let verifier = Arc::new(tls::TrustListVerifier::new(
-            trusted.ids().map(|id| *id.as_bytes()).collect(),
-            &provider,
-        ));
-        let server = tls::server_config(&provider, Arc::clone(&key), Arc::clone(&verifier))
-            .map_err(SetupError::new)?;
-        let client = tls::client_config(&provider, key, verifier).map_err(SetupError::new)?;
+        let TlsConfigs { client, server, .. } =
+            tls_configs(seed, trusted, ALPN).map_err(SetupError::new)?;
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
         let transport_config = Arc::new(transport_config);
@@ -168,12 +161,7 @@ fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
     connection
         .peer_identity()
         .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .and_then(|certs| {
-            certs
-                .first()
-                .and_then(|spki| tls::key_of_spki(spki.as_ref()))
-        })
-        .map(PeerKey::from_bytes)
+        .and_then(|certs| certs.first().and_then(peer_key))
         .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))
 }
 

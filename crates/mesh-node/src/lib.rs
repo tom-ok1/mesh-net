@@ -6,10 +6,10 @@
 //! `meshd` is a thin binary over it; another process embeds it the same way and talks
 //! to the mesh through [`MeshHandle`] and [`Deliveries`].
 //!
-//! [`start`] builds a node over QUIC. [`start_with`] builds the same node over a link
-//! and beacon the embedder implements against the mesh-link contract
-//! (docs/adr/0008); the contract and what such a link must guarantee are documented
-//! on [`start_with`].
+//! [`start`] builds a node over QUIC. [`start_with`] and [`start_with_static`] build
+//! the same node over raw channels the embedder supplies (docs/adr/0009): the embedder
+//! moves bytes, and the node authenticates and encrypts every link itself with the
+//! same TLS 1.3 as over QUIC, so the embedder never handles keys.
 //!
 //! ```no_run
 //! use mesh_node::{NodeConfig, Topic, node_id};
@@ -32,17 +32,16 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use mesh_link::{Beacon, Transport};
+use mesh_identity::{NodeKey, TrustedKeys};
+use mesh_link::{Beacon, NoBeacon, Transport};
 use mesh_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
+use mesh_link_tls::Secured;
 use mesh_proto::{Discovery as NeighbourDiscovery, Node, Time};
 use mesh_runtime::{Runtime, wall_clock_ms};
 
-pub use mesh_identity::{
-    InvalidKeyError, LinkTranscript, NodeKey, TrustedKeys, VerifyError, VerifyErrorKind,
-};
 pub use mesh_link::{
-    Beacon as LinkBeacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver,
-    LinkSender, MAX_MESSAGE_LEN, NoBeacon, PeerKey, Transport as LinkTransport,
+    Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
+    LinkSender, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use mesh_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
 pub use mesh_proto::{Config, DiscoveryConfig};
@@ -50,7 +49,7 @@ pub use mesh_runtime::{
     Addressed, Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, RuntimeConfig,
     RuntimeError, Status, Topic,
 };
-pub use mesh_wire::{MAX_PAYLOAD_LEN, NodeId, Signature};
+pub use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
 
 /// How a node finds its neighbours besides the static `dial` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +146,7 @@ pub struct Started {
 }
 
 /// Drives a started node; see [`Runner::run`]. It does not name the node's link, so
-/// nodes over QUIC and over an embedder's link are driven the same way.
+/// nodes over QUIC and over an embedder's channels are driven the same way.
 pub struct Runner(Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>);
 
 impl fmt::Debug for Runner {
@@ -157,14 +156,6 @@ impl fmt::Debug for Runner {
 }
 
 impl Runner {
-    fn static_links<T: Transport>(runtime: Runtime<T>) -> Self {
-        Self(Box::pin(runtime.run()))
-    }
-
-    fn discovering<T: Transport, B: Beacon<Addr = T::Addr>>(runtime: Runtime<T, B>) -> Self {
-        Self(Box::pin(runtime.run()))
-    }
-
     /// Runs the node until every [`MeshHandle`] is dropped.
     ///
     /// # Errors
@@ -212,23 +203,20 @@ impl std::error::Error for StartError {
 /// Returns [`StartError`] if a trusted id is not a usable key, the configuration is
 /// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let key = NodeKey::from_seed(config.seed);
-    let me = key.node_id();
-    let trusted =
-        TrustedKeys::new(config.trust.iter().copied().chain([me])).map_err(StartError::new)?;
+    let trusted = trust_list(config.seed, &config.trust)?;
     let transport =
         QuinnTransport::bind(config.listen, config.seed, &trusted).map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
-    let started = wall_clock_ms();
-    let node = Node::new(key, trusted.clone(), config.protocol, started, Time::ZERO)
-        .map_err(StartError::new)?;
-    let (runner, handle, deliveries, notices) = match config.discovery {
-        Discovery::Off => {
-            let (mut runtime, handle, deliveries) =
-                Runtime::new(node, transport, config.dial, config.runtime);
-            let notices = runtime.take_notices();
-            (Runner::static_links(runtime), handle, deliveries, notices)
-        }
+    let settings = Settings {
+        seed: config.seed,
+        trusted,
+        dial: config.dial,
+        neighbours: config.neighbours,
+        protocol: config.protocol,
+        runtime: config.runtime,
+    };
+    let node = match config.discovery {
+        Discovery::Off => compose::<_, LinkLocalBeacon>(settings, transport, None)?,
         Discovery::LinkLocal { interfaces, port } => {
             let beacon = LinkLocalBeacon::bind(BeaconConfig {
                 interfaces,
@@ -236,42 +224,21 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
                 quic_port: local_addr.port(),
             })
             .map_err(StartError::new)?;
-            let rng_seed =
-                started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8]));
-            let discovery = NeighbourDiscovery::new(
-                NodeKey::from_seed(config.seed),
-                trusted,
-                config.neighbours,
-                started,
-                rng_seed,
-                Time::ZERO,
-            )
-            .map_err(StartError::new)?;
-            let (mut runtime, handle, deliveries) = Runtime::with_discovery(
-                node,
-                transport,
-                config.dial,
-                discovery,
-                beacon,
-                config.runtime,
-            );
-            let notices = runtime.take_notices();
-            (Runner::discovering(runtime), handle, deliveries, notices)
+            compose(settings, transport, Some(beacon))?
         }
     };
-    let notices = notices.ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(Started {
-        node_id: me,
+        node_id: node.node_id,
         local_addr,
-        handle,
-        deliveries,
-        notices,
-        runner,
+        handle: node.handle,
+        deliveries: node.deliveries,
+        notices: node.notices,
+        runner: node.runner,
     })
 }
 
-/// Everything [`start_with`] needs besides the link and beacon. Build it with
-/// [`LinkConfig::new`] and adjust the public fields.
+/// Everything [`start_with`] and [`start_with_static`] need besides the raw channels.
+/// Build it with [`LinkConfig::new`] and adjust the public fields.
 ///
 /// ```
 /// use mesh_node::{LinkConfig, node_id};
@@ -282,15 +249,16 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct LinkConfig<A> {
-    /// The 32-byte Ed25519 secret seed of this node's key; the link must authenticate
-    /// this node with the same key.
+    /// The 32-byte Ed25519 secret seed of this node's key. Only the node uses it; the
+    /// raw channels never see it.
     pub seed: [u8; 32],
-    /// The other trusted nodes. This node's own id is always trusted. The link must
-    /// refuse every peer outside this list.
+    /// The other trusted nodes. This node's own id is always trusted.
     pub trust: Vec<NodeId>,
-    /// Addresses of the link's own kind to keep a link to regardless of discovery.
+    /// Addresses of the raw transport's own kind to keep a link to regardless of
+    /// discovery.
     pub dial: Vec<A>,
-    /// Discovery timing and the neighbour limit (10 by default).
+    /// Discovery timing and the neighbour limit (10 by default). Unused by
+    /// [`start_with_static`].
     pub neighbours: DiscoveryConfig,
     /// Protocol timing.
     pub protocol: Config,
@@ -313,7 +281,8 @@ impl<A> LinkConfig<A> {
     }
 }
 
-/// A node started by [`start_with`]: like [`Started`], without a QUIC address.
+/// A node started by [`start_with`] or [`start_with_static`]: like [`Started`], without
+/// a QUIC address.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StartedWith {
@@ -330,25 +299,18 @@ pub struct StartedWith {
     pub runner: Runner,
 }
 
-/// Builds a node over a link and beacon the embedder implements (docs/adr/0008), the
-/// same node [`start`] builds over QUIC. Pass [`NoBeacon`] for a node that links only
-/// to `dial` and to whoever dials it. Must be called inside a tokio runtime; nothing
-/// is sent until [`Runner::run`] is polled.
+/// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
+/// embedder supplies (docs/adr/0009). Every channel is secured by a TLS 1.3 session
+/// with this node's key before it becomes a link, so the embedder never handles keys.
+/// Must be called inside a tokio runtime; nothing is sent until [`Runner::run`] is
+/// polled.
 ///
-/// The link is trusted with the mesh's authentication, so it must keep the mesh-link
-/// contract (docs/adr/0002, docs/adr/0008):
-///
-/// - A [`Link`] is reported only for a peer that proved it holds the key of
-///   [`Link::peer`] and is in the trust list. A link without built-in authentication
-///   exchanges fresh nonces and checks [`NodeKey::sign_link_proof`] with
-///   [`TrustedKeys::verify_link_proof`], and returns [`LinkErrorKind::Untrusted`]
-///   otherwise.
-/// - Messages up to [`MAX_MESSAGE_LEN`] arrive in order, unchanged and once, or the
-///   link fails; any error ends the link. A link that silently stops delivering is
-///   allowed and is found by the dead interval.
-/// - A beacon reports every interface with [`BeaconEvent::InterfaceUp`] before any
-///   datagram on it, never reports where a datagram came from, and never waits on a
-///   timer itself: the runtime calls [`LinkBeacon::rescan`].
+/// The raw transport must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
+/// order or fail, and must fail rather than wait forever on a silent peer
+/// ([`RawTransport`]). The beacon reports every interface with
+/// [`BeaconEvent::InterfaceUp`] before any datagram on it, never reports where a
+/// datagram came from, and never waits on a timer itself: the runtime calls
+/// [`LinkBeacon::rescan`]. Announcements are signed, so the beacon needs no keys either.
 ///
 /// # Errors
 ///
@@ -356,58 +318,146 @@ pub struct StartedWith {
 /// invalid.
 ///
 /// ```no_run
-/// use mesh_node::{LinkConfig, NoBeacon, LinkTransport, start_with};
+/// use mesh_node::{LinkBeacon, LinkConfig, RawTransport, start_with};
 ///
-/// # async fn demo<T: LinkTransport>(transport: T, peer: mesh_node::NodeId) -> Result<(), mesh_node::StartError> {
-/// let config = LinkConfig::new([7; 32], vec![peer]);
-/// let node = start_with(config, transport, NoBeacon::default())?;
+/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, peer: mesh_node::NodeId) -> Result<(), mesh_node::StartError> {
+/// let node = start_with(LinkConfig::new([7; 32], vec![peer]), raw, beacon)?;
 /// let running = node.runner.run();
 /// # drop(running);
 /// # Ok(())
 /// # }
 /// ```
-pub fn start_with<T, B>(
-    config: LinkConfig<T::Addr>,
-    transport: T,
+pub fn start_with<R, B>(
+    config: LinkConfig<R::Addr>,
+    raw: R,
     beacon: B,
+) -> Result<StartedWith, StartError>
+where
+    R: RawTransport,
+    B: Beacon<Addr = R::Addr>,
+{
+    let (settings, transport) = secure(config, raw)?;
+    compose(settings, transport, Some(beacon))
+}
+
+/// Builds the node [`start`] builds with [`Discovery::Off`]: links only to `dial` and
+/// to whoever dials it, over raw channels the embedder supplies, secured as in
+/// [`start_with`].
+///
+/// # Errors
+///
+/// Returns [`StartError`] if a trusted id is not a usable key or the configuration is
+/// invalid.
+///
+/// ```no_run
+/// use mesh_node::{LinkConfig, RawTransport, start_with_static};
+///
+/// # fn demo<R: RawTransport>(raw: R, peer: mesh_node::NodeId, addr: R::Addr) -> Result<(), mesh_node::StartError> {
+/// let mut config = LinkConfig::new([7; 32], vec![peer]);
+/// config.dial.push(addr);
+/// let node = start_with_static(config, raw)?;
+/// # drop(node);
+/// # Ok(())
+/// # }
+/// ```
+pub fn start_with_static<R: RawTransport>(
+    config: LinkConfig<R::Addr>,
+    raw: R,
+) -> Result<StartedWith, StartError> {
+    let (settings, transport) = secure(config, raw)?;
+    compose::<_, NoBeacon<R::Addr>>(settings, transport, None)
+}
+
+struct Settings<A> {
+    seed: [u8; 32],
+    trusted: TrustedKeys,
+    dial: Vec<A>,
+    neighbours: DiscoveryConfig,
+    protocol: Config,
+    runtime: RuntimeConfig,
+}
+
+fn trust_list(seed: [u8; 32], trust: &[NodeId]) -> Result<TrustedKeys, StartError> {
+    let me = NodeKey::from_seed(seed).node_id();
+    TrustedKeys::new(trust.iter().copied().chain([me])).map_err(StartError::new)
+}
+
+fn secure<R: RawTransport>(
+    config: LinkConfig<R::Addr>,
+    raw: R,
+) -> Result<(Settings<R::Addr>, Secured<R>), StartError> {
+    let trusted = trust_list(config.seed, &config.trust)?;
+    let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
+    let settings = Settings {
+        seed: config.seed,
+        trusted,
+        dial: config.dial,
+        neighbours: config.neighbours,
+        protocol: config.protocol,
+        runtime: config.runtime,
+    };
+    Ok((settings, transport))
+}
+
+fn compose<T, B>(
+    settings: Settings<T::Addr>,
+    transport: T,
+    beacon: Option<B>,
 ) -> Result<StartedWith, StartError>
 where
     T: Transport,
     B: Beacon<Addr = T::Addr>,
 {
-    let key = NodeKey::from_seed(config.seed);
+    let key = NodeKey::from_seed(settings.seed);
     let me = key.node_id();
-    let trusted =
-        TrustedKeys::new(config.trust.iter().copied().chain([me])).map_err(StartError::new)?;
     let started = wall_clock_ms();
-    let node = Node::new(key, trusted.clone(), config.protocol, started, Time::ZERO)
-        .map_err(StartError::new)?;
-    let rng_seed = started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8]));
-    let discovery = NeighbourDiscovery::new(
-        NodeKey::from_seed(config.seed),
-        trusted,
-        config.neighbours,
+    let node = Node::new(
+        key,
+        settings.trusted.clone(),
+        settings.protocol,
         started,
-        rng_seed,
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime, handle, deliveries) = Runtime::with_discovery(
-        node,
-        transport,
-        config.dial,
-        discovery,
-        beacon,
-        config.runtime,
-    );
-    let notices = runtime
-        .take_notices()
+    let (mut runtime_notices, handle, deliveries, runner) = match beacon {
+        None => {
+            let (mut runtime, handle, deliveries) =
+                Runtime::new(node, transport, settings.dial, settings.runtime);
+            let notices = runtime.take_notices();
+            (notices, handle, deliveries, Runner(Box::pin(runtime.run())))
+        }
+        Some(beacon) => {
+            let rng_seed =
+                started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8]));
+            let discovery = NeighbourDiscovery::new(
+                NodeKey::from_seed(settings.seed),
+                settings.trusted,
+                settings.neighbours,
+                started,
+                rng_seed,
+                Time::ZERO,
+            )
+            .map_err(StartError::new)?;
+            let (mut runtime, handle, deliveries) = Runtime::with_discovery(
+                node,
+                transport,
+                settings.dial,
+                discovery,
+                beacon,
+                settings.runtime,
+            );
+            let notices = runtime.take_notices();
+            (notices, handle, deliveries, Runner(Box::pin(runtime.run())))
+        }
+    };
+    let notices = runtime_notices
+        .take()
         .ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(StartedWith {
         node_id: me,
         handle,
         deliveries,
         notices,
-        runner: Runner::discovering(runtime),
+        runner,
     })
 }

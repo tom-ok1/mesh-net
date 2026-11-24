@@ -1,21 +1,22 @@
-//! ADR 0008: an embedder plugs its own link and beacon into mesh-node with
-//! `start_with`, using only what mesh-node re-exports. The link here is an in-memory
-//! radio: links authenticate with signed nonces, and a range table decides which
-//! frames and beacon datagrams arrive, so taking a node out of range silences its
-//! links for good (a link may go silent, never resume after a gap) and the mesh
-//! routes around it, then relinks once the node is back in range.
+//! ADR 0009: an embedder plugs raw channels and a beacon into mesh-node with
+//! `start_with` and `start_with_static`, using only what mesh-node re-exports and
+//! without ever handling a key. The channels here are an in-memory radio: a range
+//! table decides which frames and beacon datagrams arrive, so taking a node out of
+//! range silences its channels for good (a channel may go silent, never resume after
+//! a gap) and the mesh routes around it, then relinks once the node is back in range.
+//! The node secures every channel itself, so a peer outside the trust list gets no
+//! link even though the radio carries its bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mesh_node::{
-    Addressed, BeaconEvent, Config, Interface, Link, LinkBeacon, LinkConfig, LinkError,
-    LinkErrorKind, LinkReceiver, LinkSender, LinkTranscript, LinkTransport, MAX_MESSAGE_LEN,
-    MeshHandle, NoBeacon, NodeId, NodeKey, PeerKey, RuntimeConfig, Signature, StartedWith,
-    TrustedKeys, start_with,
+    Addressed, BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind,
+    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig,
+    StartedWith, node_id, start_with, start_with_static,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -26,7 +27,6 @@ struct Air {
     out_of_range: BTreeSet<(usize, usize)>,
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<Offer>>,
     beacons: BTreeMap<usize, mpsc::UnboundedSender<BeaconEvent>>,
-    nonces: u8,
 }
 
 impl Air {
@@ -44,20 +44,6 @@ fn lock(air: &Shared) -> Result<std::sync::MutexGuard<'_, Air>, LinkError> {
 
 struct Offer {
     dialer: usize,
-    dialer_id: NodeId,
-    dialer_nonce: [u8; 32],
-    reply: oneshot::Sender<Answer>,
-}
-
-struct Answer {
-    acceptor_id: NodeId,
-    acceptor_nonce: [u8; 32],
-    proof: Signature,
-    finish: oneshot::Sender<Finish>,
-}
-
-struct Finish {
-    proof: Signature,
     to_dialer: mpsc::UnboundedSender<Vec<u8>>,
     from_dialer: mpsc::UnboundedReceiver<Vec<u8>>,
 }
@@ -98,90 +84,48 @@ impl LinkReceiver for RadioReceiver {
     }
 }
 
-type RadioLink = Link<RadioSender, RadioReceiver>;
-
 struct RadioTransport {
     me: usize,
-    key: NodeKey,
-    trusted: TrustedKeys,
     air: Shared,
     offers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Offer>>,
 }
 
 impl RadioTransport {
-    fn nonce(&self) -> Result<[u8; 32], LinkError> {
-        let mut air = lock(&self.air)?;
-        air.nonces = air.nonces.wrapping_add(1);
-        let mut nonce = [air.nonces; 32];
-        nonce[0] = u8::try_from(self.me).unwrap_or(u8::MAX);
-        Ok(nonce)
-    }
-
-    fn untrusted() -> LinkError {
-        LinkError::new(LinkErrorKind::Untrusted)
+    fn sender(&self, peer: usize, tx: mpsc::UnboundedSender<Vec<u8>>) -> RadioSender {
+        RadioSender {
+            me: self.me,
+            peer,
+            air: Arc::clone(&self.air),
+            tx,
+            silenced: false,
+        }
     }
 }
 
-impl LinkTransport for RadioTransport {
+impl RawTransport for RadioTransport {
     type Addr = usize;
     type Sender = RadioSender;
     type Receiver = RadioReceiver;
 
-    async fn accept(&self) -> Result<RadioLink, LinkError> {
-        loop {
-            let offer = self
-                .offers
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or(LinkError::new(LinkErrorKind::Closed))?;
-            let transcript = LinkTranscript {
-                dialer_nonce: offer.dialer_nonce,
-                acceptor_nonce: self.nonce()?,
-            };
-            let (finish, finished) = oneshot::channel();
-            let answer = Answer {
-                acceptor_id: self.key.node_id(),
-                acceptor_nonce: transcript.acceptor_nonce,
-                proof: self.key.sign_link_proof(offer.dialer_id, &transcript),
-                finish,
-            };
-            if offer.reply.send(answer).is_err() {
-                continue;
-            }
-            let Ok(done) = finished.await else { continue };
-            if self
-                .trusted
-                .verify_link_proof(
-                    offer.dialer_id,
-                    self.key.node_id(),
-                    &transcript,
-                    &done.proof,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            return Ok(Link {
-                peer: PeerKey::from_bytes(*offer.dialer_id.as_bytes()),
-                sender: RadioSender {
-                    me: self.me,
-                    peer: offer.dialer,
-                    air: Arc::clone(&self.air),
-                    tx: done.to_dialer,
-                    silenced: false,
-                },
-                receiver: RadioReceiver {
-                    rx: done.from_dialer,
-                },
-            });
-        }
+    async fn accept(&self) -> Result<(RadioSender, RadioReceiver), LinkError> {
+        let offer = self
+            .offers
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
+        Ok((
+            self.sender(offer.dialer, offer.to_dialer),
+            RadioReceiver {
+                rx: offer.from_dialer,
+            },
+        ))
     }
 
-    async fn connect(&self, addr: &usize) -> Result<RadioLink, LinkError> {
-        let dialer_nonce = self.nonce()?;
-        let (reply, answered) = oneshot::channel();
+    async fn connect(&self, addr: &usize) -> Result<(RadioSender, RadioReceiver), LinkError> {
+        let (to_acceptor, from_dialer) = mpsc::unbounded_channel();
+        let (to_dialer, from_acceptor) = mpsc::unbounded_channel();
         {
             let air = lock(&self.air)?;
             if !air.in_range(self.me, *addr) {
@@ -192,48 +136,15 @@ impl LinkTransport for RadioTransport {
                 .ok_or(LinkError::new(LinkErrorKind::Transport))?
                 .send(Offer {
                     dialer: self.me,
-                    dialer_id: self.key.node_id(),
-                    dialer_nonce,
-                    reply,
+                    to_dialer,
+                    from_dialer,
                 })
                 .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
         }
-        let answer = answered
-            .await
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        let transcript = LinkTranscript {
-            dialer_nonce,
-            acceptor_nonce: answer.acceptor_nonce,
-        };
-        self.trusted
-            .verify_link_proof(
-                answer.acceptor_id,
-                self.key.node_id(),
-                &transcript,
-                &answer.proof,
-            )
-            .map_err(|_| Self::untrusted())?;
-        let (to_acceptor, from_dialer) = mpsc::unbounded_channel();
-        let (to_dialer, from_acceptor) = mpsc::unbounded_channel();
-        answer
-            .finish
-            .send(Finish {
-                proof: self.key.sign_link_proof(answer.acceptor_id, &transcript),
-                to_dialer,
-                from_dialer,
-            })
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        Ok(Link {
-            peer: PeerKey::from_bytes(*answer.acceptor_id.as_bytes()),
-            sender: RadioSender {
-                me: self.me,
-                peer: *addr,
-                air: Arc::clone(&self.air),
-                tx: to_acceptor,
-                silenced: false,
-            },
-            receiver: RadioReceiver { rx: from_acceptor },
-        })
+        Ok((
+            self.sender(*addr, to_acceptor),
+            RadioReceiver { rx: from_acceptor },
+        ))
     }
 }
 
@@ -303,7 +214,7 @@ fn seed(i: usize) -> [u8; 32] {
 }
 
 fn id(i: usize) -> NodeId {
-    NodeKey::from_seed(seed(i)).node_id()
+    node_id(seed(i))
 }
 
 fn fast(config: &mut LinkConfig<usize>) {
@@ -328,18 +239,15 @@ fn fast(config: &mut LinkConfig<usize>) {
     config.neighbours.expiry_ms = 1_000;
 }
 
-fn radio(air: &Shared, me: usize, trust: &[usize]) -> TestResult<(RadioTransport, RadioBeacon)> {
+fn radio(air: &Shared, me: usize) -> TestResult<(RadioTransport, RadioBeacon)> {
     let (offer_tx, offers) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
     let mut a = air.lock().map_err(|_| "poisoned")?;
     a.inboxes.insert(me, offer_tx);
     a.beacons.insert(me, event_tx);
-    let trusted = TrustedKeys::new(trust.iter().map(|i| id(*i)).chain([id(me)]))?;
     Ok((
         RadioTransport {
             me,
-            key: NodeKey::from_seed(seed(me)),
-            trusted,
             air: Arc::clone(air),
             offers: tokio::sync::Mutex::new(offers),
         },
@@ -387,16 +295,16 @@ fn three(nodes: Vec<StartedWith>) -> TestResult<(StartedWith, StartedWith, Start
 }
 
 #[tokio::test(start_paused = true)]
-async fn static_links_over_an_embedders_transport_relay_a_send() {
+async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
     let air = Shared::default();
     let all = [0, 1, 2];
     let mut nodes = Vec::new();
     for me in all {
-        let (transport, _) = radio(&air, me, &all).unwrap();
+        let (transport, _) = radio(&air, me).unwrap();
         let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
         fast(&mut config);
         config.dial = me.checked_sub(1).into_iter().collect();
-        nodes.push(start_with(config, transport, NoBeacon::default()).unwrap());
+        nodes.push(start_with_static(config, transport).unwrap());
     }
     let (a, b, c) = three(nodes).unwrap();
     assert_eq!((a.node_id, c.node_id), (id(0), id(2)));
@@ -431,7 +339,7 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() {
     set_range(&air, 0, 2, false).unwrap();
     let mut nodes = Vec::new();
     for me in all {
-        let (transport, beacon) = radio(&air, me, &all).unwrap();
+        let (transport, beacon) = radio(&air, me).unwrap();
         let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
         fast(&mut config);
         nodes.push(start_with(config, transport, beacon).unwrap());
@@ -468,15 +376,15 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_outside_the_trust_list_gets_no_link() {
     let air = Shared::default();
-    let (transport_a, _) = radio(&air, 0, &[]).unwrap();
-    let (transport_b, _) = radio(&air, 1, &[0]).unwrap();
+    let (transport_a, _) = radio(&air, 0).unwrap();
+    let (transport_b, _) = radio(&air, 1).unwrap();
     let mut config_a = LinkConfig::new(seed(0), vec![]);
     fast(&mut config_a);
     let mut config_b = LinkConfig::new(seed(1), vec![id(0)]);
     fast(&mut config_b);
     config_b.dial = vec![0];
-    let a = start_with(config_a, transport_a, NoBeacon::default()).unwrap();
-    let b = start_with(config_b, transport_b, NoBeacon::default()).unwrap();
+    let a = start_with_static(config_a, transport_a).unwrap();
+    let b = start_with_static(config_b, transport_b).unwrap();
     let handle_b = b.handle.clone();
     let driver = async {
         assert!(

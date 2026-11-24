@@ -25,7 +25,9 @@ only orders them. An item moves into an ADR when work on it starts.
   radio range and interfaces change, and dual-homed nodes relay between segments.
   Replaces the ADR 0004 Chord selection and the IPv4 beacon.
 - ADR 0008 (accepted): embedders plug their own link and beacon into mesh-node with
-  `start_with`, authenticating links with mesh-identity link proofs.
+  `start_with`.
+- ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
+  TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
 
 ## Future (not scheduled, each needs its own ADR)
 

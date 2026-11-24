@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 mesh-link.workspace = true
+mesh-link-tls.workspace = true
 mesh-identity.workspace = true
 mesh-wire.workspace = true
 quinn.workspace = true
