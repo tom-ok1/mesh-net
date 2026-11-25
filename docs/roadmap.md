@@ -38,6 +38,10 @@ only orders them. An item moves into an ADR when work on it starts.
   that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
+- ADR 0012 (proposed): a publish goes only to the nodes that subscribe to its
+  topic, along a tree every node computes from the LSDB, instead of being flooded.
+  Topics become names, subscriptions are exact or a prefix (`drone**`) and travel
+  in the LSA, and an entity is published on its id.
 
 ## Future (not scheduled, each needs its own ADR)
 
@@ -57,7 +61,8 @@ only orders them. An item moves into an ADR when work on it starts.
 - **Publish/subscribe dissemination.** Applications publish to and subscribe to
   topics instead of addressing a node. A publish is sent into the mesh as is; a
   subscribe fetches current data from neighbours. ADR 0005 is the first step
-  (flooding, no retention); fetching on subscribe and routing by subscription remain.
+  (flooding, no retention) and ADR 0012 the second (routing by subscription);
+  fetching on subscribe and recovering a publish lost on the tree remain.
   Payloads stay opaque bytes; topics are a dissemination concept, not an entity model.
 
 Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, QoS,
