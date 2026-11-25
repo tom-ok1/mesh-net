@@ -1,9 +1,13 @@
 //! IPv6 link-local beacons. Socket tests run over macOS `lo0`, which has `fe80::1` and
 //! carries multicast; Linux `lo` has neither.
 
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::SocketAddr;
+#[cfg(target_os = "macos")]
+use std::net::{Ipv6Addr, SocketAddrV6};
 
-use mesh_link::{Beacon, BeaconEvent, Interface};
+#[cfg(target_os = "macos")]
+use mesh_link::BeaconEvent;
+use mesh_link::{Beacon, Interface};
 use mesh_link_quinn::{
     BeaconConfig, InterfaceSelection, LinkLocalBeacon, decode_addr, encode_addr,
 };

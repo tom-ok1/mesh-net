@@ -474,9 +474,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-types"
+version = "0.0.0"
+
+[[package]]
 name = "mesh-wire"
 version = "0.0.0"
 dependencies = [
+ "mesh-types",
  "proptest",
 ]
 
@@ -502,7 +507,7 @@ dependencies = [
 name = "messaging-proto"
 version = "0.0.0"
 dependencies = [
- "mesh-wire",
+ "mesh-types",
  "proptest",
 ]
 
@@ -511,7 +516,7 @@ name = "messaging-sim"
 version = "0.0.0"
 dependencies = [
  "mesh-sim",
- "mesh-wire",
+ "mesh-types",
  "messaging-proto",
 ]
 

@@ -2,30 +2,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys, VerifiedLsa};
-use mesh_wire::{Data, Flood, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Topic};
+use mesh_wire::{
+    Data, Flood, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Source, Topic,
+};
 
 use crate::config::{Config, ConfigError};
 use crate::flood::SeenWindow;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
-
-/// How a delivered payload was addressed.
-///
-/// ```
-/// use mesh_proto::Addressed;
-/// use mesh_wire::Topic;
-///
-/// assert_ne!(Addressed::Node, Addressed::Topic(Topic::from_raw(1)));
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Addressed {
-    /// Sent to this node with [`Node::send`].
-    Node,
-    /// Published to every node with [`Node::publish`] on this topic.
-    Topic(Topic),
-}
 
 /// A point-to-point link, named by the caller. Only meaningful to the node that holds it.
 ///
@@ -72,11 +57,9 @@ pub enum Output {
     },
     /// A payload for this node arrived: sent to it, or published to every node.
     Deliver {
-        /// The node that originated it. Verified for a publish; not authenticated for
-        /// a send (ADR 0003).
-        src: NodeId,
-        /// How it was addressed.
-        to: Addressed,
+        /// Where it came from: a send names the sender it claims, a publish its
+        /// verified origin (docs/adr/0012).
+        from: Source,
         /// The application bytes.
         payload: Payload,
     },
@@ -235,8 +218,7 @@ impl Node {
         let me = self.node_id();
         if dst == me {
             self.outputs.push_back(Output::Deliver {
-                src: me,
-                to: Addressed::Node,
+                from: Source::Sent { claimed: me },
                 payload,
             });
             return Ok(());
@@ -443,8 +425,10 @@ impl Node {
             .accept(seq, now);
         let flood = verified.into_flood();
         self.outputs.push_back(Output::Deliver {
-            src: origin,
-            to: Addressed::Topic(flood.body.topic),
+            from: Source::Published {
+                origin,
+                topic: flood.body.topic,
+            },
             payload: flood.body.payload.clone(),
         });
         if flood.ttl > 1 {
@@ -480,8 +464,7 @@ impl Node {
     fn on_data(&mut self, data: Data) {
         if data.dst == self.node_id() {
             self.outputs.push_back(Output::Deliver {
-                src: data.src,
-                to: Addressed::Node,
+                from: Source::Sent { claimed: data.src },
                 payload: data.payload,
             });
             return;

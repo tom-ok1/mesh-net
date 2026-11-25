@@ -13,7 +13,7 @@ use mesh_link::{
 };
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
 use mesh_runtime::{
-    Addressed, Deliveries, HandleError, MeshHandle, Notice, Runtime, RuntimeConfig, Topic,
+    Deliveries, HandleError, MeshHandle, Notice, Runtime, RuntimeConfig, Source, Topic,
 };
 use mesh_wire::{MAX_FRAME_LEN, NodeId};
 use tokio::sync::{mpsc, watch};
@@ -296,8 +296,7 @@ async fn three_runtimes_in_a_line_relay_a_payload() {
             .await
             .unwrap();
         let got = deliveries[2].next().await.unwrap();
-        assert_eq!(got.src, ids[0]);
-        assert_eq!(got.to, Addressed::Node);
+        assert_eq!(got.from, Source::Sent { claimed: ids[0] });
         assert_eq!(got.payload, b"over the relay".to_vec());
         assert_eq!(
             handles[0].send(ids[0], vec![0; MAX_FRAME_LEN]).await,
@@ -436,8 +435,13 @@ async fn publish_reaches_every_other_node_and_not_the_origin() {
         handles[0].publish(topic, b"to all".to_vec()).await.unwrap();
         for d in deliveries.iter_mut().skip(1) {
             let got = d.next().await.unwrap();
-            assert_eq!(got.src, ids[0]);
-            assert_eq!(got.to, Addressed::Topic(topic));
+            assert_eq!(
+                got.from,
+                Source::Published {
+                    origin: ids[0],
+                    topic
+                }
+            );
             assert_eq!(got.payload, b"to all".to_vec());
         }
         assert!(advance_until(&handles[1], 1_000, |s| s.reachable.contains(&ids[0])).await);

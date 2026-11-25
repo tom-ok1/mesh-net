@@ -7,6 +7,8 @@
 //! instant they arrive; a [`Fault`] hook drops, duplicates or delays them on the way.
 //!
 //! ```
+//! use std::time::Duration;
+//!
 //! use messaging_proto::{EntityId, EntityKind, NewEntity};
 //! use messaging_sim::{Config, MessagingSim};
 //!
@@ -15,10 +17,10 @@
 //! sim.mesh_mut().connect(1, 2);
 //! sim.run_for(10_000)?;
 //! let id = EntityId::new("pump")?;
-//! sim.publish(0, NewEntity {
+//! sim.publish_entity(0, NewEntity {
 //!     id: id.clone(),
 //!     kind: EntityKind::from_raw(1),
-//!     lifetime_ms: 30_000,
+//!     lifetime: Duration::from_millis(30_000),
 //!     accepts: vec![],
 //!     live: true,
 //!     body: b"on".to_vec(),
@@ -31,12 +33,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use mesh_sim::{Addressed, Arrival, Config, Sim, Time as MeshTime, Violation};
-use mesh_wire::NodeId;
+pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
+use mesh_types::NodeId;
 use messaging_proto::wire::Message;
 use messaging_proto::{
-    CreateError, Creation, Engine, EntityId, Event, NewEntity, NewTask, Output, PublishError,
-    Record, TaskId, TaskState, TaskView, Time, UpdateError,
+    CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
+    PublishError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
@@ -208,7 +210,7 @@ impl MessagingSim {
 
     /// Node `i`'s unexpired record of `id`.
     #[must_use]
-    pub fn entity(&self, i: usize, id: &EntityId) -> Option<&Record> {
+    pub fn entity(&self, i: usize, id: &EntityId) -> Option<&EntityRecord> {
         self.engines.get(i)?.entity(self.local_now(i), id)
     }
 
@@ -257,12 +259,16 @@ impl MessagingSim {
     /// # Errors
     ///
     /// The engine's [`PublishError`].
-    pub fn publish(&mut self, i: usize, entity: NewEntity) -> Result<Record, PublishError> {
+    pub fn publish_entity(
+        &mut self,
+        i: usize,
+        entity: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
         let now = self.local_now(i);
         let Some(engine) = self.engines.get_mut(i) else {
             return Err(PublishError::TooLarge);
         };
-        let record = engine.publish(now, entity)?;
+        let record = engine.publish_entity(now, entity)?;
         self.flush(i);
         Ok(record)
     }
@@ -317,7 +323,7 @@ impl MessagingSim {
     pub fn inject_sent(&mut self, i: usize, src: NodeId, payload: &[u8]) {
         let now = self.local_now(i);
         if let Some(engine) = self.engines.get_mut(i) {
-            engine.receive_sent(now, src, payload);
+            engine.receive(now, Source::Sent { claimed: src }, payload);
         }
         self.flush(i);
     }
@@ -453,12 +459,7 @@ impl MessagingSim {
         let Some(engine) = self.engines.get_mut(i) else {
             return;
         };
-        match arrival.to {
-            Addressed::Topic(topic) => {
-                engine.receive_published(now, arrival.src, topic, &arrival.payload);
-            }
-            _ => engine.receive_sent(now, arrival.src, &arrival.payload),
-        }
+        engine.receive(now, arrival.from, &arrival.payload);
         self.flush(i);
     }
 

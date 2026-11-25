@@ -64,7 +64,7 @@ fn main() -> ExitCode {
 pub(crate) const LAYERS: [&str; 2] = ["mesh", "messaging"];
 
 /// The mesh crates a crate of a higher layer may depend on directly (docs/adr/0010).
-pub(crate) const CONTRACT_CRATES: [&str; 3] = ["mesh-node", "mesh-sim", "mesh-wire"];
+pub(crate) const CONTRACT_CRATES: [&str; 3] = ["mesh-node", "mesh-sim", "mesh-types"];
 
 /// Workspace members that belong to no layer.
 pub(crate) const TOOLING_CRATES: [&str; 2] = ["xtask", "harness-canary"];

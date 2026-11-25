@@ -1,5 +1,5 @@
-use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
-use messaging_proto::wire::{Create, DecodeError, Entity, Message, Report, Status, TooLarge};
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
+use messaging_proto::wire::{Create, DecodeError, Entity, Message, Report, TaskStatus, TooLarge};
 use messaging_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
 };
@@ -59,14 +59,14 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
         ),
         (Message::Query(TaskId::from_bytes([7; 16])), query),
         (
-            Message::Status(Status {
+            Message::Status(TaskStatus {
                 task: TaskId::from_bytes([9; 16]),
                 report: None,
             }),
             unknown,
         ),
         (
-            Message::Status(Status {
+            Message::Status(TaskStatus {
                 task: TaskId::from_bytes([9; 16]),
                 report: Some(Report {
                     author: NodeId::from_bytes([2; 32]),
@@ -101,7 +101,7 @@ fn every_state_round_trips() {
         TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
     ];
     for state in states {
-        let message = Message::Status(Status {
+        let message = Message::Status(TaskStatus {
             task: TaskId::from_bytes([0; 16]),
             report: Some(Report {
                 author: NodeId::from_bytes([1; 32]),

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mesh_node::{
-    Addressed, BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig,
+    BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind, LinkReceiver,
+    LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig, Source,
     StartedWith, node_id, start_with, start_with_static,
 };
 use tokio::sync::mpsc;
@@ -320,8 +320,8 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
         handle_a.send(id(2), b"via b".to_vec()).await.unwrap();
         let got = deliveries_c.next().await.unwrap();
         assert_eq!(
-            (got.src, got.to, got.payload),
-            (id(0), Addressed::Node, b"via b".to_vec())
+            (got.from, got.payload),
+            (Source::Sent { claimed: id(0) }, b"via b".to_vec())
         );
     };
     tokio::select! {

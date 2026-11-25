@@ -427,9 +427,14 @@ mod tests {
     }
 
     const LAYERED_RULES: &str = r#"
+        [crate.mesh-types]
+        rule = "R-010"
+        why = "pure"
+
         [crate.mesh-wire]
         rule = "R-010"
         why = "pure"
+        workspace-deps = ["mesh-types"]
 
         [crate.mesh-proto]
         rule = "R-011"
@@ -444,7 +449,7 @@ mod tests {
         [crate.messaging-proto]
         rule = "R-011"
         why = "sans-IO"
-        workspace-deps = ["mesh-wire"]
+        workspace-deps = ["mesh-types", "mesh-wire"]
 
         [crate.messaging-node]
         rule = "R-012"
@@ -455,6 +460,7 @@ mod tests {
     fn layered(edges: &[(&str, &str)]) -> Graph {
         let mut g = graph(
             &[
+                "mesh-types",
                 "mesh-wire",
                 "mesh-proto",
                 "mesh-node",
@@ -471,9 +477,10 @@ mod tests {
     #[test]
     fn layered_graph_with_contract_dependencies_passes() {
         let g = layered(&[
+            ("mesh-wire", "mesh-types"),
             ("mesh-proto", "mesh-wire"),
             ("mesh-node", "mesh-proto"),
-            ("messaging-proto", "mesh-wire"),
+            ("messaging-proto", "mesh-types"),
             ("messaging-node", "messaging-proto"),
             ("messaging-node", "mesh-node"),
         ]);
@@ -524,7 +531,7 @@ mod tests {
 
     #[test]
     fn messaging_dev_dependency_on_mesh_proto_is_rejected() {
-        let mut g = layered(&[("messaging-proto", "mesh-wire")]);
+        let mut g = layered(&[("messaging-proto", "mesh-types")]);
         dev_dep(&mut g, "messaging-proto", "mesh-proto");
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert_eq!(
@@ -533,6 +540,20 @@ mod tests {
                 krate: "messaging-proto".into(),
                 layer: "messaging".into(),
                 dep: "mesh-proto".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn messaging_dependency_on_mesh_wire_is_rejected() {
+        let g = layered(&[("messaging-proto", "mesh-wire")]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![Violation::BelowContract {
+                krate: "messaging-proto".into(),
+                layer: "messaging".into(),
+                dep: "mesh-wire".into(),
             }]
         );
     }

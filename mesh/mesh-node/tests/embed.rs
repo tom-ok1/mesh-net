@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use mesh_node::{Addressed, Discovery, NodeConfig, Topic, node_id};
+use mesh_node::{Discovery, NodeConfig, Source, Topic, node_id};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -32,7 +32,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         loop {
             handle_a.publish(probe, b"probe".to_vec()).await?;
             let got = tokio::time::timeout(PROBE, deliveries_b.next()).await;
-            if matches!(got, Ok(Some(d)) if d.to == Addressed::Topic(probe)) {
+            if matches!(got, Ok(Some(d)) if d.from.topic() == Some(probe)) {
                 break;
             }
         }
@@ -44,19 +44,25 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         handle_a.send(id_b, b"to b".to_vec()).await?;
         let mut next = async || loop {
             let d = deliveries_b.next().await.ok_or("b stopped")?;
-            if d.to != Addressed::Topic(probe) {
+            if d.from.topic() != Some(probe) {
                 return Ok::<_, Box<dyn std::error::Error>>(d);
             }
         };
         let first = next().await?;
         let second = next().await?;
         assert_eq!(
-            (first.src, first.to, first.payload),
-            (id_a, Addressed::Topic(topic), b"to everyone".to_vec())
+            (first.from, first.payload),
+            (
+                Source::Published {
+                    origin: id_a,
+                    topic
+                },
+                b"to everyone".to_vec()
+            )
         );
         assert_eq!(
-            (second.src, second.to, second.payload),
-            (id_a, Addressed::Node, b"to b".to_vec())
+            (second.from, second.payload),
+            (Source::Sent { claimed: id_a }, b"to b".to_vec())
         );
         Ok::<(), Box<dyn std::error::Error>>(())
     };

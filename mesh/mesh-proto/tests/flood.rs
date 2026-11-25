@@ -4,10 +4,8 @@
 use std::collections::BTreeSet;
 
 use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_proto::{
-    Addressed, Config, FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW, LinkId, Node, Output, Time,
-};
-use mesh_wire::{Flood, Frame, Hello, NodeId, Payload, Signature, Topic};
+use mesh_proto::{Config, FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW, LinkId, Node, Output, Time};
+use mesh_wire::{Flood, Frame, Hello, NodeId, Payload, Signature, Source, Topic};
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -72,11 +70,18 @@ impl Harness {
     }
 }
 
-fn delivered(outputs: &[Output]) -> Vec<(NodeId, Addressed, Vec<u8>)> {
+fn published(origin: NodeId) -> Source {
+    Source::Published {
+        origin,
+        topic: TOPIC,
+    }
+}
+
+fn delivered(outputs: &[Output]) -> Vec<(Source, Vec<u8>)> {
     outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Deliver { src, to, payload } => Some((*src, *to, payload.as_bytes().to_vec())),
+            Output::Deliver { from, payload } => Some((*from, payload.as_bytes().to_vec())),
             _ => None,
         })
         .collect()
@@ -156,7 +161,7 @@ fn accepted_flood_is_delivered_and_forwarded_to_every_other_neighbour() -> TestR
     let outputs = h.drain();
     assert_eq!(
         delivered(&outputs),
-        vec![(h.id(1)?, Addressed::Topic(TOPIC), b"hello".to_vec())]
+        vec![(published(h.id(1)?), b"hello".to_vec())]
     );
     let sent = sent_floods(&outputs);
     let links: BTreeSet<LinkId> = sent.iter().map(|(link, _, _)| *link).collect();
@@ -266,7 +271,7 @@ fn forged_copy_sent_ahead_does_not_stop_the_genuine_one() -> TestResult {
     h.receive(1, genuine);
     assert_eq!(
         delivered(&h.drain()),
-        vec![(h.id(1)?, Addressed::Topic(TOPIC), b"genuine".to_vec())]
+        vec![(published(h.id(1)?), b"genuine".to_vec())]
     );
     Ok(())
 }
@@ -334,7 +339,7 @@ proptest! {
             highest = Some(highest.map_or(seq, |top| top.max(seq)));
             let flood = h.signed(1, seq, 10, &seq.to_be_bytes()).unwrap();
             h.receive(1, flood);
-            for (_, _, payload) in delivered(&h.drain()) {
+            for (_, payload) in delivered(&h.drain()) {
                 got.push(u64::from_be_bytes(payload.try_into().unwrap()));
             }
         }

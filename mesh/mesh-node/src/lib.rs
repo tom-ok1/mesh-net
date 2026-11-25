@@ -46,8 +46,8 @@ pub use mesh_link::{
 pub use mesh_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
 pub use mesh_proto::{Config, DiscoveryConfig};
 pub use mesh_runtime::{
-    Addressed, Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, RuntimeConfig,
-    RuntimeError, Status, Topic,
+    Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, RuntimeConfig, RuntimeError,
+    Source, Status, Topic,
 };
 pub use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
 

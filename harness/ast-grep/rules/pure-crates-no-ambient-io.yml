@@ -3,7 +3,7 @@ language: rust
 severity: error
 message: "R-016: pure crates must not touch the OS (clock, network, filesystem, threads, processes, env)."
 note: |
-  mesh-wire, mesh-identity, mesh-proto, mesh-sim, messaging-proto and messaging-sim
+  mesh-types, mesh-wire, mesh-identity, mesh-proto, mesh-sim, messaging-proto and messaging-sim
   are sans-IO. The standard library
   is not a dependency, so arch-check cannot see this; this rule does.
   Take time, randomness and I/O as inputs and return requests as outputs
@@ -25,6 +25,7 @@ rule:
               kind: use_declaration
               stopBy: end
 files:
+  - mesh/mesh-types/**/*.rs
   - mesh/mesh-wire/**/*.rs
   - mesh/mesh-identity/**/*.rs
   - mesh/mesh-proto/**/*.rs

@@ -15,6 +15,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+mesh-types = { path = "mesh/mesh-types" }
 mesh-wire = { path = "mesh/mesh-wire" }
 mesh-identity = { path = "mesh/mesh-identity" }
 mesh-link = { path = "mesh/mesh-link" }
@@ -66,6 +67,9 @@ large_futures = "warn"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.dev.package.mesh-types]
+opt-level = 2
 
 [profile.dev.package.mesh-wire]
 opt-level = 2

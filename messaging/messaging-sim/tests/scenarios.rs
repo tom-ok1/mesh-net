@@ -5,8 +5,9 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Duration;
 
-use messaging_proto::wire::{Message, Report, Status};
+use messaging_proto::wire::{Message, Report, TaskStatus};
 use messaging_proto::{
     Cause, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, PublishError,
     TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
@@ -49,7 +50,7 @@ fn entity(id: &str, lifetime_ms: u64, live: bool) -> R<NewEntity> {
     Ok(NewEntity {
         id: eid(id)?,
         kind: EntityKind::from_raw(1),
-        lifetime_ms,
+        lifetime: Duration::from_millis(lifetime_ms),
         accepts: vec![KIND],
         live,
         body: b"body".to_vec(),
@@ -60,7 +61,7 @@ fn task(id: &str, lifetime_ms: u64) -> R<NewTask> {
     Ok(NewTask {
         assignee: eid(id)?,
         kind: KIND,
-        lifetime_ms,
+        lifetime: Duration::from_millis(lifetime_ms),
         spec: b"spec".to_vec(),
     })
 }
@@ -226,7 +227,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
             ("ring", ring(seed, 6)?, vec![(2, 3), (5, 0)]),
         ] {
             let n = sim.len();
-            let first = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let first = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             for i in 1..n {
                 check(
@@ -250,7 +251,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
                 sim.mesh_mut().disconnect(*l);
             }
             at(seed, sim.run_for(500))?;
-            let second = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let second = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             check(
                 seed,
@@ -266,7 +267,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
                 sim.mesh_mut().reconnect(*l);
             }
             at(seed, sim.run_for(SETTLE_MS))?;
-            let third = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let third = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             for i in 1..n {
                 check(
@@ -285,7 +286,10 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
     for seed in SEEDS {
         let mut sim = mesh100(seed)?;
         let publisher = usize::try_from(seed % 100).unwrap_or(0) * 5;
-        let record = at(seed, sim.publish(publisher, entity("e", LONG_MS, true)?))?;
+        let record = at(
+            seed,
+            sim.publish_entity(publisher, entity("e", LONG_MS, true)?),
+        )?;
         at(seed, sim.run_for(2_000))?;
         for i in (0..100).filter(|i| *i != publisher) {
             check(
@@ -302,8 +306,8 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
 fn two_nodes_publishing_one_id_converge_on_the_lower_node_id() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 5)?;
-        let a = at(seed, sim.publish(0, entity("x", LONG_MS, true)?))?;
-        let b = at(seed, sim.publish(4, entity("x", LONG_MS, true)?))?;
+        let a = at(seed, sim.publish_entity(0, entity("x", LONG_MS, true)?))?;
+        let b = at(seed, sim.publish_entity(4, entity("x", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let (low, high, low_record) = if sim.id(0) < sim.id(4) {
             (0, 4, a)
@@ -320,7 +324,7 @@ fn two_nodes_publishing_one_id_converge_on_the_lower_node_id() -> R {
         check(
             seed,
             matches!(
-                sim.publish(high, entity("x", LONG_MS, true)?),
+                sim.publish_entity(high, entity("x", LONG_MS, true)?),
                 Err(PublishError::OwnedElsewhere(_))
             ),
             "the higher id's publish did not fail",
@@ -334,13 +338,13 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
         let lifetime = 5_000;
-        let old = at(seed, sim.publish(0, entity("e", lifetime, true)?))?;
+        let old = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?;
         at(seed, sim.run_for(1_000))?;
         at(seed, sim.restart(0, 3_600_000))?;
         at(seed, sim.run_for(SETTLE_MS))?;
         let mut newest = old.entity.version;
         for _ in 0..90 {
-            newest = at(seed, sim.publish(0, entity("e", lifetime, true)?))?
+            newest = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?
                 .entity
                 .version;
             at(seed, sim.run_for(1_000))?;
@@ -363,7 +367,7 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
 
 fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(MessagingSim, TaskId)> {
     let mut sim = line(seed, 3)?;
-    at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+    at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
     at(seed, sim.run_for(1_000))?;
     if let Some(mut f) = fault {
         sim.set_fault(move |a| f(a));
@@ -427,7 +431,7 @@ fn a_lost_status_is_recovered_by_the_next_query() -> R {
             Some(Box::new(move |a| {
                 let done = matches!(
                     decoded(a),
-                    Some(Message::Status(Status { report: Some(Report { state, .. }), .. })) if state.is_done()
+                    Some(Message::Status(TaskStatus { report: Some(Report { state, .. }), .. })) if state.is_done()
                 );
                 if a.node == 0 && done && d.get() == 0 {
                     d.set(1);
@@ -468,7 +472,7 @@ fn block_creates(blocked: Rc<Cell<bool>>) -> impl FnMut(&Arrival) -> Fault {
 fn a_task_that_reaches_its_owner_only_after_its_lifetime_is_never_run_and_reported_expired() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let blocked = Rc::new(Cell::new(true));
         sim.set_fault(block_creates(blocked.clone()));
@@ -494,7 +498,7 @@ fn a_task_that_reaches_its_owner_only_after_its_lifetime_is_never_run_and_report
 fn a_task_that_never_reaches_its_owner_is_reported_lost() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         sim.set_fault(block_creates(Rc::new(Cell::new(true))));
         let id = at(seed, sim.create_task(0, task("c", 2_000)?))?.id;
@@ -517,7 +521,7 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
     for seed in SEEDS {
         let lifetime = 5_000;
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let count = Rc::new(Cell::new(0u64));
         let c = count.clone();
@@ -555,7 +559,7 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
 fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not_rerun() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();
@@ -567,7 +571,7 @@ fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not
         )?;
         let offers_before = sim.offered(2).len();
         at(seed, sim.restart(2, 0))?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(5_000))?;
         check(
             seed,
@@ -588,7 +592,7 @@ fn a_create_that_first_arrives_expired_wins_over_an_earlier_copy_that_arrives_la
     for seed in SEEDS {
         let lifetime = 2_000;
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let delayed = Rc::new(Cell::new(false));
         let d = delayed.clone();
@@ -630,11 +634,11 @@ fn a_create_that_first_arrives_expired_wins_over_an_earlier_copy_that_arrives_la
 fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let view = at(seed, sim.create_task(0, task("c", 30_000)?))?;
         at(seed, sim.run_for(1_000))?;
-        let forged = Message::Status(Status {
+        let forged = Message::Status(TaskStatus {
             task: view.id,
             report: Some(Report {
                 author: view.author,
@@ -675,7 +679,7 @@ fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
 fn a_task_for_a_deleted_entity_reaches_its_owner() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, false)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, false)?))?;
         at(seed, sim.run_for(1_000))?;
         check(
             seed,
@@ -697,7 +701,7 @@ fn a_task_for_a_deleted_entity_reaches_its_owner() -> R {
 fn only_the_author_and_the_owner_hold_a_task_and_both_forget_it() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 5)?;
-        at(seed, sim.publish(4, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(4, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();
@@ -765,7 +769,7 @@ fn duplicated_and_reordered_statuses_never_move_a_task_back_at_the_author() -> R
 fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_applies() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let first = Rc::new(Cell::new(true));
         let f = first.clone();
@@ -786,7 +790,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
             "not running",
         )?;
         at(seed, sim.restart(2, 0))?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         run_with_agent(&mut sim, seed, 2, 10_000, true, &mut handled)?;
         check(
             seed,
@@ -807,7 +811,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
 fn a_task_that_ends_during_a_long_partition_is_lost_and_its_outcome_never_arrives() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();

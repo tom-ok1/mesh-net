@@ -26,8 +26,8 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use mesh_node::{
-    Addressed, DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection,
-    MeshHandle, NodeConfig, NodeId, Notices, Status, Topic, node_id,
+    DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection, MeshHandle,
+    NodeConfig, NodeId, Notices, Status, Topic, node_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -156,9 +156,10 @@ async fn console(
 
 fn describe_delivery(d: &Delivery) -> String {
     let text = String::from_utf8_lossy(&d.payload);
-    match d.to {
-        Addressed::Topic(topic) => format!("deliver {} topic={} {text}", d.src, topic.as_raw()),
-        _ => format!("deliver {} {text}", d.src),
+    let node = d.from.claimed();
+    match d.from.topic() {
+        Some(topic) => format!("deliver {node} topic={} {text}", topic.as_raw()),
+        None => format!("deliver {node} {text}"),
     }
 }
 

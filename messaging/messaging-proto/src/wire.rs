@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
 
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 
@@ -59,7 +59,7 @@ pub struct Create {
 
 /// The owner's answer about a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Status {
+pub struct TaskStatus {
     /// The task.
     pub task: TaskId,
     /// The task as the owner holds it, or `None` for an id it does not hold.
@@ -93,7 +93,7 @@ pub enum Message {
     /// Sent by a task's author to its owner once a Status has arrived.
     Query(TaskId),
     /// Sent by a task's owner to its author.
-    Status(Status),
+    Status(TaskStatus),
 }
 
 /// Why a message could not be encoded.
@@ -279,7 +279,7 @@ impl Message {
                     }),
                     _ => return Err(DecodeError::Invalid("status flag")),
                 };
-                Message::Status(Status { task, report })
+                Message::Status(TaskStatus { task, report })
             }
             other => return Err(DecodeError::UnknownKind(other)),
         };
