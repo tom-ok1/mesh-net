@@ -65,15 +65,23 @@ This does not authenticate a send. A relay can still forge the creation of a tas
 ### The upper node starts on a mesh node the caller started
 
     let mesh = mesh_node::start(config)?;
-    let node = coordination_node::start(mesh.node_id, mesh.handle, mesh.deliveries, mesh.runner)?;
+    let (parts, notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
 
+- mesh-node's `Started` and `StartedWith` each split into `MeshParts` (node id,
+  handle, deliveries, runner) and the notices. Only mesh-node makes a `MeshParts`,
+  so the four always belong to one node: the upper layer cannot be started with
+  the id of one node and the handle of another.
 - One `start` for QUIC and for the embedder's raw links, since both give the same
-  four values. `start_with` and `start_with_static` exist in mesh-node only.
+  parts. `start_with` and `start_with_static` exist in mesh-node only.
 - The caller keeps `local_addr` and `notices` of the mesh node.
-- coordination-node re-exports only the mesh types its own API names:
-  `MeshHandle`, `Deliveries`, `MeshRunner`, `MeshStatus`, `NodeId`, `RuntimeError`.
-  An application names mesh-node for configuration.
+- coordination-node re-exports only the mesh types its own API names: `MeshParts`,
+  `MeshStatus`, `NodeId`, `RuntimeError`. An application names mesh-node for
+  configuration.
 - The returned `Runner` still drives the mesh node, so there is one future to poll.
+  It ends when the last `CoordinationHandle` is dropped or the mesh node stops,
+  whichever comes first; a clone of the mesh handle kept by the application does
+  not keep it running.
 - Coordination still reads every delivery (ADR 0011, Interface). Taking the handle
   does not let an application send beside it.
 
@@ -102,7 +110,7 @@ The interface:
 | `Typed<T>` | `TypedTask<T>` | says what is typed |
 | `wire::Status` | `wire::TaskStatus` | mesh-node has a `Status` too |
 | mesh-node's `Status`, re-exported | `MeshStatus` | the same |
-| `lifetime_ms: u64` | `lifetime: Duration` | the unit is in the type; the wire still carries milliseconds |
+| `lifetime_ms: u64` | `lifetime: Duration` | the unit is in the type; the wire still carries milliseconds, rounded up, so a lifetime that is not zero never becomes zero |
 
 `Agent`, `Seen`, `Watch`, `owner`, `author` and `assignee` stay.
 
@@ -113,6 +121,14 @@ The interface:
   interoperate.
 - An application now depends on mesh-node as well as coordination-node.
 - There is one more crate. It exists so that a rule can name it.
+- The rule stops a crate above the mesh from depending on mesh-wire and from
+  decoding a frame. It does not stop coordination-sim from reading a value of a
+  frame type that mesh-sim hands out (`Sim::node` gives the mesh-proto node, whose
+  link-state database holds `LsaBody`), nor from `Sim::inject`. Scenarios use both
+  to attack the mesh from above. Accepted; narrowing mesh-sim's surface is its own
+  decision.
+- An application can clone the mesh handle before it splits the node, and send or
+  publish beside coordination. Only prose forbids it.
 - `Source::claimed()` is an escape hatch: it gives a node id without saying whether
   it was verified. It is needed to answer a send and to print a delivery.
 - A `send` still has nothing that tells two readers apart, so coordination still
@@ -128,8 +144,12 @@ The interface:
 - harness/arch.toml: mesh-types is pure (R-010) and may not reach mesh-wire;
   coordination-proto forbids mesh-wire transitively.
 - R-016: its file list gains mesh-types.
-- The compiler: a delivery has no bare `src` to read, and `Source` is
-  `#[non_exhaustive]`, so a reader states what it does with a new variant.
+- The compiler: a delivery has no bare `src` to read, `Source` is
+  `#[non_exhaustive]`, so a reader states what it does with a new variant, and
+  `MeshParts` cannot be built outside mesh-node.
+- coordination-node test
+  `the_runner_stops_with_the_last_handle_even_if_a_mesh_handle_is_kept` and
+  coordination-proto test `a_lifetime_under_a_millisecond_is_not_zero`.
 - coordination-proto test
   `an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_send`.
 - mesh-wire's compile-time assertion on `MAX_PAYLOAD_LEN`.

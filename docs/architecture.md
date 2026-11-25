@@ -44,7 +44,7 @@ mesh-types ← mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← m
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-types |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-types |
-| coordination-node | The composition: takes a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against | coordination-proto, mesh-node |
+| coordination-node | The composition: takes the `MeshParts` of a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against | coordination-proto, mesh-node |
 
 ```
 mesh-types ← coordination-proto ← coordination-sim

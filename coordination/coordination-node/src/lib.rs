@@ -19,7 +19,8 @@
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = NodeConfig::new([7; 32], "[::]:7300".parse()?, vec![node_id([8; 32])]);
 //! let mesh = mesh_node::start(config)?;
-//! let node = coordination_node::start(mesh.node_id, mesh.handle, mesh.deliveries, mesh.runner)?;
+//! let (parts, _notices) = mesh.into_parts();
+//! let node = coordination_node::start(parts)?;
 //! let coordination = node.handle.clone();
 //! let running = node.runner.run();
 //! coordination
@@ -52,10 +53,8 @@ pub use coordination_proto::{
     TaskType, TaskView, UpdateError, accepts,
 };
 use coordination_proto::{Creation, Engine, Output};
-use mesh_node::HandleError;
-pub use mesh_node::{
-    Deliveries, MeshHandle, NodeId, Runner as MeshRunner, RuntimeError, Status as MeshStatus,
-};
+use mesh_node::{Deliveries, HandleError, MeshHandle};
+pub use mesh_node::{MeshParts, NodeId, RuntimeError, Status as MeshStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::sys::Clock;
@@ -140,7 +139,9 @@ impl fmt::Debug for Runner {
 }
 
 impl Runner {
-    /// Runs the node until every [`CoordinationHandle`] handle is dropped.
+    /// Runs the node, the mesh node included, until every [`CoordinationHandle`] is
+    /// dropped or the mesh node stops, whichever comes first. A clone of the mesh
+    /// handle kept elsewhere does not keep it running.
     ///
     /// # Errors
     ///
@@ -150,24 +151,26 @@ impl Runner {
     }
 }
 
-/// Starts coordination on a mesh node the caller started: pass the `node_id`, `handle`,
-/// `deliveries` and `runner` of mesh-node's `Started` or `StartedWith`. Must be
-/// called inside a tokio runtime. Reads the wall clock once, for the first entity
-/// version, and 32 bytes from the OS random source, for the task ids.
+/// Starts coordination on a mesh node the caller started: pass the [`MeshParts`] of
+/// mesh-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
+/// inside a tokio runtime. Reads the wall clock once, for the first entity version,
+/// and 32 bytes from the OS random source, for the task ids.
 ///
-/// Coordination reads every delivery from then on, so the application does not send or
-/// publish on `mesh` beside it: a send carries nothing that tells two readers apart
-/// (docs/adr/0011, Interface).
+/// Coordination reads every delivery from then on, so the application does not send
+/// or publish on a clone of the mesh handle beside it: a send carries nothing that
+/// tells two readers apart (docs/adr/0011, Interface).
 ///
 /// # Errors
 ///
 /// [`StartError`] if the OS random source fails.
-pub fn start(
-    node_id: NodeId,
-    mesh: MeshHandle,
-    deliveries: Deliveries,
-    runner: MeshRunner,
-) -> Result<Started, StartError> {
+pub fn start(mesh: MeshParts) -> Result<Started, StartError> {
+    let MeshParts {
+        node_id,
+        handle: mesh,
+        deliveries,
+        runner,
+        ..
+    } = mesh;
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
@@ -179,8 +182,11 @@ pub fn start(
         events,
     };
     let running = async move {
-        let (mesh, ()) = tokio::join!(runner.run(), driver.run(inbox, deliveries));
-        mesh
+        tokio::select! {
+            biased;
+            stopped = runner.run() => stopped,
+            () = driver.run(inbox, deliveries) => Ok(()),
+        }
     };
     Ok(Started {
         node_id,

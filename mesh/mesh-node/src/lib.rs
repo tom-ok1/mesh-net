@@ -145,6 +145,52 @@ pub struct Started {
     pub runner: Runner,
 }
 
+/// The parts of one started node that a layer above the mesh takes over as a whole
+/// (docs/adr/0012). Only [`Started::into_parts`] and [`StartedWith::into_parts`] make
+/// one, so its handle, deliveries and runner always belong to the node `node_id` names.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MeshParts {
+    /// This node's id.
+    pub node_id: NodeId,
+    /// Sends, publishes and asks for status.
+    pub handle: MeshHandle,
+    /// Payloads delivered to this node.
+    pub deliveries: Deliveries,
+    /// Drives the node.
+    pub runner: Runner,
+}
+
+impl Started {
+    /// Splits the node into the parts a layer above takes over, and its notices,
+    /// which stay with the caller. Read `local_addr` first if it is needed.
+    #[must_use]
+    pub fn into_parts(self) -> (MeshParts, Notices) {
+        let parts = MeshParts {
+            node_id: self.node_id,
+            handle: self.handle,
+            deliveries: self.deliveries,
+            runner: self.runner,
+        };
+        (parts, self.notices)
+    }
+}
+
+impl StartedWith {
+    /// Splits the node into the parts a layer above takes over, and its notices,
+    /// which stay with the caller.
+    #[must_use]
+    pub fn into_parts(self) -> (MeshParts, Notices) {
+        let parts = MeshParts {
+            node_id: self.node_id,
+            handle: self.handle,
+            deliveries: self.deliveries,
+            runner: self.runner,
+        };
+        (parts, self.notices)
+    }
+}
+
 /// Drives a started node; see [`Runner::run`]. It does not name the node's link, so
 /// nodes over QUIC and over an embedder's channels are driven the same way.
 pub struct Runner(Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>);

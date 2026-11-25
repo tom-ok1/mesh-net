@@ -19,7 +19,7 @@ pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
 pub const TASK_RETENTION_MS: u64 = 60_000;
 
 fn millis(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
 /// An entity as this node holds it.
@@ -40,7 +40,7 @@ pub struct NewEntity {
     pub id: EntityId,
     /// How the body is decoded.
     pub kind: EntityKind,
-    /// How long receivers keep it. Carried in whole milliseconds.
+    /// How long receivers keep it. Carried in whole milliseconds, rounded up.
     pub lifetime: Duration,
     /// The task kinds this node takes for it.
     pub accepts: Vec<TaskKind>,
@@ -57,7 +57,7 @@ pub struct NewTask {
     pub assignee: EntityId,
     /// What it asks for.
     pub kind: TaskKind,
-    /// How long it may wait for an agent. Carried in whole milliseconds.
+    /// How long it may wait for an agent. Carried in whole milliseconds, rounded up.
     pub lifetime: Duration,
     /// The parameters.
     pub spec: Vec<u8>,

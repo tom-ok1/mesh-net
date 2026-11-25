@@ -469,6 +469,30 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_send() -> Tes
 }
 
 #[test]
+fn a_lifetime_under_a_millisecond_is_not_zero() -> TestResult {
+    let short = Duration::from_micros(999);
+    let mut e = engine(1);
+    let mut entity = new_entity("e", 0, vec![KIND])?;
+    entity.lifetime = short;
+    assert_eq!(e.publish_entity(at(0), entity)?.entity.lifetime_ms, 1);
+    assert!(e.entity(at(0), &eid("e")?).is_some());
+    let Creation::Local(task) = e.create_task(
+        at(0),
+        NewTask {
+            assignee: eid("e")?,
+            kind: KIND,
+            lifetime: short,
+            spec: Vec::new(),
+        },
+    )?
+    else {
+        return Err("not local".into());
+    };
+    assert_eq!(task.state, TaskState::Pending);
+    Ok(())
+}
+
+#[test]
 fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
     let mut low = engine(1);
     let mut high = engine(2);

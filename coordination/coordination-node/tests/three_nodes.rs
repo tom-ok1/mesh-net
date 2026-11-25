@@ -67,7 +67,8 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
 fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
     let mesh = mesh_node::start(config)?;
     let addr = mesh.local_addr;
-    let node = coordination_node::start(mesh.node_id, mesh.handle, mesh.deliveries, mesh.runner)?;
+    let (parts, _notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
     Ok((node, addr))
 }
 
@@ -238,5 +239,17 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
     };
     assert!(matches!(read.as_slice(), [Err(u)] if u.id.as_str() == "bad"));
     assert_eq!(counters.bodies_undecodable, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_runner_stops_with_the_last_handle_even_if_a_mesh_handle_is_kept() -> TestResult {
+    let mesh = mesh_node::start(config([63; 32], &[])?)?;
+    let kept = mesh.handle.clone();
+    let (parts, _notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
+    drop(node.handle);
+    tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
+    drop(kept);
     Ok(())
 }
