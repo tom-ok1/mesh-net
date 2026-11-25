@@ -28,21 +28,25 @@ only orders them. An item moves into an ADR when work on it starts.
   `start_with`.
 - ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
   TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
+- ADR 0010 (proposed): three layers, mesh, c2 and application, shown in the
+  directory layout (`mesh/`, `c2/`) and enforced by arch-check. Changes the
+  scope in AGENTS.md: payloads stay opaque to the mesh crates, not to the
+  repository.
+- ADR 0011 (proposed): the c2 layer (command and control). Entities (shared state,
+  written only by the node that publishes them) and tasks (commands with a
+  forward-only state machine
+  whose versions only the owner node writes) move here from drone-mesh as a sans-IO
+  engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
+  drone-mesh keeps its domain types and its HTTP interface.
 
 ## Future (not scheduled, each needs its own ADR)
 
-- **Entity and Task layer.** drone-mesh's meshd (its docs/meshd-api.md) defines
-  entities (state, newest source time wins) and tasks (commands with a forward-only
-  state machine whose versions only the owner node writes) over HTTP, on top of a
-  delivery layer. The plan is to bring that layer into this repository later. AGENTS.md
-  keeps Entity/Task out of scope today, so this first needs an ADR that changes the
-  scope. Agreed so far (2026-11-21): the owner of an entity is the node that publishes
-  it; a task is created by `send` to that node and fails at once if the entity is
-  unknown or unreachable; task kinds and their parameters are static types, and an
-  agent declares which kinds it accepts in its entity; no task definitions at run time.
+- **The c2 HTTP interface.** drone-mesh serves entities and tasks to local
+  applications over HTTP and SSE (its docs/meshd-api.md), as an adapter over the
+  c2 layer (ADR 0011). Bring it here when a second application needs it.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
-  are already signed (ADR 0005).
+  are already signed (ADR 0005). ADR 0011 relies on this for the author of a task.
 - **Choosing neighbours.** ADR 0007 links first come first served up to a limit, so
   the links can partition although radio connects everyone. Prefer neighbours that
   keep the graph connected or have better links, and hold back unstable ones.
