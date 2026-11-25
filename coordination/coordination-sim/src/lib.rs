@@ -1,7 +1,7 @@
-//! Deterministic simulation of the messaging layer: one messaging-proto [`Engine`]
+//! Deterministic simulation of the coordination layer: one coordination-proto [`Engine`]
 //! per node of a mesh-sim network (docs/adr/0011).
 //!
-//! Every run is a pure function of its seed and the calls made on [`MessagingSim`].
+//! Every run is a pure function of its seed and the calls made on [`CoordinationSim`].
 //! Each node reads its own clock, offset from the others by up to four hours, so no
 //! rule that compared two nodes' clocks could pass. Deliveries reach an engine at the
 //! instant they arrive; a [`Fault`] hook drops, duplicates or delays them on the way.
@@ -9,10 +9,10 @@
 //! ```
 //! use std::time::Duration;
 //!
-//! use messaging_proto::{EntityId, EntityKind, NewEntity};
-//! use messaging_sim::{Config, MessagingSim};
+//! use coordination_proto::{EntityId, EntityKind, NewEntity};
+//! use coordination_sim::{Config, CoordinationSim};
 //!
-//! let mut sim = MessagingSim::new(1, 3, Config::default())?;
+//! let mut sim = CoordinationSim::new(1, 3, Config::default())?;
 //! sim.mesh_mut().connect(0, 1);
 //! sim.mesh_mut().connect(1, 2);
 //! sim.run_for(10_000)?;
@@ -33,13 +33,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
-use mesh_types::NodeId;
-use messaging_proto::wire::Message;
-use messaging_proto::{
+use coordination_proto::wire::Message;
+use coordination_proto::{
     CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
     PublishError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
+pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
+use mesh_types::NodeId;
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
@@ -60,7 +60,7 @@ pub enum Fault {
 /// Decides the [`Fault`] of each delivery.
 pub type FaultHook = Box<dyn FnMut(&Arrival) -> Fault>;
 
-/// Why [`MessagingSim::create_task`] failed.
+/// Why [`CoordinationSim::create_task`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskError {
     /// The engine refused it.
@@ -83,7 +83,7 @@ impl fmt::Display for TaskError {
 
 impl std::error::Error for TaskError {}
 
-/// A message an engine handed to the mesh to send, as logged by [`MessagingSim::sent`].
+/// A message an engine handed to the mesh to send, as logged by [`CoordinationSim::sent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     /// The simulated time it was sent.
@@ -94,8 +94,8 @@ pub struct Sent {
     pub message: Message,
 }
 
-/// A mesh-sim network with a messaging engine on every node.
-pub struct MessagingSim {
+/// A mesh-sim network with a coordination engine on every node.
+pub struct CoordinationSim {
     mesh: Sim,
     seed: u64,
     engines: Vec<Engine>,
@@ -110,9 +110,9 @@ pub struct MessagingSim {
     fault: Option<FaultHook>,
 }
 
-impl fmt::Debug for MessagingSim {
+impl fmt::Debug for CoordinationSim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessagingSim")
+        f.debug_struct("CoordinationSim")
             .field("mesh", &self.mesh)
             .field("engines", &self.engines.len())
             .field("offsets", &self.offsets)
@@ -120,7 +120,7 @@ impl fmt::Debug for MessagingSim {
     }
 }
 
-impl MessagingSim {
+impl CoordinationSim {
     /// Creates `n` mutually trusting nodes with no links, each with an engine and a
     /// clock offset drawn from `seed`.
     ///

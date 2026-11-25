@@ -19,7 +19,7 @@ const KIND_CREATE: u8 = 2;
 const KIND_QUERY: u8 = 3;
 const KIND_STATUS: u8 = 4;
 
-/// An entity as published: the envelope messaging reads and the body it carries.
+/// An entity as published: the envelope coordination reads and the body it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
     /// The id, chosen by the application.
@@ -83,7 +83,7 @@ pub struct Report {
     pub detail: Vec<u8>,
 }
 
-/// One messaging message.
+/// One coordination message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Published by the entity's owner on the entity topic.
@@ -153,8 +153,8 @@ impl Message {
     /// more than [`MAX_ACCEPTS`] kinds. Nothing is truncated.
     ///
     /// ```
-    /// use messaging_proto::TaskId;
-    /// use messaging_proto::wire::Message;
+    /// use coordination_proto::TaskId;
+    /// use coordination_proto::wire::Message;
     ///
     /// let query = Message::Query(TaskId::from_bytes([7; 16]));
     /// let bytes = query.encode()?;

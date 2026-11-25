@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 
-use messaging_proto::Time;
+use coordination_proto::Time;
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +48,7 @@ pub(crate) fn os_seed() -> Result<[u8; 32], getrandom::Error> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "R-001: the messaging runtime is the one place the messaging layer reads time, monotonic and wall (docs/adr/0011)"
+    reason = "R-001: the coordination runtime is the one place the coordination layer reads time, monotonic and wall (docs/adr/0011)"
 )]
 fn read_clocks() -> (Instant, SystemTime) {
     (Instant::now(), SystemTime::now())
@@ -56,7 +56,7 @@ fn read_clocks() -> (Instant, SystemTime) {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "R-002: the messaging runtime drives the timers the engine requests"
+    reason = "R-002: the coordination runtime drives the timers the engine requests"
 )]
 async fn wait_until(deadline: Instant) {
     tokio::time::sleep_until(deadline).await;

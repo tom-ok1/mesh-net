@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 
 /// Layer directories, lowest first (docs/adr/0010). A product crate lives directly
 /// under one of them, and its layer is that directory.
-pub(crate) const LAYERS: [&str; 2] = ["mesh", "messaging"];
+pub(crate) const LAYERS: [&str; 2] = ["mesh", "coordination"];
 
 /// The mesh crates a crate of a higher layer may depend on directly (docs/adr/0010).
 pub(crate) const CONTRACT_CRATES: [&str; 3] = ["mesh-node", "mesh-sim", "mesh-types"];

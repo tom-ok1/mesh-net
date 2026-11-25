@@ -7,12 +7,12 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use messaging_proto::wire::{Message, Report, TaskStatus};
-use messaging_proto::{
+use coordination_proto::wire::{Message, Report, TaskStatus};
+use coordination_proto::{
     Cause, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, PublishError,
     TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
 };
-use messaging_sim::{Arrival, Config, Fault, FaultHook, MessagingSim};
+use coordination_sim::{Arrival, Config, CoordinationSim, Fault, FaultHook};
 
 type R<T = ()> = Result<T, String>;
 
@@ -66,30 +66,30 @@ fn task(id: &str, lifetime_ms: u64) -> R<NewTask> {
     })
 }
 
-fn settled(sim: MessagingSim, seed: u64) -> R<MessagingSim> {
+fn settled(sim: CoordinationSim, seed: u64) -> R<CoordinationSim> {
     let mut sim = sim;
     at(seed, sim.run_for(SETTLE_MS))?;
     Ok(sim)
 }
 
-fn line(seed: u64, n: usize) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
+fn line(seed: u64, n: usize) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 1..n {
         sim.mesh_mut().connect(i - 1, i);
     }
     settled(sim, seed)
 }
 
-fn ring(seed: u64, n: usize) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
+fn ring(seed: u64, n: usize) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 0..n {
         sim.mesh_mut().connect(i, (i + 1) % n);
     }
     settled(sim, seed)
 }
 
-fn mesh100(seed: u64) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, 100, FAST))?;
+fn mesh100(seed: u64) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, 100, FAST))?;
     for i in 1..100usize {
         sim.mesh_mut().connect(i - 1, i);
         let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
@@ -100,12 +100,12 @@ fn mesh100(seed: u64) -> R<MessagingSim> {
     settled(sim, seed)
 }
 
-fn holds(sim: &MessagingSim, i: usize, id: &str) -> Option<(usize, u64)> {
+fn holds(sim: &CoordinationSim, i: usize, id: &str) -> Option<(usize, u64)> {
     let record = sim.entity(i, &eid(id).ok()?)?;
     Some((sim.index(record.owner)?, record.entity.version))
 }
 
-fn run_agent(sim: &mut MessagingSim, owner: usize, finish: bool, handled: &mut BTreeSet<usize>) {
+fn run_agent(sim: &mut CoordinationSim, owner: usize, finish: bool, handled: &mut BTreeSet<usize>) {
     let offered = sim.offered(owner);
     for (n, view) in offered.iter().enumerate() {
         if !handled.insert(n) {
@@ -124,7 +124,7 @@ fn run_agent(sim: &mut MessagingSim, owner: usize, finish: bool, handled: &mut B
 }
 
 fn run_with_agent(
-    sim: &mut MessagingSim,
+    sim: &mut CoordinationSim,
     seed: u64,
     owner: usize,
     ms: u64,
@@ -141,7 +141,7 @@ fn run_with_agent(
     Ok(())
 }
 
-fn state(sim: &MessagingSim, i: usize, id: TaskId) -> Option<TaskState> {
+fn state(sim: &CoordinationSim, i: usize, id: TaskId) -> Option<TaskState> {
     sim.task(i, &id).map(|t| t.state)
 }
 
@@ -149,7 +149,7 @@ fn decoded(a: &Arrival) -> Option<Message> {
     Message::decode(&a.payload).ok()
 }
 
-fn task_states_at(sim: &MessagingSim, i: usize, id: TaskId) -> Vec<TaskView> {
+fn task_states_at(sim: &CoordinationSim, i: usize, id: TaskId) -> Vec<TaskView> {
     sim.events(i)
         .iter()
         .filter_map(|e| match e {
@@ -186,7 +186,12 @@ fn never_backwards(seed: u64, views: &[TaskView]) -> R {
     Ok(())
 }
 
-fn no_query_before_first_status(sim: &MessagingSim, seed: u64, author: usize, owner: usize) -> R {
+fn no_query_before_first_status(
+    sim: &CoordinationSim,
+    seed: u64,
+    author: usize,
+    owner: usize,
+) -> R {
     let author_id = sim.id(author).ok_or("no author")?;
     for sent in sim.sent(author) {
         let Message::Query(id) = sent.message else {
@@ -211,7 +216,7 @@ fn no_query_before_first_status(sim: &MessagingSim, seed: u64, author: usize, ow
 fn every_node_gets_a_different_clock_offset_up_to_hours() -> R {
     let mut over_an_hour = false;
     for seed in SEEDS {
-        let sim = at(seed, MessagingSim::new(seed, 5, FAST))?;
+        let sim = at(seed, CoordinationSim::new(seed, 5, FAST))?;
         let offsets: BTreeSet<u64> = (0..5).map(|i| sim.offset(i)).collect();
         check(seed, offsets.len() == 5, "two nodes share an offset")?;
         over_an_hour |= offsets.iter().any(|o| *o > 3_600_000);
@@ -365,7 +370,7 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     Ok(())
 }
 
-fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(MessagingSim, TaskId)> {
+fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(CoordinationSim, TaskId)> {
     let mut sim = line(seed, 3)?;
     at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
     at(seed, sim.run_for(1_000))?;

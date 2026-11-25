@@ -1,18 +1,18 @@
-//! The messaging layer's protocol (docs/adr/0011): entities, shared state written
+//! The coordination layer's protocol (docs/adr/0011): entities, shared state written
 //! only by the node that publishes them, and tasks, commands that only the owner's
 //! node moves forward.
 //!
 //! Sans-IO like mesh-proto: the [`Engine`] takes deliveries, local requests, the
 //! local monotonic time and a seed as inputs, and returns publishes, sends and
 //! events as [`Output`]s. Bodies, specs and details are the application's bytes;
-//! messaging reads the envelope and never decodes them. Applications that embed
-//! messaging in Rust implement [`EntityType`] and [`TaskType`] for their own types.
+//! coordination reads the envelope and never decodes them. Applications that embed
+//! coordination in Rust implement [`EntityType`] and [`TaskType`] for their own types.
 //!
 //! ```
 //! use std::time::Duration;
 //!
 //! use mesh_types::NodeId;
-//! use messaging_proto::{
+//! use coordination_proto::{
 //!     Creation, Engine, EntityId, EntityKind, NewEntity, NewTask, TaskKind, TaskState, Time,
 //! };
 //!

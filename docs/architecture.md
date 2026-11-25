@@ -1,19 +1,19 @@
 # Architecture
 
 Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
-contract in docs/adr/0002, the layers in docs/adr/0010 and the messaging layer in
+contract in docs/adr/0002, the layers in docs/adr/0010 and the coordination layer in
 docs/adr/0011. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
 | Layer | What it does | What it knows | Directory |
 |-------|--------------|---------------|-----------|
-| Application | Uses messaging | Its domain types | other repositories |
-| Messaging | Entities and tasks | That an entity has an owner and a version, that a task has a state | `messaging/` |
+| Application | Uses coordination | Its domain types | other repositories |
+| Coordination | Entities and tasks | That an entity has an owner and a version, that a task has a state | `coordination/` |
 | Mesh | Links, identity, membership, dissemination | Nodes, links, routes; payloads are opaque | `mesh/` |
 
 The layer of a crate is the directory it lives in. Dependencies point downward only,
-and a messaging crate reaches the mesh only through the contract crates mesh-node,
+and a coordination crate reaches the mesh only through the contract crates mesh-node,
 mesh-sim and mesh-wire, dev dependencies included (R-017, `cargo xtask arch-check`).
 
 ## Mesh crates (`mesh/`)
@@ -37,23 +37,23 @@ mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← me
                               mesh-sim    mesh-link ← mesh-link-tls ← mesh-link-quinn
 ```
 
-## Messaging crates (`messaging/`)
+## Coordination crates (`coordination/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-wire |
-| messaging-sim | Deterministic: one messaging-proto engine per node of a mesh-sim network | messaging-proto, mesh-sim, mesh-wire |
-| messaging-node | The composition: starts mesh-node and drives the engine; its `Messaging` handle is the interface applications program against | messaging-proto, mesh-node |
+| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-wire |
+| coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-wire |
+| coordination-node | The composition: starts mesh-node and drives the engine; its `Coordination` handle is the interface applications program against | coordination-proto, mesh-node |
 
 ```
-mesh-wire ← messaging-proto ← messaging-sim
-                            ← messaging-node
-mesh-sim  ← messaging-sim
-mesh-node ← messaging-node
+mesh-wire ← coordination-proto ← coordination-sim
+                            ← coordination-node
+mesh-sim  ← coordination-sim
+mesh-node ← coordination-node
 ```
 
-messaging-node reads its own clock and OS randomness in `src/sys.rs`, as mesh-runtime
-does in its own; no other messaging file does (R-001, R-002).
+coordination-node reads its own clock and OS randomness in `src/sys.rs`, as mesh-runtime
+does in its own; no other coordination file does (R-001, R-002).
 
 ## The mesh contract
 

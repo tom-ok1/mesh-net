@@ -5,4 +5,4 @@
 
 [files]
 "mesh/mesh-runtime/src/sys.rs" = 3
-"messaging/messaging-node/src/sys.rs" = 2
+"coordination/coordination-node/src/sys.rs" = 2

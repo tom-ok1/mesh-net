@@ -72,7 +72,7 @@ pub trait Accepts<T: TaskType>: EntityType {}
 /// task is written `accepts!(Map:)`.
 ///
 /// ```
-/// use messaging_proto::{AcceptList, BodyError, EntityKind, EntityType, TaskKind, TaskType, accepts};
+/// use coordination_proto::{AcceptList, BodyError, EntityKind, EntityType, TaskKind, TaskType, accepts};
 ///
 /// struct Drone;
 /// impl EntityType for Drone {

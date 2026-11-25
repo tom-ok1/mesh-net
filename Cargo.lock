@@ -118,6 +118,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "coordination-node"
+version = "0.0.0"
+dependencies = [
+ "coordination-proto",
+ "getrandom 0.3.4",
+ "mesh-node",
+ "tokio",
+]
+
+[[package]]
+name = "coordination-proto"
+version = "0.0.0"
+dependencies = [
+ "mesh-types",
+ "proptest",
+]
+
+[[package]]
+name = "coordination-sim"
+version = "0.0.0"
+dependencies = [
+ "coordination-proto",
+ "mesh-sim",
+ "mesh-types",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -491,33 +518,6 @@ version = "0.0.0"
 dependencies = [
  "mesh-node",
  "tokio",
-]
-
-[[package]]
-name = "messaging-node"
-version = "0.0.0"
-dependencies = [
- "getrandom 0.3.4",
- "mesh-node",
- "messaging-proto",
- "tokio",
-]
-
-[[package]]
-name = "messaging-proto"
-version = "0.0.0"
-dependencies = [
- "mesh-types",
- "proptest",
-]
-
-[[package]]
-name = "messaging-sim"
-version = "0.0.0"
-dependencies = [
- "mesh-sim",
- "mesh-types",
- "messaging-proto",
 ]
 
 [[package]]

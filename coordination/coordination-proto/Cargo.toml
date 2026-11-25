@@ -1,5 +1,5 @@
 [package]
-name = "messaging-proto"
+name = "coordination-proto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

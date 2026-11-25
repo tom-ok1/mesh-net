@@ -1,8 +1,10 @@
-use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
-use messaging_proto::wire::{Create, DecodeError, Entity, Message, Report, TaskStatus, TooLarge};
-use messaging_proto::{
+use coordination_proto::wire::{
+    Create, DecodeError, Entity, Message, Report, TaskStatus, TooLarge,
+};
+use coordination_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
 };
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
 
 fn id(s: &str) -> Result<EntityId, InvalidEntityId> {
     EntityId::new(s)

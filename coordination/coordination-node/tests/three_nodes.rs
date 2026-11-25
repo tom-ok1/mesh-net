@@ -1,14 +1,14 @@
-//! ADR 0011: three messaging nodes in one process over QUIC on loopback, A - B - C.
+//! ADR 0011: three coordination nodes in one process over QUIC on loopback, A - B - C.
 //! C publishes an entity, A creates a task for it through the relay B, and C's agent
 //! follows it to DONE, ok, which A sees.
 
 use std::time::Duration;
 
-use mesh_node::{Discovery, NodeConfig, node_id};
-use messaging_node::{
-    BodyError, EntityId, EntityKind, EntityType, Event, Messaging, Outcome, Seen, Started,
+use coordination_node::{
+    BodyError, CoordinationHandle, EntityId, EntityKind, EntityType, Event, Outcome, Seen, Started,
     TaskKind, TaskState, TaskType, accepts,
 };
+use mesh_node::{Discovery, NodeConfig, node_id};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -67,11 +67,15 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
 fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
     let mesh = mesh_node::start(config)?;
     let addr = mesh.local_addr;
-    let node = messaging_node::start(mesh.node_id, mesh.handle, mesh.deliveries, mesh.runner)?;
+    let node = coordination_node::start(mesh.node_id, mesh.handle, mesh.deliveries, mesh.runner)?;
     Ok((node, addr))
 }
 
-async fn until_seen(at: &Messaging, owner: &Messaging, id: &EntityId) -> TestResult<Seen<Pump>> {
+async fn until_seen(
+    at: &CoordinationHandle,
+    owner: &CoordinationHandle,
+    id: &EntityId,
+) -> TestResult<Seen<Pump>> {
     let (_, mut watch) = at.watch_entities().await?;
     loop {
         owner
@@ -104,8 +108,8 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     a_config.dial = vec![b_addr];
     let (a, _) = start(a_config)?;
 
-    let (ma, mc) = (a.messaging.clone(), c.messaging.clone());
-    let keep_b = b.messaging.clone();
+    let (ma, mc) = (a.handle.clone(), c.handle.clone());
+    let keep_b = b.handle.clone();
     let runners = async {
         let (ra, rb, rc) = tokio::join!(a.runner.run(), b.runner.run(), c.runner.run());
         ra.and(rb).and(rc)
@@ -158,14 +162,14 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
     let mut ids = Vec::new();
     for _ in 0..2 {
         let (node, _) = start(config(seed, &[])?)?;
-        let messaging = node.messaging.clone();
+        let coordination = node.handle.clone();
         let runner = node.runner.run();
         let first = async {
             let id = EntityId::new("self")?;
-            let pump = messaging
+            let pump = coordination
                 .publish_entity(&id, Duration::from_mins(1), &Pump { on: true })
                 .await?;
-            let task = messaging
+            let task = coordination
                 .create_task(&pump, Duration::from_secs(1), &Start { litres: 1 })
                 .await?;
             Ok::<_, Box<dyn std::error::Error>>(task.view.id)
@@ -183,7 +187,7 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
 #[tokio::test(flavor = "current_thread")]
 async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> TestResult {
     let (node, _) = start(config([51; 32], &[])?)?;
-    let m = node.messaging.clone();
+    let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
         let id = EntityId::new("pump")?;
@@ -212,10 +216,10 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
 #[tokio::test(flavor = "current_thread")]
 async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
     let (node, _) = start(config([53; 32], &[])?)?;
-    let m = node.messaging.clone();
+    let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
-        m.publish_entity_raw(messaging_node::NewEntity {
+        m.publish_entity_raw(coordination_node::NewEntity {
             id: EntityId::new("bad")?,
             kind: Pump::KIND,
             lifetime: Duration::from_mins(1),

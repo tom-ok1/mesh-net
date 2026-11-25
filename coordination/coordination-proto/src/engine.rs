@@ -319,14 +319,14 @@ impl Authored {
     }
 }
 
-/// The messaging state machine of one node (docs/adr/0011). Sans-IO: deliveries,
+/// The coordination state machine of one node (docs/adr/0011). Sans-IO: deliveries,
 /// local requests and the time are inputs; publishes, sends and events are outputs.
 ///
 /// ```
 /// use std::time::Duration;
 ///
 /// use mesh_types::NodeId;
-/// use messaging_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
+/// use coordination_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
 ///
 /// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);
 /// let record = engine.publish_entity(Time::ZERO, NewEntity {

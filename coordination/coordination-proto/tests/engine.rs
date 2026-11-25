@@ -1,13 +1,13 @@
 use std::time::Duration;
 
-use mesh_types::{MAX_PAYLOAD_LEN, NodeId, Source, Topic};
-use messaging_proto::wire::{Entity, Message, Report, TaskStatus};
-use messaging_proto::{
+use coordination_proto::wire::{Entity, Message, Report, TaskStatus};
+use coordination_proto::{
     AcceptList, Accepts, BodyError, Cause, CreateError, Creation, ENTITY_TOPIC, Engine, EntityId,
     EntityKind, EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError,
     TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
     Time, UpdateError, accepts,
 };
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId, Source, Topic};
 
 const KIND: TaskKind = TaskKind::from_raw(7);
 
