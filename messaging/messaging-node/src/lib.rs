@@ -633,20 +633,32 @@ pub struct Typed<T> {
 }
 
 fn seen<E: EntityType>(record: Record) -> Result<Seen<E>, Undecodable> {
-    match E::decode(&record.entity.body) {
-        Ok(value) => Ok(Seen {
-            id: record.entity.id,
-            owner: record.owner,
-            version: record.entity.version,
-            live: record.entity.live,
-            accepts: record.entity.accepts,
-            value,
-        }),
-        Err(error) => Err(Undecodable {
-            id: record.entity.id,
-            owner: record.owner,
-            error,
-        }),
+    Seen::from_record(record)
+}
+
+impl<E: EntityType> Seen<E> {
+    /// Decodes the body of a record as `E`, for callers that hold records, such as
+    /// the readers of a [`Watch`]. The caller checks the kind.
+    ///
+    /// # Errors
+    ///
+    /// [`Undecodable`] if the body is not an `E`.
+    pub fn from_record(record: Record) -> Result<Self, Undecodable> {
+        match E::decode(&record.entity.body) {
+            Ok(value) => Ok(Seen {
+                id: record.entity.id,
+                owner: record.owner,
+                version: record.entity.version,
+                live: record.entity.live,
+                accepts: record.entity.accepts,
+                value,
+            }),
+            Err(error) => Err(Undecodable {
+                id: record.entity.id,
+                owner: record.owner,
+                error,
+            }),
+        }
     }
 }
 

@@ -43,11 +43,14 @@ mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← me
 |-------|------|---------------------------|
 | messaging-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-wire |
 | messaging-sim | Deterministic: one messaging-proto engine per node of a mesh-sim network | messaging-proto, mesh-sim, mesh-wire |
-| messaging-node | The composition: starts mesh-node and drives the engine; its `Messaging` handle is the interface applications program against | messaging-proto, mesh-node |
+| messaging-node | The composition: starts mesh-node and drives the engine; its `Messaging` handle is the interface in kinds and bytes | messaging-proto, mesh-node |
+| messaging-model | The standard entity body and the `Task` and `Component` traits (ADR 0012). Pure | messaging-proto |
+| messaging-sdk | What an application depends on: messaging-node typed with messaging-model (ADR 0012) | messaging-model, messaging-node |
 
 ```
 mesh-wire ← messaging-proto ← messaging-sim
-                            ← messaging-node
+                            ← messaging-node  ← messaging-sdk
+                            ← messaging-model ← messaging-sdk
 mesh-sim  ← messaging-sim
 mesh-node ← messaging-node
 ```

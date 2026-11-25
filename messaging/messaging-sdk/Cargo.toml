@@ -1,0 +1,19 @@
+[package]
+name = "messaging-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+messaging-model.workspace = true
+messaging-node.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+serde.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

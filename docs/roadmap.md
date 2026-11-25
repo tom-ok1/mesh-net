@@ -38,8 +38,15 @@ only orders them. An item moves into an ADR when work on it starts.
   that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
+- ADR 0012 (proposed): a standard entity model (ontology, location, health, the
+  application's own components) and an SDK crate over messaging-node, so an
+  application defines only its task types.
 
 ## Future (not scheduled, each needs its own ADR)
+
+- **Republishing entities.** The owner publishes again within the lifetime by hand
+  (ADR 0011). Doing it from the engine's timers would let the SDK keep an entity
+  alive (ADR 0012, Consequences).
 
 - **The messaging HTTP interface.** drone-mesh serves entities and tasks to local
   applications over HTTP and SSE (its docs/meshd-api.md), as an adapter over the

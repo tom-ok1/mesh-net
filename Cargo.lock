@@ -489,6 +489,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "messaging-model"
+version = "0.0.0"
+dependencies = [
+ "messaging-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "messaging-node"
 version = "0.0.0"
 dependencies = [
@@ -504,6 +513,16 @@ version = "0.0.0"
 dependencies = [
  "mesh-wire",
  "proptest",
+]
+
+[[package]]
+name = "messaging-sdk"
+version = "0.0.0"
+dependencies = [
+ "messaging-model",
+ "messaging-node",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

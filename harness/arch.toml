@@ -83,6 +83,17 @@ rule = "R-012"
 why = "messaging-node is the messaging layer's composition: it drives messaging-proto over mesh-node, the only mesh crate it names (docs/adr/0010, docs/adr/0011)."
 workspace-deps = ["messaging-proto", "mesh-node"]
 
+[crate.messaging-model]
+rule = "R-011"
+why = "messaging-model is the standard entity body and the task and component traits (docs/adr/0012): plain data and a codec, shared with applications that never start a node, so no runtime, sockets or OS randomness."
+workspace-deps = ["messaging-proto"]
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-node", "mesh-runtime", "mesh-link"]
+
+[crate.messaging-sdk]
+rule = "R-012"
+why = "messaging-sdk is the application's entry (docs/adr/0012): messaging-node's handle typed with messaging-model. It names no mesh crate and no engine; a new capability goes into messaging-node first."
+workspace-deps = ["messaging-model", "messaging-node"]
+
 [crate.xtask]
 rule = "R-014"
 why = "xtask is tooling and must not depend on product crates."

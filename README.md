@@ -25,6 +25,30 @@ Static links instead, A - B - C, where A reaches C only through B:
     target/debug/meshd run --seed-file b.seed --listen 127.0.0.1:7102 --dial 127.0.0.1:7103 --trust $T --no-discovery &
     target/debug/meshd run --seed-file a.seed --listen 127.0.0.1:7101 --dial 127.0.0.1:7102 --trust $T --no-discovery
 
+## Use it from an application
+
+Depend on `messaging-sdk` (ADR 0012). Entities are a standard type; you define only
+your tasks, with serde:
+
+    #[derive(Serialize, Deserialize)]
+    struct GoTo { lat: f64, lon: f64 }
+    impl Task for GoTo { const KIND: TaskKind = TaskKind::from_raw(7); }
+
+    // the drone
+    let drone = node.own("drone-1", Duration::from_secs(5))?.accepting::<GoTo>();
+    drone.publish(&Entity::new(Template::Asset, "Quadcopter").at(Location::new(35.68, 139.76))).await?;
+    let mut tasks = drone.tasks().await?;
+    while let Some(offer) = tasks.next().await {
+        let Some(Ok(goto)) = offer.spec::<GoTo>() else { offer.refuse("unknown").await?; continue };
+        offer.start("flying").await?.succeed("arrived").await?;
+    }
+
+    // anyone else
+    let task = node.request(&drone_id, Duration::from_secs(30), &GoTo { lat: 35.7, lon: 139.8 }).await?;
+    let ending = task.finished().await?;
+
+`cargo run -p messaging-sdk --example quickstart` runs both sides in one process.
+
 ## Setup
 
 Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
