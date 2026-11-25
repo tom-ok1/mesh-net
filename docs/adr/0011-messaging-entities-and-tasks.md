@@ -1,10 +1,10 @@
-# 0011: The c2 layer: entities and tasks
+# 0011: The messaging layer: entities and tasks
 
 Status: proposed. Depends on ADR 0010.
 
 ## Context
 
-ADR 0010 gives this repository a c2 layer between applications and the mesh
+ADR 0010 gives this repository a messaging layer between applications and the mesh
 layer. This ADR decides what is in it.
 
 The starting point is drone-mesh, which already runs the layer on this mesh
@@ -42,28 +42,28 @@ From the mesh layer (ADR 0005): the origin of a `publish` is verified at every h
 
 ### Crates
 
-All in `c2/`.
+All in `messaging/`.
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| c2-proto | Envelopes, their codec, the stores and the engine. Sans-IO: deliveries, local requests, the time and random task ids are inputs; publishes, sends and events are outputs | mesh-wire |
-| c2-sim | Deterministic: one c2-proto engine per node of a mesh-sim network | c2-proto, mesh-sim, and the mesh crates mesh-sim's API names |
-| c2-node | The composition: starts mesh-node, drives the engine on the embedder's tokio runtime. Its API is the interface applications program against | c2-proto, mesh-node |
+| messaging-proto | Envelopes, their codec, the stores and the engine. Sans-IO: deliveries, local requests, the time and random task ids are inputs; publishes, sends and events are outputs | mesh-wire |
+| messaging-sim | Deterministic: one messaging-proto engine per node of a mesh-sim network | messaging-proto, mesh-sim, and the mesh crates mesh-sim's API names |
+| messaging-node | The composition: starts mesh-node, drives the engine on the embedder's tokio runtime. Its API is the interface applications program against | messaging-proto, mesh-node |
 
-c2-proto follows the rules of mesh-proto: no tokio, no sockets, no OS
+messaging-proto follows the rules of mesh-proto: no tokio, no sockets, no OS
 randomness in its dependency tree, and no OS-facing std API (R-016).
 
 ### Envelope and body
 
-c2 reads the envelope and carries the body. It never decodes a body.
+Messaging reads the envelope and carries the body. It never decodes a body.
 
-| | Envelope (c2) | Body (application, opaque bytes) |
+| | Envelope (messaging) | Body (application, opaque bytes) |
 |---|---|---|
 | Entity | id, version, live flag, lifetime, accepted task kinds | everything else: position, health, description |
 | Task | id, author, owner, assignee, kind, remaining lifetime, state, version, cause | spec (the parameters, fixed at creation), detail (set with each status) |
 
 - An entity id is 1 to 64 bytes of UTF-8, chosen by the application.
-- A task kind is a `u16` chosen by applications, like a topic. c2 compares
+- A task kind is a `u16` chosen by applications, like a topic. Messaging compares
   kinds and never interprets them. An application maps its static types to a kind
   and a body in its own code.
 - A task id is 16 random bytes; the randomness is an input (R-004).
@@ -73,7 +73,7 @@ c2 reads the envelope and carries the body. It never decodes a body.
 - The owner of an entity is the node whose `publish` carries it. Receivers take the
   owner from the flood origin, which the mesh has verified. The envelope has no
   owner field to forge.
-- c2 on the owner assigns the version: one counter per node, across all
+- Messaging on the owner assigns the version: one counter per node, across all
   the entities it publishes, starting from the wall-clock time at process start as
   the flood seq does (ADR 0005). Applications never choose a version.
 - A receiver applies an entity when:
@@ -145,13 +145,13 @@ States, as in drone-mesh:
 
 No rule compares the clock of one node with the clock of another. Lifetimes are
 durations, and a version is a counter with one writer. The local time is an input
-to c2-proto (R-001).
+to messaging-proto (R-001).
 
 ### Wire format
 
 - Binary. The first byte is the format version, the second the message kind (entity
   or task); fields follow in a fixed order with explicit lengths. Golden byte
-  strings live in c2-proto's tests, and decoding rejects truncation, trailing
+  strings live in messaging-proto's tests, and decoding rejects truncation, trailing
   bytes, oversize and an unknown version, as mesh-wire does.
 - One message fits one payload (`MAX_PAYLOAD_LEN`).
 - Entities are published on topic 1 and task status on topic 2, the values
@@ -159,7 +159,7 @@ to c2-proto (R-001).
 
 ### Interface
 
-c2-node offers these operations as a Rust API. Names are settled with the
+messaging-node offers these operations as a Rust API. Names are settled with the
 implementation.
 
 | Operation | Result |
@@ -172,32 +172,32 @@ implementation.
 | Update a task's status (expected version, state, detail) | the new version, or `NotOwner`, `StaleVersion`, `Terminal`, `InvalidTransition` |
 | Mesh status | mesh-node's `Status`, unchanged |
 
-- c2-node is started like mesh-node: with QUIC, or with the embedder's raw
+- messaging-node is started like mesh-node: with QUIC, or with the embedder's raw
   links and beacon (ADR 0008, ADR 0009).
-- c2-node holds the mesh-node handle and reads every delivery. It does not
-  offer raw `send` and `publish` beside c2: a `send` has no topic, so two
+- messaging-node holds the mesh-node handle and reads every delivery. It does not
+  offer raw `send` and `publish` beside messaging: a `send` has no topic, so two
   readers cannot share it.
 - The HTTP and SSE form of this interface (drone-mesh docs/meshd-api.md) stays in
-  drone-mesh as an adapter over c2-node. Moving it here needs its own ADR.
+  drone-mesh as an adapter over messaging-node. Moving it here needs its own ADR.
 
 ### What stays in drone-mesh
 
 Its domain types (`Location`, `Health`, `TaskSpec`), encoded into bodies; the HTTP
 adapter; the node entity that shows neighbours, built from the mesh status; and
-the table of node names, which c2 no longer needs.
+the table of node names, which messaging no longer needs.
 
 ### Order of work
 
-1. c2-proto: envelopes, codec and golden vectors; the stores and their
+1. messaging-proto: envelopes, codec and golden vectors; the stores and their
    rules, with property tests; the engine.
-2. c2-sim and its scenarios.
-3. c2-node and a test that starts nodes in one process.
-4. drone-mesh replaces its `messaging` crate with c2-node and keeps its HTTP
+2. messaging-sim and its scenarios.
+3. messaging-node and a test that starts nodes in one process.
+4. drone-mesh replaces its `messaging` crate with messaging-node and keeps its HTTP
    interface.
 
 ### Done when
 
-- c2-sim, on a line, a ring and a 100-node mesh over 20 seeds:
+- messaging-sim, on a line, a ring and a 100-node mesh over 20 seeds:
   - a published entity is held by every node that had a path, with the same owner
     and version; after a partition heals, the next publish converges;
   - two nodes that publish the same id converge: every node holds the entity of the
@@ -211,17 +211,17 @@ the table of node names, which c2 no longer needs.
   - at every node, the versions seen for one task only rise and its state never
     moves backwards;
   - each node's clock is offset by a different amount, up to hours, in every run.
-- c2-proto: golden vectors; property tests feed duplicated and reordered
+- messaging-proto: golden vectors; property tests feed duplicated and reordered
   versions to both stores and never see an older one applied.
-- c2-node: a test that starts three nodes in one process, publishes an
+- messaging-node: a test that starts three nodes in one process, publishes an
   entity, creates a task through a relay and follows it to DONE_OK.
-- drone-mesh's tests and its relay simulation check pass on c2-node.
+- drone-mesh's tests and its relay simulation check pass on messaging-node.
 
 ## Consequences
 
 - The wire format is not the JSON drone-mesh sends today. All nodes of a mesh
   change together.
-- c2 cannot check a body. Two applications that disagree on an encoding,
+- Messaging cannot check a body. Two applications that disagree on an encoding,
   or on what a kind number means, fail in the application. Kind numbers are a
   registry kept outside this repository.
 - Entity ids are global and any trusted node can take one: by publishing after the
@@ -231,7 +231,7 @@ the table of node names, which c2 no longer needs.
 - An entity never heard gives `UnknownAssignee`. drone-mesh answers `NO_ROUTE`
   there today by guessing the node from its name.
 - A relay on the path can forge the creation of a task, since the `src` of a
-  `send` is not authenticated (ADR 0003). c2 holds no keys and trusts the
+  `send` is not authenticated (ADR 0003). Messaging holds no keys and trusts the
   delivery's `src`; the fix is the roadmap's end-to-end authenticity of Data, in
   the mesh layer. Status is not affected: it is published, and floods are signed.
 - An owner that restarts with its clock set back publishes versions below the ones
@@ -242,8 +242,8 @@ the table of node names, which c2 no longer needs.
 - Every entity publish is still a flood. The cost in ADR 0005 stands.
 - The engine fails a task it was never able to hand to an agent. An agent that
   takes a task and then stops leaves it open; as today.
-- There are two simulators. c2-sim depends on mesh-sim, never the reverse.
-- c2-node's API is consumed by another repository; changing it breaks that
+- There are two simulators. messaging-sim depends on mesh-sim, never the reverse.
+- messaging-node's API is consumed by another repository; changing it breaks that
   consumer. A second application has no HTTP interface until that moves here.
 
 ## Enforced by
@@ -251,15 +251,15 @@ the table of node names, which c2 no longer needs.
 To be written with the implementation:
 
 - R-017 (ADR 0010): no mesh crate can name an entity or a task.
-- harness/arch.toml entries for the three crates: c2-proto pure, like
-  mesh-proto (R-011); c2-sim without a runtime (R-013); c2-node the only
-  one that depends on mesh-node. R-016's file list gains c2-proto and
-  c2-sim.
-- R-001 and R-004: the time and task ids reach c2-proto as inputs.
-- Golden vectors and the store property tests in c2-proto.
-- The c2-sim scenarios of the done criterion, including the clock offsets,
+- harness/arch.toml entries for the three crates: messaging-proto pure, like
+  mesh-proto (R-011); messaging-sim without a runtime (R-013); messaging-node the only
+  one that depends on mesh-node. R-016's file list gains messaging-proto and
+  messaging-sim.
+- R-001 and R-004: the time and task ids reach messaging-proto as inputs.
+- Golden vectors and the store property tests in messaging-proto.
+- The messaging-sim scenarios of the done criterion, including the clock offsets,
   which keep "no rule compares clocks" true.
-- The c2-node test.
+- The messaging-node test.
 - Topic values 1 and 2 and the registry of task kinds are prose: the mesh assigns no
-  topic values (ADR 0005), so a mesh that mixes c2 nodes with other embedders
+  topic values (ADR 0005), so a mesh that mixes messaging nodes with other embedders
   must keep the others off those topics.

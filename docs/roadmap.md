@@ -28,11 +28,11 @@ only orders them. An item moves into an ADR when work on it starts.
   `start_with`.
 - ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
   TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
-- ADR 0010 (proposed): three layers, mesh, c2 and application, shown in the
-  directory layout (`mesh/`, `c2/`) and enforced by arch-check. Changes the
+- ADR 0010 (proposed): three layers, mesh, messaging and application, shown in the
+  directory layout (`mesh/`, `messaging/`) and enforced by arch-check. Changes the
   scope in AGENTS.md: payloads stay opaque to the mesh crates, not to the
   repository.
-- ADR 0011 (proposed): the c2 layer (command and control). Entities (shared state,
+- ADR 0011 (proposed): the messaging layer. Entities (shared state,
   written only by the node that publishes them) and tasks (commands with a
   forward-only state machine
   whose versions only the owner node writes) move here from drone-mesh as a sans-IO
@@ -41,9 +41,9 @@ only orders them. An item moves into an ADR when work on it starts.
 
 ## Future (not scheduled, each needs its own ADR)
 
-- **The c2 HTTP interface.** drone-mesh serves entities and tasks to local
+- **The messaging HTTP interface.** drone-mesh serves entities and tasks to local
   applications over HTTP and SSE (its docs/meshd-api.md), as an adapter over the
-  c2 layer (ADR 0011). Bring it here when a second application needs it.
+  messaging layer (ADR 0011). Bring it here when a second application needs it.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
   are already signed (ADR 0005). ADR 0011 relies on this for the author of a task.

@@ -1,4 +1,4 @@
-# 0010: Three layers: mesh, c2, application
+# 0010: Three layers: mesh, messaging, application
 
 Status: proposed
 
@@ -18,8 +18,8 @@ simulation, because the simulator lives here.
 The human owner's model has three layers: applications use the system, the platform
 is the interface they program against, and the network carries the bytes. From an
 application the two lower layers together are the platform, so each gets a name that
-says what it holds: mesh, and c2 (command and control: the shared picture and the
-commands).
+says what it holds: mesh, and messaging, the word ADR 0005 already uses for what a
+message means, with delivery below it.
 
 Today every crate sits flat in `crates/`, with the one binary in `bins/`. Nothing in
 the tree says which crates may know what an entity is. The only guard is a sentence
@@ -31,27 +31,27 @@ in AGENTS.md.
 
 | Layer | What it does | What it knows | Where it lives |
 |-------|--------------|---------------|----------------|
-| Application | Uses c2: flies a drone, draws a map | Its domain: what a drone is, what GoTo means | Other repositories (drone-mesh) |
-| c2 | The interface applications program against: shared state (entities) and commands (tasks) | That an entity has an owner and a version and that a task has a state. Not what is inside them | `c2/` (ADR 0011) |
+| Application | Uses messaging: flies a drone, draws a map | Its domain: what a drone is, what GoTo means | Other repositories (drone-mesh) |
+| Messaging | The interface applications program against: shared state (entities) and commands (tasks) | That an entity has an owner and a version and that a task has a state. Not what is inside them | `messaging/` (ADR 0011) |
 | Mesh | Links, identity, membership, dissemination: `send`, `publish`, deliveries (ADR 0005) | Nodes, links, routes. Payloads are opaque bytes | `mesh/` |
 
 1. Dependencies point downward only. A crate may depend on crates of its own layer
    and of the layers below it, never on a layer above.
-2. c2 reaches the mesh layer through its contract: mesh-node when running,
+2. Messaging reaches the mesh layer through its contract: mesh-node when running,
    mesh-sim when simulated, and the plain types of mesh-wire (`NodeId`). It does not
    depend on mesh-proto's state machines, mesh-runtime or any link crate. The
    per-crate lists in harness/arch.toml state this, as they do today.
 3. The mesh layer never interprets a payload. "Payloads are opaque bytes" and "no
    Entity/Task" stop being rules about the repository and become rules about
-   `mesh/`. Rule 1 enforces them: a mesh crate cannot name a c2 type.
-4. Domain types stay in the application. c2 carries them as opaque bytes
+   `mesh/`. Rule 1 enforces them: a mesh crate cannot name a messaging type.
+4. Domain types stay in the application. Messaging carries them as opaque bytes
    in its turn (ADR 0011), so no type of one application enters this repository.
 
 ### Directory layout
 
     mesh/        mesh-wire  mesh-identity  mesh-proto  mesh-link  mesh-link-tls
                  mesh-link-quinn  mesh-runtime  mesh-sim  mesh-node  meshd
-    c2/          the crates of ADR 0011
+    messaging/   the crates of ADR 0011
     apps/        not created until an application lives in this repository
     harness/  xtask/  docs/  scripts/        unchanged
 
@@ -60,8 +60,9 @@ in AGENTS.md.
 - meshd moves to `mesh/`. It is a console over mesh-node and knows nothing above
   the mesh layer.
 - mesh-sim stays a mesh crate: it models the network below mesh-proto. Simulating
-  c2 is a c2 crate that drives it (ADR 0011).
-- Package names do not change. The `mesh-` prefix names the mesh layer, as the directory does.
+  messaging is a messaging crate that drives it (ADR 0011).
+- Package names do not change. The `mesh-` prefix names the mesh layer, as the
+  directory does.
 - The layer of a crate is its directory. It is declared nowhere else, so the two
   cannot disagree.
 - xtask and harness/canary are tooling, outside the layers (R-014 as today).
@@ -70,7 +71,7 @@ in AGENTS.md.
 
 AGENTS.md's scope paragraph is rewritten to the table above. "Entity/Task APIs are
 out of scope; do not add them" becomes: mesh crates never interpret payloads;
-entities and tasks live in `c2/`; the types of a particular application are
+entities and tasks live in `messaging/`; the types of a particular application are
 out of scope for the whole repository.
 
 ### R-017
@@ -81,7 +82,7 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
   directory.
 - No crate depends on a crate of a higher layer. The check reads layers from manifest
   paths and follows normal, build and dev dependencies, so a mesh-layer test cannot use
-  c2 either.
+  messaging either.
 
 ### Order of work
 
@@ -90,10 +91,10 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
    harness/expect-baseline.toml, .github/CODEOWNERS, docs/architecture.md, AGENTS.md
    and docs/rules.md. No source file changes. `cargo xtask ci` passes.
 2. Add R-017 to arch-check with unit tests: a crate outside the layer directories is
-   rejected, and so is a mesh crate that depends on a c2 crate.
+   rejected, and so is a mesh crate that depends on a messaging crate.
 3. drone-mesh changes its path to mesh-node from `crates/` to `mesh/` and pins
    the new revision.
-4. ADR 0011 fills `c2/`.
+4. ADR 0011 fills `messaging/`.
 
 ## Consequences
 
@@ -101,13 +102,13 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
   worktrees still open on the old layout conflict.
 - An embedder that names a crate by path changes one line. Package names and APIs
   are untouched, so no embedder code changes.
-- The move stands without ADR 0011. If that ADR is rejected, `c2/` simply does
+- The move stands without ADR 0011. If that ADR is rejected, `messaging/` simply does
   not exist and the mesh crates are grouped under one name.
 - A directory shows the layer of a crate but not the order inside the layer.
   harness/arch.toml still decides that, crate by crate.
 - Applications live in other repositories, where arch-check does not run. Rule 4
-  holds here because c2's interface takes bytes; nothing stops an
-  application from copying c2 logic into itself.
+  holds here because messaging's interface takes bytes; nothing stops an
+  application from copying messaging logic into itself.
 - The repository is named mesh-net and now holds more than the mesh layer. Renaming it
   is not part of this decision.
 
@@ -115,6 +116,6 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
 
 - R-017 (new, `xtask arch-check`): layer directories and downward dependencies.
 - R-014: every crate still declares its allowed dependencies, which is how rule 2 is
-  stated per c2 crate.
-- R-016 and R-020: their file globs cover `mesh/` and `c2/`.
-- Rule 4 has no enforcer beyond the shape of c2's interface. Accepted.
+  stated per messaging crate.
+- R-016 and R-020: their file globs cover `mesh/` and `messaging/`.
+- Rule 4 has no enforcer beyond the shape of messaging's interface. Accepted.
