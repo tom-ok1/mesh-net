@@ -304,12 +304,26 @@ impl Watch {
         }
     }
 
+    /// The next change, or [`Behind`] as soon as this reader is found to have fallen
+    /// behind, so that it can read the node's state again instead of waiting for a
+    /// change that was skipped. `None` once the node has stopped.
+    pub async fn next_or_behind(&mut self) -> Option<Result<Event, Behind>> {
+        Some(match self.next_or_lag().await? {
+            Heard::Event(event) => Ok(event),
+            Heard::Lagged => Err(Behind),
+        })
+    }
+
     /// How many events were skipped because this reader fell behind.
     #[must_use]
     pub fn skipped(&self) -> u64 {
         self.skipped
     }
 }
+
+/// A [`Watch`] skipped changes because its reader fell behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Behind;
 
 enum Heard {
     Event(Event),

@@ -375,3 +375,66 @@ async fn an_entity_of_another_kind_is_not_a_standard_entity() -> TestResult {
     tokio::time::timeout(DEADLINE, out).await???;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn finished_returns_after_its_reader_fell_behind() -> TestResult {
+    let out = messaging_sdk::run(config([75; 32], &[])?, async |node| {
+        let owned = node.own("one", LIFETIME)?.accepting::<Land>();
+        owned.publish(&Entity::default()).await?;
+        let mut inbox = owned.tasks().await?;
+        let task = node.request(owned.id(), LIFETIME, &Land).await?;
+        let mut finished = std::pin::pin!(task.finished());
+        let early = tokio::time::timeout(PROBE, &mut finished).await;
+        assert!(early.is_err(), "still pending, so finished() waits");
+
+        let offer = inbox.next().await.ok_or("closed")?;
+        offer.start("").await?.succeed("down").await?;
+        for _ in 0..1_100 {
+            owned.publish(&Entity::default()).await?;
+        }
+        let late = tokio::time::timeout(Duration::from_secs(5), &mut finished).await;
+        assert!(
+            matches!(late, Ok(Ok(Finished::Ok { .. }))),
+            "the task is DONE at the node, but finished() gave {late:?}"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    tokio::time::timeout(DEADLINE, out).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changed_reports_each_detail_once_and_in_order() -> TestResult {
+    let out = messaging_sdk::run(config([76; 32], &[])?, async |node| {
+        let owned = node.own("one", LIFETIME)?.accepting::<Land>();
+        owned.publish(&Entity::default()).await?;
+        let mut inbox = owned.tasks().await?;
+        let mut task = node.request(owned.id(), LIFETIME, &Land).await?;
+        let running = inbox.next().await.ok_or("closed")?.start("a").await?;
+        running.progress("b").await?;
+        running.progress("c").await?;
+
+        let mut seen = Vec::new();
+        while let Ok(view) = tokio::time::timeout(PROBE, task.changed()).await {
+            seen.push(String::from_utf8(view?.detail.clone())?);
+        }
+        assert_eq!(seen, ["a", "b", "c"]);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    tokio::time::timeout(DEADLINE, out).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_entity_that_no_node_could_read_is_refused_at_publish() -> TestResult {
+    let out = messaging_sdk::run(config([77; 32], &[])?, async |node| {
+        let owned = node.own("one", LIFETIME)?;
+        let entity = Entity::default().at(Location::new(f64::NAN, 139.0));
+        let published = owned.publish(&entity).await;
+        assert!(matches!(published, Err(Error::Body(_))), "{published:?}");
+        assert!(node.entities().await?.is_empty());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    tokio::time::timeout(DEADLINE, out).await???;
+    Ok(())
+}

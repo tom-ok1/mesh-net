@@ -410,7 +410,7 @@ impl Owned {
     /// # Errors
     ///
     /// [`Error::Node`] with `OwnedElsewhere` if another node holds the id, or
-    /// `TooLarge`.
+    /// `TooLarge`; [`Error::Body`] if `entity` holds a number that is not finite.
     pub async fn publish(&self, entity: &Entity) -> Result<Seen<Entity>, Error> {
         self.put(entity, true).await
     }
@@ -425,6 +425,7 @@ impl Owned {
     }
 
     async fn put(&self, entity: &Entity, live: bool) -> Result<Seen<Entity>, Error> {
+        let body = entity.to_body()?;
         let record = self
             .messaging
             .publish_raw(NewEntity {
@@ -433,7 +434,7 @@ impl Owned {
                 lifetime_ms: self.lifetime_ms,
                 accepts: self.accepts.clone(),
                 live,
-                body: entity.to_body(),
+                body,
             })
             .await?;
         Ok(Seen {
@@ -650,35 +651,31 @@ impl Requested {
     }
 
     /// Waits for the next change of the task and returns it: a new state, a new
-    /// detail, or that it is lost.
+    /// detail, or that it is lost. Changes come in the order the node saw them. A
+    /// caller that fell behind the node is given the task as it is now instead of
+    /// the changes it missed.
     ///
     /// # Errors
     ///
     /// [`Error::Forgotten`] if the node no longer holds the task, [`Error::Node`] if
     /// the node has stopped.
     pub async fn changed(&mut self) -> Result<&TaskView, Error> {
-        let held = self.messaging.tasks().await?;
-        let now = held
-            .into_iter()
-            .find(|task| task.id == self.view.id)
-            .ok_or(Error::Forgotten)?;
-        if now != self.view {
-            self.view = now;
-            return Ok(&self.view);
-        }
         loop {
-            let event = self.watch.next().await;
-            let stopped = Error::Node(messaging_node::Error::Stopped);
-            match event.ok_or(stopped)? {
-                Event::TaskChanged(view) | Event::TaskLost(view)
-                    if view.id == self.view.id
-                        && view.state >= self.view.state
-                        && view != self.view =>
-                {
-                    self.view = view;
-                    return Ok(&self.view);
+            let heard = self.watch.next_or_behind().await;
+            let now = match heard.ok_or(Error::Node(NodeError::Stopped))? {
+                Ok(Event::TaskChanged(view) | Event::TaskLost(view)) => view,
+                Ok(_) => continue,
+                Err(_) => {
+                    let (held, watch) = self.messaging.watch_tasks().await?;
+                    self.watch = watch;
+                    held.into_iter()
+                        .find(|task| task.id == self.view.id)
+                        .ok_or(Error::Forgotten)?
                 }
-                _ => {}
+            };
+            if now.id == self.view.id && now != self.view {
+                self.view = now;
+                return Ok(&self.view);
             }
         }
     }

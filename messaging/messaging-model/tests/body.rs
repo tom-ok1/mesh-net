@@ -72,14 +72,14 @@ const GOLDEN: &str = concat!(
 #[test]
 fn a_full_entity_encodes_to_the_golden_bytes_and_back() -> TestResult {
     let drone = drone()?;
-    assert_eq!(String::from_utf8(drone.to_body())?, GOLDEN);
+    assert_eq!(String::from_utf8(drone.to_body()?)?, GOLDEN);
     assert_eq!(Entity::from_body(GOLDEN.as_bytes())?, drone);
     Ok(())
 }
 
 #[test]
 fn an_empty_entity_is_an_empty_object() -> TestResult {
-    assert_eq!(Entity::default().to_body(), b"{}");
+    assert_eq!(Entity::default().to_body()?, b"{}");
     assert_eq!(Entity::from_body(b"{}")?, Entity::default());
     Ok(())
 }
@@ -88,7 +88,7 @@ fn an_empty_entity_is_an_empty_object() -> TestResult {
 fn the_typed_entry_of_messaging_proto_uses_the_same_bytes() -> TestResult {
     let drone = drone()?;
     assert_eq!(Entity::KIND, ENTITY_KIND);
-    assert_eq!(drone.encode(), drone.to_body());
+    assert_eq!(drone.encode(), drone.to_body()?);
     assert_eq!(Entity::decode(GOLDEN.as_bytes())?, drone);
     Ok(())
 }
@@ -173,4 +173,49 @@ fn a_task_spec_round_trips_and_rejects_another_shape() -> TestResult {
     assert_eq!(Land::from_spec(b"null")?, Land);
     assert!(GoTo::from_spec(b"null").is_err());
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Wind {
+    speed_mps: f32,
+}
+
+impl Component for Wind {
+    const NAME: &'static str = "wind";
+}
+
+#[test]
+fn a_number_that_is_not_finite_does_not_encode() {
+    let bad = [
+        Entity::default().at(Location::new(f64::NAN, 1.0)),
+        Entity::default().at(Location::new(1.0, f64::INFINITY)),
+        Entity::default().at(Location::new(1.0, 2.0).altitude_msl_m(f32::INFINITY)),
+        Entity::default().at(Location::new(1.0, 2.0).altitude_rel_m(f32::NAN)),
+        Entity::default().at(Location::new(1.0, 2.0).heading_deg(f32::NAN)),
+        Entity::default().at(Location::new(1.0, 2.0).ground_speed_mps(f32::NEG_INFINITY)),
+        Entity::default().health(Health::ok().battery_pct(f32::NAN)),
+    ];
+    for entity in bad {
+        assert!(entity.to_body().is_err(), "{entity:?} encoded");
+    }
+}
+
+#[test]
+fn a_number_that_is_not_finite_does_not_decode() {
+    for bad in [
+        &br#"{"location":{"lat":0,"lon":0,"alt_msl_m":1e39}}"#[..],
+        br#"{"location":{"lat":0,"lon":0,"heading_deg":-1e39}}"#,
+        br#"{"health":{"status":"ok","battery_pct":1e39}}"#,
+    ] {
+        let read = Entity::from_body(bad);
+        assert!(read.is_err(), "decoded {read:?}");
+    }
+}
+
+#[test]
+fn a_component_that_would_not_read_back_is_not_set() {
+    let set = Entity::default().with(&Wind {
+        speed_mps: f32::NAN,
+    });
+    assert!(set.is_err(), "{set:?}");
 }

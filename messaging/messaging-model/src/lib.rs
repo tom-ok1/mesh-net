@@ -28,7 +28,7 @@
 //!     .at(Location::new(35.68, 139.76).altitude_msl_m(40.0))
 //!     .health(Health::ok().battery_pct(80.0))
 //!     .with(&Flight { armed: true })?;
-//! let read = Entity::from_body(&drone.to_body())?;
+//! let read = Entity::from_body(&drone.to_body()?)?;
 //! assert_eq!(read, drone);
 //! assert_eq!(read.component::<Flight>()?, Some(Flight { armed: true }));
 //!
@@ -106,7 +106,8 @@ impl Entity {
     ///
     /// # Errors
     ///
-    /// [`BodyError`] if `C` does not serialize as JSON.
+    /// [`BodyError`] if `C` does not serialize as JSON, or would not read back, as
+    /// with a number that is not finite.
     pub fn with<C: Component>(mut self, component: &C) -> Result<Self, BodyError> {
         self.set(component)?;
         Ok(self)
@@ -116,9 +117,11 @@ impl Entity {
     ///
     /// # Errors
     ///
-    /// [`BodyError`] if `C` does not serialize as JSON.
+    /// [`BodyError`] if `C` does not serialize as JSON, or would not read back, as
+    /// with a number that is not finite.
     pub fn set<C: Component>(&mut self, component: &C) -> Result<(), BodyError> {
         let value = serde_json::to_value(component).map_err(|e| unwritable(C::NAME, &e))?;
+        C::deserialize(&value).map_err(|e| unwritable(C::NAME, &e))?;
         self.components.insert(C::NAME.to_owned(), value);
         Ok(())
     }
@@ -141,18 +144,45 @@ impl Entity {
     }
 
     /// Encodes the body.
-    #[must_use]
-    pub fn to_body(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// [`BodyError`] if a number in the location or the health is not finite: JSON
+    /// has no such number, and no node could read the body.
+    pub fn to_body(&self) -> Result<Vec<u8>, BodyError> {
+        self.finite()?;
+        serde_json::to_vec(self).map_err(|e| unwritable("entity", &e))
     }
 
     /// Decodes a body of [`ENTITY_KIND`].
     ///
     /// # Errors
     ///
-    /// [`BodyError`] if the bytes are not a standard entity.
+    /// [`BodyError`] if the bytes are not a standard entity, or hold a number too
+    /// large for its field.
     pub fn from_body(body: &[u8]) -> Result<Self, BodyError> {
-        serde_json::from_slice(body).map_err(|e| unreadable("entity", &e))
+        let entity: Self = serde_json::from_slice(body).map_err(|e| unreadable("entity", &e))?;
+        entity.finite()?;
+        Ok(entity)
+    }
+
+    fn finite(&self) -> Result<(), BodyError> {
+        let location = self.location.as_ref();
+        let wide = [location.map(|l| l.lat), location.map(|l| l.lon)];
+        let narrow = [
+            location.and_then(|l| l.alt_msl_m),
+            location.and_then(|l| l.alt_rel_m),
+            location.and_then(|l| l.heading_deg),
+            location.and_then(|l| l.ground_speed_mps),
+            self.health.as_ref().and_then(|h| h.battery_pct),
+        ];
+        let finite = wide.into_iter().flatten().all(f64::is_finite)
+            && narrow.into_iter().flatten().all(f32::is_finite);
+        if finite {
+            Ok(())
+        } else {
+            Err(BodyError::new("a number of the entity is not finite"))
+        }
     }
 }
 
@@ -160,7 +190,7 @@ impl EntityType for Entity {
     const KIND: EntityKind = ENTITY_KIND;
 
     fn encode(&self) -> Vec<u8> {
-        self.to_body()
+        self.to_body().unwrap_or_default()
     }
 
     fn decode(body: &[u8]) -> Result<Self, BodyError> {
@@ -169,7 +199,7 @@ impl EntityType for Entity {
 }
 
 fn unreadable(what: &str, error: &serde_json::Error) -> BodyError {
-    BodyError::new(format!("not a {what}: {error}"))
+    BodyError::new(format!("{what} does not decode: {error}"))
 }
 
 fn unwritable(what: &str, error: &serde_json::Error) -> BodyError {

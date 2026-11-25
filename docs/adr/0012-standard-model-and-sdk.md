@@ -88,6 +88,10 @@ Bodies and specs are JSON.
   value added later reads as `Unknown`. So the model can grow without every node
   changing together, which a positional binary format would not allow.
 - The bytes are fixed by golden strings in messaging-model's tests.
+- JSON has no NaN and no infinity. An entity whose location or health holds one
+  does not encode, so the publish fails at the owner instead of flooding a body no
+  node can read; a body with a number too large for its field does not decode. A
+  component is refused when it would not read back.
 - A change old nodes cannot read takes a new kind number (ADR 0011).
 
 ### Interface
@@ -109,6 +113,9 @@ Bodies and specs are JSON.
     task.finished().await?                          Ok, Failed (cause), Lost
 
 - Lifetimes are `Duration`s.
+- `changed` follows the node's task events and nothing else, so details come once
+  and in the node's order. A caller that fell behind is told so by the watch,
+  subscribes again and continues from the task as the node holds it then.
 - An inbox hands out only the tasks of its own entity, so a node that owns two
   entities runs two agents.
 - `run` drives the node for as long as the application's future runs. `start`
@@ -142,6 +149,9 @@ Bodies and specs are JSON.
 - `task.finished()` returns at the first Lost. A Status that arrives after that is
   still applied by the engine (ADR 0011) and is seen only by a `changed()` on a
   handle the application kept.
+- An optional number inside an application's component that is not finite is
+  written as null and reads back as absent. Only the standard parts are checked
+  field by field.
 - Bodies that fail to decode are counted when read with `entities`, not when they
   pass a watch.
 - serde reads a struct from a JSON array as well as from an object, so one value
@@ -159,12 +169,14 @@ Bodies and specs are JSON.
 - R-016: its file list gains messaging-model.
 - R-001, R-002, R-003 (clippy): the SDK cannot read a clock, sleep or spawn.
 - messaging-model `tests/body.rs`: golden bytes, a body from a later version,
-  components by name, task specs.
+  components by name, task specs, numbers that are not finite.
 - messaging-sdk `tests/sdk.rs`: three nodes on a line; a typed task for a standard
   entity is followed through a relay to DONE, a kind the entity does not accept and
   an unknown entity are refused, a refusal and a failure reach the requester, a
   watcher sees updates and the deletion, each inbox gets its own entity's tasks,
-  and an entity of another kind is not read as a standard one.
+  and an entity of another kind is not read as a standard one; `finished` returns
+  for a reader that fell behind by more than the event queue, `changed` reports
+  each detail once and in order, and an entity with a NaN is refused at publish.
 - `cargo run -p messaging-sdk --example quickstart`.
 - That a new part belongs in the model rather than in an application's component
   is prose. Accepted.
