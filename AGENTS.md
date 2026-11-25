@@ -4,7 +4,7 @@ P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers (docs/adr
 
 | Layer | What it does | Where |
 |-------|--------------|-------|
-| Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011) | `coordination/` |
+| Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011, docs/adr/0012) | `coordination/` |
 | Mesh | Links, identity, membership, dissemination: `send`, `publish` | `mesh/` |
 
 Mesh crates never interpret payloads. Entities and tasks live in `coordination/`.
@@ -25,15 +25,15 @@ Done means `cargo xtask check` passes **and** you have evidence the behaviour wo
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
+    mesh-types ← mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
                                                         mesh-link ← mesh-link-quinn ← mesh-node
-    mesh-wire ← coordination-proto (sans-IO) ← coordination-sim (+ mesh-sim)
-                                          ← coordination-node (+ mesh-node)
+    mesh-types ← coordination-proto (sans-IO) ← coordination-sim (+ mesh-sim)
+                                           ← coordination-node (+ mesh-node)
 
 - mesh-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - mesh-runtime is generic over the mesh-link contract. Only mesh-node (embedded by meshd) picks a concrete link.
 - Dependencies point downward only. Coordination reaches the mesh only through mesh-node,
-  mesh-sim and mesh-wire (R-017).
+  mesh-sim and mesh-types (R-017).
 
 ## Rules
 

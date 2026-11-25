@@ -1,8 +1,8 @@
 # Architecture
 
 Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
-contract in docs/adr/0002, the layers in docs/adr/0010 and the coordination layer in
-docs/adr/0011. Crate names and boundaries are enforced by `harness/arch.toml`.
+contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer in
+docs/adr/0011 and the mesh contract and the layer's name in docs/adr/0012. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -14,13 +14,14 @@ docs/adr/0011. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 The layer of a crate is the directory it lives in. Dependencies point downward only,
 and a coordination crate reaches the mesh only through the contract crates mesh-node,
-mesh-sim and mesh-wire, dev dependencies included (R-017, `cargo xtask arch-check`).
+mesh-sim and mesh-types, dev dependencies included (R-017, `cargo xtask arch-check`).
 
 ## Mesh crates (`mesh/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| mesh-wire | Frame encoding/decoding. Pure. | — |
+| mesh-types | The plain values of the mesh contract: `NodeId`, `Topic`, `MAX_PAYLOAD_LEN`, `Source`. Pure, no encoding (ADR 0012) | — |
+| mesh-wire | Frame encoding/decoding. Pure. | mesh-types |
 | mesh-identity | Node keys, signed peer assertions. Pure. | mesh-wire |
 | mesh-proto | Protocol state machines. Sans-IO. | mesh-wire, mesh-identity |
 | mesh-link | Link contract (traits/types) every transport implements | — |
@@ -32,24 +33,24 @@ mesh-sim and mesh-wire, dev dependencies included (R-017, `cargo xtask arch-chec
 | meshd | Command-line wrapper over mesh-node | mesh-node |
 
 ```
-mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← meshd
-                                 ↑            ↑           ↑
-                              mesh-sim    mesh-link ← mesh-link-tls ← mesh-link-quinn
+mesh-types ← mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← meshd
+                                              ↑            ↑           ↑
+                                           mesh-sim    mesh-link ← mesh-link-tls ← mesh-link-quinn
 ```
 
 ## Coordination crates (`coordination/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-wire |
-| coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-wire |
-| coordination-node | The composition: starts mesh-node and drives the engine; its `Coordination` handle is the interface applications program against | coordination-proto, mesh-node |
+| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-types |
+| coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-types |
+| coordination-node | The composition: takes a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against | coordination-proto, mesh-node |
 
 ```
-mesh-wire ← coordination-proto ← coordination-sim
-                            ← coordination-node
-mesh-sim  ← coordination-sim
-mesh-node ← coordination-node
+mesh-types ← coordination-proto ← coordination-sim
+                                ← coordination-node
+mesh-sim   ← coordination-sim
+mesh-node  ← coordination-node
 ```
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as mesh-runtime
@@ -58,8 +59,12 @@ does in its own; no other coordination file does (R-001, R-002).
 ## The mesh contract
 
 Applications program against mesh-node's re-exported contract (`MeshHandle`,
-`Deliveries`, `Delivery`, `Addressed`, `Topic`, `Status`): `send` to one node and
+`Deliveries`, `Delivery`, `Source`, `Topic`, `Status`): `send` to one node and
 `publish` to every node (docs/adr/0005). They embed mesh-node in their own process.
+A delivery's `Source` says how it arrived and how far its node can be trusted: a
+send names the sender it claims, a publish its verified origin and topic
+(docs/adr/0012). The same values, without any frame, are mesh-types, which is all a
+crate above the mesh may name besides mesh-node and mesh-sim.
 
 ## <a id="sans-io"></a>Sans-IO
 

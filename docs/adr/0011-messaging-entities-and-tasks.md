@@ -1,6 +1,8 @@
 # 0011: The messaging layer: entities and tasks
 
-Status: proposed. Depends on ADR 0010.
+Status: accepted. Depends on ADR 0010. Amended by ADR 0012: the crates are
+coordination-proto, coordination-sim and coordination-node, the node starts on a mesh
+node the caller started, and several interface names changed.
 
 ## Context
 

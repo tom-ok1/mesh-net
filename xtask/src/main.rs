@@ -63,7 +63,8 @@ fn main() -> ExitCode {
 /// under one of them, and its layer is that directory.
 pub(crate) const LAYERS: [&str; 2] = ["mesh", "coordination"];
 
-/// The mesh crates a crate of a higher layer may depend on directly (docs/adr/0010).
+/// The mesh crates a crate of a higher layer may depend on directly (docs/adr/0010,
+/// docs/adr/0012).
 pub(crate) const CONTRACT_CRATES: [&str; 3] = ["mesh-node", "mesh-sim", "mesh-types"];
 
 /// Workspace members that belong to no layer.

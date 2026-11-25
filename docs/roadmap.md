@@ -28,16 +28,20 @@ only orders them. An item moves into an ADR when work on it starts.
   `start_with`.
 - ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
   TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
-- ADR 0010 (proposed): three layers, mesh, coordination and application, shown in the
+- ADR 0010 (accepted): three layers, mesh, coordination and application, shown in the
   directory layout (`mesh/`, `coordination/`) and enforced by arch-check. Changes the
   scope in AGENTS.md: payloads stay opaque to the mesh crates, not to the
   repository.
-- ADR 0011 (proposed): the coordination layer. Entities (shared state,
+- ADR 0011 (accepted): the coordination layer. Entities (shared state,
   written only by the node that publishes them) and tasks (commands with a
   forward-only state machine
   that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
+- ADR 0012 (accepted): the upper layer is named coordination, not messaging. The
+  mesh contract narrows to mesh-types (no frames above the mesh), a delivery's
+  `Source` says whether its node is claimed or verified, and coordination-node starts
+  on a mesh node the caller started.
 
 ## Future (not scheduled, each needs its own ADR)
 
