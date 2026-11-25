@@ -39,11 +39,14 @@ in AGENTS.md.
    and of the layers below it, never on a layer above.
 2. Messaging reaches the mesh layer through its contract: mesh-node when running,
    mesh-sim when simulated, and the plain types of mesh-wire (`NodeId`). It does not
-   depend on mesh-proto's state machines, mesh-runtime or any link crate. The
-   per-crate lists in harness/arch.toml state this, as they do today.
+   depend on mesh-proto's state machines, mesh-runtime or any link crate; the two
+   contract crates re-export what their APIs name. The per-crate lists in
+   harness/arch.toml state this for normal and build dependencies, as they do
+   today; they do not see dev dependencies, so R-017 checks those as well.
 3. The mesh layer never interprets a payload. "Payloads are opaque bytes" and "no
    Entity/Task" stop being rules about the repository and become rules about
-   `mesh/`. Rule 1 enforces them: a mesh crate cannot name a messaging type.
+   `mesh/`. Rule 1 enforces the second: a mesh crate cannot name a messaging type.
+   That a mesh crate does not parse payload bytes on its own stays with review.
 4. Domain types stay in the application. Messaging carries them as opaque bytes
    in its turn (ADR 0011), so no type of one application enters this repository.
 
@@ -64,15 +67,16 @@ in AGENTS.md.
 - Package names do not change. The `mesh-` prefix names the mesh layer, as the
   directory does.
 - The layer of a crate is its directory. It is declared nowhere else, so the two
-  cannot disagree.
+  cannot disagree. What xtask holds as constants is the order of the layers, the
+  names of the contract crates and the names of the tooling crates.
 - xtask and harness/canary are tooling, outside the layers (R-014 as today).
 
 ### Scope
 
 AGENTS.md's scope paragraph is rewritten to the table above. "Entity/Task APIs are
-out of scope; do not add them" becomes: mesh crates never interpret payloads;
-entities and tasks live in `messaging/`; the types of a particular application are
-out of scope for the whole repository.
+out of scope; do not add them" becomes: mesh crates never interpret payloads; the
+types of a particular application are out of scope for the whole repository. That
+entities and tasks live in `messaging/` is added by ADR 0011, with the directory.
 
 ### R-017
 
@@ -83,15 +87,23 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
 - No crate depends on a crate of a higher layer. The check reads layers from manifest
   paths and follows normal, build and dev dependencies, so a mesh-layer test cannot use
   messaging either.
+- A crate above the mesh layer depends directly on no mesh crate other than the
+  contract crates of rule 2 (mesh-node, mesh-sim, mesh-wire), dev dependencies
+  included.
 
 ### Order of work
 
 1. Move the crates with `git mv`. Update the workspace members and paths in
    Cargo.toml, the `files:` globs of the ast-grep rules (R-016, R-020),
    harness/expect-baseline.toml, .github/CODEOWNERS, docs/architecture.md, AGENTS.md
-   and docs/rules.md. No source file changes. `cargo xtask ci` passes.
+   and docs/rules.md. No source file changes. `cargo xtask ci` passes. Worktrees
+   still on the old layout (adr-0005-flood, adr-0008-start-with,
+   adr-0009-secured-links) are closed first. Paths written in earlier ADRs (ADR 0003
+   names `crates/mesh-sim/tests/scenarios.rs`) stay as they are: an ADR records the
+   tree of its day.
 2. Add R-017 to arch-check with unit tests: a crate outside the layer directories is
-   rejected, and so is a mesh crate that depends on a messaging crate.
+   rejected, and so are a mesh crate that depends on a messaging crate and a
+   messaging crate whose dev dependency is mesh-proto.
 3. drone-mesh changes its path to mesh-node from `crates/` to `mesh/` and pins
    the new revision.
 4. ADR 0011 fills `messaging/`.
@@ -114,8 +126,9 @@ A new rule in docs/rules.md, enforced by `cargo xtask arch-check`:
 
 ## Enforced by
 
-- R-017 (new, `xtask arch-check`): layer directories and downward dependencies.
+- R-017 (new, `xtask arch-check`): layer directories, downward dependencies, and
+  the contract crates of rule 2 across dev dependencies.
 - R-014: every crate still declares its allowed dependencies, which is how rule 2 is
-  stated per messaging crate.
+  stated per messaging crate for normal and build dependencies.
 - R-016 and R-020: their file globs cover `mesh/` and `messaging/`.
 - Rule 4 has no enforcer beyond the shape of messaging's interface. Accepted.

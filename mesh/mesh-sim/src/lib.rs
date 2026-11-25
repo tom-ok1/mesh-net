@@ -53,11 +53,10 @@ mod rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_proto::{
-    Addressed, Config, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, LinkKind, Node, Output,
-    SegmentId, SendError, Time,
-};
+pub use mesh_identity::NodeKey;
+use mesh_identity::TrustedKeys;
+pub use mesh_proto::{Addressed, Config, DiscoveryConfig, LinkId, SendError, Time};
+use mesh_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use mesh_wire::{AddrList, Frame, NodeId, Payload, Topic};
 
 use crate::rng::SplitMix64;
@@ -155,6 +154,21 @@ struct InFlight {
     droppable: bool,
 }
 
+/// A payload delivered to a node, returned by [`Sim::next_delivery`] at the instant
+/// it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Arrival {
+    /// The index of the node it was delivered to.
+    pub node: usize,
+    /// The origin: verified for a publish, claimed for a send (docs/adr/0003).
+    pub src: NodeId,
+    /// Whether it was sent to the node or published on a topic.
+    pub to: Addressed,
+    /// The application bytes.
+    pub payload: Vec<u8>,
+}
+
 /// A simulated mesh of [`Node`]s, addressed by index `0..n`.
 #[derive(Debug)]
 pub struct Sim {
@@ -187,6 +201,8 @@ pub struct Sim {
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
     rng: SplitMix64,
+    arrivals: VecDeque<Arrival>,
+    collecting: bool,
 }
 
 impl Sim {
@@ -249,6 +265,8 @@ impl Sim {
             timers,
             timer_of,
             rng,
+            arrivals: VecDeque::new(),
+            collecting: false,
         })
     }
 
@@ -814,6 +832,21 @@ impl Sim {
     ///
     /// Fails only if the configuration became invalid, which cannot happen after `new`.
     pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.restart_with_clock(i, wall_clock_ms(self.now))
+    }
+
+    /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
+    /// clock: a value below the previous run's models a clock set back, whose floods
+    /// receivers ignore until they forget the old ones (docs/adr/0005).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after `new`.
+    pub fn restart_with_clock(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(seed) = self.seeds.get(i).copied() else {
             return Ok(());
         };
@@ -821,7 +854,7 @@ impl Sim {
             NodeKey::from_seed(seed),
             self.trusted.clone(),
             self.config,
-            wall_clock_ms(self.now),
+            started_ms,
             self.now,
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
@@ -903,6 +936,55 @@ impl Sim {
     /// transmissions than two per link ever created per publish is a flooding storm.
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
+        self.advance(target, ms)?;
+        self.now = target;
+        Ok(())
+    }
+
+    /// Advances simulated time to the next payload delivered to any node and returns
+    /// it, or to `until` if none is delivered first, processing every frame arrival
+    /// and timer on the way. [`Sim::now`] is then the instant of the delivery. A
+    /// driver that runs one state machine per node above the mesh calls this with
+    /// its earliest timer as `until`, so each delivery reaches it at the instant it
+    /// arrives. Deliveries made during [`Sim::run_for`] are only logged in
+    /// [`Sim::delivered`] and [`Sim::flooded`], never returned here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::run_for`].
+    ///
+    /// ```
+    /// use mesh_sim::{Addressed, Config, Sim};
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// sim.connect(0, 1);
+    /// sim.run_for(5_000)?;
+    /// sim.send(0, 1, b"hi")?;
+    /// let until = sim.now().plus_millis(1_000);
+    /// let arrival = sim.next_delivery(until)?.unwrap();
+    /// assert_eq!((arrival.node, arrival.to, arrival.payload), (1, Addressed::Node, b"hi".to_vec()));
+    /// assert!(sim.now() < until);
+    /// assert_eq!(sim.next_delivery(until)?, None);
+    /// assert_eq!(sim.now(), until);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn next_delivery(&mut self, until: Time) -> Result<Option<Arrival>, Violation> {
+        if let Some(arrival) = self.arrivals.pop_front() {
+            return Ok(Some(arrival));
+        }
+        self.collecting = true;
+        let ms = until.as_millis().saturating_sub(self.now.as_millis());
+        let advanced = self.advance(until, ms);
+        self.collecting = false;
+        advanced?;
+        if let Some(arrival) = self.arrivals.pop_front() {
+            return Ok(Some(arrival));
+        }
+        self.now = self.now.max(until);
+        Ok(None)
+    }
+
+    fn advance(&mut self, target: Time, ms: u64) -> Result<(), Violation> {
         let mut at_instant = 0u64;
         let budget = u64::try_from(self.nodes.len())
             .unwrap_or(u64::MAX)
@@ -970,8 +1052,10 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
+            if self.collecting && !self.arrivals.is_empty() {
+                break;
+            }
         }
-        self.now = target;
         Ok(())
     }
 
@@ -1201,13 +1285,17 @@ impl Sim {
                     to: Addressed::Topic(topic),
                     payload,
                 } => {
+                    let payload = payload.into_bytes();
+                    self.collect(i, src, Addressed::Topic(topic), &payload);
                     if let Some(log) = self.flooded.get_mut(i) {
-                        log.push((src, topic, payload.into_bytes()));
+                        log.push((src, topic, payload));
                     }
                 }
                 Output::Deliver { src, payload, .. } => {
+                    let payload = payload.into_bytes();
+                    self.collect(i, src, Addressed::Node, &payload);
                     if let Some(log) = self.delivered.get_mut(i) {
-                        log.push((src, payload.into_bytes()));
+                        log.push((src, payload));
                     }
                 }
             }
@@ -1221,6 +1309,17 @@ impl Sim {
             self.on_discovery_output(i, output);
         }
         self.refresh_timer(i);
+    }
+
+    fn collect(&mut self, node: usize, src: NodeId, to: Addressed, payload: &[u8]) {
+        if self.collecting {
+            self.arrivals.push_back(Arrival {
+                node,
+                src,
+                to,
+                payload: payload.to_vec(),
+            });
+        }
     }
 
     fn count_origination(&mut self, i: usize, bytes: &[u8]) {

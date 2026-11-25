@@ -1,8 +1,15 @@
 # mesh
 
-P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Scope: links, identity, membership, dissemination. Payloads are opaque bytes.
-Entity/Task APIs are out of scope; do not add them.
+P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers (docs/adr/0010):
+
+| Layer | What it does | Where |
+|-------|--------------|-------|
+| Messaging | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011) | `messaging/` |
+| Mesh | Links, identity, membership, dissemination: `send`, `publish` | `mesh/` |
+
+Mesh crates never interpret payloads. Entities and tasks live in `messaging/`.
+The types of a particular application (what a drone is, what GoTo means) are out of
+scope for the whole repository; they stay in the application.
 
 ## Commands (identical locally, in hooks, in pre-push and in CI)
 
@@ -20,9 +27,13 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
 
     mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
                                                         mesh-link ← mesh-link-quinn ← mesh-node
+    mesh-wire ← messaging-proto (sans-IO) ← messaging-sim (+ mesh-sim)
+                                          ← messaging-node (+ mesh-node)
 
-- mesh-proto never touches time, randomness, sockets or tasks; they are inputs and outputs.
+- mesh-proto and messaging-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - mesh-runtime is generic over the mesh-link contract. Only mesh-node (embedded by meshd) picks a concrete link.
+- Dependencies point downward only. Messaging reaches the mesh only through mesh-node,
+  mesh-sim and mesh-wire (R-017).
 
 ## Rules
 

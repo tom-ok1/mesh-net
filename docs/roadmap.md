@@ -35,7 +35,7 @@ only orders them. An item moves into an ADR when work on it starts.
 - ADR 0011 (proposed): the messaging layer. Entities (shared state,
   written only by the node that publishes them) and tasks (commands with a
   forward-only state machine
-  whose versions only the owner node writes) move here from drone-mesh as a sans-IO
+  that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
 
@@ -46,7 +46,8 @@ only orders them. An item moves into an ADR when work on it starts.
   messaging layer (ADR 0011). Bring it here when a second application needs it.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
-  are already signed (ADR 0005). ADR 0011 relies on this for the author of a task.
+  are already signed (ADR 0005). ADR 0011 relies on this for the author of a task
+  and for its status.
 - **Choosing neighbours.** ADR 0007 links first come first served up to a limit, so
   the links can partition although radio connects everyone. Prefer neighbours that
   keep the graph connected or have better links, and hold back unstable ones.

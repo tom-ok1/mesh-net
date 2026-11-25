@@ -4,4 +4,5 @@
 # Raising a budget is a human decision (CODEOWNERS).
 
 [files]
-"crates/mesh-runtime/src/sys.rs" = 3
+"mesh/mesh-runtime/src/sys.rs" = 3
+"messaging/messaging-node/src/sys.rs" = 2

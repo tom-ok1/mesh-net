@@ -10,8 +10,8 @@ rule:
   not:
     regex: '^/\*[*!][^*/]'
 files:
-  - crates/**/*.rs
-  - bins/**/*.rs
+  - mesh/**/*.rs
+  - messaging/**/*.rs
 ignores:
   - "**/tests/**"
   - "**/benches/**"

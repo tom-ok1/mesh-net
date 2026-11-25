@@ -1,0 +1,868 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+
+use mesh_wire::{NodeId, Topic};
+
+use crate::rng::Xoshiro256;
+use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
+use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, Status};
+
+/// The topic entities are published on (docs/adr/0011, Wire format).
+pub const ENTITY_TOPIC: Topic = Topic::from_raw(1);
+
+/// How often an author repeats a Create or a Query for an open task.
+pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
+
+/// How long a task is kept after it ends, and how long an author keeps asking
+/// without an answer before it reports the task lost.
+pub const TASK_RETENTION_MS: u64 = 60_000;
+
+/// An entity as this node holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The node whose publish carried it, verified by the mesh.
+    pub owner: NodeId,
+    /// The envelope and body.
+    pub entity: Entity,
+    /// When this node forgets it, by this node's clock.
+    pub expires_at: Time,
+}
+
+/// What an application publishes. The engine assigns the version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEntity {
+    /// The id.
+    pub id: EntityId,
+    /// How the body is decoded.
+    pub kind: EntityKind,
+    /// How long receivers keep it, in milliseconds.
+    pub lifetime_ms: u64,
+    /// The task kinds this node takes for it.
+    pub accepts: Vec<TaskKind>,
+    /// Off to delete it logically.
+    pub live: bool,
+    /// The application's bytes.
+    pub body: Vec<u8>,
+}
+
+/// What an application asks of an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    /// The entity it is for.
+    pub assignee: EntityId,
+    /// What it asks for.
+    pub kind: TaskKind,
+    /// How long it may wait for an agent, in milliseconds.
+    pub lifetime_ms: u64,
+    /// The parameters.
+    pub spec: Vec<u8>,
+}
+
+/// A task as this node holds it, as its author or its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskView {
+    /// The task.
+    pub id: TaskId,
+    /// The node that created it.
+    pub author: NodeId,
+    /// The node that holds it and whose agent runs it.
+    pub owner: NodeId,
+    /// The entity it is for.
+    pub assignee: EntityId,
+    /// What it asks for.
+    pub kind: TaskKind,
+    /// Where it is, as far as this node knows.
+    pub state: TaskState,
+    /// The parameters, fixed at creation.
+    pub spec: Vec<u8>,
+    /// The agent's latest detail.
+    pub detail: Vec<u8>,
+    /// At the author only: it stopped asking the owner (docs/adr/0011, Lost). Not a
+    /// state of the task.
+    pub lost: bool,
+}
+
+/// Something that changed, for readers and watchers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// An entity was published here or applied from another node. A record with the
+    /// live flag off is a deletion.
+    EntityChanged(Record),
+    /// An entity's record expired and was forgotten.
+    EntityExpired {
+        /// The entity.
+        id: EntityId,
+        /// Its last owner.
+        owner: NodeId,
+    },
+    /// A task this node authored or owns changed.
+    TaskChanged(TaskView),
+    /// A PENDING task arrived for an entity this node owns: hand it to the agent.
+    TaskOffered(TaskView),
+    /// The author stopped asking about a task.
+    TaskLost(TaskView),
+}
+
+/// What the engine asks its runtime to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// Publish `payload` on `topic` with the mesh.
+    Publish {
+        /// Always [`ENTITY_TOPIC`].
+        topic: Topic,
+        /// An encoded message.
+        payload: Vec<u8>,
+    },
+    /// Send `payload` to `dst` with the mesh. A failure is ignored: the engine repeats
+    /// what needs repeating.
+    Send {
+        /// The destination.
+        dst: NodeId,
+        /// An encoded message.
+        payload: Vec<u8>,
+    },
+    /// Report a change to readers.
+    Event(Event),
+}
+
+/// Why a publish failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublishError {
+    /// Another node with a lower id holds this entity.
+    OwnedElsewhere(NodeId),
+    /// The message would not fit one payload, or lists more than 255 accepted kinds.
+    TooLarge,
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PublishError::OwnedElsewhere(owner) => {
+                write!(f, "the entity is owned by {owner}")
+            }
+            PublishError::TooLarge => f.write_str("the entity is too large"),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+/// Why a task could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CreateError {
+    /// This node holds no record of the assignee.
+    UnknownAssignee,
+    /// The assignee does not accept the kind.
+    KindNotAccepted,
+    /// The Create would not fit one payload.
+    TooLarge,
+}
+
+impl fmt::Display for CreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CreateError::UnknownAssignee => "no record of the assignee",
+            CreateError::KindNotAccepted => "the assignee does not accept this kind",
+            CreateError::TooLarge => "the task is too large",
+        })
+    }
+}
+
+impl std::error::Error for CreateError {}
+
+/// Why an agent's update was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UpdateError {
+    /// This node does not own the task.
+    UnknownTask,
+    /// The task would move backwards, change after DONE, or change its detail while
+    /// PENDING.
+    InvalidTransition {
+        /// Its state now.
+        from: TaskState,
+        /// The state asked for.
+        to: TaskState,
+    },
+    /// The Status would not fit one payload.
+    TooLarge,
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpdateError::UnknownTask => f.write_str("this node does not own the task"),
+            UpdateError::InvalidTransition { from, to } => {
+                write!(f, "a task cannot move from {from:?} to {to:?}")
+            }
+            UpdateError::TooLarge => f.write_str("the detail is too large"),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+/// Messages dropped since start, by reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Counters {
+    /// Entities that lost to the record held.
+    pub entities_dropped: u64,
+    /// Creates that failed the owner's checks.
+    pub creates_dropped: u64,
+    /// Queries from a node that is not the task's author.
+    pub queries_dropped: u64,
+    /// Statuses not applied: wrong source, unknown task, behind, or after DONE.
+    pub statuses_dropped: u64,
+    /// Payloads that did not decode, or a message on the wrong path.
+    pub undecodable: u64,
+    /// Entity bodies an application's type could not decode, as reported with
+    /// [`Engine::count_undecodable_bodies`].
+    pub bodies_undecodable: u64,
+}
+
+/// A creation that must be sent to the owner. Pass it to [`Engine::commit`] once
+/// the mesh took the send; drop it if the send failed, and nothing is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a remote task is stored only once committed"]
+pub struct PendingCreate {
+    view: TaskView,
+    deadline: Time,
+    payload: Vec<u8>,
+}
+
+impl PendingCreate {
+    /// The owner to send to.
+    #[must_use]
+    pub fn dst(&self) -> NodeId {
+        self.view.owner
+    }
+
+    /// The encoded Create.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The task as it will be stored.
+    #[must_use]
+    pub fn view(&self) -> &TaskView {
+        &self.view
+    }
+}
+
+/// The result of [`Engine::create_task`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Creation {
+    /// This node owns the assignee: the task is stored and offered here.
+    Local(TaskView),
+    /// The task must go to its owner first.
+    Remote(PendingCreate),
+}
+
+#[derive(Debug, Clone)]
+struct Owned {
+    view: TaskView,
+    deadline: Time,
+    done_at: Option<Time>,
+}
+
+impl Owned {
+    fn forget_at(&self) -> Option<Time> {
+        self.done_at
+            .map(|done| done.plus_millis(TASK_RETENTION_MS).max(self.deadline))
+    }
+
+    fn report(&self) -> Report {
+        Report {
+            author: self.view.author,
+            owner: self.view.owner,
+            assignee: self.view.assignee.clone(),
+            kind: self.view.kind,
+            state: self.view.state,
+            detail: self.view.detail.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Authored {
+    view: TaskView,
+    deadline: Time,
+    status_seen: bool,
+    next_send: Time,
+    last_heard: Time,
+    lost_at: Option<Time>,
+    done_at: Option<Time>,
+}
+
+impl Authored {
+    fn asking(&self) -> bool {
+        self.done_at.is_none() && self.lost_at.is_none()
+    }
+
+    fn forget_at(&self) -> Option<Time> {
+        self.done_at
+            .or(self.lost_at)
+            .map(|t| t.plus_millis(TASK_RETENTION_MS))
+    }
+
+    fn give_up_at(&self) -> Time {
+        self.last_heard.plus_millis(TASK_RETENTION_MS)
+    }
+}
+
+/// The messaging state machine of one node (docs/adr/0011). Sans-IO: deliveries,
+/// local requests and the time are inputs; publishes, sends and events are outputs.
+///
+/// ```
+/// use mesh_wire::NodeId;
+/// use messaging_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
+///
+/// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);
+/// let record = engine.publish(Time::ZERO, NewEntity {
+///     id: EntityId::new("drone-a")?,
+///     kind: EntityKind::from_raw(1),
+///     lifetime_ms: 10_000,
+///     accepts: vec![],
+///     live: true,
+///     body: b"at home".to_vec(),
+/// })?;
+/// assert_eq!(record.entity.version, 1_000_000);
+/// assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct Engine {
+    me: NodeId,
+    next_version: u64,
+    rng: Xoshiro256,
+    entities: BTreeMap<EntityId, Record>,
+    owned: BTreeMap<TaskId, Owned>,
+    authored: BTreeMap<TaskId, Authored>,
+    outputs: VecDeque<Output>,
+    counters: Counters,
+}
+
+impl Engine {
+    /// An engine for node `me`. `wall_clock_ms` is read once at process start and
+    /// seeds the entity versions; `seed` seeds the task ids and must differ between
+    /// two starts of the same node.
+    #[must_use]
+    pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
+        Self {
+            me,
+            next_version: wall_clock_ms.saturating_mul(1_000),
+            rng: Xoshiro256::from_seed(seed),
+            entities: BTreeMap::new(),
+            owned: BTreeMap::new(),
+            authored: BTreeMap::new(),
+            outputs: VecDeque::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    /// This node.
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.me
+    }
+
+    /// Messages dropped so far.
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Counts entity bodies that an application's type could not decode. The engine
+    /// never decodes a body; the typed entry reports them here.
+    pub fn count_undecodable_bodies(&mut self, n: u64) {
+        self.counters.bodies_undecodable = self.counters.bodies_undecodable.saturating_add(n);
+    }
+
+    /// The next output, if any.
+    pub fn poll_output(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+
+    /// The unexpired record of `id`.
+    #[must_use]
+    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&Record> {
+        self.entities.get(id).filter(|r| r.expires_at > now)
+    }
+
+    /// Every unexpired record, by id.
+    pub fn entities(&self, now: Time) -> impl Iterator<Item = &Record> {
+        self.entities.values().filter(move |r| r.expires_at > now)
+    }
+
+    /// The task `id`, if this node authored or owns it.
+    #[must_use]
+    pub fn task(&self, id: &TaskId) -> Option<TaskView> {
+        self.owned
+            .get(id)
+            .map(|o| o.view.clone())
+            .or_else(|| self.authored.get(id).map(|a| a.view.clone()))
+    }
+
+    /// Every task this node authored or owns.
+    #[must_use]
+    pub fn tasks(&self) -> Vec<TaskView> {
+        let mut all: Vec<TaskView> = self.owned.values().map(|o| o.view.clone()).collect();
+        all.extend(self.authored.values().map(|a| a.view.clone()));
+        all
+    }
+
+    /// The PENDING tasks this node owns whose deadline has not passed at `now`, for
+    /// an agent that attaches.
+    #[must_use]
+    pub fn pending(&self, now: Time) -> Vec<TaskView> {
+        self.owned
+            .values()
+            .filter(|o| o.view.state == TaskState::Pending && o.deadline > now)
+            .map(|o| o.view.clone())
+            .collect()
+    }
+
+    /// Publishes an entity from this node with the next version.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, and
+    /// [`PublishError::TooLarge`] if it does not fit one payload.
+    pub fn publish(&mut self, now: Time, new: NewEntity) -> Result<Record, PublishError> {
+        if let Some(held) = self.entity(now, &new.id)
+            && held.owner != self.me
+            && held.owner < self.me
+        {
+            return Err(PublishError::OwnedElsewhere(held.owner));
+        }
+        if new.accepts.len() > MAX_ACCEPTS {
+            return Err(PublishError::TooLarge);
+        }
+        let entity = Entity {
+            id: new.id,
+            kind: new.kind,
+            version: self.next_version,
+            live: new.live,
+            lifetime_ms: new.lifetime_ms,
+            accepts: new.accepts,
+            body: new.body,
+        };
+        let payload = Message::Entity(entity.clone())
+            .encode()
+            .map_err(|_| PublishError::TooLarge)?;
+        self.next_version = self.next_version.saturating_add(1);
+        let record = Record {
+            owner: self.me,
+            expires_at: now.plus_millis(entity.lifetime_ms),
+            entity,
+        };
+        self.entities
+            .insert(record.entity.id.clone(), record.clone());
+        self.outputs.push_back(Output::Publish {
+            topic: ENTITY_TOPIC,
+            payload,
+        });
+        self.event(Event::EntityChanged(record.clone()));
+        Ok(record)
+    }
+
+    /// Takes a payload the mesh delivered from a publish, with its verified origin.
+    pub fn receive_published(&mut self, now: Time, origin: NodeId, topic: Topic, payload: &[u8]) {
+        if topic != ENTITY_TOPIC || origin == self.me {
+            return;
+        }
+        let Ok(Message::Entity(entity)) = Message::decode(payload) else {
+            self.counters.undecodable += 1;
+            return;
+        };
+        if let Some(held) = self.entity(now, &entity.id) {
+            let newer = held.owner == origin && entity.version > held.entity.version;
+            if !newer && origin >= held.owner {
+                self.counters.entities_dropped += 1;
+                return;
+            }
+        }
+        let record = Record {
+            owner: origin,
+            expires_at: now.plus_millis(entity.lifetime_ms),
+            entity,
+        };
+        self.entities
+            .insert(record.entity.id.clone(), record.clone());
+        self.event(Event::EntityChanged(record));
+    }
+
+    /// Takes a payload the mesh delivered from a send, with its claimed source.
+    pub fn receive_sent(&mut self, now: Time, src: NodeId, payload: &[u8]) {
+        match Message::decode(payload) {
+            Ok(Message::Create(create)) => self.on_create(now, src, create),
+            Ok(Message::Query(task)) => self.on_query(src, task),
+            Ok(Message::Status(status)) => self.on_status(now, src, status),
+            Ok(Message::Entity(_)) | Err(_) => self.counters.undecodable += 1,
+        }
+    }
+
+    /// Creates a task for `new.assignee`, checked against this node's record of it.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateError::UnknownAssignee`], [`CreateError::KindNotAccepted`] or
+    /// [`CreateError::TooLarge`]; nothing is stored then.
+    pub fn create_task(&mut self, now: Time, new: NewTask) -> Result<Creation, CreateError> {
+        let record = self
+            .entity(now, &new.assignee)
+            .ok_or(CreateError::UnknownAssignee)?;
+        if !record.entity.accepts.contains(&new.kind) {
+            return Err(CreateError::KindNotAccepted);
+        }
+        let owner = record.owner;
+        let id = self.rng.task_id();
+        let create = Create {
+            task: id,
+            author: self.me,
+            owner,
+            assignee: new.assignee,
+            kind: new.kind,
+            remaining_ms: new.lifetime_ms,
+            spec: new.spec,
+        };
+        let payload = Message::Create(create.clone())
+            .encode()
+            .map_err(|_| CreateError::TooLarge)?;
+        if owner == self.me {
+            return Ok(Creation::Local(self.accept(now, create, true)));
+        }
+        let view = TaskView {
+            id,
+            author: self.me,
+            owner,
+            assignee: create.assignee,
+            kind: create.kind,
+            state: TaskState::Pending,
+            spec: create.spec,
+            detail: Vec::new(),
+            lost: false,
+        };
+        Ok(Creation::Remote(PendingCreate {
+            view,
+            deadline: now.plus_millis(new.lifetime_ms),
+            payload,
+        }))
+    }
+
+    /// Stores a task whose Create the mesh took, and starts repeating it.
+    pub fn commit(&mut self, now: Time, pending: PendingCreate) -> TaskView {
+        let view = pending.view;
+        self.authored.insert(
+            view.id,
+            Authored {
+                view: view.clone(),
+                deadline: pending.deadline,
+                status_seen: false,
+                next_send: now.plus_millis(TASK_RESEND_INTERVAL_MS),
+                last_heard: now,
+                lost_at: None,
+                done_at: None,
+            },
+        );
+        self.event(Event::TaskChanged(view.clone()));
+        view
+    }
+
+    /// The agent moves a task this node owns forward, or changes its detail while
+    /// RUNNING.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::UnknownTask`], [`UpdateError::InvalidTransition`] or
+    /// [`UpdateError::TooLarge`]; nothing changes then.
+    pub fn update_task(
+        &mut self,
+        now: Time,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+    ) -> Result<TaskView, UpdateError> {
+        self.fail_overdue(now);
+        let owned = self.owned.get(&id).ok_or(UpdateError::UnknownTask)?;
+        let from = owned.view.state;
+        let allowed = matches!(
+            (from, state),
+            (
+                TaskState::Pending | TaskState::Running,
+                TaskState::Running | TaskState::Done(_)
+            )
+        );
+        if !allowed {
+            return Err(UpdateError::InvalidTransition { from, to: state });
+        }
+        let mut next = owned.clone();
+        next.view.state = state;
+        next.view.detail = detail;
+        let payload = Message::Status(Status {
+            task: id,
+            report: Some(next.report()),
+        })
+        .encode()
+        .map_err(|_| UpdateError::TooLarge)?;
+        if state.is_done() {
+            next.done_at = Some(now);
+        }
+        let view = next.view.clone();
+        let author = view.author;
+        self.owned.insert(id, next);
+        if author != self.me {
+            self.outputs.push_back(Output::Send {
+                dst: author,
+                payload,
+            });
+        }
+        self.event(Event::TaskChanged(view.clone()));
+        Ok(view)
+    }
+
+    /// When [`Engine::handle_timeout`] next has work, if ever.
+    #[must_use]
+    pub fn poll_timeout(&self) -> Option<Time> {
+        let entities = self.entities.values().map(|r| r.expires_at);
+        let owned = self.owned.values().filter_map(|o| {
+            if o.view.state == TaskState::Pending {
+                Some(o.deadline)
+            } else {
+                o.forget_at()
+            }
+        });
+        let authored = self.authored.values().filter_map(|a| {
+            if a.asking() {
+                Some(a.next_send.min(a.give_up_at()))
+            } else {
+                a.forget_at()
+            }
+        });
+        entities.chain(owned).chain(authored).min()
+    }
+
+    /// Does everything due at `now`: expires records, fails PENDING tasks at their
+    /// deadline, repeats Creates and Queries, gives up on silent owners and forgets
+    /// ended tasks.
+    pub fn handle_timeout(&mut self, now: Time) {
+        let expired: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|(_, r)| r.expires_at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(record) = self.entities.remove(&id) {
+                self.event(Event::EntityExpired {
+                    id,
+                    owner: record.owner,
+                });
+            }
+        }
+
+        self.fail_overdue(now);
+        self.owned
+            .retain(|_, o| o.forget_at().is_none_or(|t| t > now));
+
+        self.authored
+            .retain(|_, a| a.forget_at().is_none_or(|t| t > now));
+        let mut lost = Vec::new();
+        let mut sends = Vec::new();
+        for a in self.authored.values_mut().filter(|a| a.asking()) {
+            if a.give_up_at() <= now {
+                a.lost_at = Some(now);
+                a.view.lost = true;
+                lost.push(a.view.clone());
+            } else if a.next_send <= now {
+                a.next_send = now.plus_millis(TASK_RESEND_INTERVAL_MS);
+                let message = if a.status_seen {
+                    Message::Query(a.view.id)
+                } else {
+                    Message::Create(Create {
+                        task: a.view.id,
+                        author: a.view.author,
+                        owner: a.view.owner,
+                        assignee: a.view.assignee.clone(),
+                        kind: a.view.kind,
+                        remaining_ms: now.millis_until(a.deadline),
+                        spec: a.view.spec.clone(),
+                    })
+                };
+                if let Ok(payload) = message.encode() {
+                    sends.push(Output::Send {
+                        dst: a.view.owner,
+                        payload,
+                    });
+                }
+            }
+        }
+        self.outputs.extend(sends);
+        for view in lost {
+            self.event(Event::TaskLost(view));
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        self.outputs.push_back(Output::Event(event));
+    }
+
+    fn reply(&mut self, dst: NodeId, task: TaskId, report: Option<Report>) {
+        if dst == self.me {
+            return;
+        }
+        if let Ok(payload) = Message::Status(Status { task, report }).encode() {
+            self.outputs.push_back(Output::Send { dst, payload });
+        }
+    }
+
+    fn fail_overdue(&mut self, now: Time) {
+        let overdue: Vec<TaskId> = self
+            .owned
+            .iter()
+            .filter(|(_, o)| o.view.state == TaskState::Pending && o.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in overdue {
+            self.owner_fail(now, id, Cause::Expired);
+        }
+    }
+
+    fn on_create(&mut self, now: Time, src: NodeId, create: Create) {
+        if src != create.author || src == self.me || create.owner != self.me {
+            self.counters.creates_dropped += 1;
+            return;
+        }
+        self.fail_overdue(now);
+        if let Some(held) = self.owned.get(&create.task) {
+            if held.view.author == src {
+                let report = held.report();
+                self.reply(src, create.task, Some(report));
+            } else {
+                self.counters.creates_dropped += 1;
+            }
+            return;
+        }
+        let ours = self
+            .entity(now, &create.assignee)
+            .is_some_and(|r| r.owner == self.me);
+        if !ours {
+            self.counters.creates_dropped += 1;
+            return;
+        }
+        let task = create.task;
+        self.accept(now, create, false);
+        let report = self.owned.get(&task).map(Owned::report);
+        self.reply(src, task, report);
+    }
+
+    fn accept(&mut self, now: Time, create: Create, local: bool) -> TaskView {
+        let accepts = self
+            .entity(now, &create.assignee)
+            .is_some_and(|r| r.entity.accepts.contains(&create.kind));
+        let state = if !accepts {
+            TaskState::Done(Outcome::Failed(Cause::KindNotAccepted))
+        } else if create.remaining_ms == 0 {
+            TaskState::Done(Outcome::Failed(Cause::Expired))
+        } else {
+            TaskState::Pending
+        };
+        let view = TaskView {
+            id: create.task,
+            author: if local { self.me } else { create.author },
+            owner: self.me,
+            assignee: create.assignee,
+            kind: create.kind,
+            state,
+            spec: create.spec,
+            detail: Vec::new(),
+            lost: false,
+        };
+        self.owned.insert(
+            view.id,
+            Owned {
+                view: view.clone(),
+                deadline: now.plus_millis(create.remaining_ms),
+                done_at: state.is_done().then_some(now),
+            },
+        );
+        self.event(Event::TaskChanged(view.clone()));
+        if state == TaskState::Pending {
+            self.event(Event::TaskOffered(view.clone()));
+        }
+        view
+    }
+
+    fn owner_fail(&mut self, now: Time, id: TaskId, cause: Cause) {
+        let Some(owned) = self.owned.get_mut(&id) else {
+            return;
+        };
+        owned.view.state = TaskState::Done(Outcome::Failed(cause));
+        owned.done_at = Some(now);
+        let view = owned.view.clone();
+        let report = owned.report();
+        self.reply(view.author, id, Some(report));
+        self.event(Event::TaskChanged(view));
+    }
+
+    fn on_query(&mut self, src: NodeId, task: TaskId) {
+        match self.owned.get(&task) {
+            Some(held) if held.view.author == src => {
+                let report = held.report();
+                self.reply(src, task, Some(report));
+            }
+            Some(_) => self.counters.queries_dropped += 1,
+            None => self.reply(src, task, None),
+        }
+    }
+
+    fn on_status(&mut self, now: Time, src: NodeId, status: Status) {
+        let Some(held) = self.authored.get_mut(&status.task) else {
+            self.counters.statuses_dropped += 1;
+            return;
+        };
+        if src != held.view.owner || held.done_at.is_some() {
+            self.counters.statuses_dropped += 1;
+            return;
+        }
+        let Some(report) = status.report else {
+            if !held.status_seen || held.lost_at.is_some() {
+                self.counters.statuses_dropped += 1;
+                return;
+            }
+            held.lost_at = Some(now);
+            held.view.lost = true;
+            let view = held.view.clone();
+            self.event(Event::TaskLost(view));
+            return;
+        };
+        let consistent = report.author == held.view.author
+            && report.owner == held.view.owner
+            && report.assignee == held.view.assignee
+            && report.kind == held.view.kind;
+        if !consistent || report.state.rank() < held.view.state.rank() {
+            self.counters.statuses_dropped += 1;
+            return;
+        }
+        let changed = held.view.state != report.state
+            || held.view.detail != report.detail
+            || held.lost_at.is_some();
+        held.status_seen = true;
+        held.last_heard = now;
+        held.lost_at = None;
+        held.view.lost = false;
+        held.view.state = report.state;
+        held.view.detail = report.detail;
+        if report.state.is_done() {
+            held.done_at = Some(now);
+        }
+        if changed {
+            let view = held.view.clone();
+            self.event(Event::TaskChanged(view));
+        }
+    }
+}

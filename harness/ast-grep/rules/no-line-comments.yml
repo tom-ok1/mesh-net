@@ -10,8 +10,8 @@ rule:
   kind: line_comment
   regex: '^//([^/!]|$|//)'
 files:
-  - crates/**/*.rs
-  - bins/**/*.rs
+  - mesh/**/*.rs
+  - messaging/**/*.rs
 ignores:
   - "**/tests/**"
   - "**/benches/**"

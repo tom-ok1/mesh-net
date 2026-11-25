@@ -489,6 +489,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "messaging-node"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "mesh-node",
+ "messaging-proto",
+ "tokio",
+]
+
+[[package]]
+name = "messaging-proto"
+version = "0.0.0"
+dependencies = [
+ "mesh-wire",
+ "proptest",
+]
+
+[[package]]
+name = "messaging-sim"
+version = "0.0.0"
+dependencies = [
+ "mesh-sim",
+ "mesh-wire",
+ "messaging-proto",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

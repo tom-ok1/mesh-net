@@ -8,8 +8,8 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 
 | ID | Rule | Enforced by | Proven by |
 |----|------|-------------|-----------|
-| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()`. The one real clock is `mesh-runtime/src/sys.rs` | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
-| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them (only in `mesh-runtime/src/sys.rs`) | clippy `disallowed_methods` | canary `no_sleep.rs` |
+| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()`. The real clocks are `mesh-runtime/src/sys.rs` and `messaging-node/src/sys.rs`, one per layer (docs/adr/0011) | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
+| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them (only in `mesh-runtime/src/sys.rs` and `messaging-node/src/sys.rs`) | clippy `disallowed_methods` | canary `no_sleep.rs` |
 | <a id="r-003"></a>R-003 | Tasks and threads are spawned only through the runtime supervisor (`Supervisor::spawn` in `mesh-runtime/src/sys.rs`) | clippy `disallowed_methods` | canary `no_raw_spawn.rs` |
 | <a id="r-004"></a>R-004 | Randomness comes from an injected, seedable RNG | clippy `disallowed_methods` | canary `no_os_rng.rs` |
 | <a id="r-005"></a>R-005 | Deterministic iteration order: no `HashMap`/`HashSet` with RandomState | clippy `disallowed_types` | canary `no_hash_collections.rs` |
@@ -22,7 +22,8 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 | <a id="r-013"></a>R-013 | mesh-sim is deterministic: no runtime, sockets or OS randomness | `xtask arch-check` | xtask arch unit tests |
 | <a id="r-014"></a>R-014 | Every workspace crate declares its allowed dependencies | `xtask arch-check` | xtask arch unit test `every_member_must_be_declared...` |
 | <a id="r-015"></a>R-015 | Supply chain: known licenses, crates.io only, no OpenSSL, no yanked/advisory crates | cargo-deny (deny.toml) | — |
-| <a id="r-016"></a>R-016 | Pure crates (wire, identity, proto, sim) never name OS-facing std APIs: `Instant`, `SystemTime`, `std::net`, `fs`, `thread`, `process`, `env`. std is not a dependency, so arch-check cannot see this | ast-grep `pure-crates-no-ambient-io` | ast-grep rule tests |
+| <a id="r-016"></a>R-016 | Pure crates (mesh-wire, mesh-identity, mesh-proto, mesh-sim, messaging-proto, messaging-sim) never name OS-facing std APIs: `Instant`, `SystemTime`, `std::net`, `fs`, `thread`, `process`, `env`. std is not a dependency, so arch-check cannot see this | ast-grep `pure-crates-no-ambient-io` | ast-grep rule tests |
+| <a id="r-017"></a>R-017 | Layers (docs/adr/0010): every product crate lives directly under a layer directory (`mesh/`, `messaging/`); no crate depends on a higher layer; a crate above the mesh layer depends on no mesh crate but mesh-node, mesh-sim and mesh-wire. Dev dependencies included | `xtask arch-check` | xtask arch unit tests `crate_outside_the_layer_directories_is_rejected`, `mesh_crate_depending_on_messaging_is_rejected`, `messaging_dev_dependency_on_mesh_proto_is_rejected` |
 | <a id="r-020"></a>R-020 | No `//` or `/* */` comments in product code; `///` docs (with doctests) for public API only | ast-grep (harness/ast-grep/rules) | ast-grep rule tests |
 | <a id="r-021"></a>R-021 | `unsafe` is forbidden | rustc `unsafe_code = "forbid"` | — |
 | R-100 | Prefer making mistakes impossible over runtime checks | prose (AGENTS.md) | — |

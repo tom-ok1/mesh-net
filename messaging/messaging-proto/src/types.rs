@@ -1,0 +1,252 @@
+use std::fmt;
+
+/// A point on this node's monotonic clock, in milliseconds since an arbitrary origin.
+/// Never compared with another node's clock (docs/adr/0011, Time).
+///
+/// ```
+/// use messaging_proto::Time;
+///
+/// assert_eq!(Time::from_millis(5).plus_millis(2).as_millis(), 7);
+/// assert_eq!(Time::from_millis(5).millis_until(Time::from_millis(9)), 4);
+/// assert_eq!(Time::from_millis(9).millis_until(Time::from_millis(5)), 0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Time(u64);
+
+impl Time {
+    /// The origin.
+    pub const ZERO: Self = Self(0);
+
+    /// The time `ms` milliseconds after the origin.
+    #[must_use]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    /// Milliseconds since the origin.
+    #[must_use]
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    /// The time `ms` later, saturating.
+    #[must_use]
+    pub const fn plus_millis(self, ms: u64) -> Self {
+        Self(self.0.saturating_add(ms))
+    }
+
+    /// Milliseconds from `self` until `later`, or 0 if `later` is not after `self`.
+    #[must_use]
+    pub const fn millis_until(self, later: Self) -> u64 {
+        later.0.saturating_sub(self.0)
+    }
+}
+
+/// The id of an entity: 1 to 64 bytes of UTF-8 chosen by the application.
+///
+/// ```
+/// use messaging_proto::EntityId;
+///
+/// assert_eq!(EntityId::new("drone-a")?.as_str(), "drone-a");
+/// assert!(EntityId::new("").is_err());
+/// assert!(EntityId::new("x".repeat(65)).is_err());
+/// # Ok::<(), messaging_proto::InvalidEntityId>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityId(String);
+
+impl EntityId {
+    /// The longest id, in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// Checks the length of `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidEntityId`] if `id` is empty or longer than [`EntityId::MAX_LEN`] bytes.
+    pub fn new(id: impl Into<String>) -> Result<Self, InvalidEntityId> {
+        let id = id.into();
+        if id.is_empty() || id.len() > Self::MAX_LEN {
+            return Err(InvalidEntityId { len: id.len() });
+        }
+        Ok(Self(id))
+    }
+
+    /// The id as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EntityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<&str> for EntityId {
+    type Error = InvalidEntityId;
+
+    fn try_from(id: &str) -> Result<Self, Self::Error> {
+        Self::new(id)
+    }
+}
+
+/// An entity id of the wrong length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidEntityId {
+    len: usize,
+}
+
+impl fmt::Display for InvalidEntityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "an entity id is 1 to {} bytes, not {}",
+            EntityId::MAX_LEN,
+            self.len
+        )
+    }
+}
+
+impl std::error::Error for InvalidEntityId {}
+
+/// The kind of an entity: a number chosen by applications that names both what the
+/// body means and how it is encoded. Messaging compares kinds and never interprets them.
+///
+/// ```
+/// use messaging_proto::EntityKind;
+///
+/// assert_eq!(EntityKind::from_raw(3).as_raw(), 3);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityKind(u16);
+
+impl EntityKind {
+    /// Wraps the application's number.
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// The application's number.
+    #[must_use]
+    pub const fn as_raw(self) -> u16 {
+        self.0
+    }
+}
+
+/// The kind of a task, chosen by applications like [`EntityKind`].
+///
+/// ```
+/// use messaging_proto::TaskKind;
+///
+/// assert_eq!(TaskKind::from_raw(9).as_raw(), 9);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskKind(u16);
+
+impl TaskKind {
+    /// Wraps the application's number.
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// The application's number.
+    #[must_use]
+    pub const fn as_raw(self) -> u16 {
+        self.0
+    }
+}
+
+/// The id of a task: 16 bytes drawn from the engine's seeded generator.
+///
+/// ```
+/// use messaging_proto::TaskId;
+///
+/// assert_eq!(TaskId::from_bytes([1; 16]).as_bytes(), &[1; 16]);
+/// assert_eq!(TaskId::from_bytes([0xab; 16]).to_string(), "ab".repeat(16));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskId([u8; 16]);
+
+impl TaskId {
+    /// Wraps raw bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Where a task is: PENDING, then RUNNING, then DONE. It only moves forward.
+///
+/// ```
+/// use messaging_proto::{Cause, Outcome, TaskState};
+///
+/// assert!(TaskState::Pending < TaskState::Running);
+/// assert!(TaskState::Running < TaskState::Done(Outcome::Ok));
+/// assert!(TaskState::Done(Outcome::Failed(Cause::Expired)).is_done());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TaskState {
+    /// Created; no agent has started it.
+    Pending,
+    /// An agent on the owner's node took it.
+    Running,
+    /// Ended.
+    Done(Outcome),
+}
+
+impl TaskState {
+    /// Whether the task has ended.
+    #[must_use]
+    pub const fn is_done(self) -> bool {
+        matches!(self, TaskState::Done(_))
+    }
+
+    pub(crate) fn rank(self) -> u8 {
+        match self {
+            TaskState::Pending => 0,
+            TaskState::Running => 1,
+            TaskState::Done(_) => 2,
+        }
+    }
+}
+
+/// How a task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Outcome {
+    /// The agent finished it.
+    Ok,
+    /// It failed, for this cause.
+    Failed(Cause),
+}
+
+/// Why a task failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cause {
+    /// The agent said so.
+    Agent,
+    /// It was still PENDING at the owner's deadline, or reached the owner with no
+    /// lifetime left.
+    Expired,
+    /// The assignee does not accept its kind.
+    KindNotAccepted,
+}

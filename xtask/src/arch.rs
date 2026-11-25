@@ -32,6 +32,8 @@ pub(crate) struct Graph {
     names: BTreeMap<String, String>,
     members: BTreeSet<String>,
     edges: BTreeMap<String, Vec<String>>,
+    all_edges: BTreeMap<String, Vec<String>>,
+    dirs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +55,21 @@ pub(crate) enum Violation {
         path: Vec<String>,
         rule: String,
         why: String,
+    },
+    OutsideLayers {
+        krate: String,
+        dir: String,
+    },
+    UpwardDependency {
+        krate: String,
+        layer: String,
+        dep: String,
+        dep_layer: String,
+    },
+    BelowContract {
+        krate: String,
+        layer: String,
+        dep: String,
     },
 }
 
@@ -88,6 +105,29 @@ impl std::fmt::Display for Violation {
                 path.last().map_or("?", String::as_str),
                 path.join(" -> ")
             ),
+            Violation::OutsideLayers { krate, dir } => write!(
+                f,
+                "R-017: `{krate}` lives in `{dir}`, which is not directly under a layer directory ({}). \
+                 Move it to `<layer>/{krate}` (docs/adr/0010).",
+                crate::LAYERS.join(", ")
+            ),
+            Violation::UpwardDependency {
+                krate,
+                layer,
+                dep,
+                dep_layer,
+            } => write!(
+                f,
+                "R-017: `{krate}` ({layer} layer) depends on `{dep}` ({dep_layer} layer), dev dependencies included. \
+                 Dependencies point downward only (docs/adr/0010): move the code that needs `{dep}` up a layer."
+            ),
+            Violation::BelowContract { krate, layer, dep } => write!(
+                f,
+                "R-017: `{krate}` ({layer} layer) depends on mesh crate `{dep}`, dev dependencies included. \
+                 A crate above the mesh layer uses only the contract crates {}; \
+                 have one of them re-export what you need (docs/adr/0010).",
+                crate::CONTRACT_CRATES.join(", ")
+            ),
         }
     }
 }
@@ -95,6 +135,7 @@ impl std::fmt::Display for Violation {
 pub(crate) fn run(root: &Path) -> Outcome {
     let config = load_config(&root.join("harness/arch.toml"))?;
     let graph = load_graph(root)?;
+    let graph = graph.relative_to(root);
     let violations = evaluate(&config, &graph);
     if violations.is_empty() {
         return Ok(());
@@ -141,6 +182,7 @@ struct Metadata {
 struct Package {
     id: String,
     name: String,
+    manifest_path: String,
 }
 
 #[derive(Deserialize)]
@@ -169,19 +211,50 @@ impl Graph {
     fn from_metadata(metadata: Metadata) -> Self {
         let mut graph = Graph::default();
         for package in metadata.packages {
+            let dir: Vec<String> = Path::new(&package.manifest_path)
+                .parent()
+                .map(|d| {
+                    d.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            graph.dirs.insert(package.id.clone(), dir);
             graph.names.insert(package.id, package.name);
         }
         graph.members = metadata.workspace_members.into_iter().collect();
         for node in metadata.resolve.nodes {
             let shipped: Vec<String> = node
                 .deps
-                .into_iter()
+                .iter()
                 .filter(|d| d.dep_kinds.iter().any(|k| k.kind.as_deref() != Some("dev")))
-                .map(|d| d.pkg)
+                .map(|d| d.pkg.clone())
                 .collect();
-            graph.edges.insert(node.id, shipped);
+            let all: Vec<String> = node.deps.into_iter().map(|d| d.pkg).collect();
+            graph.edges.insert(node.id.clone(), shipped);
+            graph.all_edges.insert(node.id, all);
         }
         graph
+    }
+
+    fn relative_to(mut self, root: &Path) -> Self {
+        let root: Vec<String> = root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        for dir in self.dirs.values_mut() {
+            if dir.starts_with(&root) {
+                dir.drain(..root.len());
+            }
+        }
+        self
+    }
+
+    fn layer(&self, id: &str) -> Option<usize> {
+        match self.dirs.get(id).map(Vec::as_slice) {
+            Some([layer, _crate_dir]) => crate::LAYERS.iter().position(|l| l == layer),
+            _ => None,
+        }
     }
 
     fn name(&self, id: &str) -> String {
@@ -268,6 +341,56 @@ pub(crate) fn evaluate(config: &Config, graph: &Graph) -> Vec<Violation> {
             }
         }
     }
+    violations.extend(evaluate_layers(graph, &member_names));
+    violations
+}
+
+fn evaluate_layers(graph: &Graph, member_names: &BTreeMap<String, &str>) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let layer_name = |l: usize| crate::LAYERS.get(l).copied().unwrap_or("?").to_owned();
+    for (name, &id) in member_names {
+        if crate::TOOLING_CRATES.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(layer) = graph.layer(id) else {
+            violations.push(Violation::OutsideLayers {
+                krate: name.clone(),
+                dir: graph.dirs.get(id).map(|d| d.join("/")).unwrap_or_default(),
+            });
+            continue;
+        };
+        let deps: BTreeSet<&str> = graph
+            .all_edges
+            .get(id)
+            .map(|d| d.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        for dep in deps {
+            let dep_name = graph.name(dep);
+            if !member_names.contains_key(&dep_name) {
+                continue;
+            }
+            let Some(dep_layer) = graph.layer(dep) else {
+                continue;
+            };
+            if dep_layer > layer {
+                violations.push(Violation::UpwardDependency {
+                    krate: name.clone(),
+                    layer: layer_name(layer),
+                    dep: dep_name,
+                    dep_layer: layer_name(dep_layer),
+                });
+            } else if layer > 0
+                && dep_layer == 0
+                && !crate::CONTRACT_CRATES.contains(&dep_name.as_str())
+            {
+                violations.push(Violation::BelowContract {
+                    krate: name.clone(),
+                    layer: layer_name(layer),
+                    dep: dep_name,
+                });
+            }
+        }
+    }
     violations
 }
 
@@ -281,12 +404,151 @@ mod tests {
             g.names.insert((*a).into(), (*a).into());
             g.names.insert((*b).into(), (*b).into());
             g.edges.entry((*a).into()).or_default().push((*b).into());
+            g.all_edges
+                .entry((*a).into())
+                .or_default()
+                .push((*b).into());
         }
         for m in members {
             g.names.insert((*m).into(), (*m).into());
             g.members.insert((*m).into());
+            g.dirs.insert((*m).into(), vec!["mesh".into(), (*m).into()]);
         }
         g
+    }
+
+    fn place(g: &mut Graph, krate: &str, dir: &[&str]) {
+        g.dirs
+            .insert(krate.into(), dir.iter().map(|d| (*d).to_owned()).collect());
+    }
+
+    fn dev_dep(g: &mut Graph, from: &str, to: &str) {
+        g.all_edges.entry(from.into()).or_default().push(to.into());
+    }
+
+    const LAYERED_RULES: &str = r#"
+        [crate.mesh-wire]
+        rule = "R-010"
+        why = "pure"
+
+        [crate.mesh-proto]
+        rule = "R-011"
+        why = "sans-IO"
+        workspace-deps = ["mesh-wire"]
+
+        [crate.mesh-node]
+        rule = "R-012"
+        why = "composition"
+        workspace-deps = ["mesh-proto", "mesh-wire", "messaging-proto"]
+
+        [crate.messaging-proto]
+        rule = "R-011"
+        why = "sans-IO"
+        workspace-deps = ["mesh-wire"]
+
+        [crate.messaging-node]
+        rule = "R-012"
+        why = "composition"
+        workspace-deps = ["messaging-proto", "mesh-node"]
+    "#;
+
+    fn layered(edges: &[(&str, &str)]) -> Graph {
+        let mut g = graph(
+            &[
+                "mesh-wire",
+                "mesh-proto",
+                "mesh-node",
+                "messaging-proto",
+                "messaging-node",
+            ],
+            edges,
+        );
+        place(&mut g, "messaging-proto", &["messaging", "messaging-proto"]);
+        place(&mut g, "messaging-node", &["messaging", "messaging-node"]);
+        g
+    }
+
+    #[test]
+    fn layered_graph_with_contract_dependencies_passes() {
+        let g = layered(&[
+            ("mesh-proto", "mesh-wire"),
+            ("mesh-node", "mesh-proto"),
+            ("messaging-proto", "mesh-wire"),
+            ("messaging-node", "messaging-proto"),
+            ("messaging-node", "mesh-node"),
+        ]);
+        assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+    }
+
+    #[test]
+    fn crate_outside_the_layer_directories_is_rejected() {
+        let mut g = layered(&[]);
+        place(&mut g, "mesh-proto", &["crates", "mesh-proto"]);
+        place(&mut g, "mesh-wire", &["mesh", "nested", "mesh-wire"]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert!(violations.contains(&Violation::OutsideLayers {
+            krate: "mesh-proto".into(),
+            dir: "crates/mesh-proto".into(),
+        }));
+        assert!(violations.contains(&Violation::OutsideLayers {
+            krate: "mesh-wire".into(),
+            dir: "mesh/nested/mesh-wire".into(),
+        }));
+    }
+
+    #[test]
+    fn mesh_crate_depending_on_messaging_is_rejected() {
+        let g = layered(&[("mesh-node", "messaging-proto")]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![Violation::UpwardDependency {
+                krate: "mesh-node".into(),
+                layer: "mesh".into(),
+                dep: "messaging-proto".into(),
+                dep_layer: "messaging".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn upward_dev_dependency_is_rejected() {
+        let mut g = layered(&[]);
+        dev_dep(&mut g, "mesh-proto", "messaging-proto");
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert!(matches!(
+            violations.as_slice(),
+            [Violation::UpwardDependency { krate, .. }] if krate == "mesh-proto"
+        ));
+    }
+
+    #[test]
+    fn messaging_dev_dependency_on_mesh_proto_is_rejected() {
+        let mut g = layered(&[("messaging-proto", "mesh-wire")]);
+        dev_dep(&mut g, "messaging-proto", "mesh-proto");
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![Violation::BelowContract {
+                krate: "messaging-proto".into(),
+                layer: "messaging".into(),
+                dep: "mesh-proto".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn tooling_crates_belong_to_no_layer() {
+        let mut g = graph(&["xtask"], &[]);
+        place(&mut g, "xtask", &["xtask"]);
+        let cfg = config(
+            r#"
+            [crate.xtask]
+            rule = "R-014"
+            why = "tooling"
+            "#,
+        );
+        assert_eq!(evaluate(&cfg, &g), vec![]);
     }
 
     fn config(text: &str) -> Config {

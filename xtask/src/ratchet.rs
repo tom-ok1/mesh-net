@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use crate::{Failure, Outcome};
 
-const SCANNED_DIRS: [&str; 2] = ["crates", "bins"];
 const BASELINE: &str = "harness/expect-baseline.toml";
 
 #[derive(Debug, Default, Deserialize)]
@@ -62,7 +61,7 @@ fn compare(baseline: &BTreeMap<String, usize>, actual: &BTreeMap<String, usize>)
 
 fn count_tree(root: &Path) -> Result<BTreeMap<String, usize>, Failure> {
     let mut counts = BTreeMap::new();
-    for dir in SCANNED_DIRS {
+    for dir in crate::LAYERS {
         let mut stack: Vec<PathBuf> = vec![root.join(dir)];
         while let Some(path) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&path) else {

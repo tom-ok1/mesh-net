@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/*",
-    "bins/*",
+    "mesh/*",
+    "messaging/*",
     "xtask",
     "harness/canary",
 ]
@@ -15,20 +15,24 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-mesh-wire = { path = "crates/mesh-wire" }
-mesh-identity = { path = "crates/mesh-identity" }
-mesh-link = { path = "crates/mesh-link" }
-mesh-link-quinn = { path = "crates/mesh-link-quinn" }
-mesh-link-tls = { path = "crates/mesh-link-tls" }
-mesh-proto = { path = "crates/mesh-proto" }
-mesh-runtime = { path = "crates/mesh-runtime" }
-mesh-sim = { path = "crates/mesh-sim" }
-mesh-node = { path = "crates/mesh-node" }
+mesh-wire = { path = "mesh/mesh-wire" }
+mesh-identity = { path = "mesh/mesh-identity" }
+mesh-link = { path = "mesh/mesh-link" }
+mesh-link-quinn = { path = "mesh/mesh-link-quinn" }
+mesh-link-tls = { path = "mesh/mesh-link-tls" }
+mesh-proto = { path = "mesh/mesh-proto" }
+mesh-runtime = { path = "mesh/mesh-runtime" }
+mesh-sim = { path = "mesh/mesh-sim" }
+mesh-node = { path = "mesh/mesh-node" }
+messaging-proto = { path = "messaging/messaging-proto" }
+messaging-sim = { path = "messaging/messaging-sim" }
+messaging-node = { path = "messaging/messaging-node" }
 proptest = "1"
 ed25519-dalek = "3"
 curve25519-dalek = "5"
 sha2 = "0.11"
 tokio = "1"
+getrandom = { version = "0.3", features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -73,4 +77,10 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.mesh-sim]
+opt-level = 2
+
+[profile.dev.package.messaging-proto]
+opt-level = 2
+
+[profile.dev.package.messaging-sim]
 opt-level = 2
