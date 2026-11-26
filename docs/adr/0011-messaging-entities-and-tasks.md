@@ -1,6 +1,8 @@
 # 0011: The messaging layer: entities and tasks
 
-Status: proposed. Depends on ADR 0010.
+Status: proposed. Depends on ADR 0010. ADR 0012 changes how entities are published
+and read: on the topic that is their id, with no id in the envelope, and only by
+the nodes whose watches cover them.
 
 ## Context
 

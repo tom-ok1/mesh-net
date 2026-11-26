@@ -338,12 +338,77 @@ however many subscribers lie behind it.
 
 ## Enforced by
 
-To be written with the implementation.
-
-- Types in mesh-wire: `Topic`, `Pattern` and `Subscriptions` cannot hold a value
-  outside their bounds or a set that is not canonical.
-- The tests under "Done when": golden vectors, the tree property tests, the
-  mesh-sim and messaging-sim scenarios, and the transcript.
+- Types in mesh-wire (`mesh/mesh-wire/src/topic.rs`): `Topic`, `Pattern` and
+  `Subscriptions` cannot hold a value outside their bounds or a set that is not
+  canonical, and decoding builds nothing else. mesh-wire `tests/codec.rs`:
+  `topics_and_patterns_cannot_be_built_out_of_bounds`,
+  `subscriptions_are_canonical_and_match_what_their_patterns_match`,
+  `patterns_match_as_the_adr_says`.
+- Wire format, mesh-wire `tests/codec.rs`: golden vectors `lsa_matches_the_adr_layout`,
+  `lsa_signing_bytes_match_the_adr`, `publish_matches_the_adr_layout`,
+  `publish_signing_bytes_match_the_adr`, `publish_signature_does_not_cover_ttl`; each
+  malformation `lsa_patterns_out_of_order_are_rejected`,
+  `duplicate_lsa_patterns_are_rejected`,
+  `lsa_pattern_covered_by_a_prefix_in_the_list_is_rejected`,
+  `lsa_with_more_than_64_patterns_is_rejected_before_reading_them`,
+  `lsa_with_an_empty_exact_pattern_is_rejected`,
+  `lsa_pattern_longer_than_64_bytes_is_rejected`,
+  `lsa_pattern_of_unknown_kind_is_rejected`, `publish_with_an_empty_topic_is_rejected`,
+  `publish_with_a_topic_longer_than_64_bytes_is_rejected`; version 1
+  `a_version_1_frame_is_rejected_hello_included`; sizes
+  `largest_lsa_fits_in_a_frame_and_round_trips` (37105 bytes),
+  `largest_payload_fills_a_publish_frame_with_the_longest_topic_exactly`,
+  `limits_match_the_adr`. mesh-identity `tests/identity.rs`:
+  `lsa_with_changed_subscriptions_is_rejected` and the `publish_*` signature tests.
+- The tree, mesh-proto `tests/tree.rs`: the three rows of the table
+  `row_1_subscribers_c_and_d_take_three_transmissions_through_b`,
+  `row_2_subscribers_a_and_c_take_two_transmissions_through_a`,
+  `row_3_subscriber_e_takes_three_transmissions_through_the_lower_id`, and
+  `no_subscriber_takes_no_transmission`; over random connected graphs
+  `the_tree_reaches_every_subscriber_at_its_shortest_distance_and_every_leaf_subscribes`
+  and `nodes_forward_a_publish_along_exactly_the_tree_they_all_compute`.
+- The protocol, mesh-proto `tests/publish.rs`: origination
+  (`publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq`,
+  `publish_goes_once_to_each_subscribing_neighbour_droppable_and_is_not_delivered_here`),
+  acceptance from any neighbour and forwarding
+  (`a_publish_from_a_neighbour_that_is_not_the_parent_is_accepted_and_not_sent_back`,
+  `a_relay_forwards_to_its_children_only_and_delivers_nothing_without_a_pattern`,
+  `a_child_on_parallel_links_gets_one_copy_on_the_lowest`,
+  `a_child_without_an_up_adjacency_is_skipped`), delivery
+  (`an_accepted_publish_is_delivered_only_where_a_held_pattern_matches_its_topic`),
+  the held set (`subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down`,
+  `the_limit_counts_held_patterns_and_subscribing_twice_holds_one`), and ADR 0005's
+  acceptance and window on Publish frames.
+- mesh-sim `tests/publish.rs`, 20 seeds each, after convergence:
+  `line_and_ring_deliver_to_exactly_the_subscribers_over_the_tree` and
+  `hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_0` to `_9`
+  (exactly once at every subscriber and nowhere else, never at the origin; the same
+  tree at every node; transmissions equal the tree's links: 0, the hop distance,
+  `nodes - 1`; the patterns; subscribing, unsubscribing, a restarted subscriber; a
+  forged publish), `after_a_partition_heals_publishes_reach_the_far_side_on_line_and_ring`
+  and the partition in the 100-node tests, `publishes_of_a_restarted_origin_reach_its_subscribers`.
+- mesh-runtime `tests/memory.rs` and mesh-node `tests/custom_link.rs`:
+  `a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe`;
+  mesh-runtime `the_65th_pattern_is_refused`,
+  `full_writer_queue_drops_publishes_and_keeps_the_link`; mesh-node `tests/embed.rs`
+  over QUIC.
+- Messaging: messaging-proto `tests/engine.rs`
+  (`an_entity_is_published_on_its_id_and_its_envelope_names_no_id`,
+  `watches_are_counted_per_pattern_and_drive_the_mesh_subscriptions`,
+  `the_65th_watched_pattern_is_refused`,
+  `a_delivery_no_watch_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted`,
+  `closing_the_last_watch_that_covers_a_record_forgets_it_unless_this_node_publishes_it`,
+  `a_task_needs_a_watched_record_of_its_assignee`,
+  `a_publisher_learns_of_another_owner_only_while_it_watches_the_id`) and the codec
+  golden vector; messaging-sim `tests/scenarios.rs`
+  (`a_node_holds_exactly_what_it_watches_and_publishes_on_line_and_ring`,
+  `a_task_needs_a_watched_assignee_on_line_and_ring`,
+  `a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_0` to `_3`, and the
+  ADR 0011 scenarios with every reader watching); messaging-node
+  `tests/three_nodes.rs` (`a_task_through_a_relay_is_followed_to_done`, which also
+  drops the watch and gets `UnknownAssignee`).
+- The transcript: `scripts/publish-demo.sh` (three meshd in a line, the far node
+  subscribes with `drone**`).
 - Sans-IO (R-011, R-016) and the layers (R-017) are unchanged. The mesh matches a
   topic, which is a header the publisher fills in, and still reads no payload;
   as in ADR 0010 that part of rule 3 stays with review.

@@ -11,8 +11,8 @@ only orders them. An item moves into an ADR when work on it starts.
   through B (ADR 0002, ADR 0003).
 - Signed flooding to every node, the application contract (`send`, `publish`,
   deliveries) and mesh-node, an embeddable library, so drone-mesh can run on this
-  mesh; three meshd in a line flood through the middle one (ADR 0005,
-  scripts/flood-demo.sh).
+  mesh; three meshd in a line flood through the middle one (ADR 0005; the demo is
+  now scripts/publish-demo.sh, see ADR 0012).
 
 ## Next
 
@@ -38,10 +38,11 @@ only orders them. An item moves into an ADR when work on it starts.
   that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
-- ADR 0012 (proposed): a publish goes only to the nodes that subscribe to its
-  topic, along a tree every node computes from the LSDB, instead of being flooded.
-  Topics become names, subscriptions are exact or a prefix (`drone**`) and travel
-  in the LSA, and an entity is published on its id.
+- ADR 0012 (proposed, implemented): a publish goes only to the nodes that subscribe
+  to its topic, along a tree every node computes from the LSDB, instead of being
+  flooded. Topics become names, subscriptions are exact or a prefix (`drone**`) and
+  travel in the LSA, and an entity is published on its id and read through watches
+  with patterns (scripts/publish-demo.sh). drone-mesh pins the new revision next.
 
 ## Future (not scheduled, each needs its own ADR)
 

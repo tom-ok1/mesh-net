@@ -1,8 +1,8 @@
 # Architecture
 
 Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
-contract in docs/adr/0002, the layers in docs/adr/0010 and the messaging layer in
-docs/adr/0011. Crate names and boundaries are enforced by `harness/arch.toml`.
+contract in docs/adr/0002, the layers in docs/adr/0010, the messaging layer in
+docs/adr/0011 and publishing to subscribers in docs/adr/0012. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -58,8 +58,10 @@ does in its own; no other messaging file does (R-001, R-002).
 ## The mesh contract
 
 Applications program against mesh-node's re-exported contract (`MeshHandle`,
-`Deliveries`, `Delivery`, `Addressed`, `Topic`, `Status`): `send` to one node and
-`publish` to every node (docs/adr/0005). They embed mesh-node in their own process.
+`Deliveries`, `Delivery`, `Addressed`, `Topic`, `Pattern`, `Status`): `send` to one
+node (docs/adr/0005), `subscribe` and `unsubscribe` to exact or prefix patterns, and
+`publish` on a topic to the nodes that subscribe to it, along a delivery tree every
+node computes from its LSDB (docs/adr/0012). They embed mesh-node in their own process.
 
 ## <a id="sans-io"></a>Sans-IO
 
