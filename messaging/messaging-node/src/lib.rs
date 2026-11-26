@@ -450,7 +450,8 @@ impl Messaging {
     /// open the mesh delivers the publishes it matches, from the next publish of
     /// each entity once this node's subscription has spread, up to one LSA hold-down
     /// later. When the last watch covering a record is dropped, the record is
-    /// forgotten unless this node publishes it.
+    /// forgotten unless this node publishes it, before any call made after the drop
+    /// is served.
     ///
     /// # Errors
     ///
@@ -804,7 +805,11 @@ impl Driver {
             let deadline = self.engine.poll_timeout();
             tokio::select! {
                 command = inbox.recv() => match command {
-                    Some(command) => self.command(command).await,
+                    Some(command) => {
+                        self.close_dropped_watches(&mut unwatches);
+                        self.flush().await;
+                        self.command(command).await;
+                    }
                     None => return,
                 },
                 Some(pattern) = unwatches.recv() => self.engine.unwatch(&pattern),
@@ -825,6 +830,12 @@ impl Driver {
                 }
             }
             self.flush().await;
+        }
+    }
+
+    fn close_dropped_watches(&mut self, unwatches: &mut mpsc::UnboundedReceiver<Pattern>) {
+        while let Ok(pattern) = unwatches.try_recv() {
+            self.engine.unwatch(&pattern);
         }
     }
 

@@ -1,7 +1,8 @@
 //! ADR 0011 and ADR 0012: three messaging nodes in one process over QUIC on
 //! loopback, A - B - C. A watches C's entity, creates a task for it through the
 //! relay B, and C's agent follows it to DONE, ok, which A sees. Once A's watch is
-//! dropped, A forgets the entity and can no longer create a task for it.
+//! dropped, A forgets the entity before its next call and can no longer create a
+//! task for it.
 
 use std::time::Duration;
 
@@ -144,15 +145,82 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         );
 
         drop(pump_watch);
-        while ma.records().await?.iter().any(|r| r.id == id) {
-            tokio::task::yield_now().await;
-        }
         assert_eq!(
             ma.create_task(&pump, 30_000, &Start { litres: 1 })
                 .await
                 .map(|t| t.view.id),
             Err(Error::Create(CreateError::UnknownAssignee))
         );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = runners => Err(format!("a node stopped: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestResult {
+    let (sa, sb) = ([35; 32], [36; 32]);
+    let b = messaging_node::start(config(sb, &[sa])?)?;
+    let mut a_config = config(sa, &[sb])?;
+    a_config.dial = vec![b.local_addr.ok_or("no address")?];
+    let a = messaging_node::start(a_config)?;
+    let (ma, mb) = (a.messaging.clone(), b.messaging.clone());
+    let runners = async {
+        let (ra, rb) = tokio::join!(a.runner.run(), b.runner.run());
+        ra.and(rb)
+    };
+    let driver = async {
+        let ids = (0..32)
+            .map(|i| EntityId::new(format!("pump-{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut watches = Vec::new();
+        for id in &ids {
+            watches.push(ma.watch_entities(Pattern::topic(id.topic())).await?.1);
+        }
+        let mut pumps = Vec::new();
+        while pumps.len() < ids.len() {
+            for id in &ids {
+                mb.publish(id, 60_000, &Pump { on: true }).await?;
+            }
+            let last = watches.last_mut().ok_or("no watch")?;
+            drop(tokio::time::timeout(PROBE, last.next()).await);
+            pumps = ma
+                .entities::<Pump>(&"pump-**".parse()?)
+                .await?
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        }
+        pumps.sort_by(|x, y| x.id.as_str().cmp(y.id.as_str()));
+        let mut held_after_drop = Vec::new();
+        for (i, watch) in watches.into_iter().enumerate() {
+            let id = ids.get(i).ok_or("no id")?;
+            let pump = pumps.iter().find(|p| &p.id == id).ok_or("no pump")?;
+            drop(watch);
+            let held = if i % 2 == 0 {
+                ma.records().await?.iter().any(|r| &r.id == id)
+            } else {
+                ma.create_task(pump, 30_000, &Start { litres: 1 })
+                    .await
+                    .map(|t| t.view.id)
+                    != Err(Error::Create(CreateError::UnknownAssignee))
+            };
+            if held {
+                held_after_drop.push(id.as_str().to_owned());
+            }
+        }
+        assert_eq!(
+            held_after_drop,
+            Vec::<String>::new(),
+            "records still held by the call right after their last watch was dropped"
+        );
+        assert_eq!(ma.mesh_status().await?.subscriptions, 0);
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let outcome = tokio::time::timeout(DEADLINE, async {
