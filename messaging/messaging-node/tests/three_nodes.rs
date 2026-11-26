@@ -234,6 +234,34 @@ async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_watch_call_cancelled_before_its_reply_leaves_nothing_watched() -> TestResult {
+    let node = messaging_node::start(config([37; 32], &[[38; 32]])?)?;
+    let m = node.messaging.clone();
+    let runner = node.runner.run();
+    let body = async {
+        let pattern: Pattern = "pump**".parse()?;
+        let finished = tokio::select! {
+            biased;
+            _ = m.watch_entities(pattern.clone()) => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(!finished, "the call was answered before it was cancelled");
+        let after_cancel = m.mesh_status().await?.subscriptions;
+        let (_, watch) = m.watch_entities(pattern.clone()).await?;
+        let while_open = m.mesh_status().await?.subscriptions;
+        drop(watch);
+        let after_drop = m.mesh_status().await?.subscriptions;
+        Ok::<_, Box<dyn std::error::Error>>((after_cancel, while_open, after_drop))
+    };
+    let held = tokio::select! {
+        r = runner => return Err(format!("stopped: {r:?}").into()),
+        r = body => r?,
+    };
+    assert_eq!(held, (0, 1, 0), "mesh subscriptions with no watch open");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResult {
     let seed = [34; 32];
     let mut ids = Vec::new();

@@ -236,6 +236,7 @@ fn compose(
         clock: Clock::start(),
         mesh,
         events,
+        unwatch,
     };
     let running = async move {
         let (mesh, ()) = tokio::join!(runner.run(), driver.run(inbox, unwatches, deliveries));
@@ -244,11 +245,7 @@ fn compose(
     Ok(Started {
         node_id,
         local_addr,
-        messaging: Messaging {
-            commands,
-            unwatch,
-            node_id,
-        },
+        messaging: Messaging { commands, node_id },
         runner: Runner(Box::pin(running)),
     })
 }
@@ -402,7 +399,6 @@ impl Agent {
 #[derive(Debug, Clone)]
 pub struct Messaging {
     commands: mpsc::Sender<Command>,
-    unwatch: mpsc::UnboundedSender<Pattern>,
     node_id: NodeId,
 }
 
@@ -457,8 +453,11 @@ impl Messaging {
     ///
     /// [`Error::Watch`] if 64 other patterns are watched, or [`Error::Stopped`].
     pub async fn watch_entities(&self, pattern: Pattern) -> Result<(Vec<Record>, Watch), Error> {
-        let watched = pattern.clone();
-        let (records, events) = self
+        let OpenedWatch {
+            records,
+            events,
+            open,
+        } = self
             .ask(|reply| Command::WatchEntities { pattern, reply })
             .await?
             .map_err(Error::Watch)?;
@@ -466,12 +465,9 @@ impl Messaging {
             records,
             Watch {
                 events,
-                filter: Filter::Entities(watched.clone()),
+                filter: Filter::Entities(open.pattern.clone()),
                 skipped: 0,
-                _open: Some(Open {
-                    pattern: watched,
-                    unwatch: self.unwatch.clone(),
-                }),
+                _open: Some(open),
             },
         ))
     }
@@ -720,7 +716,13 @@ fn seen<E: EntityType>(record: Record) -> Result<Seen<E>, Undecodable> {
 
 type Reply<T> = oneshot::Sender<T>;
 
-type Snapshot = (Vec<Record>, broadcast::Receiver<Event>);
+/// A watch the engine has opened, on its way to the caller. It closes again when
+/// dropped, so a caller that stopped waiting for it leaves nothing watched.
+struct OpenedWatch {
+    records: Vec<Record>,
+    events: broadcast::Receiver<Event>,
+    open: Open,
+}
 
 enum Command {
     Publish {
@@ -732,7 +734,7 @@ enum Command {
     },
     WatchEntities {
         pattern: Pattern,
-        reply: Reply<Result<Snapshot, WatchError>>,
+        reply: Reply<Result<OpenedWatch, WatchError>>,
     },
     CreateTask {
         task: NewTask,
@@ -792,6 +794,7 @@ struct Driver {
     clock: Clock,
     mesh: MeshHandle,
     events: broadcast::Sender<Event>,
+    unwatch: mpsc::UnboundedSender<Pattern>,
 }
 
 impl Driver {
@@ -856,7 +859,14 @@ impl Driver {
                         .filter(|r| pattern.matches(r.id.topic()))
                         .cloned()
                         .collect();
-                    (records, self.events.subscribe())
+                    OpenedWatch {
+                        records,
+                        events: self.events.subscribe(),
+                        open: Open {
+                            pattern,
+                            unwatch: self.unwatch.clone(),
+                        },
+                    }
                 });
                 drop(reply.send(result));
             }
