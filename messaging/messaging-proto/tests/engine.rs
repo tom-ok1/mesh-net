@@ -1,13 +1,16 @@
-use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
+use mesh_wire::{MAX_PAYLOAD_LEN, NodeId, Topic};
 use messaging_proto::wire::{Entity, Message, Report, Status};
 use messaging_proto::{
-    AcceptList, Accepts, BodyError, Cause, CreateError, Creation, ENTITY_TOPIC, Engine, EntityId,
-    EntityKind, EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError,
-    TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
-    Time, UpdateError, accepts,
+    AcceptList, Accepts, BodyError, Cause, CreateError, Creation, Engine, EntityId, EntityKind,
+    EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError, TASK_RESEND_INTERVAL_MS,
+    TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView, Time, UpdateError, accepts,
 };
 
 const KIND: TaskKind = TaskKind::from_raw(7);
+
+fn entity_topic() -> TestResult<Topic> {
+    Ok(Topic::new(b"entity".to_vec())?)
+}
 
 fn node(n: u8) -> NodeId {
     NodeId::from_bytes([n; 32])
@@ -86,7 +89,7 @@ impl Pair {
         owner.publish(at(0), new_entity("e", 600_000, vec![KIND])?)?;
         let mut author = engine(1);
         for p in published(&mut owner) {
-            author.receive_published(at(0), node(2), ENTITY_TOPIC, &p);
+            author.receive_published(at(0), node(2), &entity_topic()?, &p);
         }
         Ok(Self { author, owner })
     }
@@ -440,10 +443,10 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
     low.publish(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
         .unwrap();
     for p in published(&mut high) {
-        low.receive_published(at(1), node(2), ENTITY_TOPIC, &p);
+        low.receive_published(at(1), node(2), &entity_topic().unwrap(), &p);
     }
     for p in published(&mut low) {
-        high.receive_published(at(1), node(1), ENTITY_TOPIC, &p);
+        high.receive_published(at(1), node(1), &entity_topic().unwrap(), &p);
     }
     assert_eq!(
         low.entity(at(1), &eid("x").unwrap()).unwrap().owner,
@@ -467,7 +470,7 @@ fn an_expired_record_is_forgotten_and_taken_by_anyone() {
     low.publish(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
         .unwrap();
     for p in published(&mut low) {
-        high.receive_published(at(0), node(1), ENTITY_TOPIC, &p);
+        high.receive_published(at(0), node(1), &entity_topic().unwrap(), &p);
     }
     assert!(
         high.publish(at(999), new_entity("x", 1_000, Vec::new()).unwrap())
@@ -491,7 +494,8 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     gone.live = false;
     p.owner.publish(at(1), gone).unwrap();
     for b in published(&mut p.owner) {
-        p.author.receive_published(at(2), node(2), ENTITY_TOPIC, &b);
+        p.author
+            .receive_published(at(2), node(2), &entity_topic().unwrap(), &b);
     }
     let record = p.author.entity(at(2), &eid("e").unwrap()).unwrap();
     assert!(!record.entity.live);
@@ -671,7 +675,7 @@ mod prop {
             let mut e = engine(9);
             let mut held: Option<(NodeId, u64)> = None;
             for (origin, version) in deliveries {
-                e.receive_published(at(0), node(origin), ENTITY_TOPIC, &entity_bytes(version).unwrap());
+                e.receive_published(at(0), node(origin), &entity_topic().unwrap(), &entity_bytes(version).unwrap());
                 let now = e.entity(at(0), &eid("x").unwrap()).map(|r| (r.owner, r.entity.version));
                 if let (Some((old_owner, old_version)), Some((owner, version))) = (held, now) {
                     prop_assert!(owner <= old_owner);
@@ -759,7 +763,7 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
         .unwrap();
     let mut author = engine(1);
     for p in published(&mut owner) {
-        author.receive_published(at(0), node(2), ENTITY_TOPIC, &p);
+        author.receive_published(at(0), node(2), &entity_topic().unwrap(), &p);
     }
     let Creation::Remote(pending) = author
         .create_task(

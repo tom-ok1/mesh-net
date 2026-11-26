@@ -21,7 +21,7 @@
 //! let node = mesh_node::start(config)?;
 //! let (handle, mut deliveries) = (node.handle.clone(), node.deliveries);
 //! let running = node.runner.run();
-//! handle.publish(Topic::from_raw(1), b"hello".to_vec()).await?;
+//! handle.publish(Topic::new(b"hello".to_vec())?, b"hello".to_vec()).await?;
 //! # drop((running, deliveries.next()));
 //! # Ok(())
 //! # }

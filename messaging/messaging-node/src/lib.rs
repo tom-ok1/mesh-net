@@ -46,10 +46,10 @@ pub use mesh_node::{
     NodeId, RawTransport, RuntimeConfig, RuntimeError, Status, node_id,
 };
 pub use messaging_proto::{
-    AcceptList, Accepts, BodyError, Cause, Counters, CreateError, ENTITY_TOPIC, EntityId,
-    EntityKind, EntityType, Event, InvalidEntityId, NewEntity, NewTask, Outcome, PublishError,
-    Record, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType,
-    TaskView, UpdateError, accepts,
+    AcceptList, Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind, EntityType,
+    Event, InvalidEntityId, NewEntity, NewTask, Outcome, PublishError, Record,
+    TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
+    UpdateError, accepts,
 };
 use messaging_proto::{Creation, Engine, Output};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -737,7 +737,7 @@ impl Driver {
                         let now = self.clock.now();
                         match d.to {
                             Addressed::Topic(topic) => {
-                                self.engine.receive_published(now, d.src, topic, &d.payload);
+                                self.engine.receive_published(now, d.src, &topic, &d.payload);
                             }
                             _ => self.engine.receive_sent(now, d.src, &d.payload),
                         }

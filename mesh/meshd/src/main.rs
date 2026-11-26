@@ -156,8 +156,8 @@ async fn console(
 
 fn describe_delivery(d: &Delivery) -> String {
     let text = String::from_utf8_lossy(&d.payload);
-    match d.to {
-        Addressed::Topic(topic) => format!("deliver {} topic={} {text}", d.src, topic.as_raw()),
+    match &d.to {
+        Addressed::Topic(topic) => format!("deliver {} topic={topic} {text}", d.src),
         _ => format!("deliver {} {text}", d.src),
     }
 }
@@ -171,9 +171,10 @@ async fn command(handle: &MeshHandle, line: &str) -> Result<String, Error> {
             Ok(format!("sent {dst}"))
         }
         (Some("publish"), Some(topic), Some(text)) => {
-            let topic = Topic::from_raw(topic.parse()?);
+            let topic = Topic::new(topic.as_bytes())?;
+            let reply = format!("published topic={topic}");
             handle.publish(topic, text.as_bytes().to_vec()).await?;
-            Ok(format!("published topic={}", topic.as_raw()))
+            Ok(reply)
         }
         (Some("status"), None, None) => Ok(describe(&handle.status().await?)),
         _ => Err("commands: send <node-id> <text> | publish <topic> <text> | status".into()),

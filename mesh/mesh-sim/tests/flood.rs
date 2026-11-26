@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use mesh_proto::{Config, DiscoveryConfig};
 use mesh_sim::Sim;
-use mesh_wire::{Flood, FloodBody, Frame, Payload, Signature, Topic};
+use mesh_wire::{Frame, Payload, Publish, PublishBody, Signature, Topic};
 
 const FAST: Config = Config {
     hello_interval_ms: 100,
@@ -21,7 +21,9 @@ const FAST: Config = Config {
 const SEEDS: std::ops::Range<u64> = 0..20;
 const SETTLE_MS: u64 = 3_000;
 const FLOOD_MS: u64 = 2_000;
-const TOPIC: Topic = Topic::from_raw(9);
+fn topic() -> Result<Topic, mesh_wire::CapacityError> {
+    Topic::new(b"nine".to_vec())
+}
 
 fn at<T>(seed: u64, r: Result<T, impl std::fmt::Display>) -> Result<T, String> {
     r.map_err(|e| format!("seed {seed}: {e}"))
@@ -36,11 +38,12 @@ fn publish_round(
     reach: &BTreeSet<usize>,
     tag: &str,
 ) -> Result<u64, Box<dyn std::error::Error>> {
+    let expected = topic()?;
     let before: Vec<usize> = (0..sim.len()).map(|i| sim.flooded(i).len()).collect();
     let sent_before = sim.flood_transmissions();
     let links = u64::try_from(sim.up_links().len())?;
     for &p in publishers {
-        sim.publish(p, TOPIC, format!("{tag}-{p}").as_bytes())?;
+        sim.publish(p, topic()?, format!("{tag}-{p}").as_bytes())?;
     }
     sim.run_for(FLOOD_MS)?;
     for (i, start) in before.iter().enumerate() {
@@ -49,8 +52,8 @@ fn publish_round(
             .get(*start..)
             .unwrap_or_default()
             .iter()
-            .map(|(_, topic, payload)| {
-                assert_eq!(*topic, TOPIC);
+            .map(|(_, got, payload)| {
+                assert_eq!(*got, expected);
                 payload.clone()
             })
             .collect();
@@ -187,12 +190,12 @@ fn forged_copy_injected_at_a_relay_does_not_stop_the_origin() -> Result<(), Stri
         sim.connect(1, 2);
         at(seed, sim.run_for(SETTLE_MS))?;
         let origin = sim.id(0).ok_or("no node")?;
-        let forged = Frame::Flood(Flood {
+        let forged = Frame::Publish(Publish {
             ttl: 8,
-            body: FloodBody {
+            body: PublishBody {
                 origin,
                 seq: u64::MAX / 2,
-                topic: TOPIC,
+                topic: topic().map_err(|e| e.to_string())?,
                 payload: Payload::new(b"forged".to_vec()).map_err(|e| e.to_string())?,
             },
             signature: Signature::from_bytes([7; 64]),

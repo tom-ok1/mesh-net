@@ -73,7 +73,7 @@ proptest! {
 fn announce_matches_the_adr_layout() {
     let a = announce(vec![vec![0x11, 0x22], vec![]]).unwrap();
     let golden = [
-        &[1u8, 4][..],
+        &[2u8, 4][..],
         &[0xaa; 32],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[2],

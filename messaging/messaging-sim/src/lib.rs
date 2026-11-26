@@ -453,7 +453,7 @@ impl MessagingSim {
         let Some(engine) = self.engines.get_mut(i) else {
             return;
         };
-        match arrival.to {
+        match &arrival.to {
             Addressed::Topic(topic) => {
                 engine.receive_published(now, arrival.src, topic, &arrival.payload);
             }

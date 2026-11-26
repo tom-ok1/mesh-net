@@ -25,14 +25,14 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
 
     let (handle_a, mut deliveries_b) = (a.handle.clone(), b.deliveries);
-    let topic = Topic::from_raw(5);
-    let probe = Topic::from_raw(1);
+    let topic = Topic::new(b"five".to_vec())?;
+    let probe = Topic::new(b"probe".to_vec())?;
     let driver = async {
         // A publish before the link is up reaches nobody: probe until one arrives.
         loop {
-            handle_a.publish(probe, b"probe".to_vec()).await?;
+            handle_a.publish(probe.clone(), b"probe".to_vec()).await?;
             let got = tokio::time::timeout(PROBE, deliveries_b.next()).await;
-            if matches!(got, Ok(Some(d)) if d.to == Addressed::Topic(probe)) {
+            if matches!(got, Ok(Some(d)) if d.to == Addressed::Topic(probe.clone())) {
                 break;
             }
         }
@@ -40,11 +40,13 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         while !handle_a.status().await?.reachable.contains(&id_b) {
             drop(tokio::time::timeout(PROBE, deliveries_b.next()).await);
         }
-        handle_a.publish(topic, b"to everyone".to_vec()).await?;
+        handle_a
+            .publish(topic.clone(), b"to everyone".to_vec())
+            .await?;
         handle_a.send(id_b, b"to b".to_vec()).await?;
         let mut next = async || loop {
             let d = deliveries_b.next().await.ok_or("b stopped")?;
-            if d.to != Addressed::Topic(probe) {
+            if d.to != Addressed::Topic(probe.clone()) {
                 return Ok::<_, Box<dyn std::error::Error>>(d);
             }
         };

@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys, VerifiedLsa};
-use mesh_wire::{Data, Flood, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Topic};
+use mesh_wire::{
+    Data, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Publish, Subscriptions, Topic,
+};
 
 use crate::config::{Config, ConfigError};
 use crate::flood::SeenWindow;
@@ -16,9 +18,10 @@ use crate::time::Time;
 /// use mesh_proto::Addressed;
 /// use mesh_wire::Topic;
 ///
-/// assert_ne!(Addressed::Node, Addressed::Topic(Topic::from_raw(1)));
+/// assert_ne!(Addressed::Node, Addressed::Topic(Topic::new(b"t".to_vec())?));
+/// # Ok::<(), mesh_wire::CapacityError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Addressed {
     /// Sent to this node with [`Node::send`].
@@ -221,7 +224,7 @@ impl Node {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(data),
-            Ok(Frame::Flood(flood)) => self.on_flood(now, link, flood),
+            Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
             Err(_) => {}
         }
     }
@@ -259,11 +262,11 @@ impl Node {
     /// a node with no neighbours publishes to nobody.
     pub fn publish(&mut self, topic: Topic, payload: Payload) {
         self.flood_seq = self.flood_seq.saturating_add(1);
-        let flood = self
+        let publish = self
             .key
-            .sign_flood(self.flood_seq, topic, payload, self.config.default_ttl)
-            .into_flood();
-        self.forward_flood(&flood, None);
+            .sign_publish(self.flood_seq, topic, payload, self.config.default_ttl)
+            .into_publish();
+        self.forward_publish(&publish, None);
     }
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
@@ -425,41 +428,39 @@ impl Node {
         self.recompute_routes();
     }
 
-    fn on_flood(&mut self, now: Time, from: LinkId, flood: Flood) {
-        let origin = flood.body.origin;
-        let seq = flood.body.seq;
+    fn on_publish(&mut self, now: Time, from: LinkId, publish: Publish) {
+        let origin = publish.body.origin;
+        let seq = publish.body.seq;
         if origin == self.node_id() || !self.trusted.contains(&origin) {
             return;
         }
         if self.seen.get(&origin).is_some_and(|w| !w.is_new(seq)) {
             return;
         }
-        let Ok(verified) = self.trusted.verify_flood(flood) else {
+        let Ok(verified) = self.trusted.verify_publish(publish) else {
             return;
         };
         self.seen
             .entry(origin)
             .or_insert_with(|| SeenWindow::new(now))
             .accept(seq, now);
-        let flood = verified.into_flood();
+        let publish = verified.into_publish();
         self.outputs.push_back(Output::Deliver {
             src: origin,
-            to: Addressed::Topic(flood.body.topic),
-            payload: flood.body.payload.clone(),
+            to: Addressed::Topic(publish.body.topic.clone()),
+            payload: publish.body.payload.clone(),
         });
-        if flood.ttl > 1 {
+        if publish.ttl > 1 {
             let arrived_from = self.links.get(&from).map(|link| link.peer);
-            let onward = Flood {
-                ttl: flood.ttl - 1,
-                ..flood
+            let onward = Publish {
+                ttl: publish.ttl - 1,
+                ..publish
             };
-            self.forward_flood(&onward, arrived_from);
+            self.forward_publish(&onward, arrived_from);
         }
     }
 
-    /// Sends `flood` once to every neighbour with a two-way adjacency except `except`,
-    /// on its lowest link.
-    fn forward_flood(&mut self, flood: &Flood, except: Option<NodeId>) {
+    fn forward_publish(&mut self, publish: &Publish, except: Option<NodeId>) {
         let mut targets: BTreeMap<NodeId, LinkId> = BTreeMap::new();
         for (id, link) in self.links.iter().filter(|(_, link)| link.two_way) {
             targets.entry(link.peer).or_insert(*id);
@@ -467,7 +468,7 @@ impl Node {
         if let Some(peer) = except {
             targets.remove(&peer);
         }
-        let bytes = Frame::Flood(flood.clone()).encode();
+        let bytes = Frame::Publish(publish.clone()).encode();
         for link in targets.into_values() {
             self.outputs.push_back(Output::Transmit {
                 link,
@@ -534,9 +535,12 @@ impl Node {
     fn originate(&mut self, now: Time) {
         let seq = self.seq.advance();
         let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
-        let lsa = self
-            .key
-            .sign_lsa(seq, neighbors, self.config.lsa_lifetime_ms);
+        let lsa = self.key.sign_lsa(
+            seq,
+            neighbors,
+            Subscriptions::default(),
+            self.config.lsa_lifetime_ms,
+        );
         let entry = Entry {
             expires_at: now.plus_millis(u64::from(self.config.lsa_lifetime_ms)),
             lsa,

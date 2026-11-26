@@ -3,7 +3,7 @@
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{Config, LinkId, Node, Output, Time};
-use mesh_wire::{Frame, Hello, NeighborList, NodeId};
+use mesh_wire::{Frame, Hello, NeighborList, NodeId, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -57,6 +57,7 @@ impl Harness {
         let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
             seq,
             NeighborList::new(ids)?,
+            Subscriptions::default(),
             lifetime_ms,
         );
         self.node.receive(

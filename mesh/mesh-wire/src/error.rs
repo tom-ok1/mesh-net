@@ -34,6 +34,17 @@ pub enum DecodeErrorKind {
     TooManyNeighbors,
     /// The LSA neighbor list is not strictly ascending.
     NeighborsNotCanonical,
+    /// The LSA lists more than [`crate::MAX_SUBSCRIPTIONS`] patterns.
+    TooManyPatterns,
+    /// The LSA pattern list is not strictly ascending by bytes and then kind, or
+    /// holds a pattern that a prefix in the list covers.
+    PatternsNotCanonical,
+    /// A pattern kind byte is neither 0 (exact) nor 1 (prefix).
+    InvalidPatternKind(u8),
+    /// A pattern is longer than [`crate::MAX_TOPIC_LEN`] bytes, or exact and empty.
+    InvalidPatternLength,
+    /// A Publish topic is empty or longer than [`crate::MAX_TOPIC_LEN`] bytes.
+    InvalidTopicLength,
     /// Bytes remain after the last field.
     TrailingBytes,
     /// The announcement lists more than [`crate::MAX_ANNOUNCE_ADDRS`] addresses.
@@ -77,6 +88,17 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::NeighborsNotCanonical => {
                 f.write_str("LSA neighbors are not strictly ascending")
             }
+            DecodeErrorKind::TooManyPatterns => write!(
+                f,
+                "LSA lists more than {} patterns",
+                crate::MAX_SUBSCRIPTIONS
+            ),
+            DecodeErrorKind::PatternsNotCanonical => {
+                f.write_str("LSA patterns are not strictly ascending or one is covered by a prefix")
+            }
+            DecodeErrorKind::InvalidPatternKind(k) => write!(f, "invalid pattern kind {k}"),
+            DecodeErrorKind::InvalidPatternLength => f.write_str("invalid pattern length"),
+            DecodeErrorKind::InvalidTopicLength => f.write_str("invalid topic length"),
             DecodeErrorKind::TrailingBytes => f.write_str("trailing bytes after frame"),
             DecodeErrorKind::TooManyAddrs => write!(
                 f,
@@ -107,18 +129,46 @@ impl std::error::Error for DecodeError {}
 pub struct CapacityError {
     what: &'static str,
     len: usize,
+    min: usize,
     max: usize,
 }
 
 impl CapacityError {
     pub(crate) fn new(what: &'static str, len: usize, max: usize) -> Self {
-        Self { what, len, max }
+        Self {
+            what,
+            len,
+            min: 0,
+            max,
+        }
+    }
+
+    pub(crate) fn out_of_range(what: &'static str, len: usize, min: usize, max: usize) -> Self {
+        Self {
+            what,
+            len,
+            min,
+            max,
+        }
     }
 
     /// The length that was rejected.
     #[must_use]
     pub fn rejected_len(&self) -> usize {
         self.len
+    }
+
+    /// The smallest accepted length.
+    ///
+    /// ```
+    /// use mesh_wire::Topic;
+    ///
+    /// let err = Topic::new(Vec::new()).unwrap_err();
+    /// assert_eq!((err.rejected_len(), err.min()), (0, 1));
+    /// ```
+    #[must_use]
+    pub fn min(&self) -> usize {
+        self.min
     }
 
     /// The largest accepted length.
@@ -130,11 +180,19 @@ impl CapacityError {
 
 impl fmt::Display for CapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} has length {}, limit is {}",
-            self.what, self.len, self.max
-        )
+        if self.min > 0 {
+            write!(
+                f,
+                "{} has length {}, must be {} to {}",
+                self.what, self.len, self.min, self.max
+            )
+        } else {
+            write!(
+                f,
+                "{} has length {}, limit is {}",
+                self.what, self.len, self.max
+            )
+        }
     }
 }
 

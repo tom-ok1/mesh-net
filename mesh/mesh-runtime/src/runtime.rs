@@ -178,7 +178,7 @@ impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Send { dst, .. } => write!(f, "Send({dst})"),
-            Command::Publish { topic, .. } => write!(f, "Publish({})", topic.as_raw()),
+            Command::Publish { topic, .. } => write!(f, "Publish({topic})"),
             Command::Status { .. } => f.write_str("Status"),
         }
     }

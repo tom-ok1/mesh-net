@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::VerifyingKey;
-use mesh_wire::{Announce, AnnounceBody, Flood, FloodBody, Lsa, LsaBody, NodeId, Signature};
+use mesh_wire::{Announce, AnnounceBody, Lsa, LsaBody, NodeId, Publish, PublishBody, Signature};
 
 use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 
@@ -65,11 +65,13 @@ impl TrustedKeys {
     ///
     /// ```
     /// use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
-    /// use mesh_wire::NeighborList;
+    /// use mesh_wire::{NeighborList, Subscriptions};
     ///
     /// let key = NodeKey::from_seed([1; 32]);
     /// let trusted = TrustedKeys::new([key.node_id()])?;
-    /// let mut lsa = key.sign_lsa(1, NeighborList::default(), 1_000).into_lsa();
+    /// let mut lsa = key
+    ///     .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
+    ///     .into_lsa();
     /// lsa.body.seq = 2;
     /// let err = trusted.verify(lsa).unwrap_err();
     /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
@@ -110,7 +112,7 @@ impl TrustedKeys {
         Ok(VerifiedAnnounce::new(announce))
     }
 
-    /// Checks that `flood` was signed by its trusted origin, as [`TrustedKeys::verify`]
+    /// Checks that `publish` was signed by its trusted origin, as [`TrustedKeys::verify`]
     /// does for LSAs. Its signing tag differs from the LSA and announcement tags.
     ///
     /// # Errors
@@ -124,19 +126,21 @@ impl TrustedKeys {
     ///
     /// let key = NodeKey::from_seed([1; 32]);
     /// let trusted = TrustedKeys::new([key.node_id()])?;
-    /// let mut flood = key.sign_flood(1, Topic::from_raw(1), Payload::default(), 8).into_flood();
-    /// flood.body.topic = Topic::from_raw(2);
-    /// let err = trusted.verify_flood(flood).unwrap_err();
+    /// let mut publish = key
+    ///     .sign_publish(1, Topic::new(b"a".to_vec())?, Payload::default(), 8)
+    ///     .into_publish();
+    /// publish.body.topic = Topic::new(b"b".to_vec())?;
+    /// let err = trusted.verify_publish(publish).unwrap_err();
     /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn verify_flood(&self, flood: Flood) -> Result<VerifiedFlood, VerifyError> {
+    pub fn verify_publish(&self, publish: Publish) -> Result<VerifiedPublish, VerifyError> {
         self.check(
-            flood.body.origin,
-            &flood.body.signing_bytes(),
-            &flood.signature,
+            publish.body.origin,
+            &publish.body.signing_bytes(),
+            &publish.signature,
         )?;
-        Ok(VerifiedFlood::new(flood))
+        Ok(VerifiedPublish::new(publish))
     }
 
     fn check(
@@ -167,9 +171,14 @@ fn is_usable_identity(key: &VerifyingKey, id: &NodeId) -> bool {
 ///
 /// ```
 /// use mesh_identity::NodeKey;
-/// use mesh_wire::NeighborList;
+/// use mesh_wire::{NeighborList, Subscriptions};
 ///
-/// let lsa = NodeKey::from_seed([1; 32]).sign_lsa(1, NeighborList::default(), 1_000);
+/// let lsa = NodeKey::from_seed([1; 32]).sign_lsa(
+///     1,
+///     NeighborList::default(),
+///     Subscriptions::default(),
+///     1_000,
+/// );
 /// let shorter = lsa.with_lifetime_ms(400);
 /// assert_eq!(shorter.lifetime_ms(), 400);
 /// ```
@@ -254,8 +263,8 @@ impl VerifiedAnnounce {
     }
 }
 
-/// A Flood whose signature is known to be valid: signed locally or checked by
-/// [`TrustedKeys::verify_flood`].
+/// A Publish whose signature is known to be valid: signed locally or checked by
+/// [`TrustedKeys::verify_publish`].
 ///
 /// Only the unsigned ttl can change.
 ///
@@ -263,47 +272,48 @@ impl VerifiedAnnounce {
 /// use mesh_identity::NodeKey;
 /// use mesh_wire::{Payload, Topic};
 ///
-/// let flood = NodeKey::from_seed([1; 32]).sign_flood(1, Topic::from_raw(3), Payload::default(), 8);
-/// assert_eq!(flood.with_ttl(7).ttl(), 7);
+/// let publish = NodeKey::from_seed([1; 32]).sign_publish(1, Topic::new(b"t".to_vec())?, Payload::default(), 8);
+/// assert_eq!(publish.with_ttl(7).ttl(), 7);
+/// # Ok::<(), mesh_wire::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedFlood {
-    flood: Flood,
+pub struct VerifiedPublish {
+    publish: Publish,
 }
 
-impl VerifiedFlood {
-    pub(crate) fn new(flood: Flood) -> Self {
-        Self { flood }
+impl VerifiedPublish {
+    pub(crate) fn new(publish: Publish) -> Self {
+        Self { publish }
     }
 
     /// The signed content.
     #[must_use]
-    pub fn body(&self) -> &FloodBody {
-        &self.flood.body
+    pub fn body(&self) -> &PublishBody {
+        &self.publish.body
     }
 
     /// The remaining hops.
     #[must_use]
     pub fn ttl(&self) -> u8 {
-        self.flood.ttl
+        self.publish.ttl
     }
 
-    /// The same Flood with a rewritten ttl; the signature stays valid.
+    /// The same Publish with a rewritten ttl; the signature stays valid.
     #[must_use]
     pub fn with_ttl(mut self, ttl: u8) -> Self {
-        self.flood.ttl = ttl;
+        self.publish.ttl = ttl;
         self
     }
 
     /// The wire form, for sending.
     #[must_use]
-    pub fn as_flood(&self) -> &Flood {
-        &self.flood
+    pub fn as_publish(&self) -> &Publish {
+        &self.publish
     }
 
     /// Unwraps the wire form.
     #[must_use]
-    pub fn into_flood(self) -> Flood {
-        self.flood
+    pub fn into_publish(self) -> Publish {
+        self.publish
     }
 }

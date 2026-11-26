@@ -1,5 +1,7 @@
 use std::fmt;
 
+use mesh_wire::Topic;
+
 /// A point on this node's monotonic clock, in milliseconds since an arbitrary origin.
 /// Never compared with another node's clock (docs/adr/0011, Time).
 ///
@@ -42,18 +44,24 @@ impl Time {
     }
 }
 
-/// The id of an entity: 1 to 64 bytes of UTF-8 chosen by the application.
+/// The id of an entity: 1 to 64 bytes of UTF-8 chosen by the application. It is
+/// also the mesh topic the entity is published on (docs/adr/0012).
 ///
 /// ```
 /// use messaging_proto::EntityId;
 ///
-/// assert_eq!(EntityId::new("drone-a")?.as_str(), "drone-a");
+/// let id = EntityId::new("drone-a")?;
+/// assert_eq!(id.as_str(), "drone-a");
+/// assert_eq!(id.topic().as_bytes(), b"drone-a");
 /// assert!(EntityId::new("").is_err());
 /// assert!(EntityId::new("x".repeat(65)).is_err());
 /// # Ok::<(), messaging_proto::InvalidEntityId>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EntityId(String);
+pub struct EntityId {
+    text: String,
+    topic: Topic,
+}
 
 impl EntityId {
     /// The longest id, in bytes.
@@ -65,23 +73,51 @@ impl EntityId {
     ///
     /// [`InvalidEntityId`] if `id` is empty or longer than [`EntityId::MAX_LEN`] bytes.
     pub fn new(id: impl Into<String>) -> Result<Self, InvalidEntityId> {
-        let id = id.into();
-        if id.is_empty() || id.len() > Self::MAX_LEN {
-            return Err(InvalidEntityId { len: id.len() });
+        let text = id.into();
+        let len = text.len();
+        if len > Self::MAX_LEN {
+            return Err(InvalidEntityId { len });
         }
-        Ok(Self(id))
+        let topic = Topic::new(text.as_bytes()).map_err(|_| InvalidEntityId { len })?;
+        Ok(Self { text, topic })
+    }
+
+    /// The id of the entity published on `topic`, if the topic is UTF-8.
+    ///
+    /// ```
+    /// use mesh_wire::Topic;
+    /// use messaging_proto::EntityId;
+    ///
+    /// let topic = Topic::new(b"pump".to_vec())?;
+    /// assert_eq!(EntityId::from_topic(&topic), Some(EntityId::new("pump")?));
+    /// assert_eq!(EntityId::from_topic(&Topic::new(vec![0xff])?), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn from_topic(topic: &Topic) -> Option<Self> {
+        let text = std::str::from_utf8(topic.as_bytes()).ok()?;
+        Some(Self {
+            text: text.to_owned(),
+            topic: topic.clone(),
+        })
     }
 
     /// The id as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// The mesh topic the entity is published on: the id's bytes.
+    #[must_use]
+    pub fn topic(&self) -> &Topic {
+        &self.topic
     }
 }
 
 impl fmt::Display for EntityId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 

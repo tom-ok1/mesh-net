@@ -7,9 +7,6 @@ use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, Status};
 
-/// The topic entities are published on (docs/adr/0011, Wire format).
-pub const ENTITY_TOPIC: Topic = Topic::from_raw(1);
-
 /// How often an author repeats a Create or a Query for an open task.
 pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
 
@@ -108,7 +105,7 @@ pub enum Event {
 pub enum Output {
     /// Publish `payload` on `topic` with the mesh.
     Publish {
-        /// Always [`ENTITY_TOPIC`].
+        /// The entity's id (docs/adr/0012).
         topic: Topic,
         /// An encoded message.
         payload: Vec<u8>,
@@ -463,7 +460,7 @@ impl Engine {
         self.entities
             .insert(record.entity.id.clone(), record.clone());
         self.outputs.push_back(Output::Publish {
-            topic: ENTITY_TOPIC,
+            topic: record.entity.id.topic().clone(),
             payload,
         });
         self.event(Event::EntityChanged(record.clone()));
@@ -471,8 +468,8 @@ impl Engine {
     }
 
     /// Takes a payload the mesh delivered from a publish, with its verified origin.
-    pub fn receive_published(&mut self, now: Time, origin: NodeId, topic: Topic, payload: &[u8]) {
-        if topic != ENTITY_TOPIC || origin == self.me {
+    pub fn receive_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
+        if EntityId::from_topic(topic).is_none() || origin == self.me {
             return;
         }
         let Ok(Message::Entity(entity)) = Message::decode(payload) else {

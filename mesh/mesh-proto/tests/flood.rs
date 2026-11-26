@@ -7,12 +7,14 @@ use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{
     Addressed, Config, FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW, LinkId, Node, Output, Time,
 };
-use mesh_wire::{Flood, Frame, Hello, NodeId, Payload, Signature, Topic};
+use mesh_wire::{Frame, Hello, NodeId, Payload, Publish as Flood, Signature, Topic};
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const TOPIC: Topic = Topic::from_raw(7);
+fn topic() -> Result<Topic, mesh_wire::CapacityError> {
+    Topic::new(b"seven".to_vec())
+}
 
 struct Harness {
     node: Node,
@@ -58,12 +60,12 @@ impl Harness {
         let payload = Payload::new(payload.to_vec())?;
         Ok(self
             .key(origin)?
-            .sign_flood(seq, TOPIC, payload, ttl)
-            .into_flood())
+            .sign_publish(seq, topic()?, payload, ttl)
+            .into_publish())
     }
 
     fn receive(&mut self, link: u64, flood: Flood) {
-        let bytes = Frame::Flood(flood).encode();
+        let bytes = Frame::Publish(flood).encode();
         self.node.receive(self.now, LinkId::from_raw(link), &bytes);
     }
 
@@ -76,7 +78,9 @@ fn delivered(outputs: &[Output]) -> Vec<(NodeId, Addressed, Vec<u8>)> {
     outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Deliver { src, to, payload } => Some((*src, *to, payload.as_bytes().to_vec())),
+            Output::Deliver { src, to, payload } => {
+                Some((*src, to.clone(), payload.as_bytes().to_vec()))
+            }
             _ => None,
         })
         .collect()
@@ -92,7 +96,7 @@ fn sent_floods(outputs: &[Output]) -> Vec<(LinkId, Flood, bool)> {
                 bytes,
                 droppable,
             } => match Frame::decode(bytes) {
-                Ok(Frame::Flood(flood)) => Some((*link, flood, *droppable)),
+                Ok(Frame::Publish(flood)) => Some((*link, flood, *droppable)),
                 _ => None,
             },
             _ => None,
@@ -108,7 +112,7 @@ fn publish_sends_one_droppable_copy_per_neighbour_and_delivers_nothing_here() ->
     h.adjacent(9, 2)?;
     h.drain();
 
-    h.node.publish(TOPIC, Payload::new(b"state".to_vec())?);
+    h.node.publish(topic()?, Payload::new(b"state".to_vec())?);
     let outputs = h.drain();
     assert!(delivered(&outputs).is_empty(), "publish delivered locally");
     let sent = sent_floods(&outputs);
@@ -133,7 +137,7 @@ fn publishes_take_increasing_seqs_from_the_start_time() -> TestResult {
     h.adjacent(1, 1)?;
     h.drain();
     for _ in 0..3 {
-        h.node.publish(TOPIC, Payload::default());
+        h.node.publish(topic()?, Payload::default());
     }
     let seqs: Vec<u64> = sent_floods(&h.drain())
         .iter()
@@ -156,7 +160,7 @@ fn accepted_flood_is_delivered_and_forwarded_to_every_other_neighbour() -> TestR
     let outputs = h.drain();
     assert_eq!(
         delivered(&outputs),
-        vec![(h.id(1)?, Addressed::Topic(TOPIC), b"hello".to_vec())]
+        vec![(h.id(1)?, Addressed::Topic(topic()?), b"hello".to_vec())]
     );
     let sent = sent_floods(&outputs);
     let links: BTreeSet<LinkId> = sent.iter().map(|(link, _, _)| *link).collect();
@@ -231,12 +235,14 @@ fn forged_untrusted_and_echoed_floods_are_dropped() -> TestResult {
 
     let stranger = NodeKey::from_seed([99; 32]);
     let untrusted = stranger
-        .sign_flood(5, TOPIC, Payload::default(), 10)
-        .into_flood();
+        .sign_publish(5, topic()?, Payload::default(), 10)
+        .into_publish();
     h.receive(1, untrusted);
 
     let me = NodeKey::from_seed([1; 32]);
-    let echo = me.sign_flood(5, TOPIC, Payload::default(), 10).into_flood();
+    let echo = me
+        .sign_publish(5, topic()?, Payload::default(), 10)
+        .into_publish();
     h.receive(1, echo);
 
     let mut unsigned = h.signed(2, 6, 10, b"x")?;
@@ -266,7 +272,7 @@ fn forged_copy_sent_ahead_does_not_stop_the_genuine_one() -> TestResult {
     h.receive(1, genuine);
     assert_eq!(
         delivered(&h.drain()),
-        vec![(h.id(1)?, Addressed::Topic(TOPIC), b"genuine".to_vec())]
+        vec![(h.id(1)?, Addressed::Topic(topic()?), b"genuine".to_vec())]
     );
     Ok(())
 }

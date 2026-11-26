@@ -19,9 +19,10 @@
 //! sim.run_for(1_000)?;
 //! assert_eq!(sim.delivered(2), &[(sim.id(0).unwrap(), b"hi".to_vec())]);
 //!
-//! sim.publish(1, Topic::from_raw(4), b"all")?;
+//! let topic = Topic::new(b"four".to_vec())?;
+//! sim.publish(1, topic.clone(), b"all")?;
 //! sim.run_for(1_000)?;
-//! assert_eq!(sim.flooded(0), &[(sim.id(1).unwrap(), Topic::from_raw(4), b"all".to_vec())]);
+//! assert_eq!(sim.flooded(0), &[(sim.id(1).unwrap(), topic, b"all".to_vec())]);
 //! assert!(sim.flooded(1).is_empty());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -1286,7 +1287,7 @@ impl Sim {
                     payload,
                 } => {
                     let payload = payload.into_bytes();
-                    self.collect(i, src, Addressed::Topic(topic), &payload);
+                    self.collect(i, src, Addressed::Topic(topic.clone()), &payload);
                     if let Some(log) = self.flooded.get_mut(i) {
                         log.push((src, topic, payload));
                     }

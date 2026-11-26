@@ -2,7 +2,7 @@
 //!
 //! The format is specified in docs/adr/0003-mvp-link-state.md (link frames),
 //! docs/adr/0004-predefined-node-autoconnect.md (announcements) and
-//! docs/adr/0005-flooding-and-application-contract.md (Flood). Every value that can be
+//! docs/adr/0012-publish-to-subscribers.md (Publish, topics and subscriptions). Every value that can be
 //! encoded is valid: bounds and canonical forms are checked when values are built, so
 //! [`Frame::encode`] cannot fail and its output always decodes back to the same frame.
 //!
@@ -24,11 +24,13 @@ mod announce;
 mod error;
 mod frame;
 mod reader;
+mod topic;
 mod types;
 
 pub use announce::{
     AddrList, Announce, AnnounceBody, MAX_ADDR_LEN, MAX_ANNOUNCE_ADDRS, MAX_ANNOUNCE_LEN,
 };
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
-pub use frame::{Data, Flood, FloodBody, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, VERSION};
-pub use types::{MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature, Topic};
+pub use frame::{Data, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, Publish, PublishBody, VERSION};
+pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
+pub use types::{MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature};

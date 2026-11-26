@@ -41,9 +41,8 @@ mod types;
 pub mod wire;
 
 pub use engine::{
-    Counters, CreateError, Creation, ENTITY_TOPIC, Engine, Event, NewEntity, NewTask, Output,
-    PendingCreate, PublishError, Record, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskView,
-    UpdateError,
+    Counters, CreateError, Creation, Engine, Event, NewEntity, NewTask, Output, PendingCreate,
+    PublishError, Record, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskView, UpdateError,
 };
 pub use typed::{AcceptList, Accepts, BodyError, EntityType, TaskType};
 pub use types::{

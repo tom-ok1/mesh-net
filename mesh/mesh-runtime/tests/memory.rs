@@ -430,14 +430,17 @@ async fn publish_reaches_every_other_node_and_not_the_origin() {
         runtimes.next().unwrap(),
         runtimes.next().unwrap(),
     );
-    let topic = Topic::from_raw(3);
+    let topic = Topic::new(b"three".to_vec()).unwrap();
     let driver = async {
         assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[2])).await);
-        handles[0].publish(topic, b"to all".to_vec()).await.unwrap();
+        handles[0]
+            .publish(topic.clone(), b"to all".to_vec())
+            .await
+            .unwrap();
         for d in deliveries.iter_mut().skip(1) {
             let got = d.next().await.unwrap();
             assert_eq!(got.src, ids[0]);
-            assert_eq!(got.to, Addressed::Topic(topic));
+            assert_eq!(got.to, Addressed::Topic(topic.clone()));
             assert_eq!(got.payload, b"to all".to_vec());
         }
         assert!(advance_until(&handles[1], 1_000, |s| s.reachable.contains(&ids[0])).await);
@@ -478,7 +481,7 @@ async fn full_writer_queue_drops_floods_and_keeps_the_link() {
         stall_dialed_links_of(&net, 0).unwrap();
         for _ in 0..8 {
             handles[0]
-                .publish(Topic::from_raw(1), b"x".to_vec())
+                .publish(Topic::new(b"one".to_vec()).unwrap(), b"x".to_vec())
                 .await
                 .unwrap();
         }
