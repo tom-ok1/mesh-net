@@ -1,12 +1,13 @@
-//! ADR 0011: three messaging nodes in one process over QUIC on loopback, A - B - C.
-//! C publishes an entity, A creates a task for it through the relay B, and C's agent
-//! follows it to DONE, ok, which A sees.
+//! ADR 0011 and ADR 0012: three messaging nodes in one process over QUIC on
+//! loopback, A - B - C. A watches C's entity, creates a task for it through the
+//! relay B, and C's agent follows it to DONE, ok, which A sees. Once A's watch is
+//! dropped, A forgets the entity and can no longer create a task for it.
 
 use std::time::Duration;
 
 use messaging_node::{
-    BodyError, Discovery, EntityId, EntityKind, EntityType, Event, Messaging, NodeConfig, Outcome,
-    Seen, TaskKind, TaskState, TaskType, accepts, node_id,
+    BodyError, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event, Messaging,
+    NodeConfig, Outcome, Pattern, Seen, TaskKind, TaskState, TaskType, Watch, accepts, node_id,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -63,24 +64,33 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     Ok(config)
 }
 
-async fn until_seen(at: &Messaging, owner: &Messaging, id: &EntityId) -> TestResult<Seen<Pump>> {
-    let (_, mut watch) = at.watch_entities().await?;
+/// Watches `id` at `at` until a publish of it by `owner` arrives; the watch keeps the
+/// record held.
+async fn until_seen(
+    at: &Messaging,
+    owner: &Messaging,
+    id: &EntityId,
+) -> TestResult<(Seen<Pump>, Watch)> {
+    let pattern = Pattern::topic(id.topic());
+    let (_, mut watch) = at.watch_entities(pattern.clone()).await?;
     loop {
         owner.publish(id, 60_000, &Pump { on: false }).await?;
         let heard = tokio::time::timeout(PROBE, watch.next()).await;
         let from_owner = matches!(
             heard,
-            Ok(Some(Event::EntityChanged(ref r))) if &r.entity.id == id && r.owner == owner.node_id()
+            Ok(Some(Event::EntityChanged(ref r))) if &r.id == id && r.owner == owner.node_id()
         );
         if from_owner && at.mesh_status().await?.reachable.contains(&owner.node_id()) {
             break;
         }
     }
-    at.entities::<Pump>()
+    let seen = at
+        .entities::<Pump>(&pattern)
         .await?
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
-        .ok_or_else(|| "the entity vanished".into())
+        .ok_or("the entity vanished")?;
+    Ok((seen, watch))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -102,7 +112,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     };
     let driver = async {
         let id = EntityId::new("pump-c")?;
-        let pump = until_seen(&ma, &mc, &id).await?;
+        let (pump, pump_watch) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(pump.owner, node_id(sc));
         assert_eq!(pump.accepts, vec![Start::KIND]);
 
@@ -128,6 +138,21 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         }
         let held: Vec<_> = keep_b.tasks().await?;
         assert!(held.is_empty(), "the relay held a task: {held:?}");
+        assert!(
+            keep_b.records().await?.is_empty(),
+            "the relay holds an entity it does not watch"
+        );
+
+        drop(pump_watch);
+        while ma.records().await?.iter().any(|r| r.id == id) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            ma.create_task(&pump, 30_000, &Start { litres: 1 })
+                .await
+                .map(|t| t.view.id),
+            Err(Error::Create(CreateError::UnknownAssignee))
+        );
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let outcome = tokio::time::timeout(DEADLINE, async {
@@ -205,7 +230,7 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
             body: vec![9, 9],
         })
         .await?;
-        let read = m.entities::<Pump>().await?;
+        let read = m.entities::<Pump>(&"**".parse()?).await?;
         let counters = m.counters().await?;
         Ok::<_, Box<dyn std::error::Error>>((read, counters))
     };

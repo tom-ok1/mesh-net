@@ -32,7 +32,6 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
     Ok(vec![
         (
             Message::Entity(Entity {
-                id: id("a")?,
                 kind: EntityKind::from_raw(2),
                 version: 3,
                 live: true,
@@ -41,8 +40,7 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
                 body: b"x".to_vec(),
             }),
             vec![
-                1, 1, 1, b'a', 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 5, 0,
-                1, b'x',
+                1, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 5, 0, 1, b'x',
             ],
         ),
         (
@@ -161,19 +159,22 @@ fn oversize_input_is_rejected() {
 fn invalid_fields_are_rejected() {
     let (_, entity) = golden().unwrap().remove(0);
     let mut live = entity.clone();
-    live[14] = 2;
+    live[12] = 2;
     assert!(matches!(
         Message::decode(&live),
         Err(DecodeError::Invalid(_))
     ));
-    let mut empty_id = vec![1, 1, 0];
-    empty_id.extend_from_slice(&entity[4..]);
+    let (_, create) = golden().unwrap().remove(1);
+    let id_at = 2 + 16 + 32 + 32;
+    let mut empty_id = create[..id_at].to_vec();
+    empty_id.push(0);
+    empty_id.extend_from_slice(&create[id_at + 2..]);
     assert!(matches!(
         Message::decode(&empty_id),
         Err(DecodeError::Invalid(_))
     ));
-    let mut not_utf8 = entity.clone();
-    not_utf8[3] = 0xff;
+    let mut not_utf8 = create.clone();
+    not_utf8[id_at + 1] = 0xff;
     assert!(matches!(
         Message::decode(&not_utf8),
         Err(DecodeError::Invalid(_))
@@ -190,7 +191,6 @@ fn invalid_fields_are_rejected() {
 fn more_than_255_accepted_kinds_is_too_large() {
     let entity = |n: u16| {
         Message::Entity(Entity {
-            id: id("a").unwrap(),
             kind: EntityKind::from_raw(0),
             version: 0,
             live: true,
@@ -207,7 +207,6 @@ fn more_than_255_accepted_kinds_is_too_large() {
 fn a_message_one_byte_over_the_payload_is_too_large() {
     let with_body = |len: usize| {
         Message::Entity(Entity {
-            id: id("a").unwrap(),
             kind: EntityKind::from_raw(0),
             version: 0,
             live: true,
@@ -242,7 +241,6 @@ mod prop {
 
         #[test]
         fn entities_round_trip(
-            name in "[a-z]{1,64}",
             kind in any::<u16>(),
             version in any::<u64>(),
             live in any::<bool>(),
@@ -251,7 +249,6 @@ mod prop {
             body in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
             let message = Message::Entity(Entity {
-                id: id(&name).unwrap(),
                 kind: EntityKind::from_raw(kind),
                 version,
                 live,

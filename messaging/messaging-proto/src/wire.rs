@@ -1,6 +1,7 @@
 //! The binary format of the four messages (docs/adr/0011, Wire format): a format
 //! version byte, a message kind byte, then fields in a fixed order with explicit
-//! lengths, all integers big-endian.
+//! lengths, all integers big-endian. An entity carries no id: it is published on the
+//! topic that is its id, and a receiver takes the id from there (docs/adr/0012).
 
 use std::fmt;
 
@@ -19,11 +20,10 @@ const KIND_CREATE: u8 = 2;
 const KIND_QUERY: u8 = 3;
 const KIND_STATUS: u8 = 4;
 
-/// An entity as published: the envelope messaging reads and the body it carries.
+/// An entity as published: the envelope messaging reads and the body it carries. Its
+/// id is the topic it is published on, not a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
-    /// The id, chosen by the application.
-    pub id: EntityId,
     /// How the body is decoded.
     pub kind: EntityKind,
     /// Assigned by the owner's engine; higher is newer.
@@ -86,7 +86,7 @@ pub struct Report {
 /// One messaging message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Published by the entity's owner on the entity topic.
+    /// Published by the entity's owner on the topic that is the entity's id.
     Entity(Entity),
     /// Sent by a task's author to its owner.
     Create(Create),
@@ -166,7 +166,6 @@ impl Message {
         match self {
             Message::Entity(e) => {
                 w.u8(KIND_ENTITY);
-                w.entity_id(&e.id);
                 w.u16(e.kind.as_raw());
                 w.u64(e.version);
                 w.u8(u8::from(e.live));
@@ -231,7 +230,6 @@ impl Message {
         }
         let message = match r.u8()? {
             KIND_ENTITY => {
-                let id = r.entity_id()?;
                 let kind = EntityKind::from_raw(r.u16()?);
                 let version = r.u64()?;
                 let live = match r.u8()? {
@@ -246,7 +244,6 @@ impl Message {
                     .collect::<Result<Vec<_>, _>>()?;
                 let body = r.bytes()?;
                 Message::Entity(Entity {
-                    id,
                     kind,
                     version,
                     live,
