@@ -1,5 +1,5 @@
 [package]
-name = "messaging-node"
+name = "coordination-node"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-messaging-proto.workspace = true
+coordination-proto.workspace = true
 mesh-node.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 getrandom.workspace = true

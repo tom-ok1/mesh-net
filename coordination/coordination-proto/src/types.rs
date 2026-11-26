@@ -4,7 +4,7 @@ use std::fmt;
 /// Never compared with another node's clock (docs/adr/0011, Time).
 ///
 /// ```
-/// use messaging_proto::Time;
+/// use coordination_proto::Time;
 ///
 /// assert_eq!(Time::from_millis(5).plus_millis(2).as_millis(), 7);
 /// assert_eq!(Time::from_millis(5).millis_until(Time::from_millis(9)), 4);
@@ -45,12 +45,12 @@ impl Time {
 /// The id of an entity: 1 to 64 bytes of UTF-8 chosen by the application.
 ///
 /// ```
-/// use messaging_proto::EntityId;
+/// use coordination_proto::EntityId;
 ///
 /// assert_eq!(EntityId::new("drone-a")?.as_str(), "drone-a");
 /// assert!(EntityId::new("").is_err());
 /// assert!(EntityId::new("x".repeat(65)).is_err());
-/// # Ok::<(), messaging_proto::InvalidEntityId>(())
+/// # Ok::<(), coordination_proto::InvalidEntityId>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntityId(String);
@@ -113,10 +113,10 @@ impl fmt::Display for InvalidEntityId {
 impl std::error::Error for InvalidEntityId {}
 
 /// The kind of an entity: a number chosen by applications that names both what the
-/// body means and how it is encoded. Messaging compares kinds and never interprets them.
+/// body means and how it is encoded. Coordination compares kinds and never interprets them.
 ///
 /// ```
-/// use messaging_proto::EntityKind;
+/// use coordination_proto::EntityKind;
 ///
 /// assert_eq!(EntityKind::from_raw(3).as_raw(), 3);
 /// ```
@@ -140,7 +140,7 @@ impl EntityKind {
 /// The kind of a task, chosen by applications like [`EntityKind`].
 ///
 /// ```
-/// use messaging_proto::TaskKind;
+/// use coordination_proto::TaskKind;
 ///
 /// assert_eq!(TaskKind::from_raw(9).as_raw(), 9);
 /// ```
@@ -164,7 +164,7 @@ impl TaskKind {
 /// The id of a task: 16 bytes drawn from the engine's seeded generator.
 ///
 /// ```
-/// use messaging_proto::TaskId;
+/// use coordination_proto::TaskId;
 ///
 /// assert_eq!(TaskId::from_bytes([1; 16]).as_bytes(), &[1; 16]);
 /// assert_eq!(TaskId::from_bytes([0xab; 16]).to_string(), "ab".repeat(16));
@@ -198,7 +198,7 @@ impl fmt::Display for TaskId {
 /// Where a task is: PENDING, then RUNNING, then DONE. It only moves forward.
 ///
 /// ```
-/// use messaging_proto::{Cause, Outcome, TaskState};
+/// use coordination_proto::{Cause, Outcome, TaskState};
 ///
 /// assert!(TaskState::Pending < TaskState::Running);
 /// assert!(TaskState::Running < TaskState::Done(Outcome::Ok));

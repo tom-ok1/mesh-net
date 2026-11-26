@@ -1,5 +1,5 @@
 [package]
-name = "messaging-proto"
+name = "coordination-sim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,10 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-mesh-wire.workspace = true
-
-[dev-dependencies]
-proptest.workspace = true
+coordination-proto.workspace = true
+mesh-sim.workspace = true
+mesh-types.workspace = true
 
 [lints]
 workspace = true

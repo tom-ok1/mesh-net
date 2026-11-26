@@ -1,24 +1,26 @@
-//! Deterministic simulation of the messaging layer: one messaging-proto [`Engine`]
+//! Deterministic simulation of the coordination layer: one coordination-proto [`Engine`]
 //! per node of a mesh-sim network (docs/adr/0011).
 //!
-//! Every run is a pure function of its seed and the calls made on [`MessagingSim`].
+//! Every run is a pure function of its seed and the calls made on [`CoordinationSim`].
 //! Each node reads its own clock, offset from the others by up to four hours, so no
 //! rule that compared two nodes' clocks could pass. Deliveries reach an engine at the
 //! instant they arrive; a [`Fault`] hook drops, duplicates or delays them on the way.
 //!
 //! ```
-//! use messaging_proto::{EntityId, EntityKind, NewEntity};
-//! use messaging_sim::{Config, MessagingSim};
+//! use std::time::Duration;
 //!
-//! let mut sim = MessagingSim::new(1, 3, Config::default())?;
+//! use coordination_proto::{EntityId, EntityKind, NewEntity};
+//! use coordination_sim::{Config, CoordinationSim};
+//!
+//! let mut sim = CoordinationSim::new(1, 3, Config::default())?;
 //! sim.mesh_mut().connect(0, 1);
 //! sim.mesh_mut().connect(1, 2);
 //! sim.run_for(10_000)?;
 //! let id = EntityId::new("pump")?;
-//! sim.publish(0, NewEntity {
+//! sim.publish_entity(0, NewEntity {
 //!     id: id.clone(),
 //!     kind: EntityKind::from_raw(1),
-//!     lifetime_ms: 30_000,
+//!     lifetime: Duration::from_millis(30_000),
 //!     accepts: vec![],
 //!     live: true,
 //!     body: b"on".to_vec(),
@@ -31,13 +33,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use mesh_sim::{Addressed, Arrival, Config, Sim, Time as MeshTime, Violation};
-use mesh_wire::NodeId;
-use messaging_proto::wire::Message;
-use messaging_proto::{
-    CreateError, Creation, Engine, EntityId, Event, NewEntity, NewTask, Output, PublishError,
-    Record, TaskId, TaskState, TaskView, Time, UpdateError,
+use coordination_proto::wire::Message;
+use coordination_proto::{
+    CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
+    PublishError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
+pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
+use mesh_types::NodeId;
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
@@ -58,7 +60,7 @@ pub enum Fault {
 /// Decides the [`Fault`] of each delivery.
 pub type FaultHook = Box<dyn FnMut(&Arrival) -> Fault>;
 
-/// Why [`MessagingSim::create_task`] failed.
+/// Why [`CoordinationSim::create_task`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskError {
     /// The engine refused it.
@@ -81,7 +83,7 @@ impl fmt::Display for TaskError {
 
 impl std::error::Error for TaskError {}
 
-/// A message an engine handed to the mesh to send, as logged by [`MessagingSim::sent`].
+/// A message an engine handed to the mesh to send, as logged by [`CoordinationSim::sent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     /// The simulated time it was sent.
@@ -92,8 +94,8 @@ pub struct Sent {
     pub message: Message,
 }
 
-/// A mesh-sim network with a messaging engine on every node.
-pub struct MessagingSim {
+/// A mesh-sim network with a coordination engine on every node.
+pub struct CoordinationSim {
     mesh: Sim,
     seed: u64,
     engines: Vec<Engine>,
@@ -108,9 +110,9 @@ pub struct MessagingSim {
     fault: Option<FaultHook>,
 }
 
-impl fmt::Debug for MessagingSim {
+impl fmt::Debug for CoordinationSim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessagingSim")
+        f.debug_struct("CoordinationSim")
             .field("mesh", &self.mesh)
             .field("engines", &self.engines.len())
             .field("offsets", &self.offsets)
@@ -118,7 +120,7 @@ impl fmt::Debug for MessagingSim {
     }
 }
 
-impl MessagingSim {
+impl CoordinationSim {
     /// Creates `n` mutually trusting nodes with no links, each with an engine and a
     /// clock offset drawn from `seed`.
     ///
@@ -208,7 +210,7 @@ impl MessagingSim {
 
     /// Node `i`'s unexpired record of `id`.
     #[must_use]
-    pub fn entity(&self, i: usize, id: &EntityId) -> Option<&Record> {
+    pub fn entity(&self, i: usize, id: &EntityId) -> Option<&EntityRecord> {
         self.engines.get(i)?.entity(self.local_now(i), id)
     }
 
@@ -257,12 +259,16 @@ impl MessagingSim {
     /// # Errors
     ///
     /// The engine's [`PublishError`].
-    pub fn publish(&mut self, i: usize, entity: NewEntity) -> Result<Record, PublishError> {
+    pub fn publish_entity(
+        &mut self,
+        i: usize,
+        entity: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
         let now = self.local_now(i);
         let Some(engine) = self.engines.get_mut(i) else {
             return Err(PublishError::TooLarge);
         };
-        let record = engine.publish(now, entity)?;
+        let record = engine.publish_entity(now, entity)?;
         self.flush(i);
         Ok(record)
     }
@@ -317,7 +323,7 @@ impl MessagingSim {
     pub fn inject_sent(&mut self, i: usize, src: NodeId, payload: &[u8]) {
         let now = self.local_now(i);
         if let Some(engine) = self.engines.get_mut(i) {
-            engine.receive_sent(now, src, payload);
+            engine.receive(now, Source::Sent { claimed: src }, payload);
         }
         self.flush(i);
     }
@@ -453,12 +459,7 @@ impl MessagingSim {
         let Some(engine) = self.engines.get_mut(i) else {
             return;
         };
-        match arrival.to {
-            Addressed::Topic(topic) => {
-                engine.receive_published(now, arrival.src, topic, &arrival.payload);
-            }
-            _ => engine.receive_sent(now, arrival.src, &arrival.payload),
-        }
+        engine.receive(now, arrival.from, &arrival.payload);
         self.flush(i);
     }
 

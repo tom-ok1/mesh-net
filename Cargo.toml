@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "mesh/*",
-    "messaging/*",
+    "coordination/*",
     "xtask",
     "harness/canary",
 ]
@@ -15,6 +15,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+mesh-types = { path = "mesh/mesh-types" }
 mesh-wire = { path = "mesh/mesh-wire" }
 mesh-identity = { path = "mesh/mesh-identity" }
 mesh-link = { path = "mesh/mesh-link" }
@@ -24,9 +25,9 @@ mesh-proto = { path = "mesh/mesh-proto" }
 mesh-runtime = { path = "mesh/mesh-runtime" }
 mesh-sim = { path = "mesh/mesh-sim" }
 mesh-node = { path = "mesh/mesh-node" }
-messaging-proto = { path = "messaging/messaging-proto" }
-messaging-sim = { path = "messaging/messaging-sim" }
-messaging-node = { path = "messaging/messaging-node" }
+coordination-proto = { path = "coordination/coordination-proto" }
+coordination-sim = { path = "coordination/coordination-sim" }
+coordination-node = { path = "coordination/coordination-node" }
 proptest = "1"
 ed25519-dalek = "3"
 curve25519-dalek = "5"
@@ -67,6 +68,9 @@ large_futures = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev.package.mesh-types]
+opt-level = 2
+
 [profile.dev.package.mesh-wire]
 opt-level = 2
 
@@ -79,8 +83,8 @@ opt-level = 2
 [profile.dev.package.mesh-sim]
 opt-level = 2
 
-[profile.dev.package.messaging-proto]
+[profile.dev.package.coordination-proto]
 opt-level = 2
 
-[profile.dev.package.messaging-sim]
+[profile.dev.package.coordination-sim]
 opt-level = 2

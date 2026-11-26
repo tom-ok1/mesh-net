@@ -42,6 +42,7 @@ pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
 pub use flood::{FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW};
-pub use node::{Addressed, LinkId, Node, Output, SendError};
+pub use mesh_wire::Source;
+pub use node::{LinkId, Node, Output, SendError};
 pub use seq::MAX_SEQ;
 pub use time::Time;

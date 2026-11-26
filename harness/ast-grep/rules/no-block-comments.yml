@@ -11,7 +11,7 @@ rule:
     regex: '^/\*[*!][^*/]'
 files:
   - mesh/**/*.rs
-  - messaging/**/*.rs
+  - coordination/**/*.rs
 ignores:
   - "**/tests/**"
   - "**/benches/**"

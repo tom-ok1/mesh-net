@@ -31,4 +31,6 @@ pub use announce::{
 };
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
 pub use frame::{Data, Flood, FloodBody, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, VERSION};
-pub use types::{MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature, Topic};
+pub use types::{
+    MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature, Source, Topic,
+};

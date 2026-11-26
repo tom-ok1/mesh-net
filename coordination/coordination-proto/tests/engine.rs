@@ -1,13 +1,30 @@
-use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
-use messaging_proto::wire::{Entity, Message, Report, Status};
-use messaging_proto::{
+use std::time::Duration;
+
+use coordination_proto::wire::{Entity, Message, Report, TaskStatus};
+use coordination_proto::{
     AcceptList, Accepts, BodyError, Cause, CreateError, Creation, ENTITY_TOPIC, Engine, EntityId,
     EntityKind, EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError,
     TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
     Time, UpdateError, accepts,
 };
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId, Source, Topic};
 
 const KIND: TaskKind = TaskKind::from_raw(7);
+
+trait Delivered {
+    fn receive_sent(&mut self, now: Time, claimed: NodeId, payload: &[u8]);
+    fn receive_published(&mut self, now: Time, origin: NodeId, topic: Topic, payload: &[u8]);
+}
+
+impl Delivered for Engine {
+    fn receive_sent(&mut self, now: Time, claimed: NodeId, payload: &[u8]) {
+        self.receive(now, Source::Sent { claimed }, payload);
+    }
+
+    fn receive_published(&mut self, now: Time, origin: NodeId, topic: Topic, payload: &[u8]) {
+        self.receive(now, Source::Published { origin, topic }, payload);
+    }
+}
 
 fn node(n: u8) -> NodeId {
     NodeId::from_bytes([n; 32])
@@ -31,7 +48,7 @@ fn new_entity(id: &str, lifetime_ms: u64, accepts: Vec<TaskKind>) -> TestResult<
     Ok(NewEntity {
         id: eid(id)?,
         kind: EntityKind::from_raw(1),
-        lifetime_ms,
+        lifetime: Duration::from_millis(lifetime_ms),
         accepts,
         live: true,
         body: Vec::new(),
@@ -83,7 +100,7 @@ struct Pair {
 impl Pair {
     fn new() -> TestResult<Self> {
         let mut owner = engine(2);
-        owner.publish(at(0), new_entity("e", 600_000, vec![KIND])?)?;
+        owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
         let mut author = engine(1);
         for p in published(&mut owner) {
             author.receive_published(at(0), node(2), ENTITY_TOPIC, &p);
@@ -97,7 +114,7 @@ impl Pair {
             NewTask {
                 assignee: eid("e")?,
                 kind: KIND,
-                lifetime_ms,
+                lifetime: Duration::from_millis(lifetime_ms),
                 spec: b"go".to_vec(),
             },
         )?
@@ -243,7 +260,7 @@ fn a_query_from_another_node_is_not_answered_and_an_unknown_id_is() {
         sends(&mut p.owner).unwrap(),
         vec![(
             node(3),
-            Message::Status(Status {
+            Message::Status(TaskStatus {
                 task: other,
                 report: None
             })
@@ -259,7 +276,7 @@ fn unknown_after_a_status_reports_the_task_lost() {
     for (_, m) in sends(&mut p.owner).unwrap() {
         p.author.receive_sent(at(2), node(2), &encode(&m).unwrap());
     }
-    let unknown = encode(&Message::Status(Status {
+    let unknown = encode(&Message::Status(TaskStatus {
         task: id,
         report: None,
     }))
@@ -357,7 +374,7 @@ fn creation_checks_the_assignee_record() {
         NewTask {
             assignee: eid("nobody").unwrap(),
             kind: KIND,
-            lifetime_ms: 1,
+            lifetime: Duration::from_millis(1),
             spec: Vec::new(),
         },
     );
@@ -367,7 +384,7 @@ fn creation_checks_the_assignee_record() {
         NewTask {
             assignee: eid("e").unwrap(),
             kind: TaskKind::from_raw(8),
-            lifetime_ms: 1,
+            lifetime: Duration::from_millis(1),
             spec: Vec::new(),
         },
     );
@@ -379,7 +396,7 @@ fn a_kind_the_owner_no_longer_accepts_is_stored_failed() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
     p.owner
-        .publish(at(1), new_entity("e", 600_000, Vec::new()).unwrap())
+        .publish_entity(at(1), new_entity("e", 600_000, Vec::new()).unwrap())
         .unwrap();
     outputs(&mut p.owner);
     p.owner.receive_sent(at(2), node(1), &create);
@@ -396,7 +413,7 @@ fn a_status_from_another_node_or_behind_is_not_applied() {
     p.owner.receive_sent(at(1), node(1), &create);
     outputs(&mut p.owner);
     let report = |state| {
-        encode(&Message::Status(Status {
+        encode(&Message::Status(TaskStatus {
             task: id,
             report: Some(Report {
                 author: node(1),
@@ -432,12 +449,56 @@ fn a_status_from_another_node_or_behind_is_not_applied() {
 }
 
 #[test]
+fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_send() -> TestResult {
+    let mut owner = engine(2);
+    owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
+    let entity = published(&mut owner).remove(0);
+
+    let mut author = engine(1);
+    author.receive_sent(at(0), node(2), &entity);
+    assert_eq!(author.entity(at(0), &eid("e")?), None);
+    assert_eq!(author.counters().undecodable, 1);
+
+    let mut p = Pair::new()?;
+    let (_, create) = p.create(0, 5_000)?;
+    p.owner
+        .receive_published(at(1), node(1), ENTITY_TOPIC, &create);
+    assert_eq!(p.owner.tasks(), Vec::new());
+    assert_eq!(p.owner.counters().undecodable, 1);
+    Ok(())
+}
+
+#[test]
+fn a_lifetime_under_a_millisecond_is_not_zero() -> TestResult {
+    let short = Duration::from_micros(999);
+    let mut e = engine(1);
+    let mut entity = new_entity("e", 0, vec![KIND])?;
+    entity.lifetime = short;
+    assert_eq!(e.publish_entity(at(0), entity)?.entity.lifetime_ms, 1);
+    assert!(e.entity(at(0), &eid("e")?).is_some());
+    let Creation::Local(task) = e.create_task(
+        at(0),
+        NewTask {
+            assignee: eid("e")?,
+            kind: KIND,
+            lifetime: short,
+            spec: Vec::new(),
+        },
+    )?
+    else {
+        return Err("not local".into());
+    };
+    assert_eq!(task.state, TaskState::Pending);
+    Ok(())
+}
+
+#[test]
 fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
     let mut low = engine(1);
     let mut high = engine(2);
-    high.publish(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
+    high.publish_entity(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
         .unwrap();
-    low.publish(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
+    low.publish_entity(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
         .unwrap();
     for p in published(&mut high) {
         low.receive_published(at(1), node(2), ENTITY_TOPIC, &p);
@@ -454,7 +515,7 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
         node(1)
     );
     assert_eq!(
-        high.publish(at(2), new_entity("x", 10_000, Vec::new()).unwrap()),
+        high.publish_entity(at(2), new_entity("x", 10_000, Vec::new()).unwrap()),
         Err(PublishError::OwnedElsewhere(node(1)))
     );
     assert_eq!(low.counters().entities_dropped, 1);
@@ -464,13 +525,13 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
 fn an_expired_record_is_forgotten_and_taken_by_anyone() {
     let mut low = engine(1);
     let mut high = engine(2);
-    low.publish(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
+    low.publish_entity(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
         .unwrap();
     for p in published(&mut low) {
         high.receive_published(at(0), node(1), ENTITY_TOPIC, &p);
     }
     assert!(
-        high.publish(at(999), new_entity("x", 1_000, Vec::new()).unwrap())
+        high.publish_entity(at(999), new_entity("x", 1_000, Vec::new()).unwrap())
             .is_err()
     );
     high.handle_timeout(at(1_000));
@@ -479,7 +540,7 @@ fn an_expired_record_is_forgotten_and_taken_by_anyone() {
         Output::Event(Event::EntityExpired { owner, .. }) if *owner == node(1)
     )));
     assert!(
-        high.publish(at(1_000), new_entity("x", 1_000, Vec::new()).unwrap())
+        high.publish_entity(at(1_000), new_entity("x", 1_000, Vec::new()).unwrap())
             .is_ok()
     );
 }
@@ -489,7 +550,7 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     let mut p = Pair::new().unwrap();
     let mut gone = new_entity("e", 600_000, vec![KIND]).unwrap();
     gone.live = false;
-    p.owner.publish(at(1), gone).unwrap();
+    p.owner.publish_entity(at(1), gone).unwrap();
     for b in published(&mut p.owner) {
         p.author.receive_published(at(2), node(2), ENTITY_TOPIC, &b);
     }
@@ -520,17 +581,17 @@ fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() {
     let mut entity = new_entity("e", 600_000, vec![KIND]).unwrap();
     entity.body = vec![0; room + 1];
     assert_eq!(
-        e.publish(at(0), entity.clone()),
+        e.publish_entity(at(0), entity.clone()),
         Err(PublishError::TooLarge)
     );
     entity.body = vec![0; room];
-    assert!(e.publish(at(0), entity).is_ok());
+    assert!(e.publish_entity(at(0), entity).is_ok());
 
     let mut p = Pair::new().unwrap();
     let task = |len: usize| NewTask {
         assignee: eid("e").unwrap(),
         kind: KIND,
-        lifetime_ms: 1,
+        lifetime: Duration::from_millis(1),
         spec: vec![0; len],
     };
     let Creation::Remote(empty) = p.author.create_task(at(0), task(0)).unwrap() else {
@@ -565,7 +626,7 @@ fn two_seeds_give_different_task_ids() {
         .into_iter()
         .map(|seed| {
             let mut e = Engine::new(node(1), 0, seed);
-            e.publish(at(0), new_entity("e", 1_000, vec![KIND]).unwrap())
+            e.publish_entity(at(0), new_entity("e", 1_000, vec![KIND]).unwrap())
                 .unwrap();
             match e
                 .create_task(
@@ -573,7 +634,7 @@ fn two_seeds_give_different_task_ids() {
                     NewTask {
                         assignee: eid("e").unwrap(),
                         kind: KIND,
-                        lifetime_ms: 1,
+                        lifetime: Duration::from_millis(1),
                         spec: Vec::new(),
                     },
                 )
@@ -700,7 +761,7 @@ mod prop {
                     4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
                     _ => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
                 };
-                let bytes = encode(&Message::Status(Status {
+                let bytes = encode(&Message::Status(TaskStatus {
                     task: id,
                     report: Some(Report {
                         author: node(1),
@@ -755,7 +816,7 @@ fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
 fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
     let mut owner = engine(2);
     owner
-        .publish(at(0), new_entity("e", 5_000, vec![KIND]).unwrap())
+        .publish_entity(at(0), new_entity("e", 5_000, vec![KIND]).unwrap())
         .unwrap();
     let mut author = engine(1);
     for p in published(&mut owner) {
@@ -767,7 +828,7 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
             NewTask {
                 assignee: eid("e").unwrap(),
                 kind: KIND,
-                lifetime_ms: 600_000,
+                lifetime: Duration::from_mins(10),
                 spec: Vec::new(),
             },
         )
@@ -790,6 +851,6 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
     assert_eq!(replies.len(), 1);
     assert!(matches!(
         &replies[0].1,
-        Message::Status(Status { report: Some(r), .. }) if r.state == TaskState::Running
+        Message::Status(TaskStatus { report: Some(r), .. }) if r.state == TaskState::Running
     ));
 }

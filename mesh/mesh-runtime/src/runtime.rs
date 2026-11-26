@@ -5,9 +5,7 @@ use std::sync::Arc;
 use mesh_link::{
     Beacon, BeaconEvent, Interface, Link, LinkReceiver, LinkSender, NoBeacon, Transport,
 };
-use mesh_proto::{
-    Addressed, Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId,
-};
+use mesh_proto::{Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId};
 use mesh_wire::{AddrList, NodeId, Payload, Topic};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -54,11 +52,9 @@ impl Default for RuntimeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivery {
-    /// The node that originated it. Verified for a publish; not authenticated for a
-    /// send (ADR 0003).
-    pub src: NodeId,
-    /// Whether it was sent to this node or published on a topic.
-    pub to: Addressed,
+    /// Where it came from: a send names the sender it claims, a publish its verified
+    /// origin and topic (docs/adr/0012).
+    pub from: mesh_wire::Source,
     /// The application bytes.
     pub payload: Vec<u8>,
 }
@@ -702,10 +698,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     }
                 }
                 Output::Close { link } => stuck.push(link),
-                Output::Deliver { src, to, payload } => {
+                Output::Deliver { from, payload } => {
                     let delivery = Delivery {
-                        src,
-                        to,
+                        from,
                         payload: payload.into_bytes(),
                     };
                     if self.deliveries.try_send(delivery).is_err() {

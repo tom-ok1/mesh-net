@@ -8,10 +8,16 @@
 #
 # Changing this file changes the architecture: it requires human review (CODEOWNERS).
 
+[crate.mesh-types]
+rule = "R-010"
+why = "mesh-types holds the plain values of the mesh contract (docs/adr/0012): no I/O, no async runtime, no OS randomness, and no frame."
+workspace-deps = []
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-link", "mesh-wire"]
+
 [crate.mesh-wire]
 rule = "R-010"
 why = "mesh-wire is a pure codec: no I/O, no async runtime, no OS randomness."
-workspace-deps = []
+workspace-deps = ["mesh-types"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-link"]
 
 [crate.mesh-identity]
@@ -66,22 +72,22 @@ rule = "R-012"
 why = "meshd is a thin command-line wrapper over mesh-node; it composes nothing itself."
 workspace-deps = ["mesh-node"]
 
-[crate.messaging-proto]
+[crate.coordination-proto]
 rule = "R-011"
-why = "messaging-proto is sans-IO like mesh-proto: deliveries, time and the task id seed arrive as inputs (docs/adr/0011). It reaches the mesh layer only through mesh-wire's plain types (docs/adr/0010)."
-workspace-deps = ["mesh-wire"]
-forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
+why = "coordination-proto is sans-IO like mesh-proto: deliveries, time and the task id seed arrive as inputs (docs/adr/0011). It reaches the mesh layer only through the plain values of mesh-types and never sees a frame (docs/adr/0012)."
+workspace-deps = ["mesh-types"]
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-wire"]
 
-[crate.messaging-sim]
+[crate.coordination-sim]
 rule = "R-013"
-why = "messaging-sim is deterministic: one messaging-proto engine per node of a mesh-sim network, no runtime, sockets or OS randomness (docs/adr/0011)."
-workspace-deps = ["messaging-proto", "mesh-sim", "mesh-wire"]
+why = "coordination-sim is deterministic: one coordination-proto engine per node of a mesh-sim network, no runtime, sockets or OS randomness (docs/adr/0011)."
+workspace-deps = ["coordination-proto", "mesh-sim", "mesh-types"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "mesh-runtime", "mesh-link", "mesh-node"]
 
-[crate.messaging-node]
+[crate.coordination-node]
 rule = "R-012"
-why = "messaging-node is the messaging layer's composition: it drives messaging-proto over mesh-node, the only mesh crate it names (docs/adr/0010, docs/adr/0011)."
-workspace-deps = ["messaging-proto", "mesh-node"]
+why = "coordination-node is the coordination layer's composition: it drives coordination-proto over mesh-node, the only mesh crate it names (docs/adr/0010, docs/adr/0011)."
+workspace-deps = ["coordination-proto", "mesh-node"]
 
 [crate.xtask]
 rule = "R-014"
