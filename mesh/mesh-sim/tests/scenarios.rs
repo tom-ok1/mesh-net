@@ -4,7 +4,7 @@
 use mesh_identity::NodeKey;
 use mesh_proto::{Config, LinkId};
 use mesh_sim::{Sim, Violation};
-use mesh_wire::{Frame, NeighborList};
+use mesh_wire::{Frame, NeighborList, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -376,7 +376,12 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
         let a = sim.connect(0, 1);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let key: NodeKey = sim.node_key(0).unwrap();
-        let poisoned = key.sign_lsa(u64::MAX, NeighborList::default(), FAST.lsa_lifetime_ms);
+        let poisoned = key.sign_lsa(
+            u64::MAX,
+            NeighborList::default(),
+            Subscriptions::default(),
+            FAST.lsa_lifetime_ms,
+        );
         sim.inject(0, a, &Frame::Lsa(poisoned.into_lsa()).encode());
         sim.connect(0, 2);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;

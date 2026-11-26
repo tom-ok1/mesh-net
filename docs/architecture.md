@@ -2,7 +2,9 @@
 
 Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
 contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer in
-docs/adr/0011 and the mesh contract and the layer's name in docs/adr/0012. Crate names and boundaries are enforced by `harness/arch.toml`.
+docs/adr/0011, the mesh contract and the layer's name in docs/adr/0012, and publishing
+to subscribers in docs/adr/0013. Crate names and boundaries are enforced by
+`harness/arch.toml`.
 
 ## Layers
 
@@ -20,7 +22,7 @@ mesh-sim and mesh-types, dev dependencies included (R-017, `cargo xtask arch-che
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| mesh-types | The plain values of the mesh contract: `NodeId`, `Topic`, `MAX_PAYLOAD_LEN`, `Source`. Pure, no encoding (ADR 0012) | — |
+| mesh-types | The plain values of the mesh contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, `Source`. Pure, no encoding (ADR 0012, ADR 0013) | — |
 | mesh-wire | Frame encoding/decoding. Pure. | mesh-types |
 | mesh-identity | Node keys, signed peer assertions. Pure. | mesh-wire |
 | mesh-proto | Protocol state machines. Sans-IO. | mesh-wire, mesh-identity |
@@ -44,7 +46,7 @@ mesh-types ← mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← m
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-types |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-types |
-| coordination-node | The composition: takes the `MeshParts` of a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against | coordination-proto, mesh-node |
+| coordination-node | The composition: takes the `MeshParts` of a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, mesh-node |
 
 ```
 mesh-types ← coordination-proto ← coordination-sim
@@ -59,8 +61,10 @@ does in its own; no other coordination file does (R-001, R-002).
 ## The mesh contract
 
 Applications program against mesh-node's re-exported contract (`MeshHandle`,
-`Deliveries`, `Delivery`, `Source`, `Topic`, `Status`): `send` to one node and
-`publish` to every node (docs/adr/0005). They embed mesh-node in their own process.
+`Deliveries`, `Delivery`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
+node (docs/adr/0005), `subscribe` and `unsubscribe` to exact or prefix patterns, and
+`publish` on a topic to the nodes that subscribe to it, along a delivery tree every
+node computes from its LSDB (docs/adr/0013). They embed mesh-node in their own process.
 A delivery's `Source` says how it arrived and how far its node can be trusted: a
 send names the sender it claims, a publish its verified origin and topic
 (docs/adr/0012). The same values, without any frame, are mesh-types, which is all a

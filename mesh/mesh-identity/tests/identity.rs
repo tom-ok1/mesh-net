@@ -1,7 +1,7 @@
 use mesh_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
 use mesh_wire::{
-    AddrList, Announce, AnnounceBody, Flood, FloodBody, Frame, Lsa, NeighborList, NodeId, Payload,
-    Topic,
+    AddrList, Announce, AnnounceBody, Frame, Lsa, NeighborList, NodeId, Pattern, Payload, Publish,
+    PublishBody, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -20,7 +20,12 @@ fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, Trus
     let key = NodeKey::from_seed([seed; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
     let lsa = key
-        .sign_lsa(seq, NeighborList::new(neighbors.iter().copied())?, 30_000)
+        .sign_lsa(
+            seq,
+            NeighborList::new(neighbors.iter().copied())?,
+            Subscriptions::default(),
+            30_000,
+        )
         .into_lsa();
     Ok((key, trusted, lsa))
 }
@@ -85,7 +90,7 @@ fn lsa_claiming_another_trusted_origin_is_rejected() {
     let (alice, _, _) = signed(1, 1, &[]).unwrap();
     let trusted = TrustedKeys::new([alice.node_id(), mallory.node_id()]).unwrap();
     let mut forged = mallory
-        .sign_lsa(1, NeighborList::default(), 1_000)
+        .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
         .into_lsa();
     forged.body.origin = alice.node_id();
     let err = trusted.verify(forged).unwrap_err();
@@ -174,7 +179,9 @@ fn every_key_in_a_multi_key_trust_list_verifies() {
     let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id)).unwrap();
     assert_eq!(trusted.ids().count(), 3);
     for key in &keys {
-        let lsa = key.sign_lsa(1, NeighborList::default(), 1_000).into_lsa();
+        let lsa = key
+            .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
+            .into_lsa();
         assert!(trusted.verify(lsa).is_ok(), "{:?} rejected", key.node_id());
     }
 }
@@ -187,7 +194,9 @@ fn signature_with_small_order_r_is_rejected() {
     let seed = [1u8; 32];
     let key = NodeKey::from_seed(seed);
     let trusted = TrustedKeys::new([key.node_id()]).unwrap();
-    let mut lsa = key.sign_lsa(5, NeighborList::default(), 1_000).into_lsa();
+    let mut lsa = key
+        .sign_lsa(5, NeighborList::default(), Subscriptions::default(), 1_000)
+        .into_lsa();
 
     let expanded = Sha512::digest(seed);
     let a = Scalar::from_bytes_mod_order(clamp_integer(expanded[..32].try_into().unwrap()));
@@ -277,7 +286,9 @@ fn announce_from_an_untrusted_key_is_rejected() -> TestResult<()> {
 fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestResult<()> {
     let key = NodeKey::from_seed([1; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
-    let lsa = key.sign_lsa(7, NeighborList::default(), 1_000).into_lsa();
+    let lsa = key
+        .sign_lsa(7, NeighborList::default(), Subscriptions::default(), 1_000)
+        .into_lsa();
     let forged = Announce {
         body: AnnounceBody {
             origin: key.node_id(),
@@ -293,44 +304,44 @@ fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestRe
     Ok(())
 }
 
-fn flooded(seed: u8, seq: u64, payload: &[u8]) -> TestResult<(TrustedKeys, Flood)> {
+fn published(seed: u8, seq: u64, payload: &[u8]) -> TestResult<(TrustedKeys, Publish)> {
     let key = NodeKey::from_seed([seed; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
     let payload = Payload::new(payload.to_vec())?;
-    let flood = key.sign_flood(seq, Topic::from_raw(3), payload, 8);
-    Ok((trusted, flood.into_flood()))
+    let publish = key.sign_publish(seq, Topic::new(b"three".to_vec())?, payload, 8);
+    Ok((trusted, publish.into_publish()))
 }
 
 #[test]
-fn signed_flood_verifies_after_a_wire_round_trip() -> TestResult<()> {
-    let (trusted, flood) = flooded(1, 7, b"state")?;
-    let Frame::Flood(decoded) = Frame::decode(&Frame::Flood(flood.clone()).encode())? else {
-        return Err("not a flood".into());
+fn signed_publish_verifies_after_a_wire_round_trip() -> TestResult<()> {
+    let (trusted, publish) = published(1, 7, b"state")?;
+    let Frame::Publish(decoded) = Frame::decode(&Frame::Publish(publish.clone()).encode())? else {
+        return Err("not a publish".into());
     };
-    assert_eq!(trusted.verify_flood(decoded)?.as_flood(), &flood);
+    assert_eq!(trusted.verify_publish(decoded)?.as_publish(), &publish);
     Ok(())
 }
 
 #[test]
-fn changing_the_flood_ttl_keeps_the_signature_valid() -> TestResult<()> {
-    let (trusted, mut flood) = flooded(1, 7, b"state")?;
-    flood.ttl = 0;
-    assert_eq!(trusted.verify_flood(flood)?.ttl(), 0);
+fn changing_the_publish_ttl_keeps_the_signature_valid() -> TestResult<()> {
+    let (trusted, mut publish) = published(1, 7, b"state")?;
+    publish.ttl = 0;
+    assert_eq!(trusted.verify_publish(publish)?.ttl(), 0);
     Ok(())
 }
 
 #[test]
-fn flood_with_changed_seq_topic_or_payload_is_rejected() -> TestResult<()> {
-    let (trusted, flood) = flooded(1, 7, b"state")?;
-    let mut bumped = flood.clone();
+fn publish_with_changed_seq_topic_or_payload_is_rejected() -> TestResult<()> {
+    let (trusted, publish) = published(1, 7, b"state")?;
+    let mut bumped = publish.clone();
     bumped.body.seq = u64::MAX / 2;
-    let mut moved = flood.clone();
-    moved.body.topic = Topic::from_raw(4);
-    let mut rewritten = flood;
+    let mut moved = publish.clone();
+    moved.body.topic = Topic::new(b"four".to_vec())?;
+    let mut rewritten = publish;
     rewritten.body.payload = Payload::new(b"other".to_vec())?;
     for forged in [bumped, moved, rewritten] {
         assert_eq!(
-            trusted.verify_flood(forged).unwrap_err().kind(),
+            trusted.verify_publish(forged).unwrap_err().kind(),
             VerifyErrorKind::BadSignature
         );
     }
@@ -338,46 +349,65 @@ fn flood_with_changed_seq_topic_or_payload_is_rejected() -> TestResult<()> {
 }
 
 #[test]
-fn flood_claiming_another_trusted_origin_is_rejected() -> TestResult<()> {
-    let (_, mut flood) = flooded(1, 7, b"state")?;
+fn publish_claiming_another_trusted_origin_is_rejected() -> TestResult<()> {
+    let (_, mut publish) = published(1, 7, b"state")?;
     let victim = NodeKey::from_seed([2; 32]).node_id();
     let trusted = TrustedKeys::new([NodeKey::from_seed([1; 32]).node_id(), victim])?;
-    flood.body.origin = victim;
+    publish.body.origin = victim;
     assert_eq!(
-        trusted.verify_flood(flood).unwrap_err().kind(),
+        trusted.verify_publish(publish).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
     );
     Ok(())
 }
 
 #[test]
-fn flood_from_an_untrusted_key_is_rejected() -> TestResult<()> {
-    let (_, flood) = flooded(1, 7, b"")?;
+fn publish_from_an_untrusted_key_is_rejected() -> TestResult<()> {
+    let (_, publish) = published(1, 7, b"")?;
     let other = TrustedKeys::new([NodeKey::from_seed([2; 32]).node_id()])?;
     assert_eq!(
-        other.verify_flood(flood).unwrap_err().kind(),
+        other.verify_publish(publish).unwrap_err().kind(),
         VerifyErrorKind::UntrustedOrigin
     );
     Ok(())
 }
 
 #[test]
-fn an_lsa_signature_is_not_valid_for_a_flood() -> TestResult<()> {
+fn an_lsa_signature_is_not_valid_for_a_publish() -> TestResult<()> {
     let key = NodeKey::from_seed([1; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
-    let lsa = key.sign_lsa(7, NeighborList::default(), 1_000).into_lsa();
-    let forged = Flood {
+    let lsa = key
+        .sign_lsa(7, NeighborList::default(), Subscriptions::default(), 1_000)
+        .into_lsa();
+    let forged = Publish {
         ttl: 8,
-        body: FloodBody {
+        body: PublishBody {
             origin: key.node_id(),
             seq: 7,
-            topic: Topic::from_raw(0),
+            topic: Topic::new(b"zero".to_vec())?,
             payload: Payload::default(),
         },
         signature: lsa.signature,
     };
     assert_eq!(
-        trusted.verify_flood(forged).unwrap_err().kind(),
+        trusted.verify_publish(forged).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    Ok(())
+}
+
+#[test]
+fn lsa_with_changed_subscriptions_is_rejected() -> TestResult<()> {
+    let key = NodeKey::from_seed([1; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?;
+    let subs = Subscriptions::new([Pattern::prefix(b"drone".to_vec())?])?;
+    let mut lsa = key
+        .sign_lsa(3, NeighborList::default(), subs, 1_000)
+        .into_lsa();
+    assert!(trusted.verify(lsa.clone()).is_ok());
+    lsa.body.subscriptions = Subscriptions::new([Pattern::prefix(Vec::new())?])?;
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
     );
     Ok(())

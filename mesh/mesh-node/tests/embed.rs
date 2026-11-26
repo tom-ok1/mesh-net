@@ -1,9 +1,10 @@
-//! ADR 0005: a process embeds mesh-node, starts nodes in-process over real QUIC on
-//! loopback, and publishes and sends through the contract it re-exports.
+//! ADR 0005 and ADR 0013: a process embeds mesh-node, starts nodes in-process over
+//! real QUIC on loopback, and subscribes, publishes and sends through the contract it
+//! re-exports.
 
 use std::time::Duration;
 
-use mesh_node::{Discovery, NodeConfig, Source, Topic, node_id};
+use mesh_node::{Discovery, NodeConfig, Pattern, Source, Topic, node_id};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -24,15 +25,17 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let a = mesh_node::start(config_a)?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
 
-    let (handle_a, mut deliveries_b) = (a.handle.clone(), b.deliveries);
-    let topic = Topic::from_raw(5);
-    let probe = Topic::from_raw(1);
+    let (handle_a, handle_b, mut deliveries_b) = (a.handle.clone(), b.handle.clone(), b.deliveries);
+    let topic = Topic::new(b"five".to_vec())?;
+    let probe = Topic::new(b"probe".to_vec())?;
     let driver = async {
+        handle_b.subscribe(Pattern::topic(&probe)).await?;
+        handle_b.subscribe("fi**".parse()?).await?;
         // A publish before the link is up reaches nobody: probe until one arrives.
         loop {
-            handle_a.publish(probe, b"probe".to_vec()).await?;
+            handle_a.publish(probe.clone(), b"probe".to_vec()).await?;
             let got = tokio::time::timeout(PROBE, deliveries_b.next()).await;
-            if matches!(got, Ok(Some(d)) if d.from.topic() == Some(probe)) {
+            if matches!(got, Ok(Some(d)) if d.from.topic() == Some(&probe)) {
                 break;
             }
         }
@@ -40,11 +43,16 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         while !handle_a.status().await?.reachable.contains(&id_b) {
             drop(tokio::time::timeout(PROBE, deliveries_b.next()).await);
         }
-        handle_a.publish(topic, b"to everyone".to_vec()).await?;
+        handle_a
+            .publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())
+            .await?;
+        handle_a
+            .publish(topic.clone(), b"to subscribers".to_vec())
+            .await?;
         handle_a.send(id_b, b"to b".to_vec()).await?;
         let mut next = async || loop {
             let d = deliveries_b.next().await.ok_or("b stopped")?;
-            if d.from.topic() != Some(probe) {
+            if d.from.topic() != Some(&probe) {
                 return Ok::<_, Box<dyn std::error::Error>>(d);
             }
         };
@@ -57,7 +65,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
                     origin: id_a,
                     topic
                 },
-                b"to everyone".to_vec()
+                b"to subscribers".to_vec()
             )
         );
         assert_eq!(

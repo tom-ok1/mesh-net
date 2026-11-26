@@ -2,11 +2,11 @@ use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};
 use mesh_wire::{
-    AddrList, Announce, AnnounceBody, Flood, FloodBody, Lsa, LsaBody, NeighborList, NodeId,
-    Payload, Signature, Topic,
+    AddrList, Announce, AnnounceBody, Lsa, LsaBody, NeighborList, NodeId, Payload, Publish,
+    PublishBody, Signature, Subscriptions, Topic,
 };
 
-use crate::trust::{VerifiedAnnounce, VerifiedFlood, VerifiedLsa};
+use crate::trust::{VerifiedAnnounce, VerifiedLsa, VerifiedPublish};
 
 /// A node's private signing key.
 ///
@@ -47,19 +47,26 @@ impl NodeKey {
     ///
     /// ```
     /// use mesh_identity::NodeKey;
-    /// use mesh_wire::NeighborList;
+    /// use mesh_wire::{NeighborList, Subscriptions};
     ///
     /// let key = NodeKey::from_seed([1; 32]);
-    /// let lsa = key.sign_lsa(3, NeighborList::default(), 1_000);
+    /// let lsa = key.sign_lsa(3, NeighborList::default(), Subscriptions::default(), 1_000);
     /// assert_eq!(lsa.body().origin, key.node_id());
     /// assert_eq!(lsa.body().seq, 3);
     /// ```
     #[must_use]
-    pub fn sign_lsa(&self, seq: u64, neighbors: NeighborList, lifetime_ms: u32) -> VerifiedLsa {
+    pub fn sign_lsa(
+        &self,
+        seq: u64,
+        neighbors: NeighborList,
+        subscriptions: Subscriptions,
+        lifetime_ms: u32,
+    ) -> VerifiedLsa {
         let body = LsaBody {
             origin: self.id,
             seq,
             neighbors,
+            subscriptions,
         };
         let signature = self.signing.sign(&body.signing_bytes());
         VerifiedLsa::new(Lsa {
@@ -96,28 +103,34 @@ impl NodeKey {
         })
     }
 
-    /// Signs a payload this node publishes to every node (docs/adr/0005).
+    /// Signs a payload this node publishes on a topic (docs/adr/0013).
     ///
     /// ```
     /// use mesh_identity::NodeKey;
     /// use mesh_wire::{Payload, Topic};
     ///
     /// let key = NodeKey::from_seed([1; 32]);
-    /// let flood = key.sign_flood(4, Topic::from_raw(1), Payload::new(b"hi".to_vec())?, 8);
-    /// assert_eq!(flood.body().origin, key.node_id());
-    /// assert_eq!(flood.ttl(), 8);
+    /// let publish = key.sign_publish(4, Topic::new(b"t".to_vec())?, Payload::new(b"hi".to_vec())?, 8);
+    /// assert_eq!(publish.body().origin, key.node_id());
+    /// assert_eq!(publish.ttl(), 8);
     /// # Ok::<(), mesh_wire::CapacityError>(())
     /// ```
     #[must_use]
-    pub fn sign_flood(&self, seq: u64, topic: Topic, payload: Payload, ttl: u8) -> VerifiedFlood {
-        let body = FloodBody {
+    pub fn sign_publish(
+        &self,
+        seq: u64,
+        topic: Topic,
+        payload: Payload,
+        ttl: u8,
+    ) -> VerifiedPublish {
+        let body = PublishBody {
             origin: self.id,
             seq,
             topic,
             payload,
         };
         let signature = self.signing.sign(&body.signing_bytes());
-        VerifiedFlood::new(Flood {
+        VerifiedPublish::new(Publish {
             ttl,
             body,
             signature: Signature::from_bytes(signature.to_bytes()),

@@ -5,6 +5,8 @@
 //! Each node reads its own clock, offset from the others by up to four hours, so no
 //! rule that compared two nodes' clocks could pass. Deliveries reach an engine at the
 //! instant they arrive; a [`Fault`] hook drops, duplicates or delays them on the way.
+//! A node reads the entities its subscriptions cover, which subscribe its mesh
+//! node (docs/adr/0013).
 //!
 //! ```
 //! use std::time::Duration;
@@ -15,6 +17,7 @@
 //! let mut sim = CoordinationSim::new(1, 3, Config::default())?;
 //! sim.mesh_mut().connect(0, 1);
 //! sim.mesh_mut().connect(1, 2);
+//! sim.subscribe(2, "pu**".parse()?)?;
 //! sim.run_for(10_000)?;
 //! let id = EntityId::new("pump")?;
 //! sim.publish_entity(0, NewEntity {
@@ -27,6 +30,7 @@
 //! })?;
 //! sim.run_for(1_000)?;
 //! assert_eq!(sim.entity(2, &id).unwrap().owner, sim.id(0).unwrap());
+//! assert!(sim.entity(1, &id).is_none());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -36,7 +40,7 @@ use std::fmt;
 use coordination_proto::wire::Message;
 use coordination_proto::{
     CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
-    PublishError, TaskId, TaskState, TaskView, Time, UpdateError,
+    Pattern, PublishError, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
 pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
 use mesh_types::NodeId;
@@ -254,6 +258,28 @@ impl CoordinationSim {
         self.fault = None;
     }
 
+    /// Opens a subscription to `pattern` at node `i`. Its mesh node subscribes to
+    /// the pattern when the first subscription to it opens.
+    ///
+    /// # Errors
+    ///
+    /// The engine's [`SubscribeError`].
+    pub fn subscribe(&mut self, i: usize, pattern: Pattern) -> Result<(), SubscribeError> {
+        if let Some(engine) = self.engines.get_mut(i) {
+            engine.subscribe(pattern)?;
+        }
+        self.flush(i);
+        Ok(())
+    }
+
+    /// Closes one subscription to `pattern` at node `i`.
+    pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
+        if let Some(engine) = self.engines.get_mut(i) {
+            engine.unsubscribe(pattern);
+        }
+        self.flush(i);
+    }
+
     /// Publishes an entity from node `i`.
     ///
     /// # Errors
@@ -329,7 +355,7 @@ impl CoordinationSim {
     }
 
     /// Restarts node `i`'s process: the mesh node and the engine start again with
-    /// empty state and the same key and links. The new process reads its wall clock
+    /// empty state, no subscription in the engine or the mesh, and the same key and links. The new process reads its wall clock
     /// `clock_back_ms` behind the old one's, and a new task id seed.
     ///
     /// # Errors
@@ -459,13 +485,17 @@ impl CoordinationSim {
         let Some(engine) = self.engines.get_mut(i) else {
             return;
         };
-        engine.receive(now, arrival.from, &arrival.payload);
+        engine.receive(now, arrival.from.clone(), &arrival.payload);
         self.flush(i);
     }
 
     fn flush(&mut self, i: usize) {
         while let Some(output) = self.engines.get_mut(i).and_then(Engine::poll_output) {
             match output {
+                Output::Subscribe(pattern) => {
+                    let _ = self.mesh.subscribe(i, pattern);
+                }
+                Output::Unsubscribe(pattern) => self.mesh.unsubscribe(i, &pattern),
                 Output::Publish { topic, payload } => {
                     let _ = self.mesh.publish(i, topic, &payload);
                 }

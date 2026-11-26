@@ -1,12 +1,14 @@
-//! ADR 0011: three coordination nodes in one process over QUIC on loopback, A - B - C.
-//! C publishes an entity, A creates a task for it through the relay B, and C's agent
-//! follows it to DONE, ok, which A sees.
+//! ADR 0011 and ADR 0013: three coordination nodes in one process over QUIC on
+//! loopback, A - B - C. A subscribes to C's entity, creates a task for it through
+//! the relay B, and C's agent follows it to DONE, ok, which A sees. Once A's
+//! subscription is dropped, A forgets the entity before its next call and can no
+//! longer create a task for it.
 
 use std::time::Duration;
 
 use coordination_node::{
-    BodyError, CoordinationHandle, EntityId, EntityKind, EntityType, Event, Outcome, Seen, Started,
-    TaskKind, TaskState, TaskType, accepts,
+    BodyError, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
+    Outcome, Pattern, Seen, Started, Subscription, TaskKind, TaskState, TaskType, accepts,
 };
 use mesh_node::{Discovery, NodeConfig, node_id};
 
@@ -72,30 +74,35 @@ fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
     Ok((node, addr))
 }
 
+/// Subscribes to `id` at `at` until a publish of it by `owner` arrives; the
+/// subscription keeps the record held.
 async fn until_seen(
     at: &CoordinationHandle,
     owner: &CoordinationHandle,
     id: &EntityId,
-) -> TestResult<Seen<Pump>> {
-    let (_, mut watch) = at.watch_entities().await?;
+) -> TestResult<(Seen<Pump>, Subscription)> {
+    let pattern = Pattern::topic(id.topic());
+    let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
         owner
             .publish_entity(id, Duration::from_mins(1), &Pump { on: false })
             .await?;
-        let heard = tokio::time::timeout(PROBE, watch.next()).await;
+        let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
-            Ok(Some(Event::EntityChanged(ref r))) if &r.entity.id == id && r.owner == owner.node_id()
+            Ok(Some(Event::EntityChanged(ref r))) if &r.id == id && r.owner == owner.node_id()
         );
         if from_owner && at.mesh_status().await?.reachable.contains(&owner.node_id()) {
             break;
         }
     }
-    at.entities::<Pump>()
+    let seen = at
+        .entities::<Pump>(&pattern)
         .await?
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
-        .ok_or_else(|| "the entity vanished".into())
+        .ok_or("the entity vanished")?;
+    Ok((seen, subscription))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -117,7 +124,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     };
     let driver = async {
         let id = EntityId::new("pump-c")?;
-        let pump = until_seen(&ma, &mc, &id).await?;
+        let (pump, pump_subscription) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(pump.owner, node_id(sc));
         assert_eq!(pump.accepts, vec![Start::KIND]);
 
@@ -145,6 +152,18 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         }
         let held: Vec<_> = keep_b.tasks().await?;
         assert!(held.is_empty(), "the relay held a task: {held:?}");
+        assert!(
+            keep_b.entities_raw().await?.is_empty(),
+            "the relay holds an entity it does not subscribe to"
+        );
+
+        drop(pump_subscription);
+        assert_eq!(
+            ma.create_task(&pump, Duration::from_secs(30), &Start { litres: 1 })
+                .await
+                .map(|t| t.view.id),
+            Err(Error::Create(CreateError::UnknownAssignee))
+        );
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let outcome = tokio::time::timeout(DEADLINE, async {
@@ -155,6 +174,109 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     })
     .await;
     outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -> TestResult {
+    let (sa, sb) = ([35; 32], [36; 32]);
+    let (b, b_addr) = start(config(sb, &[sa])?)?;
+    let mut a_config = config(sa, &[sb])?;
+    a_config.dial = vec![b_addr];
+    let (a, _) = start(a_config)?;
+    let (ma, mb) = (a.handle.clone(), b.handle.clone());
+    let runners = async {
+        let (ra, rb) = tokio::join!(a.runner.run(), b.runner.run());
+        ra.and(rb)
+    };
+    let driver = async {
+        let ids = (0..32)
+            .map(|i| EntityId::new(format!("pump-{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut subscriptions = Vec::new();
+        for id in &ids {
+            subscriptions.push(ma.subscribe(Pattern::topic(id.topic())).await?.1);
+        }
+        let mut pumps = Vec::new();
+        while pumps.len() < ids.len() {
+            for id in &ids {
+                mb.publish_entity(id, Duration::from_mins(1), &Pump { on: true })
+                    .await?;
+            }
+            let last = subscriptions.last_mut().ok_or("no subscription")?;
+            drop(tokio::time::timeout(PROBE, last.next()).await);
+            pumps = ma
+                .entities::<Pump>(&"pump-**".parse()?)
+                .await?
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        }
+        pumps.sort_by(|x, y| x.id.as_str().cmp(y.id.as_str()));
+        let mut held_after_drop = Vec::new();
+        for (i, subscription) in subscriptions.into_iter().enumerate() {
+            let id = ids.get(i).ok_or("no id")?;
+            let pump = pumps.iter().find(|p| &p.id == id).ok_or("no pump")?;
+            drop(subscription);
+            let held = if i % 2 == 0 {
+                ma.entities_raw().await?.iter().any(|r| &r.id == id)
+            } else {
+                ma.create_task(pump, Duration::from_secs(30), &Start { litres: 1 })
+                    .await
+                    .map(|t| t.view.id)
+                    != Err(Error::Create(CreateError::UnknownAssignee))
+            };
+            if held {
+                held_after_drop.push(id.as_str().to_owned());
+            }
+        }
+        assert_eq!(
+            held_after_drop,
+            Vec::<String>::new(),
+            "records still held by the call right after their last subscription was dropped"
+        );
+        assert_eq!(ma.mesh_status().await?.subscriptions, 0);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = runners => Err(format!("a node stopped: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed() -> TestResult {
+    let (node, _) = start(config([37; 32], &[[38; 32]])?)?;
+    let m = node.handle.clone();
+    let runner = node.runner.run();
+    let body = async {
+        let pattern: Pattern = "pump**".parse()?;
+        let finished = tokio::select! {
+            biased;
+            _ = m.subscribe(pattern.clone()) => true,
+            () = std::future::ready(()) => false,
+        };
+        assert!(!finished, "the call was answered before it was cancelled");
+        let after_cancel = m.mesh_status().await?.subscriptions;
+        let (_, subscription) = m.subscribe(pattern.clone()).await?;
+        let while_open = m.mesh_status().await?.subscriptions;
+        drop(subscription);
+        let after_drop = m.mesh_status().await?.subscriptions;
+        Ok::<_, Box<dyn std::error::Error>>((after_cancel, while_open, after_drop))
+    };
+    let held = tokio::select! {
+        r = runner => return Err(format!("stopped: {r:?}").into()),
+        r = body => r?,
+    };
+    assert_eq!(
+        held,
+        (0, 1, 0),
+        "mesh subscriptions with no subscription open"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -229,7 +351,7 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
             body: vec![9, 9],
         })
         .await?;
-        let read = m.entities::<Pump>().await?;
+        let read = m.entities::<Pump>(&"**".parse()?).await?;
         let counters = m.counters().await?;
         Ok::<_, Box<dyn std::error::Error>>((read, counters))
     };

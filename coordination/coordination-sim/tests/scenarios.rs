@@ -1,6 +1,9 @@
-//! Done criteria of docs/adr/0011, as seeded simulations. Every run gives each node
-//! a different clock offset of up to four hours. A failure names the seed; rerun that
-//! seed alone to reproduce it exactly.
+//! Done criteria of docs/adr/0011, as seeded simulations, with every reader
+//! subscribed to every entity, and those of docs/adr/0013: a node holds exactly the
+//! entities its subscriptions cover and the ones it publishes, and a task needs a
+//! subscription to its assignee.
+//! Every run gives each node a different clock offset of up to four hours. A failure
+//! names the seed; rerun that seed alone to reproduce it exactly.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -9,10 +12,10 @@ use std::time::Duration;
 
 use coordination_proto::wire::{Message, Report, TaskStatus};
 use coordination_proto::{
-    Cause, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, PublishError,
-    TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
+    Cause, CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern,
+    PublishError, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
 };
-use coordination_sim::{Arrival, Config, CoordinationSim, Fault, FaultHook};
+use coordination_sim::{Arrival, Config, CoordinationSim, Fault, FaultHook, TaskError};
 
 type R<T = ()> = Result<T, String>;
 
@@ -66,29 +69,56 @@ fn task(id: &str, lifetime_ms: u64) -> R<NewTask> {
     })
 }
 
-fn settled(sim: CoordinationSim, seed: u64) -> R<CoordinationSim> {
+fn pattern(text: &str) -> R<Pattern> {
+    text.parse()
+        .map_err(|e: mesh_types::CapacityError| e.to_string())
+}
+
+/// Node `i` subscribes to every entity, as every reader of ADR 0011's scenarios does.
+fn subscribe_all(sim: &mut CoordinationSim, seed: u64, i: usize) -> R {
+    at(seed, sim.subscribe(i, pattern("**")?))
+}
+
+fn settled(sim: CoordinationSim, seed: u64, subscribing: bool) -> R<CoordinationSim> {
     let mut sim = sim;
+    if subscribing {
+        for i in 0..sim.len() {
+            subscribe_all(&mut sim, seed, i)?;
+        }
+    }
     at(seed, sim.run_for(SETTLE_MS))?;
     Ok(sim)
 }
 
 fn line(seed: u64, n: usize) -> R<CoordinationSim> {
+    line_subscribing(seed, n, true)
+}
+
+fn line_subscribing(seed: u64, n: usize, subscribing: bool) -> R<CoordinationSim> {
     let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 1..n {
         sim.mesh_mut().connect(i - 1, i);
     }
-    settled(sim, seed)
+    settled(sim, seed, subscribing)
 }
 
 fn ring(seed: u64, n: usize) -> R<CoordinationSim> {
+    ring_subscribing(seed, n, true)
+}
+
+fn ring_subscribing(seed: u64, n: usize, subscribing: bool) -> R<CoordinationSim> {
     let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 0..n {
         sim.mesh_mut().connect(i, (i + 1) % n);
     }
-    settled(sim, seed)
+    settled(sim, seed, subscribing)
 }
 
 fn mesh100(seed: u64) -> R<CoordinationSim> {
+    mesh100_subscribing(seed, true)
+}
+
+fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<CoordinationSim> {
     let mut sim = at(seed, CoordinationSim::new(seed, 100, FAST))?;
     for i in 1..100usize {
         sim.mesh_mut().connect(i - 1, i);
@@ -97,7 +127,7 @@ fn mesh100(seed: u64) -> R<CoordinationSim> {
             sim.mesh_mut().connect(far, i);
         }
     }
-    settled(sim, seed)
+    settled(sim, seed, subscribing)
 }
 
 fn holds(sim: &CoordinationSim, i: usize, id: &str) -> Option<(usize, u64)> {
@@ -346,6 +376,7 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
         let old = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?;
         at(seed, sim.run_for(1_000))?;
         at(seed, sim.restart(0, 3_600_000))?;
+        subscribe_all(&mut sim, seed, 0)?;
         at(seed, sim.run_for(SETTLE_MS))?;
         let mut newest = old.entity.version;
         for _ in 0..90 {
@@ -576,6 +607,7 @@ fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not
         )?;
         let offers_before = sim.offered(2).len();
         at(seed, sim.restart(2, 0))?;
+        subscribe_all(&mut sim, seed, 2)?;
         at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(5_000))?;
         check(
@@ -795,6 +827,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
             "not running",
         )?;
         at(seed, sim.restart(2, 0))?;
+        subscribe_all(&mut sim, seed, 2)?;
         at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         run_with_agent(&mut sim, seed, 2, 10_000, true, &mut handled)?;
         check(
@@ -860,4 +893,167 @@ fn the_same_seed_gives_the_same_run() -> R {
     };
     check(3, run(3)? == run(3)?, "two runs differ")?;
     Ok(())
+}
+
+/// The ids node `i` holds now.
+fn held(sim: &CoordinationSim, i: usize) -> BTreeSet<String> {
+    sim.engine(i)
+        .map(|e| {
+            e.entities(sim.local_now(i))
+                .map(|r| r.id.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const IDS: [&str; 4] = ["drone-0", "drone-1", "drone-12", "car-0"];
+
+/// What node `i` subscribes to: nothing, every drone, one drone, or everything.
+fn subscriptions_of(i: usize) -> &'static [&'static str] {
+    match i % 4 {
+        0 => &[],
+        1 => &["drone**"],
+        2 => &["drone-1", "car-0"],
+        _ => &["**"],
+    }
+}
+
+/// Every node subscribes to what [`subscriptions_of`] gives it, the entities of
+/// [`IDS`] are published by nodes spread over the mesh, and each node then holds
+/// exactly the ones its subscriptions cover and the ones it publishes; once its
+/// subscriptions close, only the ones it publishes.
+fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut CoordinationSim, seed: u64) -> R {
+    let n = sim.len();
+    for i in 0..n {
+        for p in subscriptions_of(i) {
+            at(seed, sim.subscribe(i, pattern(p)?))?;
+        }
+    }
+    at(seed, sim.run_for(SETTLE_MS))?;
+    let publishers: Vec<usize> = (0..IDS.len())
+        .map(|k| (k * n / IDS.len() + 1) % n)
+        .collect();
+    for (id, p) in IDS.iter().zip(&publishers) {
+        at(seed, sim.publish_entity(*p, entity(id, LONG_MS, true)?))?;
+    }
+    at(seed, sim.run_for(2_000))?;
+    for i in 0..n {
+        let patterns: Vec<Pattern> = subscriptions_of(i)
+            .iter()
+            .map(|p| pattern(p))
+            .collect::<R<_>>()?;
+        let expected: BTreeSet<String> = IDS
+            .iter()
+            .zip(&publishers)
+            .filter(|(id, p)| **p == i || patterns.iter().any(|q| q.matches_bytes(id.as_bytes())))
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        check(
+            seed,
+            held(sim, i) == expected,
+            &format!("node {i} holds {:?}, expected {expected:?}", held(sim, i)),
+        )?;
+    }
+    for i in 0..n {
+        for p in subscriptions_of(i) {
+            sim.unsubscribe(i, &pattern(p)?);
+        }
+        let own: BTreeSet<String> = IDS
+            .iter()
+            .zip(&publishers)
+            .filter(|(_, p)| **p == i)
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        check(
+            seed,
+            held(sim, i) == own,
+            &format!(
+                "node {i} still holds {:?} after its subscriptions closed",
+                held(sim, i)
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A task created at node 0 for an entity of the far node it subscribes to reaches
+/// it; one for an entity it does not subscribe to fails with `UnknownAssignee`.
+fn tasks_need_a_subscription_to_their_assignee(sim: &mut CoordinationSim, seed: u64) -> R {
+    let owner = sim.len() - 1;
+    at(seed, sim.subscribe(0, pattern("pump")?))?;
+    at(seed, sim.run_for(SETTLE_MS))?;
+    at(
+        seed,
+        sim.publish_entity(owner, entity("pump", LONG_MS, true)?),
+    )?;
+    at(
+        seed,
+        sim.publish_entity(owner, entity("valve", LONG_MS, true)?),
+    )?;
+    at(seed, sim.run_for(2_000))?;
+    check(
+        seed,
+        sim.create_task(0, task("valve", 30_000)?)
+            == Err(TaskError::Create(CreateError::UnknownAssignee)),
+        "a task was created for an entity nobody subscribes to",
+    )?;
+    let id = at(seed, sim.create_task(0, task("pump", 30_000)?))?.id;
+    let mut handled = BTreeSet::new();
+    run_with_agent(sim, seed, owner, 5_000, true, &mut handled)?;
+    check(
+        seed,
+        state(sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
+        &format!("author holds {:?}", sim.task(0, &id)),
+    )
+}
+
+#[test]
+fn a_node_holds_exactly_what_it_subscribes_to_and_publishes_on_line_and_ring() -> R {
+    for seed in SEEDS {
+        let mut line = line_subscribing(seed, 8, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut line, seed)?;
+        let mut ring = ring_subscribing(seed, 8, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut ring, seed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_task_needs_a_subscription_to_its_assignee_on_line_and_ring() -> R {
+    for seed in SEEDS {
+        let mut line = line_subscribing(seed, 5, false)?;
+        tasks_need_a_subscription_to_their_assignee(&mut line, seed)?;
+        let mut ring = ring_subscribing(seed, 6, false)?;
+        tasks_need_a_subscription_to_their_assignee(&mut ring, seed)?;
+    }
+    Ok(())
+}
+
+fn subscriptions_on_a_100_node_mesh(seeds: std::ops::Range<u64>) -> R {
+    for seed in seeds {
+        let mut sim = mesh100_subscribing(seed, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut sim, seed)?;
+        tasks_need_a_subscription_to_their_assignee(&mut sim, seed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0() -> R {
+    subscriptions_on_a_100_node_mesh(0..5)
+}
+
+#[test]
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_1() -> R {
+    subscriptions_on_a_100_node_mesh(5..10)
+}
+
+#[test]
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_2() -> R {
+    subscriptions_on_a_100_node_mesh(10..15)
+}
+
+#[test]
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_3() -> R {
+    subscriptions_on_a_100_node_mesh(15..20)
 }

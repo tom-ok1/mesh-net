@@ -34,6 +34,17 @@ pub enum DecodeErrorKind {
     TooManyNeighbors,
     /// The LSA neighbor list is not strictly ascending.
     NeighborsNotCanonical,
+    /// The LSA lists more than [`crate::MAX_SUBSCRIPTIONS`] patterns.
+    TooManyPatterns,
+    /// The LSA pattern list is not strictly ascending by bytes and then kind, or
+    /// holds a pattern that a prefix in the list covers.
+    PatternsNotCanonical,
+    /// A pattern kind byte is neither 0 (exact) nor 1 (prefix).
+    InvalidPatternKind(u8),
+    /// A pattern is longer than [`crate::MAX_TOPIC_LEN`] bytes, or exact and empty.
+    InvalidPatternLength,
+    /// A Publish topic is empty or longer than [`crate::MAX_TOPIC_LEN`] bytes.
+    InvalidTopicLength,
     /// Bytes remain after the last field.
     TrailingBytes,
     /// The announcement lists more than [`crate::MAX_ANNOUNCE_ADDRS`] addresses.
@@ -77,6 +88,17 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::NeighborsNotCanonical => {
                 f.write_str("LSA neighbors are not strictly ascending")
             }
+            DecodeErrorKind::TooManyPatterns => write!(
+                f,
+                "LSA lists more than {} patterns",
+                crate::MAX_SUBSCRIPTIONS
+            ),
+            DecodeErrorKind::PatternsNotCanonical => {
+                f.write_str("LSA patterns are not strictly ascending or one is covered by a prefix")
+            }
+            DecodeErrorKind::InvalidPatternKind(k) => write!(f, "invalid pattern kind {k}"),
+            DecodeErrorKind::InvalidPatternLength => f.write_str("invalid pattern length"),
+            DecodeErrorKind::InvalidTopicLength => f.write_str("invalid topic length"),
             DecodeErrorKind::TrailingBytes => f.write_str("trailing bytes after frame"),
             DecodeErrorKind::TooManyAddrs => write!(
                 f,
@@ -94,48 +116,4 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// A value exceeded a wire limit when it was built.
-///
-/// ```
-/// use mesh_wire::{MAX_PAYLOAD_LEN, Payload};
-///
-/// let err = Payload::new(vec![0; MAX_PAYLOAD_LEN + 1]).unwrap_err();
-/// assert_eq!(err.rejected_len(), MAX_PAYLOAD_LEN + 1);
-/// assert_eq!(err.max(), MAX_PAYLOAD_LEN);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapacityError {
-    what: &'static str,
-    len: usize,
-    max: usize,
-}
-
-impl CapacityError {
-    pub(crate) fn new(what: &'static str, len: usize, max: usize) -> Self {
-        Self { what, len, max }
-    }
-
-    /// The length that was rejected.
-    #[must_use]
-    pub fn rejected_len(&self) -> usize {
-        self.len
-    }
-
-    /// The largest accepted length.
-    #[must_use]
-    pub fn max(&self) -> usize {
-        self.max
-    }
-}
-
-impl fmt::Display for CapacityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} has length {}, limit is {}",
-            self.what, self.len, self.max
-        )
-    }
-}
-
-impl std::error::Error for CapacityError {}
+pub use mesh_types::CapacityError;

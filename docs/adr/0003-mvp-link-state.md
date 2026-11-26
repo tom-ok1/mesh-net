@@ -1,6 +1,7 @@
 # 0003: MVP scope and link-state protocol
 
-Status: accepted
+Status: accepted. ADR 0013 adds the sender's subscriptions to the LSA (signing tag
+`mesh-lsa-v2`) and makes the frame version 2.
 
 ## Context
 

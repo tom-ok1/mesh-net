@@ -2,14 +2,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use mesh_types::{NodeId, Source, Topic};
+use mesh_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
 
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, TaskStatus};
-
-/// The topic entities are published on (docs/adr/0011, Wire format).
-pub const ENTITY_TOPIC: Topic = Topic::from_raw(1);
 
 /// How often an author repeats a Create or a Query for an open task.
 pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
@@ -25,6 +22,8 @@ fn millis(d: Duration) -> u64 {
 /// An entity as this node holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityRecord {
+    /// The id: the topic its publish was delivered on.
+    pub id: EntityId,
     /// The node whose publish carried it, verified by the mesh.
     pub owner: NodeId,
     /// The envelope and body.
@@ -87,7 +86,7 @@ pub struct TaskView {
     pub lost: bool,
 }
 
-/// Something that changed, for readers and watchers.
+/// Something that changed, for readers, subscriptions and task watches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// An entity was published here or applied from another node. A record with the
@@ -111,9 +110,13 @@ pub enum Event {
 /// What the engine asks its runtime to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
+    /// Subscribe the mesh to `0`: the first subscription to this pattern opened.
+    Subscribe(Pattern),
+    /// Unsubscribe the mesh from `0`: the last subscription to this pattern closed.
+    Unsubscribe(Pattern),
     /// Publish `payload` on `topic` with the mesh.
     Publish {
-        /// Always [`ENTITY_TOPIC`].
+        /// The entity's id (docs/adr/0013).
         topic: Topic,
         /// An encoded message.
         payload: Vec<u8>,
@@ -152,6 +155,29 @@ impl fmt::Display for PublishError {
 }
 
 impl std::error::Error for PublishError {}
+
+/// Why a subscription could not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubscribeError {
+    /// No subscription to the pattern is open yet and [`MAX_SUBSCRIPTIONS`] other
+    /// patterns have one: the mesh holds no more. Subscribe to a prefix that covers
+    /// them instead.
+    TooManyPatterns,
+}
+
+impl fmt::Display for SubscribeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SubscribeError::TooManyPatterns => write!(
+                f,
+                "at most {MAX_SUBSCRIPTIONS} patterns are subscribed to at once"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SubscribeError {}
 
 /// Why a task could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,8 +247,12 @@ pub struct Counters {
     pub queries_dropped: u64,
     /// Statuses not applied: wrong source, unknown task, behind, or after DONE.
     pub statuses_dropped: u64,
-    /// Payloads that did not decode, or a message on the wrong path.
+    /// Payloads that did not decode, a message on the wrong path, or an entity whose
+    /// topic is not UTF-8.
     pub undecodable: u64,
+    /// Entities delivered for an id no open subscription covers, as when one closes
+    /// while a publish is on its way.
+    pub unsubscribed: u64,
     /// Entity bodies an application's type could not decode, as reported with
     /// [`Engine::count_undecodable_bodies`].
     pub bodies_undecodable: u64,
@@ -347,6 +377,7 @@ pub struct Engine {
     next_version: u64,
     rng: Xoshiro256,
     entities: BTreeMap<EntityId, EntityRecord>,
+    subscriptions: BTreeMap<Pattern, usize>,
     owned: BTreeMap<TaskId, Owned>,
     authored: BTreeMap<TaskId, Authored>,
     outputs: VecDeque<Output>,
@@ -364,6 +395,7 @@ impl Engine {
             next_version: wall_clock_ms.saturating_mul(1_000),
             rng: Xoshiro256::from_seed(seed),
             entities: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
             owned: BTreeMap::new(),
             authored: BTreeMap::new(),
             outputs: VecDeque::new(),
@@ -394,13 +426,66 @@ impl Engine {
         self.outputs.pop_front()
     }
 
+    /// Opens a subscription to `pattern` over entity ids. The first subscription to a
+    /// pattern asks the mesh to subscribe to it with [`Output::Subscribe`]; from then
+    /// on this node holds the records the pattern covers (docs/adr/0013).
+    ///
+    /// # Errors
+    ///
+    /// [`SubscribeError::TooManyPatterns`] if no subscription to `pattern` is open
+    /// yet and [`MAX_SUBSCRIPTIONS`] other patterns have one.
+    pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), SubscribeError> {
+        if let Some(count) = self.subscriptions.get_mut(&pattern) {
+            *count = count.saturating_add(1);
+            return Ok(());
+        }
+        if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err(SubscribeError::TooManyPatterns);
+        }
+        self.subscriptions.insert(pattern.clone(), 1);
+        self.outputs.push_back(Output::Subscribe(pattern));
+        Ok(())
+    }
+
+    /// Closes one subscription to `pattern`. When the last one closes the mesh is
+    /// asked to unsubscribe with [`Output::Unsubscribe`], and every record no other
+    /// subscription covers is forgotten at once, unless this node publishes it.
+    pub fn unsubscribe(&mut self, pattern: &Pattern) {
+        let Some(count) = self.subscriptions.get_mut(pattern) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return;
+        }
+        self.subscriptions.remove(pattern);
+        self.outputs.push_back(Output::Unsubscribe(pattern.clone()));
+        let me = self.me;
+        let subscriptions = &self.subscriptions;
+        self.entities.retain(|id, record| {
+            record.owner == me || subscriptions.keys().any(|p| p.matches(id.topic()))
+        });
+    }
+
+    /// The patterns subscribed to, each with the number of subscriptions open on it.
+    pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
+        self.subscriptions.iter().map(|(p, n)| (p, *n))
+    }
+
+    /// Whether an open subscription covers `id`.
+    #[must_use]
+    pub fn subscribed(&self, id: &EntityId) -> bool {
+        self.subscriptions.keys().any(|p| p.matches(id.topic()))
+    }
+
     /// The unexpired record of `id`.
     #[must_use]
     pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
         self.entities.get(id).filter(|r| r.expires_at > now)
     }
 
-    /// Every unexpired record, by id.
+    /// Every unexpired record, by id: the ones this node publishes and the ones its
+    /// open subscriptions cover.
     pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
         self.entities.values().filter(move |r| r.expires_at > now)
     }
@@ -433,11 +518,13 @@ impl Engine {
             .collect()
     }
 
-    /// Publishes an entity from this node with the next version.
+    /// Publishes an entity from this node with the next version, on the topic that is
+    /// its id.
     ///
     /// # Errors
     ///
-    /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, and
+    /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, which
+    /// this node learns only while it subscribes to the id, and
     /// [`PublishError::TooLarge`] if it does not fit one payload.
     pub fn publish_entity(
         &mut self,
@@ -454,7 +541,6 @@ impl Engine {
             return Err(PublishError::TooLarge);
         }
         let entity = Entity {
-            id: new.id,
             kind: new.kind,
             version: self.next_version,
             live: new.live,
@@ -467,14 +553,14 @@ impl Engine {
             .map_err(|_| PublishError::TooLarge)?;
         self.next_version = self.next_version.saturating_add(1);
         let record = EntityRecord {
+            id: new.id,
             owner: self.me,
             expires_at: now.plus_millis(entity.lifetime_ms),
             entity,
         };
-        self.entities
-            .insert(record.entity.id.clone(), record.clone());
+        self.entities.insert(record.id.clone(), record.clone());
         self.outputs.push_back(Output::Publish {
-            topic: ENTITY_TOPIC,
+            topic: record.id.topic().clone(),
             payload,
         });
         self.event(Event::EntityChanged(record.clone()));
@@ -486,21 +572,31 @@ impl Engine {
     /// origin the mesh verified, and a task message only from a send.
     pub fn receive(&mut self, now: Time, from: Source, payload: &[u8]) {
         match from {
-            Source::Published { origin, topic } => self.on_published(now, origin, topic, payload),
+            Source::Published { origin, topic } => self.on_published(now, origin, &topic, payload),
             Source::Sent { claimed } => self.on_sent(now, claimed, payload),
             _ => self.counters.undecodable += 1,
         }
     }
 
-    fn on_published(&mut self, now: Time, origin: NodeId, topic: Topic, payload: &[u8]) {
-        if topic != ENTITY_TOPIC || origin == self.me {
+    /// The topic of an entity's publish is its id (docs/adr/0013). A topic that is
+    /// not UTF-8 is dropped and counted, and so is an id no open subscription covers.
+    fn on_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
+        if origin == self.me {
+            return;
+        }
+        let Some(id) = EntityId::from_topic(topic) else {
+            self.counters.undecodable += 1;
+            return;
+        };
+        if !self.subscribed(&id) {
+            self.counters.unsubscribed += 1;
             return;
         }
         let Ok(Message::Entity(entity)) = Message::decode(payload) else {
             self.counters.undecodable += 1;
             return;
         };
-        if let Some(held) = self.entity(now, &entity.id) {
+        if let Some(held) = self.entity(now, &id) {
             let newer = held.owner == origin && entity.version > held.entity.version;
             if !newer && origin >= held.owner {
                 self.counters.entities_dropped += 1;
@@ -508,12 +604,12 @@ impl Engine {
             }
         }
         let record = EntityRecord {
+            id,
             owner: origin,
             expires_at: now.plus_millis(entity.lifetime_ms),
             entity,
         };
-        self.entities
-            .insert(record.entity.id.clone(), record.clone());
+        self.entities.insert(record.id.clone(), record.clone());
         self.event(Event::EntityChanged(record));
     }
 
@@ -526,7 +622,8 @@ impl Engine {
         }
     }
 
-    /// Creates a task for `new.assignee`, checked against this node's record of it.
+    /// Creates a task for `new.assignee`, checked against this node's record of it,
+    /// which needs a subscription that covers the assignee unless this node publishes it.
     ///
     /// # Errors
     ///

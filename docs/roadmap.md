@@ -11,8 +11,8 @@ only orders them. An item moves into an ADR when work on it starts.
   through B (ADR 0002, ADR 0003).
 - Signed flooding to every node, the application contract (`send`, `publish`,
   deliveries) and mesh-node, an embeddable library, so drone-mesh can run on this
-  mesh; three meshd in a line flood through the middle one (ADR 0005,
-  scripts/flood-demo.sh).
+  mesh; three meshd in a line flood through the middle one (ADR 0005; the demo is
+  now scripts/publish-demo.sh, see ADR 0013).
 
 ## Next
 
@@ -42,6 +42,11 @@ only orders them. An item moves into an ADR when work on it starts.
   mesh contract narrows to mesh-types (no frames above the mesh), a delivery's
   `Source` says whether its node is claimed or verified, and coordination-node starts
   on a mesh node the caller started.
+- ADR 0013 (proposed, implemented): a publish goes only to the nodes that subscribe
+  to its topic, along a tree every node computes from the LSDB, instead of being
+  flooded. Topics become names, subscriptions are exact or a prefix (`drone**`) and
+  travel in the LSA, and an entity is published on its id and read through subscriptions
+  with patterns (scripts/publish-demo.sh). drone-mesh pins the new revision next.
 
 ## Future (not scheduled, each needs its own ADR)
 
@@ -61,7 +66,8 @@ only orders them. An item moves into an ADR when work on it starts.
 - **Publish/subscribe dissemination.** Applications publish to and subscribe to
   topics instead of addressing a node. A publish is sent into the mesh as is; a
   subscribe fetches current data from neighbours. ADR 0005 is the first step
-  (flooding, no retention); fetching on subscribe and routing by subscription remain.
+  (flooding, no retention) and ADR 0013 the second (routing by subscription);
+  fetching on subscribe and recovering a publish lost on the tree remain.
   Payloads stay opaque bytes; topics are a dissemination concept, not an entity model.
 
 Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, QoS,

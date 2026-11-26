@@ -1,21 +1,31 @@
 //! The plain values of the mesh contract (docs/adr/0012): what a layer above the
-//! mesh names without seeing a frame. Pure: no I/O, no time, no randomness, and no
+//! mesh names without seeing a frame. Topics, patterns and subscriptions are
+//! specified in docs/adr/0013. Pure: no I/O, no time, no randomness, and no
 //! encoding.
 //!
 //! ```
 //! use mesh_types::{NodeId, Source, Topic};
 //!
 //! let peer = NodeId::from_bytes([2; 32]);
-//! let published = Source::Published { origin: peer, topic: Topic::from_raw(1) };
+//! let topic = Topic::new(b"drone-a".to_vec())?;
+//! let published = Source::Published { origin: peer, topic };
 //! assert_eq!(published.verified(), Some(peer));
 //! assert_eq!(Source::Sent { claimed: peer }.verified(), None);
+//! # Ok::<(), mesh_types::CapacityError>(())
 //! ```
 
 use std::fmt;
 
-/// The largest application payload, the same for a send and a publish (ADR 0005).
-/// mesh-wire checks at compile time that this is what fits in its largest header.
-pub const MAX_PAYLOAD_LEN: usize = 65_426;
+mod error;
+mod topic;
+
+pub use error::CapacityError;
+pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
+
+/// The largest application payload, the same for a send and a publish: what fits
+/// in a Publish frame with the longest topic (ADR 0013). mesh-wire checks at
+/// compile time that this is what fits in its largest header.
+pub const MAX_PAYLOAD_LEN: usize = 65_363;
 
 /// A node's identity: the 32 bytes of its Ed25519 public key.
 ///
@@ -61,30 +71,6 @@ impl fmt::Debug for NodeId {
     }
 }
 
-/// A publish topic: a number chosen by applications that the mesh never interprets.
-///
-/// ```
-/// use mesh_types::Topic;
-///
-/// assert_eq!(Topic::from_raw(7).as_raw(), 7);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Topic(u16);
-
-impl Topic {
-    /// Wraps the application's number.
-    #[must_use]
-    pub const fn from_raw(raw: u16) -> Self {
-        Self(raw)
-    }
-
-    /// The application's number.
-    #[must_use]
-    pub const fn as_raw(self) -> u16 {
-        self.0
-    }
-}
-
 /// Where a delivered payload came from, and how far that can be trusted
 /// (docs/adr/0012). The two ways a payload arrives name their node differently, so
 /// a claimed sender cannot be read as a verified one by mistake.
@@ -97,11 +83,13 @@ impl Topic {
 /// assert_eq!(sent.verified(), None);
 /// assert_eq!(sent.claimed(), a);
 /// assert_eq!(sent.topic(), None);
-/// let published = Source::Published { origin: a, topic: Topic::from_raw(3) };
+/// let topic = Topic::new(b"pump".to_vec())?;
+/// let published = Source::Published { origin: a, topic: topic.clone() };
 /// assert_eq!(published.verified(), Some(a));
-/// assert_eq!(published.topic(), Some(Topic::from_raw(3)));
+/// assert_eq!(published.topic(), Some(&topic));
+/// # Ok::<(), mesh_types::CapacityError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Source {
     /// Sent to this node with `send`.
@@ -110,7 +98,7 @@ pub enum Source {
         /// on the path can write any node here.
         claimed: NodeId,
     },
-    /// Published to every node with `publish`.
+    /// Published with `publish` to the nodes that subscribe to its topic (ADR 0013).
     Published {
         /// The node that signed it. Every hop verified the signature (ADR 0005).
         origin: NodeId,
@@ -123,9 +111,9 @@ impl Source {
     /// The node that provably originated the payload: the origin of a publish, and
     /// nothing for a send.
     #[must_use]
-    pub const fn verified(self) -> Option<NodeId> {
+    pub const fn verified(&self) -> Option<NodeId> {
         match self {
-            Source::Published { origin, .. } => Some(origin),
+            Source::Published { origin, .. } => Some(*origin),
             Source::Sent { .. } => None,
         }
     }
@@ -133,16 +121,16 @@ impl Source {
     /// The node the payload names as its origin, verified or not. For display and
     /// for replies; never for a decision about who may write what.
     #[must_use]
-    pub const fn claimed(self) -> NodeId {
+    pub const fn claimed(&self) -> NodeId {
         match self {
-            Source::Published { origin, .. } => origin,
-            Source::Sent { claimed } => claimed,
+            Source::Published { origin, .. } => *origin,
+            Source::Sent { claimed } => *claimed,
         }
     }
 
     /// The topic of a publish, and nothing for a send.
     #[must_use]
-    pub const fn topic(self) -> Option<Topic> {
+    pub const fn topic(&self) -> Option<&Topic> {
         match self {
             Source::Published { topic, .. } => Some(topic),
             Source::Sent { .. } => None,

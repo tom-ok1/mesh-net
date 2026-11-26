@@ -1,14 +1,17 @@
 use std::fmt;
 
 use crate::error::CapacityError;
-use crate::frame::{FLOOD_HEADER_LEN, MAX_FRAME_LEN};
+use crate::frame::{MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
 
 /// The largest number of neighbors one LSA may list.
 pub const MAX_NEIGHBORS: usize = 1024;
 
-pub use mesh_types::{MAX_PAYLOAD_LEN, NodeId, Source, Topic};
+pub use mesh_types::{
+    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind, Source,
+    Subscriptions, Topic,
+};
 
-const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - FLOOD_HEADER_LEN);
+const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
 
 /// An Ed25519 signature, opaque to mesh-wire.
 ///
@@ -117,7 +120,7 @@ impl NeighborList {
     }
 }
 
-/// Opaque application bytes carried by a Data or Flood frame, at most [`MAX_PAYLOAD_LEN`].
+/// Opaque application bytes carried by a Data or Publish frame, at most [`MAX_PAYLOAD_LEN`].
 ///
 /// ```
 /// use mesh_wire::Payload;
