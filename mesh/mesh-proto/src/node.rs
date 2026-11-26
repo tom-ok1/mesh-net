@@ -4,7 +4,7 @@ use std::fmt;
 use mesh_identity::{NodeKey, TrustedKeys, VerifiedLsa};
 use mesh_wire::{
     Data, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload,
-    Publish, Subscriptions, Topic,
+    Publish, Source, Subscriptions, Topic,
 };
 
 use crate::config::{Config, ConfigError};
@@ -13,24 +13,6 @@ use crate::spf;
 use crate::time::Time;
 use crate::tree::DeliveryTree;
 use crate::window::SeenWindow;
-
-/// How a delivered payload was addressed.
-///
-/// ```
-/// use mesh_proto::Addressed;
-/// use mesh_wire::Topic;
-///
-/// assert_ne!(Addressed::Node, Addressed::Topic(Topic::new(b"t".to_vec())?));
-/// # Ok::<(), mesh_wire::CapacityError>(())
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Addressed {
-    /// Sent to this node with [`Node::send`].
-    Node,
-    /// Published with [`Node::publish`] on this topic, to which this node subscribes.
-    Topic(Topic),
-}
 
 /// A point-to-point link, named by the caller. Only meaningful to the node that holds it.
 ///
@@ -78,11 +60,9 @@ pub enum Output {
     /// A payload for this node arrived: sent to it, or published on a topic it
     /// subscribes to.
     Deliver {
-        /// The node that originated it. Verified for a publish; not authenticated for
-        /// a send (ADR 0003).
-        src: NodeId,
-        /// How it was addressed.
-        to: Addressed,
+        /// Where it came from: a send names the sender it claims, a publish its
+        /// verified origin (docs/adr/0012).
+        from: Source,
         /// The application bytes.
         payload: Payload,
     },
@@ -261,8 +241,7 @@ impl Node {
         let me = self.node_id();
         if dst == me {
             self.outputs.push_back(Output::Deliver {
-                src: me,
-                to: Addressed::Node,
+                from: Source::Sent { claimed: me },
                 payload,
             });
             return Ok(());
@@ -282,7 +261,7 @@ impl Node {
 
     /// Publishes `payload` on `topic` to the subscribers of the topic that this node
     /// knows, signed by this node, along the [`DeliveryTree`] from this node
-    /// (docs/adr/0012). It is never delivered here.
+    /// (docs/adr/0013). It is never delivered here.
     ///
     /// Returns the seq of the publish, or `None` if no known node with a path from
     /// this one subscribes to `topic`: then nothing is signed or sent.
@@ -516,8 +495,10 @@ impl Node {
         let publish = verified.into_publish();
         if self.held.iter().any(|p| p.matches(&publish.body.topic)) {
             self.outputs.push_back(Output::Deliver {
-                src: origin,
-                to: Addressed::Topic(publish.body.topic.clone()),
+                from: Source::Published {
+                    origin,
+                    topic: publish.body.topic.clone(),
+                },
                 payload: publish.body.payload.clone(),
             });
         }
@@ -562,8 +543,7 @@ impl Node {
     fn on_data(&mut self, data: Data) {
         if data.dst == self.node_id() {
             self.outputs.push_back(Output::Deliver {
-                src: data.src,
-                to: Addressed::Node,
+                from: Source::Sent { claimed: data.src },
                 payload: data.payload,
             });
             return;

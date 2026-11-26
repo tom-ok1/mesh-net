@@ -6,15 +6,15 @@
 //! a gap) and the mesh routes around it, then relinks once the node is back in range.
 //! The node secures every channel itself, so a peer outside the trust list gets no
 //! link even though the radio carries its bytes. A publish crosses a relay that does
-//! not subscribe without the relay's application seeing it (ADR 0012).
+//! not subscribe without the relay's application seeing it (ADR 0013).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mesh_node::{
-    Addressed, BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig,
+    BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind, LinkReceiver,
+    LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig, Source,
     StartedWith, Topic, node_id, start_with, start_with_static,
 };
 use tokio::sync::mpsc;
@@ -321,8 +321,8 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
         handle_a.send(id(2), b"via b".to_vec()).await.unwrap();
         let got = deliveries_c.next().await.unwrap();
         assert_eq!(
-            (got.src, got.to, got.payload),
-            (id(0), Addressed::Node, b"via b".to_vec())
+            (got.from, got.payload),
+            (Source::Sent { claimed: id(0) }, b"via b".to_vec())
         );
     };
     tokio::select! {
@@ -367,8 +367,14 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
             .unwrap();
         let got = deliveries_c.next().await.unwrap();
         assert_eq!(
-            (got.src, got.to, got.payload),
-            (id(0), Addressed::Topic(drone), b"via b".to_vec())
+            (got.from, got.payload),
+            (
+                Source::Published {
+                    origin: id(0),
+                    topic: drone
+                },
+                b"via b".to_vec()
+            )
         );
         handle_a.send(id(1), b"marker".to_vec()).await.unwrap();
         assert_eq!(

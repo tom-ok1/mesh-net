@@ -22,7 +22,7 @@
 //! `deliver <src> topic=<topic> <text>`, `status ...`, `error ...`). A topic is 1 to 64
 //! bytes; a pattern ending in `**` is a prefix (`drone**`), any other is exact. A publish
 //! reaches the nodes that subscribe to its topic, along the delivery tree
-//! (docs/adr/0012); one nobody subscribes to is sent nowhere and counted in `status` as
+//! (docs/adr/0013); one nobody subscribes to is sent nowhere and counted in `status` as
 //! `unheard`.
 
 use std::io::Write;
@@ -30,8 +30,8 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use mesh_node::{
-    Addressed, DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection,
-    MeshHandle, NodeConfig, NodeId, Notices, Pattern, Status, Topic, node_id,
+    DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection, MeshHandle,
+    NodeConfig, NodeId, Notices, Pattern, Status, Topic, node_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -160,9 +160,10 @@ async fn console(
 
 fn describe_delivery(d: &Delivery) -> String {
     let text = String::from_utf8_lossy(&d.payload);
-    match &d.to {
-        Addressed::Topic(topic) => format!("deliver {} topic={topic} {text}", d.src),
-        _ => format!("deliver {} {text}", d.src),
+    let node = d.from.claimed();
+    match d.from.topic() {
+        Some(topic) => format!("deliver {node} topic={topic} {text}"),
+        None => format!("deliver {node} {text}"),
     }
 }
 

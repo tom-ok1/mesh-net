@@ -1,9 +1,11 @@
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::reader::Reader;
-use crate::topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, Subscriptions, Topic, canonical};
-use crate::types::{MAX_NEIGHBORS, NeighborList, NodeId, Payload, Signature};
+use crate::types::{
+    MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern, PatternKind,
+    Payload, Signature, Subscriptions, Topic,
+};
 
-/// The only wire version this crate speaks (docs/adr/0012).
+/// The only wire version this crate speaks (docs/adr/0013).
 pub const VERSION: u8 = 2;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
@@ -73,7 +75,7 @@ pub struct LsaBody {
     pub seq: u64,
     /// The origin's up adjacencies.
     pub neighbors: NeighborList,
-    /// The patterns the origin subscribes to (docs/adr/0012).
+    /// The patterns the origin subscribes to (docs/adr/0013).
     pub subscriptions: Subscriptions,
 }
 
@@ -105,9 +107,9 @@ impl LsaBody {
         for id in self.neighbors.as_slice() {
             out.extend_from_slice(id.as_bytes());
         }
-        out.push(self.subscriptions.wire_count());
+        out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
-            out.push(pattern.kind().code());
+            out.push(kind_code(pattern.kind()));
             out.push(u8::try_from(pattern.as_bytes().len()).unwrap_or(u8::MAX));
             out.extend_from_slice(pattern.as_bytes());
         }
@@ -162,10 +164,24 @@ fn decode_subscriptions(r: &mut Reader<'_>) -> Result<Subscriptions, DecodeError
         }
         patterns.push(pattern);
     }
-    if canonical(patterns.clone()).len() != patterns.len() {
+    let count = patterns.len();
+    let subscriptions = Subscriptions::new(patterns)
+        .map_err(|_| DecodeError::new(DecodeErrorKind::TooManyPatterns))?;
+    if subscriptions.len() != count {
         return Err(DecodeError::new(DecodeErrorKind::PatternsNotCanonical));
     }
-    Ok(Subscriptions::from_canonical(patterns))
+    Ok(subscriptions)
+}
+
+fn kind_code(kind: PatternKind) -> u8 {
+    match kind {
+        PatternKind::Exact => 0,
+        PatternKind::Prefix => 1,
+    }
+}
+
+fn topic_len(topic: &Topic) -> u8 {
+    u8::try_from(topic.as_bytes().len()).unwrap_or(u8::MAX)
 }
 
 fn decode_topic(r: &mut Reader<'_>) -> Result<Topic, DecodeError> {
@@ -201,7 +217,7 @@ pub struct Data {
     pub payload: Payload,
 }
 
-/// The signed part of a Publish (docs/adr/0012-publish-to-subscribers.md).
+/// The signed part of a Publish (docs/adr/0013-publish-to-subscribers.md).
 ///
 /// ```
 /// use mesh_wire::{NodeId, Payload, PublishBody, Topic};
@@ -240,7 +256,7 @@ impl PublishBody {
         out.extend_from_slice(PUBLISH_SIGNING_TAG);
         out.extend_from_slice(self.origin.as_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
-        out.push(self.topic.wire_len());
+        out.push(topic_len(&self.topic));
         out.extend_from_slice(topic);
         out.extend_from_slice(payload);
         out
@@ -304,7 +320,7 @@ impl Frame {
                 out.extend_from_slice(publish.body.origin.as_bytes());
                 out.extend_from_slice(&publish.body.seq.to_be_bytes());
                 out.push(publish.ttl);
-                out.push(publish.body.topic.wire_len());
+                out.push(topic_len(&publish.body.topic));
                 out.extend_from_slice(topic);
                 out.extend_from_slice(publish.signature.as_bytes());
                 out.extend_from_slice(payload);

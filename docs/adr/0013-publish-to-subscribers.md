@@ -1,7 +1,8 @@
-# 0012: Publishes go only to subscribers, along a tree computed from the LSDB
+# 0013: Publishes go only to subscribers, along a tree computed from the LSDB
 
-Status: proposed. Replaces the forwarding rule, the topic and the Flood frame of
-ADR 0005, changes the LSA of ADR 0003, and changes how ADR 0011 publishes and reads
+Status: proposed. Builds on ADR 0012 (mesh-types, `Source`, the coordination
+layer). Replaces the forwarding rule, the topic and the Flood frame of ADR 0005,
+changes the LSA of ADR 0003, and changes how ADR 0011 publishes and reads
 entities.
 
 ## Context
@@ -35,7 +36,7 @@ Three things in the code stand in the way:
 2. All entities share topic 1 (ADR 0011), so a relay cannot tell one entity from
    another without reading the payload, which the mesh layer never does
    (ADR 0010, rule 3).
-3. A messaging engine reads every delivery and keeps every entity.
+3. A coordination engine reads every delivery and keeps every entity.
 
 ## Decision
 
@@ -54,7 +55,7 @@ Three things in the code stand in the way:
   ones advertised, so removing a prefix that covered others can never push the
   advertised set over it.
 - What a node advertises is its held set with every pattern removed that a held
-  prefix covers, in ascending order. `Subscriptions` in mesh-wire can only be built
+  prefix covers, in ascending order. `Subscriptions` in mesh-types can only be built
   in that form, as `NeighborList` can (ADR 0003), so two nodes with the same
   subscriptions sign the same bytes.
 
@@ -179,34 +180,36 @@ however many subscribers lie behind it.
   its own users.
 - `Deliveries` yields a publish only while a held pattern matches its topic. It
   matches when the application reads, against the set held then, so a publish
-  already queued when `unsubscribe` returns is skipped. `Addressed::Topic` carries
-  the topic bytes.
+  already queued when `unsubscribe` returns is skipped. `Source::Published`
+  (ADR 0012) carries the topic bytes.
 - `send` is unchanged.
 - `Status` gains the number of patterns held and the number of publishes that had
   no subscriber.
 - meshd's console gains `subscribe <pattern>` and `unsubscribe <pattern>`.
 
-### Messaging (changes to ADR 0011)
+### Coordination (changes to ADR 0011)
 
 - An entity is published on the topic that is its id. Topic 1 is no longer used.
 - The entity envelope loses its id field. A receiver takes the id from the
   delivery's topic, as it takes the owner from the delivery's origin, so no
   envelope can name another id than the one it was routed by. A delivery whose
   topic is not UTF-8 is dropped and counted, and so is a delivery for an id no open
-  subscription covers (`unsubscribed`).
-- The messaging format version stays 1. The mesh frame version already keeps old
+  subscription covers (`unsubscribed`). The engine takes both from
+  `Source::Published` in its one entry, `receive` (ADR 0012).
+- The coordination format version stays 1. The mesh frame version already keeps old
   and new nodes apart, and an old entity, which names its id, is rejected by the
   new decoder.
-- Reading is subscribing. `Messaging::subscribe` takes a pattern over entity ids,
-  returns the records it covers and a `Subscription` that streams their changes,
-  and holds a mesh subscription for as long as it is open; the engine counts the
+- Reading is subscribing. `CoordinationHandle::subscribe` takes a pattern over
+  entity ids, returns the records it covers and a `Subscription` that streams
+  their changes, and holds a mesh subscription for as long as it is open; the
+  engine counts the
   subscriptions per pattern and tells the mesh when the first opens and the last
   closes. Reading without a subscription returns the records this node holds: the
   ones it publishes and the ones its open subscriptions cover. The task watch
   (`watch_tasks`) keeps its name because it subscribes to nothing: it reports the
   tasks this node already holds.
 - When the last subscription that covers a record closes, the record is forgotten
-  at once, unless this node publishes it. In messaging-node a dropped
+  at once, unless this node publishes it. In coordination-node a dropped
   `Subscription` is closed before any later call of the same caller is served, and
   a subscription whose call was cancelled before its reply is closed as if it had
   been dropped.
@@ -214,9 +217,10 @@ however many subscribers lie behind it.
   subscribe to the assignee's id; without that the creation fails with
   `UnknownAssignee`. The owner needs no subscription: it holds what it publishes.
 - A publisher learns that another node publishes the same id only if it
-  subscribes to that id. `OwnedElsewhere` is returned in that case only. Subscribers receive
-  both publishes and settle on the lower `NodeId` as before.
-- The typed entry reads by kind among the records a pattern covers. A subscription
+  subscribes to that id. `OwnedElsewhere` is returned in that case only.
+  Subscribers receive both publishes and settle on the lower `NodeId` as before.
+- The typed entry, `entities::<E>(pattern)`, reads by kind among the records a
+  pattern covers; `entities_raw` returns every record held. A subscription
   by kind does not exist: a kind is in the envelope, which relays do not read.
 
 ### Considered and not chosen
@@ -254,15 +258,17 @@ however many subscribers lie behind it.
 
 ### Order of work
 
-1. mesh-wire: `Topic` as bytes, `Pattern`, `Subscriptions`, the LSA and Publish
-   layouts, version 2, the payload limit, golden vectors.
+1. mesh-types: `Topic` as bytes, `Pattern`, `Subscriptions`, their limits and the
+   payload limit, with `Source::Published` carrying the topic. mesh-wire: the LSA
+   and Publish layouts, version 2, the assertion on the payload limit, golden
+   vectors.
 2. mesh-proto: the held set and its origination, the tree, origination and
    forwarding of publishes, with property tests.
 3. mesh-sim: publish transmissions counted per publish; the scenarios below.
 4. mesh-runtime, mesh-node, meshd: `subscribe`, `unsubscribe`, `Status`, the
    console.
-5. messaging-proto, messaging-sim, messaging-node: the topic of an entity, the
-   envelope, subscriptions with patterns, forgetting.
+5. coordination-proto, coordination-sim, coordination-node: the topic of an
+   entity, the envelope, subscriptions with patterns, forgetting.
 6. The status lines of ADR 0003, 0005 and 0011 name this ADR; docs/architecture.md
    and docs/roadmap.md follow; drone-mesh pins the new revision.
 
@@ -296,7 +302,7 @@ however many subscribers lie behind it.
 - mesh-runtime and mesh-node: over the in-memory transport, a publish reaches a
   subscriber through a relay that does not subscribe, and the relay's application
   sees no delivery.
-- messaging-sim, same topologies: a node holds exactly the entities its
+- coordination-sim, same topologies: a node holds exactly the entities its
   subscriptions cover and the ones it publishes; a task is created for an entity
   the author subscribes to and fails with `UnknownAssignee` for any other; the
   scenarios of ADR 0011 pass with every reader subscribed.
@@ -348,20 +354,22 @@ however many subscribers lie behind it.
   A node keeps the trees it computed until the LSDB changes; topics with the same
   subscribers share one.
 - The tree counts hops, as routing does, and is bounded by `default_ttl`.
-- The wire format changes for the mesh and for messaging. All nodes of a mesh
+- The wire format changes for the mesh and for coordination. All nodes of a mesh
   change together.
-- mesh-node's and messaging-node's APIs change (`Topic`, `subscribe` in both, with
-  patterns); drone-mesh changes with them.
+- mesh-types', mesh-node's and coordination-node's APIs change (`Topic` as bytes,
+  `Pattern`, `subscribe` in both); drone-mesh changes with them.
 
 ## Enforced by
 
-- Types in mesh-wire (`mesh/mesh-wire/src/topic.rs`): `Topic`, `Pattern` and
-  `Subscriptions` cannot hold a value outside their bounds or a set that is not
-  canonical, and decoding builds nothing else. mesh-wire `tests/codec.rs`:
+- Types in mesh-types (`mesh/mesh-types/src/topic.rs`), re-exported by mesh-wire:
+  `Topic`, `Pattern` and `Subscriptions` cannot hold a value outside their bounds
+  or a set that is not canonical, and decoding builds nothing else. mesh-wire
+  `tests/codec.rs`:
   `topics_and_patterns_cannot_be_built_out_of_bounds`,
   `subscriptions_are_canonical_and_match_what_their_patterns_match`,
   `patterns_match_as_the_adr_says`.
-- Wire format, mesh-wire `tests/codec.rs`: golden vectors `lsa_matches_the_adr_layout`,
+- Wire format, mesh-wire `tests/codec.rs`: golden vectors
+  `lsa_matches_the_adr_layout`,
   `lsa_signing_bytes_match_the_adr`, `publish_matches_the_adr_layout`,
   `publish_signing_bytes_match_the_adr`, `publish_signature_does_not_cover_ttl`; each
   malformation `lsa_patterns_out_of_order_are_rejected`,
@@ -375,7 +383,9 @@ however many subscribers lie behind it.
   `a_version_1_frame_is_rejected_hello_included`; sizes
   `largest_lsa_fits_in_a_frame_and_round_trips` (37105 bytes),
   `largest_payload_fills_a_publish_frame_with_the_longest_topic_exactly`,
-  `limits_match_the_adr`. mesh-identity `tests/identity.rs`:
+  `limits_match_the_adr`; mesh-wire's compile-time assertion that
+  `MAX_PAYLOAD_LEN` (65363) fills a Publish frame with the longest topic.
+  mesh-identity `tests/identity.rs`:
   `lsa_with_changed_subscriptions_is_rejected` and the `publish_*` signature tests.
 - The tree, mesh-proto `tests/tree.rs`: the three rows of the table
   `row_1_subscribers_c_and_d_take_three_transmissions_through_b`,
@@ -393,7 +403,8 @@ however many subscribers lie behind it.
   `a_child_on_parallel_links_gets_one_copy_on_the_lowest`,
   `a_child_without_an_up_adjacency_is_skipped`), delivery
   (`an_accepted_publish_is_delivered_only_where_a_held_pattern_matches_its_topic`),
-  the held set (`subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down`,
+  the held set
+  (`subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down`,
   `the_limit_counts_held_patterns_and_subscribing_twice_holds_one`), and ADR 0005's
   acceptance and window on Publish frames.
 - mesh-sim `tests/publish.rs`, 20 seeds each, after convergence:
@@ -402,7 +413,8 @@ however many subscribers lie behind it.
   (exactly once at every subscriber and nowhere else, never at the origin; the same
   tree at every node; transmissions equal the tree's links: 0, the hop distance,
   `nodes - 1`; the patterns; subscribing, unsubscribing, a restarted subscriber; a
-  forged publish), `after_a_partition_heals_publishes_reach_the_far_side_on_line_and_ring`
+  forged publish),
+  `after_a_partition_heals_publishes_reach_the_far_side_on_line_and_ring`
   and the partition in the 100-node tests, healed with a static link across the
   cut, `publishes_of_a_restarted_origin_reach_its_subscribers`.
 - mesh-runtime `tests/memory.rs` and mesh-node `tests/custom_link.rs`:
@@ -411,7 +423,7 @@ however many subscribers lie behind it.
   `full_writer_queue_drops_publishes_and_keeps_the_link`,
   `a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it`; mesh-node
   `tests/embed.rs` over QUIC.
-- Messaging: messaging-proto `tests/engine.rs`
+- Coordination: coordination-proto `tests/engine.rs`
   (`an_entity_is_published_on_its_id_and_its_envelope_names_no_id`,
   `subscriptions_are_counted_per_pattern_and_drive_the_mesh`,
   `the_65th_subscribed_pattern_is_refused`,
@@ -419,11 +431,13 @@ however many subscribers lie behind it.
   `closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_node_publishes_it`,
   `a_task_needs_a_record_of_its_assignee_from_a_subscription`,
   `a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id`) and the
-  codec golden vector; messaging-sim `tests/scenarios.rs`
+  codec golden vector, with ADR 0012's
+  `an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_send` run on
+  the entity's own topic; coordination-sim `tests/scenarios.rs`
   (`a_node_holds_exactly_what_it_subscribes_to_and_publishes_on_line_and_ring`,
   `a_task_needs_a_subscription_to_its_assignee_on_line_and_ring`,
   `a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0` to
-  `_3`, and the ADR 0011 scenarios with every reader subscribed); messaging-node
+  `_3`, and the ADR 0011 scenarios with every reader subscribed); coordination-node
   `tests/three_nodes.rs` (`a_task_through_a_relay_is_followed_to_done`, which also
   drops the subscription and gets `UnknownAssignee` on the next call,
   `a_dropped_subscription_is_closed_before_the_next_call_of_its_caller`,

@@ -1,29 +1,35 @@
-//! A running messaging node: mesh-node plus the messaging engine, embeddable in an
-//! application's own tokio runtime (docs/adr/0011). Its [`Messaging`] handle is the
+//! A running coordination node: mesh-node plus the coordination engine, embeddable in an
+//! application's own tokio runtime (docs/adr/0011). Its [`CoordinationHandle`] handle is the
 //! interface applications program against: entities, shared state that only the
 //! publishing node writes, and tasks, commands that only the owner's agent moves
 //! forward. Reading is subscribing: a node holds the entities it publishes and the
 //! ones its open subscriptions cover, and each [`Subscription`] holds a mesh
-//! subscription for as long as it is open (docs/adr/0012).
+//! subscription for as long as it is open (docs/adr/0013).
 //!
-//! [`start`] runs over QUIC; [`start_with`] and [`start_with_static`] over the
-//! embedder's raw links, as mesh-node does (docs/adr/0008, docs/adr/0009). Like
-//! mesh-node it spawns nothing: keep [`Runner::run`] polled for as long as the node
-//! should run.
+//! [`start`] takes a mesh node the application started itself, over QUIC or over
+//! its own raw links (docs/adr/0008, docs/adr/0009), and from then on reads every
+//! delivery of that node (docs/adr/0012). The mesh node's address and notices stay
+//! with the application. Like mesh-node it spawns nothing: keep [`Runner::run`]
+//! polled for as long as the node should run; it drives the mesh node as well.
 //!
 //! ```no_run
-//! use messaging_node::{EntityId, NodeConfig, NewEntity, EntityKind, node_id};
+//! use std::time::Duration;
+//!
+//! use mesh_node::{NodeConfig, node_id};
+//! use coordination_node::{EntityId, EntityKind, NewEntity};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = NodeConfig::new([7; 32], "[::]:7300".parse()?, vec![node_id([8; 32])]);
-//! let node = messaging_node::start(config)?;
-//! let messaging = node.messaging.clone();
+//! let mesh = mesh_node::start(config)?;
+//! let (parts, _notices) = mesh.into_parts();
+//! let node = coordination_node::start(parts)?;
+//! let coordination = node.handle.clone();
 //! let running = node.runner.run();
-//! messaging
-//!     .publish_raw(NewEntity {
+//! coordination
+//!     .publish_entity_raw(NewEntity {
 //!         id: EntityId::new("pump")?,
 //!         kind: EntityKind::from_raw(1),
-//!         lifetime_ms: 10_000,
+//!         lifetime: Duration::from_secs(10),
 //!         accepts: vec![],
 //!         live: true,
 //!         body: b"on".to_vec(),
@@ -39,21 +45,18 @@ mod sys;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::net::SocketAddr;
 use std::pin::Pin;
+use std::time::Duration;
 
-use mesh_node::{Addressed, Deliveries, HandleError, MeshHandle};
-pub use mesh_node::{
-    Config, Discovery, DiscoveryConfig, InterfaceSelection, LinkBeacon, LinkConfig, NodeConfig,
-    NodeId, RawTransport, RuntimeConfig, RuntimeError, Status, node_id,
+pub use coordination_proto::{
+    AcceptList, Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind,
+    EntityRecord, EntityType, Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask,
+    Outcome, Pattern, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS,
+    TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, accepts,
 };
-pub use messaging_proto::{
-    AcceptList, Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind, EntityType,
-    Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask, Outcome, Pattern, PublishError,
-    Record, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind,
-    TaskState, TaskType, TaskView, UpdateError, accepts,
-};
-use messaging_proto::{Creation, Engine, Output};
+use coordination_proto::{Creation, Engine, Output};
+use mesh_node::{Deliveries, HandleError, MeshHandle};
+pub use mesh_node::{MeshParts, NodeId, RuntimeError, Status as MeshStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::sys::Clock;
@@ -61,7 +64,7 @@ use crate::sys::Clock;
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
-/// Why a [`Messaging`] request failed.
+/// Why a [`CoordinationHandle`] request failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -87,7 +90,7 @@ impl fmt::Display for Error {
             Error::NoRoute => f.write_str("no route to the task's owner"),
             Error::Update(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
-            Error::Stopped => f.write_str("the messaging node has stopped"),
+            Error::Stopped => f.write_str("the coordination node has stopped"),
         }
     }
 }
@@ -98,8 +101,6 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StartError {
-    /// mesh-node could not start.
-    Mesh(mesh_node::StartError),
     /// The OS random source could not seed the task ids.
     Random(getrandom::Error),
 }
@@ -107,7 +108,6 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartError::Mesh(e) => e.fmt(f),
             StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
         }
     }
@@ -116,23 +116,20 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            StartError::Mesh(e) => Some(e),
             StartError::Random(e) => Some(e),
         }
     }
 }
 
-/// A started node: talk to it through `messaging` and keep `runner.run()` polled.
+/// A started node: talk to it through `handle` and keep `runner.run()` polled.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Started {
     /// This node's id.
     pub node_id: NodeId,
-    /// The QUIC listener's address, for a node started with [`start`].
-    pub local_addr: Option<SocketAddr>,
     /// The interface applications program against. Cheap to clone; the node stops
     /// once every clone is dropped.
-    pub messaging: Messaging,
+    pub handle: CoordinationHandle,
     /// Drives the mesh node and the engine.
     pub runner: Runner,
 }
@@ -147,7 +144,9 @@ impl fmt::Debug for Runner {
 }
 
 impl Runner {
-    /// Runs the node until every [`Messaging`] handle is dropped.
+    /// Runs the node, the mesh node included, until every [`CoordinationHandle`] is
+    /// dropped or the mesh node stops, whichever comes first. A clone of the mesh
+    /// handle kept elsewhere does not keep it running.
     ///
     /// # Errors
     ///
@@ -157,75 +156,26 @@ impl Runner {
     }
 }
 
-/// Starts a messaging node over QUIC. Must be called inside a tokio runtime. Reads
-/// the wall clock once, for the first entity version, and 32 bytes from the OS
-/// random source, for the task ids.
+/// Starts coordination on a mesh node the caller started: pass the [`MeshParts`] of
+/// mesh-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
+/// inside a tokio runtime. Reads the wall clock once, for the first entity version,
+/// and 32 bytes from the OS random source, for the task ids.
+///
+/// Coordination reads every delivery from then on, so the application does not send
+/// or publish on a clone of the mesh handle beside it: a send carries nothing that
+/// tells two readers apart (docs/adr/0011, Interface).
 ///
 /// # Errors
 ///
-/// [`StartError`] if mesh-node cannot start or the OS random source fails.
-pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let mesh = mesh_node::start(config).map_err(StartError::Mesh)?;
-    compose(
-        mesh.node_id,
-        Some(mesh.local_addr),
-        mesh.handle,
-        mesh.deliveries,
-        mesh.runner,
-    )
-}
-
-/// Starts a messaging node over the embedder's raw links and beacon, which mesh-node
-/// secures (docs/adr/0009). Must be called inside a tokio runtime.
-///
-/// # Errors
-///
-/// As [`start`].
-pub fn start_with<R, B>(
-    config: LinkConfig<R::Addr>,
-    raw: R,
-    beacon: B,
-) -> Result<Started, StartError>
-where
-    R: RawTransport,
-    B: LinkBeacon<Addr = R::Addr>,
-{
-    let mesh = mesh_node::start_with(config, raw, beacon).map_err(StartError::Mesh)?;
-    compose(
-        mesh.node_id,
-        None,
-        mesh.handle,
-        mesh.deliveries,
-        mesh.runner,
-    )
-}
-
-/// Starts a messaging node over the embedder's raw links to `config.dial` only.
-///
-/// # Errors
-///
-/// As [`start`].
-pub fn start_with_static<R: RawTransport>(
-    config: LinkConfig<R::Addr>,
-    raw: R,
-) -> Result<Started, StartError> {
-    let mesh = mesh_node::start_with_static(config, raw).map_err(StartError::Mesh)?;
-    compose(
-        mesh.node_id,
-        None,
-        mesh.handle,
-        mesh.deliveries,
-        mesh.runner,
-    )
-}
-
-fn compose(
-    node_id: NodeId,
-    local_addr: Option<SocketAddr>,
-    mesh: MeshHandle,
-    deliveries: Deliveries,
-    runner: mesh_node::Runner,
-) -> Result<Started, StartError> {
+/// [`StartError`] if the OS random source fails.
+pub fn start(mesh: MeshParts) -> Result<Started, StartError> {
+    let MeshParts {
+        node_id,
+        handle: mesh,
+        deliveries,
+        runner,
+        ..
+    } = mesh;
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
@@ -239,13 +189,15 @@ fn compose(
         unsubscribe,
     };
     let running = async move {
-        let (mesh, ()) = tokio::join!(runner.run(), driver.run(inbox, unsubscribes, deliveries));
-        mesh
+        tokio::select! {
+            biased;
+            stopped = runner.run() => stopped,
+            () = driver.run(inbox, unsubscribes, deliveries) => Ok(()),
+        }
     };
     Ok(Started {
         node_id,
-        local_addr,
-        messaging: Messaging { commands, node_id },
+        handle: CoordinationHandle { commands, node_id },
         runner: Runner(Box::pin(running)),
     })
 }
@@ -383,7 +335,7 @@ enum Heard {
 /// changes is handed the PENDING tasks again instead of losing any.
 #[derive(Debug)]
 pub struct Agent {
-    messaging: Messaging,
+    coordination: CoordinationHandle,
     pending: std::collections::VecDeque<TaskView>,
     reread: std::collections::BTreeSet<TaskId>,
     offers: Watch,
@@ -399,7 +351,7 @@ impl Agent {
             match self.offers.next_or_lag().await? {
                 Heard::Lagged => {
                     let pending = self
-                        .messaging
+                        .coordination
                         .ask(|reply| Command::Pending { reply })
                         .await
                         .ok()?;
@@ -418,12 +370,12 @@ impl Agent {
 /// The interface applications program against (docs/adr/0011, Interface). Cheap to
 /// clone; the node stops once every clone is dropped.
 #[derive(Debug, Clone)]
-pub struct Messaging {
+pub struct CoordinationHandle {
     commands: mpsc::Sender<Command>,
     node_id: NodeId,
 }
 
-impl Messaging {
+impl CoordinationHandle {
     /// This node.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
@@ -445,7 +397,7 @@ impl Messaging {
     /// # Errors
     ///
     /// [`Error::Publish`] or [`Error::Stopped`].
-    pub async fn publish_raw(&self, entity: NewEntity) -> Result<Record, Error> {
+    pub async fn publish_entity_raw(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
         self.ask(|reply| Command::Publish { entity, reply })
             .await?
             .map_err(Error::Publish)
@@ -457,7 +409,7 @@ impl Messaging {
     /// # Errors
     ///
     /// [`Error::Stopped`].
-    pub async fn records(&self) -> Result<Vec<Record>, Error> {
+    pub async fn entities_raw(&self) -> Result<Vec<EntityRecord>, Error> {
         self.ask(|reply| Command::Records { reply }).await
     }
 
@@ -474,7 +426,10 @@ impl Messaging {
     ///
     /// [`Error::Subscribe`] if 64 other patterns are subscribed to, or
     /// [`Error::Stopped`].
-    pub async fn subscribe(&self, pattern: Pattern) -> Result<(Vec<Record>, Subscription), Error> {
+    pub async fn subscribe(
+        &self,
+        pattern: Pattern,
+    ) -> Result<(Vec<EntityRecord>, Subscription), Error> {
         let OpenedSubscription {
             records,
             events,
@@ -544,7 +499,7 @@ impl Messaging {
     pub async fn agent(&self) -> Result<Agent, Error> {
         let (pending, events) = self.ask(|reply| Command::Agent { reply }).await?;
         Ok(Agent {
-            messaging: self.clone(),
+            coordination: self.clone(),
             pending: pending.into(),
             reread: std::collections::BTreeSet::new(),
             offers: Watch {
@@ -591,7 +546,7 @@ impl Messaging {
     /// # Errors
     ///
     /// [`Error::Stopped`].
-    pub async fn mesh_status(&self) -> Result<Status, Error> {
+    pub async fn mesh_status(&self) -> Result<MeshStatus, Error> {
         self.ask(|reply| Command::MeshStatus { reply }).await?
     }
 
@@ -600,14 +555,14 @@ impl Messaging {
     ///
     /// # Errors
     ///
-    /// As [`Messaging::publish_raw`].
-    pub async fn publish<E: AcceptList + Clone>(
+    /// As [`CoordinationHandle::publish_entity_raw`].
+    pub async fn publish_entity<E: AcceptList + Clone>(
         &self,
         id: &EntityId,
-        lifetime_ms: u64,
+        lifetime: Duration,
         value: &E,
     ) -> Result<Seen<E>, Error> {
-        self.publish_accepting(id, lifetime_ms, E::ACCEPTS, value)
+        self.publish_entity_accepting(id, lifetime, E::ACCEPTS, value)
             .await
     }
 
@@ -617,11 +572,11 @@ impl Messaging {
     ///
     /// # Errors
     ///
-    /// As [`Messaging::publish_raw`].
-    pub async fn publish_accepting<E: AcceptList + Clone>(
+    /// As [`CoordinationHandle::publish_entity_raw`].
+    pub async fn publish_entity_accepting<E: AcceptList + Clone>(
         &self,
         id: &EntityId,
-        lifetime_ms: u64,
+        lifetime: Duration,
         accepts: &[TaskKind],
         value: &E,
     ) -> Result<Seen<E>, Error> {
@@ -631,10 +586,10 @@ impl Messaging {
             .filter(|k| E::ACCEPTS.contains(k))
             .collect();
         let record = self
-            .publish_raw(NewEntity {
+            .publish_entity_raw(NewEntity {
                 id: id.clone(),
                 kind: E::KIND,
-                lifetime_ms,
+                lifetime,
                 accepts,
                 live: true,
                 body: value.encode(),
@@ -653,7 +608,7 @@ impl Messaging {
     /// The entities of type `E` this node holds whose ids `pattern` matches. A
     /// body that does not decode is returned as [`Undecodable`]. Only the entities
     /// this node publishes or subscribes to are held: there is no subscription by
-    /// kind, since relays do not read it (docs/adr/0012).
+    /// kind, since relays do not read it (docs/adr/0013).
     ///
     /// # Errors
     ///
@@ -663,7 +618,7 @@ impl Messaging {
         pattern: &Pattern,
     ) -> Result<Vec<Result<Seen<E>, Undecodable>>, Error> {
         let seen: Vec<_> = self
-            .records()
+            .entities_raw()
             .await?
             .into_iter()
             .filter(|r| r.entity.kind == E::KIND && pattern.matches(r.id.topic()))
@@ -684,13 +639,13 @@ impl Messaging {
     ///
     /// # Errors
     ///
-    /// As [`Messaging::create_task_raw`].
+    /// As [`CoordinationHandle::create_task_raw`].
     pub async fn create_task<E, T>(
         &self,
         assignee: &Seen<E>,
-        lifetime_ms: u64,
+        lifetime: Duration,
         task: &T,
-    ) -> Result<Typed<T>, Error>
+    ) -> Result<TypedTask<T>, Error>
     where
         E: Accepts<T>,
         T: TaskType,
@@ -699,26 +654,26 @@ impl Messaging {
             .create_task_raw(NewTask {
                 assignee: assignee.id.clone(),
                 kind: T::KIND,
-                lifetime_ms,
+                lifetime,
                 spec: task.encode(),
             })
             .await?;
-        Ok(Typed {
+        Ok(TypedTask {
             view,
             kind: PhantomData,
         })
     }
 }
 
-/// A task created with [`Messaging::create_task`]: its view, and the type of its spec.
+/// A task created with [`CoordinationHandle::create_task`]: its view, and the type of its spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Typed<T> {
+pub struct TypedTask<T> {
     /// The task as stored.
     pub view: TaskView,
     kind: PhantomData<fn() -> T>,
 }
 
-fn seen<E: EntityType>(record: Record) -> Result<Seen<E>, Undecodable> {
+fn seen<E: EntityType>(record: EntityRecord) -> Result<Seen<E>, Undecodable> {
     match E::decode(&record.entity.body) {
         Ok(value) => Ok(Seen {
             id: record.id,
@@ -741,7 +696,7 @@ type Reply<T> = oneshot::Sender<T>;
 /// A subscription the engine has opened, on its way to the caller. It closes again
 /// when dropped, so a caller that stopped waiting for it leaves nothing subscribed.
 struct OpenedSubscription {
-    records: Vec<Record>,
+    records: Vec<EntityRecord>,
     events: broadcast::Receiver<Event>,
     open: Open,
 }
@@ -749,10 +704,10 @@ struct OpenedSubscription {
 enum Command {
     Publish {
         entity: NewEntity,
-        reply: Reply<Result<Record, PublishError>>,
+        reply: Reply<Result<EntityRecord, PublishError>>,
     },
     Records {
-        reply: Reply<Vec<Record>>,
+        reply: Reply<Vec<EntityRecord>>,
     },
     Subscribe {
         pattern: Pattern,
@@ -788,7 +743,7 @@ enum Command {
         reply: Reply<Counters>,
     },
     MeshStatus {
-        reply: Reply<Result<Status, Error>>,
+        reply: Reply<Result<MeshStatus, Error>>,
     },
 }
 
@@ -841,12 +796,7 @@ impl Driver {
                 delivery = deliveries.next() => match delivery {
                     Some(d) => {
                         let now = self.clock.now();
-                        match d.to {
-                            Addressed::Topic(topic) => {
-                                self.engine.receive_published(now, d.src, &topic, &d.payload);
-                            }
-                            _ => self.engine.receive_sent(now, d.src, &d.payload),
-                        }
+                        self.engine.receive(now, d.from, &d.payload);
                     }
                     None => return,
                 },
@@ -868,7 +818,7 @@ impl Driver {
         let now = self.clock.now();
         match command {
             Command::Publish { entity, reply } => {
-                drop(reply.send(self.engine.publish(now, entity)));
+                drop(reply.send(self.engine.publish_entity(now, entity)));
             }
             Command::Records { reply } => {
                 drop(reply.send(self.engine.entities(now).cloned().collect()));
@@ -924,7 +874,7 @@ impl Driver {
 
     async fn create(
         &mut self,
-        now: messaging_proto::Time,
+        now: coordination_proto::Time,
         task: NewTask,
     ) -> Result<TaskView, Error> {
         match self.engine.create_task(now, task).map_err(Error::Create)? {

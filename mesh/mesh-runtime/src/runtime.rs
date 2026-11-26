@@ -5,9 +5,7 @@ use std::sync::Arc;
 use mesh_link::{
     Beacon, BeaconEvent, Interface, Link, LinkReceiver, LinkSender, NoBeacon, Transport,
 };
-use mesh_proto::{
-    Addressed, Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId,
-};
+use mesh_proto::{Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId};
 use mesh_wire::{AddrList, NodeId, Pattern, Payload, Topic};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
@@ -51,15 +49,13 @@ impl Default for RuntimeConfig {
 }
 
 /// A payload delivered to this node: sent to it, or published on a topic one of its
-/// patterns matches (docs/adr/0005, docs/adr/0012).
+/// patterns matches (docs/adr/0005, docs/adr/0013).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivery {
-    /// The node that originated it. Verified for a publish; not authenticated for a
-    /// send (ADR 0003).
-    pub src: NodeId,
-    /// Whether it was sent to this node or published on a topic.
-    pub to: Addressed,
+    /// Where it came from: a send names the sender it claims, a publish its verified
+    /// origin and topic (docs/adr/0012).
+    pub from: mesh_wire::Source,
     /// The application bytes.
     pub payload: Vec<u8>,
 }
@@ -79,7 +75,7 @@ pub struct Status {
     /// Nodes discovery currently knows on some interface, or linked; empty without
     /// discovery.
     pub discovered: Vec<NodeId>,
-    /// The patterns this node subscribes to (docs/adr/0012).
+    /// The patterns this node subscribes to (docs/adr/0013).
     pub subscriptions: usize,
     /// Publishes of this node that no known node subscribed to, so that nothing was
     /// sent, since start.
@@ -233,7 +229,7 @@ impl MeshHandle {
 
     /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
     /// from this one, and whose subscription the nodes on that path have learned
-    /// (docs/adr/0012). It is not delivered to this node. Succeeds even when nobody
+    /// (docs/adr/0013). It is not delivered to this node. Succeeds even when nobody
     /// subscribes, and then sends nothing: publishing reports nothing about who
     /// received it, and [`Status::publishes_without_subscriber`] counts those.
     ///
@@ -315,20 +311,22 @@ impl Deliveries {
     ///
     /// A publish is yielded only if a pattern this node holds when it is read matches
     /// its topic, so one that arrived before [`MeshHandle::unsubscribe`] returned is
-    /// skipped when no pattern still held matches it (docs/adr/0012). Sends are always
+    /// skipped when no pattern still held matches it (docs/adr/0013). Sends are always
     /// yielded.
     pub async fn next(&mut self) -> Option<Delivery> {
         loop {
             let delivery = self.inner.recv().await?;
-            if self.wanted(&delivery.to) {
+            if self.wanted(&delivery.from) {
                 return Some(delivery);
             }
         }
     }
 
-    fn wanted(&self, to: &Addressed) -> bool {
-        match to {
-            Addressed::Topic(topic) => self.held.borrow().iter().any(|p| p.matches(topic)),
+    fn wanted(&self, from: &mesh_wire::Source) -> bool {
+        match from {
+            mesh_wire::Source::Published { topic, .. } => {
+                self.held.borrow().iter().any(|p| p.matches(topic))
+            }
             _ => true,
         }
     }
@@ -810,10 +808,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     }
                 }
                 Output::Close { link } => stuck.push(link),
-                Output::Deliver { src, to, payload } => {
+                Output::Deliver { from, payload } => {
                     let delivery = Delivery {
-                        src,
-                        to,
+                        from,
                         payload: payload.into_bytes(),
                     };
                     if self.deliveries.try_send(delivery).is_err() {

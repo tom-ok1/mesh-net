@@ -103,7 +103,7 @@ impl NodeKey {
         })
     }
 
-    /// Signs a payload this node publishes on a topic (docs/adr/0012).
+    /// Signs a payload this node publishes on a topic (docs/adr/0013).
     ///
     /// ```
     /// use mesh_identity::NodeKey;

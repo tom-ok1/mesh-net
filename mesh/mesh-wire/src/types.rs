@@ -6,53 +6,12 @@ use crate::frame::{MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
 /// The largest number of neighbors one LSA may list.
 pub const MAX_NEIGHBORS: usize = 1024;
 
-/// The largest application payload, the same for Data and Publish: what fits in a
-/// Publish frame with the longest topic, whose header is the longer one (ADR 0012).
-pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - PUBLISH_HEADER_LEN;
+pub use mesh_types::{
+    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind, Source,
+    Subscriptions, Topic,
+};
 
-/// A node's identity: the 32 bytes of its Ed25519 public key.
-///
-/// mesh-wire treats it as opaque; mesh-identity gives it meaning.
-/// Ordering is bytewise and is the tie-break order used by routing.
-///
-/// ```
-/// use mesh_wire::NodeId;
-///
-/// let id = NodeId::from_bytes([0xab; 32]);
-/// assert_eq!(id.as_bytes(), &[0xab; 32]);
-/// assert!(id.to_string().starts_with("abab"));
-/// ```
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId([u8; 32]);
-
-impl NodeId {
-    /// The encoded length in bytes.
-    pub const LEN: usize = 32;
-
-    /// Wraps raw public key bytes.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// The raw public key bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
-
-impl fmt::Debug for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({self})")
-    }
-}
+const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
 
 /// An Ed25519 signature, opaque to mesh-wire.
 ///

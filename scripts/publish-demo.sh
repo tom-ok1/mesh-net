@@ -3,7 +3,7 @@
 # discovery, so c is only reachable through b). c subscribes with drone**: a
 # publish of drone-a at a is delivered at c and not at b, which only relays it,
 # and a publish of car-a, which nobody subscribes to, leaves a on no link and
-# counts as unheard in a's status (docs/adr/0012). send still works.
+# counts as unheard in a's status (docs/adr/0013). send still works.
 set -u
 M=${MESHD:-target/debug/meshd}
 D=$(mktemp -d "${TMPDIR:-/tmp}/publish-demo.XXXXXX")

@@ -1,4 +1,4 @@
-//! ADR 0011 and ADR 0012: three messaging nodes in one process over QUIC on
+//! ADR 0011 and ADR 0013: three coordination nodes in one process over QUIC on
 //! loopback, A - B - C. A subscribes to C's entity, creates a task for it through
 //! the relay B, and C's agent follows it to DONE, ok, which A sees. Once A's
 //! subscription is dropped, A forgets the entity before its next call and can no
@@ -6,11 +6,11 @@
 
 use std::time::Duration;
 
-use messaging_node::{
-    BodyError, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event, Messaging,
-    NodeConfig, Outcome, Pattern, Seen, Subscription, TaskKind, TaskState, TaskType, accepts,
-    node_id,
+use coordination_node::{
+    BodyError, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
+    Outcome, Pattern, Seen, Started, Subscription, TaskKind, TaskState, TaskType, accepts,
 };
+use mesh_node::{Discovery, NodeConfig, node_id};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -66,17 +66,27 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     Ok(config)
 }
 
+fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
+    let mesh = mesh_node::start(config)?;
+    let addr = mesh.local_addr;
+    let (parts, _notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
+    Ok((node, addr))
+}
+
 /// Subscribes to `id` at `at` until a publish of it by `owner` arrives; the
 /// subscription keeps the record held.
 async fn until_seen(
-    at: &Messaging,
-    owner: &Messaging,
+    at: &CoordinationHandle,
+    owner: &CoordinationHandle,
     id: &EntityId,
 ) -> TestResult<(Seen<Pump>, Subscription)> {
     let pattern = Pattern::topic(id.topic());
     let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
-        owner.publish(id, 60_000, &Pump { on: false }).await?;
+        owner
+            .publish_entity(id, Duration::from_mins(1), &Pump { on: false })
+            .await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -98,16 +108,16 @@ async fn until_seen(
 #[tokio::test(flavor = "current_thread")]
 async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     let (sa, sb, sc) = ([31; 32], [32; 32], [33; 32]);
-    let c = messaging_node::start(config(sc, &[sa, sb])?)?;
+    let (c, c_addr) = start(config(sc, &[sa, sb])?)?;
     let mut b_config = config(sb, &[sa, sc])?;
-    b_config.dial = vec![c.local_addr.ok_or("no address")?];
-    let b = messaging_node::start(b_config)?;
+    b_config.dial = vec![c_addr];
+    let (b, b_addr) = start(b_config)?;
     let mut a_config = config(sa, &[sb, sc])?;
-    a_config.dial = vec![b.local_addr.ok_or("no address")?];
-    let a = messaging_node::start(a_config)?;
+    a_config.dial = vec![b_addr];
+    let (a, _) = start(a_config)?;
 
-    let (ma, mc) = (a.messaging.clone(), c.messaging.clone());
-    let keep_b = b.messaging.clone();
+    let (ma, mc) = (a.handle.clone(), c.handle.clone());
+    let keep_b = b.handle.clone();
     let runners = async {
         let (ra, rb, rc) = tokio::join!(a.runner.run(), b.runner.run(), c.runner.run());
         ra.and(rb).and(rc)
@@ -120,7 +130,9 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
 
         let mut agent = mc.agent().await?;
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma.create_task(&pump, 30_000, &Start { litres: 5 }).await?;
+        let task = ma
+            .create_task(&pump, Duration::from_secs(30), &Start { litres: 5 })
+            .await?;
         let offered = agent.next().await.ok_or("agent stopped")?;
         assert_eq!(offered.id, task.view.id);
         assert_eq!(Start::decode(&offered.spec)?, Start { litres: 5 });
@@ -141,13 +153,13 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         let held: Vec<_> = keep_b.tasks().await?;
         assert!(held.is_empty(), "the relay held a task: {held:?}");
         assert!(
-            keep_b.records().await?.is_empty(),
+            keep_b.entities_raw().await?.is_empty(),
             "the relay holds an entity it does not subscribe to"
         );
 
         drop(pump_subscription);
         assert_eq!(
-            ma.create_task(&pump, 30_000, &Start { litres: 1 })
+            ma.create_task(&pump, Duration::from_secs(30), &Start { litres: 1 })
                 .await
                 .map(|t| t.view.id),
             Err(Error::Create(CreateError::UnknownAssignee))
@@ -167,11 +179,11 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -> TestResult {
     let (sa, sb) = ([35; 32], [36; 32]);
-    let b = messaging_node::start(config(sb, &[sa])?)?;
+    let (b, b_addr) = start(config(sb, &[sa])?)?;
     let mut a_config = config(sa, &[sb])?;
-    a_config.dial = vec![b.local_addr.ok_or("no address")?];
-    let a = messaging_node::start(a_config)?;
-    let (ma, mb) = (a.messaging.clone(), b.messaging.clone());
+    a_config.dial = vec![b_addr];
+    let (a, _) = start(a_config)?;
+    let (ma, mb) = (a.handle.clone(), b.handle.clone());
     let runners = async {
         let (ra, rb) = tokio::join!(a.runner.run(), b.runner.run());
         ra.and(rb)
@@ -187,7 +199,8 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
         let mut pumps = Vec::new();
         while pumps.len() < ids.len() {
             for id in &ids {
-                mb.publish(id, 60_000, &Pump { on: true }).await?;
+                mb.publish_entity(id, Duration::from_mins(1), &Pump { on: true })
+                    .await?;
             }
             let last = subscriptions.last_mut().ok_or("no subscription")?;
             drop(tokio::time::timeout(PROBE, last.next()).await);
@@ -205,9 +218,9 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
             let pump = pumps.iter().find(|p| &p.id == id).ok_or("no pump")?;
             drop(subscription);
             let held = if i % 2 == 0 {
-                ma.records().await?.iter().any(|r| &r.id == id)
+                ma.entities_raw().await?.iter().any(|r| &r.id == id)
             } else {
-                ma.create_task(pump, 30_000, &Start { litres: 1 })
+                ma.create_task(pump, Duration::from_secs(30), &Start { litres: 1 })
                     .await
                     .map(|t| t.view.id)
                     != Err(Error::Create(CreateError::UnknownAssignee))
@@ -236,8 +249,8 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed() -> TestResult {
-    let node = messaging_node::start(config([37; 32], &[[38; 32]])?)?;
-    let m = node.messaging.clone();
+    let (node, _) = start(config([37; 32], &[[38; 32]])?)?;
+    let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
         let pattern: Pattern = "pump**".parse()?;
@@ -271,14 +284,16 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
     let seed = [34; 32];
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let node = messaging_node::start(config(seed, &[])?)?;
-        let messaging = node.messaging.clone();
+        let (node, _) = start(config(seed, &[])?)?;
+        let coordination = node.handle.clone();
         let runner = node.runner.run();
         let first = async {
             let id = EntityId::new("self")?;
-            let pump = messaging.publish(&id, 60_000, &Pump { on: true }).await?;
-            let task = messaging
-                .create_task(&pump, 1_000, &Start { litres: 1 })
+            let pump = coordination
+                .publish_entity(&id, Duration::from_mins(1), &Pump { on: true })
+                .await?;
+            let task = coordination
+                .create_task(&pump, Duration::from_secs(1), &Start { litres: 1 })
                 .await?;
             Ok::<_, Box<dyn std::error::Error>>(task.view.id)
         };
@@ -294,16 +309,21 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> TestResult {
-    let node = messaging_node::start(config([51; 32], &[])?)?;
-    let m = node.messaging.clone();
+    let (node, _) = start(config([51; 32], &[])?)?;
+    let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
         let id = EntityId::new("pump")?;
-        let pump = m.publish(&id, 600_000, &Pump { on: true }).await?;
+        let pump = m
+            .publish_entity(&id, Duration::from_mins(10), &Pump { on: true })
+            .await?;
         let mut agent = m.agent().await?;
-        let task = m.create_task(&pump, 600_000, &Start { litres: 1 }).await?;
+        let task = m
+            .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
+            .await?;
         for _ in 0..1_100 {
-            m.publish(&id, 600_000, &Pump { on: true }).await?;
+            m.publish_entity(&id, Duration::from_mins(10), &Pump { on: true })
+                .await?;
         }
         let got = tokio::time::timeout(DEADLINE, agent.next()).await?;
         Ok::<_, Box<dyn std::error::Error>>((task.view.id, got.map(|t| t.id)))
@@ -318,14 +338,14 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
-    let node = messaging_node::start(config([53; 32], &[])?)?;
-    let m = node.messaging.clone();
+    let (node, _) = start(config([53; 32], &[])?)?;
+    let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
-        m.publish_raw(messaging_node::NewEntity {
+        m.publish_entity_raw(coordination_node::NewEntity {
             id: EntityId::new("bad")?,
             kind: Pump::KIND,
-            lifetime_ms: 60_000,
+            lifetime: Duration::from_mins(1),
             accepts: vec![],
             live: true,
             body: vec![9, 9],
@@ -341,5 +361,17 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
     };
     assert!(matches!(read.as_slice(), [Err(u)] if u.id.as_str() == "bad"));
     assert_eq!(counters.bodies_undecodable, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_runner_stops_with_the_last_handle_even_if_a_mesh_handle_is_kept() -> TestResult {
+    let mesh = mesh_node::start(config([63; 32], &[])?)?;
+    let kept = mesh.handle.clone();
+    let (parts, _notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
+    drop(node.handle);
+    tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
+    drop(kept);
     Ok(())
 }

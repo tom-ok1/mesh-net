@@ -13,7 +13,7 @@ use mesh_link::{
 };
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
 use mesh_runtime::{
-    Addressed, Deliveries, HandleError, MeshHandle, Notice, Pattern, Runtime, RuntimeConfig, Topic,
+    Deliveries, HandleError, MeshHandle, Notice, Pattern, Runtime, RuntimeConfig, Source, Topic,
 };
 use mesh_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use tokio::sync::{mpsc, watch};
@@ -296,8 +296,7 @@ async fn three_runtimes_in_a_line_relay_a_payload() {
             .await
             .unwrap();
         let got = deliveries[2].next().await.unwrap();
-        assert_eq!(got.src, ids[0]);
-        assert_eq!(got.to, Addressed::Node);
+        assert_eq!(got.from, Source::Sent { claimed: ids[0] });
         assert_eq!(got.payload, b"over the relay".to_vec());
         assert_eq!(
             handles[0].send(ids[0], vec![0; MAX_FRAME_LEN]).await,
@@ -420,6 +419,13 @@ async fn advance(handle: &MeshHandle, ms: u64) {
     assert!(!advance_until(handle, ms, |_| false).await);
 }
 
+fn published(origin: NodeId, topic: &Topic) -> Source {
+    Source::Published {
+        origin,
+        topic: topic.clone(),
+    }
+}
+
 fn pattern(text: &str) -> Result<Pattern, mesh_wire::CapacityError> {
     text.parse()
 }
@@ -471,8 +477,8 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
             .unwrap();
         let got = deliveries[2].next().await.unwrap();
         assert_eq!(
-            (got.src, got.to, got.payload),
-            (ids[0], Addressed::Topic(topic.clone()), b"to 2".to_vec())
+            (got.from, got.payload),
+            (published(ids[0], &topic), b"to 2".to_vec())
         );
 
         handles[0].send(ids[1], b"marker".to_vec()).await.unwrap();
@@ -571,14 +577,14 @@ async fn a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it() {
             .unwrap();
         let first = deliveries[1].next().await.unwrap();
         assert_eq!(
-            (first.to, first.payload),
-            (Addressed::Topic(four), b"still held".to_vec()),
+            (first.from, first.payload),
+            (published(ids[0], &four), b"still held".to_vec()),
             "a publish queued before the unsubscribe was yielded after it"
         );
         let second = deliveries[1].next().await.unwrap();
         assert_eq!(
-            (second.to, second.payload),
-            (Addressed::Node, b"sent".to_vec())
+            (second.from, second.payload),
+            (Source::Sent { claimed: ids[0] }, b"sent".to_vec())
         );
         handles[1]
             .subscribe(pattern("thr**").unwrap())
@@ -591,8 +597,8 @@ async fn a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it() {
             .unwrap();
         let third = deliveries[1].next().await.unwrap();
         assert_eq!(
-            (third.to, third.payload),
-            (Addressed::Topic(three), b"again".to_vec())
+            (third.from, third.payload),
+            (published(ids[0], &three), b"again".to_vec())
         );
     };
     tokio::select! {

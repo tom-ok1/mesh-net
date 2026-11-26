@@ -61,7 +61,7 @@ use std::fmt;
 pub use mesh_identity::NodeKey;
 use mesh_identity::TrustedKeys;
 pub use mesh_proto::{
-    Addressed, Config, DiscoveryConfig, LinkId, SendError, Time, TooManySubscriptions,
+    Config, DiscoveryConfig, LinkId, SendError, Source, Time, TooManySubscriptions,
 };
 use mesh_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use mesh_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
@@ -168,10 +168,9 @@ struct InFlight {
 pub struct Arrival {
     /// The index of the node it was delivered to.
     pub node: usize,
-    /// The origin: verified for a publish, claimed for a send (docs/adr/0003).
-    pub src: NodeId,
-    /// Whether it was sent to the node or published on a topic.
-    pub to: Addressed,
+    /// Where it came from: a send names the sender it claims, a publish its verified
+    /// origin and topic (docs/adr/0012).
+    pub from: Source,
     /// The application bytes.
     pub payload: Vec<u8>,
 }
@@ -697,7 +696,7 @@ impl Sim {
     }
 
     /// The links of the delivery tree of a publish from `origin` on `topic`, as node
-    /// `at` computes it from its LSDB, as `(parent, child)` by child (docs/adr/0012).
+    /// `at` computes it from its LSDB, as `(parent, child)` by child (docs/adr/0013).
     #[must_use]
     pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
         let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
@@ -1017,7 +1016,7 @@ impl Sim {
     /// As [`Sim::run_for`].
     ///
     /// ```
-    /// use mesh_sim::{Addressed, Config, Sim};
+    /// use mesh_sim::{Config, Sim, Source};
     ///
     /// let mut sim = Sim::new(7, 2, Config::default())?;
     /// sim.connect(0, 1);
@@ -1025,7 +1024,9 @@ impl Sim {
     /// sim.send(0, 1, b"hi")?;
     /// let until = sim.now().plus_millis(1_000);
     /// let arrival = sim.next_delivery(until)?.unwrap();
-    /// assert_eq!((arrival.node, arrival.to, arrival.payload), (1, Addressed::Node, b"hi".to_vec()));
+    /// let claimed = sim.id(0).unwrap();
+    /// assert_eq!(arrival.from, Source::Sent { claimed });
+    /// assert_eq!((arrival.node, arrival.payload), (1, b"hi".to_vec()));
     /// assert!(sim.now() < until);
     /// assert_eq!(sim.next_delivery(until)?, None);
     /// assert_eq!(sim.now(), until);
@@ -1343,22 +1344,21 @@ impl Sim {
                     self.enqueue(i, link, bytes, droppable);
                 }
                 Output::Close { link } => self.close_by_node(link),
-                Output::Deliver {
-                    src,
-                    to: Addressed::Topic(topic),
-                    payload,
-                } => {
+                Output::Deliver { from, payload } => {
                     let payload = payload.into_bytes();
-                    self.collect(i, src, Addressed::Topic(topic.clone()), &payload);
-                    if let Some(log) = self.published.get_mut(i) {
-                        log.push((src, topic, payload));
-                    }
-                }
-                Output::Deliver { src, payload, .. } => {
-                    let payload = payload.into_bytes();
-                    self.collect(i, src, Addressed::Node, &payload);
-                    if let Some(log) = self.delivered.get_mut(i) {
-                        log.push((src, payload));
+                    self.collect(i, from.clone(), &payload);
+                    match from {
+                        Source::Published { origin, topic } => {
+                            if let Some(log) = self.published.get_mut(i) {
+                                log.push((origin, topic, payload));
+                            }
+                        }
+                        Source::Sent { claimed } => {
+                            if let Some(log) = self.delivered.get_mut(i) {
+                                log.push((claimed, payload));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1374,12 +1374,11 @@ impl Sim {
         self.refresh_timer(i);
     }
 
-    fn collect(&mut self, node: usize, src: NodeId, to: Addressed, payload: &[u8]) {
+    fn collect(&mut self, node: usize, from: Source, payload: &[u8]) {
         if self.collecting {
             self.arrivals.push_back(Arrival {
                 node,
-                src,
-                to,
+                from,
                 payload: payload.to_vec(),
             });
         }

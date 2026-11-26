@@ -1,6 +1,6 @@
 # 0005: Flooding to every node, and the application contract
 
-Status: accepted. ADR 0012 replaces its forwarding rule, its topic and its Flood frame:
+Status: accepted. ADR 0013 replaces its forwarding rule, its topic and its Flood frame:
 a publish goes only to the nodes that subscribe to its topic, along a delivery tree.
 Acceptance, the window, the origin expiry and `send` stay as decided here.
 

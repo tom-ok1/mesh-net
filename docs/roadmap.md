@@ -12,7 +12,7 @@ only orders them. An item moves into an ADR when work on it starts.
 - Signed flooding to every node, the application contract (`send`, `publish`,
   deliveries) and mesh-node, an embeddable library, so drone-mesh can run on this
   mesh; three meshd in a line flood through the middle one (ADR 0005; the demo is
-  now scripts/publish-demo.sh, see ADR 0012).
+  now scripts/publish-demo.sh, see ADR 0013).
 
 ## Next
 
@@ -28,17 +28,21 @@ only orders them. An item moves into an ADR when work on it starts.
   `start_with`.
 - ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
   TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
-- ADR 0010 (proposed): three layers, mesh, messaging and application, shown in the
-  directory layout (`mesh/`, `messaging/`) and enforced by arch-check. Changes the
+- ADR 0010 (accepted): three layers, mesh, coordination and application, shown in the
+  directory layout (`mesh/`, `coordination/`) and enforced by arch-check. Changes the
   scope in AGENTS.md: payloads stay opaque to the mesh crates, not to the
   repository.
-- ADR 0011 (proposed): the messaging layer. Entities (shared state,
+- ADR 0011 (accepted): the coordination layer. Entities (shared state,
   written only by the node that publishes them) and tasks (commands with a
   forward-only state machine
   that only the owner node advances) move here from drone-mesh as a sans-IO
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
-- ADR 0012 (proposed, implemented): a publish goes only to the nodes that subscribe
+- ADR 0012 (accepted): the upper layer is named coordination, not messaging. The
+  mesh contract narrows to mesh-types (no frames above the mesh), a delivery's
+  `Source` says whether its node is claimed or verified, and coordination-node starts
+  on a mesh node the caller started.
+- ADR 0013 (proposed, implemented): a publish goes only to the nodes that subscribe
   to its topic, along a tree every node computes from the LSDB, instead of being
   flooded. Topics become names, subscriptions are exact or a prefix (`drone**`) and
   travel in the LSA, and an entity is published on its id and read through subscriptions
@@ -46,9 +50,9 @@ only orders them. An item moves into an ADR when work on it starts.
 
 ## Future (not scheduled, each needs its own ADR)
 
-- **The messaging HTTP interface.** drone-mesh serves entities and tasks to local
+- **The coordination HTTP interface.** drone-mesh serves entities and tasks to local
   applications over HTTP and SSE (its docs/meshd-api.md), as an adapter over the
-  messaging layer (ADR 0011). Bring it here when a second application needs it.
+  coordination layer (ADR 0011). Bring it here when a second application needs it.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
   are already signed (ADR 0005). ADR 0011 relies on this for the author of a task
@@ -62,7 +66,7 @@ only orders them. An item moves into an ADR when work on it starts.
 - **Publish/subscribe dissemination.** Applications publish to and subscribe to
   topics instead of addressing a node. A publish is sent into the mesh as is; a
   subscribe fetches current data from neighbours. ADR 0005 is the first step
-  (flooding, no retention) and ADR 0012 the second (routing by subscription);
+  (flooding, no retention) and ADR 0013 the second (routing by subscription);
   fetching on subscribe and recovering a publish lost on the tree remain.
   Payloads stay opaque bytes; topics are a dissemination concept, not an entity model.
 

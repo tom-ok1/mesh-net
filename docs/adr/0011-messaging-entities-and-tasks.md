@@ -1,8 +1,10 @@
 # 0011: The messaging layer: entities and tasks
 
-Status: proposed. Depends on ADR 0010. ADR 0012 changes how entities are published
-and read: on the topic that is their id, with no id in the envelope, and only by
-the nodes whose subscriptions cover them.
+Status: accepted. Depends on ADR 0010. Amended by ADR 0012: the crates are
+coordination-proto, coordination-sim and coordination-node, the node starts on a mesh
+node the caller started, and several interface names changed. ADR 0013 changes how
+entities are published and read: on the topic that is their id, with no id in the
+envelope, and only by the nodes whose subscriptions cover them.
 
 ## Context
 

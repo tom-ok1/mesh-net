@@ -1,11 +1,11 @@
 //! The binary format of the four messages (docs/adr/0011, Wire format): a format
 //! version byte, a message kind byte, then fields in a fixed order with explicit
 //! lengths, all integers big-endian. An entity carries no id: it is published on the
-//! topic that is its id, and a receiver takes the id from there (docs/adr/0012).
+//! topic that is its id, and a receiver takes the id from there (docs/adr/0013).
 
 use std::fmt;
 
-use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
+use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
 
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 
@@ -20,8 +20,8 @@ const KIND_CREATE: u8 = 2;
 const KIND_QUERY: u8 = 3;
 const KIND_STATUS: u8 = 4;
 
-/// An entity as published: the envelope messaging reads and the body it carries. Its
-/// id is the topic it is published on, not a field.
+/// An entity as published: the envelope coordination reads and the body it carries.
+/// Its id is the topic it is published on, not a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
     /// How the body is decoded.
@@ -59,7 +59,7 @@ pub struct Create {
 
 /// The owner's answer about a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Status {
+pub struct TaskStatus {
     /// The task.
     pub task: TaskId,
     /// The task as the owner holds it, or `None` for an id it does not hold.
@@ -83,7 +83,7 @@ pub struct Report {
     pub detail: Vec<u8>,
 }
 
-/// One messaging message.
+/// One coordination message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Published by the entity's owner on the topic that is the entity's id.
@@ -93,7 +93,7 @@ pub enum Message {
     /// Sent by a task's author to its owner once a Status has arrived.
     Query(TaskId),
     /// Sent by a task's owner to its author.
-    Status(Status),
+    Status(TaskStatus),
 }
 
 /// Why a message could not be encoded.
@@ -153,8 +153,8 @@ impl Message {
     /// more than [`MAX_ACCEPTS`] kinds. Nothing is truncated.
     ///
     /// ```
-    /// use messaging_proto::TaskId;
-    /// use messaging_proto::wire::Message;
+    /// use coordination_proto::TaskId;
+    /// use coordination_proto::wire::Message;
     ///
     /// let query = Message::Query(TaskId::from_bytes([7; 16]));
     /// let bytes = query.encode()?;
@@ -276,7 +276,7 @@ impl Message {
                     }),
                     _ => return Err(DecodeError::Invalid("status flag")),
                 };
-                Message::Status(Status { task, report })
+                Message::Status(TaskStatus { task, report })
             }
             other => return Err(DecodeError::UnknownKind(other)),
         };

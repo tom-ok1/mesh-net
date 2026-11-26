@@ -1,4 +1,4 @@
-//! ADR 0012 done criteria for publishing to subscribers, as seeded simulations on a
+//! ADR 0013 done criteria for publishing to subscribers, as seeded simulations on a
 //! line, a ring and a 100-node mesh with at most 10 neighbours, once LSDBs have
 //! converged: a publish is delivered exactly once at every subscriber of its topic
 //! and nowhere else, never at its origin, and its transmissions are exactly the links

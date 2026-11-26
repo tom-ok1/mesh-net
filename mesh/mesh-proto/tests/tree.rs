@@ -1,12 +1,14 @@
-//! The delivery tree of docs/adr/0012-publish-to-subscribers.md: its properties over
+//! The delivery tree of docs/adr/0013-publish-to-subscribers.md: its properties over
 //! random connected graphs, and that the nodes forward a publish along exactly that
 //! tree, checked on a network of Nodes wired together in this test.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mesh_identity::{NodeKey, TrustedKeys};
-use mesh_proto::{Addressed, Config, DeliveryTree, LinkId, Node, Output, Time};
-use mesh_wire::{Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic};
+use mesh_proto::{Config, DeliveryTree, LinkId, Node, Output, Time};
+use mesh_wire::{
+    Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Source, Subscriptions, Topic,
+};
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -91,10 +93,11 @@ impl Net {
                         self.queue.push_back((i, to, link, bytes));
                     }
                     Output::Deliver {
-                        src,
-                        to: Addressed::Topic(topic),
+                        from: Source::Published { origin, topic },
                         payload,
-                    } => self.delivered.push((i, src, topic, payload.into_bytes())),
+                    } => self
+                        .delivered
+                        .push((i, origin, topic, payload.into_bytes())),
                     Output::Deliver { .. } | Output::Close { .. } => {}
                 }
             }

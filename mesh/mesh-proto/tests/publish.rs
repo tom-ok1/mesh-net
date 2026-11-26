@@ -1,4 +1,4 @@
-//! Publish rules of docs/adr/0012-publish-to-subscribers.md (acceptance and window as
+//! Publish rules of docs/adr/0013-publish-to-subscribers.md (acceptance and window as
 //! in docs/adr/0005), checked by feeding one Node signed and forged Publish frames and
 //! LSAs, and inspecting what it emits.
 
@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 
 use mesh_identity::{NodeKey, TrustedKeys};
 use mesh_proto::{
-    Addressed, Config, LinkId, Node, Output, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Time,
+    Config, LinkId, Node, Output, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Time,
     TooManySubscriptions,
 };
 use mesh_wire::{
     Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload, Publish,
-    Signature, Subscriptions, Topic,
+    Signature, Source, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -157,13 +157,18 @@ impl Harness {
     }
 }
 
-fn delivered(outputs: &[Output]) -> Vec<(NodeId, Addressed, Vec<u8>)> {
+fn published(origin: NodeId) -> TestResult<Source> {
+    Ok(Source::Published {
+        origin,
+        topic: topic()?,
+    })
+}
+
+fn delivered(outputs: &[Output]) -> Vec<(Source, Vec<u8>)> {
     outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Deliver { src, to, payload } => {
-                Some((*src, to.clone(), payload.as_bytes().to_vec()))
-            }
+            Output::Deliver { from, payload } => Some((from.clone(), payload.as_bytes().to_vec())),
             _ => None,
         })
         .collect()
@@ -301,7 +306,7 @@ fn an_accepted_publish_is_delivered_only_where_a_held_pattern_matches_its_topic(
     h.receive(1, publish);
     assert_eq!(
         delivered(&h.drain()),
-        vec![(h.id(1)?, Addressed::Topic(topic()?), b"hello".to_vec())]
+        vec![(published(h.id(1)?)?, b"hello".to_vec())]
     );
 
     let other = h
@@ -453,7 +458,7 @@ fn forged_copy_sent_ahead_does_not_stop_the_genuine_one() -> TestResult {
     h.receive(1, genuine);
     assert_eq!(
         delivered(&h.drain()),
-        vec![(h.id(1)?, Addressed::Topic(topic()?), b"genuine".to_vec())]
+        vec![(published(h.id(1)?)?, b"genuine".to_vec())]
     );
     Ok(())
 }
@@ -614,7 +619,7 @@ proptest! {
             highest = Some(highest.map_or(seq, |top| top.max(seq)));
             let publish = h.signed(1, seq, 10, &seq.to_be_bytes()).unwrap();
             h.receive(1, publish);
-            for (_, _, payload) in delivered(&h.drain()) {
+            for (_, payload) in delivered(&h.drain()) {
                 got.push(u64::from_be_bytes(payload.try_into().unwrap()));
             }
         }

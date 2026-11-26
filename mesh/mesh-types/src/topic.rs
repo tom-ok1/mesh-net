@@ -1,26 +1,26 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::error::CapacityError;
+use crate::CapacityError;
 
-/// The longest topic and the longest pattern, in bytes (docs/adr/0012).
+/// The longest topic and the longest pattern, in bytes (docs/adr/0013).
 pub const MAX_TOPIC_LEN: usize = 64;
 
-/// The most patterns a node holds and an LSA lists (docs/adr/0012).
+/// The most patterns a node holds and an LSA lists (docs/adr/0013).
 pub const MAX_SUBSCRIPTIONS: usize = 64;
 
 /// A publish topic: 1 to [`MAX_TOPIC_LEN`] bytes chosen by the publisher. The mesh
 /// compares topics byte by byte and gives them no other meaning.
 ///
 /// ```
-/// use mesh_wire::{MAX_TOPIC_LEN, Topic};
+/// use mesh_types::{MAX_TOPIC_LEN, Topic};
 ///
 /// let topic = Topic::new(b"drone-a".to_vec())?;
 /// assert_eq!(topic.as_bytes(), b"drone-a");
 /// assert_eq!(topic.to_string(), "drone-a");
 /// assert!(Topic::new(Vec::new()).is_err());
 /// assert!(Topic::new(vec![b'x'; MAX_TOPIC_LEN + 1]).is_err());
-/// # Ok::<(), mesh_wire::CapacityError>(())
+/// # Ok::<(), mesh_types::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Topic(Vec<u8>);
@@ -49,10 +49,6 @@ impl Topic {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-
-    pub(crate) fn wire_len(&self) -> u8 {
-        u8::try_from(self.0.len()).unwrap_or(u8::MAX)
-    }
 }
 
 impl fmt::Display for Topic {
@@ -70,15 +66,6 @@ pub enum PatternKind {
     Prefix,
 }
 
-impl PatternKind {
-    pub(crate) fn code(self) -> u8 {
-        match self {
-            PatternKind::Exact => 0,
-            PatternKind::Prefix => 1,
-        }
-    }
-}
-
 /// What a node subscribes to: an exact topic of 1 to [`MAX_TOPIC_LEN`] bytes, or a
 /// prefix of 0 to [`MAX_TOPIC_LEN`] bytes that matches every topic starting with it.
 /// The empty prefix matches every topic.
@@ -86,7 +73,7 @@ impl PatternKind {
 /// In text a pattern that ends in `**` is a prefix and any other is exact.
 ///
 /// ```
-/// use mesh_wire::{Pattern, Topic};
+/// use mesh_types::{Pattern, Topic};
 ///
 /// let drones: Pattern = "drone**".parse()?;
 /// assert_eq!(drones, Pattern::prefix(b"drone".to_vec())?);
@@ -99,7 +86,7 @@ impl PatternKind {
 /// assert!(!one.matches(&Topic::new(b"drone-ab".to_vec())?));
 /// assert_eq!(one.to_string(), "drone-a");
 /// assert_eq!(drones.to_string(), "drone**");
-/// # Ok::<(), mesh_wire::CapacityError>(())
+/// # Ok::<(), mesh_types::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pattern {
@@ -153,11 +140,11 @@ impl Pattern {
     /// exact pattern.
     ///
     /// ```
-    /// use mesh_wire::{Pattern, Topic};
+    /// use mesh_types::{Pattern, Topic};
     ///
     /// let topic = Topic::new(b"pump".to_vec())?;
     /// assert!(Pattern::topic(&topic).matches(&topic));
-    /// # Ok::<(), mesh_wire::CapacityError>(())
+    /// # Ok::<(), mesh_types::CapacityError>(())
     /// ```
     #[must_use]
     pub fn topic(topic: &Topic) -> Self {
@@ -188,10 +175,10 @@ impl Pattern {
     /// Whether a topic equal to `bytes` would match.
     ///
     /// ```
-    /// use mesh_wire::Pattern;
+    /// use mesh_types::Pattern;
     ///
     /// assert!(Pattern::prefix(Vec::new())?.matches_bytes(b"anything"));
-    /// # Ok::<(), mesh_wire::CapacityError>(())
+    /// # Ok::<(), mesh_types::CapacityError>(())
     /// ```
     #[must_use]
     pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
@@ -205,13 +192,13 @@ impl Pattern {
     /// two differ: this is a prefix of which `other`'s bytes start with.
     ///
     /// ```
-    /// use mesh_wire::Pattern;
+    /// use mesh_types::Pattern;
     ///
     /// let drones = Pattern::prefix(b"drone".to_vec())?;
     /// assert!(drones.covers(&Pattern::exact(b"drone".to_vec())?));
     /// assert!(drones.covers(&Pattern::prefix(b"drone-".to_vec())?));
     /// assert!(!drones.covers(&drones));
-    /// # Ok::<(), mesh_wire::CapacityError>(())
+    /// # Ok::<(), mesh_types::CapacityError>(())
     /// ```
     #[must_use]
     pub fn covers(&self, other: &Pattern) -> bool {
@@ -247,7 +234,7 @@ impl fmt::Display for Pattern {
 /// the same subscriptions always sign the same bytes.
 ///
 /// ```
-/// use mesh_wire::{Pattern, Subscriptions, Topic};
+/// use mesh_types::{Pattern, Subscriptions, Topic};
 ///
 /// let subs = Subscriptions::new([
 ///     Pattern::exact(b"drone-a".to_vec())?,
@@ -258,7 +245,7 @@ impl fmt::Display for Pattern {
 /// assert_eq!(subs.as_slice(), &[Pattern::exact(b"car".to_vec())?, Pattern::prefix(b"drone".to_vec())?]);
 /// assert!(subs.matches(&Topic::new(b"drone-b".to_vec())?));
 /// assert!(!subs.matches(&Topic::new(b"cars".to_vec())?));
-/// # Ok::<(), mesh_wire::CapacityError>(())
+/// # Ok::<(), mesh_types::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Subscriptions {
@@ -281,14 +268,6 @@ impl Subscriptions {
             ));
         }
         Ok(Self { patterns })
-    }
-
-    pub(crate) fn from_canonical(patterns: Vec<Pattern>) -> Self {
-        Self { patterns }
-    }
-
-    pub(crate) fn wire_count(&self) -> u8 {
-        u8::try_from(self.patterns.len()).unwrap_or(u8::MAX)
     }
 
     /// The patterns in ascending order.
@@ -316,7 +295,7 @@ impl Subscriptions {
     }
 }
 
-pub(crate) fn canonical(mut patterns: Vec<Pattern>) -> Vec<Pattern> {
+fn canonical(mut patterns: Vec<Pattern>) -> Vec<Pattern> {
     patterns.sort_unstable();
     patterns.dedup();
     let covered: Vec<bool> = patterns

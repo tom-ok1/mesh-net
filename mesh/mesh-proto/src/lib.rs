@@ -9,7 +9,7 @@
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. It also
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
-//! (docs/adr/0012-publish-to-subscribers.md); subscriptions travel in the LSA.
+//! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `send`, `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
@@ -45,7 +45,8 @@ pub use config::{Config, ConfigError};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
-pub use node::{Addressed, LinkId, Node, Output, SendError, TooManySubscriptions};
+pub use mesh_wire::Source;
+pub use node::{LinkId, Node, Output, SendError, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;
 pub use tree::DeliveryTree;

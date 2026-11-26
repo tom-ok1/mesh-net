@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::time::Duration;
 
-use mesh_wire::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
+use mesh_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
 
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
-use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, Status};
+use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, TaskStatus};
 
 /// How often an author repeats a Create or a Query for an open task.
 pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
@@ -14,9 +15,13 @@ pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
 /// without an answer before it reports the task lost.
 pub const TASK_RETENTION_MS: u64 = 60_000;
 
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 /// An entity as this node holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct EntityRecord {
     /// The id: the topic its publish was delivered on.
     pub id: EntityId,
     /// The node whose publish carried it, verified by the mesh.
@@ -34,8 +39,8 @@ pub struct NewEntity {
     pub id: EntityId,
     /// How the body is decoded.
     pub kind: EntityKind,
-    /// How long receivers keep it, in milliseconds.
-    pub lifetime_ms: u64,
+    /// How long receivers keep it. Carried in whole milliseconds, rounded up.
+    pub lifetime: Duration,
     /// The task kinds this node takes for it.
     pub accepts: Vec<TaskKind>,
     /// Off to delete it logically.
@@ -51,8 +56,8 @@ pub struct NewTask {
     pub assignee: EntityId,
     /// What it asks for.
     pub kind: TaskKind,
-    /// How long it may wait for an agent, in milliseconds.
-    pub lifetime_ms: u64,
+    /// How long it may wait for an agent. Carried in whole milliseconds, rounded up.
+    pub lifetime: Duration,
     /// The parameters.
     pub spec: Vec<u8>,
 }
@@ -86,7 +91,7 @@ pub struct TaskView {
 pub enum Event {
     /// An entity was published here or applied from another node. A record with the
     /// live flag off is a deletion.
-    EntityChanged(Record),
+    EntityChanged(EntityRecord),
     /// An entity's record expired and was forgotten.
     EntityExpired {
         /// The entity.
@@ -111,7 +116,7 @@ pub enum Output {
     Unsubscribe(Pattern),
     /// Publish `payload` on `topic` with the mesh.
     Publish {
-        /// The entity's id (docs/adr/0012).
+        /// The entity's id (docs/adr/0013).
         topic: Topic,
         /// An encoded message.
         payload: Vec<u8>,
@@ -344,18 +349,20 @@ impl Authored {
     }
 }
 
-/// The messaging state machine of one node (docs/adr/0011). Sans-IO: deliveries,
+/// The coordination state machine of one node (docs/adr/0011). Sans-IO: deliveries,
 /// local requests and the time are inputs; publishes, sends and events are outputs.
 ///
 /// ```
-/// use mesh_wire::NodeId;
-/// use messaging_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
+/// use std::time::Duration;
+///
+/// use mesh_types::NodeId;
+/// use coordination_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
 ///
 /// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);
-/// let record = engine.publish(Time::ZERO, NewEntity {
+/// let record = engine.publish_entity(Time::ZERO, NewEntity {
 ///     id: EntityId::new("drone-a")?,
 ///     kind: EntityKind::from_raw(1),
-///     lifetime_ms: 10_000,
+///     lifetime: Duration::from_millis(10_000),
 ///     accepts: vec![],
 ///     live: true,
 ///     body: b"at home".to_vec(),
@@ -369,7 +376,7 @@ pub struct Engine {
     me: NodeId,
     next_version: u64,
     rng: Xoshiro256,
-    entities: BTreeMap<EntityId, Record>,
+    entities: BTreeMap<EntityId, EntityRecord>,
     subscriptions: BTreeMap<Pattern, usize>,
     owned: BTreeMap<TaskId, Owned>,
     authored: BTreeMap<TaskId, Authored>,
@@ -421,7 +428,7 @@ impl Engine {
 
     /// Opens a subscription to `pattern` over entity ids. The first subscription to a
     /// pattern asks the mesh to subscribe to it with [`Output::Subscribe`]; from then
-    /// on this node holds the records the pattern covers (docs/adr/0012).
+    /// on this node holds the records the pattern covers (docs/adr/0013).
     ///
     /// # Errors
     ///
@@ -473,13 +480,13 @@ impl Engine {
 
     /// The unexpired record of `id`.
     #[must_use]
-    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&Record> {
+    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
         self.entities.get(id).filter(|r| r.expires_at > now)
     }
 
     /// Every unexpired record, by id: the ones this node publishes and the ones its
     /// open subscriptions cover.
-    pub fn entities(&self, now: Time) -> impl Iterator<Item = &Record> {
+    pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
         self.entities.values().filter(move |r| r.expires_at > now)
     }
 
@@ -519,7 +526,11 @@ impl Engine {
     /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, which
     /// this node learns only while it subscribes to the id, and
     /// [`PublishError::TooLarge`] if it does not fit one payload.
-    pub fn publish(&mut self, now: Time, new: NewEntity) -> Result<Record, PublishError> {
+    pub fn publish_entity(
+        &mut self,
+        now: Time,
+        new: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
         if let Some(held) = self.entity(now, &new.id)
             && held.owner != self.me
             && held.owner < self.me
@@ -533,7 +544,7 @@ impl Engine {
             kind: new.kind,
             version: self.next_version,
             live: new.live,
-            lifetime_ms: new.lifetime_ms,
+            lifetime_ms: millis(new.lifetime),
             accepts: new.accepts,
             body: new.body,
         };
@@ -541,7 +552,7 @@ impl Engine {
             .encode()
             .map_err(|_| PublishError::TooLarge)?;
         self.next_version = self.next_version.saturating_add(1);
-        let record = Record {
+        let record = EntityRecord {
             id: new.id,
             owner: self.me,
             expires_at: now.plus_millis(entity.lifetime_ms),
@@ -556,10 +567,20 @@ impl Engine {
         Ok(record)
     }
 
-    /// Takes a payload the mesh delivered from a publish, with its verified origin
-    /// and the topic it was published on, which is the entity's id. A topic that is
+    /// Takes a payload the mesh delivered. `from` says how far its sender can be
+    /// trusted (docs/adr/0012): an entity is applied only from a publish, whose
+    /// origin the mesh verified, and a task message only from a send.
+    pub fn receive(&mut self, now: Time, from: Source, payload: &[u8]) {
+        match from {
+            Source::Published { origin, topic } => self.on_published(now, origin, &topic, payload),
+            Source::Sent { claimed } => self.on_sent(now, claimed, payload),
+            _ => self.counters.undecodable += 1,
+        }
+    }
+
+    /// The topic of an entity's publish is its id (docs/adr/0013). A topic that is
     /// not UTF-8 is dropped and counted, and so is an id no open subscription covers.
-    pub fn receive_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
+    fn on_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
         if origin == self.me {
             return;
         }
@@ -582,7 +603,7 @@ impl Engine {
                 return;
             }
         }
-        let record = Record {
+        let record = EntityRecord {
             id,
             owner: origin,
             expires_at: now.plus_millis(entity.lifetime_ms),
@@ -592,8 +613,7 @@ impl Engine {
         self.event(Event::EntityChanged(record));
     }
 
-    /// Takes a payload the mesh delivered from a send, with its claimed source.
-    pub fn receive_sent(&mut self, now: Time, src: NodeId, payload: &[u8]) {
+    fn on_sent(&mut self, now: Time, src: NodeId, payload: &[u8]) {
         match Message::decode(payload) {
             Ok(Message::Create(create)) => self.on_create(now, src, create),
             Ok(Message::Query(task)) => self.on_query(src, task),
@@ -624,7 +644,7 @@ impl Engine {
             owner,
             assignee: new.assignee,
             kind: new.kind,
-            remaining_ms: new.lifetime_ms,
+            remaining_ms: millis(new.lifetime),
             spec: new.spec,
         };
         let payload = Message::Create(create.clone())
@@ -646,7 +666,7 @@ impl Engine {
         };
         Ok(Creation::Remote(PendingCreate {
             view,
-            deadline: now.plus_millis(new.lifetime_ms),
+            deadline: now.plus_millis(millis(new.lifetime)),
             payload,
         }))
     }
@@ -700,7 +720,7 @@ impl Engine {
         let mut next = owned.clone();
         next.view.state = state;
         next.view.detail = detail;
-        let payload = Message::Status(Status {
+        let payload = Message::Status(TaskStatus {
             task: id,
             report: Some(next.report()),
         })
@@ -812,7 +832,7 @@ impl Engine {
         if dst == self.me {
             return;
         }
-        if let Ok(payload) = Message::Status(Status { task, report }).encode() {
+        if let Ok(payload) = Message::Status(TaskStatus { task, report }).encode() {
             self.outputs.push_back(Output::Send { dst, payload });
         }
     }
@@ -917,7 +937,7 @@ impl Engine {
         }
     }
 
-    fn on_status(&mut self, now: Time, src: NodeId, status: Status) {
+    fn on_status(&mut self, now: Time, src: NodeId, status: TaskStatus) {
         let Some(held) = self.authored.get_mut(&status.task) else {
             self.counters.statuses_dropped += 1;
             return;

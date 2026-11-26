@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::time::Time;
 
 /// How many seqs below an origin's highest accepted seq are still told apart
-/// (docs/adr/0005-flooding-and-application-contract.md, kept by docs/adr/0012).
+/// (docs/adr/0005-flooding-and-application-contract.md, kept by docs/adr/0013).
 pub const PUBLISH_WINDOW: u64 = 1024;
 
 /// How long an origin with nothing accepted is remembered before it is forgotten.

@@ -1,5 +1,5 @@
 //! Done criteria of docs/adr/0011, as seeded simulations, with every reader
-//! subscribed to every entity, and those of docs/adr/0012: a node holds exactly the
+//! subscribed to every entity, and those of docs/adr/0013: a node holds exactly the
 //! entities its subscriptions cover and the ones it publishes, and a task needs a
 //! subscription to its assignee.
 //! Every run gives each node a different clock offset of up to four hours. A failure
@@ -8,13 +8,14 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Duration;
 
-use messaging_proto::wire::{Message, Report, Status};
-use messaging_proto::{
+use coordination_proto::wire::{Message, Report, TaskStatus};
+use coordination_proto::{
     Cause, CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern,
     PublishError, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
 };
-use messaging_sim::{Arrival, Config, Fault, FaultHook, MessagingSim, TaskError};
+use coordination_sim::{Arrival, Config, CoordinationSim, Fault, FaultHook, TaskError};
 
 type R<T = ()> = Result<T, String>;
 
@@ -52,7 +53,7 @@ fn entity(id: &str, lifetime_ms: u64, live: bool) -> R<NewEntity> {
     Ok(NewEntity {
         id: eid(id)?,
         kind: EntityKind::from_raw(1),
-        lifetime_ms,
+        lifetime: Duration::from_millis(lifetime_ms),
         accepts: vec![KIND],
         live,
         body: b"body".to_vec(),
@@ -63,22 +64,22 @@ fn task(id: &str, lifetime_ms: u64) -> R<NewTask> {
     Ok(NewTask {
         assignee: eid(id)?,
         kind: KIND,
-        lifetime_ms,
+        lifetime: Duration::from_millis(lifetime_ms),
         spec: b"spec".to_vec(),
     })
 }
 
 fn pattern(text: &str) -> R<Pattern> {
     text.parse()
-        .map_err(|e: mesh_wire::CapacityError| e.to_string())
+        .map_err(|e: mesh_types::CapacityError| e.to_string())
 }
 
 /// Node `i` subscribes to every entity, as every reader of ADR 0011's scenarios does.
-fn subscribe_all(sim: &mut MessagingSim, seed: u64, i: usize) -> R {
+fn subscribe_all(sim: &mut CoordinationSim, seed: u64, i: usize) -> R {
     at(seed, sim.subscribe(i, pattern("**")?))
 }
 
-fn settled(sim: MessagingSim, seed: u64, subscribing: bool) -> R<MessagingSim> {
+fn settled(sim: CoordinationSim, seed: u64, subscribing: bool) -> R<CoordinationSim> {
     let mut sim = sim;
     if subscribing {
         for i in 0..sim.len() {
@@ -89,36 +90,36 @@ fn settled(sim: MessagingSim, seed: u64, subscribing: bool) -> R<MessagingSim> {
     Ok(sim)
 }
 
-fn line(seed: u64, n: usize) -> R<MessagingSim> {
+fn line(seed: u64, n: usize) -> R<CoordinationSim> {
     line_subscribing(seed, n, true)
 }
 
-fn line_subscribing(seed: u64, n: usize, subscribing: bool) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
+fn line_subscribing(seed: u64, n: usize, subscribing: bool) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 1..n {
         sim.mesh_mut().connect(i - 1, i);
     }
     settled(sim, seed, subscribing)
 }
 
-fn ring(seed: u64, n: usize) -> R<MessagingSim> {
+fn ring(seed: u64, n: usize) -> R<CoordinationSim> {
     ring_subscribing(seed, n, true)
 }
 
-fn ring_subscribing(seed: u64, n: usize, subscribing: bool) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
+fn ring_subscribing(seed: u64, n: usize, subscribing: bool) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, n, FAST))?;
     for i in 0..n {
         sim.mesh_mut().connect(i, (i + 1) % n);
     }
     settled(sim, seed, subscribing)
 }
 
-fn mesh100(seed: u64) -> R<MessagingSim> {
+fn mesh100(seed: u64) -> R<CoordinationSim> {
     mesh100_subscribing(seed, true)
 }
 
-fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<MessagingSim> {
-    let mut sim = at(seed, MessagingSim::new(seed, 100, FAST))?;
+fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<CoordinationSim> {
+    let mut sim = at(seed, CoordinationSim::new(seed, 100, FAST))?;
     for i in 1..100usize {
         sim.mesh_mut().connect(i - 1, i);
         let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
@@ -129,12 +130,12 @@ fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<MessagingSim> {
     settled(sim, seed, subscribing)
 }
 
-fn holds(sim: &MessagingSim, i: usize, id: &str) -> Option<(usize, u64)> {
+fn holds(sim: &CoordinationSim, i: usize, id: &str) -> Option<(usize, u64)> {
     let record = sim.entity(i, &eid(id).ok()?)?;
     Some((sim.index(record.owner)?, record.entity.version))
 }
 
-fn run_agent(sim: &mut MessagingSim, owner: usize, finish: bool, handled: &mut BTreeSet<usize>) {
+fn run_agent(sim: &mut CoordinationSim, owner: usize, finish: bool, handled: &mut BTreeSet<usize>) {
     let offered = sim.offered(owner);
     for (n, view) in offered.iter().enumerate() {
         if !handled.insert(n) {
@@ -153,7 +154,7 @@ fn run_agent(sim: &mut MessagingSim, owner: usize, finish: bool, handled: &mut B
 }
 
 fn run_with_agent(
-    sim: &mut MessagingSim,
+    sim: &mut CoordinationSim,
     seed: u64,
     owner: usize,
     ms: u64,
@@ -170,7 +171,7 @@ fn run_with_agent(
     Ok(())
 }
 
-fn state(sim: &MessagingSim, i: usize, id: TaskId) -> Option<TaskState> {
+fn state(sim: &CoordinationSim, i: usize, id: TaskId) -> Option<TaskState> {
     sim.task(i, &id).map(|t| t.state)
 }
 
@@ -178,7 +179,7 @@ fn decoded(a: &Arrival) -> Option<Message> {
     Message::decode(&a.payload).ok()
 }
 
-fn task_states_at(sim: &MessagingSim, i: usize, id: TaskId) -> Vec<TaskView> {
+fn task_states_at(sim: &CoordinationSim, i: usize, id: TaskId) -> Vec<TaskView> {
     sim.events(i)
         .iter()
         .filter_map(|e| match e {
@@ -215,7 +216,12 @@ fn never_backwards(seed: u64, views: &[TaskView]) -> R {
     Ok(())
 }
 
-fn no_query_before_first_status(sim: &MessagingSim, seed: u64, author: usize, owner: usize) -> R {
+fn no_query_before_first_status(
+    sim: &CoordinationSim,
+    seed: u64,
+    author: usize,
+    owner: usize,
+) -> R {
     let author_id = sim.id(author).ok_or("no author")?;
     for sent in sim.sent(author) {
         let Message::Query(id) = sent.message else {
@@ -240,7 +246,7 @@ fn no_query_before_first_status(sim: &MessagingSim, seed: u64, author: usize, ow
 fn every_node_gets_a_different_clock_offset_up_to_hours() -> R {
     let mut over_an_hour = false;
     for seed in SEEDS {
-        let sim = at(seed, MessagingSim::new(seed, 5, FAST))?;
+        let sim = at(seed, CoordinationSim::new(seed, 5, FAST))?;
         let offsets: BTreeSet<u64> = (0..5).map(|i| sim.offset(i)).collect();
         check(seed, offsets.len() == 5, "two nodes share an offset")?;
         over_an_hour |= offsets.iter().any(|o| *o > 3_600_000);
@@ -256,7 +262,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
             ("ring", ring(seed, 6)?, vec![(2, 3), (5, 0)]),
         ] {
             let n = sim.len();
-            let first = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let first = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             for i in 1..n {
                 check(
@@ -280,7 +286,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
                 sim.mesh_mut().disconnect(*l);
             }
             at(seed, sim.run_for(500))?;
-            let second = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let second = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             check(
                 seed,
@@ -296,7 +302,7 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
                 sim.mesh_mut().reconnect(*l);
             }
             at(seed, sim.run_for(SETTLE_MS))?;
-            let third = at(seed, sim.publish(0, entity("e", LONG_MS, true)?))?;
+            let third = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
             at(seed, sim.run_for(1_000))?;
             for i in 1..n {
                 check(
@@ -315,7 +321,10 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
     for seed in SEEDS {
         let mut sim = mesh100(seed)?;
         let publisher = usize::try_from(seed % 100).unwrap_or(0) * 5;
-        let record = at(seed, sim.publish(publisher, entity("e", LONG_MS, true)?))?;
+        let record = at(
+            seed,
+            sim.publish_entity(publisher, entity("e", LONG_MS, true)?),
+        )?;
         at(seed, sim.run_for(2_000))?;
         for i in (0..100).filter(|i| *i != publisher) {
             check(
@@ -332,8 +341,8 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
 fn two_nodes_publishing_one_id_converge_on_the_lower_node_id() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 5)?;
-        let a = at(seed, sim.publish(0, entity("x", LONG_MS, true)?))?;
-        let b = at(seed, sim.publish(4, entity("x", LONG_MS, true)?))?;
+        let a = at(seed, sim.publish_entity(0, entity("x", LONG_MS, true)?))?;
+        let b = at(seed, sim.publish_entity(4, entity("x", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let (low, high, low_record) = if sim.id(0) < sim.id(4) {
             (0, 4, a)
@@ -350,7 +359,7 @@ fn two_nodes_publishing_one_id_converge_on_the_lower_node_id() -> R {
         check(
             seed,
             matches!(
-                sim.publish(high, entity("x", LONG_MS, true)?),
+                sim.publish_entity(high, entity("x", LONG_MS, true)?),
                 Err(PublishError::OwnedElsewhere(_))
             ),
             "the higher id's publish did not fail",
@@ -364,14 +373,14 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
         let lifetime = 5_000;
-        let old = at(seed, sim.publish(0, entity("e", lifetime, true)?))?;
+        let old = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?;
         at(seed, sim.run_for(1_000))?;
         at(seed, sim.restart(0, 3_600_000))?;
         subscribe_all(&mut sim, seed, 0)?;
         at(seed, sim.run_for(SETTLE_MS))?;
         let mut newest = old.entity.version;
         for _ in 0..90 {
-            newest = at(seed, sim.publish(0, entity("e", lifetime, true)?))?
+            newest = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?
                 .entity
                 .version;
             at(seed, sim.run_for(1_000))?;
@@ -392,9 +401,9 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     Ok(())
 }
 
-fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(MessagingSim, TaskId)> {
+fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(CoordinationSim, TaskId)> {
     let mut sim = line(seed, 3)?;
-    at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+    at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
     at(seed, sim.run_for(1_000))?;
     if let Some(mut f) = fault {
         sim.set_fault(move |a| f(a));
@@ -458,7 +467,7 @@ fn a_lost_status_is_recovered_by_the_next_query() -> R {
             Some(Box::new(move |a| {
                 let done = matches!(
                     decoded(a),
-                    Some(Message::Status(Status { report: Some(Report { state, .. }), .. })) if state.is_done()
+                    Some(Message::Status(TaskStatus { report: Some(Report { state, .. }), .. })) if state.is_done()
                 );
                 if a.node == 0 && done && d.get() == 0 {
                     d.set(1);
@@ -499,7 +508,7 @@ fn block_creates(blocked: Rc<Cell<bool>>) -> impl FnMut(&Arrival) -> Fault {
 fn a_task_that_reaches_its_owner_only_after_its_lifetime_is_never_run_and_reported_expired() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let blocked = Rc::new(Cell::new(true));
         sim.set_fault(block_creates(blocked.clone()));
@@ -525,7 +534,7 @@ fn a_task_that_reaches_its_owner_only_after_its_lifetime_is_never_run_and_report
 fn a_task_that_never_reaches_its_owner_is_reported_lost() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         sim.set_fault(block_creates(Rc::new(Cell::new(true))));
         let id = at(seed, sim.create_task(0, task("c", 2_000)?))?.id;
@@ -548,7 +557,7 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
     for seed in SEEDS {
         let lifetime = 5_000;
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let count = Rc::new(Cell::new(0u64));
         let c = count.clone();
@@ -586,7 +595,7 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
 fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not_rerun() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();
@@ -599,7 +608,7 @@ fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not
         let offers_before = sim.offered(2).len();
         at(seed, sim.restart(2, 0))?;
         subscribe_all(&mut sim, seed, 2)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(5_000))?;
         check(
             seed,
@@ -620,7 +629,7 @@ fn a_create_that_first_arrives_expired_wins_over_an_earlier_copy_that_arrives_la
     for seed in SEEDS {
         let lifetime = 2_000;
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let delayed = Rc::new(Cell::new(false));
         let d = delayed.clone();
@@ -662,11 +671,11 @@ fn a_create_that_first_arrives_expired_wins_over_an_earlier_copy_that_arrives_la
 fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let view = at(seed, sim.create_task(0, task("c", 30_000)?))?;
         at(seed, sim.run_for(1_000))?;
-        let forged = Message::Status(Status {
+        let forged = Message::Status(TaskStatus {
             task: view.id,
             report: Some(Report {
                 author: view.author,
@@ -707,7 +716,7 @@ fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
 fn a_task_for_a_deleted_entity_reaches_its_owner() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, false)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, false)?))?;
         at(seed, sim.run_for(1_000))?;
         check(
             seed,
@@ -729,7 +738,7 @@ fn a_task_for_a_deleted_entity_reaches_its_owner() -> R {
 fn only_the_author_and_the_owner_hold_a_task_and_both_forget_it() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 5)?;
-        at(seed, sim.publish(4, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(4, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();
@@ -797,7 +806,7 @@ fn duplicated_and_reordered_statuses_never_move_a_task_back_at_the_author() -> R
 fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_applies() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let first = Rc::new(Cell::new(true));
         let f = first.clone();
@@ -819,7 +828,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
         )?;
         at(seed, sim.restart(2, 0))?;
         subscribe_all(&mut sim, seed, 2)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         run_with_agent(&mut sim, seed, 2, 10_000, true, &mut handled)?;
         check(
             seed,
@@ -840,7 +849,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
 fn a_task_that_ends_during_a_long_partition_is_lost_and_its_outcome_never_arrives() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
         let mut handled = BTreeSet::new();
@@ -887,7 +896,7 @@ fn the_same_seed_gives_the_same_run() -> R {
 }
 
 /// The ids node `i` holds now.
-fn held(sim: &MessagingSim, i: usize) -> BTreeSet<String> {
+fn held(sim: &CoordinationSim, i: usize) -> BTreeSet<String> {
     sim.engine(i)
         .map(|e| {
             e.entities(sim.local_now(i))
@@ -913,7 +922,7 @@ fn subscriptions_of(i: usize) -> &'static [&'static str] {
 /// [`IDS`] are published by nodes spread over the mesh, and each node then holds
 /// exactly the ones its subscriptions cover and the ones it publishes; once its
 /// subscriptions close, only the ones it publishes.
-fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut MessagingSim, seed: u64) -> R {
+fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut CoordinationSim, seed: u64) -> R {
     let n = sim.len();
     for i in 0..n {
         for p in subscriptions_of(i) {
@@ -925,7 +934,7 @@ fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut MessagingSim, see
         .map(|k| (k * n / IDS.len() + 1) % n)
         .collect();
     for (id, p) in IDS.iter().zip(&publishers) {
-        at(seed, sim.publish(*p, entity(id, LONG_MS, true)?))?;
+        at(seed, sim.publish_entity(*p, entity(id, LONG_MS, true)?))?;
     }
     at(seed, sim.run_for(2_000))?;
     for i in 0..n {
@@ -969,12 +978,18 @@ fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut MessagingSim, see
 
 /// A task created at node 0 for an entity of the far node it subscribes to reaches
 /// it; one for an entity it does not subscribe to fails with `UnknownAssignee`.
-fn tasks_need_a_subscription_to_their_assignee(sim: &mut MessagingSim, seed: u64) -> R {
+fn tasks_need_a_subscription_to_their_assignee(sim: &mut CoordinationSim, seed: u64) -> R {
     let owner = sim.len() - 1;
     at(seed, sim.subscribe(0, pattern("pump")?))?;
     at(seed, sim.run_for(SETTLE_MS))?;
-    at(seed, sim.publish(owner, entity("pump", LONG_MS, true)?))?;
-    at(seed, sim.publish(owner, entity("valve", LONG_MS, true)?))?;
+    at(
+        seed,
+        sim.publish_entity(owner, entity("pump", LONG_MS, true)?),
+    )?;
+    at(
+        seed,
+        sim.publish_entity(owner, entity("valve", LONG_MS, true)?),
+    )?;
     at(seed, sim.run_for(2_000))?;
     check(
         seed,

@@ -2,9 +2,12 @@
 //!
 //! The format is specified in docs/adr/0003-mvp-link-state.md (link frames),
 //! docs/adr/0004-predefined-node-autoconnect.md (announcements) and
-//! docs/adr/0012-publish-to-subscribers.md (Publish, topics and subscriptions). Every value that can be
-//! encoded is valid: bounds and canonical forms are checked when values are built, so
-//! [`Frame::encode`] cannot fail and its output always decodes back to the same frame.
+//! docs/adr/0013-publish-to-subscribers.md (Publish, topics and subscriptions). The
+//! plain values a layer above the mesh names (`NodeId`, `Topic`, `Pattern`, `Source`)
+//! live in mesh-types and are re-exported here (docs/adr/0012). Every value that can
+//! be encoded is valid: bounds and canonical forms are checked when values are built,
+//! so [`Frame::encode`] cannot fail and its output always decodes back to the same
+//! frame.
 //!
 //! ```
 //! use mesh_wire::{Data, Frame, NodeId, Payload};
@@ -24,7 +27,6 @@ mod announce;
 mod error;
 mod frame;
 mod reader;
-mod topic;
 mod types;
 
 pub use announce::{
@@ -32,5 +34,7 @@ pub use announce::{
 };
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
 pub use frame::{Data, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, Publish, PublishBody, VERSION};
-pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
-pub use types::{MAX_NEIGHBORS, MAX_PAYLOAD_LEN, NeighborList, NodeId, Payload, Signature};
+pub use types::{
+    MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId,
+    Pattern, PatternKind, Payload, Signature, Source, Subscriptions, Topic,
+};
