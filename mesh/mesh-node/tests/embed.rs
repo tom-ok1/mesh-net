@@ -1,9 +1,10 @@
-//! ADR 0005: a process embeds mesh-node, starts nodes in-process over real QUIC on
-//! loopback, and publishes and sends through the contract it re-exports.
+//! ADR 0005 and ADR 0012: a process embeds mesh-node, starts nodes in-process over
+//! real QUIC on loopback, and subscribes, publishes and sends through the contract it
+//! re-exports.
 
 use std::time::Duration;
 
-use mesh_node::{Addressed, Discovery, NodeConfig, Topic, node_id};
+use mesh_node::{Addressed, Discovery, NodeConfig, Pattern, Topic, node_id};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -24,10 +25,12 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let a = mesh_node::start(config_a)?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
 
-    let (handle_a, mut deliveries_b) = (a.handle.clone(), b.deliveries);
+    let (handle_a, handle_b, mut deliveries_b) = (a.handle.clone(), b.handle.clone(), b.deliveries);
     let topic = Topic::new(b"five".to_vec())?;
     let probe = Topic::new(b"probe".to_vec())?;
     let driver = async {
+        handle_b.subscribe(Pattern::topic(&probe)).await?;
+        handle_b.subscribe("fi**".parse()?).await?;
         // A publish before the link is up reaches nobody: probe until one arrives.
         loop {
             handle_a.publish(probe.clone(), b"probe".to_vec()).await?;
@@ -41,7 +44,10 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
             drop(tokio::time::timeout(PROBE, deliveries_b.next()).await);
         }
         handle_a
-            .publish(topic.clone(), b"to everyone".to_vec())
+            .publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())
+            .await?;
+        handle_a
+            .publish(topic.clone(), b"to subscribers".to_vec())
             .await?;
         handle_a.send(id_b, b"to b".to_vec()).await?;
         let mut next = async || loop {
@@ -54,7 +60,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         let second = next().await?;
         assert_eq!(
             (first.src, first.to, first.payload),
-            (id_a, Addressed::Topic(topic), b"to everyone".to_vec())
+            (id_a, Addressed::Topic(topic), b"to subscribers".to_vec())
         );
         assert_eq!(
             (second.src, second.to, second.payload),

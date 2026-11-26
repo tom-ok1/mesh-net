@@ -1,5 +1,6 @@
 //! A running mesh node, built from its configuration: the embeddable composition of
-//! docs/adr/0005-flooding-and-application-contract.md.
+//! docs/adr/0005-flooding-and-application-contract.md, whose `publish` reaches the
+//! nodes that subscribe to its topic (docs/adr/0012-publish-to-subscribers.md).
 //!
 //! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
 //! link-local multicast, docs/adr/0007).
@@ -21,7 +22,8 @@
 //! let node = mesh_node::start(config)?;
 //! let (handle, mut deliveries) = (node.handle.clone(), node.deliveries);
 //! let running = node.runner.run();
-//! handle.publish(Topic::new(b"hello".to_vec())?, b"hello".to_vec()).await?;
+//! handle.subscribe("drone**".parse()?).await?;
+//! handle.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec()).await?;
 //! # drop((running, deliveries.next()));
 //! # Ok(())
 //! # }
@@ -46,10 +48,10 @@ pub use mesh_link::{
 pub use mesh_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
 pub use mesh_proto::{Config, DiscoveryConfig};
 pub use mesh_runtime::{
-    Addressed, Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, RuntimeConfig,
-    RuntimeError, Status, Topic,
+    Addressed, Deliveries, Delivery, HandleError, MeshHandle, Notice, Notices, Pattern,
+    RuntimeConfig, RuntimeError, Status, Topic,
 };
-pub use mesh_wire::{MAX_PAYLOAD_LEN, NodeId};
+pub use mesh_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId};
 
 /// How a node finds its neighbours besides the static `dial` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +135,7 @@ pub struct Started {
     pub node_id: NodeId,
     /// The address the QUIC listener is bound to (useful with port 0).
     pub local_addr: SocketAddr,
-    /// Sends, publishes and asks for status. Cheap to clone; the node stops once every
+    /// Sends, publishes, subscribes and asks for status. Cheap to clone; the node stops once every
     /// clone is dropped.
     pub handle: MeshHandle,
     /// Payloads delivered to this node.
@@ -193,7 +195,7 @@ impl std::error::Error for StartError {
 }
 
 /// Builds the node: binds the QUIC listener, opens the announcement socket if
-/// discovery is on, and reads the wall clock once for the start time that both flood
+/// discovery is on, and reads the wall clock once for the start time that both publish
 /// seqs and announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a
 /// tokio runtime; nothing is sent until [`Runner::run`] is polled, and interfaces are
 /// joined from then on.
@@ -288,7 +290,7 @@ impl<A> LinkConfig<A> {
 pub struct StartedWith {
     /// This node's id.
     pub node_id: NodeId,
-    /// Sends, publishes and asks for status. Cheap to clone; the node stops once every
+    /// Sends, publishes, subscribes and asks for status. Cheap to clone; the node stops once every
     /// clone is dropped.
     pub handle: MeshHandle,
     /// Payloads delivered to this node.

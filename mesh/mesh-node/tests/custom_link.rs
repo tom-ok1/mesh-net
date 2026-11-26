@@ -5,7 +5,8 @@
 //! range silences its channels for good (a channel may go silent, never resume after
 //! a gap) and the mesh routes around it, then relinks once the node is back in range.
 //! The node secures every channel itself, so a peer outside the trust list gets no
-//! link even though the radio carries its bytes.
+//! link even though the radio carries its bytes. A publish crosses a relay that does
+//! not subscribe without the relay's application seeing it (ADR 0012).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use std::time::Duration;
 use mesh_node::{
     Addressed, BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind,
     LinkReceiver, LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig,
-    StartedWith, node_id, start_with, start_with_static,
+    StartedWith, Topic, node_id, start_with, start_with_static,
 };
 use tokio::sync::mpsc;
 
@@ -323,6 +324,61 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
             (got.src, got.to, got.payload),
             (id(0), Addressed::Node, b"via b".to_vec())
         );
+    };
+    tokio::select! {
+        r = a.runner.run() => panic!("a stopped: {r:?}"),
+        r = b.runner.run() => panic!("b stopped: {r:?}"),
+        r = c.runner.run() => panic!("c stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe() {
+    let air = Shared::default();
+    let all = [0, 1, 2];
+    let mut nodes = Vec::new();
+    for me in all {
+        let (transport, _) = radio(&air, me).unwrap();
+        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        fast(&mut config);
+        config.dial = me.checked_sub(1).into_iter().collect();
+        nodes.push(start_with_static(config, transport).unwrap());
+    }
+    let (a, b, c) = three(nodes).unwrap();
+    set_range(&air, 0, 2, false).unwrap();
+    let (handle_a, handle_c) = (a.handle.clone(), c.handle.clone());
+    let (mut deliveries_b, mut deliveries_c) = (b.deliveries, c.deliveries);
+    let drone = Topic::new(b"drone-a".to_vec()).unwrap();
+    let driver = async {
+        handle_c
+            .subscribe("drone**".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(advance_until(&handle_a, 5_000, |s| s.reachable.contains(&id(2))).await);
+        assert!(!advance_until(&handle_a, 1_000, |_| false).await);
+        handle_a
+            .publish(Topic::new(b"car-a".to_vec()).unwrap(), b"nobody".to_vec())
+            .await
+            .unwrap();
+        handle_a
+            .publish(drone.clone(), b"via b".to_vec())
+            .await
+            .unwrap();
+        let got = deliveries_c.next().await.unwrap();
+        assert_eq!(
+            (got.src, got.to, got.payload),
+            (id(0), Addressed::Topic(drone), b"via b".to_vec())
+        );
+        handle_a.send(id(1), b"marker".to_vec()).await.unwrap();
+        assert_eq!(
+            deliveries_b.next().await.unwrap().payload,
+            b"marker".to_vec(),
+            "the relay's application saw a publish it does not subscribe to"
+        );
+        let status = handle_a.status().await.unwrap();
+        assert_eq!(status.publishes_without_subscriber, 1);
+        assert_eq!(handle_c.status().await.unwrap().subscriptions, 1);
     };
     tokio::select! {
         r = a.runner.run() => panic!("a stopped: {r:?}"),

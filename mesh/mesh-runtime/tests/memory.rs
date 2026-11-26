@@ -13,9 +13,9 @@ use mesh_link::{
 };
 use mesh_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
 use mesh_runtime::{
-    Addressed, Deliveries, HandleError, MeshHandle, Notice, Runtime, RuntimeConfig, Topic,
+    Addressed, Deliveries, HandleError, MeshHandle, Notice, Pattern, Runtime, RuntimeConfig, Topic,
 };
-use mesh_wire::{MAX_FRAME_LEN, NodeId};
+use mesh_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -415,8 +415,17 @@ async fn link_whose_writer_queue_overflows_is_dropped() {
     }
 }
 
+/// Lets `ms` pass in steps short enough for Hellos to keep every link up.
+async fn advance(handle: &MeshHandle, ms: u64) {
+    assert!(!advance_until(handle, ms, |_| false).await);
+}
+
+fn pattern(text: &str) -> Result<Pattern, mesh_wire::CapacityError> {
+    text.parse()
+}
+
 #[tokio::test(start_paused = true)]
-async fn publish_reaches_every_other_node_and_not_the_origin() {
+async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe() {
     let Mesh {
         runtimes,
         handles,
@@ -434,15 +443,55 @@ async fn publish_reaches_every_other_node_and_not_the_origin() {
     let driver = async {
         assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[2])).await);
         handles[0]
-            .publish(topic.clone(), b"to all".to_vec())
+            .publish(topic.clone(), b"to nobody".to_vec())
             .await
             .unwrap();
-        for d in deliveries.iter_mut().skip(1) {
-            let got = d.next().await.unwrap();
-            assert_eq!(got.src, ids[0]);
-            assert_eq!(got.to, Addressed::Topic(topic.clone()));
-            assert_eq!(got.payload, b"to all".to_vec());
-        }
+        assert_eq!(
+            handles[0]
+                .status()
+                .await
+                .unwrap()
+                .publishes_without_subscriber,
+            1
+        );
+
+        handles[2]
+            .subscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        handles[2]
+            .subscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(handles[2].status().await.unwrap().subscriptions, 1);
+        advance(&handles[0], 1_000).await;
+        handles[0]
+            .publish(topic.clone(), b"to 2".to_vec())
+            .await
+            .unwrap();
+        let got = deliveries[2].next().await.unwrap();
+        assert_eq!(
+            (got.src, got.to, got.payload),
+            (ids[0], Addressed::Topic(topic.clone()), b"to 2".to_vec())
+        );
+
+        handles[0].send(ids[1], b"marker".to_vec()).await.unwrap();
+        let first = deliveries[1].next().await.unwrap();
+        assert_eq!(
+            first.payload,
+            b"marker".to_vec(),
+            "the relay's application saw a publish it does not subscribe to"
+        );
+
+        handles[0].subscribe(pattern("**").unwrap()).await.unwrap();
+        handles[0]
+            .publish(topic.clone(), b"again".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            deliveries[2].next().await.unwrap().payload,
+            b"again".to_vec()
+        );
         assert!(advance_until(&handles[1], 1_000, |s| s.reachable.contains(&ids[0])).await);
         handles[1].send(ids[0], b"marker".to_vec()).await.unwrap();
         let first = deliveries[0].next().await.unwrap();
@@ -450,6 +499,24 @@ async fn publish_reaches_every_other_node_and_not_the_origin() {
             first.payload,
             b"marker".to_vec(),
             "origin got its own publish"
+        );
+
+        handles[2]
+            .unsubscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        advance(&handles[0], 1_000).await;
+        handles[0]
+            .publish(topic.clone(), b"after".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            handles[0]
+                .status()
+                .await
+                .unwrap()
+                .publishes_without_subscriber,
+            2
         );
         assert_eq!(
             handles[0].publish(topic, vec![0; MAX_FRAME_LEN]).await,
@@ -465,7 +532,44 @@ async fn publish_reaches_every_other_node_and_not_the_origin() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn full_writer_queue_drops_floods_and_keeps_the_link() {
+async fn the_65th_pattern_is_refused() {
+    let Mesh {
+        runtimes, handles, ..
+    } = mesh(1, &[]).unwrap();
+    let r0 = runtimes.into_iter().next().unwrap();
+    let driver = async {
+        for i in 0..MAX_SUBSCRIPTIONS {
+            handles[0]
+                .subscribe(pattern(&format!("p{i}")).unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            handles[0].subscribe(pattern("one-more").unwrap()).await,
+            Err(HandleError::TooManySubscriptions)
+        );
+        handles[0].subscribe(pattern("p0").unwrap()).await.unwrap();
+        handles[0]
+            .unsubscribe(pattern("p0").unwrap())
+            .await
+            .unwrap();
+        handles[0]
+            .subscribe(pattern("one-more").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            handles[0].status().await.unwrap().subscriptions,
+            MAX_SUBSCRIPTIONS
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_writer_queue_drops_publishes_and_keeps_the_link() {
     let Mesh {
         runtimes,
         handles,
@@ -477,7 +581,9 @@ async fn full_writer_queue_drops_floods_and_keeps_the_link() {
     let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let peer = ids[1];
     let driver = async {
+        handles[1].subscribe(pattern("**").unwrap()).await.unwrap();
         assert!(advance_until(&handles[0], 2_000, |s| s.reachable.contains(&peer)).await);
+        advance(&handles[0], 1_000).await;
         stall_dialed_links_of(&net, 0).unwrap();
         for _ in 0..8 {
             handles[0]
@@ -488,9 +594,13 @@ async fn full_writer_queue_drops_floods_and_keeps_the_link() {
         let status = handles[0].status().await.unwrap();
         assert!(
             status.adjacent.contains(&peer),
-            "a full queue of floods ended the link"
+            "a full queue of publishes ended the link"
         );
-        assert!(status.floods_dropped > 0, "no flood was counted as dropped");
+        assert_eq!(status.publishes_without_subscriber, 0);
+        assert!(
+            status.publishes_dropped > 0,
+            "no publish was counted as dropped"
+        );
     };
     tokio::select! {
         r = r0.run() => panic!("runtime 0 stopped: {r:?}"),

@@ -8,7 +8,7 @@ use mesh_link::{
 use mesh_proto::{
     Addressed, Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId,
 };
-use mesh_wire::{AddrList, NodeId, Payload, Topic};
+use mesh_wire::{AddrList, NodeId, Pattern, Payload, Topic};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -50,7 +50,8 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// A payload delivered to this node (docs/adr/0005).
+/// A payload delivered to this node: sent to it, or published on a topic one of its
+/// patterns matches (docs/adr/0005, docs/adr/0012).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivery {
@@ -78,8 +79,13 @@ pub struct Status {
     /// Nodes discovery currently knows on some interface, or linked; empty without
     /// discovery.
     pub discovered: Vec<NodeId>,
-    /// Flood frames dropped because a link's writer queue was full, since start.
-    pub floods_dropped: u64,
+    /// The patterns this node subscribes to (docs/adr/0012).
+    pub subscriptions: usize,
+    /// Publishes of this node that no known node subscribed to, so that nothing was
+    /// sent, since start.
+    pub publishes_without_subscriber: u64,
+    /// Publish frames dropped because a link's writer queue was full, since start.
+    pub publishes_dropped: u64,
     /// Deliveries dropped because the application did not read them fast enough.
     pub deliveries_dropped: u64,
     /// Links closed at once because this node was at its neighbour limit, since start
@@ -122,6 +128,8 @@ pub enum HandleError {
     NoRoute(NodeId),
     /// The payload exceeds `mesh_wire::MAX_PAYLOAD_LEN`.
     PayloadTooLarge,
+    /// The node already holds `mesh_wire::MAX_SUBSCRIPTIONS` patterns.
+    TooManySubscriptions,
 }
 
 impl fmt::Display for HandleError {
@@ -130,6 +138,13 @@ impl fmt::Display for HandleError {
             HandleError::Stopped => f.write_str("mesh runtime has stopped"),
             HandleError::NoRoute(dst) => write!(f, "no route to {dst}"),
             HandleError::PayloadTooLarge => f.write_str("payload too large"),
+            HandleError::TooManySubscriptions => {
+                write!(
+                    f,
+                    "a node holds at most {} patterns",
+                    mesh_wire::MAX_SUBSCRIPTIONS
+                )
+            }
         }
     }
 }
@@ -161,12 +176,21 @@ enum Command {
         payload: Payload,
         reply: oneshot::Sender<()>,
     },
+    Subscribe {
+        pattern: Pattern,
+        reply: oneshot::Sender<Result<(), HandleError>>,
+    },
+    Unsubscribe {
+        pattern: Pattern,
+        reply: oneshot::Sender<()>,
+    },
     Status {
         reply: oneshot::Sender<Status>,
     },
 }
 
-/// Asks a running [`Runtime`] to send payloads or report status. Cheap to clone.
+/// Asks a running [`Runtime`] to send, publish, subscribe or report status. Cheap to
+/// clone.
 ///
 /// The runtime stops once every handle is dropped.
 #[derive(Debug, Clone)]
@@ -179,6 +203,8 @@ impl fmt::Debug for Command {
         match self {
             Command::Send { dst, .. } => write!(f, "Send({dst})"),
             Command::Publish { topic, .. } => write!(f, "Publish({topic})"),
+            Command::Subscribe { pattern, .. } => write!(f, "Subscribe({pattern})"),
+            Command::Unsubscribe { pattern, .. } => write!(f, "Unsubscribe({pattern})"),
             Command::Status { .. } => f.write_str("Status"),
         }
     }
@@ -205,9 +231,11 @@ impl MeshHandle {
         answer.await.map_err(|_| HandleError::Stopped)?
     }
 
-    /// Publishes `payload` on `topic` to every node that has a path from this one
-    /// (docs/adr/0005). It is not delivered to this node. Succeeds even when no node
-    /// is reachable: publishing reports nothing about who received it.
+    /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
+    /// from this one, and whose subscription the nodes on that path have learned
+    /// (docs/adr/0012). It is not delivered to this node. Succeeds even when nobody
+    /// subscribes, and then sends nothing: publishing reports nothing about who
+    /// received it, and [`Status::publishes_without_subscriber`] counts those.
     ///
     /// # Errors
     ///
@@ -221,6 +249,39 @@ impl MeshHandle {
                 payload,
                 reply,
             })
+            .await
+            .map_err(|_| HandleError::Stopped)?;
+        answer.await.map_err(|_| HandleError::Stopped)
+    }
+
+    /// Subscribes this node to `pattern`: publishes on topics it matches are
+    /// delivered here once this node's LSA has reached the nodes on the way, up to
+    /// one LSA hold-down after this call. The held patterns are a set: subscribing
+    /// twice holds one, and whoever shares a handle counts its own users.
+    ///
+    /// # Errors
+    ///
+    /// [`HandleError::TooManySubscriptions`] if `pattern` is new and the node already
+    /// holds `mesh_wire::MAX_SUBSCRIPTIONS` patterns, or [`HandleError::Stopped`].
+    pub async fn subscribe(&self, pattern: Pattern) -> Result<(), HandleError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Subscribe { pattern, reply })
+            .await
+            .map_err(|_| HandleError::Stopped)?;
+        answer.await.map_err(|_| HandleError::Stopped)?
+    }
+
+    /// Stops holding `pattern`, if held. Publishes it alone matched stop being
+    /// delivered at once, and stop being sent here once the LSA has spread.
+    ///
+    /// # Errors
+    ///
+    /// [`HandleError::Stopped`] if the runtime has stopped.
+    pub async fn unsubscribe(&self, pattern: Pattern) -> Result<(), HandleError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Unsubscribe { pattern, reply })
             .await
             .map_err(|_| HandleError::Stopped)?;
         answer.await.map_err(|_| HandleError::Stopped)
@@ -327,7 +388,8 @@ pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     deliveries: mpsc::Sender<Delivery>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
-    floods_dropped: u64,
+    publishes_dropped: u64,
+    publishes_without_subscriber: u64,
     deliveries_dropped: u64,
     links_refused: u64,
     notices_dropped: u64,
@@ -399,7 +461,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             deliveries,
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
-            floods_dropped: 0,
+            publishes_dropped: 0,
+            publishes_without_subscriber: 0,
             deliveries_dropped: 0,
             links_refused: 0,
             notices_dropped: 0,
@@ -471,7 +534,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                 }
                 command = self.commands.recv() => match command {
                     None => return Ok(()),
-                    Some(command) => self.on_command(command),
+                    Some(command) => self.on_command(clock.now(), command),
                 },
                 event = inbox.recv() => {
                     let Some(event) = event else { return Ok(()) };
@@ -555,7 +618,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         }
     }
 
-    fn on_command(&mut self, command: Command) {
+    fn on_command(&mut self, now: mesh_proto::Time, command: Command) {
         match command {
             Command::Send {
                 dst,
@@ -573,7 +636,20 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                 payload,
                 reply,
             } => {
-                self.node.publish(topic, payload);
+                if self.node.publish(topic, payload).is_none() {
+                    self.publishes_without_subscriber += 1;
+                }
+                reply.send(()).ok();
+            }
+            Command::Subscribe { pattern, reply } => {
+                let result = self
+                    .node
+                    .subscribe(now, pattern)
+                    .map_err(|_| HandleError::TooManySubscriptions);
+                drop(reply.send(result));
+            }
+            Command::Unsubscribe { pattern, reply } => {
+                self.node.unsubscribe(now, &pattern);
                 reply.send(()).ok();
             }
             Command::Status { reply } => {
@@ -594,7 +670,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     reachable,
                     known,
                     discovered,
-                    floods_dropped: self.floods_dropped,
+                    subscriptions: self.node.subscriptions().count(),
+                    publishes_without_subscriber: self.publishes_without_subscriber,
+                    publishes_dropped: self.publishes_dropped,
                     deliveries_dropped: self.deliveries_dropped,
                     links_refused: self.links_refused,
                     notices_dropped: self.notices_dropped,
@@ -695,7 +773,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                         && attached.out.try_send(bytes).is_err()
                     {
                         if droppable {
-                            self.floods_dropped += 1;
+                            self.publishes_dropped += 1;
                         } else {
                             stuck.push(link);
                         }

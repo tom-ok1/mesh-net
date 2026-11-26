@@ -17,9 +17,13 @@
 //!
 //! A seed file holds 64 hex characters (32 random bytes), for example from
 //! `head -c 32 /dev/urandom | xxd -p -c 64`. While running, meshd reads commands from
-//! stdin (`send <node-id> <text>`, `publish <topic> <text>`, `status`) and writes events
-//! to stdout (`deliver <src> <text>`, `deliver <src> topic=<topic> <text>`, `status ...`,
-//! `error ...`). A publish reaches every node with a path from this one (docs/adr/0005).
+//! stdin (`send <node-id> <text>`, `publish <topic> <text>`, `subscribe <pattern>`,
+//! `unsubscribe <pattern>`, `status`) and writes events to stdout (`deliver <src> <text>`,
+//! `deliver <src> topic=<topic> <text>`, `status ...`, `error ...`). A topic is 1 to 64
+//! bytes; a pattern ending in `**` is a prefix (`drone**`), any other is exact. A publish
+//! reaches the nodes that subscribe to its topic, along the delivery tree
+//! (docs/adr/0012); one nobody subscribes to is sent nowhere and counted in `status` as
+//! `unheard`.
 
 use std::io::Write;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -27,7 +31,7 @@ use std::path::Path;
 
 use mesh_node::{
     Addressed, DEFAULT_BEACON_PORT, Deliveries, Delivery, Discovery, InterfaceSelection,
-    MeshHandle, NodeConfig, NodeId, Notices, Status, Topic, node_id,
+    MeshHandle, NodeConfig, NodeId, Notices, Pattern, Status, Topic, node_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -176,8 +180,18 @@ async fn command(handle: &MeshHandle, line: &str) -> Result<String, Error> {
             handle.publish(topic, text.as_bytes().to_vec()).await?;
             Ok(reply)
         }
+        (Some("subscribe"), Some(pattern), None) => {
+            let pattern: Pattern = pattern.parse()?;
+            handle.subscribe(pattern.clone()).await?;
+            Ok(format!("subscribed {pattern}"))
+        }
+        (Some("unsubscribe"), Some(pattern), None) => {
+            let pattern: Pattern = pattern.parse()?;
+            handle.unsubscribe(pattern.clone()).await?;
+            Ok(format!("unsubscribed {pattern}"))
+        }
         (Some("status"), None, None) => Ok(describe(&handle.status().await?)),
-        _ => Err("commands: send <node-id> <text> | publish <topic> <text> | status".into()),
+        _ => Err("commands: send <node-id> <text> | publish <topic> <text> | subscribe <pattern> | unsubscribe <pattern> | status".into()),
     }
 }
 
@@ -189,14 +203,16 @@ fn describe(status: &Status) -> String {
             .join(",")
     };
     format!(
-        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}] refused={} floods_dropped={} deliveries_dropped={}",
+        "status {} adjacent=[{}] reachable=[{}] known={} discovered=[{}] refused={} subscriptions={} unheard={} publishes_dropped={} deliveries_dropped={}",
         short(status.node_id),
         list(&status.adjacent),
         list(&status.reachable),
         status.known.len(),
         list(&status.discovered),
         status.links_refused,
-        status.floods_dropped,
+        status.subscriptions,
+        status.publishes_without_subscriber,
+        status.publishes_dropped,
         status.deliveries_dropped
     )
 }
