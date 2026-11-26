@@ -532,6 +532,77 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it() {
+    let Mesh {
+        runtimes,
+        handles,
+        mut deliveries,
+        ids,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
+    let three = Topic::new(b"three".to_vec()).unwrap();
+    let four = Topic::new(b"four".to_vec()).unwrap();
+    let driver = async {
+        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[1])).await);
+        handles[1]
+            .subscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        handles[1]
+            .subscribe(pattern("fo**").unwrap())
+            .await
+            .unwrap();
+        advance(&handles[0], 1_000).await;
+        handles[0]
+            .publish(three.clone(), b"unsubscribed".to_vec())
+            .await
+            .unwrap();
+        handles[0]
+            .publish(four.clone(), b"still held".to_vec())
+            .await
+            .unwrap();
+        handles[0].send(ids[1], b"sent".to_vec()).await.unwrap();
+        advance(&handles[0], 200).await;
+        handles[1]
+            .unsubscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        let first = deliveries[1].next().await.unwrap();
+        assert_eq!(
+            (first.to, first.payload),
+            (Addressed::Topic(four), b"still held".to_vec()),
+            "a publish queued before the unsubscribe was yielded after it"
+        );
+        let second = deliveries[1].next().await.unwrap();
+        assert_eq!(
+            (second.to, second.payload),
+            (Addressed::Node, b"sent".to_vec())
+        );
+        handles[1]
+            .subscribe(pattern("thr**").unwrap())
+            .await
+            .unwrap();
+        advance(&handles[0], 1_000).await;
+        handles[0]
+            .publish(three.clone(), b"again".to_vec())
+            .await
+            .unwrap();
+        let third = deliveries[1].next().await.unwrap();
+        assert_eq!(
+            (third.to, third.payload),
+            (Addressed::Topic(three), b"again".to_vec())
+        );
+    };
+    tokio::select! {
+        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
+        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
+        () = driver => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_65th_pattern_is_refused() {
     let Mesh {
         runtimes, handles, ..

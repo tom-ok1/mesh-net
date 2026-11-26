@@ -9,7 +9,7 @@ use mesh_proto::{
     Addressed, Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId,
 };
 use mesh_wire::{AddrList, NodeId, Pattern, Payload, Topic};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 use crate::sys::{Clock, Supervisor};
@@ -273,7 +273,8 @@ impl MeshHandle {
     }
 
     /// Stops holding `pattern`, if held. Publishes it alone matched stop being
-    /// delivered at once, and stop being sent here once the LSA has spread.
+    /// delivered at once, those already waiting in [`Deliveries`] included, and stop
+    /// being sent here once the LSA has spread.
     ///
     /// # Errors
     ///
@@ -306,12 +307,30 @@ impl MeshHandle {
 #[derive(Debug)]
 pub struct Deliveries {
     inner: mpsc::Receiver<Delivery>,
+    held: watch::Receiver<Vec<Pattern>>,
 }
 
 impl Deliveries {
     /// Waits for the next delivery; `None` once the runtime has stopped.
+    ///
+    /// A publish is yielded only if a pattern this node holds when it is read matches
+    /// its topic, so one that arrived before [`MeshHandle::unsubscribe`] returned is
+    /// skipped when no pattern still held matches it (docs/adr/0012). Sends are always
+    /// yielded.
     pub async fn next(&mut self) -> Option<Delivery> {
-        self.inner.recv().await
+        loop {
+            let delivery = self.inner.recv().await?;
+            if self.wanted(&delivery.to) {
+                return Some(delivery);
+            }
+        }
+    }
+
+    fn wanted(&self, to: &Addressed) -> bool {
+        match to {
+            Addressed::Topic(topic) => self.held.borrow().iter().any(|p| p.matches(topic)),
+            _ => true,
+        }
     }
 }
 
@@ -386,6 +405,7 @@ pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     config: RuntimeConfig,
     commands: mpsc::Receiver<Command>,
     deliveries: mpsc::Sender<Delivery>,
+    held: watch::Sender<Vec<Pattern>>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
     publishes_dropped: u64,
@@ -450,6 +470,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         let (commands_tx, commands) = mpsc::channel(COMMAND_QUEUE);
         let (deliveries, deliveries_rx) = mpsc::channel(DELIVERY_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
+        let (held, held_rx) = watch::channel(node.subscriptions().cloned().collect());
         let static_backoff = vec![config.redial_after_ms; dial.len()];
         let runtime = Self {
             node,
@@ -459,6 +480,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             config,
             commands,
             deliveries,
+            held,
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
             publishes_dropped: 0,
@@ -476,8 +498,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             },
             Deliveries {
                 inner: deliveries_rx,
+                held: held_rx,
             },
         )
+    }
+
+    fn share_held(&self) {
+        self.held
+            .send_replace(self.node.subscriptions().cloned().collect());
     }
 
     /// The runtime's [`Notices`]; `Some` only on the first call. Notices are counted as
@@ -646,10 +674,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     .node
                     .subscribe(now, pattern)
                     .map_err(|_| HandleError::TooManySubscriptions);
+                self.share_held();
                 drop(reply.send(result));
             }
             Command::Unsubscribe { pattern, reply } => {
                 self.node.unsubscribe(now, &pattern);
+                self.share_held();
                 reply.send(()).ok();
             }
             Command::Status { reply } => {
