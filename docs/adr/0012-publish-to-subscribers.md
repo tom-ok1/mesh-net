@@ -150,7 +150,8 @@ however many subscribers lie behind it.
                    signature:[u8;64] payload:bytes (rest of frame)
 
 - The frame version becomes 2. A version 1 frame is rejected, Hello included, so
-  old and new nodes form no adjacency.
+  old and new nodes form no adjacency. Announcements (ADR 0004) share the frame
+  version, so they become version 2 as well and an old node is not even dialled.
 - Publish takes kind 5 from Flood, which no longer exists.
 - LSA signing bytes: the tag `mesh-lsa-v2`, then origin, seq, count, neighbours,
   subs and patterns as encoded. Publish signing bytes: the tag `mesh-publish-v1`,
@@ -176,8 +177,10 @@ however many subscribers lie behind it.
 - `MeshHandle` gains `subscribe(pattern)` and `unsubscribe(pattern)`. The held set
   is a set: subscribing twice holds one pattern, and whoever shares a handle counts
   its own users.
-- `Deliveries` yields a publish only while a held pattern matches its topic.
-  `Addressed::Topic` carries the topic bytes.
+- `Deliveries` yields a publish only while a held pattern matches its topic. It
+  matches when the application reads, against the set held then, so a publish
+  already queued when `unsubscribe` returns is skipped. `Addressed::Topic` carries
+  the topic bytes.
 - `send` is unchanged.
 - `Status` gains the number of patterns held and the number of publishes that had
   no subscriber.
@@ -189,14 +192,20 @@ however many subscribers lie behind it.
 - The entity envelope loses its id field. A receiver takes the id from the
   delivery's topic, as it takes the owner from the delivery's origin, so no
   envelope can name another id than the one it was routed by. A delivery whose
-  topic is not UTF-8 is dropped and counted.
+  topic is not UTF-8 is dropped and counted, and so is a delivery for an id no open
+  watch covers (`unwatched`).
+- The messaging format version stays 1. The mesh frame version already keeps old
+  and new nodes apart, and an old entity, which names its id, is rejected by the
+  new decoder.
 - Reading is subscribing. A watch takes a pattern over entity ids and holds a mesh
   subscription for as long as it is open; the engine counts the watches per
   pattern and tells the mesh when the first opens and the last closes. Reading
   without a watch returns the records this node holds: the ones it publishes and
   the ones its open watches cover.
 - When the last watch that covers a record closes, the record is forgotten at
-  once, unless this node publishes it.
+  once, unless this node publishes it. In messaging-node a dropped watch is closed
+  before any later call of the same caller is served, and a watch whose call was
+  cancelled before its reply is closed as if it had been dropped.
 - Creating a task needs a record of the assignee (ADR 0011), so the author must
   watch the assignee's id; without one the creation fails with `UnknownAssignee`.
   The owner needs no subscription: it holds what it publishes.
@@ -274,7 +283,9 @@ however many subscribers lie behind it.
     and one that unsubscribes stops receiving and its branch stops carrying;
   - a subscriber that restarts receives again after it subscribes again, and the
     copy of its old LSA does not keep its old subscriptions alive;
-  - after a partition heals, publishes reach the subscribers on the far side;
+  - after a partition heals, publishes reach the subscribers on the far side; on
+    100 nodes the heal adds a static link across the cut, because each side fills
+    its 10 neighbour slots while cut (ADR 0007);
   - a publish with a forged signature is neither delivered nor forwarded.
 - mesh-wire: golden vectors for the LSA and Publish; decoding rejects each
   malformation listed under Wire format; a version 1 frame is rejected.
@@ -287,7 +298,9 @@ however many subscribers lie behind it.
   with every reader watching.
 - A command transcript: three meshd in a line; the far node subscribes with
   `drone**`; a publish of `drone-a` is delivered there and not at the middle node,
-  and a publish of `car-a` leaves the origin on no link.
+  and a publish of `car-a` leaves the origin on no link. Outstanding: it has not
+  been produced, because meshd binds `[::]` and the container this was built in
+  has no IPv6. `scripts/publish-demo.sh` produces it.
 
 ## Consequences
 
@@ -386,12 +399,14 @@ however many subscribers lie behind it.
   tree at every node; transmissions equal the tree's links: 0, the hop distance,
   `nodes - 1`; the patterns; subscribing, unsubscribing, a restarted subscriber; a
   forged publish), `after_a_partition_heals_publishes_reach_the_far_side_on_line_and_ring`
-  and the partition in the 100-node tests, `publishes_of_a_restarted_origin_reach_its_subscribers`.
+  and the partition in the 100-node tests, healed with a static link across the
+  cut, `publishes_of_a_restarted_origin_reach_its_subscribers`.
 - mesh-runtime `tests/memory.rs` and mesh-node `tests/custom_link.rs`:
   `a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe`;
   mesh-runtime `the_65th_pattern_is_refused`,
-  `full_writer_queue_drops_publishes_and_keeps_the_link`; mesh-node `tests/embed.rs`
-  over QUIC.
+  `full_writer_queue_drops_publishes_and_keeps_the_link`,
+  `a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it`; mesh-node
+  `tests/embed.rs` over QUIC.
 - Messaging: messaging-proto `tests/engine.rs`
   (`an_entity_is_published_on_its_id_and_its_envelope_names_no_id`,
   `watches_are_counted_per_pattern_and_drive_the_mesh_subscriptions`,
@@ -406,9 +421,11 @@ however many subscribers lie behind it.
   `a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_0` to `_3`, and the
   ADR 0011 scenarios with every reader watching); messaging-node
   `tests/three_nodes.rs` (`a_task_through_a_relay_is_followed_to_done`, which also
-  drops the watch and gets `UnknownAssignee`).
-- The transcript: `scripts/publish-demo.sh` (three meshd in a line, the far node
-  subscribes with `drone**`).
+  drops the watch and gets `UnknownAssignee` on the next call,
+  `a_dropped_watch_is_closed_before_the_next_call_of_its_caller`,
+  `a_watch_call_cancelled_before_its_reply_leaves_nothing_watched`).
+- The transcript: outstanding. `scripts/publish-demo.sh` produces it (three meshd
+  in a line, the far node subscribes with `drone**`) on a host with IPv6.
 - Sans-IO (R-011, R-016) and the layers (R-017) are unchanged. The mesh matches a
   topic, which is a header the publisher fills in, and still reads no payload;
   as in ADR 0010 that part of rule 3 stays with review.
