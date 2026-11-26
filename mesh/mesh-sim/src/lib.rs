@@ -20,10 +20,14 @@
 //! assert_eq!(sim.delivered(2), &[(sim.id(0).unwrap(), b"hi".to_vec())]);
 //!
 //! let topic = Topic::new(b"four".to_vec())?;
-//! sim.publish(1, topic.clone(), b"all")?;
+//! assert_eq!(sim.publish(1, topic.clone(), b"nobody")?, None);
+//! sim.subscribe(0, "f**".parse()?)?;
+//! sim.run_for(2_000)?;
+//! let seq = sim.publish(1, topic.clone(), b"to 0")?.unwrap();
 //! sim.run_for(1_000)?;
-//! assert_eq!(sim.flooded(0), &[(sim.id(1).unwrap(), topic, b"all".to_vec())]);
-//! assert!(sim.flooded(1).is_empty());
+//! assert_eq!(sim.published(0), &[(sim.id(1).unwrap(), topic, b"to 0".to_vec())]);
+//! assert!(sim.published(2).is_empty());
+//! assert_eq!(sim.transmissions_of(1, seq), &[(1, 0)]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -56,9 +60,11 @@ use std::fmt;
 
 pub use mesh_identity::NodeKey;
 use mesh_identity::TrustedKeys;
-pub use mesh_proto::{Addressed, Config, DiscoveryConfig, LinkId, SendError, Time};
+pub use mesh_proto::{
+    Addressed, Config, DiscoveryConfig, LinkId, SendError, Time, TooManySubscriptions,
+};
 use mesh_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
-use mesh_wire::{AddrList, Frame, NodeId, Payload, Topic};
+use mesh_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
 use crate::rng::SplitMix64;
 
@@ -196,9 +202,10 @@ pub struct Sim {
     alive: Vec<bool>,
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
-    flooded: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
+    published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
     publishes: u64,
-    flood_transmissions: u64,
+    publish_transmissions: u64,
+    transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
     rng: SplitMix64,
@@ -260,9 +267,10 @@ impl Sim {
             alive: vec![true; n],
             next_event: 0,
             delivered: vec![Vec::new(); n],
-            flooded: vec![Vec::new(); n],
+            published: vec![Vec::new(); n],
             publishes: 0,
-            flood_transmissions: 0,
+            publish_transmissions: 0,
+            transmissions: BTreeMap::new(),
             timers,
             timer_of,
             rng,
@@ -667,15 +675,38 @@ impl Sim {
     /// Payloads published by other nodes and delivered to node `i` so far, with their
     /// verified origin and topic.
     #[must_use]
-    pub fn flooded(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
-        self.flooded.get(i).map_or(&[], Vec::as_slice)
+    pub fn published(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
+        self.published.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// How many Flood frames have been put on links so far, by publishers and relays.
-    /// Counted apart from the storm budget of [`Sim::run_for`].
+    /// How many Publish frames have been put on links so far, by publishers and
+    /// relays. Counted apart from the storm budget of [`Sim::run_for`].
     #[must_use]
-    pub fn flood_transmissions(&self) -> u64 {
-        self.flood_transmissions
+    pub fn publish_transmissions(&self) -> u64 {
+        self.publish_transmissions
+    }
+
+    /// Every transmission of the publish node `origin` made with `seq`, as
+    /// `(sender, receiver)` in the order they were put on a link. A frame put on a
+    /// link that carries nothing is not counted.
+    #[must_use]
+    pub fn transmissions_of(&self, origin: usize, seq: u64) -> &[(usize, usize)] {
+        self.id(origin)
+            .and_then(|id| self.transmissions.get(&(id, seq)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The links of the delivery tree of a publish from `origin` on `topic`, as node
+    /// `at` computes it from its LSDB, as `(parent, child)` by child (docs/adr/0012).
+    #[must_use]
+    pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
+        let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
+            return Vec::new();
+        };
+        node.delivery_tree(origin, topic)
+            .links()
+            .filter_map(|(p, c)| Some((*self.index_of.get(&p)?, *self.index_of.get(&c)?)))
+            .collect()
     }
 
     /// Links that are up and carry frames (not silenced, unicast open, and on a medium
@@ -837,8 +868,8 @@ impl Sim {
     }
 
     /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
-    /// clock: a value below the previous run's models a clock set back, whose floods
-    /// receivers ignore until they forget the old ones (docs/adr/0005).
+    /// clock: a value below the previous run's models a clock set back, whose
+    /// publishes receivers ignore until they forget the old ones (docs/adr/0005).
     ///
     /// # Errors
     ///
@@ -906,7 +937,9 @@ impl Sim {
         Ok(())
     }
 
-    /// Asks node `from` to publish `payload` on `topic` to every node.
+    /// Asks node `from` to publish `payload` on `topic` to the nodes that subscribe
+    /// to it. Returns the seq the publish took, or `None` if node `from` knows no
+    /// subscriber and sent nothing.
     ///
     /// # Errors
     ///
@@ -916,16 +949,45 @@ impl Sim {
         from: usize,
         topic: Topic,
         payload: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
         let node = self
             .nodes
             .get_mut(from)
             .ok_or_else(|| Violation(format!("no node {from}")))?;
-        node.publish(topic, payload);
+        let seq = node.publish(topic, payload);
         self.publishes += 1;
         self.drain(from);
+        Ok(seq)
+    }
+
+    /// Node `i` subscribes to `pattern`; its LSA carries it after the hold-down.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`TooManySubscriptions`], or a [`Violation`] for a bad index.
+    pub fn subscribe(
+        &mut self,
+        i: usize,
+        pattern: Pattern,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        let node = self
+            .nodes
+            .get_mut(i)
+            .ok_or_else(|| Violation(format!("no node {i}")))?;
+        node.subscribe(now, pattern)?;
+        self.drain(i);
         Ok(())
+    }
+
+    /// Node `i` stops holding `pattern`.
+    pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.unsubscribe(now, pattern);
+        }
+        self.drain(i);
     }
 
     /// Advances simulated time by `ms`, processing every frame arrival and timer on the way.
@@ -933,8 +995,8 @@ impl Sim {
     /// # Errors
     ///
     /// Returns a [`Violation`] if the nodes keep generating work without time advancing.
-    /// Flood frame arrivals do not count towards that budget; instead, more flood
-    /// transmissions than two per link ever created per publish is a flooding storm.
+    /// Publish frame arrivals do not count towards that budget; instead, more publish
+    /// transmissions than two per link ever created per publish is a storm.
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
         self.advance(target, ms)?;
@@ -948,7 +1010,7 @@ impl Sim {
     /// driver that runs one state machine per node above the mesh calls this with
     /// its earliest timer as `until`, so each delivery reaches it at the instant it
     /// arrives. Deliveries made during [`Sim::run_for`] are only logged in
-    /// [`Sim::delivered`] and [`Sim::flooded`], never returned here.
+    /// [`Sim::delivered`] and [`Sim::published`], never returned here.
     ///
     /// # Errors
     ///
@@ -993,14 +1055,14 @@ impl Sim {
             .saturating_mul(EVENTS_PER_NODE_MS);
         let mut events = 0u64;
         loop {
-            let flood_bound = self
+            let publish_bound = self
                 .publishes
                 .saturating_mul(2)
                 .saturating_mul(self.next_link);
-            if self.flood_transmissions > flood_bound {
+            if self.publish_transmissions > publish_bound {
                 return Err(Violation(format!(
-                    "{} flood transmissions for {} publishes over {} links by {:?}: flooding storm",
-                    self.flood_transmissions, self.publishes, self.next_link, self.now
+                    "{} publish transmissions for {} publishes over {} links by {:?}: storm",
+                    self.publish_transmissions, self.publishes, self.next_link, self.now
                 )));
             }
             let next_frame = self.in_flight.keys().next().copied();
@@ -1030,13 +1092,13 @@ impl Sim {
             } else {
                 at_instant = 0;
             }
-            let flood_arrival = next_arrival == Some(next)
+            let publish_arrival = next_arrival == Some(next)
                 && !datagram_first
                 && self
                     .in_flight
                     .first_key_value()
                     .is_some_and(|(_, f)| f.droppable);
-            if !flood_arrival {
+            if !publish_arrival {
                 events += 1;
                 if events > budget {
                     return Err(Violation(format!(
@@ -1288,7 +1350,7 @@ impl Sim {
                 } => {
                     let payload = payload.into_bytes();
                     self.collect(i, src, Addressed::Topic(topic.clone()), &payload);
-                    if let Some(log) = self.flooded.get_mut(i) {
+                    if let Some(log) = self.published.get_mut(i) {
                         log.push((src, topic, payload));
                     }
                 }
@@ -1537,12 +1599,18 @@ impl Sim {
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
-        if droppable {
-            self.flood_transmissions += 1;
-        }
         let Some(to) = l.other(from) else {
             return;
         };
+        if droppable {
+            self.publish_transmissions += 1;
+            if let Ok(Frame::Publish(publish)) = Frame::decode(&bytes) {
+                self.transmissions
+                    .entry((publish.body.origin, publish.body.seq))
+                    .or_default()
+                    .push((from, to));
+            }
+        }
         let earliest = self.now.plus_millis(l.latency_ms);
         let last = if to == l.a {
             &mut l.last_arrival_at_a
