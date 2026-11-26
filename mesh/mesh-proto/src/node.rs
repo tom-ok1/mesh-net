@@ -3,14 +3,16 @@ use std::fmt;
 
 use mesh_identity::{NodeKey, TrustedKeys, VerifiedLsa};
 use mesh_wire::{
-    Data, Frame, Hello, Lsa, LsaBody, NeighborList, NodeId, Payload, Publish, Subscriptions, Topic,
+    Data, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload,
+    Publish, Subscriptions, Topic,
 };
 
 use crate::config::{Config, ConfigError};
-use crate::flood::SeenWindow;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
+use crate::tree::DeliveryTree;
+use crate::window::SeenWindow;
 
 /// How a delivered payload was addressed.
 ///
@@ -26,7 +28,7 @@ use crate::time::Time;
 pub enum Addressed {
     /// Sent to this node with [`Node::send`].
     Node,
-    /// Published to every node with [`Node::publish`] on this topic.
+    /// Published with [`Node::publish`] on this topic, to which this node subscribes.
     Topic(Topic),
 }
 
@@ -64,7 +66,7 @@ pub enum Output {
         /// One encoded frame.
         bytes: Vec<u8>,
         /// The caller may drop this frame instead of ending the link when the link
-        /// cannot take it (a Flood). Other frames must be sent or the link ended.
+        /// cannot take it (a Publish). Other frames must be sent or the link ended.
         droppable: bool,
     },
     /// Close `link`: nothing was heard on it for the dead interval. The node has
@@ -73,7 +75,8 @@ pub enum Output {
         /// The link to close.
         link: LinkId,
     },
-    /// A payload for this node arrived: sent to it, or published to every node.
+    /// A payload for this node arrived: sent to it, or published on a topic it
+    /// subscribes to.
     Deliver {
         /// The node that originated it. Verified for a publish; not authenticated for
         /// a send (ADR 0003).
@@ -107,6 +110,24 @@ impl fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// [`Node::subscribe`] would hold more than [`MAX_SUBSCRIPTIONS`] patterns.
+///
+/// ```
+/// use mesh_proto::TooManySubscriptions;
+///
+/// assert!(TooManySubscriptions.to_string().contains("64"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManySubscriptions;
+
+impl fmt::Display for TooManySubscriptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a node holds at most {MAX_SUBSCRIPTIONS} patterns")
+    }
+}
+
+impl std::error::Error for TooManySubscriptions {}
+
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     peer: NodeId,
@@ -137,7 +158,8 @@ pub struct Node {
     next_refresh: Time,
     last_originated: Time,
     origination_pending: bool,
-    flood_seq: u64,
+    publish_seq: u64,
+    held: BTreeSet<Pattern>,
     seen: BTreeMap<NodeId, SeenWindow>,
     outputs: VecDeque<Output>,
 }
@@ -172,7 +194,8 @@ impl Node {
             next_refresh: now,
             last_originated: now,
             origination_pending: false,
-            flood_seq: started_ms.saturating_mul(1000),
+            publish_seq: started_ms.saturating_mul(1000),
+            held: BTreeSet::new(),
             seen: BTreeMap::new(),
             outputs: VecDeque::new(),
         };
@@ -257,16 +280,62 @@ impl Node {
         Ok(())
     }
 
-    /// Publishes `payload` on `topic` to every node with a path from this one, signed
-    /// by this node. It is never delivered here, and nothing reports who received it:
-    /// a node with no neighbours publishes to nobody.
-    pub fn publish(&mut self, topic: Topic, payload: Payload) {
-        self.flood_seq = self.flood_seq.saturating_add(1);
+    /// Publishes `payload` on `topic` to the subscribers of the topic that this node
+    /// knows, signed by this node, along the [`DeliveryTree`] from this node
+    /// (docs/adr/0012). It is never delivered here.
+    ///
+    /// Returns the seq of the publish, or `None` if no known node with a path from
+    /// this one subscribes to `topic`: then nothing is signed or sent.
+    pub fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
+        let me = self.node_id();
+        let tree = self.delivery_tree(me, &topic);
+        if tree.is_empty() {
+            return None;
+        }
+        self.publish_seq = self.publish_seq.saturating_add(1);
         let publish = self
             .key
-            .sign_publish(self.flood_seq, topic, payload, self.config.default_ttl)
+            .sign_publish(self.publish_seq, topic, payload, self.config.default_ttl)
             .into_publish();
-        self.forward_publish(&publish, None);
+        self.forward_publish(&tree, &publish, None);
+        Some(self.publish_seq)
+    }
+
+    /// Holds `pattern`, so that publishes on topics it matches are delivered here,
+    /// and advertises the held set in this node's LSA within one hold-down. Holding
+    /// a pattern already held changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`TooManySubscriptions`] if `pattern` is new and [`MAX_SUBSCRIPTIONS`] are
+    /// held already. The limit counts the patterns held, not the ones advertised.
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+        if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
+            return Err(TooManySubscriptions);
+        }
+        self.held.insert(pattern);
+        self.after_subscription_change(now);
+        Ok(())
+    }
+
+    /// Stops holding `pattern`, if held, and advertises the held set in this node's
+    /// LSA within one hold-down.
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+        if self.held.remove(pattern) {
+            self.after_subscription_change(now);
+        }
+    }
+
+    /// The patterns this node holds, in ascending order.
+    pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
+        self.held.iter()
+    }
+
+    /// The delivery tree of a publish from `origin` on `topic`, as this node computes
+    /// it from its LSDB.
+    #[must_use]
+    pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
+        DeliveryTree::compute(origin, topic, self.lsdb())
     }
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
@@ -445,31 +514,43 @@ impl Node {
             .or_insert_with(|| SeenWindow::new(now))
             .accept(seq, now);
         let publish = verified.into_publish();
-        self.outputs.push_back(Output::Deliver {
-            src: origin,
-            to: Addressed::Topic(publish.body.topic.clone()),
-            payload: publish.body.payload.clone(),
-        });
+        if self.held.iter().any(|p| p.matches(&publish.body.topic)) {
+            self.outputs.push_back(Output::Deliver {
+                src: origin,
+                to: Addressed::Topic(publish.body.topic.clone()),
+                payload: publish.body.payload.clone(),
+            });
+        }
         if publish.ttl > 1 {
             let arrived_from = self.links.get(&from).map(|link| link.peer);
+            let tree = self.delivery_tree(origin, &publish.body.topic);
             let onward = Publish {
                 ttl: publish.ttl - 1,
                 ..publish
             };
-            self.forward_publish(&onward, arrived_from);
+            self.forward_publish(&tree, &onward, arrived_from);
         }
     }
 
-    fn forward_publish(&mut self, publish: &Publish, except: Option<NodeId>) {
-        let mut targets: BTreeMap<NodeId, LinkId> = BTreeMap::new();
+    /// Sends `publish` once to each of this node's children in `tree` except
+    /// `except`, on the lowest link with an up adjacency to it. A child without one
+    /// is skipped.
+    fn forward_publish(&mut self, tree: &DeliveryTree, publish: &Publish, except: Option<NodeId>) {
+        let mut lowest: BTreeMap<NodeId, LinkId> = BTreeMap::new();
         for (id, link) in self.links.iter().filter(|(_, link)| link.two_way) {
-            targets.entry(link.peer).or_insert(*id);
+            lowest.entry(link.peer).or_insert(*id);
         }
-        if let Some(peer) = except {
-            targets.remove(&peer);
+        let me = self.node_id();
+        let targets: Vec<LinkId> = tree
+            .children(&me)
+            .filter(|child| Some(*child) != except)
+            .filter_map(|child| lowest.get(&child).copied())
+            .collect();
+        if targets.is_empty() {
+            return;
         }
         let bytes = Frame::Publish(publish.clone()).encode();
-        for link in targets.into_values() {
+        for link in targets {
             self.outputs.push_back(Output::Transmit {
                 link,
                 bytes: bytes.clone(),
@@ -519,6 +600,27 @@ impl Node {
         }
     }
 
+    fn after_subscription_change(&mut self, now: Time) {
+        let advertised = self.advertised();
+        let me = self.node_id();
+        let current = self
+            .lsdb
+            .get(&me)
+            .map(|entry| &entry.lsa.body().subscriptions);
+        if current == Some(&advertised) {
+            return;
+        }
+        if now >= self.holddown_ends() {
+            self.originate(now);
+        } else {
+            self.origination_pending = true;
+        }
+    }
+
+    fn advertised(&self) -> Subscriptions {
+        Subscriptions::new(self.held.iter().cloned()).unwrap_or_default()
+    }
+
     fn two_way_links(&self) -> BTreeMap<LinkId, NodeId> {
         self.links
             .iter()
@@ -538,7 +640,7 @@ impl Node {
         let lsa = self.key.sign_lsa(
             seq,
             neighbors,
-            Subscriptions::default(),
+            self.advertised(),
             self.config.lsa_lifetime_ms,
         );
         let entry = Entry {

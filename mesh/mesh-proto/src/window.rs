@@ -3,13 +3,13 @@ use std::collections::BTreeSet;
 use crate::time::Time;
 
 /// How many seqs below an origin's highest accepted seq are still told apart
-/// (docs/adr/0005-flooding-and-application-contract.md).
-pub const FLOOD_WINDOW: u64 = 1024;
+/// (docs/adr/0005-flooding-and-application-contract.md, kept by docs/adr/0012).
+pub const PUBLISH_WINDOW: u64 = 1024;
 
 /// How long an origin with nothing accepted is remembered before it is forgotten.
-pub const FLOOD_ORIGIN_EXPIRY_MS: u64 = 60_000;
+pub const PUBLISH_ORIGIN_EXPIRY_MS: u64 = 60_000;
 
-/// The seqs accepted from one origin within [`FLOOD_WINDOW`] of the highest.
+/// The seqs accepted from one origin within [`PUBLISH_WINDOW`] of the highest.
 #[derive(Debug, Clone)]
 pub(crate) struct SeenWindow {
     seen: BTreeSet<u64>,
@@ -29,7 +29,7 @@ impl SeenWindow {
         match self.seen.last() {
             None => true,
             Some(&highest) => {
-                seq > highest || (highest - seq < FLOOD_WINDOW && !self.seen.contains(&seq))
+                seq > highest || (highest - seq < PUBLISH_WINDOW && !self.seen.contains(&seq))
             }
         }
     }
@@ -39,13 +39,13 @@ impl SeenWindow {
         self.seen.insert(seq);
         self.last_accepted = now;
         if let Some(&highest) = self.seen.last() {
-            let floor = highest.saturating_sub(FLOOD_WINDOW - 1);
+            let floor = highest.saturating_sub(PUBLISH_WINDOW - 1);
             self.seen = self.seen.split_off(&floor);
         }
     }
 
     /// When this origin is forgotten unless something is accepted before.
     pub(crate) fn expires_at(&self) -> Time {
-        self.last_accepted.plus_millis(FLOOD_ORIGIN_EXPIRY_MS)
+        self.last_accepted.plus_millis(PUBLISH_ORIGIN_EXPIRY_MS)
     }
 }

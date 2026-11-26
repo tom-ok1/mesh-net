@@ -7,10 +7,12 @@
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. It also
-//! floods signed payloads to every node (docs/adr/0005-flooding-and-application-contract.md).
+//! sends signed publishes to the nodes that subscribe to their topic, along a
+//! [`DeliveryTree`] every node computes from its LSDB
+//! (docs/adr/0012-publish-to-subscribers.md); subscriptions travel in the LSA.
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
-//! `receive`, `send`, `publish`, `handle_timeout`),
+//! `receive`, `send`, `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
 //! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
 //!
 //! ```
@@ -31,17 +33,20 @@
 
 mod config;
 mod discovery;
-mod flood;
+
 mod node;
 mod seq;
 mod spf;
 mod time;
+mod tree;
+mod window;
 
 pub use config::{Config, ConfigError};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
-pub use flood::{FLOOD_ORIGIN_EXPIRY_MS, FLOOD_WINDOW};
-pub use node::{Addressed, LinkId, Node, Output, SendError};
+pub use node::{Addressed, LinkId, Node, Output, SendError, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;
+pub use tree::DeliveryTree;
+pub use window::{PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW};
