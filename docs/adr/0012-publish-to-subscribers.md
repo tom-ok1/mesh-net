@@ -26,6 +26,8 @@ Decided with the human owner on 2026-11-25:
 - Delivery uses the LSDB, and subscriptions spread the way LSAs do.
 - Branches without a subscriber are pruned, and no node or link carries the same
   publish twice.
+- Every subscriber is reached over a shortest path; among those, links are shared
+  (2026-11-26).
 
 Three things in the code stand in the way:
 
@@ -80,21 +82,47 @@ hundred nodes the size does not matter.
 
 ### The delivery tree
 
-All nodes compute the same tree for an origin from the same LSDB.
+Every subscriber is reached over a shortest path, and among shortest paths the
+ones that share links are preferred. All nodes compute the same tree from the
+same LSDB, origin and topic.
 
 - **Graph.** The nodes of the LSDB, with an edge between two nodes whose LSAs list
-  each other. This is the graph routing uses.
-- **Tree of an origin.** Each node other than the origin has one parent: among its
-  neighbours one hop closer to the origin, the one with the lowest `NodeId`.
+  each other. This is the graph routing uses. A node's level is its distance in
+  hops from the origin.
 - **Subscribers of a topic.** The nodes, other than the origin, whose LSA carries a
   pattern that matches the topic.
-- **Pruned tree.** The union of the tree paths from the origin to each subscriber.
+- **Needed nodes.** At first the subscribers. Levels are handled from the farthest
+  to level 1. In each level every needed node gets one parent, and each parent
+  chosen becomes a needed node of the level above. A candidate is a neighbour one
+  level closer to the origin.
+  1. A needed node with a candidate that is itself a subscriber takes the one with
+     the lowest `NodeId`. That candidate receives the publish anyway, so the link
+     to it is the only cost.
+  2. Until every needed node of the level has a parent: the candidate adjacent to
+     the most needed nodes still without a parent, the lowest `NodeId` among
+     equals, becomes the parent of all of them.
+- **Delivery tree** of an origin and a topic: the origin, the needed nodes, and
+  the link from each needed node to its parent. At level 1 the parent is the
+  origin.
+
+With an origin S, neighbours A and B (A below B), C adjacent to both, D adjacent
+to B, and E adjacent to C:
+
+| Subscribers | Delivery tree | Transmissions |
+|-------------|---------------|---------------|
+| C, D | S→B, B→C, B→D | 3 |
+| A, C | S→A, A→C | 2 |
+| E | S→A, A→C, C→E | 3 |
+
+A fixed tree per origin, with each parent the lowest `NodeId` and the branches
+without a subscriber cut off, was the first draft. It sends the first row over
+S→A, A→C, S→B, B→D: four transmissions, with A relaying for nothing.
 
 ### Protocol (mesh-proto)
 
-- **Origination.** `publish(topic, payload)` computes the pruned tree of this node
+- **Origination.** `publish(topic, payload)` computes the delivery tree from this node
   for the topic. If it is empty, nothing is signed or sent. Otherwise the publish
-  takes the next seq, is signed, and is sent to this node's children in the pruned
+  takes the next seq, is signed, and is sent to this node's children in that
   tree.
 - **Acceptance.** As ADR 0005: the origin is trusted and is not this node, the seq
   is new in the origin's window, the signature verifies; only then is the seq
@@ -103,13 +131,13 @@ All nodes compute the same tree for an origin from the same LSDB.
 - **Delivery.** An accepted publish is delivered locally if one of this node's held
   patterns matches its topic. A publish is never delivered at its origin.
 - **Forwarding.** An accepted publish with ttl above 1 is sent with ttl - 1 to this
-  node's children in the pruned tree of its origin and topic, except the neighbour
+  node's children in the delivery tree of its origin and topic, except the neighbour
   it arrived from, on the lowest link to each. A child without an up adjacency is
   skipped.
 - Frames stay droppable at a full writer queue, nothing is retained, and the window
   and the origin expiry are unchanged (ADR 0005).
 
-One publish therefore crosses each link of the pruned tree once and no other link,
+One publish therefore crosses each link of its delivery tree once and no other link,
 however many subscribers lie behind it.
 
 ### Wire format
@@ -140,7 +168,7 @@ however many subscribers lie behind it.
 | | `publish(topic, payload)` |
 |---|---|
 | Reaches | every node that subscribes to the topic, has a path from the origin, and whose subscription the nodes on that path have learned; never the origin |
-| Path | the pruned tree of the origin |
+| Path | the delivery tree of the origin and topic; a shortest path to every subscriber |
 | Copies per receiving node | at most one |
 | Reliability, order, retention, source | as ADR 0005 |
 | Fails when | never; a publish nobody subscribes to is sent to nobody |
@@ -188,6 +216,16 @@ however many subscribers lie behind it.
 - **A gossip overlay per topic.** It is built for networks whose members choose
   their peers and know no topology. Links here are physical, at most 10, and known
   to everyone.
+- **A Steiner tree**, approximated (Takahashi and Matsuyama; Kou, Markowsky and
+  Berman). It minimises the links of the tree and not the distance to a
+  subscriber: a node next to the origin may be served over several hops. The tree
+  above keeps every shortest distance and gives up the savings that need a
+  detour. With up to 10 neighbours per node there are usually several parents at
+  the same distance to choose from.
+- **The origin lists the destinations in the frame** and each relay splits the
+  list by next hop. Relays then compute nothing and only the origin's view
+  counts, but each destination costs 32 bytes in every publish: about 3 KiB when
+  a hundred nodes subscribe, more than most entities.
 - **Keeping flooding and filtering at the receiver.** It saves storage and nothing
   on the air.
 
@@ -217,15 +255,17 @@ however many subscribers lie behind it.
 
 ### Done when
 
-- mesh-proto, property tests over random connected graphs: for every origin, the
-  parents that the nodes compute form one spanning tree, the same at every node;
-  for every set of subscribers, the nodes that forward and the links they use are
-  exactly the pruned tree.
+- mesh-proto, property tests over random connected graphs: for every origin and
+  every set of subscribers, every node computes the same delivery tree; it
+  contains every subscriber, each at its shortest distance from the origin; every
+  leaf is a subscriber; and the nodes that forward and the links they use are
+  exactly that tree. The three rows of the table above give 3, 2 and 3
+  transmissions.
 - mesh-sim, on a line, a ring and a 100-node mesh with at most 10 neighbours, over
   20 seeds, once LSDBs have converged:
   - a publish is delivered exactly once at every subscriber of its topic and at no
     other node, never at the origin;
-  - the transmissions of one publish equal the links of its pruned tree: none with
+  - the transmissions of one publish equal the links of its delivery tree: none with
     no subscriber, the hop distance with one, `nodes - 1` when every node
     subscribes;
   - `exact(drone-a)` receives `drone-a` only; `prefix(drone)` receives `drone` and
@@ -251,7 +291,7 @@ however many subscribers lie behind it.
 
 ## Consequences
 
-- One publish costs the links of its pruned tree instead of
+- One publish costs the links of its delivery tree instead of
   `2 * links - (nodes - 1)`: at most `nodes - 1`, and nothing when nobody
   subscribes. Only the nodes on the tree verify its signature.
 - The redundancy of flooding is gone. A frame dropped at a full writer queue, a
@@ -277,11 +317,19 @@ however many subscribers lie behind it.
   to use a prefix. Ids that share readers should share a prefix; choosing ids is
   now part of designing an application.
 - A relay matches each publish against the patterns of every node in the LSDB,
-  at most 64 each. The result can be kept per origin and topic until the LSDB
-  changes.
+  at most 64 each, and the result can be kept per topic until the LSDB changes.
 - A node that publishes an id another node also publishes is no longer told
   unless it watches that id.
 - An application cannot create a task for an entity it does not watch.
+- The tree is not the smallest one. No subscriber is served over a detour, so a
+  saving that needs one is not taken, and the choice within a level is greedy: a
+  parent that gathers the most nodes of one level can cost a link more in the
+  levels above. Against the first draft, on 300,000 random layered graphs of up
+  to 21 nodes, it used fewer links on about a quarter, the same on the rest, and
+  one link more on one.
+- A tree belongs to an origin and a set of subscribers, not to an origin alone.
+  A node keeps the trees it computed until the LSDB changes; topics with the same
+  subscribers share one.
 - The tree counts hops, as routing does, and is bounded by `default_ttl`.
 - The wire format changes for the mesh and for messaging. All nodes of a mesh
   change together.
