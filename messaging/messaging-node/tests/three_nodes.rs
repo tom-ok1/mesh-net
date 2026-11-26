@@ -1,14 +1,15 @@
 //! ADR 0011 and ADR 0012: three messaging nodes in one process over QUIC on
-//! loopback, A - B - C. A watches C's entity, creates a task for it through the
-//! relay B, and C's agent follows it to DONE, ok, which A sees. Once A's watch is
-//! dropped, A forgets the entity before its next call and can no longer create a
-//! task for it.
+//! loopback, A - B - C. A subscribes to C's entity, creates a task for it through
+//! the relay B, and C's agent follows it to DONE, ok, which A sees. Once A's
+//! subscription is dropped, A forgets the entity before its next call and can no
+//! longer create a task for it.
 
 use std::time::Duration;
 
 use messaging_node::{
     BodyError, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event, Messaging,
-    NodeConfig, Outcome, Pattern, Seen, TaskKind, TaskState, TaskType, Watch, accepts, node_id,
+    NodeConfig, Outcome, Pattern, Seen, Subscription, TaskKind, TaskState, TaskType, accepts,
+    node_id,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -65,18 +66,18 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     Ok(config)
 }
 
-/// Watches `id` at `at` until a publish of it by `owner` arrives; the watch keeps the
-/// record held.
+/// Subscribes to `id` at `at` until a publish of it by `owner` arrives; the
+/// subscription keeps the record held.
 async fn until_seen(
     at: &Messaging,
     owner: &Messaging,
     id: &EntityId,
-) -> TestResult<(Seen<Pump>, Watch)> {
+) -> TestResult<(Seen<Pump>, Subscription)> {
     let pattern = Pattern::topic(id.topic());
-    let (_, mut watch) = at.watch_entities(pattern.clone()).await?;
+    let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
         owner.publish(id, 60_000, &Pump { on: false }).await?;
-        let heard = tokio::time::timeout(PROBE, watch.next()).await;
+        let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
             Ok(Some(Event::EntityChanged(ref r))) if &r.id == id && r.owner == owner.node_id()
@@ -91,7 +92,7 @@ async fn until_seen(
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
         .ok_or("the entity vanished")?;
-    Ok((seen, watch))
+    Ok((seen, subscription))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -113,7 +114,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     };
     let driver = async {
         let id = EntityId::new("pump-c")?;
-        let (pump, pump_watch) = until_seen(&ma, &mc, &id).await?;
+        let (pump, pump_subscription) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(pump.owner, node_id(sc));
         assert_eq!(pump.accepts, vec![Start::KIND]);
 
@@ -141,10 +142,10 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         assert!(held.is_empty(), "the relay held a task: {held:?}");
         assert!(
             keep_b.records().await?.is_empty(),
-            "the relay holds an entity it does not watch"
+            "the relay holds an entity it does not subscribe to"
         );
 
-        drop(pump_watch);
+        drop(pump_subscription);
         assert_eq!(
             ma.create_task(&pump, 30_000, &Start { litres: 1 })
                 .await
@@ -164,7 +165,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestResult {
+async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -> TestResult {
     let (sa, sb) = ([35; 32], [36; 32]);
     let b = messaging_node::start(config(sb, &[sa])?)?;
     let mut a_config = config(sa, &[sb])?;
@@ -179,16 +180,16 @@ async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestR
         let ids = (0..32)
             .map(|i| EntityId::new(format!("pump-{i}")))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut watches = Vec::new();
+        let mut subscriptions = Vec::new();
         for id in &ids {
-            watches.push(ma.watch_entities(Pattern::topic(id.topic())).await?.1);
+            subscriptions.push(ma.subscribe(Pattern::topic(id.topic())).await?.1);
         }
         let mut pumps = Vec::new();
         while pumps.len() < ids.len() {
             for id in &ids {
                 mb.publish(id, 60_000, &Pump { on: true }).await?;
             }
-            let last = watches.last_mut().ok_or("no watch")?;
+            let last = subscriptions.last_mut().ok_or("no subscription")?;
             drop(tokio::time::timeout(PROBE, last.next()).await);
             pumps = ma
                 .entities::<Pump>(&"pump-**".parse()?)
@@ -199,10 +200,10 @@ async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestR
         }
         pumps.sort_by(|x, y| x.id.as_str().cmp(y.id.as_str()));
         let mut held_after_drop = Vec::new();
-        for (i, watch) in watches.into_iter().enumerate() {
+        for (i, subscription) in subscriptions.into_iter().enumerate() {
             let id = ids.get(i).ok_or("no id")?;
             let pump = pumps.iter().find(|p| &p.id == id).ok_or("no pump")?;
-            drop(watch);
+            drop(subscription);
             let held = if i % 2 == 0 {
                 ma.records().await?.iter().any(|r| &r.id == id)
             } else {
@@ -218,7 +219,7 @@ async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestR
         assert_eq!(
             held_after_drop,
             Vec::<String>::new(),
-            "records still held by the call right after their last watch was dropped"
+            "records still held by the call right after their last subscription was dropped"
         );
         assert_eq!(ma.mesh_status().await?.subscriptions, 0);
         Ok::<_, Box<dyn std::error::Error>>(())
@@ -234,7 +235,7 @@ async fn a_dropped_watch_is_closed_before_the_next_call_of_its_caller() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_watch_call_cancelled_before_its_reply_leaves_nothing_watched() -> TestResult {
+async fn a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed() -> TestResult {
     let node = messaging_node::start(config([37; 32], &[[38; 32]])?)?;
     let m = node.messaging.clone();
     let runner = node.runner.run();
@@ -242,14 +243,14 @@ async fn a_watch_call_cancelled_before_its_reply_leaves_nothing_watched() -> Tes
         let pattern: Pattern = "pump**".parse()?;
         let finished = tokio::select! {
             biased;
-            _ = m.watch_entities(pattern.clone()) => true,
+            _ = m.subscribe(pattern.clone()) => true,
             () = std::future::ready(()) => false,
         };
         assert!(!finished, "the call was answered before it was cancelled");
         let after_cancel = m.mesh_status().await?.subscriptions;
-        let (_, watch) = m.watch_entities(pattern.clone()).await?;
+        let (_, subscription) = m.subscribe(pattern.clone()).await?;
         let while_open = m.mesh_status().await?.subscriptions;
-        drop(watch);
+        drop(subscription);
         let after_drop = m.mesh_status().await?.subscriptions;
         Ok::<_, Box<dyn std::error::Error>>((after_cancel, while_open, after_drop))
     };
@@ -257,7 +258,11 @@ async fn a_watch_call_cancelled_before_its_reply_leaves_nothing_watched() -> Tes
         r = runner => return Err(format!("stopped: {r:?}").into()),
         r = body => r?,
     };
-    assert_eq!(held, (0, 1, 0), "mesh subscriptions with no watch open");
+    assert_eq!(
+        held,
+        (0, 1, 0),
+        "mesh subscriptions with no subscription open"
+    );
     Ok(())
 }
 

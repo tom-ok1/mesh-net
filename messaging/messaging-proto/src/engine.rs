@@ -81,7 +81,7 @@ pub struct TaskView {
     pub lost: bool,
 }
 
-/// Something that changed, for readers and watchers.
+/// Something that changed, for readers, subscriptions and task watches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// An entity was published here or applied from another node. A record with the
@@ -105,9 +105,9 @@ pub enum Event {
 /// What the engine asks its runtime to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// Subscribe the mesh to `0`: the first watch of this pattern opened.
+    /// Subscribe the mesh to `0`: the first subscription to this pattern opened.
     Subscribe(Pattern),
-    /// Unsubscribe the mesh from `0`: the last watch of this pattern closed.
+    /// Unsubscribe the mesh from `0`: the last subscription to this pattern closed.
     Unsubscribe(Pattern),
     /// Publish `payload` on `topic` with the mesh.
     Publish {
@@ -151,27 +151,28 @@ impl fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// Why a watch could not open.
+/// Why a subscription could not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum WatchError {
-    /// The pattern is not watched yet and [`MAX_SUBSCRIPTIONS`] other patterns are:
-    /// the mesh holds no more. Watch a prefix that covers them instead.
+pub enum SubscribeError {
+    /// No subscription to the pattern is open yet and [`MAX_SUBSCRIPTIONS`] other
+    /// patterns have one: the mesh holds no more. Subscribe to a prefix that covers
+    /// them instead.
     TooManyPatterns,
 }
 
-impl fmt::Display for WatchError {
+impl fmt::Display for SubscribeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WatchError::TooManyPatterns => write!(
+            SubscribeError::TooManyPatterns => write!(
                 f,
-                "at most {MAX_SUBSCRIPTIONS} patterns are watched at once"
+                "at most {MAX_SUBSCRIPTIONS} patterns are subscribed to at once"
             ),
         }
     }
 }
 
-impl std::error::Error for WatchError {}
+impl std::error::Error for SubscribeError {}
 
 /// Why a task could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,9 +245,9 @@ pub struct Counters {
     /// Payloads that did not decode, a message on the wrong path, or an entity whose
     /// topic is not UTF-8.
     pub undecodable: u64,
-    /// Entities delivered for an id no open watch covers, as when one closes while
-    /// a publish is on its way.
-    pub unwatched: u64,
+    /// Entities delivered for an id no open subscription covers, as when one closes
+    /// while a publish is on its way.
+    pub unsubscribed: u64,
     /// Entity bodies an application's type could not decode, as reported with
     /// [`Engine::count_undecodable_bodies`].
     pub bodies_undecodable: u64,
@@ -369,7 +370,7 @@ pub struct Engine {
     next_version: u64,
     rng: Xoshiro256,
     entities: BTreeMap<EntityId, Record>,
-    watches: BTreeMap<Pattern, usize>,
+    subscriptions: BTreeMap<Pattern, usize>,
     owned: BTreeMap<TaskId, Owned>,
     authored: BTreeMap<TaskId, Authored>,
     outputs: VecDeque<Output>,
@@ -387,7 +388,7 @@ impl Engine {
             next_version: wall_clock_ms.saturating_mul(1_000),
             rng: Xoshiro256::from_seed(seed),
             entities: BTreeMap::new(),
-            watches: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
             owned: BTreeMap::new(),
             authored: BTreeMap::new(),
             outputs: VecDeque::new(),
@@ -418,56 +419,56 @@ impl Engine {
         self.outputs.pop_front()
     }
 
-    /// Opens a watch of `pattern` over entity ids. The first watch of a pattern asks
-    /// the mesh to subscribe to it; from then on this node holds the records the
-    /// pattern covers (docs/adr/0012).
+    /// Opens a subscription to `pattern` over entity ids. The first subscription to a
+    /// pattern asks the mesh to subscribe to it with [`Output::Subscribe`]; from then
+    /// on this node holds the records the pattern covers (docs/adr/0012).
     ///
     /// # Errors
     ///
-    /// [`WatchError::TooManyPatterns`] if `pattern` is not watched yet and
-    /// [`MAX_SUBSCRIPTIONS`] other patterns are.
-    pub fn watch(&mut self, pattern: Pattern) -> Result<(), WatchError> {
-        if let Some(count) = self.watches.get_mut(&pattern) {
+    /// [`SubscribeError::TooManyPatterns`] if no subscription to `pattern` is open
+    /// yet and [`MAX_SUBSCRIPTIONS`] other patterns have one.
+    pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), SubscribeError> {
+        if let Some(count) = self.subscriptions.get_mut(&pattern) {
             *count = count.saturating_add(1);
             return Ok(());
         }
-        if self.watches.len() >= MAX_SUBSCRIPTIONS {
-            return Err(WatchError::TooManyPatterns);
+        if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err(SubscribeError::TooManyPatterns);
         }
-        self.watches.insert(pattern.clone(), 1);
+        self.subscriptions.insert(pattern.clone(), 1);
         self.outputs.push_back(Output::Subscribe(pattern));
         Ok(())
     }
 
-    /// Closes one watch of `pattern`. When the last one closes the mesh is asked to
-    /// unsubscribe, and every record no other watch covers is forgotten at once,
-    /// unless this node publishes it.
-    pub fn unwatch(&mut self, pattern: &Pattern) {
-        let Some(count) = self.watches.get_mut(pattern) else {
+    /// Closes one subscription to `pattern`. When the last one closes the mesh is
+    /// asked to unsubscribe with [`Output::Unsubscribe`], and every record no other
+    /// subscription covers is forgotten at once, unless this node publishes it.
+    pub fn unsubscribe(&mut self, pattern: &Pattern) {
+        let Some(count) = self.subscriptions.get_mut(pattern) else {
             return;
         };
         *count = count.saturating_sub(1);
         if *count > 0 {
             return;
         }
-        self.watches.remove(pattern);
+        self.subscriptions.remove(pattern);
         self.outputs.push_back(Output::Unsubscribe(pattern.clone()));
         let me = self.me;
-        let watches = &self.watches;
+        let subscriptions = &self.subscriptions;
         self.entities.retain(|id, record| {
-            record.owner == me || watches.keys().any(|p| p.matches(id.topic()))
+            record.owner == me || subscriptions.keys().any(|p| p.matches(id.topic()))
         });
     }
 
-    /// The patterns watched, each with the number of watches open on it.
-    pub fn watches(&self) -> impl Iterator<Item = (&Pattern, usize)> {
-        self.watches.iter().map(|(p, n)| (p, *n))
+    /// The patterns subscribed to, each with the number of subscriptions open on it.
+    pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
+        self.subscriptions.iter().map(|(p, n)| (p, *n))
     }
 
-    /// Whether an open watch covers `id`.
+    /// Whether an open subscription covers `id`.
     #[must_use]
-    pub fn watched(&self, id: &EntityId) -> bool {
-        self.watches.keys().any(|p| p.matches(id.topic()))
+    pub fn subscribed(&self, id: &EntityId) -> bool {
+        self.subscriptions.keys().any(|p| p.matches(id.topic()))
     }
 
     /// The unexpired record of `id`.
@@ -477,7 +478,7 @@ impl Engine {
     }
 
     /// Every unexpired record, by id: the ones this node publishes and the ones its
-    /// open watches cover.
+    /// open subscriptions cover.
     pub fn entities(&self, now: Time) -> impl Iterator<Item = &Record> {
         self.entities.values().filter(move |r| r.expires_at > now)
     }
@@ -516,7 +517,7 @@ impl Engine {
     /// # Errors
     ///
     /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, which
-    /// this node learns only while it watches the id, and
+    /// this node learns only while it subscribes to the id, and
     /// [`PublishError::TooLarge`] if it does not fit one payload.
     pub fn publish(&mut self, now: Time, new: NewEntity) -> Result<Record, PublishError> {
         if let Some(held) = self.entity(now, &new.id)
@@ -557,7 +558,7 @@ impl Engine {
 
     /// Takes a payload the mesh delivered from a publish, with its verified origin
     /// and the topic it was published on, which is the entity's id. A topic that is
-    /// not UTF-8 is dropped and counted, and so is an id no open watch covers.
+    /// not UTF-8 is dropped and counted, and so is an id no open subscription covers.
     pub fn receive_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
         if origin == self.me {
             return;
@@ -566,8 +567,8 @@ impl Engine {
             self.counters.undecodable += 1;
             return;
         };
-        if !self.watched(&id) {
-            self.counters.unwatched += 1;
+        if !self.subscribed(&id) {
+            self.counters.unsubscribed += 1;
             return;
         }
         let Ok(Message::Entity(entity)) = Message::decode(payload) else {
@@ -602,7 +603,7 @@ impl Engine {
     }
 
     /// Creates a task for `new.assignee`, checked against this node's record of it,
-    /// which needs a watch that covers the assignee unless this node publishes it.
+    /// which needs a subscription that covers the assignee unless this node publishes it.
     ///
     /// # Errors
     ///

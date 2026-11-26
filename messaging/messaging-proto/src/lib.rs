@@ -5,7 +5,7 @@
 //! Sans-IO like mesh-proto: the [`Engine`] takes deliveries, local requests, the
 //! local monotonic time and a seed as inputs, and returns publishes, sends,
 //! subscriptions and events as [`Output`]s. An entity is published on the topic that
-//! is its id, and a node reads the entities its watches cover (docs/adr/0012). Bodies, specs and details are the application's bytes;
+//! is its id, and a node reads the entities its subscriptions cover (docs/adr/0012). Bodies, specs and details are the application's bytes;
 //! messaging reads the envelope and never decodes them. Applications that embed
 //! messaging in Rust implement [`EntityType`] and [`TaskType`] for their own types.
 //!
@@ -43,8 +43,8 @@ pub mod wire;
 
 pub use engine::{
     Counters, CreateError, Creation, Engine, Event, NewEntity, NewTask, Output, PendingCreate,
-    PublishError, Record, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskView, UpdateError,
-    WatchError,
+    PublishError, Record, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskView,
+    UpdateError,
 };
 pub use mesh_wire::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{AcceptList, Accepts, BodyError, EntityType, TaskType};

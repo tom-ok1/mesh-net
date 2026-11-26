@@ -41,7 +41,7 @@ only orders them. An item moves into an ADR when work on it starts.
 - ADR 0012 (proposed, implemented): a publish goes only to the nodes that subscribe
   to its topic, along a tree every node computes from the LSDB, instead of being
   flooded. Topics become names, subscriptions are exact or a prefix (`drone**`) and
-  travel in the LSA, and an entity is published on its id and read through watches
+  travel in the LSA, and an entity is published on its id and read through subscriptions
   with patterns (scripts/publish-demo.sh). drone-mesh pins the new revision next.
 
 ## Future (not scheduled, each needs its own ADR)

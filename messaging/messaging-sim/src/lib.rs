@@ -5,8 +5,8 @@
 //! Each node reads its own clock, offset from the others by up to four hours, so no
 //! rule that compared two nodes' clocks could pass. Deliveries reach an engine at the
 //! instant they arrive; a [`Fault`] hook drops, duplicates or delays them on the way.
-//! A node reads the entities its watches cover, which subscribe its mesh node
-//! (docs/adr/0012).
+//! A node reads the entities its subscriptions cover, which subscribe its mesh
+//! node (docs/adr/0012).
 //!
 //! ```
 //! use messaging_proto::{EntityId, EntityKind, NewEntity};
@@ -15,7 +15,7 @@
 //! let mut sim = MessagingSim::new(1, 3, Config::default())?;
 //! sim.mesh_mut().connect(0, 1);
 //! sim.mesh_mut().connect(1, 2);
-//! sim.watch(2, "pu**".parse()?)?;
+//! sim.subscribe(2, "pu**".parse()?)?;
 //! sim.run_for(10_000)?;
 //! let id = EntityId::new("pump")?;
 //! sim.publish(0, NewEntity {
@@ -40,7 +40,7 @@ use mesh_wire::NodeId;
 use messaging_proto::wire::Message;
 use messaging_proto::{
     CreateError, Creation, Engine, EntityId, Event, NewEntity, NewTask, Output, Pattern,
-    PublishError, Record, TaskId, TaskState, TaskView, Time, UpdateError, WatchError,
+    PublishError, Record, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
@@ -256,24 +256,24 @@ impl MessagingSim {
         self.fault = None;
     }
 
-    /// Opens a watch of `pattern` at node `i`. Its mesh node subscribes to the
-    /// pattern when the first watch of it opens.
+    /// Opens a subscription to `pattern` at node `i`. Its mesh node subscribes to
+    /// the pattern when the first subscription to it opens.
     ///
     /// # Errors
     ///
-    /// The engine's [`WatchError`].
-    pub fn watch(&mut self, i: usize, pattern: Pattern) -> Result<(), WatchError> {
+    /// The engine's [`SubscribeError`].
+    pub fn subscribe(&mut self, i: usize, pattern: Pattern) -> Result<(), SubscribeError> {
         if let Some(engine) = self.engines.get_mut(i) {
-            engine.watch(pattern)?;
+            engine.subscribe(pattern)?;
         }
         self.flush(i);
         Ok(())
     }
 
-    /// Closes one watch of `pattern` at node `i`.
-    pub fn unwatch(&mut self, i: usize, pattern: &Pattern) {
+    /// Closes one subscription to `pattern` at node `i`.
+    pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         if let Some(engine) = self.engines.get_mut(i) {
-            engine.unwatch(pattern);
+            engine.unsubscribe(pattern);
         }
         self.flush(i);
     }
@@ -349,7 +349,7 @@ impl MessagingSim {
     }
 
     /// Restarts node `i`'s process: the mesh node and the engine start again with
-    /// empty state, no watch and no subscription, and the same key and links. The new process reads its wall clock
+    /// empty state, no subscription in the engine or the mesh, and the same key and links. The new process reads its wall clock
     /// `clock_back_ms` behind the old one's, and a new task id seed.
     ///
     /// # Errors

@@ -1,6 +1,7 @@
-//! Done criteria of docs/adr/0011, as seeded simulations, with every reader watching
-//! every entity, and those of docs/adr/0012: a node holds exactly the entities its
-//! watches cover and the ones it publishes, and a task needs a watched assignee.
+//! Done criteria of docs/adr/0011, as seeded simulations, with every reader
+//! subscribed to every entity, and those of docs/adr/0012: a node holds exactly the
+//! entities its subscriptions cover and the ones it publishes, and a task needs a
+//! subscription to its assignee.
 //! Every run gives each node a different clock offset of up to four hours. A failure
 //! names the seed; rerun that seed alone to reproduce it exactly.
 
@@ -72,16 +73,16 @@ fn pattern(text: &str) -> R<Pattern> {
         .map_err(|e: mesh_wire::CapacityError| e.to_string())
 }
 
-/// Node `i` watches every entity, as every reader of ADR 0011's scenarios does.
-fn watch_all(sim: &mut MessagingSim, seed: u64, i: usize) -> R {
-    at(seed, sim.watch(i, pattern("**")?))
+/// Node `i` subscribes to every entity, as every reader of ADR 0011's scenarios does.
+fn subscribe_all(sim: &mut MessagingSim, seed: u64, i: usize) -> R {
+    at(seed, sim.subscribe(i, pattern("**")?))
 }
 
-fn settled(sim: MessagingSim, seed: u64, watching: bool) -> R<MessagingSim> {
+fn settled(sim: MessagingSim, seed: u64, subscribing: bool) -> R<MessagingSim> {
     let mut sim = sim;
-    if watching {
+    if subscribing {
         for i in 0..sim.len() {
-            watch_all(&mut sim, seed, i)?;
+            subscribe_all(&mut sim, seed, i)?;
         }
     }
     at(seed, sim.run_for(SETTLE_MS))?;
@@ -89,34 +90,34 @@ fn settled(sim: MessagingSim, seed: u64, watching: bool) -> R<MessagingSim> {
 }
 
 fn line(seed: u64, n: usize) -> R<MessagingSim> {
-    line_watching(seed, n, true)
+    line_subscribing(seed, n, true)
 }
 
-fn line_watching(seed: u64, n: usize, watching: bool) -> R<MessagingSim> {
+fn line_subscribing(seed: u64, n: usize, subscribing: bool) -> R<MessagingSim> {
     let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
     for i in 1..n {
         sim.mesh_mut().connect(i - 1, i);
     }
-    settled(sim, seed, watching)
+    settled(sim, seed, subscribing)
 }
 
 fn ring(seed: u64, n: usize) -> R<MessagingSim> {
-    ring_watching(seed, n, true)
+    ring_subscribing(seed, n, true)
 }
 
-fn ring_watching(seed: u64, n: usize, watching: bool) -> R<MessagingSim> {
+fn ring_subscribing(seed: u64, n: usize, subscribing: bool) -> R<MessagingSim> {
     let mut sim = at(seed, MessagingSim::new(seed, n, FAST))?;
     for i in 0..n {
         sim.mesh_mut().connect(i, (i + 1) % n);
     }
-    settled(sim, seed, watching)
+    settled(sim, seed, subscribing)
 }
 
 fn mesh100(seed: u64) -> R<MessagingSim> {
-    mesh100_watching(seed, true)
+    mesh100_subscribing(seed, true)
 }
 
-fn mesh100_watching(seed: u64, watching: bool) -> R<MessagingSim> {
+fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<MessagingSim> {
     let mut sim = at(seed, MessagingSim::new(seed, 100, FAST))?;
     for i in 1..100usize {
         sim.mesh_mut().connect(i - 1, i);
@@ -125,7 +126,7 @@ fn mesh100_watching(seed: u64, watching: bool) -> R<MessagingSim> {
             sim.mesh_mut().connect(far, i);
         }
     }
-    settled(sim, seed, watching)
+    settled(sim, seed, subscribing)
 }
 
 fn holds(sim: &MessagingSim, i: usize, id: &str) -> Option<(usize, u64)> {
@@ -366,7 +367,7 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
         let old = at(seed, sim.publish(0, entity("e", lifetime, true)?))?;
         at(seed, sim.run_for(1_000))?;
         at(seed, sim.restart(0, 3_600_000))?;
-        watch_all(&mut sim, seed, 0)?;
+        subscribe_all(&mut sim, seed, 0)?;
         at(seed, sim.run_for(SETTLE_MS))?;
         let mut newest = old.entity.version;
         for _ in 0..90 {
@@ -597,7 +598,7 @@ fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not
         )?;
         let offers_before = sim.offered(2).len();
         at(seed, sim.restart(2, 0))?;
-        watch_all(&mut sim, seed, 2)?;
+        subscribe_all(&mut sim, seed, 2)?;
         at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(5_000))?;
         check(
@@ -817,7 +818,7 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
             "not running",
         )?;
         at(seed, sim.restart(2, 0))?;
-        watch_all(&mut sim, seed, 2)?;
+        subscribe_all(&mut sim, seed, 2)?;
         at(seed, sim.publish(2, entity("c", LONG_MS, true)?))?;
         run_with_agent(&mut sim, seed, 2, 10_000, true, &mut handled)?;
         check(
@@ -898,8 +899,8 @@ fn held(sim: &MessagingSim, i: usize) -> BTreeSet<String> {
 
 const IDS: [&str; 4] = ["drone-0", "drone-1", "drone-12", "car-0"];
 
-/// What node `i` watches: nothing, every drone, one drone, or everything.
-fn watches_of(i: usize) -> &'static [&'static str] {
+/// What node `i` subscribes to: nothing, every drone, one drone, or everything.
+fn subscriptions_of(i: usize) -> &'static [&'static str] {
     match i % 4 {
         0 => &[],
         1 => &["drone**"],
@@ -908,15 +909,15 @@ fn watches_of(i: usize) -> &'static [&'static str] {
     }
 }
 
-/// Every node watches what [`watches_of`] gives it, the entities of [`IDS`] are
-/// published by nodes spread over the mesh, and each node then holds exactly the ones
-/// its watches cover and the ones it publishes; once its watches close, only the
-/// ones it publishes.
-fn holds_exactly_what_it_watches_and_publishes(sim: &mut MessagingSim, seed: u64) -> R {
+/// Every node subscribes to what [`subscriptions_of`] gives it, the entities of
+/// [`IDS`] are published by nodes spread over the mesh, and each node then holds
+/// exactly the ones its subscriptions cover and the ones it publishes; once its
+/// subscriptions close, only the ones it publishes.
+fn holds_exactly_what_it_subscribes_to_and_publishes(sim: &mut MessagingSim, seed: u64) -> R {
     let n = sim.len();
     for i in 0..n {
-        for p in watches_of(i) {
-            at(seed, sim.watch(i, pattern(p)?))?;
+        for p in subscriptions_of(i) {
+            at(seed, sim.subscribe(i, pattern(p)?))?;
         }
     }
     at(seed, sim.run_for(SETTLE_MS))?;
@@ -928,7 +929,10 @@ fn holds_exactly_what_it_watches_and_publishes(sim: &mut MessagingSim, seed: u64
     }
     at(seed, sim.run_for(2_000))?;
     for i in 0..n {
-        let patterns: Vec<Pattern> = watches_of(i).iter().map(|p| pattern(p)).collect::<R<_>>()?;
+        let patterns: Vec<Pattern> = subscriptions_of(i)
+            .iter()
+            .map(|p| pattern(p))
+            .collect::<R<_>>()?;
         let expected: BTreeSet<String> = IDS
             .iter()
             .zip(&publishers)
@@ -942,8 +946,8 @@ fn holds_exactly_what_it_watches_and_publishes(sim: &mut MessagingSim, seed: u64
         )?;
     }
     for i in 0..n {
-        for p in watches_of(i) {
-            sim.unwatch(i, &pattern(p)?);
+        for p in subscriptions_of(i) {
+            sim.unsubscribe(i, &pattern(p)?);
         }
         let own: BTreeSet<String> = IDS
             .iter()
@@ -955,7 +959,7 @@ fn holds_exactly_what_it_watches_and_publishes(sim: &mut MessagingSim, seed: u64
             seed,
             held(sim, i) == own,
             &format!(
-                "node {i} still holds {:?} after its watches closed",
+                "node {i} still holds {:?} after its subscriptions closed",
                 held(sim, i)
             ),
         )?;
@@ -963,11 +967,11 @@ fn holds_exactly_what_it_watches_and_publishes(sim: &mut MessagingSim, seed: u64
     Ok(())
 }
 
-/// A task created at node 0 for a watched entity of the far node reaches it; one for
-/// an entity it does not watch fails with `UnknownAssignee`.
-fn tasks_need_a_watched_assignee(sim: &mut MessagingSim, seed: u64) -> R {
+/// A task created at node 0 for an entity of the far node it subscribes to reaches
+/// it; one for an entity it does not subscribe to fails with `UnknownAssignee`.
+fn tasks_need_a_subscription_to_their_assignee(sim: &mut MessagingSim, seed: u64) -> R {
     let owner = sim.len() - 1;
-    at(seed, sim.watch(0, pattern("pump")?))?;
+    at(seed, sim.subscribe(0, pattern("pump")?))?;
     at(seed, sim.run_for(SETTLE_MS))?;
     at(seed, sim.publish(owner, entity("pump", LONG_MS, true)?))?;
     at(seed, sim.publish(owner, entity("valve", LONG_MS, true)?))?;
@@ -976,7 +980,7 @@ fn tasks_need_a_watched_assignee(sim: &mut MessagingSim, seed: u64) -> R {
         seed,
         sim.create_task(0, task("valve", 30_000)?)
             == Err(TaskError::Create(CreateError::UnknownAssignee)),
-        "a task was created for an entity nobody watches",
+        "a task was created for an entity nobody subscribes to",
     )?;
     let id = at(seed, sim.create_task(0, task("pump", 30_000)?))?.id;
     let mut handled = BTreeSet::new();
@@ -989,52 +993,52 @@ fn tasks_need_a_watched_assignee(sim: &mut MessagingSim, seed: u64) -> R {
 }
 
 #[test]
-fn a_node_holds_exactly_what_it_watches_and_publishes_on_line_and_ring() -> R {
+fn a_node_holds_exactly_what_it_subscribes_to_and_publishes_on_line_and_ring() -> R {
     for seed in SEEDS {
-        let mut line = line_watching(seed, 8, false)?;
-        holds_exactly_what_it_watches_and_publishes(&mut line, seed)?;
-        let mut ring = ring_watching(seed, 8, false)?;
-        holds_exactly_what_it_watches_and_publishes(&mut ring, seed)?;
+        let mut line = line_subscribing(seed, 8, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut line, seed)?;
+        let mut ring = ring_subscribing(seed, 8, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut ring, seed)?;
     }
     Ok(())
 }
 
 #[test]
-fn a_task_needs_a_watched_assignee_on_line_and_ring() -> R {
+fn a_task_needs_a_subscription_to_its_assignee_on_line_and_ring() -> R {
     for seed in SEEDS {
-        let mut line = line_watching(seed, 5, false)?;
-        tasks_need_a_watched_assignee(&mut line, seed)?;
-        let mut ring = ring_watching(seed, 6, false)?;
-        tasks_need_a_watched_assignee(&mut ring, seed)?;
+        let mut line = line_subscribing(seed, 5, false)?;
+        tasks_need_a_subscription_to_their_assignee(&mut line, seed)?;
+        let mut ring = ring_subscribing(seed, 6, false)?;
+        tasks_need_a_subscription_to_their_assignee(&mut ring, seed)?;
     }
     Ok(())
 }
 
-fn watches_on_a_100_node_mesh(seeds: std::ops::Range<u64>) -> R {
+fn subscriptions_on_a_100_node_mesh(seeds: std::ops::Range<u64>) -> R {
     for seed in seeds {
-        let mut sim = mesh100_watching(seed, false)?;
-        holds_exactly_what_it_watches_and_publishes(&mut sim, seed)?;
-        tasks_need_a_watched_assignee(&mut sim, seed)?;
+        let mut sim = mesh100_subscribing(seed, false)?;
+        holds_exactly_what_it_subscribes_to_and_publishes(&mut sim, seed)?;
+        tasks_need_a_subscription_to_their_assignee(&mut sim, seed)?;
     }
     Ok(())
 }
 
 #[test]
-fn a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_0() -> R {
-    watches_on_a_100_node_mesh(0..5)
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0() -> R {
+    subscriptions_on_a_100_node_mesh(0..5)
 }
 
 #[test]
-fn a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_1() -> R {
-    watches_on_a_100_node_mesh(5..10)
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_1() -> R {
+    subscriptions_on_a_100_node_mesh(5..10)
 }
 
 #[test]
-fn a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_2() -> R {
-    watches_on_a_100_node_mesh(10..15)
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_2() -> R {
+    subscriptions_on_a_100_node_mesh(10..15)
 }
 
 #[test]
-fn a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_3() -> R {
-    watches_on_a_100_node_mesh(15..20)
+fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_3() -> R {
+    subscriptions_on_a_100_node_mesh(15..20)
 }

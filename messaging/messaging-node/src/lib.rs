@@ -3,8 +3,8 @@
 //! interface applications program against: entities, shared state that only the
 //! publishing node writes, and tasks, commands that only the owner's agent moves
 //! forward. Reading is subscribing: a node holds the entities it publishes and the
-//! ones its open watches cover, and each watch holds a mesh subscription for as long
-//! as it is open (docs/adr/0012).
+//! ones its open subscriptions cover, and each [`Subscription`] holds a mesh
+//! subscription for as long as it is open (docs/adr/0012).
 //!
 //! [`start`] runs over QUIC; [`start_with`] and [`start_with_static`] over the
 //! embedder's raw links, as mesh-node does (docs/adr/0008, docs/adr/0009). Like
@@ -50,8 +50,8 @@ pub use mesh_node::{
 pub use messaging_proto::{
     AcceptList, Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind, EntityType,
     Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask, Outcome, Pattern, PublishError,
-    Record, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType,
-    TaskView, UpdateError, WatchError, accepts,
+    Record, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind,
+    TaskState, TaskType, TaskView, UpdateError, accepts,
 };
 use messaging_proto::{Creation, Engine, Output};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -73,8 +73,8 @@ pub enum Error {
     NoRoute,
     /// The update was refused: `UnknownTask`, `InvalidTransition` or `TooLarge`.
     Update(UpdateError),
-    /// The watch was refused: `TooManyPatterns`.
-    Watch(WatchError),
+    /// The subscription was refused: `TooManyPatterns`.
+    Subscribe(SubscribeError),
     /// The node has stopped.
     Stopped,
 }
@@ -86,7 +86,7 @@ impl fmt::Display for Error {
             Error::Create(e) => e.fmt(f),
             Error::NoRoute => f.write_str("no route to the task's owner"),
             Error::Update(e) => e.fmt(f),
-            Error::Watch(e) => e.fmt(f),
+            Error::Subscribe(e) => e.fmt(f),
             Error::Stopped => f.write_str("the messaging node has stopped"),
         }
     }
@@ -229,17 +229,17 @@ fn compose(
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
-    let (unwatch, unwatches) = mpsc::unbounded_channel();
+    let (unsubscribe, unsubscribes) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
     let driver = Driver {
         engine,
         clock: Clock::start(),
         mesh,
         events,
-        unwatch,
+        unsubscribe,
     };
     let running = async move {
-        let (mesh, ()) = tokio::join!(runner.run(), driver.run(inbox, unwatches, deliveries));
+        let (mesh, ()) = tokio::join!(runner.run(), driver.run(inbox, unsubscribes, deliveries));
         mesh
     };
     Ok(Started {
@@ -278,15 +278,23 @@ pub struct Undecodable {
     pub error: BodyError,
 }
 
-/// Changes reported after a snapshot. When the reader falls behind, the oldest
-/// changes are skipped and counted in [`Watch::skipped`]. A watch of entities holds
-/// its pattern open, and the records it covers, until it is dropped.
+/// Changes of local tasks reported after a snapshot. When the reader falls behind,
+/// the oldest changes are skipped and counted in [`Watch::skipped`].
 #[derive(Debug)]
 pub struct Watch {
     events: broadcast::Receiver<Event>,
     filter: Filter,
     skipped: u64,
-    _open: Option<Open>,
+}
+
+/// A subscription to the entities whose ids a pattern matches: their changes,
+/// reported after a snapshot. When the reader falls behind, the oldest changes are
+/// skipped and counted in [`Subscription::skipped`]. It holds its pattern open, and
+/// the records it covers, until it is dropped.
+#[derive(Debug)]
+pub struct Subscription {
+    changes: Watch,
+    _open: Open,
 }
 
 #[derive(Debug)]
@@ -308,16 +316,29 @@ impl Filter {
     }
 }
 
-/// Closes one watch of its pattern when dropped.
+/// Closes one subscription to its pattern when dropped.
 #[derive(Debug)]
 struct Open {
     pattern: Pattern,
-    unwatch: mpsc::UnboundedSender<Pattern>,
+    unsubscribe: mpsc::UnboundedSender<Pattern>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        drop(self.unwatch.send(self.pattern.clone()));
+        drop(self.unsubscribe.send(self.pattern.clone()));
+    }
+}
+
+impl Subscription {
+    /// The next change; `None` once the node has stopped.
+    pub async fn next(&mut self) -> Option<Event> {
+        self.changes.next().await
+    }
+
+    /// How many events were skipped because this reader fell behind.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.changes.skipped()
     }
 }
 
@@ -431,7 +452,7 @@ impl Messaging {
     }
 
     /// Every entity this node holds: the ones it publishes and the ones its open
-    /// watches cover.
+    /// subscriptions cover.
     ///
     /// # Errors
     ///
@@ -440,40 +461,43 @@ impl Messaging {
         self.ask(|reply| Command::Records { reply }).await
     }
 
-    /// Opens a watch of the entities whose ids `pattern` matches (`drone**`, or one
+    /// Subscribes to the entities whose ids `pattern` matches (`drone**`, or one
     /// id): the records of them this node holds, then each change, as
-    /// `EntityChanged` and `EntityExpired` events. While a watch of a pattern is
-    /// open the mesh delivers the publishes it matches, from the next publish of
-    /// each entity once this node's subscription has spread, up to one LSA hold-down
-    /// later. When the last watch covering a record is dropped, the record is
-    /// forgotten unless this node publishes it, before any call made after the drop
-    /// is served.
+    /// `EntityChanged` and `EntityExpired` events. While a subscription to a pattern
+    /// is open the mesh delivers the publishes it matches, from the next publish of
+    /// each entity once this node's mesh subscription has spread, up to one LSA
+    /// hold-down later. When the last [`Subscription`] covering a record is dropped,
+    /// the record is forgotten unless this node publishes it, before any call made
+    /// after the drop is served.
     ///
     /// # Errors
     ///
-    /// [`Error::Watch`] if 64 other patterns are watched, or [`Error::Stopped`].
-    pub async fn watch_entities(&self, pattern: Pattern) -> Result<(Vec<Record>, Watch), Error> {
-        let OpenedWatch {
+    /// [`Error::Subscribe`] if 64 other patterns are subscribed to, or
+    /// [`Error::Stopped`].
+    pub async fn subscribe(&self, pattern: Pattern) -> Result<(Vec<Record>, Subscription), Error> {
+        let OpenedSubscription {
             records,
             events,
             open,
         } = self
-            .ask(|reply| Command::WatchEntities { pattern, reply })
+            .ask(|reply| Command::Subscribe { pattern, reply })
             .await?
-            .map_err(Error::Watch)?;
+            .map_err(Error::Subscribe)?;
         Ok((
             records,
-            Watch {
-                events,
-                filter: Filter::Entities(open.pattern.clone()),
-                skipped: 0,
-                _open: Some(open),
+            Subscription {
+                changes: Watch {
+                    events,
+                    filter: Filter::Entities(open.pattern.clone()),
+                    skipped: 0,
+                },
+                _open: open,
             },
         ))
     }
 
     /// Creates a task for an entity, checked against this node's record of it,
-    /// which a watch that covers the entity provides; without one it fails with
+    /// which a subscription that covers the entity provides; without one it fails with
     /// `UnknownAssignee` unless this node publishes the entity.
     ///
     /// # Errors
@@ -508,7 +532,6 @@ impl Messaging {
                 events,
                 filter: Filter::Tasks,
                 skipped: 0,
-                _open: None,
             },
         ))
     }
@@ -528,7 +551,6 @@ impl Messaging {
                 events,
                 filter: Filter::Offers,
                 skipped: 0,
-                _open: None,
             },
         })
     }
@@ -630,8 +652,8 @@ impl Messaging {
 
     /// The entities of type `E` this node holds whose ids `pattern` matches. A
     /// body that does not decode is returned as [`Undecodable`]. Only the entities
-    /// this node publishes or watches are held: a kind is not a subscription, since
-    /// relays do not read it (docs/adr/0012).
+    /// this node publishes or subscribes to are held: there is no subscription by
+    /// kind, since relays do not read it (docs/adr/0012).
     ///
     /// # Errors
     ///
@@ -658,7 +680,7 @@ impl Messaging {
 
     /// Creates a task of type `T` for an entity whose type accepts it. Whether the
     /// assignee accepts the kind is still decided from the envelope it published,
-    /// so a watch must cover the assignee unless this node publishes it.
+    /// so a subscription must cover the assignee unless this node publishes it.
     ///
     /// # Errors
     ///
@@ -716,9 +738,9 @@ fn seen<E: EntityType>(record: Record) -> Result<Seen<E>, Undecodable> {
 
 type Reply<T> = oneshot::Sender<T>;
 
-/// A watch the engine has opened, on its way to the caller. It closes again when
-/// dropped, so a caller that stopped waiting for it leaves nothing watched.
-struct OpenedWatch {
+/// A subscription the engine has opened, on its way to the caller. It closes again
+/// when dropped, so a caller that stopped waiting for it leaves nothing subscribed.
+struct OpenedSubscription {
     records: Vec<Record>,
     events: broadcast::Receiver<Event>,
     open: Open,
@@ -732,9 +754,9 @@ enum Command {
     Records {
         reply: Reply<Vec<Record>>,
     },
-    WatchEntities {
+    Subscribe {
         pattern: Pattern,
-        reply: Reply<Result<OpenedWatch, WatchError>>,
+        reply: Reply<Result<OpenedSubscription, SubscribeError>>,
     },
     CreateTask {
         task: NewTask,
@@ -775,7 +797,7 @@ impl fmt::Debug for Command {
         f.write_str(match self {
             Command::Publish { .. } => "Publish",
             Command::Records { .. } => "Records",
-            Command::WatchEntities { .. } => "WatchEntities",
+            Command::Subscribe { .. } => "Subscribe",
             Command::CreateTask { .. } => "CreateTask",
             Command::Tasks { .. } => "Tasks",
             Command::WatchTasks { .. } => "WatchTasks",
@@ -794,14 +816,14 @@ struct Driver {
     clock: Clock,
     mesh: MeshHandle,
     events: broadcast::Sender<Event>,
-    unwatch: mpsc::UnboundedSender<Pattern>,
+    unsubscribe: mpsc::UnboundedSender<Pattern>,
 }
 
 impl Driver {
     async fn run(
         mut self,
         mut inbox: mpsc::Receiver<Command>,
-        mut unwatches: mpsc::UnboundedReceiver<Pattern>,
+        mut unsubscribes: mpsc::UnboundedReceiver<Pattern>,
         mut deliveries: Deliveries,
     ) {
         loop {
@@ -809,13 +831,13 @@ impl Driver {
             tokio::select! {
                 command = inbox.recv() => match command {
                     Some(command) => {
-                        self.close_dropped_watches(&mut unwatches);
+                        self.close_dropped_subscriptions(&mut unsubscribes);
                         self.flush().await;
                         self.command(command).await;
                     }
                     None => return,
                 },
-                Some(pattern) = unwatches.recv() => self.engine.unwatch(&pattern),
+                Some(pattern) = unsubscribes.recv() => self.engine.unsubscribe(&pattern),
                 delivery = deliveries.next() => match delivery {
                     Some(d) => {
                         let now = self.clock.now();
@@ -836,9 +858,9 @@ impl Driver {
         }
     }
 
-    fn close_dropped_watches(&mut self, unwatches: &mut mpsc::UnboundedReceiver<Pattern>) {
-        while let Ok(pattern) = unwatches.try_recv() {
-            self.engine.unwatch(&pattern);
+    fn close_dropped_subscriptions(&mut self, unsubscribes: &mut mpsc::UnboundedReceiver<Pattern>) {
+        while let Ok(pattern) = unsubscribes.try_recv() {
+            self.engine.unsubscribe(&pattern);
         }
     }
 
@@ -851,20 +873,20 @@ impl Driver {
             Command::Records { reply } => {
                 drop(reply.send(self.engine.entities(now).cloned().collect()));
             }
-            Command::WatchEntities { pattern, reply } => {
-                let result = self.engine.watch(pattern.clone()).map(|()| {
+            Command::Subscribe { pattern, reply } => {
+                let result = self.engine.subscribe(pattern.clone()).map(|()| {
                     let records = self
                         .engine
                         .entities(now)
                         .filter(|r| pattern.matches(r.id.topic()))
                         .cloned()
                         .collect();
-                    OpenedWatch {
+                    OpenedSubscription {
                         records,
                         events: self.events.subscribe(),
                         open: Open {
                             pattern,
-                            unwatch: self.unwatch.clone(),
+                            unsubscribe: self.unsubscribe.clone(),
                         },
                     }
                 });

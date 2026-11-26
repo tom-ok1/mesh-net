@@ -193,24 +193,28 @@ however many subscribers lie behind it.
   delivery's topic, as it takes the owner from the delivery's origin, so no
   envelope can name another id than the one it was routed by. A delivery whose
   topic is not UTF-8 is dropped and counted, and so is a delivery for an id no open
-  watch covers (`unwatched`).
+  subscription covers (`unsubscribed`).
 - The messaging format version stays 1. The mesh frame version already keeps old
   and new nodes apart, and an old entity, which names its id, is rejected by the
   new decoder.
-- Reading is subscribing. A watch takes a pattern over entity ids and holds a mesh
-  subscription for as long as it is open; the engine counts the watches per
-  pattern and tells the mesh when the first opens and the last closes. Reading
-  without a watch returns the records this node holds: the ones it publishes and
-  the ones its open watches cover.
-- When the last watch that covers a record closes, the record is forgotten at
-  once, unless this node publishes it. In messaging-node a dropped watch is closed
-  before any later call of the same caller is served, and a watch whose call was
-  cancelled before its reply is closed as if it had been dropped.
+- Reading is subscribing. `Messaging::subscribe` takes a pattern over entity ids,
+  returns the records it covers and a `Subscription` that streams their changes,
+  and holds a mesh subscription for as long as it is open; the engine counts the
+  subscriptions per pattern and tells the mesh when the first opens and the last
+  closes. Reading without a subscription returns the records this node holds: the
+  ones it publishes and the ones its open subscriptions cover. The task watch
+  (`watch_tasks`) keeps its name because it subscribes to nothing: it reports the
+  tasks this node already holds.
+- When the last subscription that covers a record closes, the record is forgotten
+  at once, unless this node publishes it. In messaging-node a dropped
+  `Subscription` is closed before any later call of the same caller is served, and
+  a subscription whose call was cancelled before its reply is closed as if it had
+  been dropped.
 - Creating a task needs a record of the assignee (ADR 0011), so the author must
-  watch the assignee's id; without one the creation fails with `UnknownAssignee`.
-  The owner needs no subscription: it holds what it publishes.
-- A publisher learns that another node publishes the same id only if it watches
-  that id. `OwnedElsewhere` is returned in that case only. Subscribers receive
+  subscribe to the assignee's id; without that the creation fails with
+  `UnknownAssignee`. The owner needs no subscription: it holds what it publishes.
+- A publisher learns that another node publishes the same id only if it
+  subscribes to that id. `OwnedElsewhere` is returned in that case only. Subscribers receive
   both publishes and settle on the lower `NodeId` as before.
 - The typed entry reads by kind among the records a pattern covers. A subscription
   by kind does not exist: a kind is in the envelope, which relays do not read.
@@ -258,7 +262,7 @@ however many subscribers lie behind it.
 4. mesh-runtime, mesh-node, meshd: `subscribe`, `unsubscribe`, `Status`, the
    console.
 5. messaging-proto, messaging-sim, messaging-node: the topic of an entity, the
-   envelope, watches with patterns, forgetting.
+   envelope, subscriptions with patterns, forgetting.
 6. The status lines of ADR 0003, 0005 and 0011 name this ADR; docs/architecture.md
    and docs/roadmap.md follow; drone-mesh pins the new revision.
 
@@ -292,10 +296,10 @@ however many subscribers lie behind it.
 - mesh-runtime and mesh-node: over the in-memory transport, a publish reaches a
   subscriber through a relay that does not subscribe, and the relay's application
   sees no delivery.
-- messaging-sim, same topologies: a node holds exactly the entities its watches
-  cover and the ones it publishes; a task is created for a watched entity and
-  fails with `UnknownAssignee` for an unwatched one; the scenarios of ADR 0011 pass
-  with every reader watching.
+- messaging-sim, same topologies: a node holds exactly the entities its
+  subscriptions cover and the ones it publishes; a task is created for an entity
+  the author subscribes to and fails with `UnknownAssignee` for any other; the
+  scenarios of ADR 0011 pass with every reader subscribed.
 - A command transcript: three meshd in a line; the far node subscribes with
   `drone**`; a publish of `drone-a` is delivered there and not at the middle node,
   and a publish of `car-a` leaves the origin on no link. Outstanding: it has not
@@ -332,8 +336,8 @@ however many subscribers lie behind it.
 - A relay matches each publish against the patterns of every node in the LSDB,
   at most 64 each, and the result can be kept per topic until the LSDB changes.
 - A node that publishes an id another node also publishes is no longer told
-  unless it watches that id.
-- An application cannot create a task for an entity it does not watch.
+  unless it subscribes to that id.
+- An application cannot create a task for an entity it does not subscribe to.
 - The tree is not the smallest one. No subscriber is served over a detour, so a
   saving that needs one is not taken, and the choice within a level is greedy: a
   parent that gathers the most nodes of one level can cost a link more in the
@@ -346,8 +350,8 @@ however many subscribers lie behind it.
 - The tree counts hops, as routing does, and is bounded by `default_ttl`.
 - The wire format changes for the mesh and for messaging. All nodes of a mesh
   change together.
-- mesh-node's and messaging-node's APIs change (`Topic`, `subscribe`, watches
-  with patterns); drone-mesh changes with them.
+- mesh-node's and messaging-node's APIs change (`Topic`, `subscribe` in both, with
+  patterns); drone-mesh changes with them.
 
 ## Enforced by
 
@@ -409,21 +413,21 @@ however many subscribers lie behind it.
   `tests/embed.rs` over QUIC.
 - Messaging: messaging-proto `tests/engine.rs`
   (`an_entity_is_published_on_its_id_and_its_envelope_names_no_id`,
-  `watches_are_counted_per_pattern_and_drive_the_mesh_subscriptions`,
-  `the_65th_watched_pattern_is_refused`,
-  `a_delivery_no_watch_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted`,
-  `closing_the_last_watch_that_covers_a_record_forgets_it_unless_this_node_publishes_it`,
-  `a_task_needs_a_watched_record_of_its_assignee`,
-  `a_publisher_learns_of_another_owner_only_while_it_watches_the_id`) and the codec
-  golden vector; messaging-sim `tests/scenarios.rs`
-  (`a_node_holds_exactly_what_it_watches_and_publishes_on_line_and_ring`,
-  `a_task_needs_a_watched_assignee_on_line_and_ring`,
-  `a_100_node_mesh_holds_what_it_watches_and_tasks_need_a_watch_0` to `_3`, and the
-  ADR 0011 scenarios with every reader watching); messaging-node
+  `subscriptions_are_counted_per_pattern_and_drive_the_mesh`,
+  `the_65th_subscribed_pattern_is_refused`,
+  `a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted`,
+  `closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_node_publishes_it`,
+  `a_task_needs_a_record_of_its_assignee_from_a_subscription`,
+  `a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id`) and the
+  codec golden vector; messaging-sim `tests/scenarios.rs`
+  (`a_node_holds_exactly_what_it_subscribes_to_and_publishes_on_line_and_ring`,
+  `a_task_needs_a_subscription_to_its_assignee_on_line_and_ring`,
+  `a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0` to
+  `_3`, and the ADR 0011 scenarios with every reader subscribed); messaging-node
   `tests/three_nodes.rs` (`a_task_through_a_relay_is_followed_to_done`, which also
-  drops the watch and gets `UnknownAssignee` on the next call,
-  `a_dropped_watch_is_closed_before_the_next_call_of_its_caller`,
-  `a_watch_call_cancelled_before_its_reply_leaves_nothing_watched`).
+  drops the subscription and gets `UnknownAssignee` on the next call,
+  `a_dropped_subscription_is_closed_before_the_next_call_of_its_caller`,
+  `a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed`).
 - The transcript: outstanding. `scripts/publish-demo.sh` produces it (three meshd
   in a line, the far node subscribes with `drone**`) on a host with IPv6.
 - Sans-IO (R-011, R-016) and the layers (R-017) are unchanged. The mesh matches a

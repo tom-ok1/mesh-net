@@ -2,9 +2,9 @@ use mesh_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 use messaging_proto::wire::{Entity, Message, Report, Status};
 use messaging_proto::{
     AcceptList, Accepts, BodyError, Cause, CreateError, Creation, Engine, EntityId, EntityKind,
-    EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError, TASK_RESEND_INTERVAL_MS,
-    TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView, Time, UpdateError,
-    WatchError, accepts,
+    EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError, SubscribeError,
+    TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
+    Time, UpdateError, accepts,
 };
 
 const KIND: TaskKind = TaskKind::from_raw(7);
@@ -16,7 +16,7 @@ fn node(n: u8) -> NodeId {
 fn engine(n: u8) -> Engine {
     let mut e = Engine::new(node(n), 1_000, [n; 32]);
     if let Ok(everything) = Pattern::prefix(Vec::new()) {
-        assert_eq!(e.watch(everything), Ok(()));
+        assert_eq!(e.subscribe(everything), Ok(()));
     }
     outputs(&mut e);
     e
@@ -809,7 +809,7 @@ fn pattern(s: &str) -> TestResult<Pattern> {
     Ok(s.parse()?)
 }
 
-fn subscriptions(out: &[Output]) -> Vec<Output> {
+fn mesh_subscriptions(out: &[Output]) -> Vec<Output> {
     out.iter()
         .filter(|o| matches!(o, Output::Subscribe(_) | Output::Unsubscribe(_)))
         .cloned()
@@ -831,7 +831,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
     assert_eq!(entity.accepts, vec![KIND]);
 
     let mut reader = bare(1);
-    reader.watch(pattern("**")?)?;
+    reader.subscribe(pattern("**")?)?;
     reader.receive_published(at(0), node(2), &topic("drone-b")?, payload);
     let record = reader.entity(at(0), &eid("drone-b")?).ok_or("not held")?;
     assert_eq!((record.id.as_str(), record.owner), ("drone-b", node(2)));
@@ -840,64 +840,65 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
 }
 
 #[test]
-fn watches_are_counted_per_pattern_and_drive_the_mesh_subscriptions() -> TestResult {
+fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
     let mut e = bare(1);
-    e.watch(pattern("drone**")?)?;
-    e.watch(pattern("drone**")?)?;
-    e.watch(pattern("car-a")?)?;
+    e.subscribe(pattern("drone**")?)?;
+    e.subscribe(pattern("drone**")?)?;
+    e.subscribe(pattern("car-a")?)?;
     assert_eq!(
-        subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(&outputs(&mut e)),
         vec![
             Output::Subscribe(pattern("drone**")?),
             Output::Subscribe(pattern("car-a")?)
         ]
     );
-    e.unwatch(&pattern("drone**")?);
-    e.unwatch(&pattern("not-watched")?);
-    assert!(subscriptions(&outputs(&mut e)).is_empty());
-    e.unwatch(&pattern("drone**")?);
+    e.unsubscribe(&pattern("drone**")?);
+    e.unsubscribe(&pattern("not-subscribed")?);
+    assert!(mesh_subscriptions(&outputs(&mut e)).is_empty());
+    e.unsubscribe(&pattern("drone**")?);
     assert_eq!(
-        subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(&outputs(&mut e)),
         vec![Output::Unsubscribe(pattern("drone**")?)]
     );
-    let held: Vec<(Pattern, usize)> = e.watches().map(|(p, n)| (p.clone(), n)).collect();
+    let held: Vec<(Pattern, usize)> = e.subscriptions().map(|(p, n)| (p.clone(), n)).collect();
     assert_eq!(held, vec![(pattern("car-a")?, 1)]);
     Ok(())
 }
 
 #[test]
-fn the_65th_watched_pattern_is_refused() -> TestResult {
+fn the_65th_subscribed_pattern_is_refused() -> TestResult {
     let mut e = bare(1);
     for i in 0..MAX_SUBSCRIPTIONS {
-        e.watch(pattern(&format!("p{i}"))?)?;
+        e.subscribe(pattern(&format!("p{i}"))?)?;
     }
     assert_eq!(
-        e.watch(pattern("one-more")?),
-        Err(WatchError::TooManyPatterns)
+        e.subscribe(pattern("one-more")?),
+        Err(SubscribeError::TooManyPatterns)
     );
-    e.watch(pattern("p0")?)?;
-    e.unwatch(&pattern("p1")?);
-    e.watch(pattern("one-more")?)?;
+    e.subscribe(pattern("p0")?)?;
+    e.unsubscribe(&pattern("p1")?);
+    e.subscribe(pattern("one-more")?)?;
     Ok(())
 }
 
 #[test]
-fn a_delivery_no_watch_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted() -> TestResult {
+fn a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted()
+-> TestResult {
     let mut owner = bare(2);
     owner.publish(at(0), new_entity("car-a", 10_000, vec![KIND])?)?;
     let (_, payload) = published(&mut owner).pop().ok_or("no publish")?;
     let mut reader = bare(1);
-    reader.watch(pattern("drone**")?)?;
+    reader.subscribe(pattern("drone**")?)?;
     reader.receive_published(at(0), node(2), &topic("car-a")?, &payload);
     reader.receive_published(at(0), node(2), &Topic::new(vec![b'd', 0xff])?, &payload);
     assert_eq!(reader.entities(at(0)).count(), 0);
     let counters = reader.counters();
-    assert_eq!((counters.unwatched, counters.undecodable), (1, 1));
+    assert_eq!((counters.unsubscribed, counters.undecodable), (1, 1));
     Ok(())
 }
 
 #[test]
-fn closing_the_last_watch_that_covers_a_record_forgets_it_unless_this_node_publishes_it()
+fn closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_node_publishes_it()
 -> TestResult {
     let mut other = bare(2);
     for id in ["drone-a", "drone-b", "car-a"] {
@@ -905,24 +906,24 @@ fn closing_the_last_watch_that_covers_a_record_forgets_it_unless_this_node_publi
     }
     let mut reader = bare(1);
     reader.publish(at(0), new_entity("mine", 10_000, vec![KIND])?)?;
-    reader.watch(pattern("drone**")?)?;
-    reader.watch(pattern("drone-a")?)?;
-    reader.watch(pattern("car-a")?)?;
+    reader.subscribe(pattern("drone**")?)?;
+    reader.subscribe(pattern("drone-a")?)?;
+    reader.subscribe(pattern("car-a")?)?;
     for (t, p) in published(&mut other) {
         reader.receive_published(at(1), node(2), &t, &p);
     }
     let ids = |e: &Engine| -> Vec<String> { e.entities(at(2)).map(|r| r.id.to_string()).collect() };
     assert_eq!(ids(&reader), vec!["car-a", "drone-a", "drone-b", "mine"]);
-    reader.unwatch(&pattern("drone**")?);
+    reader.unsubscribe(&pattern("drone**")?);
     assert_eq!(ids(&reader), vec!["car-a", "drone-a", "mine"]);
-    reader.unwatch(&pattern("drone-a")?);
-    reader.unwatch(&pattern("car-a")?);
+    reader.unsubscribe(&pattern("drone-a")?);
+    reader.unsubscribe(&pattern("car-a")?);
     assert_eq!(ids(&reader), vec!["mine"]);
     Ok(())
 }
 
 #[test]
-fn a_task_needs_a_watched_record_of_its_assignee() -> TestResult {
+fn a_task_needs_a_record_of_its_assignee_from_a_subscription() -> TestResult {
     let mut owner = bare(2);
     owner.publish(at(0), new_entity("pump", 600_000, vec![KIND])?)?;
     let sent = published(&mut owner);
@@ -944,7 +945,7 @@ fn a_task_needs_a_watched_record_of_its_assignee() -> TestResult {
         Err(CreateError::UnknownAssignee)
     );
 
-    author.watch(pattern("pump")?)?;
+    author.subscribe(pattern("pump")?)?;
     for (t, p) in &sent {
         author.receive_published(at(1), node(2), t, p);
     }
@@ -960,7 +961,7 @@ fn a_task_needs_a_watched_record_of_its_assignee() -> TestResult {
 }
 
 #[test]
-fn a_publisher_learns_of_another_owner_only_while_it_watches_the_id() -> TestResult {
+fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> TestResult {
     let mut low = bare(1);
     low.publish(at(0), new_entity("x", 10_000, Vec::new())?)?;
     let sent = published(&mut low);
@@ -973,7 +974,7 @@ fn a_publisher_learns_of_another_owner_only_while_it_watches_the_id() -> TestRes
             .is_ok()
     );
 
-    high.watch(pattern("x")?)?;
+    high.subscribe(pattern("x")?)?;
     for (t, p) in &sent {
         high.receive_published(at(2), node(1), t, p);
     }
