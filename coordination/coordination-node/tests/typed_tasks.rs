@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use coordination_node::{
     CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityType, Error, Event,
-    Finished, Handler, NewTask, Outcome, Pattern, Running, Started, Step, TaskKind, TaskState,
+    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
     TaskStep, TaskType, TypedTask, accepts,
 };
 use mesh_node::{Discovery, NodeConfig, node_id};
@@ -97,11 +97,11 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     Ok(config)
 }
 
-fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
+fn start(config: NodeConfig) -> TestResult<(StartedOn, std::net::SocketAddr)> {
     let mesh = mesh_node::start(config)?;
     let addr = mesh.local_addr;
     let (parts, _notices) = mesh.into_parts();
-    let node = coordination_node::start(parts)?;
+    let node = coordination_node::start_on(parts)?;
     Ok((node, addr))
 }
 

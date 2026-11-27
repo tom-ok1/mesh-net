@@ -6,23 +6,22 @@
 //! ones its open subscriptions cover, and each [`Subscription`] holds a mesh
 //! subscription for as long as it is open (docs/adr/0013).
 //!
-//! [`start`] takes a mesh node the application started itself, over QUIC or over
-//! its own raw links (docs/adr/0008, docs/adr/0009), and from then on reads every
-//! delivery of that node (docs/adr/0012). The mesh node's address and notices stay
-//! with the application. Like mesh-node it spawns nothing: keep [`Runner::run`]
-//! polled for as long as the node should run; it drives the mesh node as well.
+//! [`start`] builds a mesh node over QUIC from a [`Config`] and starts coordination on
+//! it (docs/adr/0015). [`start_on`] starts coordination on a mesh node the caller built
+//! with mesh-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
+//! settings [`Config`] does not hold; the mesh node's address and notices then stay with
+//! the caller (docs/adr/0012). Either way coordination reads every delivery of that
+//! node. Like mesh-node it spawns nothing: keep [`Runner::run`] polled for as long as
+//! the node should run; it drives the mesh node as well.
 //!
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use mesh_node::{NodeConfig, node_id};
-//! use coordination_node::{EntityId, EntityKind, NewEntity};
+//! use coordination_node::{Config, EntityId, EntityKind, NewEntity, NodeId};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = NodeConfig::new([7; 32], "[::]:7300".parse()?, vec![node_id([8; 32])]);
-//! let mesh = mesh_node::start(config)?;
-//! let (parts, _notices) = mesh.into_parts();
-//! let node = coordination_node::start(parts)?;
+//! let peer = NodeId::from_bytes([0xab; 32]);
+//! let node = coordination_node::start(Config::new([7; 32], "[::]:7300".parse()?, vec![peer]))?;
 //! let coordination = node.handle.clone();
 //! let running = node.runner.run();
 //! coordination
@@ -46,6 +45,7 @@ mod typed;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -57,8 +57,11 @@ pub use coordination_proto::{
     encode_body,
 };
 use coordination_proto::{Creation, Engine, Output};
-use mesh_node::{Deliveries, HandleError, MeshHandle};
-pub use mesh_node::{MeshParts, NodeId, RuntimeError, Status as MeshStatus};
+use mesh_node::{Deliveries, Discovery, HandleError, MeshHandle, NodeConfig};
+pub use mesh_node::{
+    MeshParts, NodeId, Notice, Notices, RuntimeError, StartError as MeshStartError,
+    Status as MeshStatus,
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::sys::Clock;
@@ -113,10 +116,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Why [`start`] failed.
+/// Why [`start`] or [`start_on`] failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StartError {
+    /// The mesh node could not be built: a trusted id that is not a usable key, or a
+    /// socket that could not be bound.
+    Mesh(MeshStartError),
     /// The OS random source could not seed the task ids.
     Random(getrandom::Error),
 }
@@ -124,6 +130,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartError::Mesh(e) => e.fmt(f),
             StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
         }
     }
@@ -132,15 +139,82 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            StartError::Mesh(e) => Some(e),
             StartError::Random(e) => Some(e),
         }
     }
 }
 
-/// A started node: talk to it through `handle` and keep `runner.run()` polled.
+/// What an application must say to join a mesh over QUIC, and nothing that tunes one
+/// (docs/adr/0015). Build it with [`Config::new`] and adjust the public fields; for
+/// anything else, build the mesh node with mesh-node and use [`start_on`].
+///
+/// ```
+/// use coordination_node::{Config, NodeId};
+///
+/// # fn main() -> Result<(), std::net::AddrParseError> {
+/// let peer = NodeId::from_bytes([0xab; 32]);
+/// let config = Config::new([7; 32], "[::]:7300".parse()?, vec![peer]);
+/// assert!(config.dial.is_empty());
+/// assert!(config.discover);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Config {
+    /// The 32-byte Ed25519 secret seed of this node's key.
+    pub seed: [u8; 32],
+    /// The QUIC listen address, normally `[::]:port` (dual-stack).
+    pub listen: SocketAddr,
+    /// The other trusted nodes. This node's own id is always trusted.
+    pub trust: Vec<NodeId>,
+    /// Addresses to keep a link to regardless of discovery.
+    pub dial: Vec<SocketAddr>,
+    /// Whether to find neighbours on every non-loopback interface (docs/adr/0007);
+    /// with it off, a node links only to `dial` and to whoever dials it.
+    pub discover: bool,
+}
+
+impl Config {
+    /// A node with the given key, listen address and trusted peers, discovering on
+    /// every non-loopback interface, with no static dials.
+    #[must_use]
+    pub fn new(seed: [u8; 32], listen: SocketAddr, trust: Vec<NodeId>) -> Self {
+        Self {
+            seed,
+            listen,
+            trust,
+            dial: Vec::new(),
+            discover: true,
+        }
+    }
+}
+
+/// A node started by [`start`]: talk to it through `handle` and keep `runner.run()`
+/// polled.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Started {
+    /// This node's id.
+    pub node_id: NodeId,
+    /// The address the QUIC listener is bound to (useful with port 0).
+    pub local_addr: SocketAddr,
+    /// The interface applications program against. Cheap to clone; the node stops
+    /// once every clone is dropped.
+    pub handle: CoordinationHandle,
+    /// Things the mesh node reports about itself, such as a link refused at the
+    /// neighbour limit.
+    pub notices: Notices,
+    /// Drives the mesh node and the engine.
+    pub runner: Runner,
+}
+
+/// A node started by [`start_on`]: like [`Started`], without the address and the
+/// notices, which stay with the caller of mesh-node.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StartedOn {
     /// This node's id.
     pub node_id: NodeId,
     /// The interface applications program against. Cheap to clone; the node stops
@@ -172,7 +246,38 @@ impl Runner {
     }
 }
 
-/// Starts coordination on a mesh node the caller started: pass the [`MeshParts`] of
+/// Builds a mesh node over QUIC from `config`, with mesh-node's default timing, and
+/// starts coordination on it with [`start_on`]. Must be called inside a tokio
+/// runtime; nothing is sent until [`Runner::run`] is polled.
+///
+/// # Errors
+///
+/// [`StartError::Mesh`] if a trusted id is not a usable key or a socket cannot be
+/// bound, or [`StartError::Random`] if the OS random source fails.
+pub fn start(config: Config) -> Result<Started, StartError> {
+    let mut mesh = NodeConfig::new(config.seed, config.listen, config.trust);
+    mesh.dial = config.dial;
+    if !config.discover {
+        mesh.discovery = Discovery::Off;
+    }
+    let mesh = mesh_node::start(mesh).map_err(StartError::Mesh)?;
+    let local_addr = mesh.local_addr;
+    let (parts, notices) = mesh.into_parts();
+    let StartedOn {
+        node_id,
+        handle,
+        runner,
+    } = start_on(parts)?;
+    Ok(Started {
+        node_id,
+        local_addr,
+        handle,
+        notices,
+        runner,
+    })
+}
+
+/// Starts coordination on a mesh node the caller built: pass the [`MeshParts`] of
 /// mesh-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
 /// inside a tokio runtime. Reads the wall clock once, for the first entity version,
 /// and 32 bytes from the OS random source, for the task ids.
@@ -183,8 +288,8 @@ impl Runner {
 ///
 /// # Errors
 ///
-/// [`StartError`] if the OS random source fails.
-pub fn start(mesh: MeshParts) -> Result<Started, StartError> {
+/// [`StartError::Random`] if the OS random source fails.
+pub fn start_on(mesh: MeshParts) -> Result<StartedOn, StartError> {
     let MeshParts {
         node_id,
         handle: mesh,
@@ -213,7 +318,7 @@ pub fn start(mesh: MeshParts) -> Result<Started, StartError> {
             () = driver.run(inbox, dropped, deliveries) => Ok(()),
         }
     };
-    Ok(Started {
+    Ok(StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
         runner: Runner(Box::pin(running)),

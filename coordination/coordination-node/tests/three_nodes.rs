@@ -2,14 +2,15 @@
 //! loopback, A - B - C. A subscribes to C's entity, creates a task for it through
 //! the relay B, and C's agent follows it to DONE, ok, which A sees. Once A's
 //! subscription is dropped, A forgets the entity before its next call and can no
-//! longer create a task for it.
+//! longer create a task for it. Two nodes started from `Config` alone, through
+//! `start`, exchange an entity (docs/adr/0015).
 
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event, NewEntity,
-    Outcome, Pattern, Seen, Started, Subscription, TaskKind, TaskState, TaskType, accepts,
-    decode_body, encode_body,
+    Config, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
+    NewEntity, Outcome, Pattern, Seen, StartedOn, Subscription, TaskKind, TaskState, TaskType,
+    accepts, decode_body, encode_body,
 };
 use mesh_node::{Discovery, NodeConfig, node_id};
 use serde::{Deserialize, Serialize};
@@ -77,11 +78,11 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     Ok(config)
 }
 
-fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
+fn start(config: NodeConfig) -> TestResult<(StartedOn, std::net::SocketAddr)> {
     let mesh = mesh_node::start(config)?;
     let addr = mesh.local_addr;
     let (parts, _notices) = mesh.into_parts();
-    let node = coordination_node::start(parts)?;
+    let node = coordination_node::start_on(parts)?;
     Ok((node, addr))
 }
 
@@ -374,9 +375,43 @@ async fn the_runner_stops_with_the_last_handle_even_if_a_mesh_handle_is_kept() -
     let mesh = mesh_node::start(config([63; 32], &[])?)?;
     let kept = mesh.handle.clone();
     let (parts, _notices) = mesh.into_parts();
-    let node = coordination_node::start(parts)?;
+    let node = coordination_node::start_on(parts)?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
     drop(kept);
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult {
+    let (sa, sb) = ([65; 32], [66; 32]);
+    let mut b_config = Config::new(sb, "127.0.0.1:0".parse()?, vec![node_id(sa)]);
+    b_config.discover = false;
+    let b = coordination_node::start(b_config)?;
+    let mut a_config = Config::new(sa, "127.0.0.1:0".parse()?, vec![node_id(sb)]);
+    a_config.discover = false;
+    a_config.dial = vec![b.local_addr];
+    let a = coordination_node::start(a_config)?;
+    assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
+
+    let (ma, mb) = (a.handle.clone(), b.handle.clone());
+    let runners = async {
+        let (ra, rb) = tokio::join!(a.runner.run(), b.runner.run());
+        ra.and(rb)
+    };
+    let driver = async {
+        let id = EntityId::new("pump-b")?;
+        let (pump, _subscription) = until_seen(&ma, &mb, &id).await?;
+        assert_eq!(pump.owner, node_id(sb));
+        assert_eq!(pump.value, Pump { on: true });
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = runners => Err(format!("a node stopped: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
 }
