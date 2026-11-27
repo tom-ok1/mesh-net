@@ -27,13 +27,16 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
 
     mesh-types ← mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
                                                         mesh-link ← mesh-link-quinn ← mesh-node
+                                                        mesh-link ← mesh-link-memory (tests)
     mesh-types ← coordination-proto (sans-IO) ← coordination-sim (+ mesh-sim)
                                            ← coordination-node (+ mesh-node)
 
 - mesh-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - mesh-runtime is generic over the mesh-link contract. Only mesh-node (embedded by meshd) picks a concrete link.
 - Dependencies point downward only. Coordination reaches the mesh only through mesh-node,
-  mesh-sim and mesh-types (R-017).
+  mesh-sim and mesh-types, and through mesh-link-memory in dev dependencies only (R-017).
+- Applications start coordination with `coordination_node::start(Config)`; an embedder with
+  its own link builds the mesh node with mesh-node and calls `start_on` (docs/adr/0015).
 
 ## Rules
 

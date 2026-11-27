@@ -1,6 +1,6 @@
 # 0015: An application starts coordination with one call, and tests link in memory
 
-Status: proposed. Amends ADR 0012 (how coordination-node starts, what it re-exports,
+Status: proposed, implemented. Amends ADR 0012 (how coordination-node starts, what it re-exports,
 the contract crates of R-017). Independent of ADR 0014, which changes what
 coordination-node offers once it runs; either can land first.
 
@@ -91,7 +91,8 @@ adds one function and five fields, and these rules keep it there:
 - There is no `start_with` in coordination-node. A link is a mesh concept, and the
   one who writes a link already programs against mesh-node's link contract.
 - coordination-node re-exports from mesh-node only what its own signatures name:
-  `MeshParts`, `MeshStatus`, `NodeId`, `Notices`, `Notice`, `RuntimeError`.
+  `MeshParts`, `MeshStatus`, `NodeId`, `Notices`, `Notice`, `RuntimeError`, and
+  mesh-node's `StartError` as `MeshStartError`, which `StartError::Mesh` wraps.
 
 ### mesh-link-memory
 

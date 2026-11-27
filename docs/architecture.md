@@ -2,9 +2,9 @@
 
 Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the link
 contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer in
-docs/adr/0011, the mesh contract and the layer's name in docs/adr/0012, and publishing
-to subscribers in docs/adr/0013. Crate names and boundaries are enforced by
-`harness/arch.toml`.
+docs/adr/0011, the mesh contract and the layer's name in docs/adr/0012, publishing
+to subscribers in docs/adr/0013, and how coordination starts and the in-memory link in
+docs/adr/0015. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -16,7 +16,8 @@ to subscribers in docs/adr/0013. Crate names and boundaries are enforced by
 
 The layer of a crate is the directory it lives in. Dependencies point downward only,
 and a coordination crate reaches the mesh only through the contract crates mesh-node,
-mesh-sim and mesh-types, dev dependencies included (R-017, `cargo xtask arch-check`).
+mesh-sim and mesh-types, dev dependencies included, and through mesh-link-memory as a
+dev dependency only (R-017, `cargo xtask arch-check`).
 
 ## Mesh crates (`mesh/`)
 
@@ -29,6 +30,7 @@ mesh-sim and mesh-types, dev dependencies included (R-017, `cargo xtask arch-che
 | mesh-link | Link contract (traits/types) every transport implements | — |
 | mesh-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link (ADR 0009) | mesh-link, mesh-identity |
 | mesh-link-quinn | QUIC implementation of mesh-link | mesh-link, mesh-link-tls, mesh-wire, mesh-identity |
+| mesh-link-memory | In-memory implementation of mesh-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed (ADR 0015) | mesh-link |
 | mesh-runtime | Drives mesh-proto over any mesh-link | mesh-proto, mesh-link, mesh-wire, mesh-identity |
 | mesh-sim | Deterministic simulator driving mesh-proto directly | mesh-proto, mesh-wire, mesh-identity |
 | mesh-node | The composition: builds a running node, picks concrete link(s); embeddable (ADR 0005) | all product crates except mesh-sim |
@@ -38,6 +40,8 @@ mesh-sim and mesh-types, dev dependencies included (R-017, `cargo xtask arch-che
 mesh-types ← mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← mesh-node ← meshd
                                               ↑            ↑           ↑
                                            mesh-sim    mesh-link ← mesh-link-tls ← mesh-link-quinn
+                                                           ↑
+                                                       mesh-link-memory   (tests: through start_with)
 ```
 
 ## Coordination crates (`coordination/`)
@@ -46,14 +50,22 @@ mesh-types ← mesh-wire ← mesh-identity ← mesh-proto ← mesh-runtime ← m
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | mesh-types |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a mesh-sim network | coordination-proto, mesh-sim, mesh-types |
-| coordination-node | The composition: takes the `MeshParts` of a started mesh-node and drives the engine over it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, mesh-node |
+| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on the `MeshParts` of a mesh node the caller built with mesh-node (docs/adr/0015); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, mesh-node; mesh-link-memory in tests |
 
 ```
 mesh-types ← coordination-proto ← coordination-sim
                                 ← coordination-node
 mesh-sim   ← coordination-sim
 mesh-node  ← coordination-node
+mesh-link-memory ⇠ coordination-node   (dev dependency only)
 ```
+
+An application of the coordination layer depends on coordination-node only and starts
+with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
+told to join a mesh (key, listen address, trusted nodes, static dials, discovery) and
+nothing that tunes one. Whatever else, such as its own link or protocol timing, it
+builds with mesh-node and passes to `start_on`. coordination-node re-exports from
+mesh-node only the types its own signatures name.
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as mesh-runtime
 does in its own; no other coordination file does (R-001, R-002).
@@ -99,7 +111,9 @@ without touching mesh-proto or mesh-runtime.
   mesh-link-quinn) is chosen by mesh-node.
 
 An embedder can also supply its own raw channels and beacon through mesh-node's
-`start_with` and `start_with_static` (docs/adr/0008, docs/adr/0009). The channels
+`start_with` and `start_with_static` (docs/adr/0008, docs/adr/0009). mesh-link-memory
+is such a pair, in memory: tests above the link run the real mesh-proto, mesh-runtime
+and TLS over it without binding a socket (docs/adr/0015). The channels
 carry bytes only; mesh-node secures each one with the same TLS 1.3 as QUIC
 (mesh-link-tls), so the embedder never handles keys, and mesh-node still names no
 concrete link there.
