@@ -1,214 +1,22 @@
 //! ADR 0009: an embedder plugs raw channels and a beacon into mesh-node with
-//! `start_with` and `start_with_static`, using only what mesh-node re-exports and
-//! without ever handling a key. The channels here are an in-memory radio: a range
-//! table decides which frames and beacon datagrams arrive, so taking a node out of
-//! range silences its channels for good (a channel may go silent, never resume after
-//! a gap) and the mesh routes around it, then relinks once the node is back in range.
+//! `start_with` and `start_with_static` without ever handling a key. The channels
+//! here are mesh-link-memory's in-memory radio (docs/adr/0015): a range table decides
+//! which frames and beacon datagrams arrive, so taking a node out of range silences
+//! its channels for good (a channel may go silent, never resume after a gap) and the
+//! mesh routes around it, then relinks once the node is back in range.
 //! The node secures every channel itself, so a peer outside the trust list gets no
 //! link even though the radio carries its bytes. A publish crosses a relay that does
 //! not subscribe without the relay's application seeing it (ADR 0013).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mesh_link_memory::Air;
 use mesh_node::{
-    BeaconEvent, Config, Interface, LinkBeacon, LinkConfig, LinkError, LinkErrorKind, LinkReceiver,
-    LinkSender, MAX_MESSAGE_LEN, MeshHandle, NodeId, RawTransport, RuntimeConfig, Source,
-    StartedWith, Topic, node_id, start_with, start_with_static,
+    Config, LinkConfig, MeshHandle, NodeId, RuntimeConfig, Source, StartedWith, Topic, node_id,
+    start_with, start_with_static,
 };
-use tokio::sync::mpsc;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-const RADIO: Interface = Interface::from_index(1);
-
-#[derive(Default)]
-struct Air {
-    out_of_range: BTreeSet<(usize, usize)>,
-    inboxes: BTreeMap<usize, mpsc::UnboundedSender<Offer>>,
-    beacons: BTreeMap<usize, mpsc::UnboundedSender<BeaconEvent>>,
-}
-
-impl Air {
-    fn in_range(&self, a: usize, b: usize) -> bool {
-        !self.out_of_range.contains(&(a.min(b), a.max(b)))
-    }
-}
-
-type Shared = Arc<Mutex<Air>>;
-
-fn lock(air: &Shared) -> Result<std::sync::MutexGuard<'_, Air>, LinkError> {
-    air.lock()
-        .map_err(|_| LinkError::new(LinkErrorKind::Transport))
-}
-
-struct Offer {
-    dialer: usize,
-    to_dialer: mpsc::UnboundedSender<Vec<u8>>,
-    from_dialer: mpsc::UnboundedReceiver<Vec<u8>>,
-}
-
-struct RadioSender {
-    me: usize,
-    peer: usize,
-    air: Shared,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-    silenced: bool,
-}
-
-struct RadioReceiver {
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
-}
-
-impl LinkSender for RadioSender {
-    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
-        if message.len() > MAX_MESSAGE_LEN {
-            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
-        }
-        if self.silenced || !lock(&self.air)?.in_range(self.me, self.peer) {
-            self.silenced = true;
-            return Ok(());
-        }
-        self.tx
-            .send(message)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))
-    }
-}
-
-impl LinkReceiver for RadioReceiver {
-    async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-        self.rx
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))
-    }
-}
-
-struct RadioTransport {
-    me: usize,
-    air: Shared,
-    offers: tokio::sync::Mutex<mpsc::UnboundedReceiver<Offer>>,
-}
-
-impl RadioTransport {
-    fn sender(&self, peer: usize, tx: mpsc::UnboundedSender<Vec<u8>>) -> RadioSender {
-        RadioSender {
-            me: self.me,
-            peer,
-            air: Arc::clone(&self.air),
-            tx,
-            silenced: false,
-        }
-    }
-}
-
-impl RawTransport for RadioTransport {
-    type Addr = usize;
-    type Sender = RadioSender;
-    type Receiver = RadioReceiver;
-
-    async fn accept(&self) -> Result<(RadioSender, RadioReceiver), LinkError> {
-        let offer = self
-            .offers
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
-        Ok((
-            self.sender(offer.dialer, offer.to_dialer),
-            RadioReceiver {
-                rx: offer.from_dialer,
-            },
-        ))
-    }
-
-    async fn connect(&self, addr: &usize) -> Result<(RadioSender, RadioReceiver), LinkError> {
-        let (to_acceptor, from_dialer) = mpsc::unbounded_channel();
-        let (to_dialer, from_acceptor) = mpsc::unbounded_channel();
-        {
-            let air = lock(&self.air)?;
-            if !air.in_range(self.me, *addr) {
-                return Err(LinkError::new(LinkErrorKind::Transport));
-            }
-            air.inboxes
-                .get(addr)
-                .ok_or(LinkError::new(LinkErrorKind::Transport))?
-                .send(Offer {
-                    dialer: self.me,
-                    to_dialer,
-                    from_dialer,
-                })
-                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        }
-        Ok((
-            self.sender(*addr, to_acceptor),
-            RadioReceiver { rx: from_acceptor },
-        ))
-    }
-}
-
-struct RadioBeacon {
-    me: usize,
-    air: Shared,
-    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
-    up: Mutex<bool>,
-}
-
-impl LinkBeacon for RadioBeacon {
-    type Addr = usize;
-
-    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<usize> {
-        if interface != RADIO {
-            return None;
-        }
-        Some(usize::from_be_bytes(bytes.try_into().ok()?))
-    }
-
-    async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
-        if interface != RADIO {
-            return Ok(());
-        }
-        let air = lock(&self.air)?;
-        for (other, events) in &air.beacons {
-            if *other != self.me && air.in_range(self.me, *other) {
-                drop(events.send(BeaconEvent::Datagram {
-                    interface,
-                    bytes: datagram.clone(),
-                }));
-            }
-        }
-        Ok(())
-    }
-
-    async fn rescan(&self) -> Result<(), LinkError> {
-        let mut up = self
-            .up
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        if !*up {
-            *up = true;
-            let air = lock(&self.air)?;
-            if let Some(events) = air.beacons.get(&self.me) {
-                drop(events.send(BeaconEvent::InterfaceUp {
-                    interface: RADIO,
-                    addrs: vec![self.me.to_be_bytes().to_vec()],
-                }));
-            }
-        }
-        Ok(())
-    }
-
-    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        self.events
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))
-    }
-}
 
 fn seed(i: usize) -> [u8; 32] {
     [u8::try_from(i + 40).unwrap_or(u8::MAX); 32]
@@ -240,38 +48,6 @@ fn fast(config: &mut LinkConfig<usize>) {
     config.neighbours.expiry_ms = 1_000;
 }
 
-fn radio(air: &Shared, me: usize) -> TestResult<(RadioTransport, RadioBeacon)> {
-    let (offer_tx, offers) = mpsc::unbounded_channel();
-    let (event_tx, events) = mpsc::unbounded_channel();
-    let mut a = air.lock().map_err(|_| "poisoned")?;
-    a.inboxes.insert(me, offer_tx);
-    a.beacons.insert(me, event_tx);
-    Ok((
-        RadioTransport {
-            me,
-            air: Arc::clone(air),
-            offers: tokio::sync::Mutex::new(offers),
-        },
-        RadioBeacon {
-            me,
-            air: Arc::clone(air),
-            events: tokio::sync::Mutex::new(events),
-            up: Mutex::new(false),
-        },
-    ))
-}
-
-fn set_range(air: &Shared, a: usize, b: usize, in_range: bool) -> TestResult {
-    let mut air = air.lock().map_err(|_| "poisoned")?;
-    let pair = (a.min(b), a.max(b));
-    if in_range {
-        air.out_of_range.remove(&pair);
-    } else {
-        air.out_of_range.insert(pair);
-    }
-    Ok(())
-}
-
 async fn advance_until(
     handle: &MeshHandle,
     max_ms: u64,
@@ -297,11 +73,11 @@ fn three(nodes: Vec<StartedWith>) -> TestResult<(StartedWith, StartedWith, Start
 
 #[tokio::test(start_paused = true)]
 async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
-    let air = Shared::default();
+    let air = Air::new();
     let all = [0, 1, 2];
     let mut nodes = Vec::new();
     for me in all {
-        let (transport, _) = radio(&air, me).unwrap();
+        let (transport, _) = air.radio(me);
         let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
         fast(&mut config);
         config.dial = me.checked_sub(1).into_iter().collect();
@@ -309,7 +85,7 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
     }
     let (a, b, c) = three(nodes).unwrap();
     assert_eq!((a.node_id, c.node_id), (id(0), id(2)));
-    set_range(&air, 0, 2, false).unwrap();
+    air.set_range(0, 2, false);
     let (handle_a, mut deliveries_c) = (a.handle.clone(), c.deliveries);
     let driver = async {
         assert!(advance_until(&handle_a, 5_000, |s| s.reachable.contains(&id(2))).await);
@@ -335,18 +111,18 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() {
 
 #[tokio::test(start_paused = true)]
 async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe() {
-    let air = Shared::default();
+    let air = Air::new();
     let all = [0, 1, 2];
     let mut nodes = Vec::new();
     for me in all {
-        let (transport, _) = radio(&air, me).unwrap();
+        let (transport, _) = air.radio(me);
         let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
         fast(&mut config);
         config.dial = me.checked_sub(1).into_iter().collect();
         nodes.push(start_with_static(config, transport).unwrap());
     }
     let (a, b, c) = three(nodes).unwrap();
-    set_range(&air, 0, 2, false).unwrap();
+    air.set_range(0, 2, false);
     let (handle_a, handle_c) = (a.handle.clone(), c.handle.clone());
     let (mut deliveries_b, mut deliveries_c) = (b.deliveries, c.deliveries);
     let drone = Topic::new(b"drone-a".to_vec()).unwrap();
@@ -396,12 +172,12 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
 
 #[tokio::test(start_paused = true)]
 async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() {
-    let air = Shared::default();
+    let air = Air::new();
     let all = [0, 1, 2];
-    set_range(&air, 0, 2, false).unwrap();
+    air.set_range(0, 2, false);
     let mut nodes = Vec::new();
     for me in all {
-        let (transport, beacon) = radio(&air, me).unwrap();
+        let (transport, beacon) = air.radio(me);
         let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
         fast(&mut config);
         nodes.push(start_with(config, transport, beacon).unwrap());
@@ -415,13 +191,13 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() {
         );
         assert!(!handle_a.status().await.unwrap().adjacent.contains(&id(2)));
 
-        set_range(&air, 1, 2, false).unwrap();
+        air.set_range(1, 2, false);
         assert!(
             advance_until(&handle_a, 10_000, |s| !s.reachable.contains(&id(2))).await,
             "the route to c outlived the radio range"
         );
 
-        set_range(&air, 0, 2, true).unwrap();
+        air.set_range(0, 2, true);
         assert!(
             advance_until(&handle_a, 10_000, |s| s.adjacent.contains(&id(2))).await,
             "a never linked to c once in range"
@@ -437,9 +213,9 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_outside_the_trust_list_gets_no_link() {
-    let air = Shared::default();
-    let (transport_a, _) = radio(&air, 0).unwrap();
-    let (transport_b, _) = radio(&air, 1).unwrap();
+    let air = Air::new();
+    let (transport_a, _) = air.radio(0);
+    let (transport_b, _) = air.radio(1);
     let mut config_a = LinkConfig::new(seed(0), vec![]);
     fast(&mut config_a);
     let mut config_b = LinkConfig::new(seed(1), vec![id(0)]);

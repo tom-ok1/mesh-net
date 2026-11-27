@@ -478,6 +478,14 @@ name = "mesh-link"
 version = "0.0.0"
 
 [[package]]
+name = "mesh-link-memory"
+version = "0.0.0"
+dependencies = [
+ "mesh-link",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-link-quinn"
 version = "0.0.0"
 dependencies = [
@@ -510,6 +518,7 @@ version = "0.0.0"
 dependencies = [
  "mesh-identity",
  "mesh-link",
+ "mesh-link-memory",
  "mesh-link-quinn",
  "mesh-link-tls",
  "mesh-proto",

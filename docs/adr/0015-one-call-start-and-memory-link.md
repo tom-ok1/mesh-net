@@ -122,8 +122,11 @@ list for crates allowed in dev dependencies and rejects mesh-link-memory as a no
 or build dependency of a coordination crate.
 
 harness/arch.toml: mesh-link-memory may depend on mesh-link and forbids quinn,
-rustls, socket2, mesh-proto and mesh-runtime in its tree, as a concrete link does
-(R-012). coordination-node's entry is unchanged.
+rustls, mesh-proto and mesh-runtime in its tree, as a concrete link does (R-012).
+It does not forbid socket2: arch-check reads the features cargo unifies across the
+workspace, and since mesh-link-quinn turns on tokio's `net`, every crate that uses
+tokio reaches socket2 there, though mesh-link-memory asks for tokio's `sync` only.
+coordination-node's entry is unchanged.
 
 ### Names
 
@@ -201,6 +204,8 @@ Each step leaves `cargo xtask ci` passing. Step 1 stands without 2 and 3.
   application.
 - coordination-node's shipped tree still holds QUIC. Accepted: it is the
   composition.
+- That mesh-link-memory opens no socket is not enforced by arch-check (see R-017
+  above); its manifest and a review keep it so.
 
 ## Enforced by
 

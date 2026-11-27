@@ -50,6 +50,12 @@ why = "Concrete links implement mesh-link and nothing above it."
 workspace-deps = ["mesh-link", "mesh-link-tls", "mesh-wire", "mesh-identity"]
 forbid-transitive = ["mesh-proto", "mesh-runtime"]
 
+[crate.mesh-link-memory]
+rule = "R-012"
+why = "An in-memory link for tests (docs/adr/0015): it implements mesh-link and nothing above it, and holds no TLS; mesh-node secures its channels."
+workspace-deps = ["mesh-link"]
+forbid-transitive = ["quinn", "rustls", "mesh-proto", "mesh-runtime"]
+
 [crate.mesh-runtime]
 rule = "R-012"
 why = "mesh-runtime is generic over mesh-link; only the composition (mesh-node) picks a concrete link (docs/architecture.md#links)."

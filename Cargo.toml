@@ -21,6 +21,7 @@ mesh-identity = { path = "mesh/mesh-identity" }
 mesh-link = { path = "mesh/mesh-link" }
 mesh-link-quinn = { path = "mesh/mesh-link-quinn" }
 mesh-link-tls = { path = "mesh/mesh-link-tls" }
+mesh-link-memory = { path = "mesh/mesh-link-memory" }
 mesh-proto = { path = "mesh/mesh-proto" }
 mesh-runtime = { path = "mesh/mesh-runtime" }
 mesh-sim = { path = "mesh/mesh-sim" }
