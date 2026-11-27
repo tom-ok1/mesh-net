@@ -39,8 +39,8 @@ use std::fmt;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
-    Pattern, PublishError, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
+    CancelError, CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask,
+    Output, Pattern, PublishError, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
 pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
 use mesh_types::NodeId;
@@ -340,6 +340,19 @@ impl CoordinationSim {
         let now = self.local_now(i);
         let engine = self.engines.get_mut(i).ok_or(UpdateError::UnknownTask)?;
         let view = engine.update_task(now, id, state, detail)?;
+        self.flush(i);
+        Ok(view)
+    }
+
+    /// Node `i` asks the owner to cancel a task it authored (docs/adr/0014, Cancel).
+    ///
+    /// # Errors
+    ///
+    /// The engine's [`CancelError`].
+    pub fn cancel_task(&mut self, i: usize, id: TaskId) -> Result<TaskView, CancelError> {
+        let now = self.local_now(i);
+        let engine = self.engines.get_mut(i).ok_or(CancelError::UnknownTask)?;
+        let view = engine.cancel_task(now, id)?;
         self.flush(i);
         Ok(view)
     }

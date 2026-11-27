@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use coordination_proto::wire::{Entity, Message, Report, TaskStatus};
+use coordination_proto::wire::{Create, Entity, Message, Query, Report, TaskStatus};
 use coordination_proto::{
-    AcceptList, Accepts, BodyError, Cause, CreateError, Creation, Engine, EntityId, EntityKind,
-    EntityType, Event, NewEntity, NewTask, Outcome, Output, PublishError, SubscribeError,
+    Accepts, CancelError, Cause, CreateError, Creation, Engine, EntityId, EntityKind, EntityType,
+    Event, NewEntity, NewTask, Outcome, Output, PublishError, SubscribeError,
     TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
     Time, UpdateError, accepts,
 };
@@ -100,6 +100,10 @@ fn offered(out: &[Output]) -> Vec<TaskView> {
 
 fn encode(m: &Message) -> TestResult<Vec<u8>> {
     Ok(m.encode()?)
+}
+
+fn query(task: TaskId, cancel: bool) -> Message {
+    Message::Query(Query { task, cancel })
 }
 
 struct Pair {
@@ -201,7 +205,7 @@ fn the_author_repeats_the_create_until_a_status_then_only_queries() {
     p.author.handle_timeout(at(2_000));
     assert_eq!(
         sends(&mut p.author).unwrap(),
-        vec![(node(2), Message::Query(id))]
+        vec![(node(2), query(id, false))]
     );
 }
 
@@ -260,12 +264,12 @@ fn a_query_from_another_node_is_not_answered_and_an_unknown_id_is() {
     p.owner.receive_sent(at(1), node(1), &create);
     outputs(&mut p.owner);
     p.owner
-        .receive_sent(at(2), node(3), &encode(&Message::Query(id)).unwrap());
+        .receive_sent(at(2), node(3), &encode(&query(id, false)).unwrap());
     assert!(sends(&mut p.owner).unwrap().is_empty());
     assert_eq!(p.owner.counters().queries_dropped, 1);
     let other = TaskId::from_bytes([0xee; 16]);
     p.owner
-        .receive_sent(at(3), node(3), &encode(&Message::Query(other)).unwrap());
+        .receive_sent(at(3), node(3), &encode(&query(other, false)).unwrap());
     assert_eq!(
         sends(&mut p.owner).unwrap(),
         vec![(
@@ -657,63 +661,50 @@ fn two_seeds_give_different_task_ids() {
     assert_ne!(ids[0], ids[1]);
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Drone;
 impl EntityType for Drone {
-    const KIND: EntityKind = EntityKind::from_raw(1);
-    fn encode(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn decode(_: &[u8]) -> Result<Self, BodyError> {
-        Ok(Drone)
-    }
+    const NAME: &'static str = "test/Drone";
 }
-struct Map;
-impl EntityType for Map {
-    const KIND: EntityKind = EntityKind::from_raw(2);
-    fn encode(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn decode(_: &[u8]) -> Result<Self, BodyError> {
-        Ok(Map)
-    }
-}
+#[derive(serde::Serialize, serde::Deserialize)]
 struct GoTo;
 impl TaskType for GoTo {
-    const KIND: TaskKind = TaskKind::from_raw(10);
-    fn encode(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn decode(_: &[u8]) -> Result<Self, BodyError> {
-        Ok(GoTo)
-    }
+    const NAME: &'static str = "test/GoTo";
+    type Feedback = ();
+    type Result = ();
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Arm;
 impl TaskType for Arm {
-    const KIND: TaskKind = TaskKind::from_raw(11);
-    fn encode(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn decode(_: &[u8]) -> Result<Self, BodyError> {
-        Ok(Arm)
-    }
+    const NAME: &'static str = "test/Arm";
+    type Feedback = ();
+    type Result = ();
 }
 accepts!(Drone: GoTo, Arm);
-accepts!(Map:);
 
 fn kind_if_accepted<E: Accepts<T>, T: TaskType>(_: &E) -> TaskKind {
-    T::KIND
+    TaskKind::of::<T>()
 }
 
 #[test]
-fn the_macro_impls_and_list_agree() {
+fn a_kind_is_the_hash_of_its_name() {
+    assert_eq!(EntityKind::of::<Drone>(), EntityKind::named("test/Drone"));
     assert_eq!(
-        Drone::ACCEPTS,
-        &[
-            kind_if_accepted::<Drone, GoTo>(&Drone),
-            kind_if_accepted::<Drone, Arm>(&Drone)
-        ]
+        kind_if_accepted::<Drone, GoTo>(&Drone),
+        TaskKind::named("test/GoTo")
     );
-    assert!(Map::ACCEPTS.is_empty());
+    assert_eq!(
+        kind_if_accepted::<Drone, Arm>(&Drone),
+        TaskKind::named("test/Arm")
+    );
+    // FNV-1a 64 of the UTF-8 bytes, computed outside this crate.
+    assert_eq!(EntityKind::named("").as_raw(), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(TaskKind::named("a").as_raw(), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(
+        EntityKind::named("drone-mesh/Drone").as_raw(),
+        0x89db_1849_0d47_c184
+    );
+    assert_ne!(TaskKind::of::<GoTo>(), TaskKind::of::<Arm>());
 }
 
 mod prop {
@@ -754,7 +745,7 @@ mod prop {
 
         #[test]
         fn duplicated_and_reordered_statuses_never_move_a_task_backwards(
-            statuses in proptest::collection::vec((0u8..6, any::<bool>(), 0u8..3), 1..60),
+            statuses in proptest::collection::vec((0u8..8, any::<bool>(), 0u8..3), 1..60),
         ) {
             let mut p = Pair::new().unwrap();
             let (id, _) = p.create(0, 10_000).unwrap();
@@ -767,7 +758,9 @@ mod prop {
                     2 => TaskState::Done(Outcome::Ok),
                     3 => TaskState::Done(Outcome::Failed(Cause::Agent)),
                     4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
-                    _ => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
+                    5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
+                    6 => TaskState::Done(Outcome::Cancelled),
+                    _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
                 };
                 let bytes = encode(&Message::Status(TaskStatus {
                     task: id,
@@ -1044,5 +1037,310 @@ fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> T
         high.publish_entity(at(3), new_entity("x", 10_000, Vec::new())?),
         Err(PublishError::OwnedElsewhere(node(1)))
     );
+    Ok(())
+}
+
+// Cancel (docs/adr/0014).
+
+fn cancel_requests(out: &[Output]) -> Vec<TaskView> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Event(Event::TaskCancelRequested(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn deliver_all(from: &mut Engine, from_id: NodeId, to: &mut Engine, now: u64) -> TestResult {
+    for (_, m) in sends(from)? {
+        to.receive_sent(at(now), from_id, &encode(&m)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cancel_is_sent_at_once_as_a_create_before_a_status_and_a_query_after() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, _) = p.create(0, 10_000)?;
+    let view = p.author.cancel_task(at(10), id)?;
+    assert!(view.cancel_requested);
+    let sent = sends(&mut p.author)?;
+    let [(dst, Message::Create(c))] = sent.as_slice() else {
+        return Err(format!("expected one Create, got {sent:?}").into());
+    };
+    assert_eq!(*dst, node(2));
+    assert!(c.cancel);
+    assert_eq!(c.remaining_ms, 9_990);
+    assert_eq!(
+        p.author.poll_timeout(),
+        Some(at(10 + TASK_RESEND_INTERVAL_MS))
+    );
+
+    let mut q = Pair::new()?;
+    let (id, create) = q.create(0, 10_000)?;
+    q.owner.receive_sent(at(1), node(1), &create);
+    deliver_all(&mut q.owner, node(2), &mut q.author, 2)?;
+    q.author.cancel_task(at(3), id)?;
+    assert_eq!(sends(&mut q.author)?, vec![(node(2), query(id, true))]);
+    q.author.handle_timeout(at(3 + TASK_RESEND_INTERVAL_MS));
+    assert_eq!(sends(&mut q.author)?, vec![(node(2), query(id, true))]);
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    assert_eq!(offered(&outputs(&mut p.owner)).len(), 1);
+    p.author.cancel_task(at(2), id)?;
+    let sent = sends(&mut p.author)?;
+    let [(_, Message::Create(c))] = sent.as_slice() else {
+        return Err("expected a Create".into());
+    };
+    p.owner
+        .receive_sent(at(3), node(1), &encode(&Message::Create(c.clone()))?);
+    let owned = p.owner.task(&id).ok_or("owner forgot")?;
+    assert_eq!(owned.state, TaskState::Done(Outcome::Cancelled));
+    assert!(owned.detail.is_empty());
+    assert!(p.owner.pending(at(4)).is_empty());
+    deliver_all(&mut p.owner, node(2), &mut p.author, 4)?;
+    let authored = p.author.task(&id).ok_or("author forgot")?;
+    assert_eq!(authored.state, TaskState::Done(Outcome::Cancelled));
+    assert!(authored.cancel_requested);
+    assert!(
+        p.owner
+            .update_task(at(5), id, TaskState::Running, Vec::new())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cancel_that_arrives_before_the_create_stores_the_task_cancelled_and_never_offers_it()
+-> TestResult {
+    let mut p = Pair::new()?;
+    let (id, plain) = p.create(0, 10_000)?;
+    p.author.cancel_task(at(1), id)?;
+    let sent = sends(&mut p.author)?;
+    let [(_, Message::Create(c))] = sent.as_slice() else {
+        return Err("expected a Create".into());
+    };
+    p.owner
+        .receive_sent(at(2), node(1), &encode(&Message::Create(c.clone()))?);
+    let out = outputs(&mut p.owner);
+    assert!(offered(&out).is_empty());
+    assert_eq!(
+        p.owner.task(&id).ok_or("not stored")?.state,
+        TaskState::Done(Outcome::Cancelled)
+    );
+    // The first copy, without the flag, arrives late and changes nothing.
+    p.owner.receive_sent(at(3), node(1), &plain);
+    let out = outputs(&mut p.owner);
+    assert!(offered(&out).is_empty());
+    assert_eq!(
+        p.owner.task(&id).ok_or("forgot")?.state,
+        TaskState::Done(Outcome::Cancelled)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_queries_carry_it() -> TestResult
+{
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    p.owner
+        .update_task(at(2), id, TaskState::Running, b"half".to_vec())?;
+    outputs(&mut p.owner);
+    let ask = encode(&query(id, true))?;
+    let mut told = Vec::new();
+    let mut replies = 0;
+    for t in 3..10 {
+        p.owner.receive_sent(at(t), node(1), &ask);
+        let out = outputs(&mut p.owner);
+        told.extend(cancel_requests(&out));
+        replies += out
+            .iter()
+            .filter(|o| matches!(o, Output::Send { .. }))
+            .count();
+    }
+    assert_eq!(told.len(), 1);
+    assert!(told[0].cancel_requested);
+    assert_eq!(replies, 7);
+    let owned = p.owner.task(&id).ok_or("forgot")?;
+    assert_eq!(owned.state, TaskState::Running);
+    assert_eq!(owned.detail, b"half");
+    // A Create repeated with the flag does not tell it again either.
+    let mut c = match Message::decode(&create)? {
+        Message::Create(c) => c,
+        other => return Err(format!("not a Create: {other:?}").into()),
+    };
+    c.cancel = true;
+    p.owner
+        .receive_sent(at(11), node(1), &encode(&Message::Create(c))?);
+    assert!(cancel_requests(&outputs(&mut p.owner)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    let cancelled = TaskState::Done(Outcome::Cancelled);
+    assert_eq!(
+        p.owner.update_task(at(2), id, cancelled, Vec::new()),
+        Err(UpdateError::InvalidTransition {
+            from: TaskState::Pending,
+            to: cancelled
+        })
+    );
+    p.owner
+        .update_task(at(3), id, TaskState::Running, Vec::new())?;
+    assert_eq!(
+        p.owner.update_task(at(4), id, cancelled, Vec::new()),
+        Err(UpdateError::InvalidTransition {
+            from: TaskState::Running,
+            to: cancelled
+        })
+    );
+    p.owner
+        .receive_sent(at(5), node(1), &encode(&query(id, true))?);
+    let done = p
+        .owner
+        .update_task(at(6), id, cancelled, b"stopped".to_vec())?;
+    assert_eq!(done.state, cancelled);
+    assert_eq!(done.detail, b"stopped");
+
+    let mut q = Pair::new()?;
+    let (id, create) = q.create(0, 10_000)?;
+    q.owner.receive_sent(at(1), node(1), &create);
+    q.owner
+        .update_task(at(2), id, TaskState::Running, Vec::new())?;
+    q.owner
+        .receive_sent(at(3), node(1), &encode(&query(id, true))?);
+    let done = q
+        .owner
+        .update_task(at(4), id, TaskState::Done(Outcome::Ok), b"made it".to_vec())?;
+    assert_eq!(done.state, TaskState::Done(Outcome::Ok));
+    Ok(())
+}
+
+#[test]
+fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    outputs(&mut p.owner);
+    p.owner
+        .receive_sent(at(2), node(3), &encode(&query(id, true))?);
+    assert_eq!(p.owner.counters().queries_dropped, 1);
+    let mut forged = match Message::decode(&create)? {
+        Message::Create(c) => c,
+        other => return Err(format!("not a Create: {other:?}").into()),
+    };
+    forged.cancel = true;
+    p.owner
+        .receive_sent(at(3), node(3), &encode(&Message::Create(forged.clone()))?);
+    assert_eq!(p.owner.counters().creates_dropped, 1);
+    // A Create claiming another author, from that author, does not match the task.
+    let other = Create {
+        author: node(3),
+        ..forged
+    };
+    p.owner
+        .receive_sent(at(4), node(3), &encode(&Message::Create(other))?);
+    assert_eq!(p.owner.counters().creates_dropped, 2);
+    assert!(sends(&mut p.owner)?.is_empty());
+    assert_eq!(p.owner.task(&id).ok_or("forgot")?.state, TaskState::Pending);
+    Ok(())
+}
+
+#[test]
+fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    assert_eq!(
+        p.owner.cancel_task(at(2), id),
+        Err(CancelError::UnknownTask)
+    );
+    assert_eq!(
+        p.author.cancel_task(at(2), TaskId::from_bytes([0xee; 16])),
+        Err(CancelError::UnknownTask)
+    );
+    p.owner
+        .update_task(at(3), id, TaskState::Done(Outcome::Ok), Vec::new())?;
+    deliver_all(&mut p.owner, node(2), &mut p.author, 4)?;
+    assert_eq!(p.author.cancel_task(at(5), id), Err(CancelError::Ended));
+    assert!(sends(&mut p.author)?.is_empty());
+
+    let mut lost = Pair::new()?;
+    let (id, create) = lost.create(0, 10_000)?;
+    lost.owner.receive_sent(at(1), node(1), &create);
+    deliver_all(&mut lost.owner, node(2), &mut lost.author, 2)?;
+    let unknown = encode(&Message::Status(TaskStatus {
+        task: id,
+        report: None,
+    }))?;
+    lost.author.receive_sent(at(3), node(2), &unknown);
+    assert!(lost.author.task(&id).ok_or("forgot")?.lost);
+    assert_eq!(lost.author.cancel_task(at(4), id), Err(CancelError::Ended));
+    Ok(())
+}
+
+#[test]
+fn a_task_this_node_authored_and_owns_is_cancelled_here() -> TestResult {
+    let mut e = engine(1);
+    e.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
+    let new = || -> TestResult<NewTask> {
+        Ok(NewTask {
+            assignee: eid("e")?,
+            kind: KIND,
+            lifetime: Duration::from_secs(10),
+            spec: Vec::new(),
+        })
+    };
+    let Creation::Local(pending) = e.create_task(at(1), new()?)? else {
+        return Err("expected a local task".into());
+    };
+    let view = e.cancel_task(at(2), pending.id)?;
+    assert_eq!(view.state, TaskState::Done(Outcome::Cancelled));
+    assert_eq!(e.cancel_task(at(3), pending.id), Err(CancelError::Ended));
+
+    let Creation::Local(running) = e.create_task(at(4), new()?)? else {
+        return Err("expected a local task".into());
+    };
+    e.update_task(at(5), running.id, TaskState::Running, Vec::new())?;
+    outputs(&mut e);
+    e.cancel_task(at(6), running.id)?;
+    let out = outputs(&mut e);
+    assert_eq!(cancel_requests(&out).len(), 1);
+    assert!(!out.iter().any(|o| matches!(o, Output::Send { .. })));
+    e.update_task(
+        at(7),
+        running.id,
+        TaskState::Done(Outcome::Cancelled),
+        Vec::new(),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn after_the_owner_restarts_a_cancel_is_answered_unknown_and_the_task_is_lost() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner.receive_sent(at(1), node(1), &create);
+    deliver_all(&mut p.owner, node(2), &mut p.author, 2)?;
+    let mut restarted = engine(2);
+    p.author.cancel_task(at(3), id)?;
+    deliver_all(&mut p.author, node(1), &mut restarted, 4)?;
+    deliver_all(&mut restarted, node(2), &mut p.author, 5)?;
+    let view = p.author.task(&id).ok_or("forgot")?;
+    assert!(view.lost);
+    assert!(!view.state.is_done());
+    assert!(restarted.tasks().is_empty());
     Ok(())
 }

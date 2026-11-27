@@ -8,7 +8,9 @@
 //! that is its id, and a node reads the entities its subscriptions cover
 //! (docs/adr/0013). Bodies, specs and details are the application's bytes;
 //! coordination reads the envelope and never decodes them. Applications that embed
-//! coordination in Rust implement [`EntityType`] and [`TaskType`] for their own types.
+//! coordination in Rust derive serde for their own types and implement
+//! [`EntityType`] and [`TaskType`] by naming them; the typed entry encodes each as
+//! one CBOR item with [`encode_body`] (docs/adr/0014).
 //!
 //! ```
 //! use std::time::Duration;
@@ -45,12 +47,12 @@ mod types;
 pub mod wire;
 
 pub use engine::{
-    Counters, CreateError, Creation, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
-    PendingCreate, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS,
-    TaskView, UpdateError,
+    CancelError, Counters, CreateError, Creation, Engine, EntityRecord, Event, NewEntity, NewTask,
+    Output, PendingCreate, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS,
+    TASK_RETENTION_MS, TaskView, UpdateError,
 };
 pub use mesh_types::{MAX_SUBSCRIPTIONS, Pattern, Topic};
-pub use typed::{AcceptList, Accepts, BodyError, EntityType, TaskType};
+pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};
 pub use types::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState, Time,
 };

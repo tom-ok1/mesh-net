@@ -41,18 +41,20 @@
 //! ```
 
 mod sys;
+mod typed;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::marker::PhantomData;
 use std::pin::Pin;
 use std::time::Duration;
 
 pub use coordination_proto::{
-    AcceptList, Accepts, BodyError, Cause, Counters, CreateError, EntityId, EntityKind,
+    Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
     EntityRecord, EntityType, Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask,
     Outcome, Pattern, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS,
-    TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, accepts,
+    TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, accepts, decode_body,
+    encode_body,
 };
 use coordination_proto::{Creation, Engine, Output};
 use mesh_node::{Deliveries, HandleError, MeshHandle};
@@ -60,12 +62,16 @@ pub use mesh_node::{MeshParts, NodeId, RuntimeError, Status as MeshStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::sys::Clock;
+pub use crate::typed::{
+    Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
+};
+use crate::typed::{Release, ServerEvent};
 
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
 /// Why a [`CoordinationHandle`] request failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The publish was refused: `OwnedElsewhere` or `TooLarge`.
@@ -78,6 +84,13 @@ pub enum Error {
     Update(UpdateError),
     /// The subscription was refused: `TooManyPatterns`.
     Subscribe(SubscribeError),
+    /// The cancel was refused: `UnknownTask` or `Ended`.
+    Cancel(CancelError),
+    /// This node already serves the entity (docs/adr/0014, Handlers are the accept
+    /// list).
+    AlreadyServed,
+    /// A typed value could not be encoded.
+    Body(BodyError),
     /// The node has stopped.
     Stopped,
 }
@@ -90,6 +103,9 @@ impl fmt::Display for Error {
             Error::NoRoute => f.write_str("no route to the task's owner"),
             Error::Update(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
+            Error::Cancel(e) => e.fmt(f),
+            Error::AlreadyServed => f.write_str("this node already serves the entity"),
+            Error::Body(e) => write!(f, "could not encode: {e}"),
             Error::Stopped => f.write_str("the coordination node has stopped"),
         }
     }
@@ -179,20 +195,22 @@ pub fn start(mesh: MeshParts) -> Result<Started, StartError> {
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
-    let (unsubscribe, unsubscribes) = mpsc::unbounded_channel();
+    let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
     let driver = Driver {
         engine,
         clock: Clock::start(),
         mesh,
         events,
-        unsubscribe,
+        closed,
+        served: BTreeMap::new(),
+        generation: 0,
     };
     let running = async move {
         tokio::select! {
             biased;
             stopped = runner.run() => stopped,
-            () = driver.run(inbox, unsubscribes, deliveries) => Ok(()),
+            () = driver.run(inbox, dropped, deliveries) => Ok(()),
         }
     };
     Ok(Started {
@@ -261,7 +279,10 @@ impl Filter {
         match (self, event) {
             (Filter::Entities(p), Event::EntityChanged(r)) => p.matches(r.id.topic()),
             (Filter::Entities(p), Event::EntityExpired { id, .. }) => p.matches(id.topic()),
-            (Filter::Tasks, Event::TaskChanged(_) | Event::TaskLost(_))
+            (
+                Filter::Tasks,
+                Event::TaskChanged(_) | Event::TaskLost(_) | Event::TaskCancelRequested(_),
+            )
             | (Filter::Offers, Event::TaskOffered(_)) => true,
             _ => false,
         }
@@ -272,13 +293,22 @@ impl Filter {
 #[derive(Debug)]
 struct Open {
     pattern: Pattern,
-    unsubscribe: mpsc::UnboundedSender<Pattern>,
+    closed: mpsc::UnboundedSender<Closed>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        drop(self.unsubscribe.send(self.pattern.clone()));
+        drop(self.closed.send(Closed::Subscription(self.pattern.clone())));
     }
+}
+
+/// Something dropped that the driver closes before it serves the next call.
+#[derive(Debug)]
+enum Closed {
+    /// One subscription to this pattern.
+    Subscription(Pattern),
+    /// The server of this entity.
+    Server(EntityId),
 }
 
 impl Subscription {
@@ -473,8 +503,8 @@ impl CoordinationHandle {
         self.ask(|reply| Command::Tasks { reply }).await
     }
 
-    /// Every task this node authored or owns, then each change: `TaskChanged` and
-    /// `TaskLost` events.
+    /// Every task this node authored or owns, then each change: `TaskChanged`,
+    /// `TaskLost` and `TaskCancelRequested` events.
     ///
     /// # Errors
     ///
@@ -491,7 +521,9 @@ impl CoordinationHandle {
         ))
     }
 
-    /// Attaches as the agent of the entities this node owns.
+    /// Attaches as the agent of the entities this node owns, except the ones it
+    /// serves with handlers ([`CoordinationHandle::serve`]). It learns of a cancel
+    /// request from [`CoordinationHandle::watch_tasks`].
     ///
     /// # Errors
     ///
@@ -511,7 +543,7 @@ impl CoordinationHandle {
     }
 
     /// The agent moves a task this node owns forward, or changes its detail while
-    /// RUNNING.
+    /// RUNNING. It ends a task as cancelled only after its author asked.
     ///
     /// # Errors
     ///
@@ -532,6 +564,20 @@ impl CoordinationHandle {
         .map_err(Error::Update)
     }
 
+    /// Asks the owner to stop a task this node authored. The request is repeated
+    /// with every Create and Query for the task, and the outcome tells whether the
+    /// owner cancelled it (docs/adr/0014, Cancel).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cancel`] with `UnknownTask` if this node did not author it, or
+    /// `Ended` if it is DONE or reported lost; or [`Error::Stopped`].
+    pub async fn cancel_task(&self, id: TaskId) -> Result<TaskView, Error> {
+        self.ask(|reply| Command::Cancel { id, reply })
+            .await?
+            .map_err(Error::Cancel)
+    }
+
     /// Messages the engine dropped, by reason.
     ///
     /// # Errors
@@ -550,59 +596,31 @@ impl CoordinationHandle {
         self.ask(|reply| Command::MeshStatus { reply }).await?
     }
 
-    /// Publishes `value` as entity `id`, accepting every task type its
-    /// [`accepts!`] declaration lists.
+    /// Publishes `value` as entity `id`, accepting no task. An entity that takes
+    /// tasks is published through the [`Served`] handle of
+    /// [`CoordinationHandle::serve`], which lists the kinds that have a handler.
     ///
     /// # Errors
     ///
-    /// As [`CoordinationHandle::publish_entity_raw`].
-    pub async fn publish_entity<E: AcceptList + Clone>(
+    /// [`Error::Body`] if `value` cannot be encoded, or as
+    /// [`CoordinationHandle::publish_entity_raw`].
+    pub async fn publish_entity<E: EntityType + Clone>(
         &self,
         id: &EntityId,
         lifetime: Duration,
         value: &E,
     ) -> Result<Seen<E>, Error> {
-        self.publish_entity_accepting(id, lifetime, E::ACCEPTS, value)
-            .await
-    }
-
-    /// Publishes `value` as entity `id`, accepting only `accepts`, which narrows the
-    /// type's list for this one entity. Kinds outside [`AcceptList::ACCEPTS`] are
-    /// left out.
-    ///
-    /// # Errors
-    ///
-    /// As [`CoordinationHandle::publish_entity_raw`].
-    pub async fn publish_entity_accepting<E: AcceptList + Clone>(
-        &self,
-        id: &EntityId,
-        lifetime: Duration,
-        accepts: &[TaskKind],
-        value: &E,
-    ) -> Result<Seen<E>, Error> {
-        let accepts: Vec<TaskKind> = accepts
-            .iter()
-            .copied()
-            .filter(|k| E::ACCEPTS.contains(k))
-            .collect();
         let record = self
             .publish_entity_raw(NewEntity {
                 id: id.clone(),
-                kind: E::KIND,
+                kind: EntityKind::of::<E>(),
                 lifetime,
-                accepts,
+                accepts: Vec::new(),
                 live: true,
-                body: value.encode(),
+                body: encode_body(value).map_err(Error::Body)?,
             })
             .await?;
-        Ok(Seen {
-            id: record.id,
-            owner: record.owner,
-            version: record.entity.version,
-            live: true,
-            accepts: record.entity.accepts,
-            value: value.clone(),
-        })
+        Ok(seen_published(record, value))
     }
 
     /// The entities of type `E` this node holds whose ids `pattern` matches. A
@@ -621,7 +639,7 @@ impl CoordinationHandle {
             .entities_raw()
             .await?
             .into_iter()
-            .filter(|r| r.entity.kind == E::KIND && pattern.matches(r.id.topic()))
+            .filter(|r| r.entity.kind == EntityKind::of::<E>() && pattern.matches(r.id.topic()))
             .map(seen::<E>)
             .collect();
         let undecodable = seen.iter().filter(|s| s.is_err()).count();
@@ -636,10 +654,12 @@ impl CoordinationHandle {
     /// Creates a task of type `T` for an entity whose type accepts it. Whether the
     /// assignee accepts the kind is still decided from the envelope it published,
     /// so a subscription must cover the assignee unless this node publishes it.
+    /// The task follows its steps from here on ([`TypedTask::next`]).
     ///
     /// # Errors
     ///
-    /// As [`CoordinationHandle::create_task_raw`].
+    /// [`Error::Body`] if the spec cannot be encoded, or as
+    /// [`CoordinationHandle::create_task_raw`].
     pub async fn create_task<E, T>(
         &self,
         assignee: &Seen<E>,
@@ -650,31 +670,23 @@ impl CoordinationHandle {
         E: Accepts<T>,
         T: TaskType,
     {
-        let view = self
-            .create_task_raw(NewTask {
-                assignee: assignee.id.clone(),
-                kind: T::KIND,
-                lifetime,
-                spec: task.encode(),
-            })
-            .await?;
-        Ok(TypedTask {
-            view,
-            kind: PhantomData,
-        })
+        typed::create(self, &assignee.id, lifetime, task).await
     }
 }
 
-/// A task created with [`CoordinationHandle::create_task`]: its view, and the type of its spec.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypedTask<T> {
-    /// The task as stored.
-    pub view: TaskView,
-    kind: PhantomData<fn() -> T>,
+fn seen_published<E: Clone>(record: EntityRecord, value: &E) -> Seen<E> {
+    Seen {
+        id: record.id,
+        owner: record.owner,
+        version: record.entity.version,
+        live: record.entity.live,
+        accepts: record.entity.accepts,
+        value: value.clone(),
+    }
 }
 
 fn seen<E: EntityType>(record: EntityRecord) -> Result<Seen<E>, Undecodable> {
-    match E::decode(&record.entity.body) {
+    match decode_body::<E>(&record.entity.body) {
         Ok(value) => Ok(Seen {
             id: record.id,
             owner: record.owner,
@@ -745,6 +757,58 @@ enum Command {
     MeshStatus {
         reply: Reply<Result<MeshStatus, Error>>,
     },
+    Cancel {
+        id: TaskId,
+        reply: Reply<Result<TaskView, CancelError>>,
+    },
+    Task {
+        id: TaskId,
+        reply: Reply<Option<TaskView>>,
+    },
+    Events {
+        reply: Reply<broadcast::Receiver<Event>>,
+    },
+    Serve {
+        id: EntityId,
+        kinds: Vec<TaskKind>,
+        reply: Reply<Result<OpenedServer, Error>>,
+    },
+    PublishServed {
+        entity: NewEntity,
+        reply: Reply<Result<EntityRecord, PublishError>>,
+    },
+    ServerUpdate {
+        server: ServerId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+        reply: Reply<Result<TaskView, UpdateError>>,
+    },
+}
+
+/// One server of one entity: a later server of the same entity has another
+/// generation, so an update from a released one is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerId {
+    entity: EntityId,
+    generation: u64,
+}
+
+/// A server the driver has registered, on its way to the caller. It releases the
+/// entity when dropped, so a caller that stopped waiting leaves nothing served.
+struct OpenedServer {
+    server: ServerId,
+    offers: mpsc::UnboundedReceiver<ServerEvent>,
+    release: Release,
+}
+
+/// The driver's side of a server: the kinds it has handlers for, where its offers
+/// go, and the tasks it was handed that have not ended.
+struct ServedEntity {
+    generation: u64,
+    kinds: Vec<TaskKind>,
+    offers: mpsc::UnboundedSender<ServerEvent>,
+    handed: BTreeSet<TaskId>,
 }
 
 impl fmt::Debug for Command {
@@ -762,6 +826,12 @@ impl fmt::Debug for Command {
             Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
             Command::MeshStatus { .. } => "MeshStatus",
+            Command::Cancel { .. } => "Cancel",
+            Command::Task { .. } => "Task",
+            Command::Events { .. } => "Events",
+            Command::Serve { .. } => "Serve",
+            Command::PublishServed { .. } => "PublishServed",
+            Command::ServerUpdate { .. } => "ServerUpdate",
         })
     }
 }
@@ -771,14 +841,16 @@ struct Driver {
     clock: Clock,
     mesh: MeshHandle,
     events: broadcast::Sender<Event>,
-    unsubscribe: mpsc::UnboundedSender<Pattern>,
+    closed: mpsc::UnboundedSender<Closed>,
+    served: BTreeMap<EntityId, ServedEntity>,
+    generation: u64,
 }
 
 impl Driver {
     async fn run(
         mut self,
         mut inbox: mpsc::Receiver<Command>,
-        mut unsubscribes: mpsc::UnboundedReceiver<Pattern>,
+        mut dropped: mpsc::UnboundedReceiver<Closed>,
         mut deliveries: Deliveries,
     ) {
         loop {
@@ -786,13 +858,13 @@ impl Driver {
             tokio::select! {
                 command = inbox.recv() => match command {
                     Some(command) => {
-                        self.close_dropped_subscriptions(&mut unsubscribes);
+                        self.close_dropped(&mut dropped);
                         self.flush().await;
                         self.command(command).await;
                     }
                     None => return,
                 },
-                Some(pattern) = unsubscribes.recv() => self.engine.unsubscribe(&pattern),
+                Some(closed) = dropped.recv() => self.close(closed),
                 delivery = deliveries.next() => match delivery {
                     Some(d) => {
                         let now = self.clock.now();
@@ -808,10 +880,125 @@ impl Driver {
         }
     }
 
-    fn close_dropped_subscriptions(&mut self, unsubscribes: &mut mpsc::UnboundedReceiver<Pattern>) {
-        while let Ok(pattern) = unsubscribes.try_recv() {
-            self.engine.unsubscribe(&pattern);
+    fn close_dropped(&mut self, closes: &mut mpsc::UnboundedReceiver<Closed>) {
+        while let Ok(closed) = closes.try_recv() {
+            self.close(closed);
         }
+    }
+
+    fn close(&mut self, closed: Closed) {
+        match closed {
+            Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
+            Closed::Server(id) => self.release(&id),
+        }
+    }
+
+    /// The server of `id` was dropped: the tasks its handlers held RUNNING end
+    /// failed, the PENDING ones it was handed go back to `agent()`, and the entity
+    /// is published again accepting nothing if it listed any kind. An update its
+    /// handlers still send is refused, so none moves a task after this.
+    fn release(&mut self, id: &EntityId) {
+        let Some(entity) = self.served.remove(id) else {
+            return;
+        };
+        let now = self.clock.now();
+        for task in entity.handed {
+            match self.engine.task(&task) {
+                Some(view) if view.state == TaskState::Running => {
+                    let failed = TaskState::Done(Outcome::Failed(Cause::Agent));
+                    drop(self.engine.update_task(now, task, failed, Vec::new()));
+                }
+                Some(view) if view.state == TaskState::Pending => {
+                    drop(self.events.send(Event::TaskOffered(view)));
+                }
+                _ => {}
+            }
+        }
+        let republish = self
+            .engine
+            .entity(now, id)
+            .filter(|r| r.owner == self.engine.node_id() && !r.entity.accepts.is_empty())
+            .map(|r| NewEntity {
+                id: r.id.clone(),
+                kind: r.entity.kind,
+                lifetime: Duration::from_millis(r.entity.lifetime_ms),
+                accepts: Vec::new(),
+                live: r.entity.live,
+                body: r.entity.body.clone(),
+            });
+        if let Some(entity) = republish {
+            drop(self.engine.publish_entity(now, entity));
+        }
+    }
+
+    fn unserved(&self, tasks: Vec<TaskView>) -> Vec<TaskView> {
+        tasks
+            .into_iter()
+            .filter(|t| !self.served.contains_key(&t.assignee))
+            .collect()
+    }
+
+    fn serve(
+        &mut self,
+        now: coordination_proto::Time,
+        id: EntityId,
+        kinds: Vec<TaskKind>,
+    ) -> Result<OpenedServer, Error> {
+        if self.served.contains_key(&id) {
+            return Err(Error::AlreadyServed);
+        }
+        let (offers, received) = mpsc::unbounded_channel();
+        let mut handed = BTreeSet::new();
+        for task in self.engine.pending(now) {
+            if task.assignee == id {
+                handed.insert(task.id);
+                drop(offers.send(ServerEvent::Offered(task)));
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.served.insert(
+            id.clone(),
+            ServedEntity {
+                generation: self.generation,
+                kinds,
+                offers,
+                handed,
+            },
+        );
+        Ok(OpenedServer {
+            server: ServerId {
+                entity: id.clone(),
+                generation: self.generation,
+            },
+            offers: received,
+            release: Release::new(id, self.closed.clone()),
+        })
+    }
+
+    /// Hands an event to its readers. A task offered for a served entity goes to
+    /// its server only; a cancel request goes to its server as well.
+    fn route(&mut self, event: Event) {
+        match &event {
+            Event::TaskOffered(view) => {
+                if let Some(served) = self.served.get_mut(&view.assignee) {
+                    served.handed.insert(view.id);
+                    drop(served.offers.send(ServerEvent::Offered(view.clone())));
+                    return;
+                }
+            }
+            Event::TaskCancelRequested(view) => {
+                if let Some(served) = self.served.get(&view.assignee) {
+                    drop(served.offers.send(ServerEvent::CancelRequested(view.id)));
+                }
+            }
+            Event::TaskChanged(view) if view.state.is_done() => {
+                if let Some(served) = self.served.get_mut(&view.assignee) {
+                    served.handed.remove(&view.id);
+                }
+            }
+            _ => {}
+        }
+        drop(self.events.send(event));
     }
 
     async fn command(&mut self, command: Command) {
@@ -836,7 +1023,7 @@ impl Driver {
                         events: self.events.subscribe(),
                         open: Open {
                             pattern,
-                            unsubscribe: self.unsubscribe.clone(),
+                            closed: self.closed.clone(),
                         },
                     }
                 });
@@ -851,9 +1038,12 @@ impl Driver {
                 drop(reply.send((self.engine.tasks(), self.events.subscribe())));
             }
             Command::Agent { reply } => {
-                drop(reply.send((self.engine.pending(now), self.events.subscribe())));
+                let pending = self.unserved(self.engine.pending(now));
+                drop(reply.send((pending, self.events.subscribe())));
             }
-            Command::Pending { reply } => drop(reply.send(self.engine.pending(now))),
+            Command::Pending { reply } => {
+                drop(reply.send(self.unserved(self.engine.pending(now))));
+            }
             Command::CountUndecodable { n, reply } => {
                 self.engine.count_undecodable_bodies(n);
                 let _ = reply.send(());
@@ -868,6 +1058,38 @@ impl Driver {
             Command::MeshStatus { reply } => {
                 let status = self.mesh.status().await.map_err(|_| Error::Stopped);
                 drop(reply.send(status));
+            }
+            Command::Cancel { id, reply } => drop(reply.send(self.engine.cancel_task(now, id))),
+            Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
+            Command::Events { reply } => drop(reply.send(self.events.subscribe())),
+            Command::Serve { id, kinds, reply } => {
+                drop(reply.send(self.serve(now, id, kinds)));
+            }
+            Command::PublishServed { mut entity, reply } => {
+                entity.accepts = self
+                    .served
+                    .get(&entity.id)
+                    .map(|s| s.kinds.clone())
+                    .unwrap_or_default();
+                drop(reply.send(self.engine.publish_entity(now, entity)));
+            }
+            Command::ServerUpdate {
+                server,
+                id,
+                state,
+                detail,
+                reply,
+            } => {
+                let current = self
+                    .served
+                    .get(&server.entity)
+                    .is_some_and(|s| s.generation == server.generation);
+                let result = if current {
+                    self.engine.update_task(now, id, state, detail)
+                } else {
+                    Err(UpdateError::UnknownTask)
+                };
+                drop(reply.send(result));
             }
         }
     }
@@ -903,7 +1125,7 @@ impl Driver {
                     drop(self.mesh.publish(topic, payload).await);
                 }
                 Output::Send { dst, payload } => drop(self.mesh.send(dst, payload).await),
-                Output::Event(event) => drop(self.events.send(event)),
+                Output::Event(event) => self.route(event),
             }
         }
     }

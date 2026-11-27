@@ -148,51 +148,90 @@ impl fmt::Display for InvalidEntityId {
 
 impl std::error::Error for InvalidEntityId {}
 
-/// The kind of an entity: a number chosen by applications that names both what the
-/// body means and how it is encoded. Coordination compares kinds and never interprets them.
+/// FNV-1a, 64 bits, of `bytes` (docs/adr/0014, Kinds are names).
+const fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut rest = bytes;
+    while let [byte, tail @ ..] = rest {
+        hash ^= u64::from_le_bytes([*byte, 0, 0, 0, 0, 0, 0, 0]);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        rest = tail;
+    }
+    hash
+}
+
+/// The kind of an entity: names both what the body means and how it is encoded.
+/// Coordination compares kinds and never interprets them. A typed kind is the
+/// FNV-1a 64-bit hash of the type's name (docs/adr/0014); the name never travels.
 ///
 /// ```
 /// use coordination_proto::EntityKind;
 ///
 /// assert_eq!(EntityKind::from_raw(3).as_raw(), 3);
+/// assert_eq!(EntityKind::named("a"), EntityKind::from_raw(0xaf63_dc4c_8601_ec8c));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EntityKind(u16);
+pub struct EntityKind(u64);
 
 impl EntityKind {
-    /// Wraps the application's number.
+    /// Wraps a number, for an adapter that learns kinds at run time.
     #[must_use]
-    pub const fn from_raw(raw: u16) -> Self {
+    pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
-    /// The application's number.
+    /// The kind of the name `name`, as `<application>/<Type>`.
     #[must_use]
-    pub const fn as_raw(self) -> u16 {
+    pub const fn named(name: &str) -> Self {
+        Self(fnv1a64(name.as_bytes()))
+    }
+
+    /// The kind of the entity type `E`: the hash of [`EntityType::NAME`](crate::EntityType::NAME).
+    #[must_use]
+    pub const fn of<E: crate::EntityType>() -> Self {
+        Self::named(E::NAME)
+    }
+
+    /// The number.
+    #[must_use]
+    pub const fn as_raw(self) -> u64 {
         self.0
     }
 }
 
-/// The kind of a task, chosen by applications like [`EntityKind`].
+/// The kind of a task, made like [`EntityKind`].
 ///
 /// ```
 /// use coordination_proto::TaskKind;
 ///
 /// assert_eq!(TaskKind::from_raw(9).as_raw(), 9);
+/// assert_eq!(TaskKind::named("a").as_raw(), 0xaf63_dc4c_8601_ec8c);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskKind(u16);
+pub struct TaskKind(u64);
 
 impl TaskKind {
-    /// Wraps the application's number.
+    /// Wraps a number, for an adapter that learns kinds at run time.
     #[must_use]
-    pub const fn from_raw(raw: u16) -> Self {
+    pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
-    /// The application's number.
+    /// The kind of the name `name`, as `<application>/<Type>`.
     #[must_use]
-    pub const fn as_raw(self) -> u16 {
+    pub const fn named(name: &str) -> Self {
+        Self(fnv1a64(name.as_bytes()))
+    }
+
+    /// The kind of the task type `T`: the hash of [`TaskType::NAME`](crate::TaskType::NAME).
+    #[must_use]
+    pub const fn of<T: crate::TaskType>() -> Self {
+        Self::named(T::NAME)
+    }
+
+    /// The number.
+    #[must_use]
+    pub const fn as_raw(self) -> u64 {
         self.0
     }
 }
@@ -273,6 +312,9 @@ pub enum Outcome {
     Ok,
     /// It failed, for this cause.
     Failed(Cause),
+    /// It stopped because its author asked: the engine ended it while PENDING, or
+    /// the agent did after the request (docs/adr/0014, Cancel).
+    Cancelled,
 }
 
 /// Why a task failed.
@@ -285,4 +327,6 @@ pub enum Cause {
     Expired,
     /// The assignee does not accept its kind.
     KindNotAccepted,
+    /// A typed server could not decode its spec; no handler ran.
+    SpecUndecodable,
 }

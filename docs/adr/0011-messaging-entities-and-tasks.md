@@ -4,7 +4,10 @@ Status: accepted. Depends on ADR 0010. Amended by ADR 0012: the crates are
 coordination-proto, coordination-sim and coordination-node, the node starts on a mesh
 node the caller started, and several interface names changed. ADR 0013 changes how
 entities are published and read: on the topic that is their id, with no id in the
-envelope, and only by the nodes whose subscriptions cover them.
+envelope, and only by the nodes whose subscriptions cover them. ADR 0014 changes the
+typed entry, the kinds, the task messages and outcomes, the wire format and the
+interface: bodies are derived with serde and encoded as CBOR, a kind is the hash of
+a type's name, a task can be cancelled, and handlers are the accept list.
 
 ## Context
 

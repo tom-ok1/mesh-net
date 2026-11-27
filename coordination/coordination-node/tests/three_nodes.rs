@@ -7,54 +7,65 @@
 use std::time::Duration;
 
 use coordination_node::{
-    BodyError, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
+    CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event, NewEntity,
     Outcome, Pattern, Seen, Started, Subscription, TaskKind, TaskState, TaskType, accepts,
+    decode_body, encode_body,
 };
 use mesh_node::{Discovery, NodeConfig, node_id};
+use serde::{Deserialize, Serialize};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(45);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Pump {
     on: bool,
 }
 
 impl EntityType for Pump {
-    const KIND: EntityKind = EntityKind::from_raw(40);
-    fn encode(&self) -> Vec<u8> {
-        vec![u8::from(self.on)]
-    }
-    fn decode(body: &[u8]) -> Result<Self, BodyError> {
-        match body {
-            [0] => Ok(Pump { on: false }),
-            [1] => Ok(Pump { on: true }),
-            _ => Err(BodyError::new("not a pump")),
-        }
-    }
+    const NAME: &'static str = "test/Pump";
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Start {
     litres: u8,
 }
 
 impl TaskType for Start {
-    const KIND: TaskKind = TaskKind::from_raw(41);
-    fn encode(&self) -> Vec<u8> {
-        vec![self.litres]
-    }
-    fn decode(spec: &[u8]) -> Result<Self, BodyError> {
-        match spec {
-            [litres] => Ok(Start { litres: *litres }),
-            _ => Err(BodyError::new("not a start")),
-        }
-    }
+    const NAME: &'static str = "test/Start";
+    type Feedback = ();
+    type Result = ();
 }
 
 accepts!(Pump: Start);
+
+/// Publishes a pump that accepts `Start` through the raw entry, for the tests that
+/// drive the agent by hand.
+async fn publish_pump(
+    at: &CoordinationHandle,
+    id: &EntityId,
+    lifetime: Duration,
+) -> TestResult<Seen<Pump>> {
+    at.publish_entity_raw(NewEntity {
+        id: id.clone(),
+        kind: EntityKind::of::<Pump>(),
+        lifetime,
+        accepts: vec![TaskKind::of::<Start>()],
+        live: true,
+        body: encode_body(&Pump { on: true })?,
+    })
+    .await?;
+    let pattern = Pattern::topic(id.topic());
+    let seen = at
+        .entities::<Pump>(&pattern)
+        .await?
+        .into_iter()
+        .find_map(Result::ok)
+        .ok_or("the pump vanished")?;
+    Ok(seen)
+}
 
 fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
     let mut config = NodeConfig::new(
@@ -84,9 +95,7 @@ async fn until_seen(
     let pattern = Pattern::topic(id.topic());
     let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
-        owner
-            .publish_entity(id, Duration::from_mins(1), &Pump { on: false })
-            .await?;
+        publish_pump(owner, id, Duration::from_mins(1)).await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -126,7 +135,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         let id = EntityId::new("pump-c")?;
         let (pump, pump_subscription) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(pump.owner, node_id(sc));
-        assert_eq!(pump.accepts, vec![Start::KIND]);
+        assert_eq!(pump.accepts, vec![TaskKind::of::<Start>()]);
 
         let mut agent = mc.agent().await?;
         let (_, mut watch) = ma.watch_tasks().await?;
@@ -135,7 +144,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
             .await?;
         let offered = agent.next().await.ok_or("agent stopped")?;
         assert_eq!(offered.id, task.view.id);
-        assert_eq!(Start::decode(&offered.spec)?, Start { litres: 5 });
+        assert_eq!(decode_body::<Start>(&offered.spec)?, Start { litres: 5 });
         mc.update_task(offered.id, TaskState::Running, b"filling".to_vec())
             .await?;
         mc.update_task(offered.id, TaskState::Done(Outcome::Ok), b"5 l".to_vec())
@@ -289,9 +298,7 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
         let runner = node.runner.run();
         let first = async {
             let id = EntityId::new("self")?;
-            let pump = coordination
-                .publish_entity(&id, Duration::from_mins(1), &Pump { on: true })
-                .await?;
+            let pump = publish_pump(&coordination, &id, Duration::from_mins(1)).await?;
             let task = coordination
                 .create_task(&pump, Duration::from_secs(1), &Start { litres: 1 })
                 .await?;
@@ -314,9 +321,7 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
     let runner = node.runner.run();
     let body = async {
         let id = EntityId::new("pump")?;
-        let pump = m
-            .publish_entity(&id, Duration::from_mins(10), &Pump { on: true })
-            .await?;
+        let pump = publish_pump(&m, &id, Duration::from_mins(10)).await?;
         let mut agent = m.agent().await?;
         let task = m
             .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
@@ -342,9 +347,9 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
     let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
-        m.publish_entity_raw(coordination_node::NewEntity {
+        m.publish_entity_raw(NewEntity {
             id: EntityId::new("bad")?,
-            kind: Pump::KIND,
+            kind: EntityKind::of::<Pump>(),
             lifetime: Duration::from_mins(1),
             accepts: vec![],
             live: true,

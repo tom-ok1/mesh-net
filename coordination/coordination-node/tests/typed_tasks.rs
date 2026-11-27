@@ -1,0 +1,426 @@
+//! docs/adr/0014: derived types only, an entity served with handlers, a task client,
+//! typed steps, cancel, and a dropped server. The relay test runs three nodes over
+//! QUIC on loopback, A - B - C; the others run one node.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+use std::time::Duration;
+
+use coordination_node::{
+    CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityType, Error, Event,
+    Finished, Handler, NewTask, Outcome, Pattern, Running, Started, Step, TaskKind, TaskState,
+    TaskStep, TaskType, TypedTask, accepts,
+};
+use mesh_node::{Discovery, NodeConfig, node_id};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PROBE: Duration = Duration::from_millis(100);
+const DEADLINE: Duration = Duration::from_secs(45);
+const LIFETIME: Duration = Duration::from_mins(1);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Pump {
+    on: bool,
+}
+
+impl EntityType for Pump {
+    const NAME: &'static str = "test/Pump";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Fill {
+    litres: u8,
+    hold: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Level {
+    litres: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Filled {
+    litres: u8,
+}
+
+impl TaskType for Fill {
+    const NAME: &'static str = "test/Fill";
+    type Feedback = Level;
+    type Result = Filled;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Drain;
+
+impl TaskType for Drain {
+    const NAME: &'static str = "test/Drain";
+    type Feedback = ();
+    type Result = ();
+}
+
+accepts!(Pump: Fill, Drain);
+
+/// Reports one litre, then ends ok once `gate` opens, or, for a held task, ends
+/// cancelled once its author asks.
+fn filler(gate: Arc<Notify>, calls: Arc<AtomicUsize>) -> impl Handler<Fill> {
+    move |task: Running<Fill>| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let gate = Arc::clone(&gate);
+        async move {
+            if task.feedback(&Level { litres: 1 }).await.is_err() {
+                return task.fail(None);
+            }
+            if task.spec().hold {
+                task.until_cancel_requested().await;
+                return task.cancelled(None);
+            }
+            gate.notified().await;
+            let litres = task.spec().litres;
+            task.succeed(&Filled { litres })
+        }
+    }
+}
+
+fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
+    let mut config = NodeConfig::new(
+        seed,
+        "127.0.0.1:0".parse()?,
+        trust.iter().map(|s| node_id(*s)).collect(),
+    );
+    config.discovery = Discovery::Off;
+    Ok(config)
+}
+
+fn start(config: NodeConfig) -> TestResult<(Started, std::net::SocketAddr)> {
+    let mesh = mesh_node::start(config)?;
+    let addr = mesh.local_addr;
+    let (parts, _notices) = mesh.into_parts();
+    let node = coordination_node::start(parts)?;
+    Ok((node, addr))
+}
+
+/// Reads steps until one `wanted` accepts, failing on a detail that does not decode.
+async fn until(
+    task: &mut TypedTask<Fill>,
+    wanted: impl Fn(&TaskStep<Fill>) -> bool,
+) -> TestResult<TaskStep<Fill>> {
+    loop {
+        let step = task.next().await.ok_or("the steps ended")??;
+        if wanted(&step) {
+            return Ok(step);
+        }
+    }
+}
+
+fn reported_level(step: &TaskStep<Fill>) -> bool {
+    matches!(step, Step::Running(Some(_)))
+}
+
+fn done(step: &TaskStep<Fill>) -> bool {
+    matches!(step, Step::Done(..))
+}
+
+/// Runs `body` on one node beside its runner.
+async fn on_one_node<F, Fut>(seed: u8, body: F) -> TestResult
+where
+    F: FnOnce(CoordinationHandle) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let (node, _) = start(config([seed; 32], &[])?)?;
+    let handle = node.handle.clone();
+    let runner = node.runner.run();
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = runner => Err(format!("stopped: {r:?}").into()),
+            r = body(handle) => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a_task_cancelled()
+-> TestResult {
+    let (sa, sb, sc) = ([71; 32], [72; 32], [73; 32]);
+    let (c, c_addr) = start(config(sc, &[sa, sb])?)?;
+    let mut b_config = config(sb, &[sa, sc])?;
+    b_config.dial = vec![c_addr];
+    let (b, b_addr) = start(b_config)?;
+    let mut a_config = config(sa, &[sb, sc])?;
+    a_config.dial = vec![b_addr];
+    let (a, _) = start(a_config)?;
+
+    let (ma, mc) = (a.handle.clone(), c.handle.clone());
+    let keep_b = b.handle.clone();
+    let runners = async {
+        let (ra, rb, rc) = tokio::join!(a.runner.run(), b.runner.run(), c.runner.run());
+        ra.and(rb).and(rc)
+    };
+    let gate = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let driver = async {
+        let id = EntityId::new("pump-c")?;
+        let (pump, tasks) = mc
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(Arc::clone(&gate), Arc::clone(&calls)))
+            .start()
+            .await?;
+        let work = async {
+            let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
+            assert_eq!(seen.accepts, vec![TaskKind::of::<Fill>()]);
+
+            let fill = ma.task_client::<Pump, Fill>(&id).await?;
+            loop {
+                pump.publish(LIFETIME, &Pump { on: true }).await?;
+                if tokio::time::timeout(PROBE, fill.ready()).await.is_ok() {
+                    break;
+                }
+            }
+            let held = ma.entities::<Pump>(&Pattern::topic(id.topic())).await?;
+            let [Ok(record)] = held.as_slice() else {
+                return Err(format!("A holds {held:?}").into());
+            };
+            assert_eq!(record.accepts, vec![TaskKind::of::<Fill>()]);
+
+            let drain = ma.task_client::<Pump, Drain>(&id).await?;
+            assert_eq!(
+                drain.create(LIFETIME, &Drain).await.map(|t| t.id()),
+                Err(Error::Create(CreateError::KindNotAccepted)),
+                "a declared type with no handler is accepted"
+            );
+
+            let mut task = fill
+                .create(
+                    LIFETIME,
+                    &Fill {
+                        litres: 5,
+                        hold: false,
+                    },
+                )
+                .await?;
+            assert_eq!(task.next().await.ok_or("no first step")??, Step::Pending);
+            assert_eq!(
+                until(&mut task, reported_level).await?,
+                Step::Running(Some(Level { litres: 1 }))
+            );
+            gate.notify_one();
+            assert_eq!(
+                until(&mut task, done).await?,
+                Step::Done(Outcome::Ok, Some(Filled { litres: 5 }))
+            );
+            assert!(task.next().await.is_none(), "steps after DONE");
+
+            let mut held = fill
+                .create(
+                    LIFETIME,
+                    &Fill {
+                        litres: 9,
+                        hold: true,
+                    },
+                )
+                .await?;
+            until(&mut held, reported_level).await?;
+            held.cancel().await?;
+            assert_eq!(
+                until(&mut held, done).await?,
+                Step::Done(Outcome::Cancelled, None)
+            );
+            assert_eq!(held.cancel().await, Err(Error::Cancel(CancelError::Ended)));
+
+            assert!(keep_b.tasks().await?.is_empty(), "the relay held a task");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            () = tasks => Err("the server stopped".into()),
+            r = work => r,
+        }
+    };
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = runners => Err(format!("a node stopped: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity() -> TestResult {
+    on_one_node(81, |m| async move {
+        let id = EntityId::new("pump")?;
+        let gate = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (pump, tasks) = m
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(Arc::clone(&gate), Arc::clone(&calls)))
+            .start()
+            .await?;
+        let again = m.serve::<Pump>(&id).start().await.map(drop);
+        assert_eq!(again, Err(Error::AlreadyServed));
+
+        let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
+        let mut task = m
+            .create_task(
+                &seen,
+                LIFETIME,
+                &Fill {
+                    litres: 1,
+                    hold: true,
+                },
+            )
+            .await?;
+        tokio::select! {
+            () = tasks => return Err("the server stopped".into()),
+            r = until(&mut task, reported_level) => { r?; }
+        }
+        // `tasks` was moved into the select and dropped with it.
+        assert_eq!(
+            until(&mut task, done).await?,
+            Step::Done(Outcome::Failed(Cause::Agent), None)
+        );
+        let record = m.entities_raw().await?;
+        assert!(
+            record.iter().all(|r| r.entity.accepts.is_empty()),
+            "the entity still lists a kind nothing runs: {record:?}"
+        );
+        let (_, tasks) = m
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(gate, calls))
+            .start()
+            .await?;
+        drop(tasks);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_spec_that_does_not_decode_fails_without_calling_the_handler() -> TestResult {
+    on_one_node(82, |m| async move {
+        let id = EntityId::new("pump")?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (pump, tasks) = m
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(Arc::new(Notify::new()), Arc::clone(&calls)))
+            .start()
+            .await?;
+        pump.publish(LIFETIME, &Pump { on: true }).await?;
+        let (_, mut watch) = m.watch_tasks().await?;
+        let raw = m
+            .create_task_raw(NewTask {
+                assignee: id.clone(),
+                kind: TaskKind::of::<Fill>(),
+                lifetime: LIFETIME,
+                spec: vec![0xff],
+            })
+            .await?;
+        let ended = async {
+            loop {
+                match watch.next().await {
+                    Some(Event::TaskChanged(v)) if v.id == raw.id && v.state.is_done() => {
+                        return Ok(v.state);
+                    }
+                    Some(_) => {}
+                    None => return Err("stopped"),
+                }
+            }
+        };
+        let state = tokio::select! {
+            () = tasks => return Err("the server stopped".into()),
+            r = ended => r?,
+        };
+        assert_eq!(
+            state,
+            TaskState::Done(Outcome::Failed(Cause::SpecUndecodable))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
+    on_one_node(83, |m| async move {
+        let served = EntityId::new("served")?;
+        let (pump, tasks) = m
+            .serve::<Pump>(&served)
+            .on::<Fill, _>(filler(
+                Arc::new(Notify::new()),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+            .start()
+            .await?;
+        let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
+        let mut agent = m.agent().await?;
+        let work = async {
+            let mut task = m
+                .create_task(
+                    &seen,
+                    LIFETIME,
+                    &Fill {
+                        litres: 1,
+                        hold: true,
+                    },
+                )
+                .await?;
+            until(&mut task, reported_level).await?;
+            let offered = tokio::time::timeout(PROBE, agent.next()).await;
+            assert!(offered.is_err(), "the agent was offered {offered:?}");
+            task.cancel().await?;
+            assert_eq!(
+                until(&mut task, done).await?,
+                Step::Done(Outcome::Cancelled, None)
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            () = tasks => Err("the server stopped".into()),
+            r = work => r,
+        }
+    })
+    .await
+}
+
+async fn hang(task: Running<Fill>) -> Finished<Fill> {
+    std::future::pending::<()>().await;
+    task.fail(None)
+}
+
+/// Found by adversarial review: the handler's RUNNING update was still queued when
+/// the server was dropped, the release found the task PENDING, and the update then
+/// left it RUNNING with no handler, forever.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running() -> TestResult {
+    on_one_node(84, |m| async move {
+        let id = EntityId::new("pump")?;
+        let (pump, mut tasks) = m.serve::<Pump>(&id).on::<Fill, _>(hang).start().await?;
+        let short = Duration::from_secs(2);
+        let seen = pump.publish(short, &Pump { on: true }).await?;
+        let fill = Fill {
+            litres: 1,
+            hold: false,
+        };
+        let mut task = m.create_task(&seen, short, &fill).await?;
+        let first = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut tasks).poll(cx))).await;
+        assert!(first.is_pending(), "the server stopped");
+        drop(tasks);
+        let ended = tokio::time::timeout(Duration::from_secs(10), until(&mut task, done)).await;
+        assert!(
+            ended.is_ok(),
+            "the task of the dropped server never ended: {:?}",
+            m.tasks().await?
+        );
+        Ok(())
+    })
+    .await
+}

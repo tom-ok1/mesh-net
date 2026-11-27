@@ -6,7 +6,7 @@ use mesh_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
 
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
-use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Report, TaskStatus};
+use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Query, Report, TaskStatus};
 
 /// How often an author repeats a Create or a Query for an open task.
 pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
@@ -79,8 +79,13 @@ pub struct TaskView {
     pub state: TaskState,
     /// The parameters, fixed at creation.
     pub spec: Vec<u8>,
-    /// The agent's latest detail.
+    /// The agent's latest detail: while RUNNING a feedback, in a DONE the agent
+    /// wrote a result, in a DONE the engine wrote nothing.
     pub detail: Vec<u8>,
+    /// At the author: it asked the owner to cancel the task. At the owner: the
+    /// author asked while the task was RUNNING, and the agent was told
+    /// (docs/adr/0014, Cancel). Not a state of the task.
+    pub cancel_requested: bool,
     /// At the author only: it stopped asking the owner (docs/adr/0011, Lost). Not a
     /// state of the task.
     pub lost: bool,
@@ -103,6 +108,9 @@ pub enum Event {
     TaskChanged(TaskView),
     /// A PENDING task arrived for an entity this node owns: hand it to the agent.
     TaskOffered(TaskView),
+    /// The author of a RUNNING task this node owns asked to cancel it: tell the
+    /// agent. Reported once per task.
+    TaskCancelRequested(TaskView),
     /// The author stopped asking about a task.
     TaskLost(TaskView),
 }
@@ -203,14 +211,35 @@ impl fmt::Display for CreateError {
 
 impl std::error::Error for CreateError {}
 
+/// Why a cancel could not be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CancelError {
+    /// This node did not author the task, or has forgotten it.
+    UnknownTask,
+    /// The task is DONE, or reported lost.
+    Ended,
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CancelError::UnknownTask => "this node did not author the task",
+            CancelError::Ended => "the task has ended or is lost",
+        })
+    }
+}
+
+impl std::error::Error for CancelError {}
+
 /// Why an agent's update was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UpdateError {
     /// This node does not own the task.
     UnknownTask,
-    /// The task would move backwards, change after DONE, or change its detail while
-    /// PENDING.
+    /// The task would move backwards, change after DONE, change its detail while
+    /// PENDING, or end as cancelled when its author has not asked.
     InvalidTransition {
         /// Its state now.
         from: TaskState,
@@ -346,6 +375,34 @@ impl Authored {
 
     fn give_up_at(&self) -> Time {
         self.last_heard.plus_millis(TASK_RETENTION_MS)
+    }
+
+    /// The message that asks the owner about the task now: the Create until a
+    /// Status has arrived, a Query after, each carrying the cancel request.
+    fn ask(&self, now: Time) -> Option<Output> {
+        let cancel = self.view.cancel_requested;
+        let message = if self.status_seen {
+            Message::Query(Query {
+                task: self.view.id,
+                cancel,
+            })
+        } else {
+            Message::Create(Create {
+                task: self.view.id,
+                author: self.view.author,
+                owner: self.view.owner,
+                assignee: self.view.assignee.clone(),
+                kind: self.view.kind,
+                remaining_ms: now.millis_until(self.deadline),
+                cancel,
+                spec: self.view.spec.clone(),
+            })
+        };
+        let payload = message.encode().ok()?;
+        Some(Output::Send {
+            dst: self.view.owner,
+            payload,
+        })
     }
 }
 
@@ -616,7 +673,7 @@ impl Engine {
     fn on_sent(&mut self, now: Time, src: NodeId, payload: &[u8]) {
         match Message::decode(payload) {
             Ok(Message::Create(create)) => self.on_create(now, src, create),
-            Ok(Message::Query(task)) => self.on_query(src, task),
+            Ok(Message::Query(query)) => self.on_query(now, src, query),
             Ok(Message::Status(status)) => self.on_status(now, src, status),
             Ok(Message::Entity(_)) | Err(_) => self.counters.undecodable += 1,
         }
@@ -645,6 +702,7 @@ impl Engine {
             assignee: new.assignee,
             kind: new.kind,
             remaining_ms: millis(new.lifetime),
+            cancel: false,
             spec: new.spec,
         };
         let payload = Message::Create(create.clone())
@@ -662,6 +720,7 @@ impl Engine {
             state: TaskState::Pending,
             spec: create.spec,
             detail: Vec::new(),
+            cancel_requested: false,
             lost: false,
         };
         Ok(Creation::Remote(PendingCreate {
@@ -707,13 +766,16 @@ impl Engine {
         self.fail_overdue(now);
         let owned = self.owned.get(&id).ok_or(UpdateError::UnknownTask)?;
         let from = owned.view.state;
-        let allowed = matches!(
-            (from, state),
-            (
-                TaskState::Pending | TaskState::Running,
-                TaskState::Running | TaskState::Done(_)
-            )
-        );
+        let allowed = match (from, state) {
+            (TaskState::Running, TaskState::Done(Outcome::Cancelled)) => {
+                owned.view.cancel_requested
+            }
+            (_, TaskState::Done(Outcome::Cancelled)) => false,
+            (TaskState::Pending | TaskState::Running, TaskState::Running | TaskState::Done(_)) => {
+                true
+            }
+            _ => false,
+        };
         if !allowed {
             return Err(UpdateError::InvalidTransition { from, to: state });
         }
@@ -739,6 +801,42 @@ impl Engine {
             });
         }
         self.event(Event::TaskChanged(view.clone()));
+        Ok(view)
+    }
+
+    /// The author asks the owner to stop task `id`. From now on every Create and
+    /// Query for it carries the request, and one is sent at once. For a task this
+    /// node both authored and owns the request applies here directly. The outcome
+    /// tells whether the owner cancelled it (docs/adr/0014, Cancel).
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::UnknownTask`] if this node did not author it, and
+    /// [`CancelError::Ended`] if it is DONE or reported lost; nothing is sent then.
+    pub fn cancel_task(&mut self, now: Time, id: TaskId) -> Result<TaskView, CancelError> {
+        self.fail_overdue(now);
+        if let Some(owned) = self.owned.get(&id)
+            && owned.view.author == self.me
+        {
+            if owned.view.state.is_done() {
+                return Err(CancelError::Ended);
+            }
+            self.owner_cancel(now, id);
+            return self.task(&id).ok_or(CancelError::UnknownTask);
+        }
+        let a = self.authored.get_mut(&id).ok_or(CancelError::UnknownTask)?;
+        if !a.asking() {
+            return Err(CancelError::Ended);
+        }
+        let changed = !a.view.cancel_requested;
+        a.view.cancel_requested = true;
+        a.next_send = now.plus_millis(TASK_RESEND_INTERVAL_MS);
+        let send = a.ask(now);
+        let view = a.view.clone();
+        self.outputs.extend(send);
+        if changed {
+            self.event(Event::TaskChanged(view.clone()));
+        }
         Ok(view)
     }
 
@@ -797,24 +895,8 @@ impl Engine {
                 lost.push(a.view.clone());
             } else if a.next_send <= now {
                 a.next_send = now.plus_millis(TASK_RESEND_INTERVAL_MS);
-                let message = if a.status_seen {
-                    Message::Query(a.view.id)
-                } else {
-                    Message::Create(Create {
-                        task: a.view.id,
-                        author: a.view.author,
-                        owner: a.view.owner,
-                        assignee: a.view.assignee.clone(),
-                        kind: a.view.kind,
-                        remaining_ms: now.millis_until(a.deadline),
-                        spec: a.view.spec.clone(),
-                    })
-                };
-                if let Ok(payload) = message.encode() {
-                    sends.push(Output::Send {
-                        dst: a.view.owner,
-                        payload,
-                    });
+                if let Some(send) = a.ask(now) {
+                    sends.push(send);
                 }
             }
         }
@@ -857,8 +939,11 @@ impl Engine {
         self.fail_overdue(now);
         if let Some(held) = self.owned.get(&create.task) {
             if held.view.author == src {
-                let report = held.report();
-                self.reply(src, create.task, Some(report));
+                if create.cancel {
+                    self.owner_cancel(now, create.task);
+                }
+                let report = self.owned.get(&create.task).map(Owned::report);
+                self.reply(src, create.task, report);
             } else {
                 self.counters.creates_dropped += 1;
             }
@@ -885,6 +970,8 @@ impl Engine {
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted))
         } else if create.remaining_ms == 0 {
             TaskState::Done(Outcome::Failed(Cause::Expired))
+        } else if create.cancel {
+            TaskState::Done(Outcome::Cancelled)
         } else {
             TaskState::Pending
         };
@@ -897,6 +984,7 @@ impl Engine {
             state,
             spec: create.spec,
             detail: Vec::new(),
+            cancel_requested: false,
             lost: false,
         };
         self.owned.insert(
@@ -926,14 +1014,43 @@ impl Engine {
         self.event(Event::TaskChanged(view));
     }
 
-    fn on_query(&mut self, src: NodeId, task: TaskId) {
+    fn on_query(&mut self, now: Time, src: NodeId, query: Query) {
+        let task = query.task;
         match self.owned.get(&task) {
             Some(held) if held.view.author == src => {
-                let report = held.report();
-                self.reply(src, task, Some(report));
+                if query.cancel {
+                    self.owner_cancel(now, task);
+                }
+                let report = self.owned.get(&task).map(Owned::report);
+                self.reply(src, task, report);
             }
             Some(_) => self.counters.queries_dropped += 1,
             None => self.reply(src, task, None),
+        }
+    }
+
+    /// Applies an author's cancel request to a task this node owns, by its state:
+    /// a PENDING task ends cancelled, a RUNNING one is marked once and its agent
+    /// told, a DONE one is left alone. The caller answers the author.
+    fn owner_cancel(&mut self, now: Time, id: TaskId) {
+        self.fail_overdue(now);
+        let Some(owned) = self.owned.get_mut(&id) else {
+            return;
+        };
+        match owned.view.state {
+            TaskState::Pending => {
+                owned.view.state = TaskState::Done(Outcome::Cancelled);
+                owned.done_at = Some(now);
+                let view = owned.view.clone();
+                self.event(Event::TaskChanged(view));
+            }
+            TaskState::Running if !owned.view.cancel_requested => {
+                owned.view.cancel_requested = true;
+                let view = owned.view.clone();
+                self.event(Event::TaskChanged(view.clone()));
+                self.event(Event::TaskCancelRequested(view));
+            }
+            TaskState::Running | TaskState::Done(_) => {}
         }
     }
 

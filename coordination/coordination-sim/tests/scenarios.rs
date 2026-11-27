@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_proto::wire::{Message, Report, TaskStatus};
+use coordination_proto::wire::{Message, Query, Report, TaskStatus};
 use coordination_proto::{
     Cause, CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern,
     PublishError, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
@@ -224,7 +224,7 @@ fn no_query_before_first_status(
 ) -> R {
     let author_id = sim.id(author).ok_or("no author")?;
     for sent in sim.sent(author) {
-        let Message::Query(id) = sent.message else {
+        let Message::Query(Query { task: id, .. }) = sent.message else {
             continue;
         };
         let first_status = sim
@@ -487,7 +487,7 @@ fn a_lost_status_is_recovered_by_the_next_query() -> R {
             seed,
             sim.sent(0)
                 .iter()
-                .any(|s| matches!(s.message, Message::Query(q) if q == id)),
+                .any(|s| matches!(s.message, Message::Query(q) if q.task == id)),
             "the author never queried",
         )?;
     }
@@ -696,7 +696,12 @@ fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
             "forged Status applied",
         )?;
         let sent_before = sim.sent(2).len();
-        let query = Message::Query(view.id).encode().unwrap();
+        let query = Message::Query(Query {
+            task: view.id,
+            cancel: false,
+        })
+        .encode()
+        .unwrap();
         sim.inject_sent(2, relay, &query);
         check(
             seed,

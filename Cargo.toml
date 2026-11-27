@@ -39,6 +39,8 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 socket2 = "0.6"
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
+serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

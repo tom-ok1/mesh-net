@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 mesh-types.workspace = true
+serde.workspace = true
+ciborium.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

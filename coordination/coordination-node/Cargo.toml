@@ -11,6 +11,8 @@ coordination-proto.workspace = true
 mesh-node.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 getrandom.workspace = true
+futures-util.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
