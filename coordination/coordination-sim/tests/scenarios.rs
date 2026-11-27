@@ -71,7 +71,7 @@ fn task(id: &str, lifetime_ms: u64) -> R<NewTask> {
 
 fn pattern(text: &str) -> R<Pattern> {
     text.parse()
-        .map_err(|e: mesh_types::CapacityError| e.to_string())
+        .map_err(|e: messaging_types::CapacityError| e.to_string())
 }
 
 /// Node `i` subscribes to every entity, as every reader of ADR 0011's scenarios does.

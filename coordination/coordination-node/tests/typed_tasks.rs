@@ -1,6 +1,6 @@
 //! docs/adr/0014: derived types only, an entity served with handlers, a task client,
 //! typed steps, cancel, and a dropped server. The relay test runs three nodes,
-//! A - B - C; the others run one node. Every node runs over mesh-link-memory under
+//! A - B - C; the others run one node. Every node runs over messaging-link-memory under
 //! paused tokio time (docs/adr/0015).
 
 use std::future::Future;
@@ -15,8 +15,8 @@ use coordination_node::{
     Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
     TaskStep, TaskType, TypedTask, accepts,
 };
-use mesh_link_memory::Air;
-use mesh_node::{LinkConfig, node_id, start_with_static};
+use messaging_link_memory::Air;
+use messaging_node::{LinkConfig, node_id, start_with_static};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 

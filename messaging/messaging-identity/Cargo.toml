@@ -1,0 +1,19 @@
+[package]
+name = "messaging-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+messaging-wire.workspace = true
+ed25519-dalek.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+curve25519-dalek.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

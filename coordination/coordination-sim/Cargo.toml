@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 coordination-proto.workspace = true
-mesh-sim.workspace = true
-mesh-types.workspace = true
+messaging-sim.workspace = true
+messaging-types.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use coordination_proto::{
     TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
     Time, UpdateError, accepts,
 };
-use mesh_types::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
+use messaging_types::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
 
 const KIND: TaskKind = TaskKind::from_raw(7);
 

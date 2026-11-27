@@ -3,7 +3,7 @@
 //! agent follows it to DONE, ok, which A sees. Once A's subscription is dropped, A
 //! forgets the entity before its next call and can no longer create a task for it.
 //!
-//! The nodes run on mesh-node's `start_with_static` over mesh-link-memory, with
+//! The nodes run on messaging-node's `start_with_static` over messaging-link-memory, with
 //! `start_on`, under paused tokio time, so no socket is bound and waiting costs no
 //! wall time (docs/adr/0015). Only the test through `start` runs over QUIC on
 //! loopback: two nodes started from `Config` alone exchange an entity.
@@ -15,8 +15,8 @@ use coordination_node::{
     NewEntity, Outcome, Pattern, Seen, StartedOn, Subscription, TaskKind, TaskState, TaskType,
     accepts, decode_body, encode_body,
 };
-use mesh_link_memory::Air;
-use mesh_node::{LinkConfig, node_id, start_with_static};
+use messaging_link_memory::Air;
+use messaging_node::{LinkConfig, node_id, start_with_static};
 use serde::{Deserialize, Serialize};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -102,7 +102,13 @@ async fn until_seen(
             heard,
             Ok(Some(Event::EntityChanged(ref r))) if &r.id == id && r.owner == owner.node_id()
         );
-        if from_owner && at.mesh_status().await?.reachable.contains(&owner.node_id()) {
+        if from_owner
+            && at
+                .messaging_status()
+                .await?
+                .reachable
+                .contains(&owner.node_id())
+        {
             break;
         }
     }
@@ -246,7 +252,7 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
             Vec::<String>::new(),
             "records still held by the call right after their last subscription was dropped"
         );
-        assert_eq!(ma.mesh_status().await?.subscriptions, 0);
+        assert_eq!(ma.messaging_status().await?.subscriptions, 0);
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let outcome = tokio::time::timeout(DEADLINE, async {
@@ -273,11 +279,11 @@ async fn a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed()
             () = std::future::ready(()) => false,
         };
         assert!(!finished, "the call was answered before it was cancelled");
-        let after_cancel = m.mesh_status().await?.subscriptions;
+        let after_cancel = m.messaging_status().await?.subscriptions;
         let (_, subscription) = m.subscribe(pattern.clone()).await?;
-        let while_open = m.mesh_status().await?.subscriptions;
+        let while_open = m.messaging_status().await?.subscriptions;
         drop(subscription);
-        let after_drop = m.mesh_status().await?.subscriptions;
+        let after_drop = m.messaging_status().await?.subscriptions;
         Ok::<_, Box<dyn std::error::Error>>((after_cancel, while_open, after_drop))
     };
     let held = tokio::select! {

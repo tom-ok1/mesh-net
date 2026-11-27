@@ -2,6 +2,8 @@
 
 Status: accepted. Amends ADR 0010 (contract crates, layer name) and ADR 0011 (crate
 names, start, interface names). ADRs 0010 and 0011 keep the names of their day.
+Amended by ADR 0016: the mesh layer and its crates are named messaging, and
+`MeshParts` and `MeshStatus` are `MessagingParts` and `MessagingStatus`.
 
 ## Context
 

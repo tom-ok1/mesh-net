@@ -128,16 +128,16 @@ impl std::fmt::Display for Violation {
             ),
             Violation::BelowContract { krate, layer, dep } => write!(
                 f,
-                "R-017: `{krate}` ({layer} layer) depends on mesh crate `{dep}`, dev dependencies included. \
-                 A crate above the mesh layer uses only the contract crates {}, and {} as a dev dependency; \
+                "R-017: `{krate}` ({layer} layer) depends on messaging crate `{dep}`, dev dependencies included. \
+                 A crate above the messaging layer uses only the contract crates {}, and {} as a dev dependency; \
                  have one of them re-export what you need (docs/adr/0010).",
                 crate::CONTRACT_CRATES.join(", "),
                 crate::DEV_CONTRACT_CRATES.join(", ")
             ),
             Violation::DevOnlyContract { krate, layer, dep } => write!(
                 f,
-                "R-017: `{krate}` ({layer} layer) depends on mesh crate `{dep}` as a normal or build dependency. \
-                 `{dep}` is for tests only above the mesh layer: move it to [dev-dependencies] (docs/adr/0015)."
+                "R-017: `{krate}` ({layer} layer) depends on messaging crate `{dep}` as a normal or build dependency. \
+                 `{dep}` is for tests only above the messaging layer: move it to [dev-dependencies] (docs/adr/0015)."
             ),
         }
     }
@@ -432,7 +432,8 @@ mod tests {
         for m in members {
             g.names.insert((*m).into(), (*m).into());
             g.members.insert((*m).into());
-            g.dirs.insert((*m).into(), vec!["mesh".into(), (*m).into()]);
+            g.dirs
+                .insert((*m).into(), vec!["messaging".into(), (*m).into()]);
         }
         g
     }
@@ -447,48 +448,48 @@ mod tests {
     }
 
     const LAYERED_RULES: &str = r#"
-        [crate.mesh-types]
+        [crate.messaging-types]
         rule = "R-010"
         why = "pure"
 
-        [crate.mesh-wire]
+        [crate.messaging-wire]
         rule = "R-010"
         why = "pure"
-        workspace-deps = ["mesh-types"]
+        workspace-deps = ["messaging-types"]
 
-        [crate.mesh-proto]
+        [crate.messaging-proto]
         rule = "R-011"
         why = "sans-IO"
-        workspace-deps = ["mesh-wire"]
+        workspace-deps = ["messaging-wire"]
 
-        [crate.mesh-node]
+        [crate.messaging-node]
         rule = "R-012"
         why = "composition"
-        workspace-deps = ["mesh-proto", "mesh-wire", "coordination-proto"]
+        workspace-deps = ["messaging-proto", "messaging-wire", "coordination-proto"]
 
-        [crate.mesh-link-memory]
+        [crate.messaging-link-memory]
         rule = "R-012"
         why = "link"
 
         [crate.coordination-proto]
         rule = "R-011"
         why = "sans-IO"
-        workspace-deps = ["mesh-types", "mesh-wire"]
+        workspace-deps = ["messaging-types", "messaging-wire"]
 
         [crate.coordination-node]
         rule = "R-012"
         why = "composition"
-        workspace-deps = ["coordination-proto", "mesh-node"]
+        workspace-deps = ["coordination-proto", "messaging-node"]
     "#;
 
     fn layered(edges: &[(&str, &str)]) -> Graph {
         let mut g = graph(
             &[
-                "mesh-types",
-                "mesh-wire",
-                "mesh-proto",
-                "mesh-node",
-                "mesh-link-memory",
+                "messaging-types",
+                "messaging-wire",
+                "messaging-proto",
+                "messaging-node",
+                "messaging-link-memory",
                 "coordination-proto",
                 "coordination-node",
             ],
@@ -510,12 +511,12 @@ mod tests {
     #[test]
     fn layered_graph_with_contract_dependencies_passes() {
         let g = layered(&[
-            ("mesh-wire", "mesh-types"),
-            ("mesh-proto", "mesh-wire"),
-            ("mesh-node", "mesh-proto"),
-            ("coordination-proto", "mesh-types"),
+            ("messaging-wire", "messaging-types"),
+            ("messaging-proto", "messaging-wire"),
+            ("messaging-node", "messaging-proto"),
+            ("coordination-proto", "messaging-types"),
             ("coordination-node", "coordination-proto"),
-            ("coordination-node", "mesh-node"),
+            ("coordination-node", "messaging-node"),
         ]);
         assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
     }
@@ -523,28 +524,32 @@ mod tests {
     #[test]
     fn crate_outside_the_layer_directories_is_rejected() {
         let mut g = layered(&[]);
-        place(&mut g, "mesh-proto", &["crates", "mesh-proto"]);
-        place(&mut g, "mesh-wire", &["mesh", "nested", "mesh-wire"]);
+        place(&mut g, "messaging-proto", &["crates", "messaging-proto"]);
+        place(
+            &mut g,
+            "messaging-wire",
+            &["messaging", "nested", "messaging-wire"],
+        );
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert!(violations.contains(&Violation::OutsideLayers {
-            krate: "mesh-proto".into(),
-            dir: "crates/mesh-proto".into(),
+            krate: "messaging-proto".into(),
+            dir: "crates/messaging-proto".into(),
         }));
         assert!(violations.contains(&Violation::OutsideLayers {
-            krate: "mesh-wire".into(),
-            dir: "mesh/nested/mesh-wire".into(),
+            krate: "messaging-wire".into(),
+            dir: "messaging/nested/messaging-wire".into(),
         }));
     }
 
     #[test]
     fn mesh_crate_depending_on_coordination_is_rejected() {
-        let g = layered(&[("mesh-node", "coordination-proto")]);
+        let g = layered(&[("messaging-node", "coordination-proto")]);
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert_eq!(
             violations,
             vec![Violation::UpwardDependency {
-                krate: "mesh-node".into(),
-                layer: "mesh".into(),
+                krate: "messaging-node".into(),
+                layer: "messaging".into(),
                 dep: "coordination-proto".into(),
                 dep_layer: "coordination".into(),
             }]
@@ -554,39 +559,39 @@ mod tests {
     #[test]
     fn upward_dev_dependency_is_rejected() {
         let mut g = layered(&[]);
-        dev_dep(&mut g, "mesh-proto", "coordination-proto");
+        dev_dep(&mut g, "messaging-proto", "coordination-proto");
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert!(matches!(
             violations.as_slice(),
-            [Violation::UpwardDependency { krate, .. }] if krate == "mesh-proto"
+            [Violation::UpwardDependency { krate, .. }] if krate == "messaging-proto"
         ));
     }
 
     #[test]
     fn coordination_dev_dependency_on_mesh_proto_is_rejected() {
-        let mut g = layered(&[("coordination-proto", "mesh-types")]);
-        dev_dep(&mut g, "coordination-proto", "mesh-proto");
+        let mut g = layered(&[("coordination-proto", "messaging-types")]);
+        dev_dep(&mut g, "coordination-proto", "messaging-proto");
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert_eq!(
             violations,
             vec![Violation::BelowContract {
                 krate: "coordination-proto".into(),
                 layer: "coordination".into(),
-                dep: "mesh-proto".into(),
+                dep: "messaging-proto".into(),
             }]
         );
     }
 
     #[test]
     fn coordination_dependency_on_mesh_wire_is_rejected() {
-        let g = layered(&[("coordination-proto", "mesh-wire")]);
+        let g = layered(&[("coordination-proto", "messaging-wire")]);
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert_eq!(
             violations,
             vec![Violation::BelowContract {
                 krate: "coordination-proto".into(),
                 layer: "coordination".into(),
-                dep: "mesh-wire".into(),
+                dep: "messaging-wire".into(),
             }]
         );
     }
@@ -595,21 +600,21 @@ mod tests {
     fn coordination_dev_dependency_on_mesh_link_memory_passes() {
         let mut g = layered(&[
             ("coordination-node", "coordination-proto"),
-            ("coordination-node", "mesh-node"),
+            ("coordination-node", "messaging-node"),
         ]);
-        dev_dep(&mut g, "coordination-node", "mesh-link-memory");
+        dev_dep(&mut g, "coordination-node", "messaging-link-memory");
         assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
     }
 
     #[test]
     fn coordination_normal_dependency_on_mesh_link_memory_is_rejected() {
-        let g = layered(&[("coordination-node", "mesh-link-memory")]);
+        let g = layered(&[("coordination-node", "messaging-link-memory")]);
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert!(
             violations.contains(&Violation::DevOnlyContract {
                 krate: "coordination-node".into(),
                 layer: "coordination".into(),
-                dep: "mesh-link-memory".into(),
+                dep: "messaging-link-memory".into(),
             }),
             "{violations:?}"
         );

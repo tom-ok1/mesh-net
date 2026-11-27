@@ -2,7 +2,7 @@
 //! only by the node that publishes them, and tasks, commands that only the owner's
 //! node moves forward.
 //!
-//! Sans-IO like mesh-proto: the [`Engine`] takes deliveries, local requests, the
+//! Sans-IO like messaging-proto: the [`Engine`] takes deliveries, local requests, the
 //! local monotonic time and a seed as inputs, and returns publishes, sends,
 //! subscriptions and events as [`Output`]s. An entity is published on the topic
 //! that is its id, and a node reads the entities its subscriptions cover
@@ -15,7 +15,7 @@
 //! ```
 //! use std::time::Duration;
 //!
-//! use mesh_types::NodeId;
+//! use messaging_types::NodeId;
 //! use coordination_proto::{
 //!     Creation, Engine, EntityId, EntityKind, NewEntity, NewTask, TaskKind, TaskState, Time,
 //! };
@@ -51,7 +51,7 @@ pub use engine::{
     Output, PendingCreate, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS,
     TASK_RETENTION_MS, TaskView, UpdateError,
 };
-pub use mesh_types::{MAX_SUBSCRIPTIONS, Pattern, Topic};
+pub use messaging_types::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};
 pub use types::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState, Time,

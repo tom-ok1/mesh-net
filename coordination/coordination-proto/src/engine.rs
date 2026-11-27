@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use mesh_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
+use messaging_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
 
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
@@ -412,7 +412,7 @@ impl Authored {
 /// ```
 /// use std::time::Duration;
 ///
-/// use mesh_types::NodeId;
+/// use messaging_types::NodeId;
 /// use coordination_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
 ///
 /// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);

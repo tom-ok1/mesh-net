@@ -1,0 +1,1672 @@
+//! Deterministic simulator that runs the protocol state machines over a modelled network.
+//!
+//! Every run is a pure function of its seed and the calls made on [`Sim`]: link
+//! latencies and node keys come from a seeded generator, events are ordered by
+//! (time, insertion order), and links deliver in FIFO order like the reliable links
+//! of ADR 0003.
+//!
+//! ```
+//! use messaging_proto::Config;
+//! use messaging_sim::Sim;
+//! use messaging_wire::Topic;
+//!
+//! let mut sim = Sim::new(7, 3, Config::default())?;
+//! sim.connect(0, 1);
+//! sim.connect(1, 2);
+//! sim.run_for(10_000)?;
+//! sim.check_converged()?;
+//! sim.send(0, 2, b"hi")?;
+//! sim.run_for(1_000)?;
+//! assert_eq!(sim.delivered(2), &[(sim.id(0).unwrap(), b"hi".to_vec())]);
+//!
+//! let topic = Topic::new(b"four".to_vec())?;
+//! assert_eq!(sim.publish(1, topic.clone(), b"nobody")?, None);
+//! sim.subscribe(0, "f**".parse()?)?;
+//! sim.run_for(2_000)?;
+//! let seq = sim.publish(1, topic.clone(), b"to 0")?.unwrap();
+//! sim.run_for(1_000)?;
+//! assert_eq!(sim.published(0), &[(sim.id(1).unwrap(), topic, b"to 0".to_vec())]);
+//! assert!(sim.published(2).is_empty());
+//! assert_eq!(sim.transmissions_of(1, seq), &[(1, 0)]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! With discovery, nodes attach interfaces to media and link to whom they hear
+//! (docs/adr/0007):
+//!
+//! ```
+//! use messaging_proto::{Config, DiscoveryConfig};
+//! use messaging_sim::{MediumKind, Sim};
+//!
+//! let mut sim = Sim::with_discovery(1, 3, Config::default(), DiscoveryConfig::default())?;
+//! let air = sim.add_medium(MediumKind::Radio);
+//! for i in 0..3 {
+//!     sim.attach(i, air);
+//! }
+//! sim.set_in_range(air, 0, 1, true);
+//! sim.set_in_range(air, 1, 2, true);
+//! sim.run_for(10_000)?;
+//! sim.check_links_maximal()?;
+//! sim.check_converged()?;
+//! assert_eq!(sim.linked_peers(1).len(), 2);
+//! assert!(sim.linked_peers(0).contains(&1) && !sim.linked_peers(0).contains(&2));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+mod rng;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+pub use messaging_identity::NodeKey;
+use messaging_identity::TrustedKeys;
+pub use messaging_proto::{
+    Config, DiscoveryConfig, LinkId, SendError, Source, Time, TooManySubscriptions,
+};
+use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
+use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
+
+use crate::rng::SplitMix64;
+
+const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
+const EVENTS_PER_NODE_MS: u64 = 1;
+const EVENT_BUDGET_SLACK_MS: u64 = 1_000;
+const SEGMENT_LATENCY_MS: u64 = 2;
+const DIAL_MS: u64 = 5;
+const NEVER: Time = Time::from_millis(u64::MAX);
+
+/// A check on the simulated mesh failed. The message says which and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation(String);
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Violation {}
+
+/// How a medium decides which attached nodes hear each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediumKind {
+    /// Every attached node hears every other attached node, like an L2 switch.
+    Switched,
+    /// Only pairs set in range with [`Sim::set_in_range`] hear each other, both ways.
+    Radio,
+}
+
+#[derive(Debug, Clone)]
+struct Medium {
+    kind: MediumKind,
+    attached: BTreeSet<usize>,
+    in_range: BTreeSet<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SimLink {
+    a: usize,
+    b: usize,
+    latency_ms: u64,
+    up: bool,
+    epoch: u64,
+    silent: bool,
+    redial_when_heard: bool,
+    dialer: Option<usize>,
+    medium: Option<usize>,
+    last_arrival_at_a: Time,
+    last_arrival_at_b: Time,
+}
+
+impl SimLink {
+    fn usable(&self) -> bool {
+        self.up && !self.silent
+    }
+
+    fn other(&self, from: usize) -> Option<usize> {
+        if from == self.a {
+            Some(self.b)
+        } else if from == self.b {
+            Some(self.a)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Datagram {
+    Announce {
+        to: usize,
+        segment: SegmentId,
+        bytes: Vec<u8>,
+    },
+    Dial {
+        from: usize,
+        to: Option<usize>,
+        peer: NodeId,
+        addrs: Vec<(SegmentId, AddrList)>,
+    },
+    Expire {
+        link: LinkId,
+        epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct InFlight {
+    to: usize,
+    link: LinkId,
+    bytes: Vec<u8>,
+    droppable: bool,
+}
+
+/// A payload delivered to a node, returned by [`Sim::next_delivery`] at the instant
+/// it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Arrival {
+    /// The index of the node it was delivered to.
+    pub node: usize,
+    /// Where it came from: a send names the sender it claims, a publish its verified
+    /// origin and topic (docs/adr/0012).
+    pub from: Source,
+    /// The application bytes.
+    pub payload: Vec<u8>,
+}
+
+/// A simulated mesh of [`Node`]s, addressed by index `0..n`.
+#[derive(Debug)]
+pub struct Sim {
+    now: Time,
+    config: Config,
+    trusted: TrustedKeys,
+    seeds: Vec<[u8; 32]>,
+    ids: Vec<NodeId>,
+    index_of: BTreeMap<NodeId, usize>,
+    nodes: Vec<Node>,
+    links: BTreeMap<LinkId, SimLink>,
+    next_link: u64,
+    in_flight: BTreeMap<(Time, u64), InFlight>,
+    datagrams: BTreeMap<(Time, u64), Datagram>,
+    discovery: Option<DiscoveryConfig>,
+    discoveries: Vec<Option<Discovery>>,
+    media: Vec<Medium>,
+    blocked: BTreeSet<(usize, usize)>,
+    lifetimes: BTreeMap<(usize, usize), u64>,
+    dial_attempts: BTreeMap<(usize, usize), u64>,
+    refusals: u64,
+    lsa_originations: Vec<u64>,
+    last_own_lsa: Vec<Option<u64>>,
+    alive: Vec<bool>,
+    next_event: u64,
+    delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
+    published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
+    publishes: u64,
+    publish_transmissions: u64,
+    transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
+    timers: BTreeSet<(Time, usize)>,
+    timer_of: Vec<Time>,
+    rng: SplitMix64,
+    arrivals: VecDeque<Arrival>,
+    collecting: bool,
+}
+
+impl Sim {
+    /// Creates `n` mutually trusting nodes with no links.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `config` is invalid.
+    pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut rng = SplitMix64::new(seed);
+        let seeds: Vec<[u8; 32]> = (0..n).map(|_| rng.seed32()).collect();
+        let ids: Vec<NodeId> = seeds
+            .iter()
+            .map(|s| NodeKey::from_seed(*s).node_id())
+            .collect();
+        let trusted = TrustedKeys::new(ids.iter().copied())?;
+        let nodes = seeds
+            .iter()
+            .map(|s| {
+                let key = NodeKey::from_seed(*s);
+                Node::new(
+                    key,
+                    trusted.clone(),
+                    config,
+                    wall_clock_ms(Time::ZERO),
+                    Time::ZERO,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
+        let timers = timer_of.iter().copied().zip(0..).collect();
+        let index_of = ids.iter().copied().zip(0..).collect();
+        Ok(Self {
+            now: Time::ZERO,
+            config,
+            trusted,
+            seeds,
+            ids,
+            index_of,
+            nodes,
+            links: BTreeMap::new(),
+            next_link: 0,
+            in_flight: BTreeMap::new(),
+            datagrams: BTreeMap::new(),
+            discovery: None,
+            discoveries: (0..n).map(|_| None).collect(),
+            media: Vec::new(),
+            blocked: BTreeSet::new(),
+            lifetimes: BTreeMap::new(),
+            dial_attempts: BTreeMap::new(),
+            refusals: 0,
+            lsa_originations: vec![0; n],
+            last_own_lsa: vec![None; n],
+            alive: vec![true; n],
+            next_event: 0,
+            delivered: vec![Vec::new(); n],
+            published: vec![Vec::new(); n],
+            publishes: 0,
+            publish_transmissions: 0,
+            transmissions: BTreeMap::new(),
+            timers,
+            timer_of,
+            rng,
+            arrivals: VecDeque::new(),
+            collecting: false,
+        })
+    }
+
+    /// Creates `n` mutually trusting nodes, each running [`Discovery`], attached to no
+    /// medium yet. Add media with [`Sim::add_medium`] and attach nodes with
+    /// [`Sim::attach`]; the links that exist are the ones discovery dials, plus any made
+    /// with [`Sim::connect`] (docs/adr/0007).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `config` or `discovery` is invalid.
+    pub fn with_discovery(
+        seed: u64,
+        n: usize,
+        config: Config,
+        discovery: DiscoveryConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sim = Self::new(seed, n, config)?;
+        sim.discovery = Some(discovery);
+        let started_ms = wall_clock_ms(sim.now);
+        for i in 0..n {
+            sim.start_discovery(i, started_ms)?;
+        }
+        Ok(sim)
+    }
+
+    /// Creates `n` mutually trusting nodes running [`Discovery`], all attached to one
+    /// switched medium (medium 0), with no links.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `config` or `discovery` is invalid.
+    pub fn on_segment(
+        seed: u64,
+        n: usize,
+        config: Config,
+        discovery: DiscoveryConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sim = Self::with_discovery(seed, n, config, discovery)?;
+        let segment = sim.add_medium(MediumKind::Switched);
+        for i in 0..n {
+            sim.attach(i, segment);
+        }
+        Ok(sim)
+    }
+
+    /// Adds a medium no node is attached to and returns its index, which is also the
+    /// [`SegmentId`] every attached node sees it as.
+    pub fn add_medium(&mut self, kind: MediumKind) -> usize {
+        self.media.push(Medium {
+            kind,
+            attached: BTreeSet::new(),
+            in_range: BTreeSet::new(),
+        });
+        self.media.len().saturating_sub(1)
+    }
+
+    /// Attaches an interface of `node` to `medium`. A running node's discovery sees the
+    /// segment come up with an address naming the node and medium.
+    pub fn attach(&mut self, node: usize, medium: usize) {
+        if node >= self.nodes.len() {
+            return;
+        }
+        let Some(m) = self.media.get_mut(medium) else {
+            return;
+        };
+        if !m.attached.insert(node) {
+            return;
+        }
+        if self.is_running(node) {
+            let now = self.now;
+            if let (Some(Some(d)), Some(segment), Some(addrs)) = (
+                self.discoveries.get_mut(node),
+                segment_of(medium),
+                node_addrs(node, medium),
+            ) {
+                d.segment_up(now, segment, addrs);
+            }
+            self.drain(node);
+        }
+    }
+
+    /// Detaches `node`'s interface from `medium`: its discovery sees the segment go
+    /// down, and links on that medium stop carrying frames.
+    pub fn detach(&mut self, node: usize, medium: usize) {
+        let Some(m) = self.media.get_mut(medium) else {
+            return;
+        };
+        if !m.attached.remove(&node) {
+            return;
+        }
+        if self.is_running(node) {
+            let now = self.now;
+            if let (Some(Some(d)), Some(segment)) =
+                (self.discoveries.get_mut(node), segment_of(medium))
+            {
+                d.segment_down(now, segment);
+            }
+            self.drain(node);
+        }
+    }
+
+    /// Whether `node` has an interface on `medium`.
+    #[must_use]
+    pub fn is_attached(&self, node: usize, medium: usize) -> bool {
+        self.media
+            .get(medium)
+            .is_some_and(|m| m.attached.contains(&node))
+    }
+
+    /// Puts `a` and `b` in or out of range of each other on radio `medium`. Has no
+    /// effect on a switched medium. Links between them on it stop carrying frames when
+    /// out of range, so they end by the dead interval.
+    pub fn set_in_range(&mut self, medium: usize, a: usize, b: usize, in_range: bool) {
+        if a == b {
+            return;
+        }
+        if let Some(m) = self.media.get_mut(medium) {
+            if in_range {
+                m.in_range.insert(pair(a, b));
+            } else {
+                m.in_range.remove(&pair(a, b));
+            }
+        }
+    }
+
+    /// Whether `a` and `b` are both attached to `medium` and hear each other on it.
+    #[must_use]
+    pub fn hears(&self, medium: usize, a: usize, b: usize) -> bool {
+        a != b
+            && self.media.get(medium).is_some_and(|m| {
+                m.attached.contains(&a)
+                    && m.attached.contains(&b)
+                    && (m.kind == MediumKind::Switched || m.in_range.contains(&pair(a, b)))
+            })
+    }
+
+    /// Blocks unicast between `a` and `b`: announcements still arrive, dials between
+    /// them fail and links between them carry nothing.
+    pub fn block_unicast(&mut self, a: usize, b: usize) {
+        self.blocked.insert(pair(a, b));
+    }
+
+    /// Undoes [`Sim::block_unicast`].
+    pub fn unblock_unicast(&mut self, a: usize, b: usize) {
+        self.blocked.remove(&pair(a, b));
+    }
+
+    /// Makes every link between `a` and `b` that comes up from now on go down at both
+    /// ends `lifetime_ms` after it came up, or lifts that with `None`.
+    pub fn set_link_lifetime(&mut self, a: usize, b: usize, lifetime_ms: Option<u64>) {
+        match lifetime_ms {
+            Some(ms) => self.lifetimes.insert(pair(a, b), ms),
+            None => self.lifetimes.remove(&pair(a, b)),
+        };
+    }
+
+    /// How many dials discovery made between `a` and `b` so far, in either direction.
+    #[must_use]
+    pub fn dial_attempts(&self, a: usize, b: usize) -> u64 {
+        let one = self.dial_attempts.get(&(a, b)).copied().unwrap_or(0);
+        let other = self.dial_attempts.get(&(b, a)).copied().unwrap_or(0);
+        if a == b { one } else { one + other }
+    }
+
+    /// How many dials discovery made so far, over all pairs.
+    #[must_use]
+    pub fn dial_attempts_total(&self) -> u64 {
+        self.dial_attempts.values().sum()
+    }
+
+    /// How many links an end refused at its neighbour limit so far.
+    #[must_use]
+    pub fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// How many LSAs node `i` originated and sent on some link so far, counting each
+    /// own seq once per run of the node.
+    #[must_use]
+    pub fn lsa_originations_of(&self, i: usize) -> u64 {
+        self.lsa_originations.get(i).copied().unwrap_or(0)
+    }
+
+    /// [`Sim::lsa_originations_of`] summed over every node.
+    #[must_use]
+    pub fn lsa_originations(&self) -> u64 {
+        self.lsa_originations.iter().sum()
+    }
+
+    /// Node `i`'s discovery state, for inspection.
+    #[must_use]
+    pub fn discovery(&self, i: usize) -> Option<&Discovery> {
+        self.discoveries.get(i).and_then(Option::as_ref)
+    }
+
+    /// The distinct nodes `i` has an up, carrying link to.
+    #[must_use]
+    pub fn linked_peers(&self, i: usize) -> BTreeSet<usize> {
+        self.links
+            .values()
+            .filter(|l| self.carries(l))
+            .filter_map(|l| l.other(i))
+            .collect()
+    }
+
+    /// Whether node `i` is running.
+    #[must_use]
+    pub fn is_running(&self, i: usize) -> bool {
+        self.alive.get(i).copied().unwrap_or(false)
+    }
+
+    /// Stops node `i` as if its process died: every link to it goes down and it sends
+    /// and receives nothing until [`Sim::revive`]. Its interfaces stay attached.
+    pub fn crash(&mut self, i: usize) {
+        if let Some(alive) = self.alive.get_mut(i) {
+            *alive = false;
+        }
+        let attached: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.up && l.other(i).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for link in attached {
+            self.disconnect(link);
+        }
+        self.datagrams.retain(|_, d| match d {
+            Datagram::Announce { to, .. } => *to != i,
+            Datagram::Dial { from, .. } => *from != i,
+            Datagram::Expire { .. } => true,
+        });
+        self.refresh_timer(i);
+    }
+
+    /// Starts a crashed node again with fresh protocol and discovery state and the
+    /// same key, on the media it is attached to. Its announcement sequence starts from
+    /// the current time, as a real process starts it from the wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after creation.
+    pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.revive_with_clock(i, wall_clock_ms(self.now))
+    }
+
+    /// Like [`Sim::revive`], but the restarted process reads `started_ms` from its wall
+    /// clock: a value below the previous run's models a clock that went backwards or a
+    /// restored VM (docs/adr/0006).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after creation.
+    pub fn revive_with_clock(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(seed) = self.seeds.get(i).copied() else {
+            return Ok(());
+        };
+        let fresh = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            self.config,
+            started_ms,
+            self.now,
+        )?;
+        if let Some(slot) = self.nodes.get_mut(i) {
+            *slot = fresh;
+        }
+        if let Some(last) = self.last_own_lsa.get_mut(i) {
+            *last = None;
+        }
+        if let Some(alive) = self.alive.get_mut(i) {
+            *alive = true;
+        }
+        self.start_discovery(i, started_ms)?;
+        self.drain(i);
+        Ok(())
+    }
+
+    /// Checks the neighbour rule of docs/adr/0007 over running nodes: no node links to
+    /// more than `max_neighbors` distinct peers beyond its static ones, no pair has two
+    /// links, every dialed link joins a pair that hears each other on its medium with
+    /// unicast open, and no two nodes that hear each other on some medium with unicast
+    /// open, no link lifetime set, and both below the limit are left unlinked.
+    /// Without discovery only the duplicate check applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] naming the first offending node or pair.
+    pub fn check_links_maximal(&self) -> Result<(), Violation> {
+        let n = self.nodes.len();
+        let mut pairs = BTreeSet::new();
+        let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        let mut static_peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for l in self.links.values().filter(|l| l.usable()) {
+            let (a, b) = (l.a, l.b);
+            if !pairs.insert(pair(a, b)) {
+                return Err(Violation(format!("two links between {a} and {b}")));
+            }
+            if let Some(m) = l.medium {
+                if !self.hears(m, a, b) {
+                    return Err(Violation(format!(
+                        "link between {a} and {b} on medium {m}, where they do not hear each other"
+                    )));
+                }
+                if self.blocked.contains(&pair(a, b)) {
+                    return Err(Violation(format!(
+                        "link between {a} and {b} whose unicast is blocked"
+                    )));
+                }
+            }
+            for (end, peer) in [(a, b), (b, a)] {
+                if let Some(set) = peers.get_mut(end) {
+                    set.insert(peer);
+                }
+                if l.dialer.is_none()
+                    && let Some(set) = static_peers.get_mut(end)
+                {
+                    set.insert(peer);
+                }
+            }
+        }
+        let Some(config) = self.discovery else {
+            return Ok(());
+        };
+        let max = config.max_neighbors;
+        let count = |i: usize| peers.get(i).map_or(0, BTreeSet::len);
+        for i in (0..n).filter(|i| self.is_running(*i)) {
+            let statics = static_peers.get(i).map_or(0, BTreeSet::len);
+            if count(i) > max + statics {
+                return Err(Violation(format!(
+                    "node {i} links to {} peers, limit {max} plus {statics} static",
+                    count(i)
+                )));
+            }
+        }
+        for a in (0..n).filter(|i| self.is_running(*i) && count(*i) < max) {
+            for b in (a + 1..n).filter(|i| self.is_running(*i) && count(*i) < max) {
+                if pairs.contains(&(a, b))
+                    || self.blocked.contains(&(a, b))
+                    || self.lifetimes.contains_key(&(a, b))
+                {
+                    continue;
+                }
+                if let Some(m) = (0..self.media.len()).find(|m| self.hears(*m, a, b)) {
+                    return Err(Violation(format!(
+                        "{a} ({} peers) and {b} ({} peers) hear each other on medium {m} at {:?}, are below the limit {max} and unlinked",
+                        count(a),
+                        count(b),
+                        self.now
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The current simulated time.
+    #[must_use]
+    pub fn now(&self) -> Time {
+        self.now
+    }
+
+    /// The number of nodes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the mesh has no nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// The identity of node `i`.
+    #[must_use]
+    pub fn id(&self, i: usize) -> Option<NodeId> {
+        self.ids.get(i).copied()
+    }
+
+    /// Node `i`'s protocol state, for inspection.
+    #[must_use]
+    pub fn node(&self, i: usize) -> Option<&Node> {
+        self.nodes.get(i)
+    }
+
+    /// Payloads delivered to node `i` so far, with their claimed source.
+    #[must_use]
+    pub fn delivered(&self, i: usize) -> &[(NodeId, Vec<u8>)] {
+        self.delivered.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Payloads published by other nodes and delivered to node `i` so far, with their
+    /// verified origin and topic.
+    #[must_use]
+    pub fn published(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
+        self.published.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many Publish frames have been put on links so far, by publishers and
+    /// relays. Counted apart from the storm budget of [`Sim::run_for`].
+    #[must_use]
+    pub fn publish_transmissions(&self) -> u64 {
+        self.publish_transmissions
+    }
+
+    /// Every transmission of the publish node `origin` made with `seq`, as
+    /// `(sender, receiver)` in the order they were put on a link. A frame put on a
+    /// link that carries nothing is not counted.
+    #[must_use]
+    pub fn transmissions_of(&self, origin: usize, seq: u64) -> &[(usize, usize)] {
+        self.id(origin)
+            .and_then(|id| self.transmissions.get(&(id, seq)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The links of the delivery tree of a publish from `origin` on `topic`, as node
+    /// `at` computes it from its LSDB, as `(parent, child)` by child (docs/adr/0013).
+    #[must_use]
+    pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
+        let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
+            return Vec::new();
+        };
+        node.delivery_tree(origin, topic)
+            .links()
+            .filter_map(|(p, c)| Some((*self.index_of.get(&p)?, *self.index_of.get(&c)?)))
+            .collect()
+    }
+
+    /// Links that are up and carry frames (not silenced, unicast open, and on a medium
+    /// where their pair hears each other), as `(link, a, b)`.
+    #[must_use]
+    pub fn up_links(&self) -> Vec<(LinkId, usize, usize)> {
+        self.links
+            .iter()
+            .filter(|(_, l)| self.carries(l))
+            .map(|(id, l)| (*id, l.a, l.b))
+            .collect()
+    }
+
+    /// How many links have been created so far, including ones since closed. A dial
+    /// refused by either end creates none.
+    #[must_use]
+    pub fn links_created(&self) -> u64 {
+        self.next_link
+    }
+
+    /// Connects nodes `a` and `b` with a new static link of seeded latency (1..=10 ms),
+    /// on no medium. With discovery it is reported as [`LinkKind::Static`].
+    pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
+        self.new_link(a, b, None, None)
+    }
+
+    fn new_link(
+        &mut self,
+        a: usize,
+        b: usize,
+        dialer: Option<usize>,
+        medium: Option<usize>,
+    ) -> LinkId {
+        let id = LinkId::from_raw(self.next_link);
+        self.next_link += 1;
+        let latency_ms = 1 + self.rng.below(10);
+        self.links.insert(
+            id,
+            SimLink {
+                a,
+                b,
+                latency_ms,
+                up: false,
+                epoch: 0,
+                silent: false,
+                redial_when_heard: false,
+                dialer,
+                medium,
+                last_arrival_at_a: self.now,
+                last_arrival_at_b: self.now,
+            },
+        );
+        self.set_up(id);
+        id
+    }
+
+    /// Takes a link down at both ends and drops frames in flight on it.
+    pub fn disconnect(&mut self, link: LinkId) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        l.redial_when_heard = false;
+        if !l.up {
+            return;
+        }
+        l.up = false;
+        let (a, b) = (l.a, l.b);
+        self.in_flight.retain(|_, f| f.link != link);
+        let now = self.now;
+        let ids = (self.id(b), self.id(a));
+        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+            if let Some(node) = self.nodes.get_mut(end) {
+                node.link_down(now, link);
+            }
+            if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
+                d.link_down(now, peer);
+            }
+            self.drain(end);
+        }
+    }
+
+    /// Silently drops every frame on `link` from now on, without telling either end:
+    /// the nodes must notice through missing Hellos. Frames already in flight still arrive.
+    pub fn silence(&mut self, link: LinkId) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.silent = true;
+        }
+    }
+
+    /// Undoes [`Sim::silence`]. A static link a node closed while it was silent is
+    /// re-dialed.
+    pub fn unsilence(&mut self, link: LinkId) {
+        let redial = self.links.get_mut(&link).is_some_and(|l| {
+            l.silent = false;
+            std::mem::take(&mut l.redial_when_heard)
+        });
+        if redial {
+            self.set_up(link);
+        }
+    }
+
+    /// The private key of node `i`, for crafting frames a trusted node could send.
+    #[must_use]
+    pub fn node_key(&self, i: usize) -> Option<NodeKey> {
+        self.seeds.get(i).map(|s| NodeKey::from_seed(*s))
+    }
+
+    /// Hands `bytes` to node `to` as if it arrived on `link` now.
+    pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(to) {
+            node.receive(now, link, bytes);
+        }
+        self.drain(to);
+    }
+
+    /// Runs in 1 ms steps until no LSA frame is in flight, so that a following
+    /// [`Sim::check_converged`] does not observe a refresh half-way through flooding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] if LSAs are still in flight after `max_ms`.
+    pub fn run_until_lsa_quiet(&mut self, max_ms: u64) -> Result<(), Violation> {
+        for _ in 0..=max_ms {
+            let lsa_in_flight = self
+                .in_flight
+                .values()
+                .any(|f| matches!(Frame::decode(&f.bytes), Ok(Frame::Lsa(_))));
+            if !lsa_in_flight {
+                return Ok(());
+            }
+            self.run_for(1)?;
+        }
+        Err(Violation(format!(
+            "LSAs still in flight after {max_ms} ms at {:?}",
+            self.now
+        )))
+    }
+
+    /// Brings a previously disconnected static link back up. Links discovery dialed
+    /// are never brought back this way; discovery dials anew.
+    pub fn reconnect(&mut self, link: LinkId) {
+        if self
+            .links
+            .get(&link)
+            .is_some_and(|l| !l.up && l.dialer.is_none())
+        {
+            self.set_up(link);
+        }
+    }
+
+    /// Replaces node `i` with a fresh instance holding the same key, as after a crash.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after `new`.
+    pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.restart_with_clock(i, wall_clock_ms(self.now))
+    }
+
+    /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
+    /// clock: a value below the previous run's models a clock set back, whose
+    /// publishes receivers ignore until they forget the old ones (docs/adr/0005).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after `new`.
+    pub fn restart_with_clock(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(seed) = self.seeds.get(i).copied() else {
+            return Ok(());
+        };
+        let fresh = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            self.config,
+            started_ms,
+            self.now,
+        )?;
+        if let Some(slot) = self.nodes.get_mut(i) {
+            *slot = fresh;
+        }
+        if let Some(last) = self.last_own_lsa.get_mut(i) {
+            *last = None;
+        }
+        let attached: Vec<(LinkId, Option<NodeId>)> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.up)
+            .filter_map(|(id, l)| l.other(i).map(|peer| (*id, self.id(peer))))
+            .collect();
+        let now = self.now;
+        for (link, peer) in attached {
+            if let (Some(node), Some(peer)) = (self.nodes.get_mut(i), peer) {
+                node.link_up(now, link, peer);
+            }
+        }
+        self.drain(i);
+        Ok(())
+    }
+
+    /// Asks node `from` to send `payload` to node `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the node's [`SendError`] if it has no route, or a [`Violation`] for a bad
+    /// index or oversized payload.
+    pub fn send(
+        &mut self,
+        from: usize,
+        to: usize,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dst = self
+            .id(to)
+            .ok_or_else(|| Violation(format!("no node {to}")))?;
+        let payload = Payload::new(payload.to_vec())?;
+        let node = self
+            .nodes
+            .get_mut(from)
+            .ok_or_else(|| Violation(format!("no node {from}")))?;
+        node.send(dst, payload)
+            .map_err(|e: SendError| Box::new(e))?;
+        self.drain(from);
+        Ok(())
+    }
+
+    /// Asks node `from` to publish `payload` on `topic` to the nodes that subscribe
+    /// to it. Returns the seq the publish took, or `None` if node `from` knows no
+    /// subscriber and sent nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] for a bad index or oversized payload.
+    pub fn publish(
+        &mut self,
+        from: usize,
+        topic: Topic,
+        payload: &[u8],
+    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
+        let node = self
+            .nodes
+            .get_mut(from)
+            .ok_or_else(|| Violation(format!("no node {from}")))?;
+        let seq = node.publish(topic, payload);
+        self.publishes += 1;
+        self.drain(from);
+        Ok(seq)
+    }
+
+    /// Node `i` subscribes to `pattern`; its LSA carries it after the hold-down.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`TooManySubscriptions`], or a [`Violation`] for a bad index.
+    pub fn subscribe(
+        &mut self,
+        i: usize,
+        pattern: Pattern,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        let node = self
+            .nodes
+            .get_mut(i)
+            .ok_or_else(|| Violation(format!("no node {i}")))?;
+        node.subscribe(now, pattern)?;
+        self.drain(i);
+        Ok(())
+    }
+
+    /// Node `i` stops holding `pattern`.
+    pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.unsubscribe(now, pattern);
+        }
+        self.drain(i);
+    }
+
+    /// Advances simulated time by `ms`, processing every frame arrival and timer on the way.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] if the nodes keep generating work without time advancing.
+    /// Publish frame arrivals do not count towards that budget; instead, more publish
+    /// transmissions than two per link ever created per publish is a storm.
+    pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
+        let target = self.now.plus_millis(ms);
+        self.advance(target, ms)?;
+        self.now = target;
+        Ok(())
+    }
+
+    /// Advances simulated time to the next payload delivered to any node and returns
+    /// it, or to `until` if none is delivered first, processing every frame arrival
+    /// and timer on the way. [`Sim::now`] is then the instant of the delivery. A
+    /// driver that runs one state machine per node above the messaging layer calls this with
+    /// its earliest timer as `until`, so each delivery reaches it at the instant it
+    /// arrives. Deliveries made during [`Sim::run_for`] are only logged in
+    /// [`Sim::delivered`] and [`Sim::published`], never returned here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::run_for`].
+    ///
+    /// ```
+    /// use messaging_sim::{Config, Sim, Source};
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// sim.connect(0, 1);
+    /// sim.run_for(5_000)?;
+    /// sim.send(0, 1, b"hi")?;
+    /// let until = sim.now().plus_millis(1_000);
+    /// let arrival = sim.next_delivery(until)?.unwrap();
+    /// let claimed = sim.id(0).unwrap();
+    /// assert_eq!(arrival.from, Source::Sent { claimed });
+    /// assert_eq!((arrival.node, arrival.payload), (1, b"hi".to_vec()));
+    /// assert!(sim.now() < until);
+    /// assert_eq!(sim.next_delivery(until)?, None);
+    /// assert_eq!(sim.now(), until);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn next_delivery(&mut self, until: Time) -> Result<Option<Arrival>, Violation> {
+        if let Some(arrival) = self.arrivals.pop_front() {
+            return Ok(Some(arrival));
+        }
+        self.collecting = true;
+        let ms = until.as_millis().saturating_sub(self.now.as_millis());
+        let advanced = self.advance(until, ms);
+        self.collecting = false;
+        advanced?;
+        if let Some(arrival) = self.arrivals.pop_front() {
+            return Ok(Some(arrival));
+        }
+        self.now = self.now.max(until);
+        Ok(None)
+    }
+
+    fn advance(&mut self, target: Time, ms: u64) -> Result<(), Violation> {
+        let mut at_instant = 0u64;
+        let budget = u64::try_from(self.nodes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(ms.saturating_add(EVENT_BUDGET_SLACK_MS))
+            .saturating_mul(EVENTS_PER_NODE_MS);
+        let mut events = 0u64;
+        loop {
+            let publish_bound = self
+                .publishes
+                .saturating_mul(2)
+                .saturating_mul(self.next_link);
+            if self.publish_transmissions > publish_bound {
+                return Err(Violation(format!(
+                    "{} publish transmissions for {} publishes over {} links by {:?}: storm",
+                    self.publish_transmissions, self.publishes, self.next_link, self.now
+                )));
+            }
+            let next_frame = self.in_flight.keys().next().copied();
+            let next_datagram = self.datagrams.keys().next().copied();
+            let datagram_first = match (next_frame, next_datagram) {
+                (Some(f), Some(d)) => d < f,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+            let next_arrival = next_frame
+                .into_iter()
+                .chain(next_datagram)
+                .map(|(t, _)| t)
+                .min();
+            let next_timer = self.timers.first().map(|(t, _)| *t);
+            let Some(next) = next_arrival.into_iter().chain(next_timer).min() else {
+                break;
+            };
+            if next > target {
+                break;
+            }
+            if next == self.now {
+                at_instant += 1;
+                if at_instant > MAX_EVENTS_PER_INSTANT {
+                    return Err(Violation(format!("livelock at {:?}", self.now)));
+                }
+            } else {
+                at_instant = 0;
+            }
+            let publish_arrival = next_arrival == Some(next)
+                && !datagram_first
+                && self
+                    .in_flight
+                    .first_key_value()
+                    .is_some_and(|(_, f)| f.droppable);
+            if !publish_arrival {
+                events += 1;
+                if events > budget {
+                    return Err(Violation(format!(
+                        "more than {budget} events in {ms} ms before {:?}: re-origination or flooding storm",
+                        self.now
+                    )));
+                }
+            }
+            self.now = next;
+            if next_arrival == Some(next) && datagram_first {
+                self.deliver_datagram();
+            } else if next_arrival == Some(next) {
+                self.deliver_next();
+            } else {
+                self.fire_timers();
+            }
+            if self.collecting && !self.arrivals.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that within every connected component all nodes hold the same LSDB
+    /// (origin and seq) and that it describes exactly that component's members.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] naming the first node that disagrees.
+    pub fn check_converged(&self) -> Result<(), Violation> {
+        for component in self.components() {
+            let expected: BTreeSet<NodeId> = component.iter().filter_map(|i| self.id(*i)).collect();
+            let mut reference: Option<(usize, BTreeMap<NodeId, u64>)> = None;
+            for &i in &component {
+                let Some(node) = self.nodes.get(i) else {
+                    continue;
+                };
+                let view: BTreeMap<NodeId, u64> =
+                    node.lsdb().map(|body| (body.origin, body.seq)).collect();
+                let origins: BTreeSet<NodeId> = view.keys().copied().collect();
+                if origins != expected {
+                    return Err(Violation(format!(
+                        "node {i} at {:?} knows {} origins, its component has {}",
+                        self.now,
+                        origins.len(),
+                        expected.len()
+                    )));
+                }
+                match &reference {
+                    None => reference = Some((i, view)),
+                    Some((j, other)) if *other != view => {
+                        return Err(Violation(format!(
+                            "nodes {j} and {i} hold different LSA seqs at {:?}",
+                            self.now
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every node routes to every other node of its component along a
+    /// shortest path, and has no route to nodes outside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] describing the first loop, black hole or detour found.
+    pub fn check_routes(&self) -> Result<(), Violation> {
+        let n = self.nodes.len();
+        for src in (0..n).filter(|i| self.is_running(*i)) {
+            let distances = self.hop_distances(src);
+            for dst in (0..n).filter(|d| *d != src && self.is_running(*d)) {
+                let Some(dst_id) = self.id(dst) else {
+                    continue;
+                };
+                let Some(&expected) = distances.get(&dst) else {
+                    if self
+                        .nodes
+                        .get(src)
+                        .and_then(|s| s.next_hop(&dst_id))
+                        .is_some()
+                    {
+                        return Err(Violation(format!("{src} has a route to unreachable {dst}")));
+                    }
+                    continue;
+                };
+                let mut at = src;
+                let mut hops = 0usize;
+                while at != dst {
+                    if hops > n {
+                        return Err(Violation(format!("loop routing {src} -> {dst}")));
+                    }
+                    let link = self
+                        .nodes
+                        .get(at)
+                        .and_then(|node| node.next_hop(&dst_id))
+                        .ok_or_else(|| {
+                            Violation(format!("{at} has no route to {dst} (from {src})"))
+                        })?;
+                    at = self
+                        .links
+                        .get(&link)
+                        .filter(|l| self.carries(l))
+                        .and_then(|l| l.other(at))
+                        .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
+                    hops += 1;
+                }
+                if hops != expected {
+                    return Err(Violation(format!(
+                        "{src} -> {dst} takes {hops} hops, shortest is {expected}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The sets of running nodes joined by carrying links, each sorted, in order of
+    /// their lowest member.
+    #[must_use]
+    pub fn components(&self) -> Vec<BTreeSet<usize>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
+            if seen.contains(&start) {
+                continue;
+            }
+            let component: BTreeSet<usize> = self.hop_distances(start).into_keys().collect();
+            seen.extend(component.iter().copied());
+            out.push(component);
+        }
+        out
+    }
+
+    fn carries(&self, l: &SimLink) -> bool {
+        l.usable() && self.reaches(l)
+    }
+
+    fn reaches(&self, l: &SimLink) -> bool {
+        !self.blocked.contains(&pair(l.a, l.b)) && l.medium.is_none_or(|m| self.hears(m, l.a, l.b))
+    }
+
+    fn set_up(&mut self, link: LinkId) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        l.up = true;
+        l.epoch += 1;
+        l.last_arrival_at_a = self.now;
+        l.last_arrival_at_b = self.now;
+        let (a, b, dialer, epoch) = (l.a, l.b, l.dialer, l.epoch);
+        let now = self.now;
+        if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
+            self.datagrams.insert(
+                (now.plus_millis(*ms), self.next_event),
+                Datagram::Expire { link, epoch },
+            );
+            self.next_event += 1;
+        }
+        let ids = (self.id(b), self.id(a));
+        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+            if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
+                node.link_up(now, link, peer);
+            }
+            if dialer.is_none()
+                && let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer)
+                && !d.link_up(now, peer, LinkKind::Static)
+            {
+                self.refusals += 1;
+            }
+        }
+        for end in [a, b] {
+            self.drain(end);
+        }
+    }
+
+    fn close_by_node(&mut self, link: LinkId) {
+        let Some(l) = self.links.get(&link) else {
+            return;
+        };
+        if l.dialer.is_some() {
+            self.disconnect(link);
+            return;
+        }
+        let redial_now = l.up && !l.silent;
+        let was_up = l.up;
+        let silent = l.silent;
+        self.disconnect(link);
+        if let Some(l) = self.links.get_mut(&link) {
+            l.redial_when_heard = was_up && silent;
+        }
+        if was_up && redial_now {
+            self.set_up(link);
+        }
+    }
+
+    fn deliver_next(&mut self) {
+        let Some((_, frame)) = self.in_flight.pop_first() else {
+            return;
+        };
+        if !self.links.get(&frame.link).is_some_and(|l| self.reaches(l)) {
+            return;
+        }
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(frame.to) {
+            node.receive(now, frame.link, &frame.bytes);
+        }
+        self.drain(frame.to);
+    }
+
+    fn fire_timers(&mut self) {
+        let now = self.now;
+        let due: Vec<usize> = self
+            .timers
+            .range(..=(now, usize::MAX))
+            .map(|(_, i)| *i)
+            .collect();
+        for i in due {
+            if let Some(node) = self.nodes.get_mut(i) {
+                node.handle_timeout(now);
+            }
+            if let Some(Some(d)) = self.discoveries.get_mut(i) {
+                d.handle_timeout(now);
+            }
+            self.drain(i);
+        }
+    }
+
+    fn drain(&mut self, i: usize) {
+        while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
+            match output {
+                Output::Transmit {
+                    link,
+                    bytes,
+                    droppable,
+                } => {
+                    if !droppable {
+                        self.count_origination(i, &bytes);
+                    }
+                    self.enqueue(i, link, bytes, droppable);
+                }
+                Output::Close { link } => self.close_by_node(link),
+                Output::Deliver { from, payload } => {
+                    let payload = payload.into_bytes();
+                    self.collect(i, from.clone(), &payload);
+                    match from {
+                        Source::Published { origin, topic } => {
+                            if let Some(log) = self.published.get_mut(i) {
+                                log.push((origin, topic, payload));
+                            }
+                        }
+                        Source::Sent { claimed } => {
+                            if let Some(log) = self.delivered.get_mut(i) {
+                                log.push((claimed, payload));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        while let Some(output) = self
+            .discoveries
+            .get_mut(i)
+            .and_then(Option::as_mut)
+            .and_then(Discovery::poll_output)
+        {
+            self.on_discovery_output(i, output);
+        }
+        self.refresh_timer(i);
+    }
+
+    fn collect(&mut self, node: usize, from: Source, payload: &[u8]) {
+        if self.collecting {
+            self.arrivals.push_back(Arrival {
+                node,
+                from,
+                payload: payload.to_vec(),
+            });
+        }
+    }
+
+    fn count_origination(&mut self, i: usize, bytes: &[u8]) {
+        let Ok(Frame::Lsa(lsa)) = Frame::decode(bytes) else {
+            return;
+        };
+        if self.id(i) != Some(lsa.body.origin) {
+            return;
+        }
+        let Some(last) = self.last_own_lsa.get_mut(i) else {
+            return;
+        };
+        if *last != Some(lsa.body.seq) {
+            *last = Some(lsa.body.seq);
+            if let Some(count) = self.lsa_originations.get_mut(i) {
+                *count += 1;
+            }
+        }
+    }
+
+    fn on_discovery_output(&mut self, from: usize, output: DiscoveryOutput) {
+        match output {
+            DiscoveryOutput::Announce { segment, bytes } => {
+                let Some(medium) = medium_of(segment) else {
+                    return;
+                };
+                let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
+                let hearers: Vec<usize> = self
+                    .media
+                    .get(medium)
+                    .map(|m| {
+                        m.attached
+                            .iter()
+                            .copied()
+                            .filter(|to| self.is_running(*to) && self.hears(medium, from, *to))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for to in hearers {
+                    let bytes = bytes.clone();
+                    self.datagrams.insert(
+                        (arrival, self.next_event),
+                        Datagram::Announce { to, segment, bytes },
+                    );
+                    self.next_event += 1;
+                }
+            }
+            DiscoveryOutput::Dial { peer, addrs } => {
+                let to = self.index_of.get(&peer).copied();
+                if let Some(to) = to {
+                    *self.dial_attempts.entry((from, to)).or_default() += 1;
+                }
+                let arrival = self.now.plus_millis(DIAL_MS);
+                self.datagrams.insert(
+                    (arrival, self.next_event),
+                    Datagram::Dial {
+                        from,
+                        to,
+                        peer,
+                        addrs,
+                    },
+                );
+                self.next_event += 1;
+            }
+        }
+    }
+
+    fn deliver_datagram(&mut self) {
+        let Some((_, datagram)) = self.datagrams.pop_first() else {
+            return;
+        };
+        let now = self.now;
+        match datagram {
+            Datagram::Announce { to, segment, bytes } => {
+                if !self.is_running(to) {
+                    return;
+                }
+                if let Some(Some(d)) = self.discoveries.get_mut(to) {
+                    d.receive(now, segment, &bytes);
+                }
+                self.drain(to);
+            }
+            Datagram::Dial {
+                from,
+                to,
+                peer,
+                addrs,
+            } => {
+                let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, &addrs)?)));
+                if let Some((to, medium)) = reached {
+                    self.admit(from, to, medium);
+                } else {
+                    if let Some(Some(d)) = self.discoveries.get_mut(from) {
+                        d.dial_failed(now, peer);
+                    }
+                    self.drain(from);
+                }
+            }
+            Datagram::Expire { link, epoch } => {
+                if self
+                    .links
+                    .get(&link)
+                    .is_some_and(|l| l.up && l.epoch == epoch)
+                {
+                    self.disconnect(link);
+                }
+            }
+        }
+    }
+
+    fn dial_medium(
+        &self,
+        from: usize,
+        to: usize,
+        addrs: &[(SegmentId, AddrList)],
+    ) -> Option<usize> {
+        if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
+        {
+            return None;
+        }
+        addrs.iter().find_map(|(segment, signed)| {
+            let medium = medium_of(*segment)?;
+            (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
+                .then_some(medium)
+        })
+    }
+
+    fn admit(&mut self, from: usize, to: usize, medium: usize) {
+        let now = self.now;
+        let (Some(from_id), Some(to_id)) = (self.id(from), self.id(to)) else {
+            return;
+        };
+        let dialer_admits = self
+            .discoveries
+            .get_mut(from)
+            .and_then(Option::as_mut)
+            .is_none_or(|d| d.link_up(now, to_id, LinkKind::Dialed));
+        if !dialer_admits {
+            self.refusals += 1;
+            self.drain(from);
+            return;
+        }
+        let target_admits = self
+            .discoveries
+            .get_mut(to)
+            .and_then(Option::as_mut)
+            .is_none_or(|d| d.link_up(now, from_id, LinkKind::Accepted));
+        if !target_admits {
+            self.refusals += 1;
+            if let Some(Some(d)) = self.discoveries.get_mut(from) {
+                d.link_down(now, to_id);
+            }
+            self.drain(from);
+            self.drain(to);
+            return;
+        }
+        self.new_link(from, to, Some(from), Some(medium));
+    }
+
+    fn start_discovery(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(config), Some(seed)) = (self.discovery, self.seeds.get(i).copied()) else {
+            return Ok(());
+        };
+        let mut discovery = Discovery::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            config,
+            started_ms,
+            self.rng.next_u64(),
+            self.now,
+        )?;
+        for (index, medium) in self.media.iter().enumerate() {
+            if medium.attached.contains(&i)
+                && let (Some(segment), Some(addrs)) = (segment_of(index), node_addrs(i, index))
+            {
+                discovery.segment_up(self.now, segment, addrs);
+            }
+        }
+        if let Some(slot) = self.discoveries.get_mut(i) {
+            *slot = Some(discovery);
+        }
+        self.drain(i);
+        Ok(())
+    }
+
+    fn refresh_timer(&mut self, i: usize) {
+        let (Some(node), Some(slot)) = (self.nodes.get(i), self.timer_of.get_mut(i)) else {
+            return;
+        };
+        let running = self.alive.get(i).copied().unwrap_or(false);
+        let discovery = self
+            .discoveries
+            .get(i)
+            .and_then(Option::as_ref)
+            .map(Discovery::poll_timeout);
+        let next = if running {
+            discovery.into_iter().fold(node.poll_timeout(), Time::min)
+        } else {
+            NEVER
+        };
+        self.timers.remove(&(*slot, i));
+        *slot = next;
+        self.timers.insert((next, i));
+    }
+
+    fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>, droppable: bool) {
+        if !self.links.get(&link).is_some_and(|l| self.carries(l)) {
+            return;
+        }
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        let Some(to) = l.other(from) else {
+            return;
+        };
+        if droppable {
+            self.publish_transmissions += 1;
+            if let Ok(Frame::Publish(publish)) = Frame::decode(&bytes) {
+                self.transmissions
+                    .entry((publish.body.origin, publish.body.seq))
+                    .or_default()
+                    .push((from, to));
+            }
+        }
+        let earliest = self.now.plus_millis(l.latency_ms);
+        let last = if to == l.a {
+            &mut l.last_arrival_at_a
+        } else {
+            &mut l.last_arrival_at_b
+        };
+        let arrival = earliest.max(*last);
+        *last = arrival;
+        self.in_flight.insert(
+            (arrival, self.next_event),
+            InFlight {
+                to,
+                link,
+                bytes,
+                droppable,
+            },
+        );
+        self.next_event += 1;
+    }
+
+    fn hop_distances(&self, start: usize) -> BTreeMap<usize, usize> {
+        let mut dist = BTreeMap::from([(start, 0usize)]);
+        let mut queue = VecDeque::from([start]);
+        let carrying: Vec<&SimLink> = self.links.values().filter(|l| self.carries(l)).collect();
+        while let Some(u) = queue.pop_front() {
+            let d = dist.get(&u).copied().unwrap_or_default();
+            for l in &carrying {
+                if let Some(v) = l.other(u) {
+                    dist.entry(v).or_insert_with(|| {
+                        queue.push_back(v);
+                        d + 1
+                    });
+                }
+            }
+        }
+        dist
+    }
+}
+
+/// The wall clock a node started at `now` would read: simulated milliseconds plus one,
+/// so it is never zero and grows across restarts, as the real clock does.
+fn wall_clock_ms(now: Time) -> u64 {
+    now.as_millis().saturating_add(1)
+}
+
+fn pair(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+fn segment_of(medium: usize) -> Option<SegmentId> {
+    u32::try_from(medium).ok().map(SegmentId::from_raw)
+}
+
+fn medium_of(segment: SegmentId) -> Option<usize> {
+    usize::try_from(segment.as_raw()).ok()
+}
+
+fn node_addrs(node: usize, medium: usize) -> Option<AddrList> {
+    AddrList::new([format!("n{node}m{medium}").into_bytes()]).ok()
+}

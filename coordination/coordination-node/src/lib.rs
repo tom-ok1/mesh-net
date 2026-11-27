@@ -1,4 +1,4 @@
-//! A running coordination node: mesh-node plus the coordination engine, embeddable in an
+//! A running coordination node: messaging-node plus the coordination engine, embeddable in an
 //! application's own tokio runtime (docs/adr/0011). Its [`CoordinationHandle`] handle is the
 //! interface applications program against: entities, shared state that only the
 //! publishing node writes, and tasks, commands that only the owner's agent moves
@@ -8,10 +8,10 @@
 //!
 //! [`start`] builds a mesh node over QUIC from a [`Config`] and starts coordination on
 //! it (docs/adr/0015). [`start_on`] starts coordination on a mesh node the caller built
-//! with mesh-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
+//! with messaging-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
 //! settings [`Config`] does not hold; the mesh node's address and notices then stay with
 //! the caller (docs/adr/0012). Either way coordination reads every delivery of that
-//! node. Like mesh-node it spawns nothing: keep [`Runner::run`] polled for as long as
+//! node. Like messaging-node it spawns nothing: keep [`Runner::run`] polled for as long as
 //! the node should run; it drives the mesh node as well.
 //!
 //! ```no_run
@@ -57,10 +57,10 @@ pub use coordination_proto::{
     encode_body,
 };
 use coordination_proto::{Creation, Engine, Output};
-use mesh_node::{Deliveries, Discovery, HandleError, MeshHandle, NodeConfig};
-pub use mesh_node::{
-    MeshParts, NodeId, Notice, Notices, RuntimeError, StartError as MeshStartError,
-    Status as MeshStatus,
+use messaging_node::{Deliveries, Discovery, HandleError, MessagingHandle, NodeConfig};
+pub use messaging_node::{
+    MessagingParts, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
+    Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -122,7 +122,7 @@ impl std::error::Error for Error {}
 pub enum StartError {
     /// The mesh node could not be built: a trusted id that is not a usable key, or a
     /// socket that could not be bound.
-    Mesh(MeshStartError),
+    Messaging(MessagingStartError),
     /// The OS random source could not seed the task ids.
     Random(getrandom::Error),
 }
@@ -130,7 +130,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartError::Mesh(e) => e.fmt(f),
+            StartError::Messaging(e) => e.fmt(f),
             StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
         }
     }
@@ -139,7 +139,7 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            StartError::Mesh(e) => Some(e),
+            StartError::Messaging(e) => Some(e),
             StartError::Random(e) => Some(e),
         }
     }
@@ -147,7 +147,7 @@ impl std::error::Error for StartError {
 
 /// What an application must say to join a mesh over QUIC, and nothing that tunes one
 /// (docs/adr/0015). Build it with [`Config::new`] and adjust the public fields; for
-/// anything else, build the mesh node with mesh-node and use [`start_on`].
+/// anything else, build the mesh node with messaging-node and use [`start_on`].
 ///
 /// ```
 /// use coordination_node::{Config, NodeId};
@@ -211,7 +211,7 @@ pub struct Started {
 }
 
 /// A node started by [`start_on`]: like [`Started`], without the address and the
-/// notices, which stay with the caller of mesh-node.
+/// notices, which stay with the caller of messaging-node.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StartedOn {
@@ -246,13 +246,13 @@ impl Runner {
     }
 }
 
-/// Builds a mesh node over QUIC from `config`, with mesh-node's default timing, and
+/// Builds a mesh node over QUIC from `config`, with messaging-node's default timing, and
 /// starts coordination on it with [`start_on`]. Must be called inside a tokio
 /// runtime; nothing is sent until [`Runner::run`] is polled.
 ///
 /// # Errors
 ///
-/// [`StartError::Mesh`] if a trusted id is not a usable key or a socket cannot be
+/// [`StartError::Messaging`] if a trusted id is not a usable key or a socket cannot be
 /// bound, or [`StartError::Random`] if the OS random source fails.
 pub fn start(config: Config) -> Result<Started, StartError> {
     let mut mesh = NodeConfig::new(config.seed, config.listen, config.trust);
@@ -260,7 +260,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     if !config.discover {
         mesh.discovery = Discovery::Off;
     }
-    let mesh = mesh_node::start(mesh).map_err(StartError::Mesh)?;
+    let mesh = messaging_node::start(mesh).map_err(StartError::Messaging)?;
     let local_addr = mesh.local_addr;
     let (parts, notices) = mesh.into_parts();
     let StartedOn {
@@ -277,8 +277,8 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     })
 }
 
-/// Starts coordination on a mesh node the caller built: pass the [`MeshParts`] of
-/// mesh-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
+/// Starts coordination on a mesh node the caller built: pass the [`MessagingParts`] of
+/// messaging-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
 /// inside a tokio runtime. Reads the wall clock once, for the first entity version,
 /// and 32 bytes from the OS random source, for the task ids.
 ///
@@ -289,8 +289,8 @@ pub fn start(config: Config) -> Result<Started, StartError> {
 /// # Errors
 ///
 /// [`StartError::Random`] if the OS random source fails.
-pub fn start_on(mesh: MeshParts) -> Result<StartedOn, StartError> {
-    let MeshParts {
+pub fn start_on(mesh: MessagingParts) -> Result<StartedOn, StartError> {
+    let MessagingParts {
         node_id,
         handle: mesh,
         deliveries,
@@ -692,13 +692,13 @@ impl CoordinationHandle {
         self.ask(|reply| Command::Counters { reply }).await
     }
 
-    /// mesh-node's status, unchanged.
+    /// messaging-node's status, unchanged.
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`].
-    pub async fn mesh_status(&self) -> Result<MeshStatus, Error> {
-        self.ask(|reply| Command::MeshStatus { reply }).await?
+    pub async fn messaging_status(&self) -> Result<MessagingStatus, Error> {
+        self.ask(|reply| Command::MessagingStatus { reply }).await?
     }
 
     /// Publishes `value` as entity `id`, accepting no task. An entity that takes
@@ -859,8 +859,8 @@ enum Command {
     Counters {
         reply: Reply<Counters>,
     },
-    MeshStatus {
-        reply: Reply<Result<MeshStatus, Error>>,
+    MessagingStatus {
+        reply: Reply<Result<MessagingStatus, Error>>,
     },
     Cancel {
         id: TaskId,
@@ -930,7 +930,7 @@ impl fmt::Debug for Command {
             Command::CountUndecodable { .. } => "CountUndecodable",
             Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
-            Command::MeshStatus { .. } => "MeshStatus",
+            Command::MessagingStatus { .. } => "MessagingStatus",
             Command::Cancel { .. } => "Cancel",
             Command::Task { .. } => "Task",
             Command::Events { .. } => "Events",
@@ -944,7 +944,7 @@ impl fmt::Debug for Command {
 struct Driver {
     engine: Engine,
     clock: Clock,
-    mesh: MeshHandle,
+    mesh: MessagingHandle,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,
@@ -1160,7 +1160,7 @@ impl Driver {
                 reply,
             } => drop(reply.send(self.engine.update_task(now, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
-            Command::MeshStatus { reply } => {
+            Command::MessagingStatus { reply } => {
                 let status = self.mesh.status().await.map_err(|_| Error::Stopped);
                 drop(reply.send(status));
             }

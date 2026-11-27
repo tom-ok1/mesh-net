@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use mesh_types::{MAX_PAYLOAD_LEN, NodeId};
+use messaging_types::{MAX_PAYLOAD_LEN, NodeId};
 
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 

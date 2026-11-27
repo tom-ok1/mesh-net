@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn relevant_tail_drops_cargo_progress_and_keeps_errors() {
-        let log = "==> clippy\n    Checking mesh-wire v0.0.0\nerror: use of a disallowed method\n  = note: R-001: inject time\n    Finished dev";
+        let log = "==> clippy\n    Checking messaging-wire v0.0.0\nerror: use of a disallowed method\n  = note: R-001: inject time\n    Finished dev";
         assert_eq!(
             relevant_tail(log, 10),
             "==> clippy\nerror: use of a disallowed method\n  = note: R-001: inject time"

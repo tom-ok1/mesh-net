@@ -13,8 +13,8 @@
 /AGENTS.md              @tom-ok1
 /docs/rules.md          @tom-ok1
 /docs/adr/              @tom-ok1
-/mesh/mesh-types/       @tom-ok1
-/mesh/mesh-wire/        @tom-ok1
-/mesh/mesh-identity/    @tom-ok1
-/mesh/mesh-proto/       @tom-ok1
-/mesh/mesh-link/        @tom-ok1
+/messaging/messaging-types/       @tom-ok1
+/messaging/messaging-wire/        @tom-ok1
+/messaging/messaging-identity/    @tom-ok1
+/messaging/messaging-proto/       @tom-ok1
+/messaging/messaging-link/        @tom-ok1

@@ -1,0 +1,458 @@
+//! The delivery tree of docs/adr/0013-publish-to-subscribers.md: its properties over
+//! random connected graphs, and that the nodes forward a publish along exactly that
+//! tree, checked on a network of Nodes wired together in this test.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Time};
+use messaging_wire::{
+    Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Source, Subscriptions, Topic,
+};
+use proptest::prelude::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const FAST: Config = Config {
+    hello_interval_ms: 100,
+    dead_interval_ms: 400,
+    lsa_refresh_ms: 2_000,
+    lsa_lifetime_ms: 6_000,
+    hop_decrement_ms: 100,
+    lsa_holddown_ms: 200,
+    default_ttl: 32,
+};
+
+const STEP_MS: u64 = 10;
+
+/// The publish transmissions as `(from, to)` and the nodes it was delivered at.
+type Outcome = (Vec<(usize, usize)>, Vec<usize>);
+
+fn topic() -> Result<Topic, messaging_wire::CapacityError> {
+    Topic::new(b"drone-a".to_vec())
+}
+
+/// Nodes wired by links that deliver every frame at once, in FIFO order.
+struct Net {
+    nodes: Vec<Node>,
+    index: BTreeMap<NodeId, usize>,
+    ends: BTreeMap<LinkId, (usize, usize)>,
+    now: Time,
+    queue: VecDeque<(usize, usize, LinkId, Vec<u8>)>,
+    publishes: Vec<(usize, usize)>,
+    delivered: Vec<(usize, NodeId, Topic, Vec<u8>)>,
+}
+
+impl Net {
+    /// `keys` must be trusted by all; `edges` are pairs of indices into `keys`.
+    fn new(keys: Vec<NodeKey>, edges: &[(usize, usize)]) -> TestResult<Self> {
+        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let index = keys.iter().map(NodeKey::node_id).zip(0..).collect();
+        let nodes = keys
+            .into_iter()
+            .map(|key| Node::new(key, trusted.clone(), FAST, 1, Time::ZERO))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut net = Self {
+            nodes,
+            index,
+            ends: BTreeMap::new(),
+            now: Time::ZERO,
+            queue: VecDeque::new(),
+            publishes: Vec::new(),
+            delivered: Vec::new(),
+        };
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            let link = LinkId::from_raw(u64::try_from(i)?);
+            net.ends.insert(link, (a, b));
+            for (end, peer) in [(a, b), (b, a)] {
+                let peer_id = net.id(peer)?;
+                net.node(end)?.link_up(Time::ZERO, link, peer_id);
+            }
+        }
+        net.pump()?;
+        Ok(net)
+    }
+
+    fn id(&self, i: usize) -> TestResult<NodeId> {
+        Ok(self.nodes.get(i).ok_or("no such node")?.node_id())
+    }
+
+    fn node(&mut self, i: usize) -> TestResult<&mut Node> {
+        Ok(self.nodes.get_mut(i).ok_or("no such node")?)
+    }
+
+    fn collect(&mut self) -> TestResult<bool> {
+        let mut any = false;
+        for i in 0..self.nodes.len() {
+            while let Some(out) = self.node(i)?.poll_output() {
+                any = true;
+                match out {
+                    Output::Transmit { link, bytes, .. } => {
+                        let &(a, b) = self.ends.get(&link).ok_or("unknown link")?;
+                        let to = if a == i { b } else { a };
+                        self.queue.push_back((i, to, link, bytes));
+                    }
+                    Output::Deliver {
+                        from: Source::Published { origin, topic },
+                        payload,
+                    } => self
+                        .delivered
+                        .push((i, origin, topic, payload.into_bytes())),
+                    Output::Deliver { .. } | Output::Close { .. } => {}
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// Delivers frames until none is left, without advancing time.
+    fn pump(&mut self) -> TestResult {
+        loop {
+            self.collect()?;
+            let Some((from, to, link, bytes)) = self.queue.pop_front() else {
+                return Ok(());
+            };
+            if let Ok(Frame::Publish(_)) = Frame::decode(&bytes) {
+                self.publishes.push((from, to));
+            }
+            let now = self.now;
+            self.node(to)?.receive(now, link, &bytes);
+        }
+    }
+
+    fn run_for(&mut self, ms: u64) -> TestResult {
+        let end = self.now.plus_millis(ms);
+        while self.now < end {
+            self.now = self.now.plus_millis(STEP_MS);
+            let now = self.now;
+            for node in &mut self.nodes {
+                node.handle_timeout(now);
+            }
+            self.pump()?;
+        }
+        Ok(())
+    }
+
+    fn subscribe(&mut self, i: usize, pattern: Pattern) -> TestResult {
+        let now = self.now;
+        self.node(i)?.subscribe(now, pattern)?;
+        self.pump()
+    }
+
+    /// Publishes at `origin` and delivers every frame, without advancing time.
+    /// Returns the publish transmissions as `(from, to)` and the indices of the
+    /// nodes it was delivered at.
+    fn publish(&mut self, origin: usize, topic: &Topic) -> TestResult<Outcome> {
+        self.publishes.clear();
+        self.delivered.clear();
+        self.node(origin)?
+            .publish(topic.clone(), Payload::new(b"p".to_vec())?);
+        self.pump()?;
+        let delivered = self.delivered.iter().map(|(i, ..)| *i).collect();
+        Ok((self.publishes.clone(), delivered))
+    }
+
+    fn converged(&self) -> bool {
+        let views: Vec<Vec<(NodeId, u64, Subscriptions)>> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                n.lsdb()
+                    .map(|b| (b.origin, b.seq, b.subscriptions.clone()))
+                    .collect()
+            })
+            .collect();
+        views
+            .iter()
+            .all(|v| Some(v) == views.first() && v.len() == self.nodes.len())
+    }
+
+    fn tree_links(
+        &self,
+        at: usize,
+        origin: usize,
+        topic: &Topic,
+    ) -> TestResult<Vec<(usize, usize)>> {
+        let node = self.nodes.get(at).ok_or("no such node")?;
+        let origin = self.id(origin)?;
+        node.delivery_tree(origin, topic)
+            .links()
+            .map(|(p, c)| {
+                Ok((
+                    *self.index.get(&p).ok_or("unknown parent")?,
+                    *self.index.get(&c).ok_or("unknown child")?,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The ADR's example: S with neighbours A and B (A below B), C adjacent to both, D
+/// adjacent to B, E adjacent to C. Returns the network and the index of each role.
+fn example() -> TestResult<(Net, BTreeMap<char, usize>)> {
+    let mut keys: Vec<NodeKey> = (1..=6).map(|s| NodeKey::from_seed([s; 32])).collect();
+    keys.sort_by_key(NodeKey::node_id);
+    let roles: BTreeMap<char, usize> = ['A', 'B', 'S', 'C', 'D', 'E']
+        .into_iter()
+        .zip(0..)
+        .collect();
+    let r = |c: char| roles.get(&c).copied().ok_or("no role");
+    let edges = [
+        (r('S')?, r('A')?),
+        (r('S')?, r('B')?),
+        (r('A')?, r('C')?),
+        (r('B')?, r('C')?),
+        (r('B')?, r('D')?),
+        (r('C')?, r('E')?),
+    ];
+    let mut net = Net::new(keys, &edges)?;
+    net.run_for(2_000)?;
+    Ok((net, roles))
+}
+
+fn example_row(subscribers: &[char]) -> TestResult<(usize, BTreeSet<(char, char)>)> {
+    let (mut net, roles) = example()?;
+    let name: BTreeMap<usize, char> = roles.iter().map(|(c, i)| (*i, *c)).collect();
+    for c in subscribers {
+        net.subscribe(*roles.get(c).ok_or("no role")?, Pattern::topic(&topic()?))?;
+    }
+    net.run_for(1_000)?;
+    assert!(net.converged());
+    let s = *roles.get(&'S').ok_or("no S")?;
+    let (sent, delivered) = net.publish(s, &topic()?)?;
+    let got: BTreeSet<char> = delivered
+        .iter()
+        .filter_map(|i| name.get(i).copied())
+        .collect();
+    assert_eq!(got, subscribers.iter().copied().collect());
+    assert_eq!(
+        delivered.len(),
+        subscribers.len(),
+        "a subscriber got two copies"
+    );
+    let links: BTreeSet<(char, char)> = sent
+        .iter()
+        .filter_map(|(a, b)| Some((*name.get(a)?, *name.get(b)?)))
+        .collect();
+    Ok((sent.len(), links))
+}
+
+#[test]
+fn row_1_subscribers_c_and_d_take_three_transmissions_through_b() -> TestResult {
+    let (n, links) = example_row(&['C', 'D'])?;
+    assert_eq!(n, 3);
+    assert_eq!(links, BTreeSet::from([('S', 'B'), ('B', 'C'), ('B', 'D')]));
+    Ok(())
+}
+
+#[test]
+fn row_2_subscribers_a_and_c_take_two_transmissions_through_a() -> TestResult {
+    let (n, links) = example_row(&['A', 'C'])?;
+    assert_eq!(n, 2);
+    assert_eq!(links, BTreeSet::from([('S', 'A'), ('A', 'C')]));
+    Ok(())
+}
+
+#[test]
+fn row_3_subscriber_e_takes_three_transmissions_through_the_lower_id() -> TestResult {
+    let (n, links) = example_row(&['E'])?;
+    assert_eq!(n, 3);
+    assert_eq!(links, BTreeSet::from([('S', 'A'), ('A', 'C'), ('C', 'E')]));
+    Ok(())
+}
+
+#[test]
+fn no_subscriber_takes_no_transmission() -> TestResult {
+    let (n, links) = example_row(&[])?;
+    assert_eq!(n, 0);
+    assert!(links.is_empty());
+    Ok(())
+}
+
+/// A connected graph on `n` nodes: a random spanning tree plus extra edges.
+fn graph(max_nodes: usize) -> impl Strategy<Value = (usize, Vec<(usize, usize)>)> {
+    (2..=max_nodes)
+        .prop_flat_map(|n| {
+            let parents: Vec<BoxedStrategy<usize>> = (1..n).map(|i| (0..i).boxed()).collect();
+            (
+                Just(n),
+                parents,
+                proptest::collection::vec((0..n, 0..n), 0..(2 * n)),
+            )
+        })
+        .prop_map(|(n, parents, extra)| {
+            let mut edges: BTreeSet<(usize, usize)> = parents
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (p, i + 1))
+                .collect();
+            for (a, b) in extra {
+                if a != b {
+                    edges.insert((a.min(b), a.max(b)));
+                }
+            }
+            (n, edges.into_iter().collect())
+        })
+}
+
+/// What node `i` subscribes to: nothing, the topic, a prefix of it, everything, or
+/// something that does not match it.
+fn subscription(choice: u8) -> Result<Vec<Pattern>, messaging_wire::CapacityError> {
+    Ok(match choice % 6 {
+        0 | 1 => Vec::new(),
+        2 => vec![Pattern::exact(b"drone-a".to_vec())?],
+        3 => vec![Pattern::prefix(b"drone".to_vec())?],
+        4 => vec![Pattern::prefix(Vec::new())?],
+        _ => vec![
+            Pattern::exact(b"drone".to_vec())?,
+            Pattern::prefix(b"car".to_vec())?,
+        ],
+    })
+}
+
+fn ids(n: usize) -> Vec<NodeId> {
+    (0..n)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&u64::try_from(i).unwrap_or(u64::MAX).to_be_bytes());
+            bytes[8] = u8::try_from((i * 37) % 251).unwrap_or(0);
+            NodeId::from_bytes(bytes)
+        })
+        .collect()
+}
+
+fn lsdb(ids: &[NodeId], edges: &[(usize, usize)], choices: &[u8]) -> TestResult<Vec<LsaBody>> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let neighbors = edges.iter().filter_map(|&(a, b)| {
+                if a == i {
+                    ids.get(b).copied()
+                } else if b == i {
+                    ids.get(a).copied()
+                } else {
+                    None
+                }
+            });
+            Ok(LsaBody {
+                origin: *id,
+                seq: 1,
+                neighbors: NeighborList::new(neighbors)?,
+                subscriptions: Subscriptions::new(subscription(
+                    choices.get(i).copied().unwrap_or(0),
+                )?)?,
+            })
+        })
+        .collect()
+}
+
+fn distances(n: usize, edges: &[(usize, usize)], from: usize) -> BTreeMap<usize, usize> {
+    let mut dist = BTreeMap::from([(from, 0)]);
+    let mut queue = VecDeque::from([from]);
+    while let Some(u) = queue.pop_front() {
+        let d = dist.get(&u).copied().unwrap_or(0);
+        for &(a, b) in edges {
+            for (x, y) in [(a, b), (b, a)] {
+                if x == u && y < n && !dist.contains_key(&y) {
+                    dist.insert(y, d + 1);
+                    queue.push_back(y);
+                }
+            }
+        }
+    }
+    dist
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// For every origin and set of subscribers: the tree holds every subscriber, each
+    /// at its shortest distance from the origin, its links are links of the graph, every
+    /// leaf is a subscriber, and the LSDB's order does not change it.
+    #[test]
+    fn the_tree_reaches_every_subscriber_at_its_shortest_distance_and_every_leaf_subscribes(
+        (n, edges) in graph(30),
+        choices in proptest::collection::vec(any::<u8>(), 30),
+        origin_choice in any::<usize>(),
+    ) {
+        let ids = ids(n);
+        let origin = origin_choice % n;
+        let lsdb = lsdb(&ids, &edges, &choices).unwrap();
+        let topic = topic().unwrap();
+        let tree = DeliveryTree::compute(ids[origin], &topic, &lsdb);
+        let reversed = DeliveryTree::compute(ids[origin], &topic, lsdb.iter().rev());
+        prop_assert_eq!(&tree, &reversed);
+
+        let index: BTreeMap<NodeId, usize> = ids.iter().copied().zip(0..).collect();
+        let subscribers: BTreeSet<usize> = (0..n)
+            .filter(|i| *i != origin && lsdb[*i].subscriptions.matches(&topic))
+            .collect();
+        let receivers: BTreeSet<usize> = tree.receivers().map(|id| index[&id]).collect();
+        prop_assert!(subscribers.is_subset(&receivers), "a subscriber is missing");
+        prop_assert!(!receivers.contains(&origin));
+
+        let dist = distances(n, &edges, origin);
+        let graph_edges: BTreeSet<(usize, usize)> =
+            edges.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
+        for (parent, child) in tree.links() {
+            let (p, c) = (index[&parent], index[&child]);
+            prop_assert!(graph_edges.contains(&(p, c)), "{p}->{c} is no link");
+            prop_assert_eq!(dist[&c], dist[&p] + 1, "{} is not at its shortest distance", c);
+        }
+        for r in &receivers {
+            let has_child = tree.children(&ids[*r]).next().is_some();
+            prop_assert!(has_child || subscribers.contains(r), "leaf {} does not subscribe", r);
+        }
+        prop_assert_eq!(tree.len(), receivers.len());
+        if subscribers.is_empty() {
+            prop_assert!(tree.is_empty());
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// On a network of Nodes with converged LSDBs, every node computes the same tree,
+    /// a publish crosses exactly the links of that tree once each, and it is delivered
+    /// once at every subscriber and nowhere else.
+    #[test]
+    fn nodes_forward_a_publish_along_exactly_the_tree_they_all_compute(
+        (n, edges) in graph(9),
+        choices in proptest::collection::vec(any::<u8>(), 9),
+        origin_choice in any::<usize>(),
+    ) {
+        let keys: Vec<NodeKey> = (0..n)
+            .map(|i| NodeKey::from_seed([u8::try_from(i + 1).unwrap(); 32]))
+            .collect();
+        let mut net = Net::new(keys, &edges).unwrap();
+        net.run_for(1_500).unwrap();
+        let topic = topic().unwrap();
+        let mut subscribers = BTreeSet::new();
+        for (i, choice) in choices.iter().take(n).enumerate() {
+            for pattern in subscription(*choice).unwrap() {
+                if pattern.matches(&topic) {
+                    subscribers.insert(i);
+                }
+                net.subscribe(i, pattern).unwrap();
+            }
+        }
+        net.run_for(1_000).unwrap();
+        prop_assert!(net.converged(), "LSDBs did not converge");
+
+        let origin = origin_choice % n;
+        subscribers.remove(&origin);
+        let tree = net.tree_links(origin, origin, &topic).unwrap();
+        for at in 0..n {
+            prop_assert_eq!(&net.tree_links(at, origin, &topic).unwrap(), &tree);
+        }
+        let (mut sent, delivered) = net.publish(origin, &topic).unwrap();
+        sent.sort_unstable();
+        let mut expected = tree.clone();
+        expected.sort_unstable();
+        prop_assert_eq!(sent, expected);
+        let mut got = delivered;
+        got.sort_unstable();
+        prop_assert_eq!(got, subscribers.into_iter().collect::<Vec<_>>());
+    }
+}

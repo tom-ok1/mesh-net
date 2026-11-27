@@ -10,7 +10,7 @@ rule:
   kind: line_comment
   regex: '^//([^/!]|$|//)'
 files:
-  - mesh/**/*.rs
+  - messaging/**/*.rs
   - coordination/**/*.rs
 ignores:
   - "**/tests/**"

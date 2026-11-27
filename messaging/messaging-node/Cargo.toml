@@ -1,0 +1,23 @@
+[package]
+name = "messaging-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+messaging-runtime.workspace = true
+messaging-link.workspace = true
+messaging-link-quinn.workspace = true
+messaging-link-tls.workspace = true
+messaging-proto.workspace = true
+messaging-identity.workspace = true
+messaging-wire.workspace = true
+
+[dev-dependencies]
+messaging-link-memory.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "test-util"] }
+
+[lints]
+workspace = true

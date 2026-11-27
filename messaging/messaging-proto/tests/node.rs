@@ -1,0 +1,219 @@
+//! Single-node protocol rules that are hard to provoke through messaging-sim, checked by
+//! feeding one Node hand-made frames and inspecting what it emits.
+
+use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_proto::{Config, LinkId, Node, Output, Time};
+use messaging_wire::{Frame, Hello, NeighborList, NodeId, Subscriptions};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Harness {
+    node: Node,
+    keys: Vec<NodeKey>,
+    now: Time,
+}
+
+impl Harness {
+    fn new(n: u8) -> TestResult<Self> {
+        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
+        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let me = NodeKey::from_seed([1; 32]);
+        let node = Node::new(me, trusted, Config::default(), 1, Time::ZERO)?;
+        Ok(Self {
+            node,
+            keys,
+            now: Time::ZERO,
+        })
+    }
+
+    fn id(&self, i: usize) -> TestResult<NodeId> {
+        Ok(self.keys.get(i).ok_or("no such key")?.node_id())
+    }
+
+    fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
+        let link = LinkId::from_raw(link);
+        let peer_id = self.id(peer)?;
+        self.node.link_up(self.now, link, peer_id);
+        let hello = Frame::Hello(Hello {
+            sender: self.id(peer)?,
+            heard: Some(self.node.node_id()),
+        });
+        self.node.receive(self.now, link, &hello.encode());
+        Ok(())
+    }
+
+    fn deliver_lsa(
+        &mut self,
+        link: u64,
+        origin: usize,
+        seq: u64,
+        neighbors: &[usize],
+        lifetime_ms: u32,
+    ) -> TestResult {
+        let ids = neighbors
+            .iter()
+            .map(|i| self.id(*i))
+            .collect::<TestResult<Vec<_>>>()?;
+        let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
+            seq,
+            NeighborList::new(ids)?,
+            Subscriptions::default(),
+            lifetime_ms,
+        );
+        self.node.receive(
+            self.now,
+            LinkId::from_raw(link),
+            &Frame::Lsa(lsa.into_lsa()).encode(),
+        );
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Vec<Output> {
+        std::iter::from_fn(|| self.node.poll_output()).collect()
+    }
+}
+
+#[test]
+fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
+    let mut h = Harness::new(3).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.adjacent(2, 2).unwrap();
+    h.drain();
+
+    h.deliver_lsa(1, 1, 50, &[0], 50_000).unwrap();
+    let origin = h.id(1).unwrap();
+    let relayed: Vec<u32> = h
+        .drain()
+        .into_iter()
+        .filter_map(|out| match out {
+            Output::Transmit { link, bytes, .. } if link == LinkId::from_raw(2) => Some(bytes),
+            _ => None,
+        })
+        .filter_map(|bytes| match Frame::decode(&bytes) {
+            Ok(Frame::Lsa(lsa)) if lsa.body.origin == origin => Some(lsa.lifetime_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(relayed.len(), 1, "LSA was not relayed exactly once");
+    assert!(relayed[0] <= 50_000 - Config::default().hop_decrement_ms);
+}
+
+#[test]
+fn edge_listed_by_only_one_end_is_not_routed() {
+    let mut h = Harness::new(3).unwrap();
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
+    h.adjacent(1, 1).unwrap();
+    h.drain();
+    let far = h.id(2).unwrap();
+
+    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000).unwrap();
+    h.deliver_lsa(1, 2, 50, &[], 50_000).unwrap();
+    assert_eq!(h.node.next_hop(&far), None, "one-way edge used for routing");
+
+    h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
+    assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
+}
+
+#[test]
+fn hello_from_someone_other_than_the_authenticated_peer_is_ignored() {
+    let mut h = Harness::new(3).unwrap();
+    let link = LinkId::from_raw(1);
+    let real = h.id(1).unwrap();
+    let impostor = h.id(2).unwrap();
+    h.node.link_up(h.now, link, real);
+    let forged = Frame::Hello(Hello {
+        sender: impostor,
+        heard: Some(h.node.node_id()),
+    });
+    h.node.receive(h.now, link, &forged.encode());
+    assert!(h.node.adjacent_peers().is_empty());
+
+    let genuine = Frame::Hello(Hello {
+        sender: real,
+        heard: Some(h.node.node_id()),
+    });
+    h.node.receive(h.now, link, &genuine.encode());
+    assert_eq!(
+        h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
+        vec![real]
+    );
+}
+
+#[test]
+fn link_to_an_untrusted_or_own_key_is_ignored() {
+    let mut h = Harness::new(2).unwrap();
+    let stranger = NodeKey::from_seed([99; 32]).node_id();
+    let me = h.node.node_id();
+    h.node.link_up(h.now, LinkId::from_raw(1), stranger);
+    h.node.link_up(h.now, LinkId::from_raw(2), me);
+    assert!(h.drain().is_empty(), "sent on a link that should not exist");
+}
+
+#[test]
+fn link_silent_for_the_dead_interval_is_closed() {
+    let mut h = Harness::new(2).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.drain();
+    assert_eq!(h.node.adjacent_peers().len(), 1);
+
+    let dead = Config::default().dead_interval_ms;
+    h.now = Time::from_millis(dead);
+    h.node.handle_timeout(h.now);
+    let outputs = h.drain();
+    assert!(
+        outputs.contains(&Output::Close {
+            link: LinkId::from_raw(1)
+        }),
+        "no Close in {outputs:?}"
+    );
+    assert!(h.node.adjacent_peers().is_empty());
+    h.node.receive(h.now, LinkId::from_raw(1), &[]);
+    assert!(h.drain().is_empty(), "closed link still active");
+}
+
+#[test]
+fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
+    let mut h = Harness::new(2).unwrap();
+    let peer = h.id(1).unwrap();
+    h.node.link_up(h.now, LinkId::from_raw(4), peer);
+    h.drain();
+    h.now = Time::from_millis(Config::default().dead_interval_ms);
+    h.node.handle_timeout(h.now);
+    assert!(h.drain().contains(&Output::Close {
+        link: LinkId::from_raw(4)
+    }));
+}
+
+#[test]
+fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() -> TestResult {
+    let mut h = Harness::new(4)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    let own_seq = |h: &Harness| -> Option<u64> {
+        let me = h.node.node_id();
+        h.node.lsdb().find(|b| b.origin == me).map(|b| b.seq)
+    };
+    h.now = Time::from_millis(holddown);
+    h.adjacent(1, 1)?;
+    let after_first = own_seq(&h).ok_or("no own LSA")?;
+    h.adjacent(2, 2)?;
+    h.adjacent(3, 3)?;
+    assert_eq!(
+        own_seq(&h),
+        Some(after_first),
+        "re-originated inside the hold-down"
+    );
+    assert!(h.node.poll_timeout() <= h.now.plus_millis(holddown));
+
+    h.now = h.now.plus_millis(holddown);
+    h.node.handle_timeout(h.now);
+    assert_eq!(own_seq(&h), Some(after_first + 1));
+    let me = h.node.node_id();
+    let neighbors = h
+        .node
+        .lsdb()
+        .find(|b| b.origin == me)
+        .map(|b| b.neighbors.len())
+        .ok_or("no own LSA")?;
+    assert_eq!(neighbors, 3);
+    Ok(())
+}

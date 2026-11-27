@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "mesh/*",
+    "messaging/*",
     "coordination/*",
     "xtask",
     "harness/canary",
@@ -15,17 +15,17 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-mesh-types = { path = "mesh/mesh-types" }
-mesh-wire = { path = "mesh/mesh-wire" }
-mesh-identity = { path = "mesh/mesh-identity" }
-mesh-link = { path = "mesh/mesh-link" }
-mesh-link-quinn = { path = "mesh/mesh-link-quinn" }
-mesh-link-tls = { path = "mesh/mesh-link-tls" }
-mesh-link-memory = { path = "mesh/mesh-link-memory" }
-mesh-proto = { path = "mesh/mesh-proto" }
-mesh-runtime = { path = "mesh/mesh-runtime" }
-mesh-sim = { path = "mesh/mesh-sim" }
-mesh-node = { path = "mesh/mesh-node" }
+messaging-types = { path = "messaging/messaging-types" }
+messaging-wire = { path = "messaging/messaging-wire" }
+messaging-identity = { path = "messaging/messaging-identity" }
+messaging-link = { path = "messaging/messaging-link" }
+messaging-link-quinn = { path = "messaging/messaging-link-quinn" }
+messaging-link-tls = { path = "messaging/messaging-link-tls" }
+messaging-link-memory = { path = "messaging/messaging-link-memory" }
+messaging-proto = { path = "messaging/messaging-proto" }
+messaging-runtime = { path = "messaging/messaging-runtime" }
+messaging-sim = { path = "messaging/messaging-sim" }
+messaging-node = { path = "messaging/messaging-node" }
 coordination-proto = { path = "coordination/coordination-proto" }
 coordination-sim = { path = "coordination/coordination-sim" }
 coordination-node = { path = "coordination/coordination-node" }
@@ -71,19 +71,19 @@ large_futures = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
-[profile.dev.package.mesh-types]
+[profile.dev.package.messaging-types]
 opt-level = 2
 
-[profile.dev.package.mesh-wire]
+[profile.dev.package.messaging-wire]
 opt-level = 2
 
-[profile.dev.package.mesh-identity]
+[profile.dev.package.messaging-identity]
 opt-level = 2
 
-[profile.dev.package.mesh-proto]
+[profile.dev.package.messaging-proto]
 opt-level = 2
 
-[profile.dev.package.mesh-sim]
+[profile.dev.package.messaging-sim]
 opt-level = 2
 
 [profile.dev.package.coordination-proto]

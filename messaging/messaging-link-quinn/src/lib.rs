@@ -1,0 +1,293 @@
+//! QUIC links (quinn) implementing the messaging-link contract.
+//!
+//! Each link is one QUIC connection authenticated with TLS 1.3 raw public keys
+//! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
+//! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
+//! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
+//!
+//! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
+//! selected interface by multicast so trusted neighbours find each other
+//! (docs/adr/0004, docs/adr/0007).
+
+mod beacon;
+mod interfaces;
+
+pub use beacon::{
+    BeaconConfig, DEFAULT_PORT, GROUP, InterfaceSelection, LinkLocalBeacon, decode_addr,
+    encode_addr,
+};
+
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+
+use messaging_identity::TrustedKeys;
+use messaging_link::{
+    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+};
+use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use rustls::pki_types::CertificateDer;
+
+const SERVER_NAME: &str = "mesh";
+const ALPN: &[u8] = b"mesh/1";
+const STREAM_PREAMBLE: u8 = 0x6d;
+const MAX_PENDING_HANDSHAKES: usize = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
+type QuinnLink = Link<QuinnSender, QuinnReceiver>;
+
+/// Why a [`QuinnTransport`] could not be set up.
+#[derive(Debug)]
+pub struct SetupError {
+    detail: String,
+}
+
+impl SetupError {
+    fn new(detail: impl fmt::Display) -> Self {
+        Self {
+            detail: detail.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot set up QUIC transport: {}", self.detail)
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+/// A UDP endpoint that accepts and dials authenticated QUIC links.
+///
+/// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
+/// so a peer that stalls its handshake cannot hold up others; quinn's idle timeout
+/// (10 s) bounds how long a stalled one is kept.
+pub struct QuinnTransport {
+    endpoint: Endpoint,
+    pending: tokio::sync::Mutex<FuturesUnordered<Handshake>>,
+}
+
+impl fmt::Debug for QuinnTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuinnTransport")
+            .field("local_addr", &self.endpoint.local_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuinnTransport {
+    /// Binds a UDP socket at `addr` and prepares TLS with the node key derived from
+    /// `seed`, accepting only peers in `trusted`. Must be called inside a tokio runtime.
+    ///
+    /// An IPv6 `addr` is dual-stack: bound to `[::]`, the transport accepts and dials
+    /// IPv4 as well as IPv6, including link-local addresses with a scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetupError`] if the socket cannot be bound or TLS cannot be configured.
+    pub fn bind(
+        addr: SocketAddr,
+        seed: [u8; 32],
+        trusted: &TrustedKeys,
+    ) -> Result<Self, SetupError> {
+        let TlsConfigs { client, server, .. } =
+            tls_configs(seed, trusted, ALPN).map_err(SetupError::new)?;
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
+        let transport_config = Arc::new(transport_config);
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server).map_err(SetupError::new)?,
+        ));
+        server.transport_config(Arc::clone(&transport_config));
+        let mut client = quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(client).map_err(SetupError::new)?,
+        ));
+        client.transport_config(transport_config);
+        let socket = dual_stack_socket(addr).map_err(SetupError::new)?;
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(SetupError::new)?;
+        endpoint.set_default_client_config(client);
+        Ok(Self {
+            endpoint,
+            pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
+        })
+    }
+
+    /// The address the endpoint is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetupError`] if the socket cannot report its address.
+    pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
+        self.endpoint.local_addr().map_err(SetupError::new)
+    }
+
+    /// Closes every connection and stops accepting.
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+}
+
+fn dual_stack_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> LinkError {
+    LinkError::with_source(LinkErrorKind::Transport, error)
+}
+
+fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
+    connection
+        .peer_identity()
+        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .and_then(|certs| certs.first().and_then(peer_key))
+        .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))
+}
+
+impl Transport for QuinnTransport {
+    type Addr = SocketAddr;
+    type Sender = QuinnSender;
+    type Receiver = QuinnReceiver;
+
+    async fn accept(&self) -> Result<QuinnLink, LinkError> {
+        let mut pending = self.pending.lock().await;
+        loop {
+            tokio::select! {
+                incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let incoming = incoming.ok_or_else(|| LinkError::new(LinkErrorKind::Closed))?;
+                    pending.push(Box::pin(inbound_handshake(incoming)));
+                }
+                Some(finished) = pending.next(), if !pending.is_empty() => {
+                    if let Ok(link) = finished {
+                        return Ok(link);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn connect(
+        &self,
+        addr: &SocketAddr,
+    ) -> Result<Link<QuinnSender, QuinnReceiver>, LinkError> {
+        let connection = self
+            .endpoint
+            .connect(*addr, SERVER_NAME)
+            .map_err(transport_error)?
+            .await
+            .map_err(transport_error)?;
+        let peer = authenticated_peer(&connection)?;
+        let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
+        send.write_all(&[STREAM_PREAMBLE])
+            .await
+            .map_err(transport_error)?;
+        Ok(link(peer, connection, send, recv))
+    }
+}
+
+async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkError> {
+    let connection = incoming.await.map_err(transport_error)?;
+    let peer = authenticated_peer(&connection)?;
+    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let mut preamble = [0u8; 1];
+    recv.read_exact(&mut preamble)
+        .await
+        .map_err(transport_error)?;
+    if preamble != [STREAM_PREAMBLE] {
+        return Err(LinkError::new(LinkErrorKind::Transport));
+    }
+    Ok(link(peer, connection, send, recv))
+}
+
+fn link(
+    peer: PeerKey,
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+) -> Link<QuinnSender, QuinnReceiver> {
+    Link {
+        peer,
+        sender: QuinnSender {
+            stream: send,
+            _connection: connection.clone(),
+        },
+        receiver: QuinnReceiver {
+            stream: recv,
+            _connection: connection,
+        },
+    }
+}
+
+/// The sending half of a QUIC link.
+#[derive(Debug)]
+pub struct QuinnSender {
+    stream: SendStream,
+    _connection: Connection,
+}
+
+impl LinkSender for QuinnSender {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
+        if message.len() > MAX_MESSAGE_LEN {
+            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
+        }
+        let len = u32::try_from(message.len())
+            .map_err(|_| LinkError::new(LinkErrorKind::MessageTooLarge))?;
+        self.stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(transport_error)?;
+        self.stream
+            .write_all(&message)
+            .await
+            .map_err(transport_error)
+    }
+}
+
+/// The receiving half of a QUIC link.
+#[derive(Debug)]
+pub struct QuinnReceiver {
+    stream: RecvStream,
+    _connection: Connection,
+}
+
+impl LinkReceiver for QuinnReceiver {
+    async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
+        let mut len = [0u8; 4];
+        self.stream
+            .read_exact(&mut len)
+            .await
+            .map_err(transport_error)?;
+        let len = usize::try_from(u32::from_be_bytes(len))
+            .map_err(|_| LinkError::new(LinkErrorKind::MessageTooLarge))?;
+        if len > MAX_MESSAGE_LEN {
+            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
+        }
+        let mut message = vec![0u8; len];
+        self.stream
+            .read_exact(&mut message)
+            .await
+            .map_err(transport_error)?;
+        Ok(message)
+    }
+}

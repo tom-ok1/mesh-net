@@ -10,7 +10,7 @@ only orders them. An item moves into an ADR when work on it starts.
 - Phase 2: link contract, QUIC links, runtime and meshd; three processes relay A to C
   through B (ADR 0002, ADR 0003).
 - Signed flooding to every node, the application contract (`send`, `publish`,
-  deliveries) and mesh-node, an embeddable library, so drone-mesh can run on this
+  deliveries) and messaging-node, an embeddable library, so drone-mesh can run on this
   mesh; three meshd in a line flood through the middle one (ADR 0005; the demo is
   now scripts/publish-demo.sh, see ADR 0013).
 
@@ -24,13 +24,13 @@ only orders them. An item moves into an ADR when work on it starts.
   the neighbours heard, first come first served up to 10, so nodes join and leave as
   radio range and interfaces change, and dual-homed nodes relay between segments.
   Replaces the ADR 0004 Chord selection and the IPv4 beacon.
-- ADR 0008 (accepted): embedders plug their own link and beacon into mesh-node with
+- ADR 0008 (accepted): embedders plug their own link and beacon into messaging-node with
   `start_with`.
-- ADR 0009 (accepted): embedders supply raw channels only; mesh-node runs the same
-  TLS 1.3 as QUIC over each one (mesh-link-tls), replacing the ADR 0008 link proofs.
-- ADR 0010 (accepted): three layers, mesh, coordination and application, shown in the
-  directory layout (`mesh/`, `coordination/`) and enforced by arch-check. Changes the
-  scope in AGENTS.md: payloads stay opaque to the mesh crates, not to the
+- ADR 0009 (accepted): embedders supply raw channels only; messaging-node runs the same
+  TLS 1.3 as QUIC over each one (messaging-link-tls), replacing the ADR 0008 link proofs.
+- ADR 0010 (accepted): three layers, messaging, coordination and application, shown in the
+  directory layout (`messaging/`, `coordination/`) and enforced by arch-check. Changes the
+  scope in AGENTS.md: payloads stay opaque to the messaging crates, not to the
   repository.
 - ADR 0011 (accepted): the coordination layer. Entities (shared state,
   written only by the node that publishes them) and tasks (commands with a
@@ -39,7 +39,7 @@ only orders them. An item moves into an ADR when work on it starts.
   engine, a simulator and an embeddable composition. Bodies stay opaque bytes;
   drone-mesh keeps its domain types and its HTTP interface.
 - ADR 0012 (accepted): the upper layer is named coordination, not messaging. The
-  mesh contract narrows to mesh-types (no frames above the mesh), a delivery's
+  messaging contract narrows to messaging-types (no frames above the messaging layer), a delivery's
   `Source` says whether its node is claimed or verified, and coordination-node starts
   on a mesh node the caller started.
 - ADR 0013 (proposed, implemented): a publish goes only to the nodes that subscribe
@@ -54,9 +54,14 @@ only orders them. An item moves into an ADR when work on it starts.
 - ADR 0015 (proposed, implemented): an application starts coordination with one
   call, `coordination_node::start(config)`, and no longer assembles the mesh node
   itself; `start_on` keeps the way in for an embedder's own link and configuration.
-  The in-memory link of mesh-node's tests becomes a crate, mesh-link-memory, and
+  The in-memory link of messaging-node's tests becomes a crate, messaging-link-memory, and
   coordination-node's driver tests run over it without sockets. drone-mesh pins the
   new revision next and calls `start`, or renames its call to `start_on`.
+- ADR 0016 (proposed, implemented): the lower layer is named messaging, not mesh.
+  `mesh/` becomes `messaging/`, every `mesh-` crate becomes `messaging-`, and
+  `MeshHandle`, `MeshParts`, `MeshStatus`, `MeshStartError` and `MeshTime` become
+  `Messaging...`. meshd, the wire format and the coordination layer keep their names.
+  drone-mesh renames its crate paths and these identifiers next.
 
 ## Future (not scheduled, each needs its own ADR)
 

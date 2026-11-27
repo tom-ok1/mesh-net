@@ -1,13 +1,13 @@
 # mesh
 
-P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers (docs/adr/0010):
+P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers (docs/adr/0010, docs/adr/0016):
 
 | Layer | What it does | Where |
 |-------|--------------|-------|
 | Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011, docs/adr/0012) | `coordination/` |
-| Mesh | Links, identity, membership, dissemination: `send`, `publish` | `mesh/` |
+| Messaging | Links, identity, membership, dissemination: `send`, `publish` | `messaging/` |
 
-Mesh crates never interpret payloads. Entities and tasks live in `coordination/`.
+Messaging crates never interpret payloads. Entities and tasks live in `coordination/`.
 The types of a particular application (what a drone is, what GoTo means) are out of
 scope for the whole repository; they stay in the application.
 
@@ -25,18 +25,18 @@ Done means `cargo xtask check` passes **and** you have evidence the behaviour wo
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    mesh-types ← mesh-wire ← mesh-identity ← mesh-proto (sans-IO) ← mesh-runtime ← mesh-node ← meshd
-                                                        mesh-link ← mesh-link-quinn ← mesh-node
-                                                        mesh-link ← mesh-link-memory (tests)
-    mesh-types ← coordination-proto (sans-IO) ← coordination-sim (+ mesh-sim)
-                                           ← coordination-node (+ mesh-node)
+    messaging-types ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node ← meshd
+                                                                       messaging-link ← messaging-link-quinn ← messaging-node
+                                                                       messaging-link ← messaging-link-memory (tests)
+    messaging-types ← coordination-proto (sans-IO) ← coordination-sim (+ messaging-sim)
+                                                ← coordination-node (+ messaging-node)
 
-- mesh-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
-- mesh-runtime is generic over the mesh-link contract. Only mesh-node (embedded by meshd) picks a concrete link.
-- Dependencies point downward only. Coordination reaches the mesh only through mesh-node,
-  mesh-sim and mesh-types, and through mesh-link-memory in dev dependencies only (R-017).
+- messaging-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
+- messaging-runtime is generic over the messaging-link contract. Only messaging-node (embedded by meshd) picks a concrete link.
+- Dependencies point downward only. Coordination reaches the messaging layer only through messaging-node,
+  messaging-sim and messaging-types, and through messaging-link-memory in dev dependencies only (R-017).
 - Applications start coordination with `coordination_node::start(Config)`; an embedder with
-  its own link builds the mesh node with mesh-node and calls `start_on` (docs/adr/0015).
+  its own link builds the mesh node with messaging-node and calls `start_on` (docs/adr/0015).
 
 ## Rules
 

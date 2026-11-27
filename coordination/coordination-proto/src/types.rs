@@ -1,6 +1,6 @@
 use std::fmt;
 
-use mesh_types::Topic;
+use messaging_types::Topic;
 
 /// A point on this node's monotonic clock, in milliseconds since an arbitrary origin.
 /// Never compared with another node's clock (docs/adr/0011, Time).
@@ -85,7 +85,7 @@ impl EntityId {
     /// The id of the entity published on `topic`, if the topic is UTF-8.
     ///
     /// ```
-    /// use mesh_types::Topic;
+    /// use messaging_types::Topic;
     /// use coordination_proto::EntityId;
     ///
     /// let topic = Topic::new(b"pump".to_vec())?;

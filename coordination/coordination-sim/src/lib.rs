@@ -1,5 +1,5 @@
 //! Deterministic simulation of the coordination layer: one coordination-proto [`Engine`]
-//! per node of a mesh-sim network (docs/adr/0011).
+//! per node of a messaging-sim network (docs/adr/0011).
 //!
 //! Every run is a pure function of its seed and the calls made on [`CoordinationSim`].
 //! Each node reads its own clock, offset from the others by up to four hours, so no
@@ -42,8 +42,8 @@ use coordination_proto::{
     CancelError, CreateError, Creation, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask,
     Output, Pattern, PublishError, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
-pub use mesh_sim::{Arrival, Config, Sim, Source, Time as MeshTime, Violation};
-use mesh_types::NodeId;
+pub use messaging_sim::{Arrival, Config, Sim, Source, Time as MessagingTime, Violation};
+use messaging_types::NodeId;
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
@@ -91,14 +91,14 @@ impl std::error::Error for TaskError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     /// The simulated time it was sent.
-    pub at: MeshTime,
+    pub at: MessagingTime,
     /// The destination.
     pub dst: NodeId,
     /// The message.
     pub message: Message,
 }
 
-/// A mesh-sim network with a coordination engine on every node.
+/// A messaging-sim network with a coordination engine on every node.
 pub struct CoordinationSim {
     mesh: Sim,
     seed: u64,
@@ -109,7 +109,7 @@ pub struct CoordinationSim {
     index_of: BTreeMap<NodeId, usize>,
     events: Vec<Vec<Event>>,
     sent: Vec<Vec<Sent>>,
-    held: BTreeMap<(MeshTime, u64), Arrival>,
+    held: BTreeMap<(MessagingTime, u64), Arrival>,
     next_held: u64,
     fault: Option<FaultHook>,
 }
@@ -444,16 +444,16 @@ impl CoordinationSim {
             .saturating_sub(self.clock_back.get(i).copied().unwrap_or(0))
     }
 
-    fn next_due(&self) -> Option<MeshTime> {
+    fn next_due(&self) -> Option<MessagingTime> {
         let timers = self.engines.iter().enumerate().filter_map(|(i, e)| {
             e.poll_timeout()
-                .map(|t| MeshTime::from_millis(t.as_millis().saturating_sub(self.offset(i))))
+                .map(|t| MessagingTime::from_millis(t.as_millis().saturating_sub(self.offset(i))))
         });
         let held = self.held.keys().next().map(|(t, _)| *t);
         timers.chain(held).min()
     }
 
-    fn fire_due(&mut self, now: MeshTime) {
+    fn fire_due(&mut self, now: MessagingTime) {
         while let Some(entry) = self.held.first_entry() {
             if entry.key().0 > now {
                 break;

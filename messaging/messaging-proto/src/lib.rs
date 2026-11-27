@@ -1,0 +1,53 @@
+//! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
+//!
+//! [`Discovery`] finds trusted nodes on this node's segments and decides whom to dial,
+//! up to a neighbour limit (docs/adr/0004-predefined-node-autoconnect.md,
+//! docs/adr/0007-neighbour-mesh-on-every-interface.md).
+//!
+//! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
+//! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
+//! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. It also
+//! sends signed publishes to the nodes that subscribe to their topic, along a
+//! [`DeliveryTree`] every node computes from its LSDB
+//! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
+//!
+//! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
+//! `receive`, `send`, `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
+//! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
+//!
+//! ```
+//! use messaging_identity::{NodeKey, TrustedKeys};
+//! use messaging_proto::{Config, LinkId, Node, Output, Time};
+//!
+//! let key = NodeKey::from_seed([1; 32]);
+//! let peer = NodeKey::from_seed([2; 32]).node_id();
+//! let trusted = TrustedKeys::new([key.node_id(), peer])?;
+//! let started_ms = 1_795_000_000_000;
+//! let mut node = Node::new(key, trusted, Config::default(), started_ms, Time::ZERO)?;
+//!
+//! node.link_up(Time::ZERO, LinkId::from_raw(7), peer);
+//! let first = node.poll_output();
+//! assert!(matches!(first, Some(Output::Transmit { link, .. }) if link == LinkId::from_raw(7)));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+mod config;
+mod discovery;
+
+mod node;
+mod seq;
+mod spf;
+mod time;
+mod tree;
+mod window;
+
+pub use config::{Config, ConfigError};
+pub use discovery::{
+    Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
+};
+pub use messaging_wire::Source;
+pub use node::{LinkId, Node, Output, SendError, TooManySubscriptions};
+pub use seq::MAX_SEQ;
+pub use time::Time;
+pub use tree::DeliveryTree;
+pub use window::{PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW};

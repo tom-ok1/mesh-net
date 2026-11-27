@@ -1,0 +1,20 @@
+[package]
+name = "messaging-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+messaging-proto.workspace = true
+messaging-link.workspace = true
+messaging-wire.workspace = true
+messaging-identity.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
+
+[lints]
+workspace = true

@@ -151,8 +151,8 @@ dependencies = [
  "coordination-proto",
  "futures-util",
  "getrandom 0.3.4",
- "mesh-link-memory",
- "mesh-node",
+ "messaging-link-memory",
+ "messaging-node",
  "serde",
  "tokio",
 ]
@@ -162,7 +162,7 @@ name = "coordination-proto"
 version = "0.0.0"
 dependencies = [
  "ciborium",
- "mesh-types",
+ "messaging-types",
  "proptest",
  "serde",
 ]
@@ -172,8 +172,8 @@ name = "coordination-sim"
 version = "0.0.0"
 dependencies = [
  "coordination-proto",
- "mesh-sim",
- "mesh-types",
+ "messaging-sim",
+ "messaging-types",
 ]
 
 [[package]]
@@ -464,37 +464,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-identity"
+name = "meshd"
+version = "0.0.0"
+dependencies = [
+ "messaging-node",
+ "tokio",
+]
+
+[[package]]
+name = "messaging-identity"
 version = "0.0.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
- "mesh-wire",
+ "messaging-wire",
  "proptest",
  "sha2",
 ]
 
 [[package]]
-name = "mesh-link"
+name = "messaging-link"
 version = "0.0.0"
 
 [[package]]
-name = "mesh-link-memory"
+name = "messaging-link-memory"
 version = "0.0.0"
 dependencies = [
- "mesh-link",
+ "messaging-link",
  "tokio",
 ]
 
 [[package]]
-name = "mesh-link-quinn"
+name = "messaging-link-quinn"
 version = "0.0.0"
 dependencies = [
  "futures-util",
- "mesh-identity",
- "mesh-link",
- "mesh-link-tls",
- "mesh-wire",
+ "messaging-identity",
+ "messaging-link",
+ "messaging-link-tls",
+ "messaging-wire",
  "nix",
  "quinn",
  "rustls",
@@ -503,79 +511,71 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-link-tls"
+name = "messaging-link-tls"
 version = "0.0.0"
 dependencies = [
  "futures-util",
- "mesh-identity",
- "mesh-link",
+ "messaging-identity",
+ "messaging-link",
  "rustls",
  "tokio",
 ]
 
 [[package]]
-name = "mesh-node"
+name = "messaging-node"
 version = "0.0.0"
 dependencies = [
- "mesh-identity",
- "mesh-link",
- "mesh-link-memory",
- "mesh-link-quinn",
- "mesh-link-tls",
- "mesh-proto",
- "mesh-runtime",
- "mesh-wire",
+ "messaging-identity",
+ "messaging-link",
+ "messaging-link-memory",
+ "messaging-link-quinn",
+ "messaging-link-tls",
+ "messaging-proto",
+ "messaging-runtime",
+ "messaging-wire",
  "tokio",
 ]
 
 [[package]]
-name = "mesh-proto"
+name = "messaging-proto"
 version = "0.0.0"
 dependencies = [
- "mesh-identity",
- "mesh-wire",
+ "messaging-identity",
+ "messaging-wire",
  "proptest",
 ]
 
 [[package]]
-name = "mesh-runtime"
+name = "messaging-runtime"
 version = "0.0.0"
 dependencies = [
- "mesh-identity",
- "mesh-link",
- "mesh-proto",
- "mesh-wire",
+ "messaging-identity",
+ "messaging-link",
+ "messaging-proto",
+ "messaging-wire",
  "tokio",
 ]
 
 [[package]]
-name = "mesh-sim"
+name = "messaging-sim"
 version = "0.0.0"
 dependencies = [
- "mesh-identity",
- "mesh-proto",
- "mesh-wire",
+ "messaging-identity",
+ "messaging-proto",
+ "messaging-wire",
  "proptest",
 ]
 
 [[package]]
-name = "mesh-types"
+name = "messaging-types"
 version = "0.0.0"
 
 [[package]]
-name = "mesh-wire"
+name = "messaging-wire"
 version = "0.0.0"
 dependencies = [
- "mesh-types",
+ "messaging-types",
  "proptest",
-]
-
-[[package]]
-name = "meshd"
-version = "0.0.0"
-dependencies = [
- "mesh-node",
- "tokio",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
 # 0010: Three layers: mesh, messaging, application
 
 Status: accepted. Amended by ADR 0012: the upper layer is named coordination and the
-contract crates are mesh-node, mesh-sim and mesh-types.
+contract crates are mesh-node, mesh-sim and mesh-types. Amended by ADR 0016: the
+lower layer is named messaging, in `messaging/`, and its crates are messaging-*.
 
 ## Context
 
