@@ -15,7 +15,8 @@ futures-util.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+mesh-link-memory.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true

@@ -71,6 +71,11 @@ pub(crate) enum Violation {
         layer: String,
         dep: String,
     },
+    DevOnlyContract {
+        krate: String,
+        layer: String,
+        dep: String,
+    },
 }
 
 impl std::fmt::Display for Violation {
@@ -124,9 +129,15 @@ impl std::fmt::Display for Violation {
             Violation::BelowContract { krate, layer, dep } => write!(
                 f,
                 "R-017: `{krate}` ({layer} layer) depends on mesh crate `{dep}`, dev dependencies included. \
-                 A crate above the mesh layer uses only the contract crates {}; \
+                 A crate above the mesh layer uses only the contract crates {}, and {} as a dev dependency; \
                  have one of them re-export what you need (docs/adr/0010).",
-                crate::CONTRACT_CRATES.join(", ")
+                crate::CONTRACT_CRATES.join(", "),
+                crate::DEV_CONTRACT_CRATES.join(", ")
+            ),
+            Violation::DevOnlyContract { krate, layer, dep } => write!(
+                f,
+                "R-017: `{krate}` ({layer} layer) depends on mesh crate `{dep}` as a normal or build dependency. \
+                 `{dep}` is for tests only above the mesh layer: move it to [dev-dependencies] (docs/adr/0015)."
             ),
         }
     }
@@ -364,6 +375,7 @@ fn evaluate_layers(graph: &Graph, member_names: &BTreeMap<String, &str>) -> Vec<
             .get(id)
             .map(|d| d.iter().map(String::as_str).collect())
             .unwrap_or_default();
+        let shipped: BTreeSet<&str> = graph.deps(id).iter().map(String::as_str).collect();
         for dep in deps {
             let dep_name = graph.name(dep);
             if !member_names.contains_key(&dep_name) {
@@ -383,11 +395,19 @@ fn evaluate_layers(graph: &Graph, member_names: &BTreeMap<String, &str>) -> Vec<
                 && dep_layer == 0
                 && !crate::CONTRACT_CRATES.contains(&dep_name.as_str())
             {
-                violations.push(Violation::BelowContract {
-                    krate: name.clone(),
-                    layer: layer_name(layer),
-                    dep: dep_name,
-                });
+                if !crate::DEV_CONTRACT_CRATES.contains(&dep_name.as_str()) {
+                    violations.push(Violation::BelowContract {
+                        krate: name.clone(),
+                        layer: layer_name(layer),
+                        dep: dep_name,
+                    });
+                } else if shipped.contains(dep) {
+                    violations.push(Violation::DevOnlyContract {
+                        krate: name.clone(),
+                        layer: layer_name(layer),
+                        dep: dep_name,
+                    });
+                }
             }
         }
     }
@@ -446,6 +466,10 @@ mod tests {
         why = "composition"
         workspace-deps = ["mesh-proto", "mesh-wire", "coordination-proto"]
 
+        [crate.mesh-link-memory]
+        rule = "R-012"
+        why = "link"
+
         [crate.coordination-proto]
         rule = "R-011"
         why = "sans-IO"
@@ -464,6 +488,7 @@ mod tests {
                 "mesh-wire",
                 "mesh-proto",
                 "mesh-node",
+                "mesh-link-memory",
                 "coordination-proto",
                 "coordination-node",
             ],
@@ -563,6 +588,30 @@ mod tests {
                 layer: "coordination".into(),
                 dep: "mesh-wire".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn coordination_dev_dependency_on_mesh_link_memory_passes() {
+        let mut g = layered(&[
+            ("coordination-node", "coordination-proto"),
+            ("coordination-node", "mesh-node"),
+        ]);
+        dev_dep(&mut g, "coordination-node", "mesh-link-memory");
+        assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+    }
+
+    #[test]
+    fn coordination_normal_dependency_on_mesh_link_memory_is_rejected() {
+        let g = layered(&[("coordination-node", "mesh-link-memory")]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert!(
+            violations.contains(&Violation::DevOnlyContract {
+                krate: "coordination-node".into(),
+                layer: "coordination".into(),
+                dep: "mesh-link-memory".into(),
+            }),
+            "{violations:?}"
         );
     }
 

@@ -1,6 +1,7 @@
 //! docs/adr/0014: derived types only, an entity served with handlers, a task client,
-//! typed steps, cancel, and a dropped server. The relay test runs three nodes over
-//! QUIC on loopback, A - B - C; the others run one node.
+//! typed steps, cancel, and a dropped server. The relay test runs three nodes,
+//! A - B - C; the others run one node. Every node runs over mesh-link-memory under
+//! paused tokio time (docs/adr/0015).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,7 +15,8 @@ use coordination_node::{
     Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
     TaskStep, TaskType, TypedTask, accepts,
 };
-use mesh_node::{Discovery, NodeConfig, node_id};
+use mesh_link_memory::Air;
+use mesh_node::{LinkConfig, node_id, start_with_static};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -87,22 +89,18 @@ fn filler(gate: Arc<Notify>, calls: Arc<AtomicUsize>) -> impl Handler<Fill> {
     }
 }
 
-fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> TestResult<NodeConfig> {
-    let mut config = NodeConfig::new(
-        seed,
-        "127.0.0.1:0".parse()?,
-        trust.iter().map(|s| node_id(*s)).collect(),
-    );
-    config.discovery = Discovery::Off;
-    Ok(config)
+fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
+    LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect())
 }
 
-fn start(config: NodeConfig) -> TestResult<(StartedOn, std::net::SocketAddr)> {
-    let mesh = mesh_node::start(config)?;
-    let addr = mesh.local_addr;
-    let (parts, _notices) = mesh.into_parts();
+/// Starts a node on the station of `air` named by the first byte of its seed, and
+/// returns the station's address for others to dial.
+fn start(air: &Air, config: LinkConfig<usize>) -> TestResult<(StartedOn, usize)> {
+    let station = usize::from(config.seed[0]);
+    let (transport, _) = air.radio(station);
+    let (parts, _notices) = start_with_static(config, transport)?.into_parts();
     let node = coordination_node::start_on(parts)?;
-    Ok((node, addr))
+    Ok((node, station))
 }
 
 /// Reads steps until one `wanted` accepts, failing on a detail that does not decode.
@@ -132,7 +130,8 @@ where
     F: FnOnce(CoordinationHandle) -> Fut,
     Fut: Future<Output = TestResult>,
 {
-    let (node, _) = start(config([seed; 32], &[])?)?;
+    let air = Air::new();
+    let (node, _) = start(&air, config([seed; 32], &[]))?;
     let handle = node.handle.clone();
     let runner = node.runner.run();
     let outcome = tokio::time::timeout(DEADLINE, async {
@@ -145,17 +144,18 @@ where
     outcome.map_err(|_| "timed out")?
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a_task_cancelled()
 -> TestResult {
+    let air = Air::new();
     let (sa, sb, sc) = ([71; 32], [72; 32], [73; 32]);
-    let (c, c_addr) = start(config(sc, &[sa, sb])?)?;
-    let mut b_config = config(sb, &[sa, sc])?;
+    let (c, c_addr) = start(&air, config(sc, &[sa, sb]))?;
+    let mut b_config = config(sb, &[sa, sc]);
     b_config.dial = vec![c_addr];
-    let (b, b_addr) = start(b_config)?;
-    let mut a_config = config(sa, &[sb, sc])?;
+    let (b, b_addr) = start(&air, b_config)?;
+    let mut a_config = config(sa, &[sb, sc]);
     a_config.dial = vec![b_addr];
-    let (a, _) = start(a_config)?;
+    let (a, _) = start(&air, a_config)?;
 
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let keep_b = b.handle.clone();
@@ -253,7 +253,7 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
     outcome.map_err(|_| "timed out")?
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity() -> TestResult {
     on_one_node(81, |m| async move {
         let id = EntityId::new("pump")?;
@@ -303,7 +303,7 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
     .await
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_spec_that_does_not_decode_fails_without_calling_the_handler() -> TestResult {
     on_one_node(82, |m| async move {
         let id = EntityId::new("pump")?;
@@ -348,7 +348,7 @@ async fn a_spec_that_does_not_decode_fails_without_calling_the_handler() -> Test
     .await
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
     on_one_node(83, |m| async move {
         let served = EntityId::new("served")?;
@@ -399,7 +399,7 @@ async fn hang(task: Running<Fill>) -> Finished<Fill> {
 /// Found by adversarial review: the handler's RUNNING update was still queued when
 /// the server was dropped, the release found the task PENDING, and the update then
 /// left it RUNNING with no handler, forever.
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running() -> TestResult {
     on_one_node(84, |m| async move {
         let id = EntityId::new("pump")?;

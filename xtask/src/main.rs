@@ -67,6 +67,10 @@ pub(crate) const LAYERS: [&str; 2] = ["mesh", "coordination"];
 /// docs/adr/0012).
 pub(crate) const CONTRACT_CRATES: [&str; 3] = ["mesh-node", "mesh-sim", "mesh-types"];
 
+/// The mesh crates a crate of a higher layer may use in its tests only: as a dev
+/// dependency, never a normal or build one (docs/adr/0015).
+pub(crate) const DEV_CONTRACT_CRATES: [&str; 1] = ["mesh-link-memory"];
+
 /// Workspace members that belong to no layer.
 pub(crate) const TOOLING_CRATES: [&str; 2] = ["xtask", "harness-canary"];
 

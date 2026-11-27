@@ -151,6 +151,7 @@ dependencies = [
  "coordination-proto",
  "futures-util",
  "getrandom 0.3.4",
+ "mesh-link-memory",
  "mesh-node",
  "serde",
  "tokio",
