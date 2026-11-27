@@ -47,6 +47,15 @@ only orders them. An item moves into an ADR when work on it starts.
   flooded. Topics become names, subscriptions are exact or a prefix (`drone**`) and
   travel in the LSA, and an entity is published on its id and read through subscriptions
   with patterns (scripts/publish-demo.sh). drone-mesh pins the new revision next.
+- ADR 0014 (proposed): applications stop writing codecs. The typed entry encodes
+  every body as CBOR through serde, a kind is the hash of a type's name, a task type
+  has a feedback and a result, a task can be cancelled, and registering a handler is
+  what puts a kind in an entity's accept list.
+- ADR 0015 (proposed): an application starts coordination with one call,
+  `coordination_node::start(config)`, and no longer assembles the mesh node itself;
+  `start_on` keeps the way in for an embedder's own link and configuration. The
+  in-memory link of mesh-node's tests becomes a crate, mesh-link-memory, so that
+  tests above the mesh need no sockets.
 
 ## Future (not scheduled, each needs its own ADR)
 
