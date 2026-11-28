@@ -13,9 +13,9 @@ use messaging_link::{
     Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
-use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
+use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
 use messaging_runtime::{
-    Delivery, LinkRuntime, NextDelivery, Notice, Pattern, RequestError, Runtime, RuntimeConfig,
+    Event, LinkRuntime, NextEvent, Notice, Pattern, RequestError, Runtime, RuntimeConfig,
     RuntimeError, Source, Status, Topic,
 };
 use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
@@ -178,6 +178,35 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
     Ok(())
 }
 
+/// A notification or a publish an owner was handed, by how it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Delivery {
+    from: Source,
+    payload: Vec<u8>,
+}
+
+fn delivery(event: Event) -> Option<Delivery> {
+    match event {
+        Event::Notification {
+            claimed,
+            channel: None,
+            payload,
+        } => Some(Delivery {
+            from: Source::Sent { claimed },
+            payload,
+        }),
+        Event::Published {
+            origin,
+            topic,
+            payload,
+        } => Some(Delivery {
+            from: Source::Published { origin, topic },
+            payload,
+        }),
+        _ => None,
+    }
+}
+
 /// The nodes of one test, by index. A node runs only while its `next` is awaited, so
 /// the test turns them together and keeps what each was delivered.
 #[derive(Default)]
@@ -191,8 +220,8 @@ struct Running {
 async fn turn(
     nodes: &mut [Box<dyn Runtime>],
     only: Option<usize>,
-) -> Result<(usize, Delivery), RuntimeError> {
-    let mut waiting: Vec<(usize, NextDelivery<'_>)> = nodes
+) -> Result<(usize, Event), RuntimeError> {
+    let mut waiting: Vec<(usize, NextEvent<'_>)> = nodes
         .iter_mut()
         .enumerate()
         .filter(|(i, _)| only.is_none_or(|only| only == *i))
@@ -200,8 +229,8 @@ async fn turn(
         .collect();
     std::future::poll_fn(|cx| {
         for (i, next) in &mut waiting {
-            if let Poll::Ready(delivery) = next.as_mut().poll(cx) {
-                return Poll::Ready(delivery.map(|delivery| (*i, delivery)));
+            if let Poll::Ready(event) = next.as_mut().poll(cx) {
+                return Poll::Ready(event.map(|event| (*i, event)));
             }
         }
         Poll::Pending
@@ -209,7 +238,10 @@ async fn turn(
     .await
 }
 
-fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, delivery: Delivery) {
+fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, event: Event) {
+    let Some(delivery) = delivery(event) else {
+        return;
+    };
     if delivered.len() <= i {
         delivered.resize_with(i + 1, VecDeque::new);
     }
@@ -233,8 +265,8 @@ impl Running {
         let Self { nodes, delivered } = self;
         let turning = async {
             loop {
-                let (i, delivery) = turn(nodes, only).await?;
-                file(delivered, i, delivery);
+                let (i, event) = turn(nodes, only).await?;
+                file(delivered, i, event);
             }
         };
         match tokio::time::timeout(Duration::from_millis(ms), turning).await {
@@ -276,8 +308,8 @@ impl Running {
                 if let Some(delivery) = delivered.get_mut(i).and_then(VecDeque::pop_front) {
                     return Ok::<_, RuntimeError>(delivery);
                 }
-                let (to, delivery) = turn(nodes, None).await?;
-                file(delivered, to, delivery);
+                let (to, event) = turn(nodes, None).await?;
+                file(delivered, to, event);
             }
         };
         Ok(tokio::time::timeout(Duration::from_secs(10), waiting).await??)
@@ -335,6 +367,7 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
             trusted.clone(),
             config,
             1,
+            Run::from_raw(u64::try_from(i)?),
             Time::ZERO,
         )?;
         let dial = dials
@@ -910,6 +943,7 @@ impl Segment {
             self.trusted.clone(),
             FAST_PROTO,
             1,
+            Run::from_raw(u64::try_from(i)?),
             Time::ZERO,
         )?)
     }

@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Time};
+use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Run, Time};
 use messaging_wire::{
-    Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Source, Subscriptions, Topic,
+    Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -50,7 +50,7 @@ impl Net {
         let index = keys.iter().map(NodeKey::node_id).zip(0..).collect();
         let nodes = keys
             .into_iter()
-            .map(|key| Node::new(key, trusted.clone(), FAST, 1, Time::ZERO))
+            .map(|key| Node::new(key, trusted.clone(), FAST, 1, Run::from_raw(1), Time::ZERO))
             .collect::<Result<Vec<_>, _>>()?;
         let mut net = Self {
             nodes,
@@ -92,13 +92,12 @@ impl Net {
                         let to = if a == i { b } else { a };
                         self.queue.push_back((i, to, link, bytes));
                     }
-                    Output::Deliver {
-                        from: Source::Published { origin, topic },
+                    Output::Event(Event::Published {
+                        origin,
+                        topic,
                         payload,
-                    } => self
-                        .delivered
-                        .push((i, origin, topic, payload.into_bytes())),
-                    Output::Deliver { .. } | Output::Close { .. } => {}
+                    }) => self.delivered.push((i, origin, topic, payload)),
+                    Output::Event(_) | Output::Close { .. } => {}
                 }
             }
         }
@@ -337,6 +336,7 @@ fn lsdb(ids: &[NodeId], edges: &[(usize, usize)], choices: &[u8]) -> TestResult<
             Ok(LsaBody {
                 origin: *id,
                 seq: 1,
+                run: 0,
                 neighbors: NeighborList::new(neighbors)?,
                 subscriptions: Subscriptions::new(subscription(
                     choices.get(i).copied().unwrap_or(0),

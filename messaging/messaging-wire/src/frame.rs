@@ -1,18 +1,21 @@
 use crate::error::{DecodeError, DecodeErrorKind};
 use crate::reader::Reader;
 use crate::types::{
-    MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern, PatternKind,
-    Payload, Signature, Subscriptions, Topic,
+    ChannelId, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern,
+    PatternKind, Payload, RequestId, Signature, Subscriptions, Topic,
 };
+use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks (docs/adr/0013).
-pub const VERSION: u8 = 2;
+/// The only wire version this crate speaks (docs/adr/0021).
+pub const VERSION: u8 = 3;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
 
 const FRAME_HEADER_LEN: usize = 2;
-const DATA_HEADER_LEN: usize = FRAME_HEADER_LEN + 2 * NodeId::LEN + 1;
+const DATA_ADDRESS_LEN: usize = FRAME_HEADER_LEN + 2 * NodeId::LEN + 1;
+pub(crate) const MAX_DATA_HEADER_LEN: usize =
+    DATA_ADDRESS_LEN + 1 + 8 + 8 + 1 + ChannelId::LEN + 8 + 8;
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
@@ -21,7 +24,11 @@ const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_PUBLISH: u8 = 5;
 
-const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v2";
+const CLASS_NOTIFICATION: u8 = 0;
+const CLASS_REQUEST: u8 = 1;
+const CLASS_RESPONSE: u8 = 2;
+
+const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v3";
 const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v1";
 
 /// One message on a link.
@@ -62,10 +69,11 @@ pub struct Hello {
 /// let body = LsaBody {
 ///     origin: NodeId::from_bytes([1; 32]),
 ///     seq: 7,
+///     run: 42,
 ///     neighbors: NeighborList::default(),
 ///     subscriptions: Subscriptions::default(),
 /// };
-/// assert!(body.signing_bytes().starts_with(b"mesh-lsa-v2"));
+/// assert!(body.signing_bytes().starts_with(b"mesh-lsa-v3"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LsaBody {
@@ -73,6 +81,9 @@ pub struct LsaBody {
     pub origin: NodeId,
     /// Higher replaces lower for the same origin.
     pub seq: u64,
+    /// The run of the origin that signed this LSA: drawn at random once per start
+    /// (docs/adr/0021).
+    pub run: u64,
     /// The origin's up adjacencies.
     pub neighbors: NeighborList,
     /// The patterns the origin subscribes to (docs/adr/0013).
@@ -80,8 +91,8 @@ pub struct LsaBody {
 }
 
 impl LsaBody {
-    /// The exact bytes the origin signs: a domain tag, then origin, seq, neighbors
-    /// and subscriptions.
+    /// The exact bytes the origin signs: a domain tag, then origin, seq, run,
+    /// neighbors and subscriptions.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + self.encoded_len());
@@ -97,12 +108,13 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN + 8 + 2 + self.neighbors.len() * NodeId::LEN + 1 + patterns
+        NodeId::LEN + 8 + 8 + 2 + self.neighbors.len() * NodeId::LEN + 1 + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.origin.as_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
+        out.extend_from_slice(&self.run.to_be_bytes());
         out.extend_from_slice(&self.neighbors.wire_count().to_be_bytes());
         for id in self.neighbors.as_slice() {
             out.extend_from_slice(id.as_bytes());
@@ -118,6 +130,7 @@ impl LsaBody {
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let origin = NodeId::from_bytes(r.array()?);
         let seq = r.u64()?;
+        let run = r.u64()?;
         let count = r.u16()?;
         if usize::from(count) > MAX_NEIGHBORS {
             return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
@@ -134,6 +147,7 @@ impl LsaBody {
         Ok(Self {
             origin,
             seq,
+            run,
             neighbors: NeighborList::from_canonical(ids, count),
             subscriptions,
         })
@@ -204,17 +218,146 @@ pub struct Lsa {
     pub signature: Signature,
 }
 
-/// Application payload addressed to `dst`, relayed hop by hop.
+/// Application payload addressed to `dst`, relayed hop by hop. A relay reads `dst`
+/// and `ttl` only; the class and the stamp are for the destination (docs/adr/0021).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
-    /// The node that originated the payload. Not authenticated in the MVP.
+    /// The node that originated the payload. Not authenticated: a relay can write
+    /// any node here (docs/adr/0012).
     pub src: NodeId,
     /// The node the payload is for.
     pub dst: NodeId,
     /// Remaining hops before the frame is dropped.
     pub ttl: u8,
+    /// Whether the payload is a notification, a request or a response.
+    pub class: Class,
+    /// The channel the payload is sent on, with the sender's run and number.
+    pub channel: Option<ChannelStamp>,
     /// Opaque application bytes.
     pub payload: Payload,
+}
+
+/// What a Data frame carries (docs/adr/0021).
+///
+/// ```
+/// use messaging_wire::{Class, RequestId};
+///
+/// let request = Class::Request { id: RequestId::from_raw(1), remaining_ms: 500 };
+/// assert_ne!(request, Class::Response(RequestId::from_raw(1)));
+/// assert_ne!(Class::Notification, Class::Response(RequestId::from_raw(1)));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// A message that expects no answer.
+    Notification,
+    /// A request, answered by a response that names its id.
+    Request {
+        /// The id the sender gave the request.
+        id: RequestId,
+        /// The time the request had left to its deadline when this copy was sent.
+        remaining_ms: u64,
+    },
+    /// The response to the request with this id.
+    Response(RequestId),
+}
+
+/// The channel a Data frame is sent on, with what orders it: the sender's run and
+/// its next number in that run (docs/adr/0021).
+///
+/// ```
+/// use std::num::NonZeroU64;
+/// use messaging_wire::{ChannelId, ChannelStamp};
+///
+/// let stamp = ChannelStamp { id: ChannelId::from_bytes([1; 16]), run: 9, number: NonZeroU64::MIN };
+/// assert_eq!(stamp.number.get(), 1);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChannelStamp {
+    /// The channel, chosen by the layer above.
+    pub id: ChannelId,
+    /// The run of the sender.
+    pub run: u64,
+    /// The sender's number for this message; numbers start at 1.
+    pub number: NonZeroU64,
+}
+
+impl Data {
+    fn header_len(&self) -> usize {
+        let class = match self.class {
+            Class::Notification => 1,
+            Class::Request { .. } => 1 + 8 + 8,
+            Class::Response(_) => 1 + 8,
+        };
+        let channel = match self.channel {
+            None => 1,
+            Some(_) => 1 + ChannelId::LEN + 8 + 8,
+        };
+        DATA_ADDRESS_LEN + class + channel
+    }
+
+    fn encode_header_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.src.as_bytes());
+        out.extend_from_slice(self.dst.as_bytes());
+        out.push(self.ttl);
+        match self.class {
+            Class::Notification => out.push(CLASS_NOTIFICATION),
+            Class::Request { id, remaining_ms } => {
+                out.push(CLASS_REQUEST);
+                out.extend_from_slice(&id.as_raw().to_be_bytes());
+                out.extend_from_slice(&remaining_ms.to_be_bytes());
+            }
+            Class::Response(id) => {
+                out.push(CLASS_RESPONSE);
+                out.extend_from_slice(&id.as_raw().to_be_bytes());
+            }
+        }
+        match self.channel {
+            None => out.push(0),
+            Some(stamp) => {
+                out.push(1);
+                out.extend_from_slice(stamp.id.as_bytes());
+                out.extend_from_slice(&stamp.run.to_be_bytes());
+                out.extend_from_slice(&stamp.number.get().to_be_bytes());
+            }
+        }
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let src = NodeId::from_bytes(r.array()?);
+        let dst = NodeId::from_bytes(r.array()?);
+        let ttl = r.u8()?;
+        let class = match r.u8()? {
+            CLASS_NOTIFICATION => Class::Notification,
+            CLASS_REQUEST => {
+                let id = RequestId::from_raw(r.u64()?);
+                let remaining_ms = r.u64()?;
+                Class::Request { id, remaining_ms }
+            }
+            CLASS_RESPONSE => Class::Response(RequestId::from_raw(r.u64()?)),
+            other => return Err(DecodeError::new(DecodeErrorKind::InvalidClass(other))),
+        };
+        let channel = match r.u8()? {
+            0 => None,
+            1 => {
+                let id = ChannelId::from_bytes(r.array()?);
+                let run = r.u64()?;
+                let number = NonZeroU64::new(r.u64()?)
+                    .ok_or_else(|| DecodeError::new(DecodeErrorKind::ZeroChannelNumber))?;
+                Some(ChannelStamp { id, run, number })
+            }
+            flag => return Err(DecodeError::new(DecodeErrorKind::InvalidChannelFlag(flag))),
+        };
+        let payload = Payload::new(r.take_rest().to_vec())
+            .map_err(|_| DecodeError::new(DecodeErrorKind::TooLong))?;
+        Ok(Self {
+            src,
+            dst,
+            ttl,
+            class,
+            channel,
+            payload,
+        })
+    }
 }
 
 /// The signed part of a Publish (docs/adr/0013-publish-to-subscribers.md).
@@ -303,10 +446,8 @@ impl Frame {
                 out
             }
             Frame::Data(data) => {
-                let mut out = header(KIND_DATA, DATA_HEADER_LEN + data.payload.as_bytes().len());
-                out.extend_from_slice(data.src.as_bytes());
-                out.extend_from_slice(data.dst.as_bytes());
-                out.push(data.ttl);
+                let mut out = header(KIND_DATA, data.header_len() + data.payload.as_bytes().len());
+                data.encode_header_into(&mut out);
                 out.extend_from_slice(data.payload.as_bytes());
                 out
             }
@@ -366,19 +507,7 @@ impl Frame {
                     signature,
                 })
             }
-            KIND_DATA => {
-                let src = NodeId::from_bytes(r.array()?);
-                let dst = NodeId::from_bytes(r.array()?);
-                let ttl = r.u8()?;
-                let payload = Payload::new(r.take_rest().to_vec())
-                    .map_err(|_| DecodeError::new(DecodeErrorKind::TooLong))?;
-                Frame::Data(Data {
-                    src,
-                    dst,
-                    ttl,
-                    payload,
-                })
-            }
+            KIND_DATA => Frame::Data(Data::decode_from(&mut r)?),
             KIND_PUBLISH => {
                 let origin = NodeId::from_bytes(r.array()?);
                 let seq = r.u64()?;

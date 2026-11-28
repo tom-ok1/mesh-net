@@ -6,8 +6,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Running, TestResult};
-use messaging_node::{Delivery, Discovery, NodeConfig, Pattern, Source, Topic, node_id};
+use common::{Delivery, Running, TestResult};
+use messaging_node::{Discovery, NodeConfig, Pattern, Source, Topic, node_id};
 
 const PROBE: Duration = Duration::from_millis(200);
 const WAIT: Duration = Duration::from_secs(10);

@@ -43,7 +43,7 @@ use coordination_proto::{
     Output, Pattern, PublishError, SubscribeError, TaskId, TaskState, TaskView, Time, UpdateError,
 };
 pub use messaging_sim::{Arrival, Config, Sim, Source, Time as MessagingTime, Violation};
-use messaging_types::NodeId;
+use messaging_types::{Event as MessagingEvent, NodeId};
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
@@ -494,11 +494,19 @@ impl CoordinationSim {
 
     fn deliver(&mut self, arrival: &Arrival) {
         let i = arrival.node;
+        let from = match &arrival.event {
+            MessagingEvent::Notification { channel: None, .. }
+            | MessagingEvent::Published { .. } => arrival.source(),
+            _ => None,
+        };
+        let (Some(from), Some(payload)) = (from, arrival.payload()) else {
+            return;
+        };
         let now = self.local_now(i);
         let Some(engine) = self.engines.get_mut(i) else {
             return;
         };
-        engine.receive(now, arrival.from.clone(), &arrival.payload);
+        engine.receive(now, from, payload);
         self.flush(i);
     }
 

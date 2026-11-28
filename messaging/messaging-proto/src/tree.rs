@@ -20,6 +20,7 @@ use messaging_wire::{LsaBody, NodeId, Topic};
 ///     Ok(LsaBody {
 ///         origin,
 ///         seq: 1,
+///         run: 0,
 ///         neighbors: NeighborList::new(neighbors)?,
 ///         subscriptions: Subscriptions::new(subscriptions)?,
 ///     })

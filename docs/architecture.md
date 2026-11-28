@@ -24,7 +24,7 @@ dev dependency only (R-017, `cargo xtask arch-check`).
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-types | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, `Source`. Pure, no encoding (ADR 0012, ADR 0013) | — |
+| messaging-types | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, `Source`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. Pure, no encoding (ADR 0012, ADR 0013, ADR 0021) | — |
 | messaging-wire | Frame encoding/decoding. Pure. | messaging-types |
 | messaging-identity | Node keys, signed peer assertions. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | messaging-wire, messaging-identity |
@@ -73,16 +73,16 @@ does in its own; no other coordination file does (R-001, R-002).
 ## The messaging contract
 
 Applications program against messaging-node's re-exported contract (`MessagingNode`,
-`Delivery`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
+`Event`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
 node (docs/adr/0005), `subscribe` and `unsubscribe` to exact or prefix patterns, and
 `publish` on a topic to the nodes that subscribe to it, along a delivery tree every
 node computes from its LSDB (docs/adr/0013). They embed messaging-node in their own process.
 Whoever uses a node owns its `MessagingNode`: the requests return at once, and the
-node runs while its owner awaits `next`, which returns the next delivery. There is
+node runs while its owner awaits `next`, which returns the next `Event` (docs/adr/0021). There is
 no handle to clone and no queue between the node and its owner; an embedder that
 sends from several tasks puts its own channel in front (docs/adr/0017).
-A delivery's `Source` says how it arrived and how far its node can be trusted: a
-send names the sender it claims, a publish its verified origin and topic
+An event says how what it carries arrived and how far its node can be trusted: a
+notification names the sender it claims, a publish its verified origin and topic
 (docs/adr/0012). The same values, without any frame, are messaging-types, which is all a
 crate above the messaging layer may name besides messaging-node and messaging-sim.
 

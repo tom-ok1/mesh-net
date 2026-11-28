@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_proto::{
-    Config, LinkId, Node, Output, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Time,
+    Config, Event, LinkId, Node, Output, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
 };
 use messaging_wire::{
@@ -41,7 +41,14 @@ impl Harness {
         let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
         let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
         let me = NodeKey::from_seed([1; 32]);
-        let node = Node::new(me, trusted, Config::default(), 1_000, Time::ZERO)?;
+        let node = Node::new(
+            me,
+            trusted,
+            Config::default(),
+            1_000,
+            Run::from_raw(1),
+            Time::ZERO,
+        )?;
         Ok(Self {
             node,
             keys,
@@ -108,6 +115,7 @@ impl Harness {
         self.lsa_seq += 1;
         let lsa = self.key(origin)?.sign_lsa(
             self.lsa_seq,
+            1,
             NeighborList::new(ids)?,
             Subscriptions::new(patterns)?,
             60_000,
@@ -168,7 +176,20 @@ fn delivered(outputs: &[Output]) -> Vec<(Source, Vec<u8>)> {
     outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Deliver { from, payload } => Some((from.clone(), payload.as_bytes().to_vec())),
+            Output::Event(Event::Published {
+                origin,
+                topic,
+                payload,
+            }) => Some((
+                Source::Published {
+                    origin: *origin,
+                    topic: topic.clone(),
+                },
+                payload.clone(),
+            )),
+            Output::Event(Event::Notification {
+                claimed, payload, ..
+            }) => Some((Source::Sent { claimed: *claimed }, payload.clone())),
             _ => None,
         })
         .collect()

@@ -541,6 +541,7 @@ dependencies = [
 name = "messaging-runtime"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.3.4",
  "messaging-identity",
  "messaging-link",
  "messaging-proto",

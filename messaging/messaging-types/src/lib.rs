@@ -17,9 +17,11 @@
 use std::fmt;
 
 mod error;
+mod message;
 mod topic;
 
 pub use error::CapacityError;
+pub use message::{ChannelId, Event, RequestId, ResponseToken};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 /// The largest application payload, the same for a send and a publish: what fits

@@ -2,8 +2,10 @@
 //! feeding one Node hand-made frames and inspecting what it emits.
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, LinkId, Node, Output, Time};
-use messaging_wire::{Frame, Hello, NeighborList, NodeId, Subscriptions};
+use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+use messaging_wire::{
+    Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -18,7 +20,14 @@ impl Harness {
         let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
         let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
         let me = NodeKey::from_seed([1; 32]);
-        let node = Node::new(me, trusted, Config::default(), 1, Time::ZERO)?;
+        let node = Node::new(
+            me,
+            trusted,
+            Config::default(),
+            1,
+            Run::from_raw(1),
+            Time::ZERO,
+        )?;
         Ok(Self {
             node,
             keys,
@@ -56,6 +65,7 @@ impl Harness {
             .collect::<TestResult<Vec<_>>>()?;
         let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
             seq,
+            1,
             NeighborList::new(ids)?,
             Subscriptions::default(),
             lifetime_ms,
@@ -215,5 +225,89 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
         .map(|b| b.neighbors.len())
         .ok_or("no own LSA")?;
     assert_eq!(neighbors, 3);
+    Ok(())
+}
+
+#[test]
+fn every_lsa_the_node_originates_is_signed_with_its_run() -> TestResult {
+    let mut h = Harness::new(2)?;
+    assert_eq!(h.node.run(), Run::from_raw(1));
+    h.adjacent(1, 1)?;
+    let me = h.node.node_id();
+    let own: Vec<u64> = h
+        .drain()
+        .into_iter()
+        .filter_map(|out| match out {
+            Output::Transmit { bytes, .. } => match Frame::decode(&bytes) {
+                Ok(Frame::Lsa(lsa)) if lsa.body.origin == me => Some(lsa.body.run),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(!own.is_empty(), "no own LSA was sent");
+    assert!(own.iter().all(|run| *run == 1), "{own:?}");
+    assert!(h.node.lsdb().all(|b| b.origin != me || b.run == 1));
+    Ok(())
+}
+
+#[test]
+fn a_data_frame_for_this_node_becomes_a_notification_event() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1)?;
+    h.drain();
+    let frame = Frame::Data(Data {
+        src: h.id(1)?,
+        dst: h.node.node_id(),
+        ttl: 3,
+        class: Class::Notification,
+        channel: None,
+        payload: Payload::new(b"for me".to_vec())?,
+    });
+    h.node.receive(h.now, LinkId::from_raw(1), &frame.encode());
+    assert_eq!(
+        h.drain(),
+        vec![Output::Event(Event::Notification {
+            claimed: h.id(1)?,
+            channel: None,
+            payload: b"for me".to_vec(),
+        })]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_send_from_this_node_is_a_notification_that_names_no_channel() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
+    h.adjacent(1, 1)?;
+    h.deliver_lsa(1, 1, 1, &[0], 60_000)?;
+    h.drain();
+    h.node.send(h.id(1)?, Payload::new(b"out".to_vec())?)?;
+    let sent: Vec<Data> = h
+        .drain()
+        .into_iter()
+        .filter_map(|out| match out {
+            Output::Transmit { bytes, .. } => match Frame::decode(&bytes) {
+                Ok(Frame::Data(data)) => Some(data),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].class, Class::Notification);
+    assert_eq!(sent[0].channel, None);
+
+    let me = h.node.node_id();
+    h.node.send(me, Payload::new(b"self".to_vec())?)?;
+    assert_eq!(
+        h.drain(),
+        vec![Output::Event(Event::Notification {
+            claimed: me,
+            channel: None,
+            payload: b"self".to_vec(),
+        })]
+    );
     Ok(())
 }

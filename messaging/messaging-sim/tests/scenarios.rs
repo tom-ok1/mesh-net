@@ -210,6 +210,87 @@ fn same_seed_gives_the_same_run() {
     assert_eq!(run(42).unwrap(), run(42).unwrap());
 }
 
+fn run_of_seen_by(sim: &Sim, at: usize, origin: usize) -> Option<u64> {
+    let id = sim.id(origin)?;
+    sim.node(at)?.lsdb().find(|b| b.origin == id).map(|b| b.run)
+}
+
+#[test]
+fn every_start_takes_a_run_that_its_lsa_carries_to_the_mesh() -> Result<(), String> {
+    for seed in SEEDS {
+        let (mut sim, links) = at(seed, line(seed, 3))?;
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let first = sim.run(1).unwrap();
+        assert_eq!(
+            run_of_seen_by(&sim, 0, 1),
+            Some(first.as_raw()),
+            "seed {seed}"
+        );
+        assert_eq!(sim.node(1).unwrap().run(), first, "seed {seed}");
+
+        at(seed, sim.restart(1))?;
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let second = sim.run(1).unwrap();
+        assert_ne!(second, first, "seed {seed}");
+        assert_eq!(
+            run_of_seen_by(&sim, 0, 1),
+            Some(second.as_raw()),
+            "seed {seed}"
+        );
+
+        sim.crash(1);
+        at(seed, sim.revive(1))?;
+        for link in &links {
+            sim.reconnect(*link);
+        }
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let third = sim.run(1).unwrap();
+        assert!(third != first && third != second, "seed {seed}");
+        assert_eq!(
+            run_of_seen_by(&sim, 2, 1),
+            Some(third.as_raw()),
+            "seed {seed}"
+        );
+
+        let chosen = messaging_sim::Run::from_raw(seed);
+        at(seed, sim.restart_with_run(1, chosen))?;
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        assert_eq!(run_of_seen_by(&sim, 0, 1), Some(seed), "seed {seed}");
+        sim.crash(1);
+        at(seed, sim.revive_with_run(1, first))?;
+        for link in &links {
+            sim.reconnect(*link);
+        }
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        assert_eq!(sim.run(1), Some(first), "seed {seed}");
+        assert_eq!(
+            run_of_seen_by(&sim, 2, 1),
+            Some(first.as_raw()),
+            "seed {seed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn same_seed_gives_the_same_runs_and_events() {
+    let run = |seed| -> TestResult<String> {
+        let (mut sim, _) = line(seed, 4)?;
+        sim.run_for(SETTLE_MS)?;
+        sim.send(0, 3, b"before")?;
+        sim.restart(2)?;
+        sim.run_for(SETTLE_MS)?;
+        sim.send(3, 0, b"after")?;
+        sim.run_for(1_000)?;
+        let runs: Vec<_> = (0..4).map(|i| sim.run(i)).collect();
+        let events: Vec<_> = (0..4).map(|i| sim.events(i).to_vec()).collect();
+        assert!(events.iter().any(|e| !e.is_empty()));
+        Ok(format!("{runs:?} {events:?}"))
+    };
+    assert_eq!(run(42).unwrap(), run(42).unwrap());
+    assert_ne!(run(42).unwrap(), run(43).unwrap());
+}
+
 #[test]
 fn settled_mesh_does_not_reoriginate_between_refreshes() -> Result<(), String> {
     for seed in SEEDS {
@@ -378,6 +459,7 @@ fn own_lsa_with_an_exhausted_seq_cannot_freeze_updates() -> Result<(), String> {
         let key: NodeKey = sim.node_key(0).unwrap();
         let poisoned = key.sign_lsa(
             u64::MAX,
+            0,
             NeighborList::default(),
             Subscriptions::default(),
             FAST.lsa_lifetime_ms,

@@ -8,7 +8,7 @@ use messaging_link::{
     Beacon, BeaconEvent, Interface, Link, LinkReceiver, LinkSender, NoBeacon, Transport,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId};
-use messaging_wire::{AddrList, NodeId, Pattern, Payload, Topic};
+use messaging_wire::{AddrList, Event, NodeId, Pattern, Payload, Topic};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -46,18 +46,6 @@ impl Default for RuntimeConfig {
             interface_poll_ms: 2_000,
         }
     }
-}
-
-/// A payload delivered to this node: sent to it, or published on a topic one of its
-/// patterns matches (docs/adr/0005, docs/adr/0013).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Delivery {
-    /// Where it came from: a send names the sender it claims, a publish its verified
-    /// origin and topic (docs/adr/0012).
-    pub from: messaging_wire::Source,
-    /// The application bytes.
-    pub payload: Vec<u8>,
 }
 
 /// A snapshot of the node's view of the mesh.
@@ -178,7 +166,7 @@ enum Source {
     Discovered,
 }
 
-enum Event<S, R> {
+enum Input<S, R> {
     Up { link: Link<S, R>, source: Source },
     DialFailed { peer: NodeId },
     Beacon(BeaconEvent),
@@ -212,8 +200,7 @@ fn interface_of(segment: SegmentId) -> Interface {
 }
 
 /// A future of [`Runtime::next`].
-pub type NextDelivery<'a> =
-    Pin<Box<dyn Future<Output = Result<Delivery, RuntimeError>> + Send + 'a>>;
+pub type NextEvent<'a> = Pin<Box<dyn Future<Output = Result<Event, RuntimeError>> + Send + 'a>>;
 
 /// One messaging node as its owner sees it, whatever its link
 /// (docs/adr/0017-owned-messaging-node.md). The requests return at once, and the
@@ -226,7 +213,8 @@ pub trait Runtime: Send {
     /// This node.
     fn node_id(&self) -> NodeId;
 
-    /// Sends `payload` towards `dst` over the mesh.
+    /// Sends `payload` towards `dst` over the mesh, as a notification that names no
+    /// channel (docs/adr/0021).
     ///
     /// # Errors
     ///
@@ -264,17 +252,19 @@ pub trait Runtime: Send {
     /// The node's current view of the mesh.
     fn status(&self) -> Status;
 
-    /// Drives the node until a payload is delivered to it: sent to it, or published
-    /// on a topic one of its patterns matches. Links are accepted and dialed, what
-    /// they read is handled, and the protocol's timers fire, only while this is
-    /// awaited, so the owner calls it again as soon as it has dealt with the delivery.
-    /// Nothing is sent before the first call. The future may be dropped at any await
-    /// and `next` called again; no delivery is lost by that. Must be awaited inside a
-    /// tokio runtime, and the requests called from the same one.
+    /// Drives the node until it has an [`Event`] for its owner: a notification sent to
+    /// it, or a publish on a topic one of its patterns matches (docs/adr/0021). Links
+    /// are accepted and dialed, what they read is handled, and the protocol's timers
+    /// fire, only while this is awaited, so the owner calls it again as soon as it has
+    /// dealt with the event. Nothing is sent before the first call. The future may be
+    /// dropped at any await and `next` called again; no event is lost by that. A
+    /// publish is checked against the patterns held when it is returned, and skipped
+    /// if none matches it any more (docs/adr/0013). Must be awaited inside a tokio
+    /// runtime, and the requests called from the same one.
     ///
     /// The future fails with [`RuntimeError`] if a supervised task panicked, which is
     /// a bug.
-    fn next(&mut self) -> NextDelivery<'_>;
+    fn next(&mut self) -> NextEvent<'_>;
 }
 
 /// The [`Runtime`] over a [`Transport`] (docs/adr/0002-swappable-links.md).
@@ -293,12 +283,12 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     config: RuntimeConfig,
     clock: Clock,
     tasks: Supervisor<()>,
-    events: mpsc::Sender<Event<T::Sender, T::Receiver>>,
-    inbox: mpsc::Receiver<Event<T::Sender, T::Receiver>>,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
+    inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
     links: BTreeMap<LinkId, Attached>,
     next_link: u64,
     started: bool,
-    delivered: VecDeque<Delivery>,
+    events_out: VecDeque<Event>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
     publishes_dropped: u64,
@@ -374,7 +364,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime for LinkRuntime<T, B> {
         }
     }
 
-    fn next(&mut self) -> NextDelivery<'_> {
+    fn next(&mut self) -> NextEvent<'_> {
         Box::pin(self.drive())
     }
 }
@@ -446,7 +436,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             links: BTreeMap::new(),
             next_link: 0,
             started: false,
-            delivered: VecDeque::new(),
+            events_out: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
             publishes_dropped: 0,
@@ -458,13 +448,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    async fn drive(&mut self) -> Result<Delivery, RuntimeError> {
+    async fn drive(&mut self) -> Result<Event, RuntimeError> {
         if !self.started {
             self.start();
         }
         loop {
-            if let Some(delivery) = self.delivered.pop_front() {
-                return Ok(delivery);
+            if let Some(event) = self.pop_event() {
+                return Ok(event);
             }
             let (clock, wake) = (self.clock, self.poll_timeout());
             tokio::select! {
@@ -477,7 +467,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     }
                 }
                 event = self.inbox.recv() => match event {
-                    Some(event) => self.on_event(event),
+                    Some(event) => self.on_input(event),
                     None => return Err(RuntimeError { detail: "the event queue closed".to_owned() }),
                 },
                 () = clock.sleep_until(wake) => {
@@ -490,6 +480,18 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             self.flush();
         }
+    }
+
+    fn pop_event(&mut self) -> Option<Event> {
+        while let Some(event) = self.events_out.pop_front() {
+            if let Event::Published { topic, .. } = &event
+                && !self.node.subscriptions().any(|p| p.matches(topic))
+            {
+                continue;
+            }
+            return Some(event);
+        }
+        None
     }
 
     fn start(&mut self) {
@@ -521,10 +523,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         self.flush();
     }
 
-    fn on_event(&mut self, event: Event<T::Sender, T::Receiver>) {
+    fn on_input(&mut self, event: Input<T::Sender, T::Receiver>) {
         let now = self.clock.now();
         match event {
-            Event::Up { link, source } => {
+            Input::Up { link, source } => {
                 let peer = NodeId::from_bytes(*link.peer.as_bytes());
                 if self.admit(now, peer, source) {
                     let id = LinkId::from_raw(self.next_link);
@@ -553,14 +555,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     self.refused(peer);
                 }
             }
-            Event::DialFailed { peer } => {
+            Input::DialFailed { peer } => {
                 if let Some(d) = &mut self.discovering {
                     d.discovery.dial_failed(now, peer);
                 }
             }
-            Event::Beacon(event) => self.on_beacon(now, event),
-            Event::Received { link, bytes } => self.node.receive(now, link, &bytes),
-            Event::Down { link } => self.detach(link),
+            Input::Beacon(event) => self.on_beacon(now, event),
+            Input::Received { link, bytes } => self.node.receive(now, link, &bytes),
+            Input::Down { link } => self.detach(link),
         }
     }
 
@@ -687,10 +689,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     }
                 }
                 Output::Close { link } => stuck.push(link),
-                Output::Deliver { from, payload } => self.delivered.push_back(Delivery {
-                    from,
-                    payload: payload.into_bytes(),
-                }),
+                Output::Event(event) => self.events_out.push_back(event),
             }
         }
         for link in stuck {
@@ -746,7 +745,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     Ok(link) => {
                         drop(
                             events
-                                .send(Event::Up {
+                                .send(Input::Up {
                                     link,
                                     source: Source::Static(index),
                                 })
@@ -763,13 +762,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
 async fn accept_loop<T: Transport>(
     transport: Arc<T>,
-    events: mpsc::Sender<Event<T::Sender, T::Receiver>>,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     loop {
         match transport.accept().await {
             Ok(link) => {
                 if events
-                    .send(Event::Up {
+                    .send(Input::Up {
                         link,
                         source: Source::Accepted,
                     })
@@ -788,25 +787,25 @@ async fn accept_loop<T: Transport>(
 async fn read_loop<S, R: LinkReceiver>(
     link: LinkId,
     mut receiver: R,
-    events: mpsc::Sender<Event<S, R>>,
+    events: mpsc::Sender<Input<S, R>>,
 ) {
     while let Ok(bytes) = receiver.recv().await {
-        if events.send(Event::Received { link, bytes }).await.is_err() {
+        if events.send(Input::Received { link, bytes }).await.is_err() {
             return;
         }
     }
-    drop(events.send(Event::Down { link }).await);
+    drop(events.send(Input::Down { link }).await);
 }
 
 async fn write_loop<S: LinkSender, R>(
     link: LinkId,
     mut sender: S,
     mut queue: mpsc::Receiver<Vec<u8>>,
-    events: mpsc::Sender<Event<S, R>>,
+    events: mpsc::Sender<Input<S, R>>,
 ) {
     while let Some(message) = queue.recv().await {
         if sender.send(message).await.is_err() {
-            drop(events.send(Event::Down { link }).await);
+            drop(events.send(Input::Down { link }).await);
             return;
         }
     }
@@ -816,7 +815,7 @@ async fn discovered_dial<T: Transport>(
     transport: Arc<T>,
     peer: NodeId,
     addrs: Vec<T::Addr>,
-    events: mpsc::Sender<Event<T::Sender, T::Receiver>>,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     for addr in &addrs {
         let Ok(link) = transport.connect(addr).await else {
@@ -825,14 +824,14 @@ async fn discovered_dial<T: Transport>(
         if link.peer.as_bytes() != peer.as_bytes() {
             continue;
         }
-        let up = Event::Up {
+        let up = Input::Up {
             link,
             source: Source::Discovered,
         };
         drop(events.send(up).await);
         return;
     }
-    drop(events.send(Event::DialFailed { peer }).await);
+    drop(events.send(Input::DialFailed { peer }).await);
 }
 
 async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {
@@ -850,11 +849,11 @@ async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, every_ms: u
     }
 }
 
-async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<Event<S, R>>) {
+async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<Input<S, R>>) {
     loop {
         match beacon.recv().await {
             Ok(event) => {
-                if events.send(Event::Beacon(event)).await.is_err() {
+                if events.send(Input::Beacon(event)).await.is_err() {
                     return;
                 }
             }

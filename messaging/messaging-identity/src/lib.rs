@@ -13,7 +13,7 @@
 //! let trusted = TrustedKeys::new([alice.node_id()])?;
 //!
 //! let lsa = alice
-//!     .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 60_000)
+//!     .sign_lsa(1, 0, NeighborList::default(), Subscriptions::default(), 60_000)
 //!     .into_lsa();
 //! let verified = trusted.verify(lsa)?;
 //! assert_eq!(verified.body().origin, alice.node_id());

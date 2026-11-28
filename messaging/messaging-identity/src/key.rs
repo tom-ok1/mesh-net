@@ -41,7 +41,7 @@ impl NodeKey {
         self.id
     }
 
-    /// Signs an LSA whose origin is this node.
+    /// Signs an LSA whose origin is this node, in its run `run` (docs/adr/0021).
     ///
     /// The origin is not a parameter, so a node cannot sign on behalf of another.
     ///
@@ -50,14 +50,16 @@ impl NodeKey {
     /// use messaging_wire::{NeighborList, Subscriptions};
     ///
     /// let key = NodeKey::from_seed([1; 32]);
-    /// let lsa = key.sign_lsa(3, NeighborList::default(), Subscriptions::default(), 1_000);
+    /// let lsa = key.sign_lsa(3, 42, NeighborList::default(), Subscriptions::default(), 1_000);
     /// assert_eq!(lsa.body().origin, key.node_id());
     /// assert_eq!(lsa.body().seq, 3);
+    /// assert_eq!(lsa.body().run, 42);
     /// ```
     #[must_use]
     pub fn sign_lsa(
         &self,
         seq: u64,
+        run: u64,
         neighbors: NeighborList,
         subscriptions: Subscriptions,
         lifetime_ms: u32,
@@ -65,6 +67,7 @@ impl NodeKey {
         let body = LsaBody {
             origin: self.id,
             seq,
+            run,
             neighbors,
             subscriptions,
         };

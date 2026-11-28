@@ -23,8 +23,8 @@
 //! let mut node = messaging_node::start(config)?.node;
 //! node.subscribe("drone**".parse()?)?;
 //! node.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec())?;
-//! let delivery = node.next().await?;
-//! # drop(delivery);
+//! let event = node.next().await?;
+//! # drop(event);
 //! # Ok(())
 //! # }
 //! ```
@@ -36,8 +36,8 @@ use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
 use messaging_link_tls::Secured;
-use messaging_proto::{Discovery as NeighbourDiscovery, Node, Time};
-use messaging_runtime::{LinkRuntime, Runtime, wall_clock_ms};
+use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
+use messaging_runtime::{LinkRuntime, Runtime, random_run, wall_clock_ms};
 
 pub use messaging_link::{
     Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
@@ -46,8 +46,8 @@ pub use messaging_link::{
 pub use messaging_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
 pub use messaging_proto::{Config, DiscoveryConfig};
 pub use messaging_runtime::{
-    Delivery, Notice, Notices, Pattern, RequestError, RuntimeConfig, RuntimeError, Source, Status,
-    Topic,
+    ChannelId, Event, Notice, Notices, Pattern, RequestError, RequestId, ResponseToken,
+    RuntimeConfig, RuntimeError, Source, Status, Topic,
 };
 pub use messaging_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId};
 
@@ -155,7 +155,8 @@ impl MessagingNode {
         self.runtime.node_id()
     }
 
-    /// Sends `payload` towards `dst` over the mesh.
+    /// Sends `payload` towards `dst` over the mesh, as a notification that names no
+    /// channel: it arrives as [`Event::Notification`] (docs/adr/0021).
     ///
     /// # Errors
     ///
@@ -201,18 +202,19 @@ impl MessagingNode {
         self.runtime.status()
     }
 
-    /// Drives the node until a payload is delivered to it: sent to it, or published
-    /// on a topic one of its patterns matches. Links are accepted and dialed, what
-    /// they read is handled, and the protocol's timers fire, only while this is
-    /// awaited, so the owner calls it again as soon as it has dealt with the
-    /// delivery; work that takes long belongs in another task. It may be dropped at any await and called again; no
-    /// delivery is lost by that. Must be awaited inside a tokio runtime, and the
-    /// requests called from the same one.
+    /// Drives the node until it has an [`Event`] for its owner: a notification sent
+    /// to it, or a publish on a topic one of its patterns matches (docs/adr/0021).
+    /// Links are accepted and dialed, what they read is handled, and the protocol's
+    /// timers fire, only while this is awaited, so the owner calls it again as soon
+    /// as it has dealt with the event; work that takes long belongs in another task.
+    /// It may be dropped at any await and called again; no event is lost by that.
+    /// Must be awaited inside a tokio runtime, and the requests called from the same
+    /// one.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a supervised task panicked, which is a bug.
-    pub async fn next(&mut self) -> Result<Delivery, RuntimeError> {
+    pub async fn next(&mut self) -> Result<Event, RuntimeError> {
         self.runtime.next().await
     }
 }
@@ -471,11 +473,13 @@ where
     let key = NodeKey::from_seed(settings.seed);
     let me = key.node_id();
     let started = wall_clock_ms();
+    let run = Run::from_raw(random_run().map_err(StartError::new)?);
     let node = Node::new(
         key,
         settings.trusted.clone(),
         settings.protocol,
         started,
+        run,
         Time::ZERO,
     )
     .map_err(StartError::new)?;

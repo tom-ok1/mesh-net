@@ -6,7 +6,9 @@
 //!
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
-//! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. It also
+//! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. Each
+//! start of a node is a [`Run`], signed into its LSA (docs/adr/0021); what arrives for
+//! the node leaves as [`Output::Event`]. It also
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
@@ -17,13 +19,14 @@
 //!
 //! ```
 //! use messaging_identity::{NodeKey, TrustedKeys};
-//! use messaging_proto::{Config, LinkId, Node, Output, Time};
+//! use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
 //!
 //! let key = NodeKey::from_seed([1; 32]);
 //! let peer = NodeKey::from_seed([2; 32]).node_id();
 //! let trusted = TrustedKeys::new([key.node_id(), peer])?;
 //! let started_ms = 1_795_000_000_000;
-//! let mut node = Node::new(key, trusted, Config::default(), started_ms, Time::ZERO)?;
+//! let run = Run::from_raw(0x5eed);
+//! let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;
 //!
 //! node.link_up(Time::ZERO, LinkId::from_raw(7), peer);
 //! let first = node.poll_output();
@@ -45,8 +48,9 @@ pub use config::{Config, ConfigError};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
+pub use messaging_wire::Event;
 pub use messaging_wire::Source;
-pub use node::{LinkId, Node, Output, SendError, TooManySubscriptions};
+pub use node::{LinkId, Node, Output, Run, SendError, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;
 pub use tree::DeliveryTree;

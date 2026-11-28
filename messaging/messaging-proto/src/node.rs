@@ -3,8 +3,8 @@ use std::fmt;
 
 use messaging_identity::{NodeKey, TrustedKeys, VerifiedLsa};
 use messaging_wire::{
-    Data, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload,
-    Publish, Source, Subscriptions, Topic,
+    Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId,
+    Pattern, Payload, Publish, Subscriptions, Topic,
 };
 
 use crate::config::{Config, ConfigError};
@@ -38,6 +38,33 @@ impl LinkId {
     }
 }
 
+/// One run of a node: a random value the composition draws once per process start
+/// and passes to [`Node::new`] (docs/adr/0021). The node signs it into its LSA, so
+/// other nodes can tell one start of it from another. messaging-proto reads no
+/// randomness.
+///
+/// ```
+/// use messaging_proto::Run;
+///
+/// assert_eq!(Run::from_raw(9).as_raw(), 9);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Run(u64);
+
+impl Run {
+    /// Wraps a drawn value.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// The drawn value.
+    #[must_use]
+    pub const fn as_raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Something the caller must do on the node's behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
@@ -57,15 +84,9 @@ pub enum Output {
         /// The link to close.
         link: LinkId,
     },
-    /// A payload for this node arrived: sent to it, or published on a topic it
-    /// subscribes to.
-    Deliver {
-        /// Where it came from: a send names the sender it claims, a publish its
-        /// verified origin (docs/adr/0012).
-        from: Source,
-        /// The application bytes.
-        payload: Payload,
-    },
+    /// Something for the owner of this node (docs/adr/0021): a notification sent to
+    /// it, or a publish on a topic it subscribes to.
+    Event(Event),
 }
 
 /// Why [`Node::send`] could not accept a payload.
@@ -130,6 +151,7 @@ pub struct Node {
     key: NodeKey,
     trusted: TrustedKeys,
     config: Config,
+    run: Run,
     links: BTreeMap<LinkId, LinkState>,
     lsdb: BTreeMap<NodeId, Entry>,
     seq: OwnSeq,
@@ -149,7 +171,8 @@ impl Node {
     ///
     /// `started_ms` is the wall-clock time at process start in milliseconds since the
     /// Unix epoch, read once by the caller. Publishes number from `started_ms * 1000`,
-    /// so a restarted node continues above its previous seqs (ADR 0005).
+    /// so a restarted node continues above its previous seqs (ADR 0005). `run` names
+    /// this start of the node and is signed into every LSA it originates.
     ///
     /// # Errors
     ///
@@ -159,6 +182,7 @@ impl Node {
         trusted: TrustedKeys,
         config: Config,
         started_ms: u64,
+        run: Run,
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
@@ -166,6 +190,7 @@ impl Node {
             key,
             trusted,
             config,
+            run,
             links: BTreeMap::new(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
@@ -187,6 +212,12 @@ impl Node {
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.key.node_id()
+    }
+
+    /// The run this node was started with.
+    #[must_use]
+    pub fn run(&self) -> Run {
+        self.run
     }
 
     /// A link to the authenticated `peer` came up. A Hello is sent on it immediately.
@@ -232,7 +263,8 @@ impl Node {
         }
     }
 
-    /// Sends `payload` towards `dst`, or delivers it locally if `dst` is this node.
+    /// Sends `payload` towards `dst` as a notification that names no channel, or
+    /// hands it over here if `dst` is this node.
     ///
     /// # Errors
     ///
@@ -240,10 +272,11 @@ impl Node {
     pub fn send(&mut self, dst: NodeId, payload: Payload) -> Result<(), SendError> {
         let me = self.node_id();
         if dst == me {
-            self.outputs.push_back(Output::Deliver {
-                from: Source::Sent { claimed: me },
-                payload,
-            });
+            self.outputs.push_back(Output::Event(Event::Notification {
+                claimed: me,
+                channel: None,
+                payload: payload.into_bytes(),
+            }));
             return Ok(());
         }
         let link = *self.routes.get(&dst).ok_or(SendError { dst })?;
@@ -253,6 +286,8 @@ impl Node {
                 src: me,
                 dst,
                 ttl: self.config.default_ttl,
+                class: Class::Notification,
+                channel: None,
                 payload,
             }),
         );
@@ -494,13 +529,11 @@ impl Node {
             .accept(seq, now);
         let publish = verified.into_publish();
         if self.held.iter().any(|p| p.matches(&publish.body.topic)) {
-            self.outputs.push_back(Output::Deliver {
-                from: Source::Published {
-                    origin,
-                    topic: publish.body.topic.clone(),
-                },
-                payload: publish.body.payload.clone(),
-            });
+            self.outputs.push_back(Output::Event(Event::Published {
+                origin,
+                topic: publish.body.topic.clone(),
+                payload: publish.body.payload.as_bytes().to_vec(),
+            }));
         }
         if publish.ttl > 1 {
             let arrived_from = self.links.get(&from).map(|link| link.peer);
@@ -542,10 +575,11 @@ impl Node {
 
     fn on_data(&mut self, data: Data) {
         if data.dst == self.node_id() {
-            self.outputs.push_back(Output::Deliver {
-                from: Source::Sent { claimed: data.src },
-                payload: data.payload,
-            });
+            self.outputs.push_back(Output::Event(Event::Notification {
+                claimed: data.src,
+                channel: None,
+                payload: data.payload.into_bytes(),
+            }));
             return;
         }
         if data.ttl <= 1 {
@@ -619,6 +653,7 @@ impl Node {
         let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
         let lsa = self.key.sign_lsa(
             seq,
+            self.run.as_raw(),
             neighbors,
             self.advertised(),
             self.config.lsa_lifetime_ms,

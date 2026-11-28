@@ -22,6 +22,7 @@ fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, Trus
     let lsa = key
         .sign_lsa(
             seq,
+            7,
             NeighborList::new(neighbors.iter().copied())?,
             Subscriptions::default(),
             30_000,
@@ -74,6 +75,17 @@ fn changed_seq_is_rejected() {
 }
 
 #[test]
+fn changed_run_is_rejected() {
+    let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
+    assert_eq!(lsa.body.run, 7);
+    lsa.body.run = 8;
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
 fn changed_neighbors_are_rejected() {
     let extra = NodeKey::from_seed([3; 32]).node_id();
     let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
@@ -90,7 +102,13 @@ fn lsa_claiming_another_trusted_origin_is_rejected() {
     let (alice, _, _) = signed(1, 1, &[]).unwrap();
     let trusted = TrustedKeys::new([alice.node_id(), mallory.node_id()]).unwrap();
     let mut forged = mallory
-        .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
+        .sign_lsa(
+            1,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
         .into_lsa();
     forged.body.origin = alice.node_id();
     let err = trusted.verify(forged).unwrap_err();
@@ -154,7 +172,7 @@ proptest! {
     #[test]
     fn any_bit_flip_in_signed_bytes_or_signature_is_rejected(
         seq in any::<u64>(),
-        bit in 0usize..(8 * (32 + 8 + 64)),
+        bit in 0usize..(8 * (32 + 8 + 8 + 64)),
     ) {
         let (_, trusted, mut lsa) = signed(1, seq, &[]).unwrap();
         let (field, index) = (bit / 8, bit % 8);
@@ -164,9 +182,11 @@ proptest! {
             lsa.body.origin = NodeId::from_bytes(origin);
         } else if field < 40 {
             lsa.body.seq ^= 1 << (8 * (field - 32) + index);
+        } else if field < 48 {
+            lsa.body.run ^= 1 << (8 * (field - 40) + index);
         } else {
             let mut sig = *lsa.signature.as_bytes();
-            sig[field - 40] ^= 1 << index;
+            sig[field - 48] ^= 1 << index;
             lsa.signature = messaging_wire::Signature::from_bytes(sig);
         }
         prop_assert!(trusted.verify(lsa).is_err());
@@ -180,7 +200,13 @@ fn every_key_in_a_multi_key_trust_list_verifies() {
     assert_eq!(trusted.ids().count(), 3);
     for key in &keys {
         let lsa = key
-            .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
+            .sign_lsa(
+                1,
+                0,
+                NeighborList::default(),
+                Subscriptions::default(),
+                1_000,
+            )
             .into_lsa();
         assert!(trusted.verify(lsa).is_ok(), "{:?} rejected", key.node_id());
     }
@@ -195,7 +221,13 @@ fn signature_with_small_order_r_is_rejected() {
     let key = NodeKey::from_seed(seed);
     let trusted = TrustedKeys::new([key.node_id()]).unwrap();
     let mut lsa = key
-        .sign_lsa(5, NeighborList::default(), Subscriptions::default(), 1_000)
+        .sign_lsa(
+            5,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
         .into_lsa();
 
     let expanded = Sha512::digest(seed);
@@ -287,7 +319,13 @@ fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestRe
     let key = NodeKey::from_seed([1; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
     let lsa = key
-        .sign_lsa(7, NeighborList::default(), Subscriptions::default(), 1_000)
+        .sign_lsa(
+            7,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
         .into_lsa();
     let forged = Announce {
         body: AnnounceBody {
@@ -377,7 +415,13 @@ fn an_lsa_signature_is_not_valid_for_a_publish() -> TestResult<()> {
     let key = NodeKey::from_seed([1; 32]);
     let trusted = TrustedKeys::new([key.node_id()])?;
     let lsa = key
-        .sign_lsa(7, NeighborList::default(), Subscriptions::default(), 1_000)
+        .sign_lsa(
+            7,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
         .into_lsa();
     let forged = Publish {
         ttl: 8,
@@ -402,7 +446,7 @@ fn lsa_with_changed_subscriptions_is_rejected() -> TestResult<()> {
     let trusted = TrustedKeys::new([key.node_id()])?;
     let subs = Subscriptions::new([Pattern::prefix(b"drone".to_vec())?])?;
     let mut lsa = key
-        .sign_lsa(3, NeighborList::default(), subs, 1_000)
+        .sign_lsa(3, 0, NeighborList::default(), subs, 1_000)
         .into_lsa();
     assert!(trusted.verify(lsa.clone()).is_ok());
     lsa.body.subscriptions = Subscriptions::new([Pattern::prefix(Vec::new())?])?;

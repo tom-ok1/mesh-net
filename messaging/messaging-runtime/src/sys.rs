@@ -54,6 +54,24 @@ pub fn wall_clock_ms() -> u64 {
     u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// A run for this start of the node, from OS randomness: the composition draws it
+/// once per process start and passes it to `messaging_proto::Node::new`
+/// (docs/adr/0021).
+///
+/// ```
+/// let a = messaging_runtime::random_run()?;
+/// let b = messaging_runtime::random_run()?;
+/// assert_ne!(a, b);
+/// # Ok::<(), getrandom::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`getrandom::Error`] if the OS has no randomness to give.
+pub fn random_run() -> Result<u64, getrandom::Error> {
+    getrandom::u64()
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "R-001: the runtime is the single place mesh reads time, monotonic and wall"

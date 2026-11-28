@@ -72,7 +72,7 @@ impl TrustedKeys {
     /// let key = NodeKey::from_seed([1; 32]);
     /// let trusted = TrustedKeys::new([key.node_id()])?;
     /// let mut lsa = key
-    ///     .sign_lsa(1, NeighborList::default(), Subscriptions::default(), 1_000)
+    ///     .sign_lsa(1, 0, NeighborList::default(), Subscriptions::default(), 1_000)
     ///     .into_lsa();
     /// lsa.body.seq = 2;
     /// let err = trusted.verify(lsa).unwrap_err();
@@ -177,6 +177,7 @@ fn is_usable_identity(key: &VerifyingKey, id: &NodeId) -> bool {
 ///
 /// let lsa = NodeKey::from_seed([1; 32]).sign_lsa(
 ///     1,
+///     0,
 ///     NeighborList::default(),
 ///     Subscriptions::default(),
 ///     1_000,

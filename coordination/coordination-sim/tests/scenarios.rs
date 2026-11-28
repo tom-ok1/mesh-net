@@ -176,7 +176,7 @@ fn state(sim: &CoordinationSim, i: usize, id: TaskId) -> Option<TaskState> {
 }
 
 fn decoded(a: &Arrival) -> Option<Message> {
-    Message::decode(&a.payload).ok()
+    Message::decode(a.payload()?).ok()
 }
 
 fn task_states_at(sim: &CoordinationSim, i: usize, id: TaskId) -> Vec<TaskView> {

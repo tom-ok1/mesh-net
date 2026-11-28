@@ -30,6 +30,12 @@ pub enum DecodeErrorKind {
     UnknownKind(u8),
     /// The Hello `heard` flag is neither 0 nor 1.
     InvalidHeardFlag(u8),
+    /// The Data class byte is above 2 (0 notification, 1 request, 2 response).
+    InvalidClass(u8),
+    /// The Data channel flag is neither 0 nor 1.
+    InvalidChannelFlag(u8),
+    /// A Data channel stamp carries the number 0; numbers start at 1.
+    ZeroChannelNumber,
     /// The LSA lists more than [`crate::MAX_NEIGHBORS`] neighbors.
     TooManyNeighbors,
     /// The LSA neighbor list is not strictly ascending.
@@ -82,6 +88,9 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::UnsupportedVersion(v) => write!(f, "unsupported frame version {v}"),
             DecodeErrorKind::UnknownKind(k) => write!(f, "unknown frame kind {k}"),
             DecodeErrorKind::InvalidHeardFlag(b) => write!(f, "invalid Hello heard flag {b}"),
+            DecodeErrorKind::InvalidClass(c) => write!(f, "invalid Data class {c}"),
+            DecodeErrorKind::InvalidChannelFlag(b) => write!(f, "invalid Data channel flag {b}"),
+            DecodeErrorKind::ZeroChannelNumber => f.write_str("Data channel number 0"),
             DecodeErrorKind::TooManyNeighbors => {
                 write!(f, "LSA lists more than {} neighbors", crate::MAX_NEIGHBORS)
             }

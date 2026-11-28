@@ -61,7 +61,7 @@ use std::fmt;
 pub use messaging_identity::NodeKey;
 use messaging_identity::TrustedKeys;
 pub use messaging_proto::{
-    Config, DiscoveryConfig, LinkId, SendError, Source, Time, TooManySubscriptions,
+    Config, DiscoveryConfig, Event, LinkId, Run, SendError, Source, Time, TooManySubscriptions,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
@@ -74,6 +74,7 @@ const EVENT_BUDGET_SLACK_MS: u64 = 1_000;
 const SEGMENT_LATENCY_MS: u64 = 2;
 const DIAL_MS: u64 = 5;
 const NEVER: Time = Time::from_millis(u64::MAX);
+const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 
 /// A check on the simulated mesh failed. The message says which and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,18 +162,58 @@ struct InFlight {
     droppable: bool,
 }
 
-/// A payload delivered to a node, returned by [`Sim::next_delivery`] at the instant
-/// it arrives.
+/// An event a node handed its owner, returned by [`Sim::next_delivery`] at the
+/// instant it happened (docs/adr/0021).
+///
+/// ```
+/// use messaging_sim::{Arrival, Event, NodeKey, Source};
+///
+/// let claimed = NodeKey::from_seed([1; 32]).node_id();
+/// let event = Event::Notification { claimed, channel: None, payload: b"hi".to_vec() };
+/// let arrival = Arrival::new(1, event);
+/// assert_eq!(arrival.source(), Some(Source::Sent { claimed }));
+/// assert_eq!(arrival.payload(), Some(&b"hi"[..]));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Arrival {
-    /// The index of the node it was delivered to.
+    /// The index of the node that handed it over.
     pub node: usize,
-    /// Where it came from: a send names the sender it claims, a publish its verified
-    /// origin and topic (docs/adr/0012).
-    pub from: Source,
-    /// The application bytes.
-    pub payload: Vec<u8>,
+    /// What the node handed over.
+    pub event: Event,
+}
+
+impl Arrival {
+    /// The `event` node `node` handed over.
+    #[must_use]
+    pub fn new(node: usize, event: Event) -> Self {
+        Self { node, event }
+    }
+
+    /// How a notification or a publish arrived: a notification names the sender it
+    /// claims, a publish its verified origin and topic (docs/adr/0012). `None` for
+    /// any other event.
+    #[must_use]
+    pub fn source(&self) -> Option<Source> {
+        match &self.event {
+            Event::Notification { claimed, .. } => Some(Source::Sent { claimed: *claimed }),
+            Event::Published { origin, topic, .. } => Some(Source::Published {
+                origin: *origin,
+                topic: topic.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The application bytes of a notification or a publish; `None` for any other
+    /// event.
+    #[must_use]
+    pub fn payload(&self) -> Option<&[u8]> {
+        match &self.event {
+            Event::Notification { payload, .. } | Event::Published { payload, .. } => Some(payload),
+            _ => None,
+        }
+    }
 }
 
 /// A simulated mesh of [`Node`]s, addressed by index `0..n`.
@@ -202,6 +243,9 @@ pub struct Sim {
     next_event: u64,
     delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
     published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
+    events: Vec<Vec<(Time, Event)>>,
+    runs: Vec<Run>,
+    run_rng: SplitMix64,
     publishes: u64,
     publish_transmissions: u64,
     transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
@@ -226,15 +270,19 @@ impl Sim {
             .map(|s| NodeKey::from_seed(*s).node_id())
             .collect();
         let trusted = TrustedKeys::new(ids.iter().copied())?;
+        let mut run_rng = SplitMix64::new(seed ^ RUN_STREAM);
+        let runs: Vec<Run> = (0..n).map(|_| Run::from_raw(run_rng.next_u64())).collect();
         let nodes = seeds
             .iter()
-            .map(|s| {
+            .zip(&runs)
+            .map(|(s, run)| {
                 let key = NodeKey::from_seed(*s);
                 Node::new(
                     key,
                     trusted.clone(),
                     config,
                     wall_clock_ms(Time::ZERO),
+                    *run,
                     Time::ZERO,
                 )
             })
@@ -267,6 +315,9 @@ impl Sim {
             next_event: 0,
             delivered: vec![Vec::new(); n],
             published: vec![Vec::new(); n],
+            events: vec![Vec::new(); n],
+            runs,
+            run_rng,
             publishes: 0,
             publish_transmissions: 0,
             transmissions: BTreeMap::new(),
@@ -521,6 +572,21 @@ impl Sim {
         self.revive_with_clock(i, wall_clock_ms(self.now))
     }
 
+    /// Like [`Sim::revive`], but the new process starts with `run` instead of one
+    /// drawn from the seed: the same run as before models a restart that drew it
+    /// again (docs/adr/0021).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after creation.
+    pub fn revive_with_run(
+        &mut self,
+        i: usize,
+        run: Run,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.revive_as(i, wall_clock_ms(self.now), run)
+    }
+
     /// Like [`Sim::revive`], but the restarted process reads `started_ms` from its wall
     /// clock: a value below the previous run's models a clock that went backwards or a
     /// restored VM (docs/adr/0006).
@@ -533,18 +599,18 @@ impl Sim {
         i: usize,
         started_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(seed) = self.seeds.get(i).copied() else {
+        let run = self.draw_run();
+        self.revive_as(i, started_ms, run)
+    }
+
+    fn revive_as(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+        run: Run,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.replace_node(i, started_ms, run)? {
             return Ok(());
-        };
-        let fresh = Node::new(
-            NodeKey::from_seed(seed),
-            self.trusted.clone(),
-            self.config,
-            started_ms,
-            self.now,
-        )?;
-        if let Some(slot) = self.nodes.get_mut(i) {
-            *slot = fresh;
         }
         if let Some(last) = self.last_own_lsa.get_mut(i) {
             *last = None;
@@ -665,7 +731,15 @@ impl Sim {
         self.nodes.get(i)
     }
 
-    /// Payloads delivered to node `i` so far, with their claimed source.
+    /// Every event node `i` handed over so far, with the instant it did, across its
+    /// restarts.
+    #[must_use]
+    pub fn events(&self, i: usize) -> &[(Time, Event)] {
+        self.events.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Payloads sent to node `i` as notifications that name no channel so far, with
+    /// their claimed source.
     #[must_use]
     pub fn delivered(&self, i: usize) -> &[(NodeId, Vec<u8>)] {
         self.delivered.get(i).map_or(&[], Vec::as_slice)
@@ -866,6 +940,73 @@ impl Sim {
         self.restart_with_clock(i, wall_clock_ms(self.now))
     }
 
+    /// Like [`Sim::restart`], but the new process starts with `run` instead of one
+    /// drawn from the seed: the same run as before models a restart that drew it
+    /// again (docs/adr/0021).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the configuration became invalid, which cannot happen after `new`.
+    pub fn restart_with_run(
+        &mut self,
+        i: usize,
+        run: Run,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.restart_as(i, wall_clock_ms(self.now), run)
+    }
+
+    /// The run node `i` started with last (docs/adr/0021): drawn from the seed at
+    /// [`Sim::new`] and at every restart and revive, unless chosen with
+    /// [`Sim::restart_with_run`] or [`Sim::revive_with_run`].
+    ///
+    /// ```
+    /// use messaging_proto::Config;
+    /// use messaging_sim::Sim;
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// let first = sim.run(0).unwrap();
+    /// sim.restart(0)?;
+    /// assert_ne!(sim.run(0), Some(first));
+    /// sim.restart_with_run(0, first)?;
+    /// assert_eq!(sim.run(0), Some(first));
+    /// assert_eq!(Sim::new(7, 2, Config::default())?.run(0), Some(first));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn run(&self, i: usize) -> Option<Run> {
+        self.runs.get(i).copied()
+    }
+
+    fn draw_run(&mut self) -> Run {
+        Run::from_raw(self.run_rng.next_u64())
+    }
+
+    fn replace_node(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+        run: Run,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(seed) = self.seeds.get(i).copied() else {
+            return Ok(false);
+        };
+        let fresh = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            self.config,
+            started_ms,
+            run,
+            self.now,
+        )?;
+        if let Some(slot) = self.nodes.get_mut(i) {
+            *slot = fresh;
+        }
+        if let Some(slot) = self.runs.get_mut(i) {
+            *slot = run;
+        }
+        Ok(true)
+    }
+
     /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
     /// clock: a value below the previous run's models a clock set back, whose
     /// publishes receivers ignore until they forget the old ones (docs/adr/0005).
@@ -878,18 +1019,18 @@ impl Sim {
         i: usize,
         started_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(seed) = self.seeds.get(i).copied() else {
+        let run = self.draw_run();
+        self.restart_as(i, started_ms, run)
+    }
+
+    fn restart_as(
+        &mut self,
+        i: usize,
+        started_ms: u64,
+        run: Run,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.replace_node(i, started_ms, run)? {
             return Ok(());
-        };
-        let fresh = Node::new(
-            NodeKey::from_seed(seed),
-            self.trusted.clone(),
-            self.config,
-            started_ms,
-            self.now,
-        )?;
-        if let Some(slot) = self.nodes.get_mut(i) {
-            *slot = fresh;
         }
         if let Some(last) = self.last_own_lsa.get_mut(i) {
             *last = None;
@@ -1003,12 +1144,12 @@ impl Sim {
         Ok(())
     }
 
-    /// Advances simulated time to the next payload delivered to any node and returns
-    /// it, or to `until` if none is delivered first, processing every frame arrival
-    /// and timer on the way. [`Sim::now`] is then the instant of the delivery. A
-    /// driver that runs one state machine per node above the messaging layer calls this with
-    /// its earliest timer as `until`, so each delivery reaches it at the instant it
-    /// arrives. Deliveries made during [`Sim::run_for`] are only logged in
+    /// Advances simulated time to the next event any node hands over and returns it,
+    /// or to `until` if none comes first, processing every frame arrival and timer on
+    /// the way. [`Sim::now`] is then the instant of the event. A driver that runs one
+    /// state machine per node above the messaging layer calls this with its earliest
+    /// timer as `until`, so each event reaches it at the instant it happens. Events
+    /// handed over during [`Sim::run_for`] are only logged in [`Sim::events`],
     /// [`Sim::delivered`] and [`Sim::published`], never returned here.
     ///
     /// # Errors
@@ -1025,8 +1166,8 @@ impl Sim {
     /// let until = sim.now().plus_millis(1_000);
     /// let arrival = sim.next_delivery(until)?.unwrap();
     /// let claimed = sim.id(0).unwrap();
-    /// assert_eq!(arrival.from, Source::Sent { claimed });
-    /// assert_eq!((arrival.node, arrival.payload), (1, b"hi".to_vec()));
+    /// assert_eq!(arrival.source(), Some(Source::Sent { claimed }));
+    /// assert_eq!((arrival.node, arrival.payload()), (1, Some(&b"hi"[..])));
     /// assert!(sim.now() < until);
     /// assert_eq!(sim.next_delivery(until)?, None);
     /// assert_eq!(sim.now(), until);
@@ -1344,23 +1485,7 @@ impl Sim {
                     self.enqueue(i, link, bytes, droppable);
                 }
                 Output::Close { link } => self.close_by_node(link),
-                Output::Deliver { from, payload } => {
-                    let payload = payload.into_bytes();
-                    self.collect(i, from.clone(), &payload);
-                    match from {
-                        Source::Published { origin, topic } => {
-                            if let Some(log) = self.published.get_mut(i) {
-                                log.push((origin, topic, payload));
-                            }
-                        }
-                        Source::Sent { claimed } => {
-                            if let Some(log) = self.delivered.get_mut(i) {
-                                log.push((claimed, payload));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                Output::Event(event) => self.on_event(i, event),
             }
         }
         while let Some(output) = self
@@ -1374,13 +1499,33 @@ impl Sim {
         self.refresh_timer(i);
     }
 
-    fn collect(&mut self, node: usize, from: Source, payload: &[u8]) {
+    fn on_event(&mut self, node: usize, event: Event) {
+        match &event {
+            Event::Published {
+                origin,
+                topic,
+                payload,
+            } => {
+                if let Some(log) = self.published.get_mut(node) {
+                    log.push((*origin, topic.clone(), payload.clone()));
+                }
+            }
+            Event::Notification {
+                claimed,
+                channel: None,
+                payload,
+            } => {
+                if let Some(log) = self.delivered.get_mut(node) {
+                    log.push((*claimed, payload.clone()));
+                }
+            }
+            _ => {}
+        }
+        if let Some(log) = self.events.get_mut(node) {
+            log.push((self.now, event.clone()));
+        }
         if self.collecting {
-            self.arrivals.push_back(Arrival {
-                node,
-                from,
-                payload: payload.to_vec(),
-            });
+            self.arrivals.push_back(Arrival { node, event });
         }
     }
 

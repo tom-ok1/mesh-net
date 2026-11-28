@@ -8,11 +8,40 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use messaging_node::{Delivery, MessagingNode, RuntimeError};
+use messaging_node::{Event, MessagingNode, RuntimeError, Source};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-type Next<'a> = Pin<Box<dyn Future<Output = Result<Delivery, RuntimeError>> + 'a>>;
+type Next<'a> = Pin<Box<dyn Future<Output = Result<Event, RuntimeError>> + 'a>>;
+
+/// A notification or a publish an owner was handed, by how it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Delivery {
+    pub(crate) from: Source,
+    pub(crate) payload: Vec<u8>,
+}
+
+fn delivery(event: Event) -> Option<Delivery> {
+    match event {
+        Event::Notification {
+            claimed,
+            channel: None,
+            payload,
+        } => Some(Delivery {
+            from: Source::Sent { claimed },
+            payload,
+        }),
+        Event::Published {
+            origin,
+            topic,
+            payload,
+        } => Some(Delivery {
+            from: Source::Published { origin, topic },
+            payload,
+        }),
+        _ => None,
+    }
+}
 
 /// The nodes of one test, by index.
 #[derive(Default)]
@@ -23,7 +52,7 @@ pub(crate) struct Running {
 
 /// Awaits `next` of every node until one is delivered a payload. The other nodes'
 /// `next` are dropped unfinished.
-async fn turn(nodes: &mut [MessagingNode]) -> Result<(usize, Delivery), RuntimeError> {
+async fn turn(nodes: &mut [MessagingNode]) -> Result<(usize, Event), RuntimeError> {
     let mut waiting: Vec<(usize, Next<'_>)> = nodes
         .iter_mut()
         .enumerate()
@@ -34,8 +63,8 @@ async fn turn(nodes: &mut [MessagingNode]) -> Result<(usize, Delivery), RuntimeE
         .collect();
     std::future::poll_fn(|cx| {
         for (i, next) in &mut waiting {
-            if let Poll::Ready(delivery) = next.as_mut().poll(cx) {
-                return Poll::Ready(delivery.map(|delivery| (*i, delivery)));
+            if let Poll::Ready(event) = next.as_mut().poll(cx) {
+                return Poll::Ready(event.map(|event| (*i, event)));
             }
         }
         Poll::Pending
@@ -43,7 +72,10 @@ async fn turn(nodes: &mut [MessagingNode]) -> Result<(usize, Delivery), RuntimeE
     .await
 }
 
-fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, delivery: Delivery) {
+fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, event: Event) {
+    let Some(delivery) = delivery(event) else {
+        return;
+    };
     if delivered.len() <= i {
         delivered.resize_with(i + 1, VecDeque::new);
     }
@@ -63,8 +95,8 @@ impl Running {
         let Self { nodes, delivered } = self;
         let turning = async {
             loop {
-                let (i, delivery) = turn(nodes).await?;
-                file(delivered, i, delivery);
+                let (i, event) = turn(nodes).await?;
+                file(delivered, i, event);
             }
         };
         match tokio::time::timeout(time, turning).await {
@@ -85,8 +117,8 @@ impl Running {
                 if let Some(delivery) = delivered.get_mut(i).and_then(VecDeque::pop_front) {
                     return Ok(delivery);
                 }
-                let (to, delivery) = turn(nodes).await?;
-                file(delivered, to, delivery);
+                let (to, event) = turn(nodes).await?;
+                file(delivered, to, event);
             }
         };
         match tokio::time::timeout(within, waiting).await {

@@ -216,7 +216,7 @@ fn eid(s: &str) -> R<EntityId> {
 }
 
 fn decoded(a: &Arrival) -> Option<Message> {
-    Message::decode(&a.payload).ok()
+    Message::decode(a.payload()?).ok()
 }
 
 fn every(shapes: &[Shape], scenario: fn(u64, Shape) -> R) -> R {

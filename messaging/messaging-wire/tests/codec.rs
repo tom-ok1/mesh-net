@@ -1,7 +1,10 @@
+use std::num::NonZeroU64;
+
 use messaging_wire::{
-    CapacityError, Data, DecodeErrorKind, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, MAX_NEIGHBORS,
-    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern, Payload,
-    Publish, PublishBody, Signature, Subscriptions, Topic, VERSION,
+    CapacityError, ChannelId, ChannelStamp, Class, Data, DecodeErrorKind, Frame, Hello, Lsa,
+    LsaBody, MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
+    NeighborList, NodeId, Pattern, Payload, Publish, PublishBody, RequestId, Signature,
+    Subscriptions, Topic, VERSION,
 };
 use proptest::prelude::*;
 
@@ -49,6 +52,7 @@ fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
         body: LsaBody {
             origin: id(9),
             seq: 3,
+            run: 4,
             neighbors: NeighborList::new(neighbors)?,
             subscriptions: Subscriptions::default(),
         },
@@ -62,14 +66,14 @@ fn frame() -> impl Strategy<Value = Frame> {
     let lsa = (
         any::<u32>(),
         node_id(),
-        any::<u64>(),
+        (any::<u64>(), any::<u64>()),
         proptest::collection::vec(node_id(), 0..40),
         subscriptions(),
         any::<[u8; 32]>(),
     )
         .prop_filter_map(
             "neighbors fit",
-            |(lifetime_ms, origin, seq, ns, subscriptions, sig_half)| {
+            |(lifetime_ms, origin, (seq, run), ns, subscriptions, sig_half)| {
                 let mut sig = [0u8; 64];
                 sig[..32].copy_from_slice(&sig_half);
                 Some(Frame::Lsa(Lsa {
@@ -77,6 +81,7 @@ fn frame() -> impl Strategy<Value = Frame> {
                     body: LsaBody {
                         origin,
                         seq,
+                        run,
                         neighbors: NeighborList::new(ns).ok()?,
                         subscriptions,
                     },
@@ -88,13 +93,17 @@ fn frame() -> impl Strategy<Value = Frame> {
         node_id(),
         node_id(),
         any::<u8>(),
+        class(),
+        proptest::option::of(stamp()),
         proptest::collection::vec(any::<u8>(), 0..512),
     )
-        .prop_filter_map("payload fits", |(src, dst, ttl, bytes)| {
+        .prop_filter_map("payload fits", |(src, dst, ttl, class, channel, bytes)| {
             Some(Frame::Data(Data {
                 src,
                 dst,
                 ttl,
+                class,
+                channel,
                 payload: Payload::new(bytes).ok()?,
             }))
         });
@@ -126,7 +135,42 @@ fn frame() -> impl Strategy<Value = Frame> {
     prop_oneof![hello, lsa, data, publish]
 }
 
-const DATA_HEADER_LEN: usize = 2 + 32 + 32 + 1;
+fn class() -> impl Strategy<Value = Class> {
+    prop_oneof![
+        Just(Class::Notification),
+        (any::<u64>(), any::<u64>()).prop_map(|(id, remaining_ms)| Class::Request {
+            id: RequestId::from_raw(id),
+            remaining_ms,
+        }),
+        any::<u64>().prop_map(|id| Class::Response(RequestId::from_raw(id))),
+    ]
+}
+
+fn stamp() -> impl Strategy<Value = ChannelStamp> {
+    (any::<[u8; 16]>(), any::<u64>(), 1..=u64::MAX).prop_map(|(id, run, number)| ChannelStamp {
+        id: ChannelId::from_bytes(id),
+        run,
+        number: NonZeroU64::new(number).unwrap_or(NonZeroU64::MIN),
+    })
+}
+
+const DATA_ADDRESS_LEN: usize = 2 + 32 + 32 + 1;
+const LONGEST_DATA_HEADER_LEN: usize = DATA_ADDRESS_LEN + 1 + 8 + 8 + 1 + 16 + 8 + 8;
+
+fn data_header_len(data: &Data) -> usize {
+    let class = match data.class {
+        Class::Notification => 1,
+        Class::Request { .. } => 1 + 8 + 8,
+        Class::Response(_) => 1 + 8,
+    };
+    let channel = if data.channel.is_some() {
+        1 + 16 + 8 + 8
+    } else {
+        1
+    };
+    DATA_ADDRESS_LEN + class + channel
+}
+
 const PUBLISH_HEADER_LEN: usize = 2 + 32 + 8 + 1 + 1 + 64;
 
 fn has_payload(f: &Frame) -> bool {
@@ -145,7 +189,7 @@ proptest! {
     fn every_strict_prefix_is_rejected(f in frame()) {
         let bytes = f.encode();
         let min_len = match f {
-            Frame::Data(_) => DATA_HEADER_LEN,
+            Frame::Data(d) => data_header_len(&d),
             Frame::Publish(p) => PUBLISH_HEADER_LEN + p.body.topic.as_bytes().len(),
             _ => bytes.len(),
         };
@@ -209,16 +253,41 @@ fn unsupported_version_is_rejected() {
         heard: None,
     })
     .encode();
-    bytes[0] = 3;
+    bytes[0] = 4;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::UnsupportedVersion(3)
+        DecodeErrorKind::UnsupportedVersion(4)
+    );
+}
+
+#[test]
+fn a_version_2_frame_is_rejected_hello_and_data_included() {
+    assert_eq!(VERSION, 3);
+    for f in [
+        Frame::Hello(Hello {
+            sender: id(1),
+            heard: None,
+        }),
+        golden_lsa().unwrap(),
+        golden_publish().unwrap(),
+        golden_notification().unwrap(),
+    ] {
+        let mut bytes = f.encode();
+        bytes[0] = 2;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedVersion(2)
+        );
+    }
+    let data_v2 = cat(&[&[2, 3], &[0xaa; 32], &[0xbb; 32], &[7], b"xyz"]);
+    assert_eq!(
+        Frame::decode(&data_v2).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(2)
     );
 }
 
 #[test]
 fn a_version_1_frame_is_rejected_hello_included() {
-    assert_eq!(VERSION, 2);
     for f in [
         Frame::Hello(Hello {
             sender: id(1),
@@ -244,15 +313,15 @@ fn a_version_1_frame_is_rejected_hello_included() {
 #[test]
 fn unknown_kind_is_rejected() {
     assert_eq!(
-        Frame::decode(&[2, 0]).unwrap_err().kind(),
+        Frame::decode(&[3, 0]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(0)
     );
     assert_eq!(
-        Frame::decode(&[2, 4]).unwrap_err().kind(),
+        Frame::decode(&[3, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[2, 6]).unwrap_err().kind(),
+        Frame::decode(&[3, 6]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(6)
     );
 }
@@ -271,7 +340,7 @@ fn invalid_heard_flag_is_rejected() {
     );
 }
 
-const NEIGHBORS_AT: usize = 2 + 4 + 32 + 8 + 2;
+const NEIGHBORS_AT: usize = 2 + 4 + 32 + 8 + 8 + 2;
 
 #[test]
 fn unsorted_neighbors_are_rejected() {
@@ -332,7 +401,7 @@ fn largest_lsa_fits_in_a_frame_and_round_trips() {
     assert_eq!(lsa.body.subscriptions.len(), MAX_SUBSCRIPTIONS);
     let f = Frame::Lsa(lsa);
     let bytes = f.encode();
-    assert_eq!(bytes.len(), 37_105);
+    assert_eq!(bytes.len(), 37_113);
     assert!(bytes.len() <= MAX_FRAME_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
@@ -390,10 +459,36 @@ fn largest_payload_round_trips_in_a_data_frame() {
         src: id(1),
         dst: id(2),
         ttl: 1,
+        class: Class::Notification,
+        channel: None,
         payload: Payload::new(vec![0xee; MAX_PAYLOAD_LEN]).unwrap(),
     });
     let bytes = f.encode();
-    assert_eq!(bytes.len(), DATA_HEADER_LEN + MAX_PAYLOAD_LEN);
+    assert_eq!(bytes.len(), DATA_ADDRESS_LEN + 2 + MAX_PAYLOAD_LEN);
+    assert_eq!(Frame::decode(&bytes).unwrap(), f);
+}
+
+#[test]
+fn largest_payload_fits_a_data_frame_with_the_longest_header() {
+    assert_eq!(LONGEST_DATA_HEADER_LEN, 117);
+    let f = Frame::Data(Data {
+        src: id(1),
+        dst: id(2),
+        ttl: 1,
+        class: Class::Request {
+            id: RequestId::from_raw(u64::MAX),
+            remaining_ms: u64::MAX,
+        },
+        channel: Some(ChannelStamp {
+            id: ChannelId::from_bytes([0xcc; 16]),
+            run: u64::MAX,
+            number: NonZeroU64::MAX,
+        }),
+        payload: Payload::new(vec![0xee; MAX_PAYLOAD_LEN]).unwrap(),
+    });
+    let bytes = f.encode();
+    assert_eq!(bytes.len(), LONGEST_DATA_HEADER_LEN + MAX_PAYLOAD_LEN);
+    assert!(bytes.len() <= MAX_FRAME_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
 
@@ -403,6 +498,8 @@ fn data_payload_above_the_shared_limit_is_rejected() {
         src: id(1),
         dst: id(2),
         ttl: 1,
+        class: Class::Notification,
+        channel: None,
         payload: Payload::new(vec![0; MAX_PAYLOAD_LEN]).unwrap(),
     })
     .encode();
@@ -442,7 +539,7 @@ fn signing_bytes_are_tagged_body_encoding() {
     let Frame::Lsa(lsa) = &f else { unreachable!() };
     let bytes = f.encode();
     let body = &bytes[2 + 4..bytes.len() - 64];
-    let mut expected = b"mesh-lsa-v2".to_vec();
+    let mut expected = b"mesh-lsa-v3".to_vec();
     expected.extend_from_slice(body);
     assert_eq!(lsa.body.signing_bytes(), expected);
 }
@@ -453,6 +550,7 @@ fn golden_lsa() -> Result<Frame, CapacityError> {
         body: LsaBody {
             origin: id(0xaa),
             seq: 0x0506_0708_090a_0b0c,
+            run: 0x1112_1314_1516_1718,
             neighbors: NeighborList::new([id(0x22), id(0x11)])?,
             subscriptions: Subscriptions::new([
                 Pattern::prefix(b"dr".to_vec())?,
@@ -474,7 +572,7 @@ fn hello_matches_the_adr_layout() {
         sender: id(0xaa),
         heard: Some(id(0xbb)),
     });
-    let golden = cat(&[&[2, 1], &[0xaa; 32], &[1], &[0xbb; 32]]);
+    let golden = cat(&[&[3, 1], &[0xaa; 32], &[1], &[0xbb; 32]]);
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 
@@ -482,7 +580,7 @@ fn hello_matches_the_adr_layout() {
         sender: id(0xaa),
         heard: None,
     });
-    let golden = cat(&[&[2, 1], &[0xaa; 32], &[0]]);
+    let golden = cat(&[&[3, 1], &[0xaa; 32], &[0]]);
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
@@ -490,10 +588,11 @@ fn hello_matches_the_adr_layout() {
 #[test]
 fn lsa_matches_the_adr_layout() {
     let golden = cat(&[
-        &[2, 2],
+        &[3, 2],
         &[1, 2, 3, 4],
         &[0xaa; 32],
         &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
         &[0x11; 32],
         &[0x22; 32],
@@ -514,9 +613,10 @@ fn lsa_signing_bytes_match_the_adr() {
         unreachable!()
     };
     let golden = cat(&[
-        b"mesh-lsa-v2",
+        b"mesh-lsa-v3",
         &[0xaa; 32],
         &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
         &[0x11; 32],
         &[0x22; 32],
@@ -529,17 +629,145 @@ fn lsa_signing_bytes_match_the_adr() {
     assert_eq!(lsa.body.signing_bytes(), golden);
 }
 
-#[test]
-fn data_matches_the_adr_layout() {
-    let f = Frame::Data(Data {
+fn golden_notification() -> Result<Frame, Box<dyn std::error::Error>> {
+    Ok(Frame::Data(Data {
         src: id(0xaa),
         dst: id(0xbb),
         ttl: 7,
-        payload: Payload::new(b"xyz".to_vec()).unwrap(),
-    });
-    let golden = cat(&[&[2, 3], &[0xaa; 32], &[0xbb; 32], &[7], b"xyz"]);
-    assert_eq!(f.encode(), golden);
-    assert_eq!(Frame::decode(&golden).unwrap(), f);
+        class: Class::Notification,
+        channel: None,
+        payload: Payload::new(b"xyz".to_vec())?,
+    }))
+}
+
+fn golden_request_on_a_channel() -> Result<Frame, Box<dyn std::error::Error>> {
+    Ok(Frame::Data(Data {
+        src: id(0xaa),
+        dst: id(0xbb),
+        ttl: 7,
+        class: Class::Request {
+            id: RequestId::from_raw(0x0102_0304_0506_0708),
+            remaining_ms: 0x1112_1314_1516_1718,
+        },
+        channel: Some(ChannelStamp {
+            id: ChannelId::from_bytes([0xcc; 16]),
+            run: 0x2122_2324_2526_2728,
+            number: NonZeroU64::new(0x3132_3334_3536_3738).ok_or("zero")?,
+        }),
+        payload: Payload::new(b"xyz".to_vec())?,
+    }))
+}
+
+fn golden_response() -> Result<Frame, Box<dyn std::error::Error>> {
+    Ok(Frame::Data(Data {
+        src: id(0xaa),
+        dst: id(0xbb),
+        ttl: 7,
+        class: Class::Response(RequestId::from_raw(0x0102_0304_0506_0708)),
+        channel: None,
+        payload: Payload::new(b"xyz".to_vec())?,
+    }))
+}
+
+#[test]
+fn a_notification_without_a_channel_matches_the_adr_layout() {
+    let golden = cat(&[&[3, 3], &[0xaa; 32], &[0xbb; 32], &[7], &[0], &[0], b"xyz"]);
+    assert_eq!(golden_notification().unwrap().encode(), golden);
+    assert_eq!(
+        Frame::decode(&golden).unwrap(),
+        golden_notification().unwrap()
+    );
+}
+
+#[test]
+fn a_request_on_a_channel_matches_the_adr_layout() {
+    let golden = cat(&[
+        &[3, 3],
+        &[0xaa; 32],
+        &[0xbb; 32],
+        &[7],
+        &[1],
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+        &[1],
+        &[0xcc; 16],
+        &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+        &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38],
+        b"xyz",
+    ]);
+    assert_eq!(golden_request_on_a_channel().unwrap().encode(), golden);
+    assert_eq!(
+        Frame::decode(&golden).unwrap(),
+        golden_request_on_a_channel().unwrap()
+    );
+}
+
+#[test]
+fn a_response_without_a_channel_matches_the_adr_layout() {
+    let golden = cat(&[
+        &[3, 3],
+        &[0xaa; 32],
+        &[0xbb; 32],
+        &[7],
+        &[2],
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &[0],
+        b"xyz",
+    ]);
+    assert_eq!(golden_response().unwrap().encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), golden_response().unwrap());
+}
+
+const CLASS_AT: usize = DATA_ADDRESS_LEN;
+
+#[test]
+fn a_data_class_of_3_is_rejected() {
+    let mut bytes = golden_notification().unwrap().encode();
+    bytes[CLASS_AT] = 3;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::InvalidClass(3)
+    );
+}
+
+#[test]
+fn a_data_channel_flag_of_2_is_rejected() {
+    let mut bytes = golden_notification().unwrap().encode();
+    bytes[CLASS_AT + 1] = 2;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::InvalidChannelFlag(2)
+    );
+}
+
+#[test]
+fn a_data_channel_number_of_0_is_rejected() {
+    let mut bytes = golden_request_on_a_channel().unwrap().encode();
+    let number_at = CLASS_AT + 1 + 8 + 8 + 1 + 16 + 8;
+    bytes[number_at..number_at + 8].copy_from_slice(&[0; 8]);
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::ZeroChannelNumber
+    );
+}
+
+#[test]
+fn a_data_header_cut_short_is_truncated() {
+    for f in [
+        golden_notification().unwrap(),
+        golden_request_on_a_channel().unwrap(),
+        golden_response().unwrap(),
+    ] {
+        let Frame::Data(d) = &f else { unreachable!() };
+        let bytes = f.encode();
+        for cut in DATA_ADDRESS_LEN..data_header_len(d) {
+            assert_eq!(
+                Frame::decode(&bytes[..cut]).unwrap_err().kind(),
+                DecodeErrorKind::Truncated,
+                "cut at {cut}"
+            );
+        }
+    }
 }
 
 fn golden_publish() -> Result<Frame, CapacityError> {
@@ -558,7 +786,7 @@ fn golden_publish() -> Result<Frame, CapacityError> {
 #[test]
 fn publish_matches_the_adr_layout() {
     let golden = cat(&[
-        &[2, 5],
+        &[3, 5],
         &[0xaa; 32],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[9],
@@ -601,7 +829,7 @@ const TOPIC_LEN_AT: usize = 2 + 32 + 8 + 1;
 
 #[test]
 fn publish_with_an_empty_topic_is_rejected() {
-    let bytes = cat(&[&[2, 5], &[0xaa; 32], &[0; 8], &[9], &[0], &[0x5c; 64]]);
+    let bytes = cat(&[&[3, 5], &[0xaa; 32], &[0; 8], &[9], &[0], &[0x5c; 64]]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidTopicLength
@@ -623,9 +851,10 @@ fn publish_with_a_topic_longer_than_64_bytes_is_rejected() {
 
 fn lsa_with_raw_patterns(count: u8, patterns: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = cat(&[
-        &[2, 2],
+        &[3, 2],
         &[0, 0, 0, 9],
         &[0xaa; 32],
+        &[0; 8],
         &[0; 8],
         &[0, 0],
         &[count],

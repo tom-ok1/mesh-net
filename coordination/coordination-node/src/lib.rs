@@ -58,7 +58,7 @@ pub use coordination_proto::{
     encode_body,
 };
 use coordination_proto::{Creation, Engine, Output};
-use messaging_node::{Discovery, NodeConfig, RequestError};
+use messaging_node::{Discovery, Event as MessagingEvent, NodeConfig, RequestError, Source};
 pub use messaging_node::{
     MessagingNode, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
     Status as MessagingStatus,
@@ -925,6 +925,22 @@ impl fmt::Debug for Command {
     }
 }
 
+fn engine_input(event: MessagingEvent) -> Option<(Source, Vec<u8>)> {
+    match event {
+        MessagingEvent::Notification {
+            claimed,
+            channel: None,
+            payload,
+        } => Some((Source::Sent { claimed }, payload)),
+        MessagingEvent::Published {
+            origin,
+            topic,
+            payload,
+        } => Some((Source::Published { origin, topic }, payload)),
+        _ => None,
+    }
+}
+
 struct Driver {
     engine: Engine,
     clock: Clock,
@@ -953,10 +969,11 @@ impl Driver {
                     None => return Ok(()),
                 },
                 Some(closed) = dropped.recv() => self.close(closed),
-                delivery = self.messaging.next() => {
-                    let delivery = delivery?;
-                    let now = self.clock.now();
-                    self.engine.receive(now, delivery.from, &delivery.payload);
+                event = self.messaging.next() => {
+                    if let Some((from, payload)) = engine_input(event?) {
+                        let now = self.clock.now();
+                        self.engine.receive(now, from, &payload);
+                    }
                 }
                 () = self.clock.sleep_until(deadline) => {
                     self.engine.handle_timeout(self.clock.now());

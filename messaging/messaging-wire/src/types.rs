@@ -1,17 +1,19 @@
 use std::fmt;
 
 use crate::error::CapacityError;
-use crate::frame::{MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
+use crate::frame::{MAX_DATA_HEADER_LEN, MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
 
 /// The largest number of neighbors one LSA may list.
 pub const MAX_NEIGHBORS: usize = 1024;
 
 pub use messaging_types::{
-    MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, PatternKind, Source,
-    Subscriptions, Topic,
+    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern,
+    PatternKind, RequestId, ResponseToken, Source, Subscriptions, Topic,
 };
 
 const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
+const _: () = assert!(MAX_DATA_HEADER_LEN == 117);
+const _: () = assert!(MAX_DATA_HEADER_LEN + MAX_PAYLOAD_LEN <= MAX_FRAME_LEN);
 
 /// An Ed25519 signature, opaque to messaging-wire.
 ///
