@@ -31,6 +31,17 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn entity(lifetime_ms: u64) -> Check<NewEntity> {
+    Ok(NewEntity {
+        id: ok(EntityId::new("e"))?,
+        kind: EntityKind::from_raw(1),
+        lifetime: Duration::from_millis(lifetime_ms),
+        accepts: vec![KIND],
+        live: true,
+        body: Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Who {
     Author,
@@ -107,9 +118,15 @@ impl Side {
 /// ADR 0021: every copy of a request is handed over, a request ends once, with the
 /// answer of one delivered copy or a timeout, and a notification or a response on a
 /// channel is dropped once a newer message of its sender on that channel was handed
-/// over. What each property catches, shown by breaking the engine:
+/// over. The owner may publish its entity again with a lifetime short enough to
+/// expire, so a Create or a Cancel can reach an owner that holds no live record of
+/// it. The model never replaces the owner's engine: an owner restart is checked by
+/// the engine test
+/// `a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task`
+/// and by coordination-sim. What each property catches, shown by breaking the
+/// engine:
 /// T1 the DONE guard of `apply_status`; T2 the held check of `on_create`; T3 the
-/// cancelled flag of `store_owned`; T10 the "already requested" return of
+/// cancelled flag of `store_owned` and a record check in `on_cancel`; T10 the "already requested" return of
 /// `cancel_task`; T6 the `owner_cancel` call of `on_cancel`. The state rank check of
 /// `apply_status` is not reachable here, since the channel order already keeps an
 /// older Status away; the engine test
@@ -141,17 +158,7 @@ impl Model {
         let mut author = Engine::new(Who::Author.node(), 1_000, [1; 32]);
         ok(author.subscribe(ok(Pattern::prefix(Vec::new()))?))?;
         let mut owner = Engine::new(Who::Owner.node(), 1_000, [2; 32]);
-        ok(owner.publish_entity(
-            at(0),
-            NewEntity {
-                id: ok(EntityId::new("e"))?,
-                kind: EntityKind::from_raw(1),
-                lifetime: Duration::from_secs(1_000_000),
-                accepts: vec![KIND],
-                live: true,
-                body: Vec::new(),
-            },
-        ))?;
+        ok(owner.publish_entity(at(0), entity(1_000_000_000)?))?;
         while let Some(o) = owner.poll_output() {
             if let Output::Publish { topic, payload } = o {
                 author.handle_published(at(0), Who::Owner.node(), &topic, &payload);
@@ -396,7 +403,6 @@ impl Model {
             && f.tag.purpose == Purpose::Cancel
             && !held_before
             && !self.create_seen.contains(&id)
-            && self.owner.engine.task(&id).is_some()
         {
             self.cancel_first.insert(id);
         }
@@ -520,6 +526,14 @@ impl Model {
         Ok(())
     }
 
+    fn republish(&mut self, lifetime_ms: u64) -> Check {
+        ok(self
+            .owner
+            .engine
+            .publish_entity(at(self.now), entity(lifetime_ms)?))?;
+        self.flush(Who::Owner, false)
+    }
+
     fn notice(&mut self, which: u16, pick: usize) -> Check {
         let channel = self
             .tasks
@@ -595,6 +609,7 @@ impl Model {
             }
             8 => self.cancel(usize::from(a))?,
             9 => self.notice(b, usize::from(a))?,
+            10 => self.republish(u64::from(b % 64) * 1_000 + 1)?,
             _ => self.advance(u64::from(a % 30_000))?,
         }
         self.check_author()
@@ -637,6 +652,7 @@ impl Model {
     }
 
     fn heal(&mut self) -> Check {
+        self.republish(1_000_000_000)?;
         let now = at(self.now);
         self.author.engine.handle_reachable(now, Who::Owner.node());
         self.owner.engine.handle_reachable(now, Who::Author.node());
@@ -710,7 +726,7 @@ impl Model {
 }
 
 fn schedule() -> impl Strategy<Value = Vec<(u8, u16, u16)>> {
-    proptest::collection::vec((0u8..11, any::<u16>(), any::<u16>()), 1..160)
+    proptest::collection::vec((0u8..12, any::<u16>(), any::<u16>()), 1..160)
 }
 
 proptest! {

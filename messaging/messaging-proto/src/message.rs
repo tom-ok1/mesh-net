@@ -16,8 +16,6 @@ pub const MAX_PENDING_REQUESTS: usize = 1_024;
 pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 /// The most channels a node holds open at once (M8).
 pub const MAX_OPEN_CHANNELS: usize = 4_096;
-/// The earlier runs a node keeps per trusted node, besides the one it knows (Runs).
-pub const RETIRED_RUNS: usize = 4;
 
 /// Why a request, notification, response or channel call was refused
 /// (docs/adr/0021).

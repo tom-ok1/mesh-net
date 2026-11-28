@@ -15,6 +15,7 @@
 //!   `a_kind_the_owner_no_longer_accepts_is_stored_failed`,
 //!   `a_lifetime_under_a_millisecond_is_not_zero`.
 //! - O4: `a_cancel_whose_source_is_not_the_author_is_dropped_and_counted`,
+//!   `a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted`,
 //!   `a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted`.
 //! - O5: `a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered`,
 //!   `the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arrive`,
@@ -23,7 +24,8 @@
 //! - O6: `a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_cancelled`,
 //!   `a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered`,
 //!   `a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown`,
-//!   `a_cancel_before_a_status_for_an_assignee_the_owner_does_not_publish_is_answered_unknown_and_counted`.
+//!   `a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task`,
+//!   `a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_stops_the_task`.
 //! - O7: `the_owner_notifies_each_change_while_running_and_requests_done_once`,
 //!   `an_update_that_changes_nothing_sends_nothing`,
 //!   `a_pending_task_fails_at_the_owners_deadline_and_requests_done_once`,
@@ -2114,12 +2116,15 @@ fn a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown() {
 }
 
 #[test]
-fn a_cancel_before_a_status_for_an_assignee_the_owner_does_not_publish_is_answered_unknown_and_counted()
- {
+fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
     let mut p = Pair::new().unwrap();
     let (id, _) = p.create(0, 10_000).unwrap();
     let cancel = p.cancel(1, id).unwrap();
     let mut stranger = engine(3);
+    stranger
+        .publish_entity(at(0), new_entity("e", 600_000, vec![KIND]).unwrap())
+        .unwrap();
+    outputs(&mut stranger);
     let response = stranger.handle_request(
         at(2),
         node(1),
@@ -2130,6 +2135,120 @@ fn a_cancel_before_a_status_for_an_assignee_the_owner_does_not_publish_is_answer
     assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
     assert_eq!(stranger.counters().cancels_dropped, 1);
     assert!(stranger.tasks().is_empty());
+    assert!(outputs(&mut stranger).is_empty());
+}
+
+fn assert_stored_cancelled_by(owner: &mut Engine, id: TaskId, response: &[u8]) -> TestResult {
+    let cancelled = TaskState::Done(Outcome::Cancelled);
+    let out = outputs(owner);
+    assert_eq!(state_of(response)?, cancelled);
+    assert_eq!(
+        channels(&out),
+        vec![Output::OpenChannel {
+            peer: node(1),
+            channel: id.channel()
+        }]
+    );
+    assert!(offered(&out).is_empty());
+    assert_eq!(
+        requests(&out).iter().map(|r| r.tag).collect::<Vec<_>>(),
+        vec![tag(id, Purpose::Done)]
+    );
+    assert_eq!(owner.task(&id).map(|v| v.state), Some(cancelled));
+    assert_eq!(owner.counters().cancels_dropped, 0);
+    Ok(())
+}
+
+fn assert_create_finds_it_cancelled(
+    owner: &mut Engine,
+    now: u64,
+    id: TaskId,
+    create: &Req,
+) -> TestResult {
+    let response = owner.handle_request(
+        at(now),
+        node(1),
+        Some(id.channel()),
+        ms(1_000),
+        &create.payload,
+    );
+    let out = outputs(owner);
+    assert_eq!(
+        state_of(&response)?,
+        TaskState::Done(Outcome::Cancelled),
+        "at {now}"
+    );
+    assert!(offered(&out).is_empty(), "at {now}: {out:?}");
+    assert!(out.is_empty(), "at {now}: {out:?}");
+    assert_eq!(owner.counters().creates_dropped, 0);
+    Ok(())
+}
+
+#[test]
+fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task()
+ {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 30_000).unwrap();
+    let mut restarted = engine(2);
+    restarted.handle_reachable(at(500), node(1));
+    outputs(&mut restarted);
+    let cancel = p.cancel(600, id).unwrap();
+    let response = restarted.handle_request(
+        at(600),
+        node(1),
+        Some(id.channel()),
+        ms(60_000),
+        &cancel.payload,
+    );
+    assert_stored_cancelled_by(&mut restarted, id, &response).unwrap();
+    assert_create_finds_it_cancelled(&mut restarted, 700, id, &create).unwrap();
+    restarted
+        .publish_entity(at(800), new_entity("e", 600_000, vec![KIND]).unwrap())
+        .unwrap();
+    outputs(&mut restarted);
+    assert_create_finds_it_cancelled(&mut restarted, 1_000, id, &create).unwrap();
+    let out = p.answer(1_001, &cancel, &response);
+    assert!(lost(&out).is_empty());
+    assert_eq!(
+        p.author.task(&id).unwrap().state,
+        TaskState::Done(Outcome::Cancelled)
+    );
+}
+
+#[test]
+fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_stops_the_task() {
+    let mut owner = engine(2);
+    owner
+        .publish_entity(at(0), new_entity("e", 5_000, vec![KIND]).unwrap())
+        .unwrap();
+    let mut author = engine(1);
+    for (t, p) in published(&mut owner) {
+        author.handle_published(at(0), node(2), &t, &p);
+    }
+    outputs(&mut author);
+    let id = author
+        .create_task(at(0), new_task(600_000).unwrap())
+        .unwrap()
+        .id;
+    let [create] = requests(&outputs(&mut author)).try_into().unwrap();
+    owner.handle_timeout(at(5_000));
+    outputs(&mut owner);
+    author.cancel_task(at(6_000), id).unwrap();
+    let [cancel] = requests(&outputs(&mut author)).try_into().unwrap();
+    let response = owner.handle_request(
+        at(6_000),
+        node(1),
+        Some(id.channel()),
+        ms(594_000),
+        &cancel.payload,
+    );
+    assert_stored_cancelled_by(&mut owner, id, &response).unwrap();
+    assert_create_finds_it_cancelled(&mut owner, 7_000, id, &create).unwrap();
+    owner
+        .publish_entity(at(8_000), new_entity("e", 600_000, vec![KIND]).unwrap())
+        .unwrap();
+    outputs(&mut owner);
+    assert_create_finds_it_cancelled(&mut owner, 9_000, id, &create).unwrap();
 }
 
 #[test]

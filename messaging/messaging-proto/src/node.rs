@@ -10,7 +10,7 @@ use messaging_wire::{
     Pattern, Payload, Publish, Subscriptions, Topic,
 };
 
-use self::channel::{Channel, RunBook};
+use self::channel::Channel;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
 use crate::message::Counters;
@@ -152,7 +152,7 @@ pub struct Node {
     requests: Requests,
     channels: BTreeMap<(NodeId, ChannelId), Channel>,
     next_number: u64,
-    runs: BTreeMap<NodeId, RunBook>,
+    runs: BTreeMap<NodeId, u64>,
     reported: BTreeSet<NodeId>,
     counters: Counters,
     burst: usize,

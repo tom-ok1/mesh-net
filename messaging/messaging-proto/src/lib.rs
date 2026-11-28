@@ -54,7 +54,7 @@ pub use discovery::{
 };
 pub use message::{
     Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError,
-    RETIRED_RUNS, RETRY_BURST, RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
+    RETRY_BURST, RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use node::{LinkId, Node, Output, Run, TooManySubscriptions};

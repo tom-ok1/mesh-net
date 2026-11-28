@@ -422,6 +422,203 @@ fn channel_peer_restart_is_reported_before_the_first_message_of_the_new_run() ->
     Ok(())
 }
 
+#[test]
+fn a_notification_delayed_past_a_restart_of_both_ends_does_not_make_the_live_run_old() -> TestResult
+{
+    let (mut sim, _) = line(3, 2)?;
+    let c = ChannelId::from_bytes([9; 16]);
+    sim.open_channel(0, 1, c)?;
+    sim.open_channel(1, 0, c)?;
+    let delayed = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&delayed);
+    sim.set_data_fault(move |a| {
+        if a.to == 0 && a.class == DataClass::Notification && !flag.get() {
+            flag.set(true);
+            DataFault::Delay(30_000)
+        } else {
+            DataFault::Deliver
+        }
+    });
+    sim.notify(1, 0, Some(c), b"old-run")?;
+    sim.run_for(1_000)?;
+    sim.restart(1)?;
+    sim.run_for(5_000)?;
+    sim.restart(0)?;
+    sim.run_for(5_000)?;
+    sim.open_channel(0, 1, c)?;
+    sim.open_channel(1, 0, c)?;
+    sim.notify(1, 0, Some(c), b"live-1")?;
+    sim.run_for(1_000)?;
+    let before = sim.now();
+    sim.run_for(25_000)?;
+    sim.notify(1, 0, Some(c), b"live-2")?;
+    sim.run_for(1_000)?;
+    let peer = sim.id(1).ok_or("no node 1")?;
+    let notified: Vec<&[u8]> = sim
+        .events(0)
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Notification { payload, .. } => Some(payload.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notified, vec![b"live-1".as_slice(), b"live-2"]);
+    assert_eq!(sim.counters(0).messages_old_run, 1, "the delayed copy");
+    assert_eq!(count(&sim, 0, before, &Event::Restarted(peer)), 0);
+    Ok(())
+}
+
+/// A notification's number and when it left.
+type Sent = (u32, Time);
+
+/// Node 0's channel follows node 2's first run. Returns the notifications node 2
+/// sent to node 0 on it after node 2 restarted while the flood of its new LSA
+/// toward node 0 was lost, with when each left, and when node 0 reported the
+/// restart.
+fn restarted_behind_a_lost_lsa(seed: u64) -> TestResult<(Sim, Vec<Sent>, Time)> {
+    let mut sim = Sim::new(seed, 3, Config::default())?;
+    let near = sim.connect(0, 1);
+    sim.connect(1, 2);
+    sim.run_for(10_000)?;
+    let c = ChannelId::from_bytes([3; 16]);
+    sim.open_channel(0, 2, c)?;
+    sim.open_channel(2, 0, c)?;
+    sim.notify(2, 0, Some(c), &u32::MAX.to_be_bytes())?;
+    sim.run_for(1_000)?;
+    sim.silence(near);
+    sim.restart(2)?;
+    sim.run_for(500)?;
+    sim.unsilence(near);
+    sim.open_channel(2, 0, c)?;
+    let mut sent = Vec::new();
+    for k in 0u32..2_500 {
+        match sim.notify(2, 0, Some(c), &k.to_be_bytes()) {
+            Ok(()) => sent.push((k, sim.now())),
+            Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+            Err(e) => return Err(e),
+        }
+        sim.run_for(20)?;
+    }
+    sim.run_for(1_000)?;
+    let peer = sim.id(2).ok_or("no node 2")?;
+    let restarted = sim
+        .events(0)
+        .iter()
+        .find(|(_, e)| *e == Event::Restarted(peer))
+        .map(|(at, _)| *at)
+        .ok_or("the restart was never reported")?;
+    Ok((sim, sent, restarted))
+}
+
+#[test]
+fn a_restarted_node_is_heard_on_its_channels_once_its_lsa_has_crossed() -> TestResult {
+    let c = ChannelId::from_bytes([3; 16]);
+    for seed in 0..20 {
+        let (sim, sent, restarted) = restarted_behind_a_lost_lsa(seed)?;
+        let peer = sim.id(2).ok_or("no node 2")?;
+        let got = received_on(&sim, 0, c);
+        assert_eq!(got.first(), Some(&u32::MAX), "seed {seed}: the old run's");
+        let heard = got.get(1..).unwrap_or_default();
+        let dropped = sent.len() - heard.len();
+        let sent_after = sent.iter().filter(|(_, at)| *at >= restarted).count();
+        assert!(dropped > 0, "seed {seed}: no window before the LSA");
+        assert!(heard.len() >= sent_after, "seed {seed}");
+        assert_eq!(
+            sim.counters(0).messages_old_run,
+            u64::try_from(dropped)?,
+            "seed {seed}"
+        );
+        let suffix: Vec<u32> = sent.iter().skip(dropped).map(|(k, _)| *k).collect();
+        assert_eq!(heard, suffix.as_slice(), "seed {seed}");
+        let first_heard = sent.get(dropped).map(|(_, at)| *at);
+        assert!(
+            first_heard.is_some_and(|at| at.plus_millis(100) >= restarted),
+            "seed {seed}: heard a notification sent long before the LSA crossed"
+        );
+        let notices: Vec<&Event> = sim
+            .events(0)
+            .iter()
+            .filter(|(at, _)| *at >= restarted)
+            .map(|(_, e)| e)
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::Restarted(_)
+                        | Event::ChannelPeerRestarted { .. }
+                        | Event::Notification { .. }
+                )
+            })
+            .take(3)
+            .collect();
+        assert_eq!(
+            notices.get(..2),
+            Some(
+                [
+                    &Event::Restarted(peer),
+                    &Event::ChannelPeerRestarted { peer, channel: c }
+                ]
+                .as_slice()
+            ),
+            "seed {seed}"
+        );
+    }
+    Ok(())
+}
+
+/// Nodes 0 and 1 hold node 2's LSA when node 2 is cut off and restarts; node 3
+/// meets only the restarted node 2, then the two sides join over 3-0. Node 3 is
+/// handed node 2's LSA of the run before, with a higher seq (docs/adr/0006), and
+/// node 2 jumps above it (docs/adr/0021, Consequences).
+#[test]
+fn after_a_partition_merges_every_node_follows_the_live_run() -> TestResult {
+    let mut sim = Sim::new(5, 4, Config::default())?;
+    sim.connect(0, 1);
+    let cut = sim.connect(1, 2);
+    sim.run_for(100_000)?;
+    sim.disconnect(cut);
+    sim.run_for(2_000)?;
+    sim.restart(2)?;
+    sim.connect(2, 3);
+    sim.run_for(10_000)?;
+    let peer = sim.id(2).ok_or("no node 2")?;
+    let live = sim.run(2).ok_or("no node 2")?.as_raw();
+    let held = |sim: &Sim, i: usize| -> Option<(u64, u64)> {
+        sim.node(i)?
+            .lsdb()
+            .find(|b| b.origin == peer)
+            .map(|b| (b.seq, b.run))
+    };
+    let (old_seq, old_run) = held(&sim, 0).ok_or("node 0 lost the LSA")?;
+    let (new_seq, new_run) = held(&sim, 3).ok_or("node 3 has no LSA")?;
+    assert!(old_seq > new_seq && old_run != live && new_run == live);
+
+    let c = ChannelId::from_bytes([4; 16]);
+    for i in [0, 1, 3] {
+        sim.open_channel(i, 2, c)?;
+        sim.open_channel(2, i, c)?;
+    }
+    let heal = sim.now();
+    sim.connect(3, 0);
+    sim.run_for(20_000)?;
+    assert_eq!(count(&sim, 3, heal, &Event::Restarted(peer)), 2);
+    for i in [0, 1] {
+        assert_eq!(count(&sim, i, heal, &Event::Restarted(peer)), 1, "node {i}");
+    }
+    for i in [0, 1, 3] {
+        assert_eq!(held(&sim, i).map(|(_, run)| run), Some(live), "node {i}");
+        sim.notify(2, i, Some(c), &u32::from(u8::try_from(i)?).to_be_bytes())?;
+    }
+    sim.run_for(1_000)?;
+    for i in [0, 1, 3] {
+        assert_eq!(
+            received_on(&sim, i, c),
+            vec![u32::from(u8::try_from(i)?)],
+            "node {i}"
+        );
+    }
+    Ok(())
+}
+
 /// Node 0 reaches node 2 over node 1 or, longer, over nodes 3 and 4. Returns the
 /// sim and the link 0-1.
 fn two_paths(seed: u64) -> TestResult<(Sim, LinkId)> {

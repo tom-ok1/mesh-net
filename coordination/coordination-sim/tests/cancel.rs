@@ -1,5 +1,6 @@
-//! Cancel scenarios of docs/adr/0014 and docs/adr/0021 (A4, O5, O6), on a line, a
-//! ring and a 100-node mesh over 20 seeds. Every reader subscribes to every entity,
+//! Cancel scenarios of docs/adr/0014 and docs/adr/0021 (A4, O4, O5, O6), on a line,
+//! a ring and a 100-node mesh over 20 seeds, among them a Cancel that reaches an
+//! owner holding no record of the assignee (docs/adr/0019, T3). Every reader subscribes to every entity,
 //! and every node reads its own clock, offset by up to four hours. A task's messages
 //! are faulted below the mesh nodes, so the mesh's own retries run. A failure names
 //! the seed and the topology.
@@ -117,10 +118,14 @@ impl Net {
     }
 
     fn publish(&mut self) -> R {
+        self.publish_for(LONG_MS)
+    }
+
+    fn publish_for(&mut self, lifetime_ms: u64) -> R {
         let entity = NewEntity {
             id: eid("c")?,
             kind: EntityKind::from_raw(1),
-            lifetime: Duration::from_millis(LONG_MS),
+            lifetime: Duration::from_millis(lifetime_ms),
             accepts: vec![KIND],
             live: true,
             body: b"body".to_vec(),
@@ -492,4 +497,206 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_100_nodes() -> R {
         &[Shape::Mesh100],
         after_the_owner_restarts_a_cancel_is_answered_unknown,
     )
+}
+
+/// How the owner comes to hold no record of the entity it publishes.
+#[derive(Debug, Clone, Copy)]
+enum Forgets {
+    Restart,
+    Expiry,
+}
+
+const HELD_BACK: u8 = 0;
+const FIRST_ONLY: u8 = 1;
+const AFTER_FIRST: u8 = 2;
+const ALL: u8 = 3;
+
+/// The author's Create and Cancel both wait while every request to the owner is
+/// dropped; the owner loses its record of the entity; the first copy to reach it
+/// after the Cancel was made is let through alone, then everything is once the owner
+/// publishes the entity again.
+fn a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the_task(
+    seed: u64,
+    shape: Shape,
+    forgets: Forgets,
+) -> R {
+    let mut net = Net::new(seed, shape)?;
+    let mut agent = Agent::default();
+    let owner = net.owner;
+    if let Forgets::Expiry = forgets {
+        net.publish_for(2_000)?;
+        net.run(200)?;
+    }
+    let phase = Rc::new(Cell::new(HELD_BACK));
+    let p = phase.clone();
+    net.sim.set_data_fault(move |a| {
+        if a.to != owner || a.class != DataClass::Request {
+            return DataFault::Deliver;
+        }
+        match p.get() {
+            FIRST_ONLY => {
+                p.set(AFTER_FIRST);
+                DataFault::Deliver
+            }
+            ALL => DataFault::Deliver,
+            _ => DataFault::Drop,
+        }
+    });
+    let id = net.create(30_000)?;
+    net.run(1_000)?;
+    match forgets {
+        Forgets::Restart => {
+            let r = net.sim.restart(owner, 0);
+            net.at(r)?;
+            net.run(2_000)?;
+        }
+        Forgets::Expiry => net.run(3_000)?,
+    }
+    net.check(
+        net.sim.entity(owner, &eid("c")?).is_none(),
+        "the owner still holds a record of the entity",
+    )?;
+    phase.set(FIRST_ONLY);
+    net.cancel(id)?;
+    net.run(500)?;
+    net.check(phase.get() == AFTER_FIRST, "no request reached the owner")?;
+    let first = net
+        .sim
+        .sent(owner)
+        .iter()
+        .find(|s| {
+            s.kind == SentKind::Response && s.message.as_ref().and_then(Message::task) == Some(id)
+        })
+        .and_then(|s| s.message.clone());
+    net.check(
+        matches!(&first, Some(Message::Status(s)) if s.state == TaskState::Done(Outcome::Cancelled)),
+        &format!("the owner's first answer for the task was {first:?}, not a Status cancelled"),
+    )?;
+    net.check(
+        net.sim
+            .engine(owner)
+            .is_some_and(|e| e.counters().cancels_dropped == 0),
+        "the owner dropped the Cancel",
+    )?;
+    if let Forgets::Restart = forgets {
+        net.subscribe_all(owner)?;
+    }
+    net.publish()?;
+    phase.set(ALL);
+    net.run_with_agent(20_000, &mut agent)?;
+    net.check(
+        responses_of(&net.sim, owner, id, |m| matches!(m, Message::Status(_))) >= 2,
+        "no copy of the Create reached the owner after the Cancel",
+    )?;
+    net.check(net.offered(id) == 0, "the cancelled task was offered")?;
+    net.check(
+        net.state(owner, id) == Some(TaskState::Done(Outcome::Cancelled)),
+        &format!("owner holds {:?}", net.state(owner, id)),
+    )?;
+    net.check(
+        net.state(net.author, id) == Some(TaskState::Done(Outcome::Cancelled)),
+        &format!("author holds {:?}", net.state(net.author, id)),
+    )
+}
+
+fn a_cancel_that_reaches_a_restarted_owner_first_stops_the_task(seed: u64, shape: Shape) -> R {
+    a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the_task(
+        seed,
+        shape,
+        Forgets::Restart,
+    )
+}
+
+fn a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task(
+    seed: u64,
+    shape: Shape,
+) -> R {
+    a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the_task(
+        seed,
+        shape,
+        Forgets::Expiry,
+    )
+}
+
+#[test]
+fn a_cancel_that_reaches_a_restarted_owner_first_stops_the_task_on_line_and_ring() -> R {
+    every(
+        &[Shape::Line, Shape::Ring],
+        a_cancel_that_reaches_a_restarted_owner_first_stops_the_task,
+    )
+}
+
+#[test]
+fn a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task_on_line_and_ring() -> R
+{
+    every(
+        &[Shape::Line, Shape::Ring],
+        a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task,
+    )
+}
+
+#[test]
+fn a_cancel_that_reaches_the_owner_after_its_record_expired_stops_the_task_on_two_nodes() -> R {
+    let mut sim = CoordinationSim::new(5, 2, Config::default()).map_err(|e| e.to_string())?;
+    sim.mesh_mut().connect(0, 1);
+    sim.subscribe(0, "c**".parse().map_err(|e| format!("{e:?}"))?)
+        .map_err(|e| format!("{e:?}"))?;
+    sim.run_for(10_000).map_err(|e| e.to_string())?;
+    let entity = |lifetime_ms| -> R<NewEntity> {
+        Ok(NewEntity {
+            id: eid("c")?,
+            kind: EntityKind::from_raw(1),
+            lifetime: Duration::from_millis(lifetime_ms),
+            accepts: vec![KIND],
+            live: true,
+            body: b"on".to_vec(),
+        })
+    };
+    sim.publish_entity(1, entity(2_500)?)
+        .map_err(|e| format!("{e:?}"))?;
+    sim.run_for(1_000).map_err(|e| e.to_string())?;
+    let seen = Rc::new(Cell::new(0u32));
+    let count = seen.clone();
+    sim.set_data_fault(move |a| {
+        if a.to == 1 && a.class == DataClass::Request {
+            count.set(count.get() + 1);
+            if count.get() <= 2 {
+                return DataFault::Drop;
+            }
+        }
+        DataFault::Deliver
+    });
+    let task = sim
+        .create_task(
+            0,
+            NewTask {
+                assignee: eid("c")?,
+                kind: KIND,
+                lifetime: Duration::from_secs(30),
+                spec: b"start".to_vec(),
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    sim.run_for(1_600).map_err(|e| e.to_string())?;
+    sim.cancel_task(0, task.id).map_err(|e| format!("{e:?}"))?;
+    sim.run_for(200).map_err(|e| e.to_string())?;
+    if sim.task(1, &task.id).map(|t| t.state) != Some(TaskState::Done(Outcome::Cancelled)) {
+        return Err(format!(
+            "the Cancel that reached the owner first did not store the task cancelled: {:?}",
+            sim.task(1, &task.id)
+        ));
+    }
+    if sim.engine(1).map(|e| e.counters().cancels_dropped) != Some(0) {
+        return Err("the owner dropped the Cancel".to_owned());
+    }
+    sim.publish_entity(1, entity(600_000)?)
+        .map_err(|e| format!("{e:?}"))?;
+    sim.run_for(10_000).map_err(|e| e.to_string())?;
+    if sim.offered(1).iter().any(|t| t.id == task.id) {
+        return Err("the task whose Cancel reached the owner first was offered".to_owned());
+    }
+    if seen.get() < 3 {
+        return Err("no copy of the Create reached the owner after the Cancel".to_owned());
+    }
+    Ok(())
 }

@@ -1243,7 +1243,7 @@ impl Engine {
         if !cancel.before_status {
             return Message::Unknown(task);
         }
-        if cancel.owner != self.me || !self.publishes(now, &cancel.assignee) {
+        if cancel.owner != self.me {
             self.counters.cancels_dropped += 1;
             return Message::Unknown(task);
         }
@@ -1284,8 +1284,11 @@ impl Engine {
     ) -> TaskView {
         let accepts = self
             .entity(now, &create.assignee)
-            .is_some_and(|r| r.entity.accepts.contains(&create.kind));
-        let state = if !accepts {
+            .filter(|r| r.owner == self.me)
+            .map(|r| r.entity.accepts.contains(&create.kind));
+        let state = if cancelled && accepts.is_none() {
+            TaskState::Done(Outcome::Cancelled)
+        } else if accepts != Some(true) {
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted))
         } else if remaining_ms == 0 {
             TaskState::Done(Outcome::Failed(Cause::Expired))

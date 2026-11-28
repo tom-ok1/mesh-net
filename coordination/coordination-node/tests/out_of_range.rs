@@ -493,11 +493,9 @@ async fn a_lost_task_can_be_cancelled() -> TestResult {
             }
         };
         view.ok_or("the lost task never ended cancelled at the author")?;
-        assert_eq!(
-            offered(&mut agent, Duration::from_secs(10)).await,
-            None,
-            "the task was offered again"
-        );
+        while offered(&mut agent, Duration::from_secs(10)).await.is_some() {
+            offers += 1;
+        }
         assert!(offers <= 1, "the task was offered {offers} times");
         assert_eq!(
             told, started,

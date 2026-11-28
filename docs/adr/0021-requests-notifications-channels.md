@@ -86,18 +86,20 @@ A run is a random `u64` the composition draws once per process start
 to `Node::new`. messaging-proto reads no randomness. messaging-sim draws runs from
 its seeded generator, a new one at every restart.
 
-Each node keeps, per trusted node, the run it knows and the last 4 runs before it.
-It learns a run from an LSA it stores and from the stamp of a message.
+Each node keeps, per trusted node, one run: the run of the LSA of that node it
+stored last. Only an LSA teaches a run. It is signed, and its seq orders it; a run
+is a random number and orders nothing, so a run met in the stamp of a message
+cannot be told to be newer or older than the one known.
 
-- A run it did not know, when it knew another: the node restarted. `Restarted` is
-  emitted once (N15).
-- The first run it learns of a node: nothing is emitted.
-- One of the earlier runs: nothing is emitted. It is a stale copy, as ADR 0006
-  allows after a partition merges.
+- The first LSA stored of a node: its run is kept and nothing is emitted.
+- An LSA stored with another run than the one kept: the node restarted. The run is
+  kept and `Restarted` is emitted (N15).
+- A stamp teaches nothing. A stamp whose run is not the run kept for its sender, or
+  from a sender no LSA was ever stored of, is old (M12).
 
 This fits ADR 0006: a restarted node's LSA starts at seq 1 and is rejected, the node
 learns its old seq from a neighbour, jumps above it and originates again, and that
-LSA carries the new run. The table of runs outlives the expiry of an LSA.
+LSA carries the new run. The run kept outlives the expiry of the LSA.
 
 ### The node (messaging-proto)
 
@@ -117,7 +119,6 @@ that names no channel, until coordination has moved off it.
 | `RETRY_BURST`, `RETRY_PACE_MS` | 64 copies per input; the rest 100 ms later |
 | `MAX_PENDING_REQUESTS`, `MAX_PENDING_BYTES` | 1 024; 4 MiB of payloads held |
 | `MAX_OPEN_CHANNELS` | 4 096 |
-| `RETIRED_RUNS` | 4 per trusted node |
 
 At the call:
 
@@ -148,14 +149,14 @@ At the call:
 On a Data frame addressed to this node:
 
 - M10. A claimed sender outside the trust list is dropped and counted.
-- M11. A stamp teaches the sender's run, by the rules of Runs.
-- M12. With a stamp, on an open channel, in this order. One of the sender's earlier
-  runs is old, also when the channel still follows it: a notification is dropped
-  and counted, a response ends its request with no payload, a request is handed
-  over. The run the channel follows, or its first, is taken. Any other run means
-  the peer restarted: `ChannelPeerRestarted` is emitted, the channel follows the
-  new run and forgets what it handed over (N18). Within one frame the order is
-  `Restarted`, `ChannelPeerRestarted`, then the message.
+- M11. A stamp teaches nothing about its sender's run. Only an LSA does (Runs).
+- M12. With a stamp, whether the channel is open or not: a run that is not the run
+  kept for the sender is old. A notification is dropped and counted, a response
+  ends its request with no payload, a request is handed over. With the run kept
+  for the sender, on an open channel: if the channel followed another run,
+  `ChannelPeerRestarted` is emitted, and the channel follows this run and forgets
+  what it handed over (N18); if it followed none it follows this one. `Restarted`
+  came with the LSA, so it comes first.
 - M13. A notification or a response whose number is at or below the highest handed
   over on the channel is dropped and counted; the response still ends its request,
   with no payload (N16). A request is always handed over, and its number counts as
@@ -279,13 +280,16 @@ The owner. "Unknown" is the response `Unknown { task }`.
   DONE, failed, kind not accepted; else DONE, failed, expired, if `remaining` is
   zero; else PENDING. The channel is opened first. It is answered with the Status.
 - O4. A Cancel is answered unknown and counted unless its claimed sender is its
-  author and its channel is its task.
+  author and not this node, its owner is this node, and its channel is its task.
+  It does not need a record of the assignee: an owner that restarted, or whose
+  record expired, still has to stop the task (T3).
 - O5. A Cancel for a task held follows the table of ADR 0014 and is answered with
   the Status: PENDING ends DONE, cancelled; RUNNING is marked once and its agent
   told once; DONE is unchanged.
 - O6. A Cancel for a task not held: with bit 0 set, the task is stored DONE,
   cancelled, never handed over, kept for `remaining_ms`, and a later Create finds it
-  held (T3). With bit 0 clear it is answered unknown: the owner forgot the task.
+  held (T3), whether or not this node holds a record of the assignee. With bit 0
+  clear it is answered unknown: the owner forgot the task.
 - O7. A change while RUNNING sends one notification; an update that changes nothing
   sends nothing. A move to DONE, the engine's own included, sends one request with
   the deadline `TASK_DONE_DEADLINE_MS`.
@@ -360,6 +364,11 @@ A task whose author is its owner opens no channel and sends nothing, as today.
   messaging layer would keep an answer for as long as a request can be retried, and
   the answer would be of the time of the first copy. The application answers each
   copy with what is true now (ADR 0019, N12).
+- **Learning a run from a stamp.** The first version did, and kept the last four
+  runs of a node to tell an old one. A message delayed past a restart of the
+  receiver, or past four restarts of the sender, then made the sender's live run
+  the old one until it restarted again, and reported a restart that had not
+  happened. Nothing orders two runs but the seq of the LSAs that carry them.
 - **One counter per channel.** A channel closed and opened again would start at 1
   and its peer would drop everything as older.
 - **New frame kinds for a request and a response.** A relay would have to know
@@ -409,8 +418,9 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
   at the deadline, are paced), N12 (every copy is handed over), N6 (the 1025th
   request, the byte limit, the 4097th channel), N16 (older notification dropped, an
   older response ends its request, a request raises the mark), N17, N18 (a new run
-  resets the channel and is reported first; an earlier run is dropped), N15 (an LSA
-  with a new run reports once; the first and an earlier run report nothing; a
+  resets the channel and is reported first; a stamp of any other run than the LSA's
+  is old; a message delayed past a restart of either end does not make the live
+  run old), N15 (an LSA with a new run reports once; the first reports nothing; a
   restart after the LSA expired is reported), N14, N5.
 - messaging-sim: a request across a partition is answered after it heals; one lost
   on a dying link is answered over another route; a lost response is made up by a
@@ -446,9 +456,20 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
   format both move to 3.
 - messaging-node's and coordination-node's interfaces change for drone-mesh: `next`
   returns events, `Error::NoRoute`, `Creation` and `commit` are gone.
-- A trusted relay that forges a sender can report a restart that did not happen and
-  have a node's notifications dropped as of an earlier run. Forging by a trusted
-  node is outside the fault model (ADR 0019); a stamp is not signed.
+- A restarted node is heard on its channels only once its new LSA has arrived:
+  until then its stamps are old. If the flood of that LSA is lost, that is until
+  the next refresh, up to `lsa_refresh_ms` (30 s). Its requests are handed over all the same, and a
+  response of its ends the request with no payload, so the author of a task can
+  see its Create answered with nothing and the restart reported right after.
+- When a partition merges, a copy of a node's LSA of an earlier run can carry a
+  higher seq than the one a node holds (ADR 0006). That node reports `Restarted`,
+  drops the live run's stamps as old, and reports `Restarted` again when the
+  origin has jumped above the copy and its LSA arrives. A task of that owner is
+  reported lost and then again by its next Status.
+- A run is learned from a signed LSA only, so a forged sender cannot report a
+  restart. A stamp is not signed: a trusted relay that forges one with the run
+  kept and a high number has later notifications of that channel dropped as older.
+  Forging by a trusted node is outside the fault model (ADR 0019).
 - `Reachable` usually comes before `Restarted` for a node that came back: its route
   exists through its old LSA before the new one arrives. A task can therefore be
   reported lost after a Status of the new run and is then reported again by the

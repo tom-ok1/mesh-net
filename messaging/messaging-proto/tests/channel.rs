@@ -301,15 +301,19 @@ fn a_response_carries_a_stamp_only_on_an_open_channel() -> TestResult {
 }
 
 #[test]
-fn a_message_of_a_new_run_resets_the_channel_and_reports_the_peer_restart_first() -> TestResult {
+fn an_lsa_of_a_new_run_reports_restarted_and_the_next_message_of_that_run_resets_the_channel()
+-> TestResult {
     let (mut h, c) = with_channel()?;
     let old = note(&h, stamp(c, PEER_RUN, 10), b"old");
-    h.deliver(1, old);
+    assert_eq!(events(&h.deliver(1, old)), vec![notified(c, &h, b"old")]);
+    assert_eq!(
+        events(&h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000)),
+        vec![Event::Restarted(h.id(1))]
+    );
     let new = note(&h, stamp(c, NEW_RUN, 1), b"new");
     assert_eq!(
         events(&h.deliver(1, new)),
         vec![
-            Event::Restarted(h.id(1)),
             Event::ChannelPeerRestarted {
                 peer: h.id(1),
                 channel: c,
@@ -325,6 +329,7 @@ fn new_run_numbers_from_one_are_handed_over() -> TestResult {
     let (mut h, c) = with_channel()?;
     let old = note(&h, stamp(c, PEER_RUN, 10), b"old");
     h.deliver(1, old);
+    h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000);
     for n in 1..=3 {
         let frame = note(&h, stamp(c, NEW_RUN, n), b"n");
         assert!(events(&h.deliver(1, frame)).contains(&notified(c, &h, b"n")));
@@ -335,12 +340,13 @@ fn new_run_numbers_from_one_are_handed_over() -> TestResult {
 }
 
 #[test]
-fn a_message_of_a_retired_run_is_dropped() -> TestResult {
+fn a_message_of_a_run_before_the_lsa_s_is_old() -> TestResult {
     let (mut h, c) = with_channel()?;
     let id = h
         .node
         .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
     h.drain();
+    h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000);
     let new = note(&h, stamp(c, NEW_RUN, 1), b"new");
     h.deliver(1, new);
 
@@ -437,20 +443,142 @@ fn a_response_of_a_run_an_lsa_retired_ends_its_request_with_no_payload_on_a_chan
 }
 
 #[test]
-fn the_first_run_learned_from_a_stamp_reports_nothing_and_a_later_one_restarted_once() -> TestResult
-{
+fn a_stamp_teaches_no_run() -> TestResult {
+    let (mut h, c) = with_channel()?;
+    let unknown = note(&h, stamp(c, NEW_RUN, 1), b"unknown");
+    assert!(events(&h.deliver(1, unknown)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 1);
+    let unopened = note(&h, stamp(channel(4), NEW_RUN, 1), b"unopened");
+    assert!(events(&h.deliver(1, unopened)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 2);
+    assert!(
+        events(&h.lsa(1, 1, &[0], PEER_RUN, 4_000_000_000)).is_empty(),
+        "the run kept moved"
+    );
+    let kept = note(&h, stamp(c, PEER_RUN, 1), b"kept");
+    assert_eq!(events(&h.deliver(1, kept)), vec![notified(c, &h, b"kept")]);
+    Ok(())
+}
+
+#[test]
+fn a_stamped_message_from_a_node_no_lsa_was_stored_of_is_old() -> TestResult {
     let mut h = Harness::new(2)?;
     h.adjacent(1, 1);
-    let c = channel(4);
+    let c = channel(1);
+    h.node.open_channel(h.id(1), c)?;
+    let id = h
+        .node
+        .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
+    h.drain();
+
     let first = note(&h, stamp(c, PEER_RUN, 1), b"first");
     assert!(events(&h.deliver(1, first)).is_empty());
-    let again = note(&h, stamp(c, PEER_RUN, 2), b"again");
-    assert!(events(&h.deliver(1, again)).is_empty());
-    let new = note(&h, stamp(c, NEW_RUN, 1), b"new");
-    assert_eq!(events(&h.deliver(1, new)), vec![Event::Restarted(h.id(1))]);
-    let more = note(&h, stamp(c, NEW_RUN, 2), b"more");
-    assert!(events(&h.deliver(1, more)).is_empty());
-    assert_eq!(h.node.counters().notifications_unopened, 4);
+    let unopened = note(&h, stamp(channel(4), PEER_RUN, 1), b"unopened");
+    assert!(events(&h.deliver(1, unopened)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 2);
+    assert_eq!(h.node.counters().notifications_unopened, 0);
+
+    let asked = request_frame(&h, 5, stamp(c, PEER_RUN, 2), b"asked");
+    assert_eq!(
+        events(&h.deliver(1, asked)),
+        vec![Event::Request {
+            claimed: h.id(1),
+            channel: Some(c),
+            token: ResponseToken::new(h.id(1), RequestId::from_raw(5), Some(c)),
+            remaining: Duration::from_secs(1),
+            payload: b"asked".to_vec(),
+        }]
+    );
+
+    let reply = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 3), b"r");
+    assert_eq!(
+        events(&h.deliver(1, reply)),
+        vec![Event::Answered {
+            request: id,
+            payload: None,
+        }]
+    );
+    assert_eq!(h.node.counters().messages_old_run, 3);
+    assert_eq!(h.node.pending_requests(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_response_of_the_current_run_on_a_channel_that_followed_none_is_handed_over() -> TestResult {
+    let (mut h, c) = with_channel()?;
+    let id = h
+        .node
+        .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
+    h.drain();
+    let reply = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 1), b"ok");
+    assert_eq!(
+        events(&h.deliver(1, reply)),
+        vec![Event::Answered {
+            request: id,
+            payload: Some(b"ok".to_vec()),
+        }]
+    );
+    let again = note(&h, stamp(c, PEER_RUN, 1), b"again");
+    assert!(
+        events(&h.deliver(1, again)).is_empty(),
+        "the channel did not follow the run"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_frame_delayed_past_a_restart_of_the_receiver_does_not_make_the_live_run_old() -> TestResult {
+    let live = 900;
+    let mut h = Harness::new(3)?;
+    h.adjacent(1, 1);
+    h.lsa(1, 1, &[0], live, 4_000_000_000);
+    let c = channel(1);
+    h.node.open_channel(h.id(1), c)?;
+    let first = note(&h, stamp(c, live, 3), b"live-1");
+    assert_eq!(
+        events(&h.deliver(1, first)),
+        vec![notified(c, &h, b"live-1")]
+    );
+
+    let stale = note(&h, stamp(c, live - 1, 40), b"stale");
+    assert!(events(&h.deliver(1, stale)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 1);
+    assert!(events(&h.lsa(1, 1, &[0], live, 4_000_000_000)).is_empty());
+
+    let second = note(&h, stamp(c, live, 4), b"live-2");
+    assert_eq!(
+        events(&h.deliver(1, second)),
+        vec![notified(c, &h, b"live-2")]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_frame_delayed_past_five_restarts_of_the_sender_is_old() -> TestResult {
+    let (mut h, c) = with_channel()?;
+    let stale = note(&h, stamp(c, PEER_RUN, 1), b"stale");
+    let runs = [601, 602, 603, 604, 605];
+    for run in runs {
+        assert_eq!(
+            events(&h.lsa(1, 1, &[0], run, 4_000_000_000)),
+            vec![Event::Restarted(h.id(1))]
+        );
+    }
+    let live = 605;
+    let first = note(&h, stamp(c, live, 10), b"live-1");
+    assert_eq!(
+        events(&h.deliver(1, first)),
+        vec![notified(c, &h, b"live-1")]
+    );
+
+    assert!(events(&h.deliver(1, stale)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 1);
+
+    let second = note(&h, stamp(c, live, 11), b"live-2");
+    assert_eq!(
+        events(&h.deliver(1, second)),
+        vec![notified(c, &h, b"live-2")]
+    );
     Ok(())
 }
 
@@ -502,13 +630,45 @@ fn an_lsa_with_a_new_run_reports_restarted_once() -> TestResult {
     Ok(())
 }
 
+/// After a partition merges, a copy of node 1's LSA of its run before, with a
+/// higher seq, reaches a node that knew only the live run; node 1 then jumps above
+/// it and originates again (docs/adr/0006, docs/adr/0021, Consequences).
 #[test]
-fn an_old_run_copy_with_a_higher_seq_reports_nothing() -> TestResult {
-    let mut h = Harness::new(2)?;
-    h.connect(1, 1);
-    h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000);
-    assert!(events(&h.lsa(1, 1, &[0], PEER_RUN, 4_000_000_000)).is_empty());
-    assert!(events(&h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000)).is_empty());
+fn an_old_run_copy_with_a_higher_seq_reports_restarted_until_the_live_run_jumps_above_it()
+-> TestResult {
+    let mut h = Harness::new(3)?;
+    let live = 900;
+    let previous = 899;
+    h.adjacent(1, 1);
+    assert!(
+        !events(&h.lsa_with_seq(1, 1, 10, &[0], live, 4_000_000_000))
+            .contains(&Event::Restarted(h.id(1)))
+    );
+    let c = channel(1);
+    h.node.open_channel(h.id(1), c)?;
+    let first = note(&h, stamp(c, live, 1), b"live-1");
+    assert_eq!(
+        events(&h.deliver(1, first)),
+        vec![notified(c, &h, b"live-1")]
+    );
+
+    assert_eq!(
+        events(&h.lsa_with_seq(1, 1, 11, &[0], previous, 4_000_000_000)),
+        vec![Event::Restarted(h.id(1))]
+    );
+    let between = note(&h, stamp(c, live, 2), b"between");
+    assert!(events(&h.deliver(1, between)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 1);
+
+    assert_eq!(
+        events(&h.lsa_with_seq(1, 1, 12, &[0], live, 4_000_000_000)),
+        vec![Event::Restarted(h.id(1))]
+    );
+    let after = note(&h, stamp(c, live, 3), b"live-3");
+    assert_eq!(
+        events(&h.deliver(1, after)),
+        vec![notified(c, &h, b"live-3")]
+    );
     Ok(())
 }
 

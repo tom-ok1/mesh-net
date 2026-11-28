@@ -1,11 +1,10 @@
-use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use messaging_wire::{ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, ResponseToken};
 
 use super::{Node, Output};
-use crate::message::{MAX_OPEN_CHANNELS, MessageError, RETIRED_RUNS};
+use crate::message::{MAX_OPEN_CHANNELS, MessageError};
 
 /// What this node knows of one channel it opened: the run of the peer it follows
 /// and the highest number handed over on it (docs/adr/0021, M12, M13).
@@ -15,37 +14,8 @@ pub(super) struct Channel {
     highest: u64,
 }
 
-/// The run this node knows of one trusted node, and the runs before it (Runs).
-#[derive(Debug, Clone, Default)]
-pub(super) struct RunBook {
-    current: Option<u64>,
-    retired: VecDeque<u64>,
-}
-
-impl RunBook {
-    /// Learns `run`; true when it is a run not known before while another was.
-    fn learn(&mut self, run: u64) -> bool {
-        let Some(current) = self.current else {
-            self.current = Some(run);
-            return false;
-        };
-        if current == run || self.retired.contains(&run) {
-            return false;
-        }
-        self.retired.push_back(current);
-        while self.retired.len() > RETIRED_RUNS {
-            self.retired.pop_front();
-        }
-        self.current = Some(run);
-        true
-    }
-
-    fn is_retired(&self, run: u64) -> bool {
-        self.retired.contains(&run)
-    }
-}
-
-/// Where a stamped message stands on its channel once its run is learned.
+/// Where a stamped message stands against the run kept for its sender and its
+/// channel.
 enum Order {
     Unstamped,
     Unopened(ChannelId),
@@ -179,15 +149,25 @@ impl Node {
         }
     }
 
-    /// Learns `run` of `node` from a stored LSA or a stamp and reports a restart
-    /// (Runs, M11).
+    /// Keeps `run` as the run of `node`, taught by an LSA of it just stored, and
+    /// reports a restart when another run was kept (Runs, M11). An LSA of this
+    /// node's own origin teaches nothing.
     pub(super) fn learn_run(&mut self, node: NodeId, run: u64) {
         if node == self.node_id() {
             return;
         }
-        if self.runs.entry(node).or_default().learn(run) {
-            self.outputs
-                .push_back(Output::Event(Event::Restarted(node)));
+        if self.runs.insert(node, run).is_some_and(|kept| kept != run) {
+            self.emit(Event::Restarted(node));
+        }
+    }
+
+    /// The run kept for `node`: its own for this node, else the run of the last
+    /// LSA of it stored (Runs).
+    fn kept_run(&self, node: NodeId) -> Option<u64> {
+        if node == self.node_id() {
+            Some(self.run.as_raw())
+        } else {
+            self.runs.get(&node).copied()
         }
     }
 
@@ -264,24 +244,20 @@ impl Node {
         });
     }
 
-    /// Learns the run of a stamp, follows a restart of the channel's peer, and says
-    /// where the message stands (M11, M12, M13). Emits `Restarted` then
-    /// `ChannelPeerRestarted` when they apply, before the message.
+    /// Says where a stamped message stands: old unless its run is the run kept for
+    /// its sender, and on an open channel follows that run (M11, M12, M13, M14).
+    /// Emits `ChannelPeerRestarted` when the channel followed another run, before
+    /// the message.
     fn order(&mut self, src: NodeId, stamp: Option<ChannelStamp>) -> Order {
         let Some(stamp) = stamp else {
             return Order::Unstamped;
         };
-        self.learn_run(src, stamp.run);
-        let retired = self
-            .runs
-            .get(&src)
-            .is_some_and(|book| book.is_retired(stamp.run));
+        if self.kept_run(src) != Some(stamp.run) {
+            return Order::Old(stamp.id);
+        }
         let Some(channel) = self.channels.get_mut(&(src, stamp.id)) else {
             return Order::Unopened(stamp.id);
         };
-        if retired {
-            return Order::Old(stamp.id);
-        }
         match channel.peer_run {
             Some(run) if run == stamp.run => {}
             None => channel.peer_run = Some(stamp.run),
