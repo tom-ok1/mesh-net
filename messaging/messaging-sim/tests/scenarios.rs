@@ -3,8 +3,8 @@
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Sim, Violation};
-use messaging_wire::{Frame, NeighborList, Subscriptions};
+use messaging_sim::{Event, Sim, Violation};
+use messaging_wire::{Frame, NeighborList, NodeId, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -20,6 +20,22 @@ const FAST: Config = Config {
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;
 const SEEDS: std::ops::Range<u64> = 0..20;
+
+/// Payloads node `i` was handed as notifications that name no channel, with their
+/// claimed sender.
+fn delivered(sim: &Sim, i: usize) -> Vec<(NodeId, Vec<u8>)> {
+    sim.events(i)
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Notification {
+                claimed,
+                channel: None,
+                payload,
+            } => Some((*claimed, payload.clone())),
+            _ => None,
+        })
+        .collect()
+}
 
 fn line(seed: u64, n: usize) -> TestResult<(Sim, Vec<LinkId>)> {
     let mut sim = Sim::new(seed, n, FAST)?;
@@ -67,17 +83,17 @@ fn payload_is_relayed_across_a_line_and_only_delivered_at_the_destination() -> R
     for seed in SEEDS {
         let (mut sim, _) = at(seed, line(seed, 5))?;
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
-        at(seed, sim.send(0, 4, b"over three relays"))?;
+        at(seed, sim.notify(0, 4, None, b"over three relays"))?;
         at(seed, sim.run_for(500))?;
         let src = sim.id(0).unwrap();
         assert_eq!(
-            sim.delivered(4),
+            delivered(&sim, 4),
             &[(src, b"over three relays".to_vec())],
             "seed {seed}"
         );
         for relay in 0..4 {
             assert!(
-                sim.delivered(relay).is_empty(),
+                delivered(&sim, relay).is_empty(),
                 "seed {seed}: {relay} got a copy"
             );
         }
@@ -96,7 +112,7 @@ fn partition_drops_routes_at_once_then_heal_restores_delivery() -> Result<(), St
         at(seed, sim.run_for(200))?;
         at(seed, sim.check_routes())?;
         assert!(
-            sim.send(0, 5, b"x").is_err(),
+            sim.notify(0, 5, None, b"x").is_err(),
             "seed {seed}: route survived the cut"
         );
 
@@ -104,11 +120,11 @@ fn partition_drops_routes_at_once_then_heal_restores_delivery() -> Result<(), St
 
         sim.reconnect(bridge);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
-        at(seed, sim.send(0, 5, b"healed"))?;
-        at(seed, sim.send(5, 0, b"both ways"))?;
+        at(seed, sim.notify(0, 5, None, b"healed"))?;
+        at(seed, sim.notify(5, 0, None, b"both ways"))?;
         at(seed, sim.run_for(500))?;
-        assert_eq!(sim.delivered(5).len(), 1, "seed {seed}");
-        assert_eq!(sim.delivered(0).len(), 1, "seed {seed}");
+        assert_eq!(delivered(&sim, 5).len(), 1, "seed {seed}");
+        assert_eq!(delivered(&sim, 0).len(), 1, "seed {seed}");
     }
     Ok(())
 }
@@ -184,9 +200,9 @@ fn restarted_node_jumps_above_its_old_seq_and_mesh_reconverges() -> Result<(), S
         at(seed, sim.restart(1))?;
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         assert!(seq_of_1_seen_by_0(&sim).unwrap() > before, "seed {seed}");
-        at(seed, sim.send(0, 2, b"after restart"))?;
+        at(seed, sim.notify(0, 2, None, b"after restart"))?;
         at(seed, sim.run_for(500))?;
-        assert_eq!(sim.delivered(2).len(), 1, "seed {seed}");
+        assert_eq!(delivered(&sim, 2).len(), 1, "seed {seed}");
     }
     Ok(())
 }
@@ -277,10 +293,10 @@ fn same_seed_gives_the_same_runs_and_events() {
     let run = |seed| -> TestResult<String> {
         let (mut sim, _) = line(seed, 4)?;
         sim.run_for(SETTLE_MS)?;
-        sim.send(0, 3, b"before")?;
+        sim.notify(0, 3, None, b"before")?;
         sim.restart(2)?;
         sim.run_for(SETTLE_MS)?;
-        sim.send(3, 0, b"after")?;
+        sim.notify(3, 0, None, b"after")?;
         sim.run_for(1_000)?;
         let runs: Vec<_> = (0..4).map(|i| sim.run(i)).collect();
         let events: Vec<_> = (0..4).map(|i| sim.events(i).to_vec()).collect();
@@ -337,9 +353,9 @@ fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(),
             Some(second),
             "seed {seed}"
         );
-        at(seed, sim.send(0, 2, b"x"))?;
+        at(seed, sim.notify(0, 2, None, b"x"))?;
         at(seed, sim.run_for(200))?;
-        assert_eq!(sim.delivered(2).len(), 1, "seed {seed}");
+        assert_eq!(delivered(&sim, 2).len(), 1, "seed {seed}");
     }
     Ok(())
 }
@@ -383,9 +399,9 @@ fn ttl_equal_to_hop_count_delivers_and_one_less_drops() -> Result<(), String> {
                 sim.connect(i - 1, i);
             }
             at(seed, settled_ok(&mut sim, SETTLE_MS))?;
-            at(seed, sim.send(0, 4, b"x"))?;
+            at(seed, sim.notify(0, 4, None, b"x"))?;
             at(seed, sim.run_for(500))?;
-            assert_eq!(sim.delivered(4).len(), expected, "seed {seed} ttl {ttl}");
+            assert_eq!(delivered(&sim, 4).len(), expected, "seed {seed} ttl {ttl}");
         }
     }
     Ok(())

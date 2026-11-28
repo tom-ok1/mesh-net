@@ -275,15 +275,6 @@ pub trait Runtime: Send {
     /// This node.
     fn node_id(&self) -> NodeId;
 
-    /// Sends `payload` towards `dst` over the mesh, as a notification that names no
-    /// channel (docs/adr/0021).
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NoRoute`] if `dst` is unreachable right now, or
-    /// [`RequestError::PayloadTooLarge`].
-    fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError>;
-
     /// Sends `payload` to `dst` as a request, on `channel` if one is named, and
     /// returns its id (docs/adr/0021). The request ends exactly once, and
     /// [`Runtime::next`] says how: [`Event::Answered`], or [`Event::TimedOut`] at the
@@ -428,16 +419,6 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime for LinkRuntime<T, B> {
     fn node_id(&self) -> NodeId {
         self.node.node_id()
-    }
-
-    fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError> {
-        let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
-        let result = self
-            .node
-            .send(dst, payload)
-            .map_err(|e| RequestError::NoRoute(e.dst()));
-        self.flush();
-        result
     }
 
     fn request(

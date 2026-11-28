@@ -6,11 +6,16 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Delivery, Running, TestResult};
-use messaging_node::{Discovery, NodeConfig, Pattern, Source, Topic, node_id};
+use common::{Delivery, Running, Source, TestResult};
+use messaging_node::{Discovery, NodeConfig, Pattern, Topic, node_id};
 
 const PROBE: Duration = Duration::from_millis(200);
 const WAIT: Duration = Duration::from_secs(10);
+
+/// Whether `from` is a publish on `topic`.
+fn published_on(from: &Source, topic: &Topic) -> bool {
+    matches!(from, Source::Published { topic: on, .. } if on == topic)
+}
 
 /// The next payload delivered to node `i` that is not on `probe`.
 async fn after_probes(running: &mut Running, i: usize, probe: &Topic) -> TestResult<Delivery> {
@@ -19,7 +24,7 @@ async fn after_probes(running: &mut Running, i: usize, probe: &Topic) -> TestRes
             .delivery(i, WAIT)
             .await?
             .ok_or("nothing was delivered")?;
-        if delivery.from.topic() != Some(probe) {
+        if !published_on(&delivery.from, probe) {
             return Ok(delivery);
         }
     }
@@ -54,7 +59,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         loop {
             running.nodes[a].publish(probe.clone(), b"probe".to_vec())?;
             let got = running.delivery(b, PROBE).await?;
-            if got.is_some_and(|d| d.from.topic() == Some(&probe)) {
+            if got.is_some_and(|d| published_on(&d.from, &probe)) {
                 break;
             }
         }
@@ -64,7 +69,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         }
         running.nodes[a].publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())?;
         running.nodes[a].publish(topic.clone(), b"to subscribers".to_vec())?;
-        running.nodes[a].send(id_b, b"to b".to_vec())?;
+        running.nodes[a].notify(id_b, None, b"to b".to_vec())?;
         let first = after_probes(&mut running, b, &probe).await?;
         let second = after_probes(&mut running, b, &probe).await?;
         assert_eq!(
@@ -79,7 +84,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         );
         assert_eq!(
             (second.from, second.payload),
-            (Source::Sent { claimed: id_a }, b"to b".to_vec())
+            (Source::Notified { claimed: id_a }, b"to b".to_vec())
         );
         Ok::<(), Box<dyn std::error::Error>>(())
     };

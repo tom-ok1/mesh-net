@@ -277,13 +277,14 @@ fn a_data_frame_for_this_node_becomes_a_notification_event() -> TestResult {
 }
 
 #[test]
-fn a_send_from_this_node_is_a_notification_that_names_no_channel() -> TestResult {
+fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
     let mut h = Harness::new(2)?;
     h.now = Time::from_millis(Config::default().lsa_holddown_ms);
     h.adjacent(1, 1)?;
     h.deliver_lsa(1, 1, 1, &[0], 60_000)?;
     h.drain();
-    h.node.send(h.id(1)?, Payload::new(b"out".to_vec())?)?;
+    h.node
+        .notify(h.id(1)?, None, Payload::new(b"out".to_vec())?)?;
     let sent: Vec<Data> = h
         .drain()
         .into_iter()
@@ -300,7 +301,7 @@ fn a_send_from_this_node_is_a_notification_that_names_no_channel() -> TestResult
     assert_eq!(sent[0].channel, None);
 
     let me = h.node.node_id();
-    h.node.send(me, Payload::new(b"self".to_vec())?)?;
+    h.node.notify(me, None, Payload::new(b"self".to_vec())?)?;
     assert_eq!(
         h.drain(),
         vec![Output::Event(Event::Notification {

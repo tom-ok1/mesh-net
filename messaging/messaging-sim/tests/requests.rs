@@ -547,3 +547,79 @@ fn same_seed_gives_the_same_events() -> TestResult {
     }
     Ok(())
 }
+
+/// Collects every event `next_delivery` returns over the next `ms`, by node.
+fn drain_for(sim: &mut Sim, ms: u64, got: &mut [Vec<Event>]) -> TestResult {
+    let until = sim.now().plus_millis(ms);
+    while let Some(arrival) = sim.next_delivery(until)? {
+        got.get_mut(arrival.node)
+            .ok_or("no such node")?
+            .push(arrival.event);
+    }
+    Ok(())
+}
+
+#[test]
+fn next_delivery_returns_the_unreachable_a_disconnect_caused() -> TestResult {
+    let (mut sim, links) = line(70, 2)?;
+    let mut got = vec![Vec::new(); 2];
+    drain_for(&mut sim, 0, &mut got)?;
+    let cut = sim.now();
+    sim.disconnect(links[0]);
+    let arrival = sim
+        .next_delivery(cut.plus_millis(1_000))?
+        .ok_or("nothing returned")?;
+    assert_eq!(sim.now(), cut);
+    let ids = [sim.id(0).ok_or("no 0")?, sim.id(1).ok_or("no 1")?];
+    assert_eq!(arrival.node, 0);
+    assert_eq!(arrival.event, Event::Unreachable(ids[1]));
+    Ok(())
+}
+
+#[test]
+fn next_delivery_returns_every_event_once_in_order_whatever_caused_it() -> TestResult {
+    let (mut sim, links) = line(71, 3)?;
+    drain_for(&mut sim, 0, &mut [Vec::new(), Vec::new(), Vec::new()])?;
+    let mut got = vec![Vec::new(); 3];
+    let base: Vec<usize> = (0..3).map(|i| sim.events(i).len()).collect();
+    let c = ChannelId::from_bytes([7; 16]);
+    sim.open_channel(2, 0, c)?;
+
+    sim.disconnect(links[1]);
+    drain_for(&mut sim, 2_000, &mut got)?;
+    sim.request(0, 2, None, b"waits", 30_000)?;
+    sim.reconnect(links[1]);
+    drain_for(&mut sim, 3_000, &mut got)?;
+    let token = got
+        .get(2)
+        .and_then(|events| {
+            events.iter().find_map(|e| match e {
+                Event::Request { token, .. } => Some(*token),
+                _ => None,
+            })
+        })
+        .ok_or("no request reached 2")?;
+    sim.respond(2, token, b"answer")?;
+    sim.notify(1, 1, None, b"to itself")?;
+    sim.request(2, 2, None, b"to itself", 1_000)?;
+    sim.restart(1)?;
+    drain_for(&mut sim, 3_000, &mut got)?;
+    sim.crash(2);
+    drain_for(&mut sim, 2_000, &mut got)?;
+    sim.revive(2)?;
+    sim.run_for(3_000)?;
+    sim.notify(0, 1, None, b"after run_for")?;
+    drain_for(&mut sim, 3_000, &mut got)?;
+
+    for i in 0..3 {
+        let logged: Vec<Event> = sim
+            .events(i)
+            .iter()
+            .skip(base[i])
+            .map(|(_, e)| e.clone())
+            .collect();
+        assert!(!logged.is_empty(), "node {i}");
+        assert_eq!(got[i], logged, "node {i}");
+    }
+    Ok(())
+}

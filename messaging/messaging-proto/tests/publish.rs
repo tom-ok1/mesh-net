@@ -11,7 +11,7 @@ use messaging_proto::{
 };
 use messaging_wire::{
     Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload, Publish,
-    Signature, Source, Subscriptions, Topic,
+    Signature, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -165,6 +165,15 @@ impl Harness {
     }
 }
 
+/// How a notification or a publish an owner was handed arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// A notification that names no channel, from the sender it claims.
+    Notified { claimed: NodeId },
+    /// A publish, from its verified origin, on its topic.
+    Published { origin: NodeId, topic: Topic },
+}
+
 fn published(origin: NodeId) -> TestResult<Source> {
     Ok(Source::Published {
         origin,
@@ -189,7 +198,7 @@ fn delivered(outputs: &[Output]) -> Vec<(Source, Vec<u8>)> {
             )),
             Output::Event(Event::Notification {
                 claimed, payload, ..
-            }) => Some((Source::Sent { claimed: *claimed }, payload.clone())),
+            }) => Some((Source::Notified { claimed: *claimed }, payload.clone())),
             _ => None,
         })
         .collect()

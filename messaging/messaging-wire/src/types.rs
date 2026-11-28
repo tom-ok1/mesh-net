@@ -8,7 +8,7 @@ pub const MAX_NEIGHBORS: usize = 1024;
 
 pub use messaging_types::{
     ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern,
-    PatternKind, RequestId, ResponseToken, Source, Subscriptions, Topic,
+    PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
 };
 
 const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);

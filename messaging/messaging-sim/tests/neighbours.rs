@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use messaging_proto::{Config, DiscoveryConfig};
-use messaging_sim::{MediumKind, Sim, Violation};
+use messaging_sim::{Event, MediumKind, Sim, Violation};
+use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
 const DISCOVERY: DiscoveryConfig = DiscoveryConfig {
@@ -84,11 +85,27 @@ fn full_or_surrounded_by_full(sim: &Sim, seed: u64) {
     }
 }
 
+/// Payloads node `i` was handed as notifications that name no channel, with their
+/// claimed sender.
+fn delivered(sim: &Sim, i: usize) -> Vec<(NodeId, Vec<u8>)> {
+    sim.events(i)
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Notification {
+                claimed,
+                channel: None,
+                payload,
+            } => Some((*claimed, payload.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn delivers(sim: &mut Sim, from: usize, to: usize) -> Result<(), Box<dyn std::error::Error>> {
     let payload = format!("{from}->{to}").into_bytes();
-    sim.send(from, to, &payload)?;
+    sim.notify(from, to, None, &payload)?;
     sim.run_for(1_000)?;
-    let got = sim.delivered(to).last().map(|(_, p)| p.clone());
+    let got = delivered(sim, to).last().map(|(_, p)| p.clone());
     if got == Some(payload) {
         Ok(())
     } else {

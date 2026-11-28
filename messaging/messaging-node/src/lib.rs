@@ -51,8 +51,8 @@ pub use messaging_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSel
 pub use messaging_proto::{Config, DiscoveryConfig};
 pub use messaging_runtime::{
     ChannelId, Counters, Event, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, Notice,
-    Notices, Pattern, RequestError, RequestId, ResponseToken, RuntimeConfig, RuntimeError, Source,
-    Status, Topic,
+    Notices, Pattern, RequestError, RequestId, ResponseToken, RuntimeConfig, RuntimeError, Status,
+    Topic,
 };
 pub use messaging_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId};
 
@@ -133,7 +133,7 @@ pub fn node_id(seed: [u8; 32]) -> NodeId {
 /// does not name the link. Whoever uses the node owns this value, asks it with
 /// [`MessagingNode::request`], [`MessagingNode::notify`], [`MessagingNode::respond`],
 /// [`MessagingNode::open_channel`], [`MessagingNode::close_channel`],
-/// [`MessagingNode::send`], [`MessagingNode::publish`], [`MessagingNode::subscribe`],
+/// [`MessagingNode::publish`], [`MessagingNode::subscribe`],
 /// [`MessagingNode::unsubscribe`] and [`MessagingNode::status`], which return at once,
 /// and awaits [`MessagingNode::next`] in its own loop
 /// (docs/adr/0017-owned-messaging-node.md). The node stops when it is dropped.
@@ -160,17 +160,6 @@ impl MessagingNode {
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.runtime.node_id()
-    }
-
-    /// Sends `payload` towards `dst` over the mesh, as a notification that names no
-    /// channel: it arrives as [`Event::Notification`] (docs/adr/0021).
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NoRoute`] if `dst` is unreachable right now, or
-    /// [`RequestError::PayloadTooLarge`].
-    pub fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError> {
-        self.runtime.send(dst, payload)
     }
 
     /// Sends `payload` to `dst` as a request, on `channel` if one is named, and

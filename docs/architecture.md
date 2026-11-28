@@ -24,7 +24,7 @@ dev dependency only (R-017, `cargo xtask arch-check`).
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-types | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, `Source`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. Pure, no encoding (ADR 0012, ADR 0013, ADR 0021) | — |
+| messaging-types | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. Pure, no encoding (ADR 0012, ADR 0013, ADR 0021) | — |
 | messaging-wire | Frame encoding/decoding. Pure. | messaging-types |
 | messaging-identity | Node keys, signed peer assertions. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | messaging-wire, messaging-identity |
@@ -73,10 +73,9 @@ does in its own; no other coordination file does (R-001, R-002).
 ## The messaging contract
 
 Applications program against messaging-node's re-exported contract (`MessagingNode`,
-`Event`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
-node (docs/adr/0005), `subscribe` and `unsubscribe` to exact or prefix patterns, and
-`publish` on a topic to the nodes that subscribe to it, along a delivery tree every
-node computes from its LSDB (docs/adr/0013). A node also sends requests, which it
+`Event`, `Topic`, `Pattern`, `Status`): `subscribe` and `unsubscribe` to exact or
+prefix patterns, and `publish` on a topic to the nodes that subscribe to it, along a
+delivery tree every node computes from its LSDB (docs/adr/0013). A node also sends requests, which it
 retries until they are answered or reach their deadline, notifications and responses,
 and orders what arrives on the channels it opened (`request`, `notify`, `respond`,
 `open_channel`, `close_channel`, docs/adr/0021). They embed messaging-node in their own process.

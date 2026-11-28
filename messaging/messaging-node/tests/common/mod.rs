@@ -8,11 +8,20 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use messaging_node::{Event, MessagingNode, RuntimeError, Source};
+use messaging_node::{Event, MessagingNode, NodeId, RuntimeError, Topic};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 type Next<'a> = Pin<Box<dyn Future<Output = Result<Event, RuntimeError>> + 'a>>;
+
+/// How a notification or a publish an owner was handed arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A notification that names no channel, from the sender it claims.
+    Notified { claimed: NodeId },
+    /// A publish, from its verified origin, on its topic.
+    Published { origin: NodeId, topic: Topic },
+}
 
 /// A notification or a publish an owner was handed, by how it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +37,7 @@ fn as_delivery(event: &Event) -> Option<Delivery> {
             channel: None,
             payload,
         } => Some(Delivery {
-            from: Source::Sent { claimed: *claimed },
+            from: Source::Notified { claimed: *claimed },
             payload: payload.clone(),
         }),
         Event::Published {

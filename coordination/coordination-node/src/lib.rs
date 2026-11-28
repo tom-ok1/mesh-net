@@ -284,8 +284,8 @@ pub fn start(config: Config) -> Result<Started, StartError> {
 /// Reads the wall clock once, for the first entity version, and 32 bytes from the OS
 /// random source, for the task ids.
 ///
-/// Coordination owns the mesh node from then on and reads every delivery: a send
-/// carries nothing that tells two readers apart (docs/adr/0011, Interface).
+/// Coordination owns the mesh node from then on and reads every event: a notification or a
+/// request carries nothing that tells two readers apart (docs/adr/0011, Interface).
 ///
 /// # Errors
 ///

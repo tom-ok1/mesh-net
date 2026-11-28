@@ -10,7 +10,8 @@
 use std::collections::BTreeSet;
 
 use messaging_proto::{Config, DiscoveryConfig};
-use messaging_sim::{MediumKind, Sim};
+use messaging_sim::{Event, MediumKind, Sim};
+use messaging_wire::NodeId;
 use proptest::prelude::*;
 
 const SETTLE_MS: u64 = 45_000;
@@ -56,7 +57,8 @@ fn settled_and_delivering(sim: &mut Sim) -> Result<(), String> {
         for &from in component {
             for &to in component.iter().filter(|to| **to != from) {
                 let payload = format!("{from}->{to} at {:?}", sim.now()).into_bytes();
-                sim.send(from, to, &payload).map_err(|e| e.to_string())?;
+                sim.notify(from, to, None, &payload)
+                    .map_err(|e| e.to_string())?;
                 expected.push((from, to, payload));
             }
         }
@@ -64,8 +66,7 @@ fn settled_and_delivering(sim: &mut Sim) -> Result<(), String> {
     sim.run_for(2_000).map_err(|e| e.to_string())?;
     for (from, to, payload) in expected {
         let src = sim.id(from);
-        if !sim
-            .delivered(to)
+        if !delivered(sim, to)
             .iter()
             .any(|(s, p)| Some(*s) == src && *p == payload)
         {
@@ -171,4 +172,20 @@ proptest! {
         let sim = radio(seed, n, &in_range).map_err(TestCaseError::fail)?;
         run(sim, &ops, 1, true).map_err(TestCaseError::fail)?;
     }
+}
+
+/// Payloads node `i` was handed as notifications that name no channel, with their
+/// claimed sender.
+fn delivered(sim: &Sim, i: usize) -> Vec<(NodeId, Vec<u8>)> {
+    sim.events(i)
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Notification {
+                claimed,
+                channel: None,
+                payload,
+            } => Some((*claimed, payload.clone())),
+            _ => None,
+        })
+        .collect()
 }

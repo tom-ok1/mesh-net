@@ -7,7 +7,7 @@
 //!
 //! ```
 //! use messaging_proto::Config;
-//! use messaging_sim::Sim;
+//! use messaging_sim::{Event, Sim};
 //! use messaging_wire::Topic;
 //!
 //! let mut sim = Sim::new(7, 3, Config::default())?;
@@ -15,9 +15,10 @@
 //! sim.connect(1, 2);
 //! sim.run_for(10_000)?;
 //! sim.check_converged()?;
-//! sim.send(0, 2, b"hi")?;
+//! sim.notify(0, 2, None, b"hi")?;
 //! sim.run_for(1_000)?;
-//! assert_eq!(sim.delivered(2), &[(sim.id(0).unwrap(), b"hi".to_vec())]);
+//! let (_, last) = sim.events(2).last().unwrap();
+//! assert_eq!(last, &Event::Notification { claimed: sim.id(0).unwrap(), channel: None, payload: b"hi".to_vec() });
 //!
 //! let topic = Topic::new(b"four".to_vec())?;
 //! assert_eq!(sim.publish(1, topic.clone(), b"nobody")?, None);
@@ -62,7 +63,7 @@ pub use messaging_identity::NodeKey;
 use messaging_identity::TrustedKeys;
 pub use messaging_proto::{
     ChannelId, Config, Counters, DiscoveryConfig, Event, LinkId, MessageError, RequestId,
-    ResponseToken, Run, SendError, Source, Time, TooManySubscriptions,
+    ResponseToken, Run, Time, TooManySubscriptions,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, Class, Frame, NodeId, Pattern, Payload, Topic};
@@ -218,16 +219,15 @@ struct InFlight {
     droppable: bool,
 }
 
-/// An event a node handed its owner, returned by [`Sim::next_delivery`] at the
-/// instant it happened (docs/adr/0021).
+/// An event a node handed its owner, returned once by [`Sim::next_delivery`]
+/// (docs/adr/0021).
 ///
 /// ```
-/// use messaging_sim::{Arrival, Event, NodeKey, Source};
+/// use messaging_sim::{Arrival, Event, NodeKey};
 ///
 /// let claimed = NodeKey::from_seed([1; 32]).node_id();
 /// let event = Event::Notification { claimed, channel: None, payload: b"hi".to_vec() };
 /// let arrival = Arrival::new(1, event);
-/// assert_eq!(arrival.source(), Some(Source::Sent { claimed }));
 /// assert_eq!(arrival.payload(), Some(&b"hi"[..]));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,21 +244,6 @@ impl Arrival {
     #[must_use]
     pub fn new(node: usize, event: Event) -> Self {
         Self { node, event }
-    }
-
-    /// How a notification or a publish arrived: a notification names the sender it
-    /// claims, a publish its verified origin and topic (docs/adr/0012). `None` for
-    /// any other event.
-    #[must_use]
-    pub fn source(&self) -> Option<Source> {
-        match &self.event {
-            Event::Notification { claimed, .. } => Some(Source::Sent { claimed: *claimed }),
-            Event::Published { origin, topic, .. } => Some(Source::Published {
-                origin: *origin,
-                topic: topic.clone(),
-            }),
-            _ => None,
-        }
     }
 
     /// The application bytes of a notification or a publish; `None` for any other
@@ -297,7 +282,6 @@ pub struct Sim {
     last_own_lsa: Vec<Option<u64>>,
     alive: Vec<bool>,
     next_event: u64,
-    delivered: Vec<Vec<(NodeId, Vec<u8>)>>,
     published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
     events: Vec<Vec<(Time, Event)>>,
     runs: Vec<Run>,
@@ -309,7 +293,6 @@ pub struct Sim {
     timer_of: Vec<Time>,
     rng: SplitMix64,
     arrivals: VecDeque<Arrival>,
-    collecting: bool,
     data_fault: Option<DataFaultHook>,
 }
 
@@ -370,7 +353,6 @@ impl Sim {
             last_own_lsa: vec![None; n],
             alive: vec![true; n],
             next_event: 0,
-            delivered: vec![Vec::new(); n],
             published: vec![Vec::new(); n],
             events: vec![Vec::new(); n],
             runs,
@@ -382,7 +364,6 @@ impl Sim {
             timer_of,
             rng,
             arrivals: VecDeque::new(),
-            collecting: false,
             data_fault: None,
         })
     }
@@ -796,13 +777,6 @@ impl Sim {
         self.events.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Payloads sent to node `i` as notifications that name no channel so far, with
-    /// their claimed source.
-    #[must_use]
-    pub fn delivered(&self, i: usize) -> &[(NodeId, Vec<u8>)] {
-        self.delivered.get(i).map_or(&[], Vec::as_slice)
-    }
-
     /// Payloads published by other nodes and delivered to node `i` so far, with their
     /// verified origin and topic.
     #[must_use]
@@ -1109,32 +1083,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Asks node `from` to send `payload` to node `to`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the node's [`SendError`] if it has no route, or a [`Violation`] for a bad
-    /// index or oversized payload.
-    pub fn send(
-        &mut self,
-        from: usize,
-        to: usize,
-        payload: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dst = self
-            .id(to)
-            .ok_or_else(|| Violation(format!("no node {to}")))?;
-        let payload = Payload::new(payload.to_vec())?;
-        let node = self
-            .nodes
-            .get_mut(from)
-            .ok_or_else(|| Violation(format!("no node {from}")))?;
-        node.send(dst, payload)
-            .map_err(|e: SendError| Box::new(e))?;
-        self.drain(from);
-        Ok(())
-    }
-
     /// Asks node `from` to send `payload` to node `to` as a request, on `channel` if
     /// one is named, that ends at the latest `deadline_ms` from now (docs/adr/0021).
     /// How it ends is in [`Sim::events`] of node `from`.
@@ -1265,7 +1213,7 @@ impl Sim {
     /// passing through relays, and frames read later, are not shown to the hook.
     ///
     /// ```
-    /// use messaging_sim::{Config, DataClass, DataFault, Sim};
+    /// use messaging_sim::{Config, DataClass, DataFault, Event, Sim};
     ///
     /// let mut sim = Sim::new(7, 2, Config::default())?;
     /// sim.connect(0, 1);
@@ -1276,7 +1224,8 @@ impl Sim {
     /// });
     /// sim.notify(0, 1, None, b"twice")?;
     /// sim.run_for(100)?;
-    /// assert_eq!(sim.delivered(1).len(), 2);
+    /// let twice = sim.events(1).iter().filter(|(_, e)| matches!(e, Event::Notification { .. }));
+    /// assert_eq!(twice.count(), 2);
     /// sim.clear_data_fault();
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1362,37 +1311,47 @@ impl Sim {
     /// transmissions than two per link ever created per publish is a storm.
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
-        self.advance(target, ms)?;
+        self.advance(target, ms, false)?;
         self.now = target;
         Ok(())
     }
 
-    /// Advances simulated time to the next event any node hands over and returns it,
+    /// Returns the next event a node handed over that this has not returned yet,
+    /// each exactly once and in the order the nodes handed them over, whatever
+    /// caused them. One already handed over is returned at once, without advancing:
+    /// one caused by a direct call such as [`Sim::disconnect`], [`Sim::restart`] or
+    /// [`Sim::notify`] happened at [`Sim::now`], one handed over during
+    /// [`Sim::run_for`] earlier ([`Sim::events`] has its instant). Otherwise this
+    /// advances simulated time to the next event any node hands over and returns it,
     /// or to `until` if none comes first, processing every frame arrival and timer on
-    /// the way. [`Sim::now`] is then the instant of the event. A driver that runs one
+    /// the way; [`Sim::now`] is then the instant of the event. A driver that runs one
     /// state machine per node above the messaging layer calls this with its earliest
-    /// timer as `until`, so each event reaches it at the instant it happens. Events
-    /// handed over during [`Sim::run_for`] are only logged in [`Sim::events`],
-    /// [`Sim::delivered`] and [`Sim::published`], never returned here.
+    /// timer as `until`, so each event reaches it at the instant it happens.
     ///
     /// # Errors
     ///
     /// As [`Sim::run_for`].
     ///
     /// ```
-    /// use messaging_sim::{Config, Sim, Source};
+    /// use messaging_sim::{Config, Event, Sim};
     ///
     /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// sim.connect(0, 1);
+    /// let link = sim.connect(0, 1);
     /// sim.run_for(5_000)?;
-    /// sim.send(0, 1, b"hi")?;
+    /// while sim.next_delivery(sim.now())?.is_some() {}
+    /// sim.notify(0, 1, None, b"hi")?;
     /// let until = sim.now().plus_millis(1_000);
     /// let arrival = sim.next_delivery(until)?.unwrap();
     /// let claimed = sim.id(0).unwrap();
-    /// assert_eq!(arrival.source(), Some(Source::Sent { claimed }));
+    /// assert_eq!(arrival.event, Event::Notification { claimed, channel: None, payload: b"hi".to_vec() });
     /// assert_eq!((arrival.node, arrival.payload()), (1, Some(&b"hi"[..])));
     /// assert!(sim.now() < until);
     /// assert_eq!(sim.next_delivery(until)?, None);
+    /// assert_eq!(sim.now(), until);
+    ///
+    /// sim.disconnect(link);
+    /// let arrival = sim.next_delivery(until.plus_millis(1_000))?.unwrap();
+    /// assert_eq!(arrival.event, Event::Unreachable(sim.id(1).unwrap()));
     /// assert_eq!(sim.now(), until);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1400,11 +1359,8 @@ impl Sim {
         if let Some(arrival) = self.arrivals.pop_front() {
             return Ok(Some(arrival));
         }
-        self.collecting = true;
         let ms = until.as_millis().saturating_sub(self.now.as_millis());
-        let advanced = self.advance(until, ms);
-        self.collecting = false;
-        advanced?;
+        self.advance(until, ms, true)?;
         if let Some(arrival) = self.arrivals.pop_front() {
             return Ok(Some(arrival));
         }
@@ -1412,7 +1368,7 @@ impl Sim {
         Ok(None)
     }
 
-    fn advance(&mut self, target: Time, ms: u64) -> Result<(), Violation> {
+    fn advance(&mut self, target: Time, ms: u64, stop_at_event: bool) -> Result<(), Violation> {
         let mut at_instant = 0u64;
         let budget = u64::try_from(self.nodes.len())
             .unwrap_or(u64::MAX)
@@ -1480,7 +1436,7 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
-            if self.collecting && !self.arrivals.is_empty() {
+            if stop_at_event && !self.arrivals.is_empty() {
                 break;
             }
         }
@@ -1775,33 +1731,19 @@ impl Sim {
     }
 
     fn on_event(&mut self, node: usize, event: Event) {
-        match &event {
-            Event::Published {
-                origin,
-                topic,
-                payload,
-            } => {
-                if let Some(log) = self.published.get_mut(node) {
-                    log.push((*origin, topic.clone(), payload.clone()));
-                }
-            }
-            Event::Notification {
-                claimed,
-                channel: None,
-                payload,
-            } => {
-                if let Some(log) = self.delivered.get_mut(node) {
-                    log.push((*claimed, payload.clone()));
-                }
-            }
-            _ => {}
+        if let Event::Published {
+            origin,
+            topic,
+            payload,
+        } = &event
+            && let Some(log) = self.published.get_mut(node)
+        {
+            log.push((*origin, topic.clone(), payload.clone()));
         }
         if let Some(log) = self.events.get_mut(node) {
             log.push((self.now, event.clone()));
         }
-        if self.collecting {
-            self.arrivals.push_back(Arrival { node, event });
-        }
+        self.arrivals.push_back(Arrival { node, event });
     }
 
     fn count_origination(&mut self, i: usize, bytes: &[u8]) {

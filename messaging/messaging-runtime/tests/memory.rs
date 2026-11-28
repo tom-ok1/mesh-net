@@ -16,7 +16,7 @@ use messaging_link::{
 use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
 use messaging_runtime::{
     ChannelId, Event, LinkRuntime, MAX_OPEN_CHANNELS, NextEvent, Notice, Pattern, RequestError,
-    RequestId, Runtime, RuntimeConfig, RuntimeError, Source, Status, Topic,
+    RequestId, Runtime, RuntimeConfig, RuntimeError, Status, Topic,
 };
 use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use tokio::sync::{mpsc, watch};
@@ -178,6 +178,15 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
     Ok(())
 }
 
+/// How a notification or a publish an owner was handed arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// A notification that names no channel, from the sender it claims.
+    Notified { claimed: NodeId },
+    /// A publish, from its verified origin, on its topic.
+    Published { origin: NodeId, topic: Topic },
+}
+
 /// A notification or a publish an owner was handed, by how it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Delivery {
@@ -192,7 +201,7 @@ fn delivery(event: Event) -> Option<Delivery> {
             channel: None,
             payload,
         } => Some(Delivery {
-            from: Source::Sent { claimed },
+            from: Source::Notified { claimed },
             payload,
         }),
         Event::Published {
@@ -519,13 +528,13 @@ async fn three_runtimes_in_a_line_relay_a_payload() -> TestResult {
             .await?
     );
     running.nodes[0]
-        .send(far, b"over the relay".to_vec())
+        .notify(far, None, b"over the relay".to_vec())
         .unwrap();
     let got = running.next_delivery(2).await?;
-    assert_eq!(got.from, Source::Sent { claimed: ids[0] });
+    assert_eq!(got.from, Source::Notified { claimed: ids[0] });
     assert_eq!(got.payload, b"over the relay".to_vec());
     assert_eq!(
-        running.nodes[0].send(ids[0], vec![0; MAX_FRAME_LEN]),
+        running.nodes[0].notify(ids[0], None, vec![0; MAX_FRAME_LEN]),
         Err(RequestError::PayloadTooLarge)
     );
     Ok(())
@@ -559,7 +568,7 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
         "never re-dialed"
     );
     running.nodes[0]
-        .send(peer, b"after redial".to_vec())
+        .notify(peer, None, b"after redial".to_vec())
         .unwrap();
     Ok(())
 }
@@ -605,7 +614,9 @@ async fn deliveries_survive_a_next_that_is_dropped() -> TestResult {
     );
     let sent: Vec<Vec<u8>> = (0..20u8).map(|n| vec![n]).collect();
     for payload in &sent {
-        running.nodes[0].send(ids[1], payload.clone()).unwrap();
+        running.nodes[0]
+            .notify(ids[1], None, payload.clone())
+            .unwrap();
         running.advance(1).await?;
     }
     running.advance(100).await?;
@@ -662,7 +673,7 @@ async fn link_whose_writer_queue_overflows_is_dropped() -> TestResult {
     );
     stall_dialed_links_of(&net, 0).unwrap();
     for _ in 0..8 {
-        drop(running.nodes[0].send(peer, b"x".to_vec()));
+        drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
     }
     assert!(
         !running.nodes[0].status().adjacent.contains(&peer),
@@ -715,7 +726,9 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
         (published(ids[0], &topic), b"to 2".to_vec())
     );
 
-    running.nodes[0].send(ids[1], b"marker".to_vec()).unwrap();
+    running.nodes[0]
+        .notify(ids[1], None, b"marker".to_vec())
+        .unwrap();
     let first = running.next_delivery(1).await?;
     assert_eq!(
         first.payload,
@@ -733,7 +746,9 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
             .advance_until(1, 1_000, |s| s.reachable.contains(&ids[0]))
             .await?
     );
-    running.nodes[1].send(ids[0], b"marker".to_vec()).unwrap();
+    running.nodes[1]
+        .notify(ids[0], None, b"marker".to_vec())
+        .unwrap();
     let first = running.next_delivery(0).await?;
     assert_eq!(
         first.payload,
@@ -779,7 +794,9 @@ async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it()
     running.nodes[0]
         .publish(four.clone(), b"still held".to_vec())
         .unwrap();
-    running.nodes[0].send(ids[1], b"sent".to_vec()).unwrap();
+    running.nodes[0]
+        .notify(ids[1], None, b"sent".to_vec())
+        .unwrap();
     running.advance_only(0, 200).await?;
     running.nodes[1].unsubscribe(&pattern("thr**").unwrap());
     let first = running.next_delivery(1).await?;
@@ -791,7 +808,7 @@ async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it()
     let second = running.next_delivery(1).await?;
     assert_eq!(
         (second.from, second.payload),
-        (Source::Sent { claimed: ids[0] }, b"sent".to_vec())
+        (Source::Notified { claimed: ids[0] }, b"sent".to_vec())
     );
     running.nodes[1]
         .subscribe(pattern("thr**").unwrap())

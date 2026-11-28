@@ -17,7 +17,7 @@
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
-//! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`, `send`,
+//! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
 //! `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
 //! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
 //!
@@ -56,9 +56,8 @@ pub use message::{
     Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError,
     RETIRED_RUNS, RETRY_BURST, RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
 };
-pub use messaging_wire::Source;
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
-pub use node::{LinkId, Node, Output, Run, SendError, TooManySubscriptions};
+pub use node::{LinkId, Node, Output, Run, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;
 pub use tree::DeliveryTree;

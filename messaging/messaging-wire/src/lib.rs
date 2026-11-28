@@ -4,7 +4,7 @@
 //! docs/adr/0004-predefined-node-autoconnect.md (announcements) and
 //! docs/adr/0013-publish-to-subscribers.md (Publish, topics and subscriptions), with
 //! the Data header and the run of an LSA of docs/adr/0021 (frame version 3). The
-//! plain values a layer above the messaging layer names (`NodeId`, `Topic`, `Pattern`, `Source`,
+//! plain values a layer above the messaging layer names (`NodeId`, `Topic`, `Pattern`,
 //! `Event` and its parts)
 //! live in messaging-types and are re-exported here (docs/adr/0012). Every value that can
 //! be encoded is valid: bounds and canonical forms are checked when values are built,
@@ -44,5 +44,5 @@ pub use frame::{
 pub use types::{
     ChannelId, Event, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
     NeighborList, NodeId, Pattern, PatternKind, Payload, RequestId, ResponseToken, Signature,
-    Source, Subscriptions, Topic,
+    Subscriptions, Topic,
 };

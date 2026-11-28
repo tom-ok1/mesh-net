@@ -96,28 +96,6 @@ pub enum Output {
     Event(Event),
 }
 
-/// Why [`Node::send`] could not accept a payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendError {
-    dst: NodeId,
-}
-
-impl SendError {
-    /// The unreachable destination.
-    #[must_use]
-    pub fn dst(&self) -> NodeId {
-        self.dst
-    }
-}
-
-impl fmt::Display for SendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no route to {}", self.dst)
-    }
-}
-
-impl std::error::Error for SendError {}
-
 /// [`Node::subscribe`] would hold more than [`MAX_SUBSCRIPTIONS`] patterns.
 ///
 /// ```
@@ -288,17 +266,6 @@ impl Node {
             Err(_) => self.counters.frames_malformed += 1,
         }
         self.after_input(now);
-    }
-
-    /// Sends `payload` towards `dst` as a notification that names no channel, or
-    /// hands it over here if `dst` is this node.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] if no route to `dst` is currently known.
-    pub fn send(&mut self, dst: NodeId, payload: Payload) -> Result<(), SendError> {
-        self.notify(dst, None, payload)
-            .map_err(|_| SendError { dst })
     }
 
     /// Publishes `payload` on `topic` to the subscribers of the topic that this node

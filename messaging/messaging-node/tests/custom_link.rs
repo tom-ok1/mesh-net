@@ -14,11 +14,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Running, TestResult};
+use common::{Running, Source, TestResult};
 use messaging_link_memory::Air;
 use messaging_node::{
     ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeConfig, RuntimeError,
-    Source, StartError, StartedWith, Status, Topic, node_id, start_with, start_with_static,
+    StartError, StartedWith, Status, Topic, node_id, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -100,11 +100,13 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() -> TestResul
         !running.nodes[0].status().adjacent.contains(&id(2)),
         "a and c are out of range"
     );
-    running.nodes[0].send(id(2), b"via b".to_vec()).unwrap();
+    running.nodes[0]
+        .notify(id(2), None, b"via b".to_vec())
+        .unwrap();
     let got = running.delivery(2, WAIT).await?.unwrap();
     assert_eq!(
         (got.from, got.payload),
-        (Source::Sent { claimed: id(0) }, b"via b".to_vec())
+        (Source::Notified { claimed: id(0) }, b"via b".to_vec())
     );
     Ok(())
 }
@@ -146,7 +148,9 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
             b"via b".to_vec()
         )
     );
-    running.nodes[0].send(id(1), b"marker".to_vec()).unwrap();
+    running.nodes[0]
+        .notify(id(1), None, b"marker".to_vec())
+        .unwrap();
     assert_eq!(
         running.delivery(1, WAIT).await?.unwrap().payload,
         b"marker".to_vec(),

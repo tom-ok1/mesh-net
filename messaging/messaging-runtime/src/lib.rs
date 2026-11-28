@@ -16,9 +16,7 @@ mod sys;
 
 pub use sys::{random_run, wall_clock_ms};
 
-pub use messaging_proto::{
-    Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, Source,
-};
+pub use messaging_proto::{Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS};
 pub use messaging_wire::{ChannelId, Event, Pattern, RequestId, ResponseToken, Topic};
 pub use runtime::{
     LinkRuntime, NextEvent, Notice, Notices, RequestError, Runtime, RuntimeConfig, RuntimeError,
