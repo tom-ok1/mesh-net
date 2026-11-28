@@ -1,0 +1,595 @@
+//! Requests and reachability (docs/adr/0021, M1 to M6, M10, M15 to M21), checked by
+//! feeding one node hand-made frames.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Harness, RUN, TestResult, channel, copies, events, payload, sent, stamp};
+use messaging_identity::NodeKey;
+use messaging_proto::{
+    LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, Output, RETRY_BURST, Time,
+};
+use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
+
+fn stranger() -> messaging_wire::NodeId {
+    NodeKey::from_seed([99; 32]).node_id()
+}
+
+/// Runs the node's timers for `ms` and returns, for each request copy it sent, the
+/// milliseconds since `start` it left at and the time it had left.
+fn copy_times(h: &mut Harness, start: Time, ms: u64) -> Vec<(u64, u64)> {
+    let target = h.now.plus_millis(ms);
+    let mut out = Vec::new();
+    loop {
+        let next = h.node.poll_timeout();
+        if next > target {
+            break;
+        }
+        h.now = h.now.max(next);
+        h.node.handle_timeout(h.now);
+        let at = h.now.millis_since(start);
+        out.extend(copies(&h.drain()).into_iter().map(|(_, left)| (at, left)));
+    }
+    h.now = target;
+    out
+}
+
+fn timed_out(outputs: &[Output]) -> Vec<RequestId> {
+    events(outputs)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::TimedOut { request } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+fn response(h: &Harness, src: usize, id: RequestId, bytes: &[u8]) -> Data {
+    h.data_from(src, Class::Response(id), None, bytes)
+}
+
+#[test]
+fn request_to_an_untrusted_node_fails_not_found() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let result = h
+        .node
+        .request(h.now, stranger(), None, payload(b"x"), 1_000);
+    assert_eq!(result, Err(MessageError::NotFound(stranger())));
+    assert_eq!(h.node.pending_requests(), 0);
+    assert!(h.drain().is_empty());
+    Ok(())
+}
+
+#[test]
+fn notify_to_an_untrusted_node_fails_not_found() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let result = h.node.notify(stranger(), None, payload(b"x"));
+    assert_eq!(result, Err(MessageError::NotFound(stranger())));
+    assert!(h.drain().is_empty());
+    Ok(())
+}
+
+#[test]
+fn notify_without_a_route_fails_no_route() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let result = h.node.notify(h.id(1), None, payload(b"x"));
+    assert_eq!(result, Err(MessageError::NoRoute(h.id(1))));
+    assert!(h.drain().is_empty());
+    Ok(())
+}
+
+#[test]
+fn request_without_a_route_waits_and_is_sent_when_a_route_appears() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 10_000)?;
+    assert!(copies(&h.drain()).is_empty());
+    assert!(copies(&h.advance(2_000)).is_empty());
+    assert_eq!(h.node.pending_requests(), 1);
+
+    let out = h.connect(1, 1);
+    assert_eq!(copies(&out), vec![(LinkId::from_raw(1), 8_000)]);
+    Ok(())
+}
+
+#[test]
+fn request_times_out_exactly_once_at_its_deadline() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    h.drain();
+    assert!(timed_out(&h.advance(4_999)).is_empty());
+    assert_eq!(timed_out(&h.advance(1)), vec![id]);
+    assert!(timed_out(&h.advance(60_000)).is_empty());
+    assert_eq!(h.node.pending_requests(), 0);
+    assert_eq!(h.node.counters().requests_timed_out, 1);
+    assert_eq!(h.node.counters().requests_timed_out_early, 0);
+    Ok(())
+}
+
+#[test]
+fn an_answered_request_never_times_out() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    h.drain();
+    let reply = response(&h, 1, id, b"done");
+    assert_eq!(
+        events(&h.deliver(1, reply)),
+        vec![Event::Answered {
+            request: id,
+            payload: Some(b"done".to_vec()),
+        }]
+    );
+    let later = h.advance(60_000);
+    assert!(timed_out(&later).is_empty());
+    assert!(
+        copies(&later).is_empty(),
+        "an answered request was sent again"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_response_after_the_timeout_is_counted_unmatched() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 1_000)?;
+    h.advance(1_000);
+    let reply = response(&h, 1, id, b"late");
+    assert!(events(&h.deliver(1, reply)).is_empty());
+    assert_eq!(h.node.counters().responses_unmatched, 1);
+    Ok(())
+}
+
+#[test]
+fn a_response_from_another_node_than_the_destination_matches_nothing() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    h.drain();
+    let forged = response(&h, 2, id, b"forged");
+    assert!(events(&h.deliver(2, forged)).is_empty());
+    assert_eq!(h.node.counters().responses_unmatched, 1);
+    assert_eq!(h.node.pending_requests(), 1);
+    Ok(())
+}
+
+#[test]
+fn retries_double_from_one_second_to_thirty() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let start = h.now;
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 200_000)?;
+    let mut times: Vec<u64> = copies(&h.drain()).iter().map(|_| 0).collect();
+    times.extend(copy_times(&mut h, start, 250_000).iter().map(|(at, _)| at));
+    assert_eq!(
+        times,
+        vec![
+            0, 1_000, 3_000, 7_000, 15_000, 31_000, 61_000, 91_000, 121_000, 151_000, 181_000
+        ]
+    );
+    assert_eq!(h.node.counters().request_retransmissions, 10);
+    Ok(())
+}
+
+#[test]
+fn every_copy_carries_the_time_left_to_the_deadline() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let start = h.now;
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 10_000)?;
+    assert_eq!(copies(&h.drain()), vec![(LinkId::from_raw(1), 10_000)]);
+    assert_eq!(
+        copy_times(&mut h, start, 20_000),
+        vec![(1_000, 9_000), (3_000, 7_000), (7_000, 3_000)]
+    );
+    Ok(())
+}
+
+#[test]
+fn no_retry_is_sent_at_or_after_the_deadline() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let start = h.now;
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 3_000)?;
+    h.drain();
+    let mut log = Vec::new();
+    while h.now.millis_since(start) < 10_000 {
+        let next = h.node.poll_timeout();
+        h.now = next;
+        h.node.handle_timeout(h.now);
+        log.push((h.now.millis_since(start), h.drain()));
+    }
+    let copies_at: Vec<u64> = log
+        .iter()
+        .filter(|(_, out)| !copies(out).is_empty())
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(
+        copies_at,
+        vec![1_000],
+        "a copy left at or after the deadline"
+    );
+    let ended: Vec<(u64, Vec<RequestId>)> = log
+        .iter()
+        .map(|(at, out)| (*at, timed_out(out)))
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    assert_eq!(ended, vec![(3_000, vec![id])]);
+    Ok(())
+}
+
+#[test]
+fn a_request_with_no_time_left_is_never_sent_and_times_out_at_the_call() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 0)?;
+    let out = h.drain();
+    assert!(copies(&out).is_empty());
+    assert_eq!(timed_out(&out), vec![id]);
+    assert_eq!(h.node.pending_requests(), 0);
+    Ok(())
+}
+
+#[test]
+fn retry_interval_resets_when_the_route_reappears() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let start = h.now;
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 200_000)?;
+    h.drain();
+    assert_eq!(copy_times(&mut h, start, 7_000).len(), 3);
+    h.link_down(1);
+    h.advance(1_000);
+
+    let back = h.now;
+    let out = h.connect(1, 1);
+    assert_eq!(copies(&out), vec![(LinkId::from_raw(1), 192_000)]);
+    let after: Vec<u64> = copy_times(&mut h, back, 4_000)
+        .iter()
+        .map(|(at, _)| *at)
+        .collect();
+    assert_eq!(
+        after,
+        vec![1_000, 3_000],
+        "the interval did not start again"
+    );
+    Ok(())
+}
+
+/// Node 2 is reachable over node 1 on link 1 and over node 3 on link 3.
+fn two_routes_to_2() -> TestResult<Harness> {
+    let mut h = Harness::new(4)?;
+    h.adjacent(1, 1);
+    h.adjacent(3, 3);
+    h.lsa(1, 1, &[0, 2], common::PEER_RUN, 4_000_000_000);
+    h.lsa(3, 3, &[0, 2], common::PEER_RUN, 4_000_000_000);
+    h.lsa(1, 2, &[1, 3], common::PEER_RUN, 4_000_000_000);
+    Ok(h)
+}
+
+#[test]
+fn a_copy_sent_on_a_link_that_went_down_is_sent_again_at_once() -> TestResult {
+    let mut h = two_routes_to_2()?;
+    let target = h.id(2);
+    let first = h.node.next_hop(&target).ok_or("no route to 2")?;
+    h.node.request(h.now, target, None, payload(b"x"), 60_000)?;
+    assert_eq!(copies(&h.drain()), vec![(first, 60_000)]);
+
+    h.advance(200);
+    let out = h.link_down(first.as_raw());
+    let other = h.node.next_hop(&target).ok_or("no other route to 2")?;
+    assert_ne!(other, first);
+    assert!(!events(&out).contains(&Event::Unreachable(target)));
+    assert_eq!(copies(&out), vec![(other, 59_800)]);
+    Ok(())
+}
+
+#[test]
+fn poll_timeout_covers_retries_and_deadlines() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    let quiet = h.node.poll_timeout();
+    assert!(quiet > h.now.plus_millis(100_000));
+
+    h.node
+        .request(h.now, h.id(2), None, payload(b"x"), 50_000)?;
+    assert_eq!(h.node.poll_timeout(), h.now.plus_millis(50_000));
+
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 30_000)?;
+    assert_eq!(h.node.poll_timeout(), h.now.plus_millis(1_000));
+
+    h.node.request(h.now, h.id(1), None, payload(b"x"), 400)?;
+    assert_eq!(h.node.poll_timeout(), h.now.plus_millis(400));
+    Ok(())
+}
+
+#[test]
+fn retries_are_paced_at_the_burst_limit() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1);
+    for _ in 0..100 {
+        h.node
+            .request(h.now, h.id(1), None, payload(b"x"), 60_000)?;
+    }
+    assert!(copies(&h.drain()).is_empty());
+
+    let out = h.lsa(1, 1, &[0], common::PEER_RUN, 4_000_000_000);
+    assert_eq!(copies(&out).len(), RETRY_BURST);
+    assert!(copies(&h.advance(99)).is_empty());
+    assert_eq!(copies(&h.advance(1)).len(), 100 - RETRY_BURST);
+    Ok(())
+}
+
+#[test]
+fn every_copy_of_a_request_is_handed_over() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = RequestId::from_raw(7);
+    let mut handed = Vec::new();
+    for left in [5_000, 4_000, 4_000] {
+        let copy = h.data_from(
+            1,
+            Class::Request {
+                id,
+                remaining_ms: left,
+            },
+            None,
+            b"again",
+        );
+        handed.extend(events(&h.deliver(1, copy)));
+    }
+    let token = ResponseToken::new(h.id(1), id, None);
+    let expected: Vec<Event> = [5_000, 4_000, 4_000]
+        .into_iter()
+        .map(|left| Event::Request {
+            claimed: h.id(1),
+            channel: None,
+            token,
+            remaining: Duration::from_millis(left),
+            payload: b"again".to_vec(),
+        })
+        .collect();
+    assert_eq!(handed, expected);
+    Ok(())
+}
+
+#[test]
+fn the_1025th_request_times_out_the_one_with_the_earliest_deadline() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let mut earliest = None;
+    for i in 0..MAX_PENDING_REQUESTS {
+        let deadline = if i == 500 {
+            5_000
+        } else {
+            10_000 + u64::try_from(i)?
+        };
+        let id = h
+            .node
+            .request(h.now, h.id(1), None, payload(b"x"), deadline)?;
+        if i == 500 {
+            earliest = Some(id);
+        }
+    }
+    assert!(timed_out(&h.drain()).is_empty());
+
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 50_000)?;
+    assert_eq!(timed_out(&h.drain()), vec![earliest.ok_or("no id")?]);
+    assert_eq!(h.node.pending_requests(), MAX_PENDING_REQUESTS);
+
+    let newest = h.node.request(h.now, h.id(1), None, payload(b"x"), 1)?;
+    assert_eq!(
+        timed_out(&h.drain()),
+        vec![newest],
+        "the new request has the earliest deadline"
+    );
+    assert_eq!(h.node.pending_requests(), MAX_PENDING_REQUESTS);
+    assert_eq!(h.node.counters().requests_timed_out, 2);
+    assert_eq!(h.node.counters().requests_timed_out_early, 2);
+    Ok(())
+}
+
+#[test]
+fn pending_bytes_limit_times_out_early() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let big = vec![0u8; MAX_PAYLOAD_LEN];
+    let fit = MAX_PENDING_BYTES / MAX_PAYLOAD_LEN;
+    let mut ids = Vec::new();
+    for i in 0..fit {
+        ids.push(h.node.request(
+            h.now,
+            h.id(1),
+            None,
+            payload(&big),
+            10_000 + u64::try_from(i)?,
+        )?);
+    }
+    assert!(timed_out(&h.drain()).is_empty());
+    assert!(fit < MAX_PENDING_REQUESTS);
+
+    h.node
+        .request(h.now, h.id(1), None, payload(&big), 60_000)?;
+    assert_eq!(timed_out(&h.drain()), vec![ids[0]]);
+    assert_eq!(h.node.pending_requests(), fit);
+    assert_eq!(h.node.counters().requests_timed_out_early, 1);
+    Ok(())
+}
+
+#[test]
+fn a_request_to_itself_is_handed_over_once_and_answered_locally() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let me = h.me();
+    let id = h.node.request(h.now, me, None, payload(b"self"), 5_000)?;
+    let out = h.drain();
+    let token = ResponseToken::new(me, id, None);
+    assert_eq!(
+        events(&out),
+        vec![Event::Request {
+            claimed: me,
+            channel: None,
+            token,
+            remaining: Duration::from_secs(5),
+            payload: b"self".to_vec(),
+        }]
+    );
+    assert!(sent(&out).is_empty());
+
+    let later = h.advance(4_000);
+    assert!(events(&later).is_empty(), "handed over again: {later:?}");
+    h.node.respond(token, payload(b"mine"))?;
+    let out = h.drain();
+    assert_eq!(
+        events(&out),
+        vec![Event::Answered {
+            request: id,
+            payload: Some(b"mine".to_vec()),
+        }]
+    );
+    assert!(sent(&out).is_empty());
+    assert_eq!(h.node.pending_requests(), 0);
+    Ok(())
+}
+
+#[test]
+fn respond_without_a_route_fails_no_route() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    let token = ResponseToken::new(h.id(2), RequestId::from_raw(4), None);
+    assert_eq!(
+        h.node.respond(token, payload(b"x")),
+        Err(MessageError::NoRoute(h.id(2)))
+    );
+    let untrusted = ResponseToken::new(stranger(), RequestId::from_raw(4), None);
+    assert_eq!(
+        h.node.respond(untrusted, payload(b"x")),
+        Err(MessageError::NotFound(stranger()))
+    );
+    Ok(())
+}
+
+#[test]
+fn losing_the_last_route_reports_unreachable_and_regaining_it_reachable() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let peer = h.id(1);
+    assert_eq!(events(&h.connect(1, 1)), vec![Event::Reachable(peer)]);
+    assert_eq!(events(&h.link_down(1)), vec![Event::Unreachable(peer)]);
+    assert_eq!(events(&h.connect(1, 1)), vec![Event::Reachable(peer)]);
+    Ok(())
+}
+
+#[test]
+fn reachability_is_reported_once_per_change() -> TestResult {
+    let mut h = Harness::new(4)?;
+    h.adjacent(1, 1);
+    h.adjacent(3, 3);
+    let mut reported = events(&h.lsa(1, 1, &[0, 2], common::PEER_RUN, 4_000_000_000));
+    reported.extend(events(&h.lsa(
+        3,
+        3,
+        &[0, 2],
+        common::PEER_RUN,
+        4_000_000_000,
+    )));
+    reported.extend(events(&h.lsa(
+        1,
+        2,
+        &[1, 3],
+        common::PEER_RUN,
+        4_000_000_000,
+    )));
+    assert_eq!(
+        reported,
+        vec![
+            Event::Reachable(h.id(1)),
+            Event::Reachable(h.id(3)),
+            Event::Reachable(h.id(2)),
+        ]
+    );
+    assert!(events(&h.lsa(1, 2, &[1, 3], common::PEER_RUN, 4_000_000_000)).is_empty());
+    assert!(
+        events(&h.link_down(1)).is_empty(),
+        "every node is still reachable over link 3"
+    );
+    let mut lost = vec![h.id(1), h.id(2), h.id(3)];
+    lost.sort();
+    assert_eq!(
+        events(&h.link_down(3)),
+        lost.into_iter().map(Event::Unreachable).collect::<Vec<_>>()
+    );
+    assert!(events(&h.advance(10_000)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_untrusted_claimed_source_is_counted() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let frame = Data {
+        src: stranger(),
+        dst: h.me(),
+        ttl: 4,
+        class: Class::Notification,
+        channel: None,
+        payload: payload(b"who"),
+    };
+    assert!(events(&h.deliver(1, frame)).is_empty());
+    assert_eq!(h.node.counters().messages_untrusted, 1);
+    Ok(())
+}
+
+#[test]
+fn a_relay_without_a_route_counts_the_frame() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    let mut frame = h.data_from(1, Class::Notification, None, b"on");
+    frame.dst = h.id(2);
+    assert!(sent(&h.deliver(1, frame.clone())).is_empty());
+    assert_eq!(h.node.counters().frames_unroutable, 1);
+
+    h.connect(2, 2);
+    frame.ttl = 1;
+    assert!(sent(&h.deliver(1, frame.clone())).is_empty());
+    assert_eq!(h.node.counters().frames_unroutable, 2);
+
+    frame.ttl = 2;
+    assert_eq!(sent(&h.deliver(1, frame)).len(), 1);
+    assert_eq!(h.node.counters().frames_unroutable, 2);
+    Ok(())
+}
+
+#[test]
+fn a_frame_that_does_not_decode_is_counted() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.node
+        .receive(h.now, LinkId::from_raw(1), &[0xff, 0x00, 0x01]);
+    assert!(h.drain().is_empty());
+    assert_eq!(h.node.counters().frames_malformed, 1);
+    Ok(())
+}
+
+#[test]
+fn a_request_keeps_its_stamp_on_every_retry() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let c = channel(1);
+    h.node.open_channel(h.id(1), c)?;
+    h.node
+        .request(h.now, h.id(1), Some(c), payload(b"x"), 10_000)?;
+    let mut stamps: Vec<_> = sent(&h.drain())
+        .into_iter()
+        .map(|(_, d)| d.channel)
+        .collect();
+    stamps.extend(sent(&h.advance(4_000)).into_iter().map(|(_, d)| d.channel));
+    assert_eq!(stamps, vec![stamp(c, RUN, 1); 3]);
+    Ok(())
+}

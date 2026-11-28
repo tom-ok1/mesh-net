@@ -1,0 +1,549 @@
+//! Requests, notifications, channels and notices across a simulated mesh
+//! (docs/adr/0021, messaging-sim; docs/adr/0019, N8 to N18).
+
+use std::collections::BTreeMap;
+
+use messaging_sim::{
+    ChannelId, Config, DataClass, DataFault, Event, LinkId, MessageError, NodeKey, RequestId,
+    ResponseToken, Sim, Time,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Runs `ms` while every running node answers every copy of a request it is handed
+/// at once, with the payload it was sent prefixed by `re:`.
+fn run_answering(sim: &mut Sim, ms: u64) -> TestResult {
+    let until = sim.now().plus_millis(ms);
+    while let Some(arrival) = sim.next_delivery(until)? {
+        if let Event::Request { token, payload, .. } = &arrival.event
+            && sim.is_running(arrival.node)
+        {
+            let mut reply = b"re:".to_vec();
+            reply.extend_from_slice(payload);
+            match sim.respond(arrival.node, *token, &reply) {
+                Ok(()) => {}
+                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How each request of node `i` ended, by id: (instant, answer payload or `None`
+/// for a timeout), every end listed.
+type Ends = BTreeMap<RequestId, Vec<(Time, Option<Option<Vec<u8>>>)>>;
+
+fn results(sim: &Sim, i: usize) -> Ends {
+    let mut out: BTreeMap<RequestId, Vec<_>> = BTreeMap::new();
+    for (at, event) in sim.events(i) {
+        match event {
+            Event::Answered { request, payload } => {
+                out.entry(*request)
+                    .or_default()
+                    .push((*at, Some(payload.clone())));
+            }
+            Event::TimedOut { request } => out.entry(*request).or_default().push((*at, None)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn count(sim: &Sim, i: usize, since: Time, wanted: &Event) -> usize {
+    sim.events(i)
+        .iter()
+        .filter(|(at, e)| *at >= since && e == wanted)
+        .count()
+}
+
+fn line(seed: u64, n: usize) -> TestResult<(Sim, Vec<LinkId>)> {
+    let mut sim = Sim::new(seed, n, Config::default())?;
+    let links = (1..n).map(|i| sim.connect(i - 1, i)).collect();
+    sim.run_for(10_000)?;
+    sim.check_converged()?;
+    Ok((sim, links))
+}
+
+#[test]
+fn request_across_a_partition_is_answered_after_the_heal_before_its_deadline() -> TestResult {
+    let (mut sim, links) = line(3, 3)?;
+    sim.disconnect(links[1]);
+    sim.run_for(5_000)?;
+    let start = sim.now();
+    let id = sim.request(0, 2, None, b"q", 30_000)?;
+    run_answering(&mut sim, 8_000)?;
+    assert!(results(&sim, 0).is_empty(), "answered across a partition");
+    assert!(
+        sim.events(2)
+            .iter()
+            .all(|(_, e)| !matches!(e, Event::Request { .. }))
+    );
+
+    sim.reconnect(links[1]);
+    run_answering(&mut sim, 10_000)?;
+    let ended = results(&sim, 0);
+    let ends = ended.get(&id).ok_or("no result")?;
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].1, Some(Some(b"re:q".to_vec())));
+    assert!(ends[0].0 < start.plus_millis(30_000));
+    Ok(())
+}
+
+#[test]
+fn request_lost_on_a_dying_link_is_answered_over_another_route() -> TestResult {
+    let mut sim = Sim::new(11, 4, Config::default())?;
+    for i in 0..4 {
+        sim.connect(i, (i + 1) % 4);
+    }
+    sim.run_for(10_000)?;
+    sim.check_converged()?;
+    let target = sim.id(2).ok_or("no node 2")?;
+    let first = sim
+        .node(0)
+        .and_then(|n| n.next_hop(&target))
+        .ok_or("no route")?;
+    let start = sim.now();
+    let id = sim.request(0, 2, None, b"q", 20_000)?;
+    sim.disconnect(first);
+    run_answering(&mut sim, 900)?;
+    let ended = results(&sim, 0);
+    let ends = ended
+        .get(&id)
+        .ok_or("not answered before the first retry")?;
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].1, Some(Some(b"re:q".to_vec())));
+    assert!(ends[0].0 < start.plus_millis(900));
+    let copies = sim
+        .events(2)
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Request { .. }))
+        .count();
+    assert_eq!(copies, 1, "the first copy was lost with its link");
+    Ok(())
+}
+
+#[test]
+fn a_lost_response_is_made_up_by_a_retry() -> TestResult {
+    let (mut sim, _) = line(5, 2)?;
+    let mut dropped = false;
+    sim.set_data_fault(move |arrival| {
+        if arrival.class == DataClass::Response && !dropped {
+            dropped = true;
+            DataFault::Drop
+        } else {
+            DataFault::Deliver
+        }
+    });
+    let id = sim.request(0, 1, None, b"q", 10_000)?;
+    run_answering(&mut sim, 15_000)?;
+    let ended = results(&sim, 0);
+    assert_eq!(
+        ended
+            .get(&id)
+            .map(|ends| ends.iter().map(|e| e.1.clone()).collect::<Vec<_>>()),
+        Some(vec![Some(Some(b"re:q".to_vec()))])
+    );
+    let copies = sim
+        .events(1)
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Request { .. }))
+        .count();
+    assert!(copies >= 2, "{copies} copies");
+    assert!(sim.counters(0).request_retransmissions >= 1);
+    Ok(())
+}
+
+struct Gen(u64);
+
+impl Gen {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+
+    fn index(&mut self, n: usize) -> usize {
+        usize::try_from(self.below(u64::try_from(n).unwrap_or(1))).unwrap_or(0)
+    }
+}
+
+struct Issued {
+    from: usize,
+    id: RequestId,
+    at: Time,
+    deadline: Time,
+}
+
+/// Five nodes in a ring with one chord; links flap and nodes crash and come back
+/// while requests are made, then the mesh heals. Returns what was asked and when
+/// each node crashed.
+fn flapping(seed: u64) -> TestResult<(Sim, Vec<Issued>, Vec<Vec<Time>>)> {
+    let n = 5;
+    let mut sim = Sim::new(seed, n, Config::default())?;
+    let mut links: Vec<LinkId> = (0..n).map(|i| sim.connect(i, (i + 1) % n)).collect();
+    links.push(sim.connect(0, 2));
+    sim.run_for(5_000)?;
+    let mut rng = Gen(seed);
+    let mut issued = Vec::new();
+    let mut crashes = vec![Vec::new(); n];
+    for _ in 0..40 {
+        match rng.below(10) {
+            0 | 1 => {
+                if let Some(link) = links.get(rng.index(links.len())) {
+                    sim.disconnect(*link);
+                }
+            }
+            2 | 3 => {
+                if let Some(link) = links.get(rng.index(links.len())) {
+                    sim.reconnect(*link);
+                }
+            }
+            4 => {
+                let i = rng.index(n);
+                if sim.is_running(i) {
+                    sim.crash(i);
+                    if let Some(log) = crashes.get_mut(i) {
+                        log.push(sim.now());
+                    }
+                }
+            }
+            5 => {
+                let i = rng.index(n);
+                if !sim.is_running(i) {
+                    sim.revive(i)?;
+                }
+            }
+            _ => {
+                let from = rng.index(n);
+                let to = (from + 1 + rng.index(n - 1)) % n;
+                let deadline_ms = 1_000 + rng.below(15_000);
+                if sim.is_running(from) {
+                    let at = sim.now();
+                    let id = sim.request(from, to, None, b"q", deadline_ms)?;
+                    issued.push(Issued {
+                        from,
+                        id,
+                        at,
+                        deadline: at.plus_millis(deadline_ms),
+                    });
+                }
+            }
+        }
+        run_answering(&mut sim, rng.below(1_000))?;
+    }
+    for i in 0..n {
+        if !sim.is_running(i) {
+            sim.revive(i)?;
+        }
+    }
+    for link in &links {
+        sim.reconnect(*link);
+    }
+    run_answering(&mut sim, 30_000)?;
+    Ok((sim, issued, crashes))
+}
+
+#[test]
+fn every_request_gets_exactly_one_result_under_random_flaps() -> TestResult {
+    let mut checked = 0;
+    let mut answered = 0;
+    for seed in 0..100 {
+        let (sim, issued, crash_log) = flapping(seed)?;
+        for req in &issued {
+            let crashed = crash_log[req.from]
+                .iter()
+                .any(|t| *t >= req.at && *t <= req.deadline);
+            if crashed {
+                continue;
+            }
+            let ended = results(&sim, req.from);
+            let ends = ended.get(&req.id).cloned().unwrap_or_default();
+            assert_eq!(
+                ends.len(),
+                1,
+                "seed {seed}: request {:?} of node {} ended {} times",
+                req.id,
+                req.from,
+                ends.len()
+            );
+            assert!(
+                ends[0].0 <= req.deadline && ends[0].0 >= req.at,
+                "seed {seed}: request {:?} ended at {:?}, deadline {:?}",
+                req.id,
+                ends[0].0,
+                req.deadline
+            );
+            checked += 1;
+            if ends[0].1.is_some() {
+                answered += 1;
+            }
+        }
+        for i in 0..sim.len() {
+            assert_eq!(sim.pending_requests(i), 0, "seed {seed}: node {i}");
+        }
+    }
+    assert!(checked > 500, "only {checked} requests checked");
+    assert!(answered > checked / 2, "{answered} of {checked} answered");
+    Ok(())
+}
+
+#[test]
+fn a_restart_is_reported_to_every_node_without_a_message() -> TestResult {
+    let (mut sim, _) = line(21, 4)?;
+    let restarted = sim.id(2).ok_or("no node 2")?;
+    let since = sim.now();
+    sim.restart(2)?;
+    sim.run_for(10_000)?;
+    for i in [0, 1, 3] {
+        assert_eq!(
+            count(&sim, i, since, &Event::Restarted(restarted)),
+            1,
+            "node {i}"
+        );
+    }
+
+    let since = sim.now();
+    sim.restart_with_clock(2, 1)?;
+    sim.run_for(10_000)?;
+    for i in [0, 1, 3] {
+        assert_eq!(
+            count(&sim, i, since, &Event::Restarted(restarted)),
+            1,
+            "node {i}, clock set back"
+        );
+    }
+    assert!(
+        (0..4).all(|i| sim
+            .events(i)
+            .iter()
+            .all(|(_, e)| !matches!(e, Event::Notification { .. } | Event::Request { .. }))),
+        "a message was sent"
+    );
+    Ok(())
+}
+
+#[test]
+fn partition_reports_unreachable_and_heal_reachable() -> TestResult {
+    let (mut sim, links) = line(31, 4)?;
+    let ids: Vec<_> = (0..4)
+        .map(|i| sim.id(i).ok_or("no node"))
+        .collect::<Result<_, _>>()?;
+    let cut = sim.now();
+    sim.disconnect(links[1]);
+    sim.run_for(10_000)?;
+    for (i, far) in [(0, [2, 3]), (1, [2, 3]), (2, [0, 1]), (3, [0, 1])] {
+        for f in far {
+            assert_eq!(
+                count(&sim, i, cut, &Event::Unreachable(ids[f])),
+                1,
+                "{i} of {f}"
+            );
+        }
+        let near = (0..4).filter(|j| *j != i && !far.contains(j));
+        for j in near {
+            assert_eq!(count(&sim, i, cut, &Event::Unreachable(ids[j])), 0);
+        }
+    }
+    let heal = sim.now();
+    sim.reconnect(links[1]);
+    sim.run_for(10_000)?;
+    for (i, far) in [(0, [2, 3]), (1, [2, 3]), (2, [0, 1]), (3, [0, 1])] {
+        for f in far {
+            let seen: Vec<bool> = sim
+                .events(i)
+                .iter()
+                .filter(|(at, _)| *at >= heal)
+                .filter_map(|(_, e)| match e {
+                    Event::Reachable(n) if *n == ids[f] => Some(true),
+                    Event::Unreachable(n) if *n == ids[f] => Some(false),
+                    _ => None,
+                })
+                .collect();
+            let alternates = seen
+                .iter()
+                .enumerate()
+                .all(|(k, reachable)| *reachable == (k % 2 == 0));
+            assert!(
+                alternates && seen.last() == Some(&true),
+                "{i} of {f}: {seen:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn channel_peer_restart_is_reported_before_the_first_message_of_the_new_run() -> TestResult {
+    let (mut sim, _) = line(41, 2)?;
+    let c = ChannelId::from_bytes([7; 16]);
+    sim.open_channel(0, 1, c)?;
+    sim.open_channel(1, 0, c)?;
+    sim.notify(1, 0, Some(c), b"old")?;
+    sim.run_for(1_000)?;
+    sim.restart(1)?;
+    sim.open_channel(1, 0, c)?;
+    sim.run_for(10_000)?;
+    sim.notify(1, 0, Some(c), b"new")?;
+    sim.run_for(1_000)?;
+    let peer = sim.id(1).ok_or("no node 1")?;
+    let notices: Vec<&Event> = sim
+        .events(0)
+        .iter()
+        .map(|(_, e)| e)
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Restarted(_)
+                    | Event::ChannelPeerRestarted { .. }
+                    | Event::Notification { .. }
+            )
+        })
+        .collect();
+    let notified = |bytes: &[u8]| Event::Notification {
+        claimed: peer,
+        channel: Some(c),
+        payload: bytes.to_vec(),
+    };
+    assert_eq!(
+        notices,
+        vec![
+            &notified(b"old"),
+            &Event::Restarted(peer),
+            &Event::ChannelPeerRestarted { peer, channel: c },
+            &notified(b"new"),
+        ]
+    );
+    Ok(())
+}
+
+/// Node 0 reaches node 2 over node 1 or, longer, over nodes 3 and 4. Returns the
+/// sim and the link 0-1.
+fn two_paths(seed: u64) -> TestResult<(Sim, LinkId)> {
+    let mut sim = Sim::new(seed, 5, Config::default())?;
+    let short = sim.connect(0, 1);
+    sim.connect(1, 2);
+    sim.connect(0, 3);
+    sim.connect(3, 4);
+    sim.connect(4, 2);
+    sim.run_for(10_000)?;
+    sim.check_converged()?;
+    Ok((sim, short))
+}
+
+fn received_on(sim: &Sim, at: usize, c: ChannelId) -> Vec<u32> {
+    sim.events(at)
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Notification {
+                channel: Some(ch),
+                payload,
+                ..
+            } if *ch == c => Some(u32::from_be_bytes(payload.as_slice().try_into().ok()?)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stream(sim: &mut Sim, short: LinkId, c: ChannelId) -> TestResult {
+    for k in 0u32..300 {
+        if k % 50 == 10 {
+            sim.disconnect(short);
+        }
+        if k % 50 == 30 {
+            sim.reconnect(short);
+        }
+        match sim.notify(0, 2, Some(c), &k.to_be_bytes()) {
+            Ok(()) => {}
+            Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+            Err(e) => return Err(e),
+        }
+        sim.run_for(3)?;
+    }
+    sim.run_for(2_000)?;
+    Ok(())
+}
+
+#[test]
+fn notifications_on_a_channel_never_go_back_across_a_route_change() -> TestResult {
+    let (mut sim, short) = two_paths(51)?;
+    let c = ChannelId::from_bytes([5; 16]);
+    sim.open_channel(0, 2, c)?;
+    sim.open_channel(2, 0, c)?;
+    stream(&mut sim, short, c)?;
+    let got = received_on(&sim, 2, c);
+    assert!(got.len() > 100, "only {} arrived", got.len());
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "went back: {got:?}");
+    Ok(())
+}
+
+#[test]
+fn notifications_on_a_channel_never_go_back_under_a_delaying_fault() -> TestResult {
+    let (mut sim, short) = two_paths(52)?;
+    let c = ChannelId::from_bytes([5; 16]);
+    sim.open_channel(0, 2, c)?;
+    sim.open_channel(2, 0, c)?;
+    let mut k = 0u64;
+    sim.set_data_fault(move |arrival| {
+        k += 1;
+        match (arrival.class, k % 7) {
+            (DataClass::Notification, 0) => DataFault::Delay(40),
+            (DataClass::Notification, 3) => DataFault::Duplicate(25),
+            _ => DataFault::Deliver,
+        }
+    });
+    stream(&mut sim, short, c)?;
+    let got = received_on(&sim, 2, c);
+    assert!(got.len() > 100, "only {} arrived", got.len());
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "went back: {got:?}");
+    assert!(
+        sim.counters(2).notifications_stale > 0,
+        "nothing was reordered"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_response_to_an_untrusted_node_fails_at_once() -> TestResult {
+    let (mut sim, _) = line(61, 2)?;
+    let stranger = NodeKey::from_seed([0xab; 32]).node_id();
+    let token = ResponseToken::new(stranger, RequestId::from_raw(1), None);
+    let err = sim.respond(0, token, b"x").err().ok_or("accepted")?;
+    assert_eq!(
+        err.downcast_ref::<MessageError>(),
+        Some(&MessageError::NotFound(stranger))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_channel_that_is_not_open_fails_at_the_call() -> TestResult {
+    let (mut sim, _) = line(62, 2)?;
+    let c = ChannelId::from_bytes([1; 16]);
+    let err = sim
+        .request(0, 1, Some(c), b"x", 1_000)
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(
+        err.downcast_ref::<MessageError>(),
+        Some(MessageError::ChannelNotOpen { .. })
+    ));
+    assert_eq!(sim.pending_requests(0), 0);
+    Ok(())
+}
+
+#[test]
+fn same_seed_gives_the_same_events() -> TestResult {
+    let (a, issued_a, _) = flapping(77)?;
+    let (b, issued_b, _) = flapping(77)?;
+    assert!(!issued_a.is_empty());
+    assert_eq!(issued_a.len(), issued_b.len());
+    for i in 0..a.len() {
+        assert!(!a.events(i).is_empty());
+        assert_eq!(a.events(i), b.events(i), "node {i}");
+        assert_eq!(a.counters(i), b.counters(i), "node {i}");
+    }
+    Ok(())
+}

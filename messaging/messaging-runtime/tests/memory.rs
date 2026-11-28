@@ -15,8 +15,8 @@ use messaging_link::{
 };
 use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
 use messaging_runtime::{
-    Event, LinkRuntime, NextEvent, Notice, Pattern, RequestError, Runtime, RuntimeConfig,
-    RuntimeError, Source, Status, Topic,
+    ChannelId, Event, LinkRuntime, MAX_OPEN_CHANNELS, NextEvent, Notice, Pattern, RequestError,
+    RequestId, Runtime, RuntimeConfig, RuntimeError, Source, Status, Topic,
 };
 use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use tokio::sync::{mpsc, watch};
@@ -213,6 +213,7 @@ fn delivery(event: Event) -> Option<Delivery> {
 struct Running {
     nodes: Vec<Box<dyn Runtime>>,
     delivered: Vec<VecDeque<Delivery>>,
+    events: Vec<VecDeque<Event>>,
 }
 
 /// Awaits `next` of every node, or of `only`, until one is delivered a payload. The
@@ -238,16 +239,36 @@ async fn turn(
     .await
 }
 
-fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, event: Event) {
-    let Some(delivery) = delivery(event) else {
-        return;
-    };
-    if delivered.len() <= i {
-        delivered.resize_with(i + 1, VecDeque::new);
+fn push_at<T>(queues: &mut Vec<VecDeque<T>>, i: usize, item: T) {
+    if queues.len() <= i {
+        queues.resize_with(i + 1, VecDeque::new);
     }
-    if let Some(queue) = delivered.get_mut(i) {
-        queue.push_back(delivery);
+    if let Some(queue) = queues.get_mut(i) {
+        queue.push_back(item);
     }
+}
+
+/// Keeps every event of node `i`, and apart the notifications and publishes.
+fn file(
+    delivered: &mut Vec<VecDeque<Delivery>>,
+    events: &mut Vec<VecDeque<Event>>,
+    i: usize,
+    event: Event,
+) {
+    push_at(events, i, event.clone());
+    if let Some(delivery) = delivery(event) {
+        push_at(delivered, i, delivery);
+    }
+}
+
+/// Takes the first event of `queue` that `wanted` accepts.
+fn take_first(
+    queue: Option<&mut VecDeque<Event>>,
+    wanted: &impl Fn(&Event) -> bool,
+) -> Option<Event> {
+    let queue = queue?;
+    let at = queue.iter().position(wanted)?;
+    queue.remove(at)
 }
 
 impl Running {
@@ -262,11 +283,15 @@ impl Running {
     }
 
     async fn turn_for(&mut self, only: Option<usize>, ms: u64) -> Result<(), RuntimeError> {
-        let Self { nodes, delivered } = self;
+        let Self {
+            nodes,
+            delivered,
+            events,
+        } = self;
         let turning = async {
             loop {
                 let (i, event) = turn(nodes, only).await?;
-                file(delivered, i, event);
+                file(delivered, events, i, event);
             }
         };
         match tokio::time::timeout(Duration::from_millis(ms), turning).await {
@@ -302,17 +327,62 @@ impl Running {
     }
 
     async fn next_delivery(&mut self, i: usize) -> TestResult<Delivery> {
-        let Self { nodes, delivered } = self;
+        let Self {
+            nodes,
+            delivered,
+            events,
+        } = self;
         let waiting = async {
             loop {
                 if let Some(delivery) = delivered.get_mut(i).and_then(VecDeque::pop_front) {
                     return Ok::<_, RuntimeError>(delivery);
                 }
                 let (to, event) = turn(nodes, None).await?;
-                file(delivered, to, event);
+                file(delivered, events, to, event);
             }
         };
         Ok(tokio::time::timeout(Duration::from_secs(10), waiting).await??)
+    }
+
+    /// Takes the first event of node `i` that `wanted` accepts, turning the nodes, or
+    /// only node `i` with `alone`, for at most `ms` until one is returned. The events
+    /// it does not take stay for later calls.
+    async fn event_where(
+        &mut self,
+        i: usize,
+        alone: bool,
+        ms: u64,
+        wanted: impl Fn(&Event) -> bool,
+    ) -> Result<Option<Event>, RuntimeError> {
+        let Self {
+            nodes,
+            delivered,
+            events,
+        } = self;
+        let only = alone.then_some(i);
+        let waiting = async {
+            loop {
+                if let Some(event) = take_first(events.get_mut(i), &wanted) {
+                    return Ok::<_, RuntimeError>(event);
+                }
+                let (to, event) = turn(nodes, only).await?;
+                file(delivered, events, to, event);
+            }
+        };
+        match tokio::time::timeout(Duration::from_millis(ms), waiting).await {
+            Ok(event) => event.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Like [`Running::event_where`], with every node turning.
+    async fn event(
+        &mut self,
+        i: usize,
+        ms: u64,
+        wanted: impl Fn(&Event) -> bool,
+    ) -> Result<Option<Event>, RuntimeError> {
+        self.event_where(i, false, ms, wanted).await
     }
 }
 
@@ -320,13 +390,84 @@ struct Mesh {
     running: Running,
     ids: Vec<NodeId>,
     net: Arc<Mutex<Net>>,
+    plan: Plan,
 }
+
+/// What a node of a [`Mesh`] is built from, so that a test can start it again.
+struct Plan {
+    seeds: Vec<[u8; 32]>,
+    keys: Vec<PeerKey>,
+    trusted: TrustedKeys,
+    config: Config,
+    writer_queue: usize,
+    dials: Vec<(usize, usize)>,
+    net: Arc<Mutex<Net>>,
+}
+
+impl Plan {
+    /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
+    /// links.
+    fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        let (inbox_tx, inbox) = mpsc::unbounded_channel();
+        self.net
+            .lock()
+            .map_err(|_| "poisoned")?
+            .inboxes
+            .insert(i, inbox_tx);
+        let transport = MemTransport {
+            me: i,
+            keys: self.keys.clone(),
+            inbox: tokio::sync::Mutex::new(inbox),
+            net: Arc::clone(&self.net),
+        };
+        let node = Node::new(
+            NodeKey::from_seed(seed),
+            self.trusted.clone(),
+            self.config,
+            1,
+            Run::from_raw(run),
+            Time::ZERO,
+        )?;
+        let dial = self
+            .dials
+            .iter()
+            .filter(|(from, _)| *from == i)
+            .map(|(_, to)| *to)
+            .collect();
+        let runtime_config = RuntimeConfig {
+            redial_after_ms: 200,
+            writer_queue: self.writer_queue,
+            ..RuntimeConfig::default()
+        };
+        Ok(LinkRuntime::new(node, transport, dial, runtime_config))
+    }
+}
+
+const MESH_PROTO: Config = Config {
+    hello_interval_ms: 100,
+    dead_interval_ms: 400,
+    lsa_refresh_ms: 2_000,
+    lsa_lifetime_ms: 6_000,
+    hop_decrement_ms: 100,
+    lsa_holddown_ms: 200,
+    default_ttl: 16,
+};
 
 fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
     mesh_with(n, dials, RuntimeConfig::default().writer_queue)
 }
 
 fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestResult<Mesh> {
+    mesh_of(n, dials, writer_queue, MESH_PROTO)
+}
+
+fn mesh_of(
+    n: usize,
+    dials: &[(usize, usize)],
+    writer_queue: usize,
+    config: Config,
+) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
         .collect();
@@ -340,49 +481,25 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
         .collect();
     let trusted = TrustedKeys::new(ids.iter().copied())?;
     let net = Arc::new(Mutex::new(Net::default()));
-    let config = Config {
-        hello_interval_ms: 100,
-        dead_interval_ms: 400,
-        lsa_refresh_ms: 2_000,
-        lsa_lifetime_ms: 6_000,
-        hop_decrement_ms: 100,
-        lsa_holddown_ms: 200,
-        default_ttl: 16,
+    let plan = Plan {
+        seeds,
+        keys,
+        trusted,
+        config,
+        writer_queue,
+        dials: dials.to_vec(),
+        net: Arc::clone(&net),
     };
     let mut running = Running::default();
-    for (i, seed) in seeds.iter().enumerate() {
-        let (inbox_tx, inbox) = mpsc::unbounded_channel();
-        net.lock()
-            .map_err(|_| "poisoned")?
-            .inboxes
-            .insert(i, inbox_tx);
-        let transport = MemTransport {
-            me: i,
-            keys: keys.clone(),
-            inbox: tokio::sync::Mutex::new(inbox),
-            net: Arc::clone(&net),
-        };
-        let node = Node::new(
-            NodeKey::from_seed(*seed),
-            trusted.clone(),
-            config,
-            1,
-            Run::from_raw(u64::try_from(i)?),
-            Time::ZERO,
-        )?;
-        let dial = dials
-            .iter()
-            .filter(|(from, _)| *from == i)
-            .map(|(_, to)| *to)
-            .collect();
-        let runtime_config = RuntimeConfig {
-            redial_after_ms: 200,
-            writer_queue,
-            ..RuntimeConfig::default()
-        };
-        running.start(LinkRuntime::new(node, transport, dial, runtime_config));
+    for i in 0..n {
+        running.start(plan.runtime(i, u64::try_from(i)?)?);
     }
-    Ok(Mesh { running, ids, net })
+    Ok(Mesh {
+        running,
+        ids,
+        net,
+        plan,
+    })
 }
 
 #[test]
@@ -420,6 +537,7 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
         mut running,
         ids,
         net,
+        ..
     } = mesh(2, &[(0, 1)]).unwrap();
     let peer = ids[1];
     assert!(
@@ -452,6 +570,7 @@ async fn a_dropped_runtime_stops_its_tasks_and_is_seen_as_gone() -> TestResult {
         mut running,
         ids,
         net,
+        ..
     } = mesh(2, &[(0, 1)]).unwrap();
     let peer = ids[1];
     assert!(
@@ -504,6 +623,7 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
         mut running,
         ids,
         net,
+        ..
     } = mesh(2, &[(0, 1)]).unwrap();
     let peer = ids[1];
     assert!(
@@ -532,6 +652,7 @@ async fn link_whose_writer_queue_overflows_is_dropped() -> TestResult {
         mut running,
         ids,
         net,
+        ..
     } = mesh_with(2, &[(0, 1)], 4).unwrap();
     let peer = ids[1];
     assert!(
@@ -714,6 +835,7 @@ async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
         mut running,
         ids,
         net,
+        ..
     } = mesh_with(2, &[(0, 1)], 4).unwrap();
     let peer = ids[1];
     running.nodes[1].subscribe(pattern("**").unwrap()).unwrap();
@@ -1332,5 +1454,422 @@ async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
             "nothing announced on interface {interface}"
         );
     }
+    Ok(())
+}
+
+const CHANNEL: ChannelId = ChannelId::from_bytes([7; 16]);
+const WAIT_MS: u64 = 10_000;
+
+fn is_request(event: &Event) -> bool {
+    matches!(event, Event::Request { .. })
+}
+
+fn answered(id: RequestId) -> impl Fn(&Event) -> bool {
+    move |event| matches!(event, Event::Answered { request, .. } if *request == id)
+}
+
+fn timed_out(id: RequestId) -> impl Fn(&Event) -> bool {
+    move |event| matches!(event, Event::TimedOut { request } if *request == id)
+}
+
+fn is(wanted: Event) -> impl Fn(&Event) -> bool {
+    move |event| *event == wanted
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    assert_eq!(running.nodes[0].status().links_ended_full_queue, 0);
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
+    }
+    let status = running.nodes[0].status();
+    assert!(
+        !status.adjacent.contains(&peer),
+        "a link whose queue was full for a notification was kept"
+    );
+    assert_eq!(status.links_ended_full_queue, 1);
+    assert_eq!(status.publishes_dropped, 0);
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.adjacent.contains(&peer)
+                && s.reachable.contains(&peer))
+            .await?,
+        "the link was not made again"
+    );
+    running.nodes[0]
+        .notify(peer, None, b"again".to_vec())
+        .unwrap();
+    assert_eq!(running.next_delivery(1).await?.payload, b"again".to_vec());
+    assert_eq!(running.nodes[0].status().links_ended_full_queue, 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_answered_across_three_runtimes() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.reachable.contains(&ids[2]))
+            .await?
+    );
+    assert!(!running.nodes[0].status().adjacent.contains(&ids[2]));
+    let deadline = Duration::from_secs(5);
+    let id = running.nodes[0]
+        .request(ids[2], None, b"ask".to_vec(), deadline)
+        .unwrap();
+    let Some(Event::Request {
+        claimed,
+        channel,
+        token,
+        remaining,
+        payload,
+    }) = running.event(2, WAIT_MS, is_request).await?
+    else {
+        panic!("the request never reached the far node");
+    };
+    assert_eq!((claimed, channel, payload), (ids[0], None, b"ask".to_vec()));
+    assert!(remaining <= deadline && remaining > Duration::from_secs(4));
+    running.nodes[2].respond(token, b"answer".to_vec()).unwrap();
+    assert_eq!(
+        running.event(0, WAIT_MS, answered(id)).await?,
+        Some(Event::Answered {
+            request: id,
+            payload: Some(b"answer".to_vec())
+        })
+    );
+    assert_eq!(running.nodes[0].status().pending_requests, 0);
+    running.advance(6_000).await?;
+    assert!(
+        !running.events[0].iter().any(timed_out(id)),
+        "an answered request also timed out"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_survives_a_cut_and_redialed_link() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&ids[1]))
+            .await?
+    );
+    let id = running.nodes[0]
+        .request(ids[1], None, b"ask".to_vec(), Duration::from_secs(20))
+        .unwrap();
+    let Some(Event::Request { token, .. }) = running.event(1, WAIT_MS, is_request).await? else {
+        panic!("the first copy never arrived");
+    };
+    cut(&net, 0, 1).unwrap();
+    running.nodes[1]
+        .respond(token, b"lost on the cut link".to_vec())
+        .unwrap();
+    let Some(Event::Request { token, .. }) = running.event(1, WAIT_MS, is_request).await? else {
+        panic!("the request was not sent again over the new link");
+    };
+    running.nodes[1].respond(token, b"answer".to_vec()).unwrap();
+    assert_eq!(
+        running.event(0, WAIT_MS, answered(id)).await?,
+        Some(Event::Answered {
+            request: id,
+            payload: Some(b"answer".to_vec())
+        })
+    );
+    let status = running.nodes[0].status();
+    assert!(status.counters.request_retransmissions >= 1);
+    assert_eq!(status.counters.requests_timed_out, 0);
+    assert_eq!(status.pending_requests, 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_with_no_route_waits_and_is_answered_once_the_link_comes_up() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[(1, 0)]).unwrap();
+    let id = running.nodes[0]
+        .request(ids[1], None, b"wait".to_vec(), Duration::from_secs(30))
+        .unwrap();
+    running.advance_only(0, 3_000).await?;
+    let status = running.nodes[0].status();
+    assert!(!status.reachable.contains(&ids[1]));
+    assert_eq!(status.pending_requests, 1);
+    assert!(
+        running.events.first().is_none_or(VecDeque::is_empty),
+        "a request without a route ended or reported something"
+    );
+    let Some(Event::Request { token, payload, .. }) = running.event(1, WAIT_MS, is_request).await?
+    else {
+        panic!("the request was not sent once the link came up");
+    };
+    assert_eq!(payload, b"wait".to_vec());
+    assert!(running.events[0].contains(&Event::Reachable(ids[1])));
+    running.nodes[1].respond(token, b"here".to_vec()).unwrap();
+    assert_eq!(
+        running.event(0, WAIT_MS, answered(id)).await?,
+        Some(Event::Answered {
+            request: id,
+            payload: Some(b"here".to_vec())
+        })
+    );
+    Ok(())
+}
+
+const QUIET_PROTO: Config = Config {
+    hello_interval_ms: 20_000,
+    dead_interval_ms: 40_000,
+    lsa_refresh_ms: 30_000,
+    lsa_lifetime_ms: 60_000,
+    hop_decrement_ms: 100,
+    lsa_holddown_ms: 200,
+    default_ttl: 16,
+};
+
+#[tokio::test(start_paused = true)]
+async fn a_request_times_out_at_its_deadline_when_nobody_answers() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh_of(2, &[], RuntimeConfig::default().writer_queue, QUIET_PROTO).unwrap();
+    running.advance_only(0, 1_000).await?;
+    let id = running.nodes[0]
+        .request(
+            ids[1],
+            None,
+            b"anyone".to_vec(),
+            Duration::from_millis(2_500),
+        )
+        .unwrap();
+    assert_eq!(
+        running.event_where(0, true, 2_450, timed_out(id)).await?,
+        None,
+        "timed out before its deadline"
+    );
+    assert_eq!(
+        running.event_where(0, true, 100, timed_out(id)).await?,
+        Some(Event::TimedOut { request: id }),
+        "the deadline did not wake the node"
+    );
+    let status = running.nodes[0].status();
+    assert_eq!(status.pending_requests, 0);
+    assert_eq!(status.counters.requests_timed_out, 1);
+
+    for deadline in [Duration::ZERO, Duration::from_micros(999)] {
+        let at_once = running.nodes[0]
+            .request(ids[1], None, b"no time".to_vec(), deadline)
+            .unwrap();
+        assert_eq!(
+            running.event_where(0, true, 1, timed_out(at_once)).await?,
+            Some(Event::TimedOut { request: at_once }),
+            "a request with no whole millisecond left did not end at once"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_returns_unreachable_reachable_and_restarted() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        plan,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let peer = ids[1];
+    assert_eq!(
+        running
+            .event(0, WAIT_MS, is(Event::Reachable(peer)))
+            .await?,
+        Some(Event::Reachable(peer))
+    );
+    running.stop_last();
+    assert_eq!(
+        running
+            .event(0, WAIT_MS, is(Event::Unreachable(peer)))
+            .await?,
+        Some(Event::Unreachable(peer))
+    );
+    assert!(
+        !running.events[0].contains(&Event::Restarted(peer)),
+        "the first run of a node was reported as a restart"
+    );
+    running.start(plan.runtime(1, 99)?);
+    assert_eq!(
+        running
+            .event(0, WAIT_MS, is(Event::Restarted(peer)))
+            .await?,
+        Some(Event::Restarted(peer)),
+        "a node started again with a new run was not reported restarted"
+    );
+    assert_eq!(
+        running
+            .event(0, WAIT_MS, is(Event::Reachable(peer)))
+            .await?,
+        Some(Event::Reachable(peer))
+    );
+    running.advance(3_000).await?;
+    assert!(
+        !running.events[0].contains(&Event::Restarted(peer)),
+        "one restart was reported twice"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_on_a_channel_arrive_in_order_and_an_unopened_channel_drops_them()
+-> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (a, b) = (ids[0], ids[1]);
+    let unopened = ChannelId::from_bytes([8; 16]);
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&b))
+            .await?
+    );
+    assert_eq!(
+        running.nodes[0].notify(b, Some(CHANNEL), b"x".to_vec()),
+        Err(RequestError::ChannelNotOpen {
+            peer: b,
+            channel: CHANNEL
+        })
+    );
+    running.nodes[0].open_channel(b, CHANNEL).unwrap();
+    running.nodes[0].open_channel(b, unopened).unwrap();
+    running.nodes[1].open_channel(a, CHANNEL).unwrap();
+    let sent: Vec<Vec<u8>> = (0..20u8).map(|n| vec![n]).collect();
+    for payload in &sent {
+        running.nodes[0]
+            .notify(b, Some(CHANNEL), payload.clone())
+            .unwrap();
+    }
+    running.nodes[0]
+        .notify(b, Some(unopened), b"dropped".to_vec())
+        .unwrap();
+    running.nodes[0]
+        .notify(b, None, b"marker".to_vec())
+        .unwrap();
+    let mut on_channel = Vec::new();
+    loop {
+        let Some(Event::Notification {
+            claimed,
+            channel,
+            payload,
+        }) = running
+            .event(1, WAIT_MS, |e| matches!(e, Event::Notification { .. }))
+            .await?
+        else {
+            panic!("the marker never arrived");
+        };
+        assert_eq!(claimed, a);
+        match channel {
+            None => break,
+            Some(channel) => {
+                assert_eq!(channel, CHANNEL, "a notification on an unopened channel");
+                on_channel.push(payload);
+            }
+        }
+    }
+    assert_eq!(on_channel, sent);
+    let counters = running.nodes[1].status().counters;
+    assert_eq!(counters.notifications_unopened, 1);
+    assert_eq!(counters.notifications_stale, 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_reports_pending_requests_open_channels_and_counters() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[]).unwrap();
+    let b = ids[1];
+    let other = ChannelId::from_bytes([8; 16]);
+    let stranger = NodeKey::from_seed([99; 32]).node_id();
+    let node = &mut running.nodes[0];
+    let status = node.status();
+    assert_eq!((status.pending_requests, status.open_channels), (0, 0));
+    assert_eq!(status.counters, messaging_runtime::Counters::default());
+
+    node.open_channel(b, CHANNEL).unwrap();
+    node.open_channel(b, CHANNEL).unwrap();
+    node.open_channel(b, other).unwrap();
+    assert_eq!(node.status().open_channels, 2);
+    node.close_channel(b, &other);
+    assert_eq!(node.status().open_channels, 1);
+
+    assert_eq!(
+        node.request(stranger, None, b"?".to_vec(), Duration::from_secs(1)),
+        Err(RequestError::NotFound(stranger))
+    );
+    assert_eq!(
+        node.open_channel(stranger, CHANNEL),
+        Err(RequestError::NotFound(stranger))
+    );
+    assert_eq!(
+        node.notify(b, None, b"?".to_vec()),
+        Err(RequestError::NoRoute(b))
+    );
+    assert_eq!(
+        node.request(b, Some(other), b"?".to_vec(), Duration::from_secs(1)),
+        Err(RequestError::ChannelNotOpen {
+            peer: b,
+            channel: other
+        })
+    );
+    assert_eq!(
+        node.request(b, None, vec![0; MAX_FRAME_LEN], Duration::from_secs(1)),
+        Err(RequestError::PayloadTooLarge)
+    );
+    assert_eq!(node.status().pending_requests, 0);
+
+    node.request(b, Some(CHANNEL), b"long".to_vec(), Duration::MAX)
+        .unwrap();
+    let short = node
+        .request(b, None, b"short".to_vec(), Duration::from_millis(500))
+        .unwrap();
+    assert_eq!(node.status().pending_requests, 2);
+    assert_eq!(
+        running
+            .event_where(0, true, 1_000, timed_out(short))
+            .await?,
+        Some(Event::TimedOut { request: short })
+    );
+    let status = running.nodes[0].status();
+    assert_eq!(status.pending_requests, 1);
+    assert_eq!(status.counters.requests_timed_out, 1);
+    assert_eq!(status.counters.requests_timed_out_early, 0);
+
+    let node = &mut running.nodes[0];
+    for k in 1..MAX_OPEN_CHANNELS {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&u64::try_from(k)?.to_be_bytes());
+        node.open_channel(b, ChannelId::from_bytes(bytes)).unwrap();
+    }
+    assert_eq!(node.status().open_channels, MAX_OPEN_CHANNELS);
+    assert_eq!(
+        node.open_channel(b, other),
+        Err(RequestError::TooManyChannels)
+    );
+    node.open_channel(b, CHANNEL).unwrap();
     Ok(())
 }

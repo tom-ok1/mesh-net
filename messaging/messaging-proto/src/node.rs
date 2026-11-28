@@ -1,13 +1,19 @@
+mod channel;
+mod request;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use messaging_identity::{NodeKey, TrustedKeys, VerifiedLsa};
 use messaging_wire::{
-    Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId,
+    ChannelId, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId,
     Pattern, Payload, Publish, Subscriptions, Topic,
 };
 
+use self::channel::{Channel, RunBook};
+use self::request::Requests;
 use crate::config::{Config, ConfigError};
+use crate::message::Counters;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
@@ -84,8 +90,9 @@ pub enum Output {
         /// The link to close.
         link: LinkId,
     },
-    /// Something for the owner of this node (docs/adr/0021): a notification sent to
-    /// it, or a publish on a topic it subscribes to.
+    /// Something for the owner of this node (docs/adr/0021): a message sent to it, a
+    /// publish on a topic it subscribes to, how one of its requests ended, or what it
+    /// learned about another node.
     Event(Event),
 }
 
@@ -164,6 +171,13 @@ pub struct Node {
     held: BTreeSet<Pattern>,
     seen: BTreeMap<NodeId, SeenWindow>,
     outputs: VecDeque<Output>,
+    requests: Requests,
+    channels: BTreeMap<(NodeId, ChannelId), Channel>,
+    next_number: u64,
+    runs: BTreeMap<NodeId, RunBook>,
+    reported: BTreeSet<NodeId>,
+    counters: Counters,
+    burst: usize,
 }
 
 impl Node {
@@ -203,6 +217,13 @@ impl Node {
             held: BTreeSet::new(),
             seen: BTreeMap::new(),
             outputs: VecDeque::new(),
+            requests: Requests::starting_at(run.as_raw()),
+            channels: BTreeMap::new(),
+            next_number: 1,
+            runs: BTreeMap::new(),
+            reported: BTreeSet::new(),
+            counters: Counters::default(),
+            burst: 0,
         };
         node.originate(now);
         Ok(node)
@@ -228,6 +249,7 @@ impl Node {
         if peer == self.node_id() || !self.trusted.contains(&peer) {
             return;
         }
+        self.burst = 0;
         let before = self.two_way_links();
         self.links.insert(
             link,
@@ -240,13 +262,16 @@ impl Node {
         );
         self.send_hello(link);
         self.after_adjacency_change(now, &before);
+        self.after_input(now);
     }
 
     /// A link went down.
     pub fn link_down(&mut self, now: Time, link: LinkId) {
+        self.burst = 0;
         let before = self.two_way_links();
         self.links.remove(&link);
         self.after_adjacency_change(now, &before);
+        self.after_input(now);
     }
 
     /// One message arrived on `link`. Invalid, unauthenticated or stale frames are dropped.
@@ -254,13 +279,15 @@ impl Node {
         if !self.links.contains_key(&link) {
             return;
         }
+        self.burst = 0;
         match Frame::decode(bytes) {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
-            Err(_) => {}
+            Err(_) => self.counters.frames_malformed += 1,
         }
+        self.after_input(now);
     }
 
     /// Sends `payload` towards `dst` as a notification that names no channel, or
@@ -270,28 +297,8 @@ impl Node {
     ///
     /// Returns [`SendError`] if no route to `dst` is currently known.
     pub fn send(&mut self, dst: NodeId, payload: Payload) -> Result<(), SendError> {
-        let me = self.node_id();
-        if dst == me {
-            self.outputs.push_back(Output::Event(Event::Notification {
-                claimed: me,
-                channel: None,
-                payload: payload.into_bytes(),
-            }));
-            return Ok(());
-        }
-        let link = *self.routes.get(&dst).ok_or(SendError { dst })?;
-        self.transmit(
-            link,
-            &Frame::Data(Data {
-                src: me,
-                dst,
-                ttl: self.config.default_ttl,
-                class: Class::Notification,
-                channel: None,
-                payload,
-            }),
-        );
-        Ok(())
+        self.notify(dst, None, payload)
+            .map_err(|_| SendError { dst })
     }
 
     /// Publishes `payload` on `topic` to the subscribers of the topic that this node
@@ -354,6 +361,7 @@ impl Node {
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
+        self.burst = 0;
         let before = self.two_way_links();
         let dead_ms = self.config.dead_interval_ms;
         let dead: Vec<LinkId> = self
@@ -389,6 +397,21 @@ impl Node {
         }
 
         self.seen.retain(|_, window| window.expires_at() > now);
+        self.after_input(now);
+        self.retry_due(now);
+    }
+
+    /// What every input ends with: requests past their deadline time out before any
+    /// copy is sent, then reachability is reported (docs/adr/0021, M18, M19).
+    fn after_input(&mut self, now: Time) {
+        self.expire(now);
+        self.report_reachability(now);
+    }
+
+    /// What this node dropped, timed out or sent again since it started.
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        self.counters
     }
 
     /// The earliest time [`Node::handle_timeout`] has work to do.
@@ -410,6 +433,7 @@ impl Node {
         dead.chain(expiry)
             .chain(holddown)
             .chain(forget)
+            .chain(self.requests.next_timer())
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
@@ -502,6 +526,7 @@ impl Node {
             }
             return;
         }
+        self.learn_run(origin, verified.body().run);
         let entry = Entry {
             expires_at: now.plus_millis(u64::from(verified.lifetime_ms())),
             lsa: verified,
@@ -575,17 +600,12 @@ impl Node {
 
     fn on_data(&mut self, data: Data) {
         if data.dst == self.node_id() {
-            self.outputs.push_back(Output::Event(Event::Notification {
-                claimed: data.src,
-                channel: None,
-                payload: data.payload.into_bytes(),
-            }));
+            self.deliver_here(data);
             return;
         }
-        if data.ttl <= 1 {
-            return;
-        }
-        let Some(link) = self.routes.get(&data.dst).copied() else {
+        let route = self.routes.get(&data.dst).copied();
+        let Some(link) = route.filter(|_| data.ttl > 1) else {
+            self.counters.frames_unroutable += 1;
             return;
         };
         self.transmit(

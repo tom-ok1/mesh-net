@@ -149,12 +149,13 @@ On a Data frame addressed to this node:
 
 - M10. A claimed sender outside the trust list is dropped and counted.
 - M11. A stamp teaches the sender's run, by the rules of Runs.
-- M12. With a stamp, on an open channel: a run the channel knows, or its first, is
-  taken. One of the sender's earlier runs is old: a notification is dropped and
-  counted, a response ends its request with no payload, a request is handed over.
-  Any other run means the peer restarted: `ChannelPeerRestarted` is emitted, the
-  channel follows the new run and forgets what it handed over (N18). Within one
-  frame the order is `Restarted`, `ChannelPeerRestarted`, then the message.
+- M12. With a stamp, on an open channel, in this order. One of the sender's earlier
+  runs is old, also when the channel still follows it: a notification is dropped
+  and counted, a response ends its request with no payload, a request is handed
+  over. The run the channel follows, or its first, is taken. Any other run means
+  the peer restarted: `ChannelPeerRestarted` is emitted, the channel follows the
+  new run and forgets what it handed over (N18). Within one frame the order is
+  `Restarted`, `ChannelPeerRestarted`, then the message.
 - M13. A notification or a response whose number is at or below the highest handed
   over on the channel is dropped and counted; the response still ends its request,
   with no payload (N16). A request is always handed over, and its number counts as
@@ -177,8 +178,9 @@ Timers and routes:
   `Reachable` for each that joined, the first time included (N14). A request to a
   node that joined, or whose last copy left on a link that no longer exists, is sent
   now and its interval starts again (N9, N11).
-- M20. At most `RETRY_BURST` copies leave per input; the rest are paced. A burst
-  would fill a writer queue and end the link it needs (L6).
+- M20. At most `RETRY_BURST` copies are sent again per input; the rest are paced. A
+  burst would fill a writer queue and end the link it needs (L6). The first copy
+  of a request is not held back (M4).
 - M21. `poll_timeout` covers the next retry and the next deadline.
 
 `Status` gains the counts of M10, M12, M13, M14, M15 and M17, the requests timed
@@ -253,7 +255,9 @@ and the links ended at a full queue.
 - `PendingCreate`, `commit`, `Creation`, `Output::Send`, `receive`,
   `TASK_RESEND_INTERVAL_MS` and `Counters::queries_dropped` go. `Source` no longer
   enters the engine: who is claimed and who is verified is in the signatures.
-- A timer never sends: `handle_timeout` emits no `Request` and no `Notify` (T10).
+- A timer sends one thing only: the DONE of a PENDING task the engine failed at its
+  deadline (O7). `handle_timeout` emits no `Notify` and no other `Request`, so
+  nothing is sent on an interval (T10).
 
 | Constant | Value |
 |----------|-------|
@@ -419,8 +423,8 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
   a publish queued behind an event is not returned after its unsubscribe; each
   start takes a new run.
 - coordination-proto: golden vectors of version 3; every rule O1 to O9 and A1 to
-  A10 by name; no request or notification is ever sent from a timer; and a
-  property test over generated schedules of the contract (copies of a request in
+  A10 by name; a timer sends no notification and no request but the DONE of a task
+  it failed; and a property test over generated schedules of the contract (copies of a request in
   any order, timeouts, notifications lost, notices) in which a task never goes
   back, is never handed over twice while held, and never runs after its cancel.
 - coordination-sim, on line, ring and 100 nodes: a task costs one Create, at most
@@ -446,9 +450,16 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
   exists through its old LSA before the new one arrives. A task can therefore be
   reported lost after a Status of the new run and is then reported again by the
   next Status.
+- While a partition heals, a node on the other side can be reported unreachable
+  and reachable again once more: its LSA of the time of the partition arrives
+  after the first routes. The grace period of a task covers it.
 - A restart of the owner makes a task lost even while its Create has not been
   answered. The Create reaches the new run, and the task is reported again.
 - A task that never reached its owner within its lifetime ends lost, not expired.
+- A copy of a Create that waits in a queue on the way for longer than the owner
+  holds the task, the later of its deadline and 60 s after DONE, still carries
+  time left and is run again. T2 holds only while the owner holds the task
+  (ADR 0019); a slow link makes such a wait possible.
 - An owner that restarted and receives a Cancel with bit 0 set stores the task
   cancelled, so a late Create does not run it. The author then sees cancelled after
   lost.

@@ -6,7 +6,9 @@
 //! mesh routes around it, then relinks once the node is back in range.
 //! The node secures every channel itself, so a peer outside the trust list gets no
 //! link even though the radio carries its bytes. A publish crosses a relay that does
-//! not subscribe without the relay's application seeing it (ADR 0013).
+//! not subscribe without the relay's application seeing it (ADR 0013). A request on
+//! a channel is answered between two nodes, and a node started again with the same
+//! seed is a new run its peer reports restarted (ADR 0021).
 
 mod common;
 
@@ -15,8 +17,8 @@ use std::time::Duration;
 use common::{Running, TestResult};
 use messaging_link_memory::Air;
 use messaging_node::{
-    Config, LinkConfig, NodeId, RuntimeConfig, RuntimeError, Source, StartedWith, Status, Topic,
-    node_id, start_with, start_with_static,
+    ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeConfig, RuntimeError,
+    Source, StartError, StartedWith, Status, Topic, node_id, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -204,6 +206,106 @@ async fn a_peer_outside_the_trust_list_gets_no_link() -> TestResult {
     assert!(
         !advance_until(&mut running, 1, 3_000, |s| s.adjacent.contains(&id(0))).await?,
         "b linked to a, which does not trust it"
+    );
+    Ok(())
+}
+
+fn static_pair(air: &Air) -> Result<Vec<StartedWith>, StartError> {
+    let all = [0, 1];
+    all.iter()
+        .map(|me| {
+            let (transport, _) = air.radio(*me);
+            let mut config = LinkConfig::new(seed(*me), all.iter().map(|i| id(*i)).collect());
+            fast(&mut config);
+            config.dial = me.checked_sub(1).into_iter().collect();
+            start_with_static(config, transport)
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_answered_between_two_messaging_nodes() -> TestResult {
+    let air = Air::new();
+    let mut running = running(static_pair(&air).unwrap());
+    assert!(advance_until(&mut running, 0, 5_000, |s| s.reachable.contains(&id(1))).await?);
+    let channel = ChannelId::from_bytes([3; 16]);
+    running.nodes[0].open_channel(id(1), channel).unwrap();
+    let asked = running.nodes[0]
+        .request(
+            id(1),
+            Some(channel),
+            b"ask".to_vec(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let Some(Event::Request {
+        claimed,
+        channel: on,
+        token,
+        payload,
+        ..
+    }) = running
+        .event(1, WAIT, |e| matches!(e, Event::Request { .. }))
+        .await?
+    else {
+        panic!("the request never arrived");
+    };
+    assert_eq!(
+        (claimed, on, payload),
+        (id(0), Some(channel), b"ask".to_vec())
+    );
+    running.nodes[1].respond(token, b"answer".to_vec()).unwrap();
+    assert_eq!(
+        running
+            .event(0, WAIT, |e| matches!(e, Event::Answered { .. }))
+            .await?,
+        Some(Event::Answered {
+            request: asked,
+            payload: Some(b"answer".to_vec())
+        })
+    );
+    let status = running.nodes[0].status();
+    assert_eq!((status.pending_requests, status.open_channels), (0, 1));
+    running.nodes[0].close_channel(id(1), &channel);
+    assert_eq!(running.nodes[0].status().open_channels, 0);
+    assert_eq!(
+        running.nodes[0].notify(id(1), Some(channel), b"closed".to_vec()),
+        Err(RequestError::ChannelNotOpen {
+            peer: id(1),
+            channel
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_start_takes_a_new_run() -> TestResult {
+    let air = Air::new();
+    let mut running = running(static_pair(&air).unwrap());
+    let restarted = |e: &Event| *e == Event::Restarted(id(1));
+    assert_eq!(
+        running
+            .event(0, WAIT, |e| *e == Event::Reachable(id(1)))
+            .await?,
+        Some(Event::Reachable(id(1)))
+    );
+    running.nodes.pop();
+    assert_eq!(
+        running
+            .event(0, WAIT, |e| *e == Event::Unreachable(id(1)))
+            .await?,
+        Some(Event::Unreachable(id(1)))
+    );
+    assert_eq!(running.event(0, Duration::ZERO, restarted).await?, None);
+    let (transport, _) = air.radio(1);
+    let mut config = LinkConfig::new(seed(1), vec![id(0), id(1)]);
+    fast(&mut config);
+    config.dial = vec![0];
+    running.start(start_with_static(config, transport).unwrap().node);
+    assert_eq!(
+        running.event(0, WAIT, restarted).await?,
+        Some(Event::Restarted(id(1))),
+        "a node started again with the same seed was not seen as a new run"
     );
     Ok(())
 }

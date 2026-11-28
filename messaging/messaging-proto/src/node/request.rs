@@ -1,0 +1,355 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use messaging_wire::{
+    ChannelId, ChannelStamp, Class, Data, Event, Frame, NodeId, Payload, RequestId, ResponseToken,
+};
+
+use super::{LinkId, Node};
+use crate::message::{
+    MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, RETRY_FIRST_MS,
+    RETRY_MAX_MS, RETRY_PACE_MS,
+};
+use crate::time::Time;
+
+/// A request this node sent and that has not ended (docs/adr/0021, M4).
+#[derive(Debug, Clone)]
+struct Pending {
+    dst: NodeId,
+    stamp: Option<ChannelStamp>,
+    payload: Payload,
+    deadline: Time,
+    next_attempt: Option<Time>,
+    interval_ms: u64,
+    restart_interval: bool,
+    sent: bool,
+    sent_via: Option<LinkId>,
+    local: bool,
+}
+
+/// The requests this node holds, the bytes their payloads add up to, and the next
+/// id, a counter that starts at the node's run.
+#[derive(Debug, Clone)]
+pub(super) struct Requests {
+    pending: BTreeMap<RequestId, Pending>,
+    bytes: usize,
+    next: u64,
+}
+
+impl Requests {
+    pub(super) fn starting_at(run: u64) -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            bytes: 0,
+            next: run,
+        }
+    }
+
+    fn allocate(&mut self) -> RequestId {
+        let id = RequestId::from_raw(self.next);
+        self.next = self.next.wrapping_add(1);
+        id
+    }
+
+    /// Whether a response from `src` naming `id` ends a pending request (M15).
+    pub(super) fn matches(&self, id: RequestId, src: NodeId) -> bool {
+        self.pending.get(&id).is_some_and(|p| p.dst == src)
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        let Some(p) = self.pending.remove(&id) else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(p.payload.as_bytes().len());
+        true
+    }
+
+    fn insert(&mut self, id: RequestId, pending: Pending) {
+        self.bytes = self.bytes.saturating_add(pending.payload.as_bytes().len());
+        self.pending.insert(id, pending);
+    }
+
+    fn earliest_deadline(&self) -> Option<(Time, RequestId)> {
+        self.pending.iter().map(|(id, p)| (p.deadline, *id)).min()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn next_timer(&self) -> Option<Time> {
+        self.pending
+            .values()
+            .flat_map(|p| p.next_attempt.into_iter().chain([p.deadline]))
+            .min()
+    }
+}
+
+impl Node {
+    /// Sends `payload` to `dst` as a request, on `channel` if one is named, and
+    /// returns its id (docs/adr/0021). The request ends exactly once, with
+    /// [`Event::Answered`] or [`Event::TimedOut`] at the latest `deadline_ms` from
+    /// `now`. Without a route it waits for one; with one it is sent now and again
+    /// after [`RETRY_FIRST_MS`](crate::RETRY_FIRST_MS), doubling up to
+    /// [`RETRY_MAX_MS`](crate::RETRY_MAX_MS). A request to this node is handed over
+    /// here once.
+    ///
+    /// # Errors
+    ///
+    /// [`MessageError::NotFound`] if `dst` is outside the trust list,
+    /// [`MessageError::ChannelNotOpen`] if `channel` is not open toward `dst`.
+    pub fn request(
+        &mut self,
+        now: Time,
+        dst: NodeId,
+        channel: Option<ChannelId>,
+        payload: Payload,
+        deadline_ms: u64,
+    ) -> Result<RequestId, MessageError> {
+        self.check_trusted(dst)?;
+        self.check_open(dst, channel)?;
+        self.burst = 0;
+        let id = self.requests.allocate();
+        let deadline = now.plus_millis(deadline_ms);
+        if self.make_room(id, deadline, payload.as_bytes().len()) {
+            let local = dst == self.node_id();
+            let stamp = channel.map(|c| self.next_stamp(c));
+            self.requests.insert(
+                id,
+                Pending {
+                    dst,
+                    stamp,
+                    payload,
+                    deadline,
+                    next_attempt: None,
+                    interval_ms: RETRY_FIRST_MS,
+                    restart_interval: true,
+                    sent: false,
+                    sent_via: None,
+                    local,
+                },
+            );
+            if local {
+                self.hand_over_local(id, now);
+            } else {
+                self.send_copy(id, now);
+            }
+        }
+        self.expire(now);
+        Ok(id)
+    }
+
+    /// Answers the copy of a request that `token` names with `payload`, once, to
+    /// its claimed sender (docs/adr/0021, M7). The response carries a stamp only if
+    /// this node has the token's channel open toward the sender.
+    ///
+    /// # Errors
+    ///
+    /// [`MessageError::NotFound`] if the sender is outside the trust list,
+    /// [`MessageError::NoRoute`] if no route to it is known now.
+    pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
+        let dst = token.claimed();
+        self.check_trusted(dst)?;
+        let link = if dst == self.node_id() {
+            None
+        } else {
+            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+        };
+        let stamp = token
+            .channel()
+            .filter(|c| self.is_open(dst, *c))
+            .map(|c| self.next_stamp(c));
+        let data = Data {
+            src: self.node_id(),
+            dst,
+            ttl: self.config.default_ttl,
+            class: Class::Response(token.request()),
+            channel: stamp,
+            payload,
+        };
+        self.dispatch(link, data);
+        Ok(())
+    }
+
+    /// How many requests of this node have not ended.
+    #[must_use]
+    pub fn pending_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Ends request `id` with `payload` (M13, M14).
+    pub(super) fn answer(&mut self, id: RequestId, payload: Option<Vec<u8>>) {
+        if self.requests.remove(id) {
+            self.emit(Event::Answered {
+                request: id,
+                payload,
+            });
+        }
+    }
+
+    /// Times out pending requests, the earliest deadline first and `id` (deadline
+    /// `deadline`) among them, until one more of `bytes` fits (M5). False when `id`
+    /// itself was timed out.
+    fn make_room(&mut self, id: RequestId, deadline: Time, bytes: usize) -> bool {
+        loop {
+            let fits = self.requests.len() < MAX_PENDING_REQUESTS
+                && self.requests.bytes.saturating_add(bytes) <= MAX_PENDING_BYTES;
+            if fits {
+                return true;
+            }
+            let victim = match self.requests.earliest_deadline() {
+                Some(earliest) if earliest < (deadline, id) => earliest.1,
+                _ => id,
+            };
+            if victim != id {
+                self.requests.remove(victim);
+            }
+            self.counters.requests_timed_out += 1;
+            self.counters.requests_timed_out_early += 1;
+            self.emit(Event::TimedOut { request: victim });
+            if victim == id {
+                return false;
+            }
+        }
+    }
+
+    fn hand_over_local(&mut self, id: RequestId, now: Time) {
+        let Some(p) = self.requests.pending.get(&id) else {
+            return;
+        };
+        if p.deadline <= now {
+            return;
+        }
+        let data = Data {
+            src: p.dst,
+            dst: p.dst,
+            ttl: self.config.default_ttl,
+            class: Class::Request {
+                id,
+                remaining_ms: p.deadline.millis_since(now),
+            },
+            channel: p.stamp,
+            payload: p.payload.clone(),
+        };
+        self.deliver_here(data);
+    }
+
+    /// Sends one copy of request `id` now if it has a route and the burst allows,
+    /// and schedules the next (M18, M20). Without a route it waits for one.
+    fn send_copy(&mut self, id: RequestId, now: Time) {
+        let me = self.node_id();
+        let Some(p) = self.requests.pending.get_mut(&id) else {
+            return;
+        };
+        if p.local || p.deadline <= now {
+            return;
+        }
+        let Some(link) = self.routes.get(&p.dst).copied() else {
+            p.next_attempt = None;
+            p.restart_interval = true;
+            p.sent_via = None;
+            return;
+        };
+        if self.burst >= RETRY_BURST {
+            p.next_attempt = Some(now.plus_millis(RETRY_PACE_MS));
+            return;
+        }
+        self.burst += 1;
+        p.interval_ms = if p.restart_interval {
+            RETRY_FIRST_MS
+        } else {
+            p.interval_ms.saturating_mul(2).min(RETRY_MAX_MS)
+        };
+        p.restart_interval = false;
+        p.next_attempt = Some(now.plus_millis(p.interval_ms));
+        p.sent_via = Some(link);
+        if p.sent {
+            self.counters.request_retransmissions += 1;
+        }
+        p.sent = true;
+        let frame = Frame::Data(Data {
+            src: me,
+            dst: p.dst,
+            ttl: self.config.default_ttl,
+            class: Class::Request {
+                id,
+                remaining_ms: p.deadline.millis_since(now),
+            },
+            channel: p.stamp,
+            payload: p.payload.clone(),
+        });
+        self.transmit(link, &frame);
+    }
+
+    /// Removes every request whose deadline is at or before `now` and reports it
+    /// timed out, the earliest deadline first (M18).
+    pub(super) fn expire(&mut self, now: Time) {
+        let mut due: Vec<(Time, RequestId)> = self
+            .requests
+            .pending
+            .iter()
+            .filter(|(_, p)| p.deadline <= now)
+            .map(|(id, p)| (p.deadline, *id))
+            .collect();
+        due.sort_unstable();
+        for (_, id) in due {
+            self.requests.remove(id);
+            self.counters.requests_timed_out += 1;
+            self.emit(Event::TimedOut { request: id });
+        }
+    }
+
+    /// Sends the copies whose time has come, the earliest first (M18, M20).
+    pub(super) fn retry_due(&mut self, now: Time) {
+        let mut due: Vec<(Time, RequestId)> = self
+            .requests
+            .pending
+            .iter()
+            .filter_map(|(id, p)| p.next_attempt.filter(|t| *t <= now).map(|t| (t, *id)))
+            .collect();
+        due.sort_unstable();
+        for (_, id) in due {
+            self.send_copy(id, now);
+        }
+    }
+
+    /// Reports the trusted nodes that became unreachable, then those that became
+    /// reachable, and sends again at once the requests to a node that became
+    /// reachable, that wait for a route that now exists, or whose last copy left on
+    /// a link that is gone (M19).
+    pub(super) fn report_reachability(&mut self, now: Time) {
+        let me = self.node_id();
+        let reachable: BTreeSet<NodeId> = self
+            .routes
+            .keys()
+            .filter(|n| **n != me && self.trusted.contains(n))
+            .copied()
+            .collect();
+        let left: Vec<NodeId> = self.reported.difference(&reachable).copied().collect();
+        let joined: BTreeSet<NodeId> = reachable.difference(&self.reported).copied().collect();
+        for node in left {
+            self.emit(Event::Unreachable(node));
+        }
+        for node in &joined {
+            self.emit(Event::Reachable(*node));
+        }
+        let again: Vec<RequestId> = self
+            .requests
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                !p.local
+                    && (joined.contains(&p.dst)
+                        || (p.next_attempt.is_none() && reachable.contains(&p.dst))
+                        || p.sent_via.is_some_and(|l| !self.links.contains_key(&l)))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        self.reported = reachable;
+        for id in again {
+            if let Some(p) = self.requests.pending.get_mut(&id) {
+                p.restart_interval = true;
+            }
+            self.send_copy(id, now);
+        }
+    }
+}

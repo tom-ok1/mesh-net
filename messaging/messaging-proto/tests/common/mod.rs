@@ -1,0 +1,242 @@
+//! One node fed hand-made frames, with peers it is linked to whose LSAs the test
+//! writes, so that a test decides exactly which routes exist and when.
+
+use std::num::NonZeroU64;
+
+use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+use messaging_wire::{
+    ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
+    Subscriptions,
+};
+
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) const RUN: u64 = 1;
+pub(crate) const PEER_RUN: u64 = 500;
+
+/// Links never die, Hellos are rare, LSAs never expire on their own, and every
+/// adjacency change is originated at once, unless a test says otherwise.
+pub(crate) fn config() -> Config {
+    Config {
+        hello_interval_ms: 500_000_000,
+        dead_interval_ms: 1_000_000_000,
+        lsa_refresh_ms: 1_000_000_000,
+        lsa_lifetime_ms: 4_000_000_000,
+        lsa_holddown_ms: 0,
+        ..Config::default()
+    }
+}
+
+pub(crate) struct Harness {
+    pub(crate) node: Node,
+    keys: Vec<NodeKey>,
+    seqs: Vec<u64>,
+    pub(crate) now: Time,
+}
+
+impl Harness {
+    /// Node 0 is the node under test; nodes `1..n` are trusted peers.
+    pub(crate) fn new(n: u8) -> TestResult<Self> {
+        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
+        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let node = Node::new(
+            NodeKey::from_seed([1; 32]),
+            trusted,
+            config(),
+            1,
+            Run::from_raw(RUN),
+            Time::ZERO,
+        )?;
+        Ok(Self {
+            node,
+            keys,
+            seqs: vec![0; usize::from(n)],
+            now: Time::ZERO,
+        })
+    }
+
+    /// The id of node `i`, or of a node outside the trust list if there is none.
+    pub(crate) fn id(&self, i: usize) -> NodeId {
+        self.keys
+            .get(i)
+            .map_or_else(|| NodeKey::from_seed([0; 32]).node_id(), NodeKey::node_id)
+    }
+
+    pub(crate) fn me(&self) -> NodeId {
+        self.node.node_id()
+    }
+
+    /// Brings link `link` up to `peer` with a two-way adjacency.
+    pub(crate) fn adjacent(&mut self, link: u64, peer: usize) -> Vec<Output> {
+        let link = LinkId::from_raw(link);
+        self.node.link_up(self.now, link, self.id(peer));
+        let hello = Frame::Hello(Hello {
+            sender: self.id(peer),
+            heard: Some(self.me()),
+        });
+        self.node.receive(self.now, link, &hello.encode());
+        self.drain()
+    }
+
+    /// Brings link `link` up to `peer` and gives it an LSA that lists this node, so
+    /// that `peer` is routed over `link`.
+    pub(crate) fn connect(&mut self, link: u64, peer: usize) -> Vec<Output> {
+        let mut out = self.adjacent(link, peer);
+        out.extend(self.lsa(link, peer, &[0], PEER_RUN, 4_000_000_000));
+        out
+    }
+
+    /// Delivers on `link` the next LSA of `origin`, listing `neighbors`, signed
+    /// with `run`.
+    pub(crate) fn lsa(
+        &mut self,
+        link: u64,
+        origin: usize,
+        neighbors: &[usize],
+        run: u64,
+        lifetime_ms: u32,
+    ) -> Vec<Output> {
+        let Some(seq) = self.seqs.get_mut(origin) else {
+            return Vec::new();
+        };
+        *seq += 1;
+        let seq = *seq;
+        self.lsa_with_seq(link, origin, seq, neighbors, run, lifetime_ms)
+    }
+
+    pub(crate) fn lsa_with_seq(
+        &mut self,
+        link: u64,
+        origin: usize,
+        seq: u64,
+        neighbors: &[usize],
+        run: u64,
+        lifetime_ms: u32,
+    ) -> Vec<Output> {
+        let ids: Vec<NodeId> = neighbors.iter().map(|i| self.id(*i)).collect();
+        let Some(key) = self.keys.get(origin) else {
+            return Vec::new();
+        };
+        let lsa = key.sign_lsa(
+            seq,
+            run,
+            NeighborList::new(ids).unwrap_or_default(),
+            Subscriptions::default(),
+            lifetime_ms,
+        );
+        self.node.receive(
+            self.now,
+            LinkId::from_raw(link),
+            &Frame::Lsa(lsa.into_lsa()).encode(),
+        );
+        self.drain()
+    }
+
+    pub(crate) fn link_down(&mut self, link: u64) -> Vec<Output> {
+        self.node.link_down(self.now, LinkId::from_raw(link));
+        self.drain()
+    }
+
+    /// Delivers `data` on `link`.
+    pub(crate) fn deliver(&mut self, link: u64, data: Data) -> Vec<Output> {
+        self.node.receive(
+            self.now,
+            LinkId::from_raw(link),
+            &Frame::Data(data).encode(),
+        );
+        self.drain()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<Output> {
+        std::iter::from_fn(|| self.node.poll_output()).collect()
+    }
+
+    /// Advances time by `ms`, running every timer on the way as a runtime would,
+    /// and returns what the node did.
+    pub(crate) fn advance(&mut self, ms: u64) -> Vec<Output> {
+        let target = self.now.plus_millis(ms);
+        let mut out = Vec::new();
+        loop {
+            let next = self.node.poll_timeout();
+            if next > target {
+                break;
+            }
+            self.now = self.now.max(next);
+            self.node.handle_timeout(self.now);
+            out.extend(self.drain());
+        }
+        self.now = target;
+        out
+    }
+
+    /// A Data frame from `src` to this node.
+    pub(crate) fn data_from(
+        &self,
+        src: usize,
+        class: Class,
+        stamp: Option<ChannelStamp>,
+        payload: &[u8],
+    ) -> Data {
+        Data {
+            src: self.id(src),
+            dst: self.me(),
+            ttl: 8,
+            class,
+            channel: stamp,
+            payload: Payload::new(payload.to_vec()).unwrap_or_default(),
+        }
+    }
+}
+
+pub(crate) fn payload(bytes: &[u8]) -> Payload {
+    Payload::new(bytes.to_vec()).unwrap_or_default()
+}
+
+pub(crate) fn channel(n: u8) -> ChannelId {
+    ChannelId::from_bytes([n; 16])
+}
+
+/// The stamp of a message on `channel` of `run` with `number`; none for 0.
+pub(crate) fn stamp(channel: ChannelId, run: u64, number: u64) -> Option<ChannelStamp> {
+    NonZeroU64::new(number).map(|number| ChannelStamp {
+        id: channel,
+        run,
+        number,
+    })
+}
+
+pub(crate) fn events(outputs: &[Output]) -> Vec<Event> {
+    outputs
+        .iter()
+        .filter_map(|out| match out {
+            Output::Event(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Data frames among `outputs`, with the time they left and their link.
+pub(crate) fn sent(outputs: &[Output]) -> Vec<(LinkId, Data)> {
+    outputs
+        .iter()
+        .filter_map(|out| match out {
+            Output::Transmit { link, bytes, .. } => match Frame::decode(bytes) {
+                Ok(Frame::Data(data)) => Some((*link, data)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The request copies among `outputs`, as (link, `remaining_ms`).
+pub(crate) fn copies(outputs: &[Output]) -> Vec<(LinkId, u64)> {
+    sent(outputs)
+        .into_iter()
+        .filter_map(|(link, data)| match data.class {
+            Class::Request { remaining_ms, .. } => Some((link, remaining_ms)),
+            _ => None,
+        })
+        .collect()
+}

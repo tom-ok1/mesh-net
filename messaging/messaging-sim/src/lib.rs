@@ -61,10 +61,11 @@ use std::fmt;
 pub use messaging_identity::NodeKey;
 use messaging_identity::TrustedKeys;
 pub use messaging_proto::{
-    Config, DiscoveryConfig, Event, LinkId, Run, SendError, Source, Time, TooManySubscriptions,
+    ChannelId, Config, Counters, DiscoveryConfig, Event, LinkId, MessageError, RequestId,
+    ResponseToken, Run, SendError, Source, Time, TooManySubscriptions,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
-use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
+use messaging_wire::{AddrList, Class, Frame, NodeId, Pattern, Payload, Topic};
 
 use crate::rng::SplitMix64;
 
@@ -152,6 +153,61 @@ enum Datagram {
         link: LinkId,
         epoch: u64,
     },
+    Data {
+        to: usize,
+        link: LinkId,
+        bytes: Vec<u8>,
+    },
+}
+
+/// The kind of a Data frame, as [`Sim::set_data_fault`] shows it (docs/adr/0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DataClass {
+    /// A notification.
+    Notification,
+    /// A copy of a request.
+    Request,
+    /// A response.
+    Response,
+}
+
+/// A Data frame that reached its destination node and is about to be read by it,
+/// in the vocabulary of messaging-types, as [`Sim::set_data_fault`] shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataArrival {
+    /// The index of the destination node.
+    pub to: usize,
+    /// The sender the frame names.
+    pub claimed: NodeId,
+    /// What kind of message it is.
+    pub class: DataClass,
+    /// The channel it names, if any.
+    pub channel: Option<ChannelId>,
+}
+
+/// What [`Sim::set_data_fault`]'s hook does with a [`DataArrival`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataFault {
+    /// The node reads it now.
+    Deliver,
+    /// The node never reads it.
+    Drop,
+    /// The node reads it now and again this many milliseconds later.
+    Duplicate(u64),
+    /// The node reads it this many milliseconds later instead of now.
+    Delay(u64),
+}
+
+type DataFaultFn = Box<dyn FnMut(&DataArrival) -> DataFault>;
+
+struct DataFaultHook(DataFaultFn);
+
+impl fmt::Debug for DataFaultHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DataFaultHook")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +310,7 @@ pub struct Sim {
     rng: SplitMix64,
     arrivals: VecDeque<Arrival>,
     collecting: bool,
+    data_fault: Option<DataFaultHook>,
 }
 
 impl Sim {
@@ -326,6 +383,7 @@ impl Sim {
             rng,
             arrivals: VecDeque::new(),
             collecting: false,
+            data_fault: None,
         })
     }
 
@@ -554,7 +612,7 @@ impl Sim {
             self.disconnect(link);
         }
         self.datagrams.retain(|_, d| match d {
-            Datagram::Announce { to, .. } => *to != i,
+            Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
             Datagram::Dial { from, .. } => *from != i,
             Datagram::Expire { .. } => true,
         });
@@ -1077,6 +1135,171 @@ impl Sim {
         Ok(())
     }
 
+    /// Asks node `from` to send `payload` to node `to` as a request, on `channel` if
+    /// one is named, that ends at the latest `deadline_ms` from now (docs/adr/0021).
+    /// How it ends is in [`Sim::events`] of node `from`.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
+    /// payload.
+    ///
+    /// ```
+    /// use messaging_sim::{Config, Event, Sim};
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// sim.connect(0, 1);
+    /// sim.run_for(5_000)?;
+    /// let request = sim.request(0, 1, None, b"ping", 10_000)?;
+    /// sim.run_for(100)?;
+    /// let token = sim.events(1).iter().find_map(|(_, e)| match e {
+    ///     Event::Request { token, .. } => Some(*token),
+    ///     _ => None,
+    /// }).unwrap();
+    /// sim.respond(1, token, b"pong")?;
+    /// sim.run_for(100)?;
+    /// assert!(sim.events(0).iter().any(|(_, e)| *e == Event::Answered {
+    ///     request,
+    ///     payload: Some(b"pong".to_vec()),
+    /// }));
+    /// assert_eq!(sim.pending_requests(0), 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn request(
+        &mut self,
+        from: usize,
+        to: usize,
+        channel: Option<ChannelId>,
+        payload: &[u8],
+        deadline_ms: u64,
+    ) -> Result<RequestId, Box<dyn std::error::Error>> {
+        let dst = self.index_id(to)?;
+        let payload = Payload::new(payload.to_vec())?;
+        let now = self.now;
+        let id = self
+            .node_mut(from)?
+            .request(now, dst, channel, payload, deadline_ms)?;
+        self.drain(from);
+        Ok(id)
+    }
+
+    /// Asks node `from` to send `payload` to node `to` as a notification, on
+    /// `channel` if one is named.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
+    /// payload.
+    pub fn notify(
+        &mut self,
+        from: usize,
+        to: usize,
+        channel: Option<ChannelId>,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dst = self.index_id(to)?;
+        let payload = Payload::new(payload.to_vec())?;
+        self.node_mut(from)?.notify(dst, channel, payload)?;
+        self.drain(from);
+        Ok(())
+    }
+
+    /// Node `at` answers the copy of a request that `token` names with `payload`.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
+    /// payload.
+    pub fn respond(
+        &mut self,
+        at: usize,
+        token: ResponseToken,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = Payload::new(payload.to_vec())?;
+        self.node_mut(at)?.respond(token, payload)?;
+        self.drain(at);
+        Ok(())
+    }
+
+    /// Node `i` opens `channel` toward node `peer`.
+    ///
+    /// # Errors
+    ///
+    /// The node's [`MessageError`], or a [`Violation`] for a bad index.
+    pub fn open_channel(
+        &mut self,
+        i: usize,
+        peer: usize,
+        channel: ChannelId,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let peer = self.index_id(peer)?;
+        self.node_mut(i)?.open_channel(peer, channel)?;
+        Ok(())
+    }
+
+    /// Node `i` closes `channel` toward node `peer`.
+    pub fn close_channel(&mut self, i: usize, peer: usize, channel: &ChannelId) {
+        if let (Some(peer), Some(node)) = (self.id(peer), self.nodes.get_mut(i)) {
+            node.close_channel(peer, channel);
+        }
+    }
+
+    /// What node `i` dropped, timed out or sent again since it last started.
+    #[must_use]
+    pub fn counters(&self, i: usize) -> Counters {
+        self.nodes.get(i).map(Node::counters).unwrap_or_default()
+    }
+
+    /// How many requests of node `i` have not ended.
+    #[must_use]
+    pub fn pending_requests(&self, i: usize) -> usize {
+        self.nodes.get(i).map_or(0, Node::pending_requests)
+    }
+
+    /// Puts `hook` on every Data frame that reaches its destination node, before the
+    /// node reads it: it decides whether the node reads it now, never, now and again
+    /// later, or only later (docs/adr/0021). A frame read later is read by the same
+    /// node, on the link it came on if that is still up and else on another of its
+    /// links; a node with no link up, or not running, then never reads it. Frames
+    /// passing through relays, and frames read later, are not shown to the hook.
+    ///
+    /// ```
+    /// use messaging_sim::{Config, DataClass, DataFault, Sim};
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// sim.connect(0, 1);
+    /// sim.run_for(5_000)?;
+    /// sim.set_data_fault(|arrival| match arrival.class {
+    ///     DataClass::Notification => DataFault::Duplicate(50),
+    ///     _ => DataFault::Deliver,
+    /// });
+    /// sim.notify(0, 1, None, b"twice")?;
+    /// sim.run_for(100)?;
+    /// assert_eq!(sim.delivered(1).len(), 2);
+    /// sim.clear_data_fault();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_data_fault(&mut self, hook: impl FnMut(&DataArrival) -> DataFault + 'static) {
+        self.data_fault = Some(DataFaultHook(Box::new(hook)));
+    }
+
+    /// Removes the hook of [`Sim::set_data_fault`]. Frames it held back are still
+    /// read when their time comes.
+    pub fn clear_data_fault(&mut self) {
+        self.data_fault = None;
+    }
+
+    fn index_id(&self, i: usize) -> Result<NodeId, Violation> {
+        self.id(i).ok_or_else(|| Violation(format!("no node {i}")))
+    }
+
+    fn node_mut(&mut self, i: usize) -> Result<&mut Node, Violation> {
+        self.nodes
+            .get_mut(i)
+            .ok_or_else(|| Violation(format!("no node {i}")))
+    }
+
     /// Asks node `from` to publish `payload` on `topic` to the nodes that subscribe
     /// to it. Returns the seq the publish took, or `None` if node `from` knows no
     /// subscriber and sent nothing.
@@ -1446,11 +1669,63 @@ impl Sim {
         if !self.links.get(&frame.link).is_some_and(|l| self.reaches(l)) {
             return;
         }
+        match self.data_fault_of(frame.to, &frame.bytes) {
+            DataFault::Deliver => {}
+            DataFault::Drop => return,
+            DataFault::Duplicate(ms) => {
+                self.hold_data(frame.to, frame.link, frame.bytes.clone(), ms);
+            }
+            DataFault::Delay(ms) => {
+                self.hold_data(frame.to, frame.link, frame.bytes, ms);
+                return;
+            }
+        }
         let now = self.now;
         if let Some(node) = self.nodes.get_mut(frame.to) {
             node.receive(now, frame.link, &frame.bytes);
         }
         self.drain(frame.to);
+    }
+
+    fn data_fault_of(&mut self, to: usize, bytes: &[u8]) -> DataFault {
+        let Some(hook) = self.data_fault.as_mut() else {
+            return DataFault::Deliver;
+        };
+        let Ok(Frame::Data(data)) = Frame::decode(bytes) else {
+            return DataFault::Deliver;
+        };
+        if self.ids.get(to) != Some(&data.dst) {
+            return DataFault::Deliver;
+        }
+        let class = match data.class {
+            Class::Notification => DataClass::Notification,
+            Class::Request { .. } => DataClass::Request,
+            Class::Response(_) => DataClass::Response,
+        };
+        (hook.0)(&DataArrival {
+            to,
+            claimed: data.src,
+            class,
+            channel: data.channel.map(|stamp| stamp.id),
+        })
+    }
+
+    fn hold_data(&mut self, to: usize, link: LinkId, bytes: Vec<u8>, ms: u64) {
+        self.datagrams.insert(
+            (self.now.plus_millis(ms), self.next_event),
+            Datagram::Data { to, link, bytes },
+        );
+        self.next_event += 1;
+    }
+
+    /// The link a held Data frame for `to` is read on: the one it came on if it is
+    /// still up at `to`, else the lowest link up at `to`.
+    fn link_at(&self, to: usize, came_on: LinkId) -> Option<LinkId> {
+        let up_at = |l: &SimLink| l.up && l.other(to).is_some();
+        if self.links.get(&came_on).is_some_and(up_at) {
+            return Some(came_on);
+        }
+        self.links.iter().find(|(_, l)| up_at(l)).map(|(id, _)| *id)
     }
 
     fn fire_timers(&mut self) {
@@ -1633,6 +1908,15 @@ impl Sim {
                 {
                     self.disconnect(link);
                 }
+            }
+            Datagram::Data { to, link, bytes } => {
+                let Some(link) = self.link_at(to, link).filter(|_| self.is_running(to)) else {
+                    return;
+                };
+                if let Some(node) = self.nodes.get_mut(to) {
+                    node.receive(now, link, &bytes);
+                }
+                self.drain(to);
             }
         }
     }

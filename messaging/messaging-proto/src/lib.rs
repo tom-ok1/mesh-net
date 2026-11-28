@@ -8,13 +8,17 @@
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. Each
 //! start of a node is a [`Run`], signed into its LSA (docs/adr/0021); what arrives for
-//! the node leaves as [`Output::Event`]. It also
+//! the node leaves as [`Output::Event`]. Over Data frames it sends requests, which it
+//! retries until they are answered or reach their deadline, notifications and
+//! responses, orders what arrives on the channels it opened, and reports which
+//! trusted nodes are reachable and which restarted (docs/adr/0021). It also
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
-//! `receive`, `send`, `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
+//! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`, `send`,
+//! `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
 //! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
 //!
 //! ```
@@ -36,7 +40,7 @@
 
 mod config;
 mod discovery;
-
+mod message;
 mod node;
 mod seq;
 mod spf;
@@ -48,8 +52,12 @@ pub use config::{Config, ConfigError};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
-pub use messaging_wire::Event;
+pub use message::{
+    Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError,
+    RETIRED_RUNS, RETRY_BURST, RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
+};
 pub use messaging_wire::Source;
+pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use node::{LinkId, Node, Output, Run, SendError, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;
