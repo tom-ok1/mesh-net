@@ -1,10 +1,12 @@
 # 0019: What each part promises on DDIL links, and where recovery lives
 
-Status: proposed, not implemented. Amends ADR 0005 (the contract of `send`), ADR 0017
-(a send with no route), ADR 0011 (what the author sends, the Query, lost, a creation
-with no route, the order of Statuses) and ADR 0014 (how a cancel travels, and a
-request and reply primitive, which it did not choose). States, without changing
-them, promises of ADRs 0002, 0003, 0005, 0007, 0011, 0013 and 0014.
+Status: proposed, implemented in part: ADR 0021 implements the rows of requests,
+notifications, channels and tasks; the two runs of Verification are not built.
+Amends ADR 0005 (the contract of `send`), ADR 0017 (a send with no route), ADR 0011
+(what the author sends, the Query, lost, a creation with no route, the order of
+Statuses) and ADR 0014 (how a cancel travels, and a request and reply primitive,
+which it did not choose). States, without changing them, promises of ADRs 0002,
+0003, 0005, 0007, 0011, 0013 and 0014.
 
 ## Context
 
@@ -386,15 +388,13 @@ Two runs check the rows, each for its own reason.
 
 ## Consequences
 
-- The code does not meet these rows: N8 to N18 and T10, which nothing implements;
-  the detail in T1, and T4, T6 and T7 as worded here. L5 is expected to fail and is
-  not yet shown to: the writer queue is bounded in messages (1024), not in bytes,
-  and Hellos share it, so on a slow link a backlog can hold a Hello back for longer
-  than the dead interval (4 s).
-- Until the protocol of requests and channels exists, coordination still resends on
-  its interval.
-  Tests rewritten to these rows fail against that code, and tests of the resending
-  (a lost first Create, a lost Status) become tests of the messaging layer.
+- When this ADR was written the code did not meet N8 to N18 and T10, the detail in
+  T1, nor T4, T6 and T7 as worded here. ADR 0021 implements them. L5 is expected to
+  fail and is not yet shown to: the writer queue is bounded in messages (1024), not
+  in bytes, and Hellos share it, so on a slow link a backlog can hold a Hello back
+  for longer than the dead interval (4 s).
+- Tests of the resending (a lost first Create, a lost Status) became tests of the
+  messaging layer.
 - The set-aside draft on what coordination promises under faults states one fault
   model for coordination in which messages are lost. It is rewritten against the
   two fault models of this ADR before it lands, and its generated schedules drop
@@ -427,10 +427,12 @@ Two runs check the rows, each for its own reason.
 
 ## Enforced by
 
-Nothing yet. This ADR is prose until the two runs exist; the ADR that designs them
-names a checker for every row and says which rows the code does not meet. That is
-accepted for the time it takes to write that ADR, and for no longer.
+In part. The two runs do not exist yet, so no row is checked on a shaped link, and
+the rows whose bound is open (L2, L5, L7, L8, N2, N6, E5, V1, V2) have no checker.
+The ADR that designs the runs names a checker for every row.
 
+- The rows ADR 0021 implements are enforced by the tests of its Done when: hand-fed
+  frames, the two simulators, and nodes in one process over the in-memory link.
 - The rows taken from earlier ADRs keep the enforcers those ADRs name.
 - The rows marked `not promised` are never enforced: a checker does not assert
   them, and only review stops a change that promises one without a new ADR.

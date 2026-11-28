@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, TaskId, TaskKind, TaskState,
+    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, RequestTag, TaskId,
+    TaskKind, TaskState,
 };
-use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, SentKind};
+use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, RequestEnd, SentKind};
 
 type R<T = ()> = Result<T, String>;
 
@@ -432,6 +433,21 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_100_nodes() ->
 fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape) -> R {
     let (mut net, mut agent, id) = running(seed, shape)?;
     let offers_before = net.sim.offered(net.owner).len();
+    let create = RequestTag {
+        task: id,
+        purpose: Purpose::Create,
+    };
+    net.check(
+        net.sim
+            .results(net.author)
+            .iter()
+            .any(|r| r.tag == create && matches!(r.end, RequestEnd::Answered(Some(_))))
+            && net
+                .sim
+                .engine(net.author)
+                .is_some_and(|e| !e.requests().contains(&create)),
+        "the Create request had not ended before the restart (docs/adr/0019, T8)",
+    )?;
     let owner = net.owner;
     let r = net.sim.restart(owner, 0);
     net.at(r)?;

@@ -38,6 +38,11 @@ pub(crate) struct Harness {
 impl Harness {
     /// Node 0 is the node under test; nodes `1..n` are trusted peers.
     pub(crate) fn new(n: u8) -> TestResult<Self> {
+        Self::with_run(n, RUN)
+    }
+
+    /// Like [`Harness::new`], with the node under test started in `run`.
+    pub(crate) fn with_run(n: u8, run: u64) -> TestResult<Self> {
         let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
         let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
         let node = Node::new(
@@ -45,7 +50,7 @@ impl Harness {
             trusted,
             config(),
             1,
-            Run::from_raw(RUN),
+            Run::from_raw(run),
             Time::ZERO,
         )?;
         Ok(Self {

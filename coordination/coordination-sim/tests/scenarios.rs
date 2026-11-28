@@ -18,7 +18,8 @@ use coordination_proto::{
     Purpose, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
 };
 use coordination_sim::{
-    Config, CoordinationSim, DataArrival, DataClass, DataFault, RequestEnd, SentKind, TaskError,
+    Config, CoordinationSim, DataArrival, DataClass, DataFault, Fault, RequestEnd, SentKind,
+    TaskError,
 };
 
 type R<T = ()> = Result<T, String>;
@@ -429,66 +430,257 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
     Ok(())
 }
 
-#[test]
-fn two_nodes_publishing_one_id_converge_on_the_lower_node_id() -> R {
-    for seed in SEEDS {
-        let mut sim = line(seed, 5)?;
-        let a = at(seed, sim.publish_entity(0, entity("x", LONG_MS, true)?))?;
-        let b = at(seed, sim.publish_entity(4, entity("x", LONG_MS, true)?))?;
-        at(seed, sim.run_for(1_000))?;
-        let (low, high, low_record) = if sim.id(0) < sim.id(4) {
-            (0, 4, a)
-        } else {
-            (4, 0, b)
-        };
-        for i in 0..5 {
-            check(
-                seed,
-                holds(&sim, i, "x") == Some((low, low_record.entity.version)),
-                &format!("node {i} holds {:?}", holds(&sim, i, "x")),
-            )?;
-        }
+/// docs/adr/0019, E6: nodes `a` and `b` publish one id at once, and within
+/// `within_ms` every node settles on the record of the lower `NodeId`; the higher
+/// one's next publish fails.
+fn two_nodes_publishing_one_id_converge_on_the_lower_node_id(
+    seed: u64,
+    name: &str,
+    mut sim: CoordinationSim,
+    a: usize,
+    b: usize,
+    within_ms: u64,
+) -> R {
+    let ra = at(seed, sim.publish_entity(a, entity("x", LONG_MS, true)?))?;
+    let rb = at(seed, sim.publish_entity(b, entity("x", LONG_MS, true)?))?;
+    at(seed, sim.run_for(within_ms))?;
+    let (low, high, low_record) = if sim.id(a) < sim.id(b) {
+        (a, b, ra)
+    } else {
+        (b, a, rb)
+    };
+    for i in 0..sim.len() {
         check(
             seed,
-            matches!(
-                sim.publish_entity(high, entity("x", LONG_MS, true)?),
-                Err(PublishError::OwnedElsewhere(_))
-            ),
-            "the higher id's publish did not fail",
+            holds(&sim, i, "x") == Some((low, low_record.entity.version)),
+            &format!("{name}: node {i} holds {:?}", holds(&sim, i, "x")),
+        )?;
+    }
+    check(
+        seed,
+        matches!(
+            sim.publish_entity(high, entity("x", LONG_MS, true)?),
+            Err(PublishError::OwnedElsewhere(_))
+        ),
+        &format!("{name}: the higher id's publish did not fail"),
+    )
+}
+
+#[test]
+fn two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_line_and_ring() -> R {
+    for seed in SEEDS {
+        two_nodes_publishing_one_id_converge_on_the_lower_node_id(
+            seed,
+            "line",
+            line(seed, 5)?,
+            0,
+            4,
+            1_000,
+        )?;
+        two_nodes_publishing_one_id_converge_on_the_lower_node_id(
+            seed,
+            "ring",
+            ring(seed, 6)?,
+            0,
+            3,
+            1_000,
         )?;
     }
     Ok(())
 }
 
 #[test]
+fn two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_100_nodes() -> R {
+    for seed in 0..5 {
+        let a = usize::try_from(seed).unwrap_or(0) * 7;
+        two_nodes_publishing_one_id_converge_on_the_lower_node_id(
+            seed,
+            "mesh100",
+            mesh100(seed)?,
+            a,
+            99 - a,
+            2_000,
+        )?;
+    }
+    Ok(())
+}
+
+/// docs/adr/0019, E7, with its bound: the owner restarts with its clock an hour
+/// back and republishes every second. Each subscriber applies it again not before
+/// its old record expired, the old publish's time plus the lifetime, and within one
+/// lifetime and the 60 s flood window of the restart, plus `E7_SLACK_MS`: the
+/// settle time after the restart, one republish interval and one sampling step.
+#[test]
 fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_expire() -> R {
+    const LIFETIME_MS: u64 = 5_000;
+    const STEP_MS: u64 = 100;
+    const E7_SLACK_MS: u64 = SETTLE_MS + 1_000 + STEP_MS;
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
-        let lifetime = 5_000;
-        let old = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?;
+        let published_at = sim.mesh().now().as_millis();
+        let old = at(seed, sim.publish_entity(0, entity("e", LIFETIME_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
+        let restarted_at = sim.mesh().now().as_millis();
         at(seed, sim.restart(0, 3_600_000))?;
         subscribe_all(&mut sim, seed, 0)?;
         at(seed, sim.run_for(SETTLE_MS))?;
         let mut newest = old.entity.version;
+        let mut applied: [Option<u64>; 3] = [None; 3];
         for _ in 0..90 {
-            newest = at(seed, sim.publish_entity(0, entity("e", lifetime, true)?))?
+            newest = at(seed, sim.publish_entity(0, entity("e", LIFETIME_MS, true)?))?
                 .entity
                 .version;
-            at(seed, sim.run_for(1_000))?;
+            for _ in 0..(1_000 / STEP_MS) {
+                at(seed, sim.run_for(STEP_MS))?;
+                let now = sim.mesh().now().as_millis();
+                for (i, first) in applied.iter_mut().enumerate().skip(1) {
+                    let again = holds(&sim, i, "e")
+                        .is_some_and(|(owner, v)| owner == 0 && v < old.entity.version);
+                    if again && first.is_none() {
+                        *first = Some(now);
+                    }
+                }
+            }
         }
         check(
             seed,
             newest < old.entity.version,
             "the clock was not set back",
         )?;
-        for i in 1..3 {
+        for (i, first) in applied.iter().enumerate().skip(1) {
+            let first = first.ok_or(format!(
+                "seed {seed}: node {i} never applied the owner again"
+            ))?;
+            check(
+                seed,
+                first >= published_at + LIFETIME_MS,
+                &format!(
+                    "node {i} applied the owner again at {first} ms, before its old record expired"
+                ),
+            )?;
+            check(
+                seed,
+                first <= restarted_at + LIFETIME_MS + 60_000 + E7_SLACK_MS,
+                &format!(
+                    "node {i} applied the owner again only at {first} ms, restarted at {restarted_at} ms"
+                ),
+            )?;
             check(
                 seed,
                 holds(&sim, i, "e") == Some((0, newest)),
                 &format!("node {i} holds {:?}", holds(&sim, i, "e")),
             )?;
         }
+    }
+    Ok(())
+}
+
+/// docs/adr/0019, E4 and E1: the owner, node 0, publishes a series of versions while
+/// every publish on its way to an engine is dropped, duplicated or delayed by up to
+/// `MAX_DELAY_MS`, at random from `seed`. Once the fault is cleared and the owner has
+/// published once more, every node holds exactly that last version, also after every
+/// delayed copy arrived, and no node ever applied a version below one it held.
+fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
+    seed: u64,
+    name: &str,
+    mut sim: CoordinationSim,
+) -> R {
+    const MAX_DELAY_MS: u64 = 3_000;
+    let faults = Rc::new(Cell::new([0u32; 4]));
+    let tally = faults.clone();
+    let mut rng = seed ^ 0x5eed_e4e4;
+    sim.set_fault(move |_| {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let kind = usize::try_from(z % 4).unwrap_or(0);
+        let mut counts = tally.get();
+        if let Some(c) = counts.get_mut(kind) {
+            *c += 1;
+        }
+        tally.set(counts);
+        let after = (z >> 8) % MAX_DELAY_MS + 1;
+        match kind {
+            0 => Fault::Deliver,
+            1 => Fault::Drop,
+            2 => Fault::Duplicate(after),
+            _ => Fault::Delay(after),
+        }
+    });
+    for _ in 0..30 {
+        at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
+        at(seed, sim.run_for(150))?;
+    }
+    sim.clear_fault();
+    at(seed, sim.run_for(500))?;
+    let last = at(seed, sim.publish_entity(0, entity("e", LONG_MS, true)?))?;
+    at(seed, sim.run_for(1_000 + MAX_DELAY_MS))?;
+    check(
+        seed,
+        faults.get().iter().skip(1).all(|n| *n > 0),
+        &format!("{name}: not every fault happened: {:?}", faults.get()),
+    )?;
+    let behind: u64 = (1..sim.len())
+        .filter_map(|i| sim.engine(i))
+        .map(|e| e.counters().entities_dropped)
+        .sum();
+    check(
+        seed,
+        behind > 0,
+        &format!("{name}: no publish arrived behind a newer one"),
+    )?;
+    for i in 1..sim.len() {
+        check(
+            seed,
+            holds(&sim, i, "e") == Some((0, last.entity.version)),
+            &format!("{name}: node {i} holds {:?}", holds(&sim, i, "e")),
+        )?;
+        let versions: Vec<u64> = sim
+            .events(i)
+            .iter()
+            .filter_map(|e| match e {
+                Event::EntityChanged(r) if r.id.as_str() == "e" => Some(r.entity.version),
+                _ => None,
+            })
+            .collect();
+        check(
+            seed,
+            versions.windows(2).all(|w| w.first() < w.get(1)),
+            &format!("{name}: node {i} applied the versions {versions:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again_on_line_and_ring()
+-> R {
+    for seed in SEEDS {
+        publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
+            seed,
+            "line",
+            line(seed, 6)?,
+        )?;
+        publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
+            seed,
+            "ring",
+            ring(seed, 6)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again_on_100_nodes() -> R
+{
+    for seed in 0..3 {
+        publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
+            seed,
+            "mesh100",
+            mesh100(seed)?,
+        )?;
     }
     Ok(())
 }

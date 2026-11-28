@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, TASK_CANCEL_DEADLINE_MS,
-    TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState, TaskView,
+    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, RequestTag,
+    TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TaskId, TaskKind,
+    TaskState, TaskView,
 };
-use coordination_sim::{Config, CoordinationSim, DataFault, RequestEnd, SentKind};
+use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, RequestEnd, SentKind};
 use messaging_sim::LinkId;
 use messaging_types::Event as MeshEvent;
 
@@ -289,6 +290,16 @@ impl Net {
             .iter()
             .find(|r| r.tag.task == id && r.tag.purpose == purpose)
             .map(|r| r.end.clone())
+    }
+
+    /// Whether the author's engine still waits for the result of the Create of `id`.
+    fn create_waits(&self, id: TaskId) -> bool {
+        self.sim.engine(self.author).is_some_and(|e| {
+            e.requests().contains(&RequestTag {
+                task: id,
+                purpose: Purpose::Create,
+            })
+        })
     }
 
     /// Cuts every link of the owner and returns them.
@@ -628,6 +639,13 @@ fn after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun
     )?;
     let offers_before = net.sim.offered(net.owner).len();
     let notices_before = net.sim.mesh().events(net.author).len();
+    net.check(
+        matches!(
+            net.request_end(net.author, id, Purpose::Create),
+            Some(RequestEnd::Answered(Some(_)))
+        ) && !net.create_waits(id),
+        "the Create request had not ended before the restart (docs/adr/0019, T8)",
+    )?;
     let owner = net.owner;
     let r = net.sim.restart(owner, 0);
     net.at(r)?;
@@ -884,5 +902,53 @@ fn a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost_on_1
         &[Shape::Mesh100],
         MESH_SEEDS,
         a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost,
+    )
+}
+
+/// The owner answers a Create once it has opened the task's channel, so the response
+/// carries the channel's stamp (docs/adr/0021, The engine; M7). Answered before the
+/// channel opened, it would name no channel.
+fn the_response_to_a_create_names_the_tasks_channel(seed: u64, shape: Shape) -> R {
+    let mut net = Net::new(seed, shape)?;
+    let author = net.author;
+    let responses = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = responses.clone();
+    net.sim.set_data_fault(move |a| {
+        if a.to == author && a.class == DataClass::Response {
+            log.borrow_mut().push(a.channel);
+        }
+        DataFault::Deliver
+    });
+    let id = net.create(30_000)?;
+    net.run(1_000)?;
+    let channels = responses.borrow().clone();
+    net.check(
+        channels.first() == Some(&Some(id.channel())),
+        &format!("the responses that reached the author named {channels:?}"),
+    )?;
+    net.check(
+        matches!(
+            net.request_end(author, id, Purpose::Create),
+            Some(RequestEnd::Answered(Some(_)))
+        ),
+        "the Create was not answered",
+    )
+}
+
+#[test]
+fn the_response_to_a_create_names_the_tasks_channel_on_line_and_ring() -> R {
+    every(
+        &[Shape::Line, Shape::Ring],
+        SEEDS,
+        the_response_to_a_create_names_the_tasks_channel,
+    )
+}
+
+#[test]
+fn the_response_to_a_create_names_the_tasks_channel_on_100_nodes() -> R {
+    every(
+        &[Shape::Mesh100],
+        MESH_SEEDS,
+        the_response_to_a_create_names_the_tasks_channel,
     )
 }

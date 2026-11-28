@@ -1,6 +1,6 @@
 # 0021: Requests, notifications and channels, and tasks over them
 
-Status: proposed, not implemented. Implements the rows N5, N6, N8 to N18 and T1 to
+Status: proposed, implemented. Implements the rows N5, N6, N8 to N18 and T1 to
 T10 of ADR 0019 and settles what its "Not decided here" leaves open about the
 protocol, the interface and the numbers of a task. Amends ADR 0003 (the Data frame,
 what a relay counts, a claimed source outside the trust list), ADR 0006 and ADR 0013
@@ -178,9 +178,10 @@ Timers and routes:
   `Reachable` for each that joined, the first time included (N14). A request to a
   node that joined, or whose last copy left on a link that no longer exists, is sent
   now and its interval starts again (N9, N11).
-- M20. At most `RETRY_BURST` copies are sent again per input; the rest are paced. A
-  burst would fill a writer queue and end the link it needs (L6). The first copy
-  of a request is not held back (M4).
+- M20. At most `RETRY_BURST` copies leave per input when a timer fires or a route
+  appears (M18, M19); the rest are paced. A burst would fill a writer queue and end
+  the link it needs (L6). A request that has a route at its call is sent at the
+  call and is not held back (M4).
 - M21. `poll_timeout` covers the next retry and the next deadline.
 
 `Status` gains the counts of M10, M12, M13, M14, M15 and M17, the requests timed
@@ -424,14 +425,16 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
   start takes a new run.
 - coordination-proto: golden vectors of version 3; every rule O1 to O9 and A1 to
   A10 by name; a timer sends no notification and no request but the DONE of a task
-  it failed; and a property test over generated schedules of the contract (copies of a request in
-  any order, timeouts, notifications lost, notices) in which a task never goes
-  back, is never handed over twice while held, and never runs after its cancel.
+  it failed; and a property test over generated schedules of the contract (copies
+  of a request in any order, timeouts, notifications lost, notices) in which a
+  task never goes back, is never handed over twice while held, and never runs
+  after its cancel.
 - coordination-sim, on line, ring and 100 nodes: a task costs one Create, at most
   one Cancel, one DONE and one notification per change; a task created during a
   partition is PENDING and runs after it heals; a task that ends during a partition
   shorter than the DONE deadline reaches its author DONE, and a longer one stays
-  lost; an owner that restarts makes the task lost and it is not run again;
+  lost; an owner that restarts makes the task lost, and it is not run again once
+  its Create request has ended (while the Create still runs it is: ADR 0019, T8);
   Statuses delayed, lost or repeated never move a task or its detail back.
 - coordination-node, over the in-memory link: a task created while its owner is
   out of range runs once it is in range; a task whose owner restarts is reported
@@ -453,6 +456,19 @@ Steps 1, 2, 3 (messaging) and 4 each leave `cargo xtask check` passing.
 - While a partition heals, a node on the other side can be reported unreachable
   and reachable again once more: its LSA of the time of the partition arrives
   after the first routes. The grace period of a task covers it.
+- When a node becomes reachable, the requests that waited for it leave in the order
+  they were made. A task created and cancelled while its owner was out of reach is
+  therefore offered to the owner's agent and cancelled in the same instant: the
+  Create arrives before the Cancel. T3 (ADR 0019) is kept, since the cancel did not
+  arrive first, but an agent can start a task its author already cancelled. Giving
+  up a request before its deadline (Not decided here) would let the author send
+  the Cancel alone.
+- A writer queue configured smaller than `RETRY_BURST` is filled by the copies that
+  leave when a route appears, the link ends, and the same happens when it is made
+  again. The default queue (1 024) is far above the burst (64); nothing checks a
+  configured one.
+- The order of flushing and responding (The engine) is checked in coordination-sim
+  only. coordination-node cannot see whether a response carried a stamp.
 - A restart of the owner makes a task lost even while its Create has not been
   answered. The Create reaches the new run, and the task is reported again.
 - A task that never reached its owner within its lifetime ends lost, not expired.

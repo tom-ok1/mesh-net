@@ -360,6 +360,130 @@ fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(),
     Ok(())
 }
 
+/// [`FAST`] with refreshes far apart, so that every LSA a short window shows was
+/// caused by a change.
+const NO_REFRESH: Config = Config {
+    lsa_refresh_ms: 60_000,
+    lsa_lifetime_ms: 120_000,
+    ..FAST
+};
+
+/// ADR 0019, L13: of two links to one peer, when the one that carries the traffic
+/// ends, the other takes over and neither end originates an LSA.
+#[test]
+fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, NO_REFRESH))?;
+        let first = sim.connect(0, 1);
+        let second = sim.connect(0, 1);
+        sim.connect(1, 2);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let id2 = sim.id(2).unwrap();
+        assert_eq!(sim.node(0).unwrap().next_hop(&id2), Some(first));
+        let originated = |sim: &Sim| [sim.lsa_originations_of(0), sim.lsa_originations_of(1)];
+        let before = originated(&sim);
+
+        sim.disconnect(first);
+        at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
+        assert_eq!(
+            sim.node(0).unwrap().next_hop(&id2),
+            Some(second),
+            "seed {seed}"
+        );
+        assert_eq!(
+            originated(&sim),
+            before,
+            "seed {seed}: an end of the lost link originated an LSA"
+        );
+    }
+    Ok(())
+}
+
+/// ADR 0019, L12: two links between each pair of a line are one adjacency, so a
+/// notification, a request and its response that cross them are each handed over
+/// once.
+#[test]
+fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
+    let count = |sim: &Sim, i: usize, wanted: fn(&Event) -> bool| {
+        sim.events(i).iter().filter(|(_, e)| wanted(e)).count()
+    };
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, FAST))?;
+        for (a, b) in [(0, 1), (0, 1), (1, 2), (1, 2)] {
+            sim.connect(a, b);
+        }
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        at(seed, sim.notify(0, 2, None, b"n"))?;
+        let id = at(seed, sim.request(0, 2, None, b"q", 10_000))?;
+        at(seed, sim.run_for(200))?;
+        assert_eq!(
+            count(&sim, 2, |e| matches!(e, Event::Notification { .. })),
+            1,
+            "seed {seed}"
+        );
+        let tokens: Vec<_> = sim
+            .events(2)
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Event::Request { token, .. } => Some(*token),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens.len(), 1, "seed {seed}");
+        at(seed, sim.respond(2, tokens[0], b"r"))?;
+        at(seed, sim.run_for(200))?;
+        let answered = sim
+            .events(0)
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::Answered { request, .. } if *request == id))
+            .count();
+        assert_eq!(answered, 1, "seed {seed}");
+        assert_eq!(sim.counters(0).responses_unmatched, 0, "seed {seed}");
+    }
+    Ok(())
+}
+
+/// ADR 0019, N3: while one adjacency of a triangle goes down and up every 100 ms
+/// for 20 s, each of its ends originates at most one LSA per hold-down, plus its
+/// refreshes.
+#[test]
+fn a_flapping_adjacency_originates_at_most_one_lsa_per_holddown() -> Result<(), String> {
+    let config = Config::default();
+    let flap_ms = 100;
+    let flaps = 200;
+    for seed in 0..5 {
+        let mut sim = at(seed, Sim::new(seed, 3, config))?;
+        let flapping = sim.connect(0, 1);
+        sim.connect(0, 2);
+        sim.connect(1, 2);
+        at(seed, sim.run_for(10_000))?;
+        let originated = |sim: &Sim| [sim.lsa_originations_of(0), sim.lsa_originations_of(1)];
+        let before = originated(&sim);
+        let start = sim.now();
+        for k in 0..flaps {
+            if k % 2 == 0 {
+                sim.disconnect(flapping);
+            } else {
+                sim.reconnect(flapping);
+            }
+            at(seed, sim.run_for(flap_ms))?;
+        }
+        at(seed, sim.run_for(config.lsa_holddown_ms))?;
+        let window = sim.now().millis_since(start);
+        let bound = window / config.lsa_holddown_ms + 1 + window / config.lsa_refresh_ms;
+        let after = originated(&sim);
+        for end in 0..2 {
+            let made = after[end] - before[end];
+            assert!(
+                made <= bound,
+                "seed {seed}: node {end} originated {made} LSAs in {window} ms (bound {bound})"
+            );
+            assert!(made >= 2, "seed {seed}: node {end} never saw the flaps");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn silent_link_is_detected_by_the_dead_interval_and_routed_around() -> Result<(), String> {
     for seed in SEEDS {

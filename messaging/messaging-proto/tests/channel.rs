@@ -369,6 +369,114 @@ fn a_message_of_a_retired_run_is_dropped() -> TestResult {
     Ok(())
 }
 
+/// A channel that follows node 1's first run, after an LSA taught the node that
+/// node 1 restarted, before any message of the new run came on the channel.
+fn following_a_run_the_lsa_retired() -> TestResult<(Harness, ChannelId)> {
+    let (mut h, c) = with_channel()?;
+    let first = note(&h, stamp(c, PEER_RUN, 1), b"first");
+    assert_eq!(
+        events(&h.deliver(1, first)),
+        vec![notified(c, &h, b"first")]
+    );
+    assert_eq!(
+        events(&h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000)),
+        vec![Event::Restarted(h.id(1))]
+    );
+    Ok((h, c))
+}
+
+#[test]
+fn a_notification_of_a_run_an_lsa_retired_is_dropped_on_a_channel_that_still_follows_it()
+-> TestResult {
+    let (mut h, c) = following_a_run_the_lsa_retired()?;
+    let late = note(&h, stamp(c, PEER_RUN, 2), b"late");
+    assert!(events(&h.deliver(1, late)).is_empty());
+    assert_eq!(h.node.counters().messages_old_run, 1);
+    assert_eq!(h.node.counters().notifications_stale, 0);
+    Ok(())
+}
+
+#[test]
+fn a_request_of_a_run_an_lsa_retired_is_handed_over_on_a_channel_that_still_follows_it()
+-> TestResult {
+    let (mut h, c) = following_a_run_the_lsa_retired()?;
+    let late = request_frame(&h, 4, stamp(c, PEER_RUN, 2), b"late");
+    assert_eq!(
+        events(&h.deliver(1, late)),
+        vec![Event::Request {
+            claimed: h.id(1),
+            channel: Some(c),
+            token: ResponseToken::new(h.id(1), RequestId::from_raw(4), Some(c)),
+            remaining: Duration::from_secs(1),
+            payload: b"late".to_vec(),
+        }]
+    );
+    assert_eq!(h.node.counters().messages_old_run, 0);
+    Ok(())
+}
+
+#[test]
+fn a_response_of_a_run_an_lsa_retired_ends_its_request_with_no_payload_on_a_channel_that_still_follows_it()
+-> TestResult {
+    let (mut h, c) = following_a_run_the_lsa_retired()?;
+    let id = h
+        .node
+        .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
+    h.drain();
+    let late = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 2), b"late");
+    assert_eq!(
+        events(&h.deliver(1, late)),
+        vec![Event::Answered {
+            request: id,
+            payload: None,
+        }]
+    );
+    assert_eq!(h.node.counters().messages_old_run, 1);
+    assert_eq!(h.node.pending_requests(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_first_run_learned_from_a_stamp_reports_nothing_and_a_later_one_restarted_once() -> TestResult
+{
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1);
+    let c = channel(4);
+    let first = note(&h, stamp(c, PEER_RUN, 1), b"first");
+    assert!(events(&h.deliver(1, first)).is_empty());
+    let again = note(&h, stamp(c, PEER_RUN, 2), b"again");
+    assert!(events(&h.deliver(1, again)).is_empty());
+    let new = note(&h, stamp(c, NEW_RUN, 1), b"new");
+    assert_eq!(events(&h.deliver(1, new)), vec![Event::Restarted(h.id(1))]);
+    let more = note(&h, stamp(c, NEW_RUN, 2), b"more");
+    assert!(events(&h.deliver(1, more)).is_empty());
+    assert_eq!(h.node.counters().notifications_unopened, 4);
+    Ok(())
+}
+
+#[test]
+fn a_channel_opened_toward_one_peer_cannot_carry_messages_to_another() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    let c = channel(1);
+    h.node.open_channel(h.id(1), c)?;
+    let refused = Err(MessageError::ChannelNotOpen {
+        peer: h.id(2),
+        channel: c,
+    });
+    assert_eq!(h.node.notify(h.id(2), Some(c), payload(b"x")), refused);
+    assert_eq!(
+        h.node
+            .request(h.now, h.id(2), Some(c), payload(b"x"), 1_000)
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(h.node.pending_requests(), 0);
+    assert!(sent(&h.drain()).is_empty());
+    Ok(())
+}
+
 #[test]
 fn first_lsa_of_a_node_reports_nothing() -> TestResult {
     let mut h = Harness::new(2)?;

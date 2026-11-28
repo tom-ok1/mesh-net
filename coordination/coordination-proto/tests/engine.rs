@@ -1,3 +1,74 @@
+//! The engine by hand-fed inputs: the rules of docs/adr/0021, The engine, and the
+//! entity rows of docs/adr/0019. Tests are named by behaviour; this map names, for
+//! each rule, the tests that check it. contract.rs checks O2, O5 and T1 to T3, T6
+//! and T10 over generated schedules of the messaging contract.
+//!
+//! - O1: `the_owner_checks_the_source_and_its_own_record`,
+//!   `a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted`,
+//!   `a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted`,
+//!   `a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired`.
+//! - O2: `every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once`,
+//!   `a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired`.
+//! - O3: `a_task_reaches_its_owner_and_its_end_reaches_the_author`,
+//!   `every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once`,
+//!   `a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offered`,
+//!   `a_kind_the_owner_no_longer_accepts_is_stored_failed`,
+//!   `a_lifetime_under_a_millisecond_is_not_zero`.
+//! - O4: `a_cancel_whose_source_is_not_the_author_is_dropped_and_counted`,
+//!   `a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted`.
+//! - O5: `a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered`,
+//!   `the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arrive`,
+//!   `a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with_the_status`,
+//!   `ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok`.
+//! - O6: `a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_cancelled`,
+//!   `a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered`,
+//!   `a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown`,
+//!   `a_cancel_before_a_status_for_an_assignee_the_owner_does_not_publish_is_answered_unknown_and_counted`.
+//! - O7: `the_owner_notifies_each_change_while_running_and_requests_done_once`,
+//!   `an_update_that_changes_nothing_sends_nothing`,
+//!   `a_pending_task_fails_at_the_owners_deadline_and_requests_done_once`,
+//!   `a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed`.
+//! - O8: `the_owner_forgets_after_retention_its_deadline_and_its_done_request`,
+//!   `a_task_reaches_its_owner_and_its_end_reaches_the_author`,
+//!   `a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered`.
+//! - O9: `what_messaging_reports_about_an_author_changes_nothing_at_the_owner`.
+//! - A1: `a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lifetime_as_deadline`,
+//!   `a_creation_never_fails_for_an_unreachable_owner_and_stays_pending`,
+//!   `creation_checks_the_assignee_record`,
+//!   `a_publish_a_creation_and_an_update_one_byte_over_fail_too_large`,
+//!   `a_task_needs_a_record_of_its_assignee_from_a_subscription`.
+//! - A2: `a_status_from_another_node_or_behind_is_not_applied`,
+//!   `a_status_in_the_same_state_replaces_the_detail`,
+//!   `a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted`,
+//!   `an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again`,
+//!   `duplicated_and_reordered_statuses_never_move_a_task_backwards`.
+//! - A3: `the_author_answers_a_done_request_with_a_receipt_and_unknown_when_not_held`.
+//! - A4: `a_cancel_is_one_request_marked_before_a_status_and_never_repeated`,
+//!   `a_cancel_waits_as_long_as_the_create_can_still_arrive`,
+//!   `a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended`,
+//!   `a_lost_task_can_be_cancelled`,
+//!   `a_task_this_node_authored_and_owns_is_cancelled_here`.
+//! - A5: `an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again`,
+//!   `an_answer_with_no_payload_changes_nothing`,
+//!   `a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown`.
+//! - A6: `a_create_that_times_out_without_any_status_makes_the_task_lost`,
+//!   `a_create_that_times_out_after_a_status_changes_nothing`,
+//!   `a_cancel_that_times_out_changes_nothing`.
+//! - A7: `an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost`,
+//!   `a_reachable_owner_that_never_answers_never_makes_the_task_lost`,
+//!   `an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost`,
+//!   `an_owner_unreachable_at_creation_starts_the_grace_period_at_creation`.
+//! - A8: `a_restart_of_the_owner_makes_the_task_lost_by_either_notice`.
+//! - A9: `lost_is_reported_once_per_transition`, `a_done_task_is_never_made_lost`,
+//!   `a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends`.
+//! - A10: `the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended`,
+//!   `a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended`,
+//!   `a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends`.
+//! - E1: `duplicated_and_reordered_versions_never_apply_an_older_one`.
+//! - E3: `a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock`,
+//!   `an_expired_record_is_forgotten_and_taken_by_anyone`.
+//! - E6: `a_lower_id_takes_an_entity_and_the_other_publish_fails`.
+
 use std::time::Duration;
 
 use coordination_proto::wire::{Cancel, Create, Entity, Message, TaskStatus};
@@ -1024,6 +1095,31 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
 }
 
 #[test]
+fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.author.handle_timed_out(at(10_000), create.tag);
+    assert!(p.author.task(&id).unwrap().lost);
+    outputs(&mut p.author);
+    assert_eq!(
+        p.author.poll_timeout(),
+        Some(at(10_000 + TASK_RETENTION_MS))
+    );
+    p.author.handle_timeout(at(9_999 + TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_some());
+    assert!(outputs(&mut p.author).is_empty());
+    p.author.handle_timeout(at(10_000 + TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.author)),
+        vec![Output::CloseChannel {
+            peer: node(2),
+            channel: id.channel()
+        }]
+    );
+}
+
+#[test]
 fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 100_000).unwrap();
@@ -1330,6 +1426,35 @@ fn an_expired_record_is_forgotten_and_taken_by_anyone() {
         high.publish_entity(at(1_000), new_entity("x", 1_000, Vec::new()).unwrap())
             .is_ok()
     );
+}
+
+#[test]
+fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock() {
+    let mut owner = engine(2);
+    owner
+        .publish_entity(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
+        .unwrap();
+    let mut receiver = engine(1);
+    for (t, p) in published(&mut owner) {
+        receiver.handle_published(at(500), node(2), &t, &p);
+    }
+    outputs(&mut receiver);
+    let id = eid("x").unwrap();
+    assert_eq!(receiver.entity(at(500), &id).unwrap().expires_at, at(1_500));
+    assert_eq!(receiver.poll_timeout(), Some(at(1_500)));
+    receiver.handle_timeout(at(1_499));
+    assert!(outputs(&mut receiver).is_empty());
+    assert!(receiver.entity(at(1_499), &id).is_some());
+    assert_eq!(receiver.entities(at(1_499)).count(), 1);
+    receiver.handle_timeout(at(1_500));
+    assert_eq!(
+        outputs(&mut receiver),
+        vec![Output::Event(Event::EntityExpired {
+            id: id.clone(),
+            owner: node(2)
+        })]
+    );
+    assert!(receiver.entity(at(1_500), &id).is_none());
 }
 
 #[test]
@@ -1876,6 +2001,88 @@ fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_can
         p.owner.task(&id).unwrap().state,
         TaskState::Done(Outcome::Cancelled)
     );
+}
+
+#[test]
+fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered()
+ {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 300_000).unwrap();
+    let cancel = p.cancel(1, id).unwrap();
+    let (_, out) = p.deliver(2, &cancel, 300_000);
+    let [done] = requests(&out).try_into().unwrap();
+    p.owner.handle_answered(
+        at(3),
+        done.tag,
+        Some(&encode(&Message::Receipt(id)).unwrap()),
+    );
+    assert_eq!(p.owner.poll_timeout(), Some(at(300_001)));
+    let cancelled = TaskState::Done(Outcome::Cancelled);
+    for t in [2 + TASK_RETENTION_MS, 200_000, 300_000] {
+        p.owner.handle_timeout(at(t));
+        assert!(outputs(&mut p.owner).is_empty(), "at {t}");
+        let (response, out) = p.deliver(t, &create, 1);
+        assert_eq!(state_of(&response).unwrap(), cancelled, "at {t}");
+        assert!(out.is_empty(), "at {t}: {out:?}");
+    }
+    p.owner.handle_timeout(at(300_001));
+    assert!(p.owner.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.owner)),
+        vec![Output::CloseChannel {
+            peer: node(1),
+            channel: id.channel()
+        }]
+    );
+    let (response, out) = p.deliver(300_002, &create, 1_000);
+    assert_eq!(state_of(&response).unwrap(), TaskState::Pending);
+    assert_eq!(offered(&out).len(), 1);
+
+    let mut q = Pair::new().unwrap();
+    let (id, create) = q.create(0, 5_000).unwrap();
+    let cancel = q.cancel(1, id).unwrap();
+    let (_, out) = q.deliver(2, &cancel, 60_000);
+    let [done] = requests(&out).try_into().unwrap();
+    q.owner.handle_answered(
+        at(3),
+        done.tag,
+        Some(&encode(&Message::Receipt(id)).unwrap()),
+    );
+    q.owner.handle_timeout(at(1 + TASK_RETENTION_MS));
+    let (response, out) = q.deliver(1 + TASK_RETENTION_MS, &create, 1);
+    assert_eq!(state_of(&response).unwrap(), cancelled);
+    assert!(offered(&out).is_empty());
+    q.owner.handle_timeout(at(2 + TASK_RETENTION_MS));
+    assert!(q.owner.task(&id).is_none());
+}
+
+#[test]
+fn a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with_the_status() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    let ok = TaskState::Done(Outcome::Ok);
+    p.owner.update_task(at(1), id, ok, b"r".to_vec()).unwrap();
+    let [done] = requests(&outputs(&mut p.owner)).try_into().unwrap();
+    let cancel = p.cancel(2, id).unwrap();
+    let mut response = Vec::new();
+    for t in 3..6 {
+        let (r, out) = p.deliver(t, &cancel, 60_000);
+        response = r;
+        let Message::Status(s) = decode(&response).unwrap() else {
+            panic!("not a Status");
+        };
+        assert_eq!((s.state, s.detail), (ok, b"r".to_vec()));
+        assert!(out.is_empty(), "{out:?}");
+    }
+    let owned = p.owner.task(&id).unwrap();
+    assert_eq!(
+        (owned.state, owned.detail, owned.cancel_requested),
+        (ok, b"r".to_vec(), false)
+    );
+    assert_eq!(p.owner.requests(), vec![done.tag]);
+    assert_eq!(p.owner.counters().cancels_dropped, 0);
+    p.answer(6, &cancel, &response);
+    assert_eq!(p.author.task(&id).unwrap().state, ok);
 }
 
 #[test]

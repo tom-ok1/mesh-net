@@ -114,6 +114,11 @@ impl Side {
 /// `apply_status` is not reachable here, since the channel order already keeps an
 /// older Status away; the engine test
 /// `duplicated_and_reordered_statuses_never_move_a_task_backwards` catches it.
+/// O5: once the owner has handled a Cancel for a task it held PENDING, the task is
+/// never offered again and never RUNNING while it is held, caught by the PENDING arm
+/// of `owner_cancel`; once it handled one for a RUNNING task, the agent was told
+/// exactly once, caught by the `cancel_requested` guard and the
+/// `TaskCancelRequested` event of `owner_cancel`.
 #[derive(Debug)]
 struct Model {
     now: u64,
@@ -126,6 +131,8 @@ struct Model {
     offers: BTreeMap<TaskId, u32>,
     create_seen: BTreeSet<TaskId>,
     cancel_first: BTreeSet<TaskId>,
+    cancelled_pending: BTreeSet<TaskId>,
+    told: BTreeMap<TaskId, u32>,
     sent: BTreeMap<(Who, RequestTag), u32>,
 }
 
@@ -164,6 +171,8 @@ impl Model {
             offers: BTreeMap::new(),
             create_seen: BTreeSet::new(),
             cancel_first: BTreeSet::new(),
+            cancelled_pending: BTreeSet::new(),
+            told: BTreeMap::new(),
             sent: BTreeMap::new(),
         })
     }
@@ -193,6 +202,8 @@ impl Model {
                     if who == Who::Owner {
                         let task = task_of(channel);
                         self.offers.remove(&task);
+                        self.cancelled_pending.remove(&task);
+                        self.told.remove(&task);
                         self.sent.remove(&(
                             Who::Owner,
                             RequestTag {
@@ -240,9 +251,26 @@ impl Model {
                         !self.cancel_first.contains(&view.id),
                         "T3: a task cancelled before its Create was offered"
                     );
+                    prop_assert!(
+                        !self.cancelled_pending.contains(&view.id),
+                        "O5: a task the owner cancelled PENDING was offered again"
+                    );
                     let count = self.offers.entry(view.id).or_insert(0);
                     *count += 1;
                     prop_assert!(*count <= 1, "T2: offered twice while held");
+                }
+                Output::Event(Event::TaskChanged(view)) if who == Who::Owner => {
+                    prop_assert!(
+                        view.state != TaskState::Running
+                            || !self.cancelled_pending.contains(&view.id),
+                        "O5: a task the owner cancelled PENDING became RUNNING"
+                    );
+                }
+                Output::Event(Event::TaskCancelRequested(view)) => {
+                    prop_assert_eq!(who, Who::Owner);
+                    let count = self.told.entry(view.id).or_insert(0);
+                    *count += 1;
+                    prop_assert!(*count <= 1, "O5: the agent was told of a cancel twice");
                 }
                 _ => {}
             }
@@ -347,7 +375,8 @@ impl Model {
             *h = (*h).max(f.number);
         }
         let id = f.tag.task;
-        let held_before = self.owner.engine.task(&id).is_some();
+        let before = self.owner.engine.task(&id).map(|v| v.state);
+        let held_before = before.is_some();
         if to == Who::Owner && f.tag.purpose == Purpose::Create {
             self.create_seen.insert(id);
         }
@@ -371,7 +400,30 @@ impl Model {
         {
             self.cancel_first.insert(id);
         }
+        let cancels = to == Who::Owner && f.tag.purpose == Purpose::Cancel;
+        if cancels && before == Some(TaskState::Pending) {
+            self.cancelled_pending.insert(id);
+        }
         self.flush(to, false)?;
+        if cancels {
+            match before {
+                Some(TaskState::Pending) => {
+                    prop_assert!(
+                        self.owner
+                            .engine
+                            .task(&id)
+                            .is_some_and(|v| v.state.is_done()),
+                        "O5: a PENDING task did not end at its cancel"
+                    );
+                }
+                Some(TaskState::Running) => prop_assert_eq!(
+                    self.told.get(&id).copied(),
+                    Some(1),
+                    "O5: the agent of a RUNNING task was not told of its cancel once"
+                ),
+                _ => {}
+            }
+        }
         let side = self.side(to);
         let number = side.open.contains(&f.channel).then(|| side.stamp());
         if let Some(f) = self.flights.get_mut(k) {

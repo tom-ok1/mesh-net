@@ -330,6 +330,77 @@ fn retries_are_paced_at_the_burst_limit() -> TestResult {
 }
 
 #[test]
+fn retries_that_fall_due_at_one_timer_are_paced_at_the_burst_limit() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let start = h.now;
+    for _ in 0..100 {
+        h.node
+            .request(h.now, h.id(1), None, payload(b"x"), 60_000)?;
+    }
+    assert_eq!(copies(&h.drain()).len(), 100);
+
+    let retries: Vec<u64> = copy_times(&mut h, start, 1_200)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    let at = |ms: u64| retries.iter().filter(|t| **t == ms).count();
+    assert_eq!(at(1_000), RETRY_BURST);
+    assert_eq!(at(1_100), 100 - RETRY_BURST);
+    assert_eq!(retries.len(), 100);
+    Ok(())
+}
+
+#[test]
+fn requests_with_a_route_at_their_call_are_sent_at_the_call_beyond_the_burst() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    for k in 0..RETRY_BURST + 36 {
+        h.node
+            .request(h.now, h.id(1), None, payload(b"x"), 60_000)?;
+        assert_eq!(copies(&h.drain()).len(), 1, "request {k} was held back");
+    }
+    Ok(())
+}
+
+#[test]
+fn request_ids_count_up_from_the_run_of_the_node() -> TestResult {
+    for run in [RUN, 9_000_000] {
+        let mut h = Harness::with_run(2, run)?;
+        let first = h.node.request(h.now, h.id(1), None, payload(b"a"), 1_000)?;
+        let second = h.node.request(h.now, h.id(1), None, payload(b"b"), 1_000)?;
+        assert_eq!(
+            (first, second),
+            (RequestId::from_raw(run), RequestId::from_raw(run + 1)),
+            "run {run}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_response_to_a_request_of_an_earlier_run_matches_nothing() -> TestResult {
+    let mut earlier = Harness::with_run(2, RUN)?;
+    earlier.connect(1, 1);
+    let old = earlier
+        .node
+        .request(earlier.now, earlier.id(1), None, payload(b"q"), 10_000)?;
+
+    let mut h = Harness::with_run(2, 9_000_000)?;
+    h.connect(1, 1);
+    let id = h
+        .node
+        .request(h.now, h.id(1), None, payload(b"q"), 10_000)?;
+    h.drain();
+    assert_ne!(old, id);
+    let reply = response(&h, 1, old, b"for the earlier run");
+    assert!(events(&h.deliver(1, reply)).is_empty());
+    assert_eq!(h.node.counters().responses_unmatched, 1);
+    assert_eq!(h.node.pending_requests(), 1);
+    Ok(())
+}
+
+#[test]
 fn every_copy_of_a_request_is_handed_over() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);

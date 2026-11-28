@@ -1,8 +1,11 @@
 //! Requests, notifications, channels and notices across a simulated mesh
 //! (docs/adr/0021, messaging-sim; docs/adr/0019, N8 to N18).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use messaging_proto::RETRY_BURST;
 use messaging_sim::{
     ChannelId, Config, DataClass, DataFault, Event, LinkId, MessageError, NodeKey, RequestId,
     ResponseToken, Sim, Time,
@@ -486,11 +489,16 @@ fn notifications_on_a_channel_never_go_back_under_a_delaying_fault() -> TestResu
     sim.open_channel(0, 2, c)?;
     sim.open_channel(2, 0, c)?;
     let mut k = 0u64;
+    let duplicated = Rc::new(Cell::new(0u64));
+    let counted = Rc::clone(&duplicated);
     sim.set_data_fault(move |arrival| {
         k += 1;
         match (arrival.class, k % 7) {
             (DataClass::Notification, 0) => DataFault::Delay(40),
-            (DataClass::Notification, 3) => DataFault::Duplicate(25),
+            (DataClass::Notification, 3) => {
+                counted.set(counted.get() + 1);
+                DataFault::Duplicate(25)
+            }
             _ => DataFault::Deliver,
         }
     });
@@ -498,9 +506,12 @@ fn notifications_on_a_channel_never_go_back_under_a_delaying_fault() -> TestResu
     let got = received_on(&sim, 2, c);
     assert!(got.len() > 100, "only {} arrived", got.len());
     assert!(got.windows(2).all(|w| w[0] < w[1]), "went back: {got:?}");
+    assert!(duplicated.get() > 0);
     assert!(
-        sim.counters(2).notifications_stale > 0,
-        "nothing was reordered"
+        sim.counters(2).notifications_stale > duplicated.get(),
+        "nothing was reordered: the {} stale notifications are the {} duplicates",
+        sim.counters(2).notifications_stale,
+        duplicated.get()
     );
     Ok(())
 }
@@ -620,6 +631,50 @@ fn next_delivery_returns_every_event_once_in_order_whatever_caused_it() -> TestR
             .collect();
         assert!(!logged.is_empty(), "node {i}");
         assert_eq!(got[i], logged, "node {i}");
+    }
+    Ok(())
+}
+
+/// ADR 0021, M20: two hundred requests wait for a node behind a partition. When it
+/// heals, at most `RETRY_BURST` copies reach the node at any one instant, no link
+/// ends and no link is made, and every request is answered once.
+#[test]
+fn requests_released_by_a_heal_are_paced_and_all_answered_without_ending_a_link() -> TestResult {
+    let (mut sim, links) = line(81, 2)?;
+    sim.disconnect(links[0]);
+    sim.run_for(1_000)?;
+    let ids: Vec<RequestId> = (0..200)
+        .map(|_| sim.request(0, 1, None, b"q", 60_000))
+        .collect::<Result<_, _>>()?;
+    let arrived = Rc::new(Cell::new(0usize));
+    let seen = Rc::clone(&arrived);
+    sim.set_data_fault(move |arrival| {
+        if arrival.class == DataClass::Request {
+            seen.set(seen.get() + 1);
+        }
+        DataFault::Deliver
+    });
+    let created = sim.links_created();
+    sim.reconnect(links[0]);
+    let mut most = 0;
+    for _ in 0..3_000 {
+        let before = arrived.get();
+        run_answering(&mut sim, 1)?;
+        most = most.max(arrived.get() - before);
+    }
+    assert_eq!(
+        most, RETRY_BURST,
+        "copies that reached node 1 at one instant"
+    );
+    assert_eq!(sim.links_created(), created);
+    assert_eq!(sim.up_links().len(), 1);
+    let ended = results(&sim, 0);
+    for id in ids {
+        let ends: Vec<_> = ended
+            .get(&id)
+            .map(|ends| ends.iter().map(|e| e.1.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(ends, vec![Some(Some(b"re:q".to_vec()))], "{id:?}");
     }
     Ok(())
 }

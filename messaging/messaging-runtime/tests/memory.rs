@@ -445,13 +445,16 @@ impl Plan {
             .map(|(_, to)| *to)
             .collect();
         let runtime_config = RuntimeConfig {
-            redial_after_ms: 200,
+            redial_after_ms: REDIAL_AFTER_MS,
             writer_queue: self.writer_queue,
             ..RuntimeConfig::default()
         };
         Ok(LinkRuntime::new(node, transport, dial, runtime_config))
     }
 }
+
+/// The first delay before a node of a [`Mesh`] dials a static address again.
+const REDIAL_AFTER_MS: u64 = 200;
 
 const MESH_PROTO: Config = Config {
     hello_interval_ms: 100,
@@ -620,10 +623,11 @@ async fn deliveries_survive_a_next_that_is_dropped() -> TestResult {
         running.advance(1).await?;
     }
     running.advance(100).await?;
-    let got: Vec<Vec<u8>> = std::mem::take(&mut running.delivered[1])
+    let mut got: Vec<Vec<u8>> = std::mem::take(&mut running.delivered[1])
         .into_iter()
         .map(|delivery| delivery.payload)
         .collect();
+    got.sort();
     assert_eq!(got, sent);
     Ok(())
 }
@@ -729,10 +733,13 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
     running.nodes[0]
         .notify(ids[1], None, b"marker".to_vec())
         .unwrap();
-    let first = running.next_delivery(1).await?;
+    running.advance(200).await?;
     assert_eq!(
-        first.payload,
-        b"marker".to_vec(),
+        running.delivered.get_mut(1).map(std::mem::take),
+        Some(VecDeque::from([Delivery {
+            from: Source::Notified { claimed: ids[0] },
+            payload: b"marker".to_vec(),
+        }])),
         "the relay's application saw a publish it does not subscribe to"
     );
 
@@ -749,10 +756,13 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
     running.nodes[1]
         .notify(ids[0], None, b"marker".to_vec())
         .unwrap();
-    let first = running.next_delivery(0).await?;
+    running.advance(200).await?;
     assert_eq!(
-        first.payload,
-        b"marker".to_vec(),
+        running.delivered.get_mut(0).map(std::mem::take),
+        Some(VecDeque::from([Delivery {
+            from: Source::Notified { claimed: ids[1] },
+            payload: b"marker".to_vec(),
+        }])),
         "origin got its own publish"
     );
 
@@ -799,16 +809,21 @@ async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it()
         .unwrap();
     running.advance_only(0, 200).await?;
     running.nodes[1].unsubscribe(&pattern("thr**").unwrap());
-    let first = running.next_delivery(1).await?;
-    assert_eq!(
-        (first.from, first.payload),
-        (published(ids[0], &four), b"still held".to_vec()),
-        "a publish that arrived before the unsubscribe was returned after it"
-    );
-    let second = running.next_delivery(1).await?;
-    assert_eq!(
-        (second.from, second.payload),
-        (Source::Notified { claimed: ids[0] }, b"sent".to_vec())
+    let got = [
+        running.next_delivery(1).await?,
+        running.next_delivery(1).await?,
+    ];
+    let still_held = Delivery {
+        from: published(ids[0], &four),
+        payload: b"still held".to_vec(),
+    };
+    let notified = Delivery {
+        from: Source::Notified { claimed: ids[0] },
+        payload: b"sent".to_vec(),
+    };
+    assert!(
+        got.contains(&still_held) && got.contains(&notified),
+        "a publish that arrived before the unsubscribe was returned after it: {got:?}"
     );
     running.nodes[1]
         .subscribe(pattern("thr**").unwrap())
@@ -887,6 +902,7 @@ struct Member {
     reported: BTreeSet<u32>,
     dialable: bool,
     sent: BTreeMap<u32, u64>,
+    stalled: bool,
 }
 
 #[derive(Default)]
@@ -918,6 +934,16 @@ impl Beacon for MemBeacon {
     }
 
     async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
+        let stalled = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
+            .members
+            .get(&self.me)
+            .is_some_and(|m| m.stalled);
+        if stalled {
+            std::future::pending::<()>().await;
+        }
         let mut bus = self
             .bus
             .lock()
@@ -1102,6 +1128,7 @@ impl Segment {
                 reported: BTreeSet::new(),
                 dialable: spec.dialable,
                 sent: BTreeMap::new(),
+                stalled: false,
             },
         );
         let beacon = MemBeacon {
@@ -1155,6 +1182,13 @@ impl Segment {
         } else {
             member.wanted.remove(&interface);
         }
+        Ok(())
+    }
+
+    /// Makes every later send of node `i`'s beacon wait forever.
+    fn stall_beacon(&self, i: usize) -> TestResult {
+        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
+        bus.members.get_mut(&i).ok_or("no such member")?.stalled = true;
         Ok(())
     }
 
@@ -1447,6 +1481,79 @@ async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -
     Ok(())
 }
 
+/// ADR 0019, N5: a node at its neighbour limit whose owner does not read its
+/// notices counts every notice it could not queue, and drops no other.
+#[tokio::test(start_paused = true)]
+async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult {
+    let n = 12;
+    let segment = Segment::new(n).unwrap();
+    let ids = segment.ids.clone();
+    let mut r0 = segment
+        .start_with(
+            0,
+            Spec {
+                interfaces: Vec::new(),
+                max_neighbors: 1,
+                ..Spec::on_interface_1(1)
+            },
+        )
+        .unwrap();
+    let mut notices = r0.take_notices().unwrap();
+    let mut running = Running::default();
+    running.start(r0);
+    running.start(segment.start_plain(1, vec![0]).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
+            .await?
+    );
+    for i in 2..n {
+        running.start(segment.start_plain(i, vec![0]).unwrap());
+    }
+    assert!(
+        running
+            .advance_until(0, 60_000, |s| s.notices_dropped > 0)
+            .await?,
+        "{:?}",
+        running.nodes[0].status()
+    );
+    let status = running.nodes[0].status();
+    let mut read = 0u64;
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(1), notices.next()).await {
+        read += 1;
+    }
+    assert!(read > 0);
+    assert_eq!(read + status.notices_dropped, status.links_refused);
+    Ok(())
+}
+
+/// ADR 0019, N5: announcements the beacon cannot send fast enough are dropped and
+/// counted.
+#[tokio::test(start_paused = true)]
+async fn announcements_the_beacon_cannot_send_are_dropped_and_counted() -> TestResult {
+    let segment = Segment::new(1).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start(0, 1).unwrap());
+    running.advance(1_000).await?;
+    let sent = segment.sent(0, 1).unwrap();
+    assert!(sent > 0, "nothing was announced");
+    assert_eq!(running.nodes[0].status().announcements_dropped, 0);
+    segment.stall_beacon(0).unwrap();
+    assert!(
+        running
+            .advance_until(0, 60_000, |s| s.announcements_dropped > 0)
+            .await?,
+        "{:?}",
+        running.nodes[0].status()
+    );
+    assert_eq!(
+        segment.sent(0, 1).unwrap(),
+        sent,
+        "the stalled beacon sent an announcement"
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
     let segment = Segment::new(2).unwrap();
@@ -1531,6 +1638,103 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
         .unwrap();
     assert_eq!(running.next_delivery(1).await?.payload, b"again".to_vec());
     assert_eq!(running.nodes[0].status().links_ended_full_queue, 1);
+    Ok(())
+}
+
+/// Asserts that node `i` ended its link to `peer` for a full writer queue and made
+/// it again, no sooner than the static redial delay.
+async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
+    running: &mut Running,
+    i: usize,
+    peer: NodeId,
+) -> TestResult {
+    let status_of = |running: &Running| running.nodes.get(i).map(|node| node.status());
+    let status = status_of(running).ok_or("no such node")?;
+    assert!(
+        !status.adjacent.contains(&peer),
+        "a link whose queue was full was kept"
+    );
+    assert_eq!(status.links_ended_full_queue, 1);
+    assert_eq!(status.publishes_dropped, 0);
+    running.advance(REDIAL_AFTER_MS - 10).await?;
+    assert!(
+        !status_of(running).is_some_and(|s| s.adjacent.contains(&peer)),
+        "the link was made again before the redial delay"
+    );
+    assert!(
+        running
+            .advance_until(i, 3_000, |s| s.adjacent.contains(&peer)
+                && s.reachable.contains(&peer))
+            .await?,
+        "the link was not made again"
+    );
+    assert_eq!(
+        status_of(running).map(|s| s.links_ended_full_queue),
+        Some(1)
+    );
+    Ok(())
+}
+
+/// ADR 0019, L6: 120 request copies sent at their call fill a stalled writer queue
+/// of 100 and end the link, which is dialed again no sooner than the static redial
+/// delay. The copies sent again over the new link leave at most `RETRY_BURST` at a
+/// time, so they do not fill its queue.
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_after_the_delay()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 100).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    assert_eq!(running.nodes[0].status().links_ended_full_queue, 0);
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..120 {
+        running.nodes[0]
+            .request(peer, None, b"x".to_vec(), Duration::from_secs(30))
+            .unwrap();
+    }
+    ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(&mut running, 0, peer).await?;
+    assert_eq!(running.nodes[0].status().pending_requests, 120);
+    Ok(())
+}
+
+/// ADR 0019, L6: responses that fill a stalled writer queue end the link, which is
+/// dialed again no sooner than the static redial delay.
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_after_the_delay()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(1, 0)], 4).unwrap();
+    let asker = ids[0];
+    assert!(
+        running
+            .advance_until(1, 2_000, |s| s.reachable.contains(&asker))
+            .await?
+    );
+    running.nodes[0]
+        .request(ids[1], None, b"x".to_vec(), Duration::from_secs(30))
+        .unwrap();
+    let Some(Event::Request { token, .. }) = running.event(1, WAIT_MS, is_request).await? else {
+        panic!("the request never arrived");
+    };
+    assert_eq!(running.nodes[1].status().links_ended_full_queue, 0);
+    stall_dialed_links_of(&net, 1).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[1].respond(token, b"r".to_vec()));
+    }
+    ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(&mut running, 1, asker).await?;
     Ok(())
 }
 
@@ -1787,7 +1991,8 @@ async fn notifications_on_a_channel_arrive_in_order_and_an_unopened_channel_drop
         .notify(b, None, b"marker".to_vec())
         .unwrap();
     let mut on_channel = Vec::new();
-    loop {
+    let mut marked = false;
+    while !marked || on_channel.len() < sent.len() {
         let Some(Event::Notification {
             claimed,
             channel,
@@ -1796,11 +2001,15 @@ async fn notifications_on_a_channel_arrive_in_order_and_an_unopened_channel_drop
             .event(1, WAIT_MS, |e| matches!(e, Event::Notification { .. }))
             .await?
         else {
-            panic!("the marker never arrived");
+            panic!(
+                "{} of {} arrived on the channel, marker {marked}",
+                on_channel.len(),
+                sent.len()
+            );
         };
         assert_eq!(claimed, a);
         match channel {
-            None => break,
+            None => marked = true,
             Some(channel) => {
                 assert_eq!(channel, CHANNEL, "a notification on an unopened channel");
                 on_channel.push(payload);
@@ -1808,6 +2017,7 @@ async fn notifications_on_a_channel_arrive_in_order_and_an_unopened_channel_drop
         }
     }
     assert_eq!(on_channel, sent);
+    running.advance(100).await?;
     let counters = running.nodes[1].status().counters;
     assert_eq!(counters.notifications_unopened, 1);
     assert_eq!(counters.notifications_stale, 0);

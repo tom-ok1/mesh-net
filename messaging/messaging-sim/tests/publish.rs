@@ -499,3 +499,50 @@ fn publishes_of_a_restarted_origin_reach_its_subscribers() -> Result<(), String>
     }
     Ok(())
 }
+
+/// The largest latency [`Sim::connect`] gives a link.
+const MAX_LINK_LATENCY_MS: u64 = 10;
+
+/// ADR 0019, D4: on a line of five nodes, a subscription made while its node's
+/// hold-down runs takes effect within one hold-down plus four hops of the largest
+/// link latency: a publish from the far end then reaches it. A publish from the far
+/// end at the instant of the subscription does not.
+#[test]
+fn a_new_subscription_takes_effect_within_one_holddown_and_the_crossing_of_its_lsa()
+-> Result<(), String> {
+    let config = Config::default();
+    let hops: u64 = 4;
+    let margin_ms = 10;
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 5, config))?;
+        for i in 1..5 {
+            sim.connect(i - 1, i);
+        }
+        at(seed, sim.run_for(10_000))?;
+        at(seed, sim.check_converged())?;
+        at(seed, sim.subscribe(4, at(seed, pattern("warm"))?))?;
+        at(seed, sim.run_for(1))?;
+
+        let news = at(seed, topic("news"))?;
+        at(seed, sim.subscribe(4, at(seed, pattern("ne**"))?))?;
+        assert_eq!(
+            at(seed, sim.publish(0, news.clone(), b"early"))?,
+            None,
+            "seed {seed}: the origin knew the subscription at once"
+        );
+        at(
+            seed,
+            sim.run_for(config.lsa_holddown_ms + hops * MAX_LINK_LATENCY_MS + margin_ms),
+        )?;
+        let late = at(seed, sim.publish(0, news.clone(), b"late"))?;
+        assert!(late.is_some(), "seed {seed}: the subscription took longer");
+        at(seed, sim.run_for(PUBLISH_MS))?;
+        let got: Vec<&[u8]> = sim
+            .published(4)
+            .iter()
+            .map(|(_, _, payload)| payload.as_slice())
+            .collect();
+        assert_eq!(got, vec![&b"late"[..]], "seed {seed}");
+    }
+    Ok(())
+}
