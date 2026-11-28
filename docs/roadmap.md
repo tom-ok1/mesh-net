@@ -71,6 +71,23 @@ only orders them. An item moves into an ADR when work on it starts.
 - ADR 0018 (proposed, implemented): meshd and the three demo scripts over it are
   removed. The repository ships libraries only; the entries above that name meshd or
   a script describe the tree of their day.
+- ADR 0019 (proposed, not implemented): what a link, a node, the delivery of a
+  publish, an entity and a task each promise on DDIL links, row by row. `send`
+  becomes a request, which the messaging layer retries until it is answered or its
+  deadline passes, and a notification; on a channel an older message never follows
+  a newer one; the messaging layer reports unreachable and restarted nodes. A task
+  is a channel, so the interval and the Query go and a detail no longer goes back.
+  A publish stays best effort. Two runs are to check the rows, one in a process
+  over shaped in-memory links and one of processes in network namespaces; their
+  design and the protocol of requests and channels each need an ADR, and the code
+  does not meet the new rows yet.
+- ADR 0021 (proposed, not implemented): the protocol of ADR 0019. A request, a
+  notification and a response are a header inside the Data frame; the origin
+  retries a request from 1 s up to 30 s until its deadline; a channel message
+  carries the sender's run and a number, and the LSA carries the run, so a restart
+  is learned through routing. A task's Create, Cancel and DONE are requests and its
+  changes while RUNNING are notifications; the frame version and the coordination
+  format both become 3.
 
 ## Future (not scheduled, each needs its own ADR)
 
