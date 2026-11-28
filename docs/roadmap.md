@@ -62,6 +62,15 @@ only orders them. An item moves into an ADR when work on it starts.
   `MeshHandle`, `MeshParts`, `MeshStatus`, `MeshStartError` and `MeshTime` become
   `Messaging...`. meshd, the wire format and the coordination layer keep their names.
   drone-mesh renames its crate paths and these identifiers next.
+- ADR 0017 (proposed, implemented): whoever uses a messaging node owns it and calls
+  it. `MessagingHandle`, `Deliveries`, `Runner` and `MessagingParts` are removed;
+  messaging-node returns a `MessagingNode` whose requests return at once and whose
+  `next` drives the node and returns the next delivery. coordination-node's driver
+  becomes one loop over the engine and the node, and `start_on` takes the node.
+  drone-mesh passes `started.node` to `start_on` next, if it calls `start_on`.
+- ADR 0018 (proposed, implemented): meshd and the three demo scripts over it are
+  removed. The repository ships libraries only; the entries above that name meshd or
+  a script describe the tree of their day.
 
 ## Future (not scheduled, each needs its own ADR)
 

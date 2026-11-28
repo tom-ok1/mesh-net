@@ -1,9 +1,11 @@
 //! The runtime over an in-memory transport, with tokio's clock paused so runs are
-//! deterministic and fast.
+//! deterministic and fast. Each test owns its runtimes and turns them itself
+//! (docs/adr/0017-owned-messaging-node.md).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{NodeKey, TrustedKeys};
@@ -13,8 +15,8 @@ use messaging_link::{
 };
 use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Time};
 use messaging_runtime::{
-    Deliveries, HandleError, MessagingHandle, Notice, Pattern, Runtime, RuntimeConfig, Source,
-    Topic,
+    Delivery, LinkRuntime, NextDelivery, Notice, Pattern, RequestError, Runtime, RuntimeConfig,
+    RuntimeError, Source, Status, Topic,
 };
 use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use tokio::sync::{mpsc, watch};
@@ -176,10 +178,114 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
     Ok(())
 }
 
+/// The nodes of one test, by index. A node runs only while its `next` is awaited, so
+/// the test turns them together and keeps what each was delivered.
+#[derive(Default)]
+struct Running {
+    nodes: Vec<Box<dyn Runtime>>,
+    delivered: Vec<VecDeque<Delivery>>,
+}
+
+/// Awaits `next` of every node, or of `only`, until one is delivered a payload. The
+/// other nodes' `next` are dropped unfinished.
+async fn turn(
+    nodes: &mut [Box<dyn Runtime>],
+    only: Option<usize>,
+) -> Result<(usize, Delivery), RuntimeError> {
+    let mut waiting: Vec<(usize, NextDelivery<'_>)> = nodes
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|only| only == *i))
+        .map(|(i, node)| (i, node.next()))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for (i, next) in &mut waiting {
+            if let Poll::Ready(delivery) = next.as_mut().poll(cx) {
+                return Poll::Ready(delivery.map(|delivery| (*i, delivery)));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn file(delivered: &mut Vec<VecDeque<Delivery>>, i: usize, delivery: Delivery) {
+    if delivered.len() <= i {
+        delivered.resize_with(i + 1, VecDeque::new);
+    }
+    if let Some(queue) = delivered.get_mut(i) {
+        queue.push_back(delivery);
+    }
+}
+
+impl Running {
+    /// Adds a node at the next index.
+    fn start(&mut self, node: impl Runtime + 'static) {
+        self.nodes.push(Box::new(node));
+    }
+
+    /// Drops the node with the highest index, which stops it.
+    fn stop_last(&mut self) {
+        self.nodes.pop();
+    }
+
+    async fn turn_for(&mut self, only: Option<usize>, ms: u64) -> Result<(), RuntimeError> {
+        let Self { nodes, delivered } = self;
+        let turning = async {
+            loop {
+                let (i, delivery) = turn(nodes, only).await?;
+                file(delivered, i, delivery);
+            }
+        };
+        match tokio::time::timeout(Duration::from_millis(ms), turning).await {
+            Ok(failed) => failed,
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Lets `ms` pass with every node running.
+    async fn advance(&mut self, ms: u64) -> Result<(), RuntimeError> {
+        self.turn_for(None, ms).await
+    }
+
+    /// Lets `ms` pass with only node `i` running: the others' links still read, and
+    /// what they read waits for the node.
+    async fn advance_only(&mut self, i: usize, ms: u64) -> Result<(), RuntimeError> {
+        self.turn_for(Some(i), ms).await
+    }
+
+    async fn advance_until(
+        &mut self,
+        i: usize,
+        max_ms: u64,
+        done: impl Fn(&Status) -> bool,
+    ) -> Result<bool, RuntimeError> {
+        for _ in 0..max_ms / 50 {
+            self.advance(50).await?;
+            if self.nodes.get(i).is_some_and(|node| done(&node.status())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn next_delivery(&mut self, i: usize) -> TestResult<Delivery> {
+        let Self { nodes, delivered } = self;
+        let waiting = async {
+            loop {
+                if let Some(delivery) = delivered.get_mut(i).and_then(VecDeque::pop_front) {
+                    return Ok::<_, RuntimeError>(delivery);
+                }
+                let (to, delivery) = turn(nodes, None).await?;
+                file(delivered, to, delivery);
+            }
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(10), waiting).await??)
+    }
+}
+
 struct Mesh {
-    runtimes: Vec<Runtime<MemTransport>>,
-    handles: Vec<MessagingHandle>,
-    deliveries: Vec<Deliveries>,
+    running: Running,
     ids: Vec<NodeId>,
     net: Arc<Mutex<Net>>,
 }
@@ -211,13 +317,7 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
         lsa_holddown_ms: 200,
         default_ttl: 16,
     };
-    let mut out = Mesh {
-        runtimes: Vec::new(),
-        handles: Vec::new(),
-        deliveries: Vec::new(),
-        ids,
-        net: Arc::clone(&net),
-    };
+    let mut running = Running::default();
     for (i, seed) in seeds.iter().enumerate() {
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         net.lock()
@@ -247,26 +347,9 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestRes
             writer_queue,
             ..RuntimeConfig::default()
         };
-        let (runtime, handle, deliveries) = Runtime::new(node, transport, dial, runtime_config);
-        out.runtimes.push(runtime);
-        out.handles.push(handle);
-        out.deliveries.push(deliveries);
+        running.start(LinkRuntime::new(node, transport, dial, runtime_config));
     }
-    Ok(out)
-}
-
-async fn advance_until(
-    handle: &MessagingHandle,
-    max_ms: u64,
-    done: impl Fn(&messaging_runtime::Status) -> bool,
-) -> bool {
-    for _ in 0..max_ms / 50 {
-        tokio::time::advance(Duration::from_millis(50)).await;
-        if handle.status().await.is_ok_and(|s| done(&s)) {
-            return true;
-        }
-    }
-    false
+    Ok(Mesh { running, ids, net })
 }
 
 #[test]
@@ -275,149 +358,163 @@ fn link_message_limit_equals_frame_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn three_runtimes_in_a_line_relay_a_payload() {
+async fn three_runtimes_in_a_line_relay_a_payload() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
-        mut deliveries,
-        ids,
-        ..
+        mut running, ids, ..
     } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1, r2) = (
-        runtimes.next().unwrap(),
-        runtimes.next().unwrap(),
-        runtimes.next().unwrap(),
-    );
     let far = ids[2];
-    let driver = async {
-        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&far)).await);
-        handles[0]
-            .send(far, b"over the relay".to_vec())
-            .await
-            .unwrap();
-        let got = deliveries[2].next().await.unwrap();
-        assert_eq!(got.from, Source::Sent { claimed: ids[0] });
-        assert_eq!(got.payload, b"over the relay".to_vec());
-        assert_eq!(
-            handles[0].send(ids[0], vec![0; MAX_FRAME_LEN]).await,
-            Err(HandleError::PayloadTooLarge)
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-        () = driver => {}
-    }
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.reachable.contains(&far))
+            .await?
+    );
+    running.nodes[0]
+        .send(far, b"over the relay".to_vec())
+        .unwrap();
+    let got = running.next_delivery(2).await?;
+    assert_eq!(got.from, Source::Sent { claimed: ids[0] });
+    assert_eq!(got.payload, b"over the relay".to_vec());
+    assert_eq!(
+        running.nodes[0].send(ids[0], vec![0; MAX_FRAME_LEN]),
+        Err(RequestError::PayloadTooLarge)
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn lost_link_is_detected_and_redialed() {
+async fn lost_link_is_detected_and_redialed() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
+        mut running,
         ids,
         net,
-        ..
     } = mesh(2, &[(0, 1)]).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let peer = ids[1];
-    let driver = async {
-        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
-        cut(&net, 0, 1).unwrap();
-        assert!(advance_until(&handles[0], 2_000, |s| !s.adjacent.contains(&peer)).await);
-        assert!(
-            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&peer))
+            .await?
+    );
+    cut(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.adjacent.contains(&peer)
                 && s.reachable.contains(&peer))
-            .await,
-            "never re-dialed"
-        );
-        handles[0]
-            .send(peer, b"after redial".to_vec())
-            .await
-            .unwrap();
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+            .await?,
+        "never re-dialed"
+    );
+    running.nodes[0]
+        .send(peer, b"after redial".to_vec())
+        .unwrap();
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn runtime_stops_when_every_handle_is_dropped() {
+async fn a_dropped_runtime_stops_its_tasks_and_is_seen_as_gone() -> TestResult {
     let Mesh {
-        runtimes, handles, ..
-    } = mesh(1, &[]).unwrap();
-    drop(handles);
-    let result = runtimes.into_iter().next().unwrap().run().await;
-    assert!(result.is_ok());
-}
-
-#[tokio::test(start_paused = true)]
-async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() {
-    let Mesh {
-        runtimes,
-        handles,
+        mut running,
         ids,
         net,
-        ..
     } = mesh(2, &[(0, 1)]).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let peer = ids[1];
-    let driver = async {
-        assert!(advance_until(&handles[0], 2_000, |s| s.adjacent.contains(&peer)).await);
-        mute(&net, 0, 1).unwrap();
-        assert!(advance_until(&handles[0], 2_000, |s| !s.adjacent.contains(&peer)).await);
-        assert!(
-            advance_until(&handles[0], 3_000, |s| s.adjacent.contains(&peer)).await,
-            "silent link was never replaced"
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&peer))
+            .await?
+    );
+    running.stop_last();
+    running.advance(50).await?;
+    assert!(
+        net.lock().unwrap().inboxes[&1].is_closed(),
+        "a task of the dropped runtime still holds its transport"
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?,
+        "the dropped runtime stayed adjacent"
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn link_whose_writer_queue_overflows_is_dropped() {
+async fn deliveries_survive_a_next_that_is_dropped() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
-        ids,
-        net,
-        ..
-    } = mesh_with(2, &[(0, 1)], 4).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
-    let peer = ids[1];
-    let driver = async {
-        assert!(advance_until(&handles[0], 2_000, |s| s.reachable.contains(&peer)).await);
-        stall_dialed_links_of(&net, 0).unwrap();
-        for _ in 0..8 {
-            drop(handles[0].send(peer, b"x".to_vec()).await);
-        }
-        let status = handles[0].status().await.unwrap();
-        assert!(
-            !status.adjacent.contains(&peer),
-            "link with a full writer queue was kept"
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
+        mut running, ids, ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&ids[1]))
+            .await?
+    );
+    let sent: Vec<Vec<u8>> = (0..20u8).map(|n| vec![n]).collect();
+    for payload in &sent {
+        running.nodes[0].send(ids[1], payload.clone()).unwrap();
+        running.advance(1).await?;
     }
+    running.advance(100).await?;
+    let got: Vec<Vec<u8>> = std::mem::take(&mut running.delivered[1])
+        .into_iter()
+        .map(|delivery| delivery.payload)
+        .collect();
+    assert_eq!(got, sent);
+    Ok(())
 }
 
-/// Lets `ms` pass in steps short enough for Hellos to keep every link up.
-async fn advance(handle: &MessagingHandle, ms: u64) {
-    assert!(!advance_until(handle, ms, |_| false).await);
+#[tokio::test(start_paused = true)]
+async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&peer))
+            .await?
+    );
+    mute(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "silent link was never replaced"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn link_whose_writer_queue_overflows_is_dropped() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[0].send(peer, b"x".to_vec()));
+    }
+    assert!(
+        !running.nodes[0].status().adjacent.contains(&peer),
+        "link with a full writer queue was kept"
+    );
+    Ok(())
 }
 
 fn published(origin: NodeId, topic: &Topic) -> Source {
@@ -432,259 +529,184 @@ fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe() {
+async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
-        mut deliveries,
-        ids,
-        ..
+        mut running, ids, ..
     } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1, r2) = (
-        runtimes.next().unwrap(),
-        runtimes.next().unwrap(),
-        runtimes.next().unwrap(),
-    );
     let topic = Topic::new(b"three".to_vec()).unwrap();
-    let driver = async {
-        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[2])).await);
-        handles[0]
-            .publish(topic.clone(), b"to nobody".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(
-            handles[0]
-                .status()
-                .await
-                .unwrap()
-                .publishes_without_subscriber,
-            1
-        );
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.reachable.contains(&ids[2]))
+            .await?
+    );
+    running.nodes[0]
+        .publish(topic.clone(), b"to nobody".to_vec())
+        .unwrap();
+    assert_eq!(running.nodes[0].status().publishes_without_subscriber, 1);
 
-        handles[2]
-            .subscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        handles[2]
-            .subscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(handles[2].status().await.unwrap().subscriptions, 1);
-        advance(&handles[0], 1_000).await;
-        handles[0]
-            .publish(topic.clone(), b"to 2".to_vec())
-            .await
-            .unwrap();
-        let got = deliveries[2].next().await.unwrap();
-        assert_eq!(
-            (got.from, got.payload),
-            (published(ids[0], &topic), b"to 2".to_vec())
-        );
+    running.nodes[2]
+        .subscribe(pattern("thr**").unwrap())
+        .unwrap();
+    running.nodes[2]
+        .subscribe(pattern("thr**").unwrap())
+        .unwrap();
+    assert_eq!(running.nodes[2].status().subscriptions, 1);
+    running.advance(1_000).await?;
+    running.nodes[0]
+        .publish(topic.clone(), b"to 2".to_vec())
+        .unwrap();
+    let got = running.next_delivery(2).await?;
+    assert_eq!(
+        (got.from, got.payload),
+        (published(ids[0], &topic), b"to 2".to_vec())
+    );
 
-        handles[0].send(ids[1], b"marker".to_vec()).await.unwrap();
-        let first = deliveries[1].next().await.unwrap();
-        assert_eq!(
-            first.payload,
-            b"marker".to_vec(),
-            "the relay's application saw a publish it does not subscribe to"
-        );
+    running.nodes[0].send(ids[1], b"marker".to_vec()).unwrap();
+    let first = running.next_delivery(1).await?;
+    assert_eq!(
+        first.payload,
+        b"marker".to_vec(),
+        "the relay's application saw a publish it does not subscribe to"
+    );
 
-        handles[0].subscribe(pattern("**").unwrap()).await.unwrap();
-        handles[0]
-            .publish(topic.clone(), b"again".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(
-            deliveries[2].next().await.unwrap().payload,
-            b"again".to_vec()
-        );
-        assert!(advance_until(&handles[1], 1_000, |s| s.reachable.contains(&ids[0])).await);
-        handles[1].send(ids[0], b"marker".to_vec()).await.unwrap();
-        let first = deliveries[0].next().await.unwrap();
-        assert_eq!(
-            first.payload,
-            b"marker".to_vec(),
-            "origin got its own publish"
-        );
+    running.nodes[0].subscribe(pattern("**").unwrap()).unwrap();
+    running.nodes[0]
+        .publish(topic.clone(), b"again".to_vec())
+        .unwrap();
+    assert_eq!(running.next_delivery(2).await?.payload, b"again".to_vec());
+    assert!(
+        running
+            .advance_until(1, 1_000, |s| s.reachable.contains(&ids[0]))
+            .await?
+    );
+    running.nodes[1].send(ids[0], b"marker".to_vec()).unwrap();
+    let first = running.next_delivery(0).await?;
+    assert_eq!(
+        first.payload,
+        b"marker".to_vec(),
+        "origin got its own publish"
+    );
 
-        handles[2]
-            .unsubscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        advance(&handles[0], 1_000).await;
-        handles[0]
-            .publish(topic.clone(), b"after".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(
-            handles[0]
-                .status()
-                .await
-                .unwrap()
-                .publishes_without_subscriber,
-            2
-        );
-        assert_eq!(
-            handles[0].publish(topic, vec![0; MAX_FRAME_LEN]).await,
-            Err(HandleError::PayloadTooLarge)
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-        () = driver => {}
-    }
+    running.nodes[2].unsubscribe(&pattern("thr**").unwrap());
+    running.advance(1_000).await?;
+    running.nodes[0]
+        .publish(topic.clone(), b"after".to_vec())
+        .unwrap();
+    assert_eq!(running.nodes[0].status().publishes_without_subscriber, 2);
+    assert_eq!(
+        running.nodes[0].publish(topic, vec![0; MAX_FRAME_LEN]),
+        Err(RequestError::PayloadTooLarge)
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_queued_publish_is_not_yielded_once_no_held_pattern_matches_it() {
+async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
-        mut deliveries,
-        ids,
-        ..
+        mut running, ids, ..
     } = mesh(2, &[(0, 1)]).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let three = Topic::new(b"three".to_vec()).unwrap();
     let four = Topic::new(b"four".to_vec()).unwrap();
-    let driver = async {
-        assert!(advance_until(&handles[0], 3_000, |s| s.reachable.contains(&ids[1])).await);
-        handles[1]
-            .subscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        handles[1]
-            .subscribe(pattern("fo**").unwrap())
-            .await
-            .unwrap();
-        advance(&handles[0], 1_000).await;
-        handles[0]
-            .publish(three.clone(), b"unsubscribed".to_vec())
-            .await
-            .unwrap();
-        handles[0]
-            .publish(four.clone(), b"still held".to_vec())
-            .await
-            .unwrap();
-        handles[0].send(ids[1], b"sent".to_vec()).await.unwrap();
-        advance(&handles[0], 200).await;
-        handles[1]
-            .unsubscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        let first = deliveries[1].next().await.unwrap();
-        assert_eq!(
-            (first.from, first.payload),
-            (published(ids[0], &four), b"still held".to_vec()),
-            "a publish queued before the unsubscribe was yielded after it"
-        );
-        let second = deliveries[1].next().await.unwrap();
-        assert_eq!(
-            (second.from, second.payload),
-            (Source::Sent { claimed: ids[0] }, b"sent".to_vec())
-        );
-        handles[1]
-            .subscribe(pattern("thr**").unwrap())
-            .await
-            .unwrap();
-        advance(&handles[0], 1_000).await;
-        handles[0]
-            .publish(three.clone(), b"again".to_vec())
-            .await
-            .unwrap();
-        let third = deliveries[1].next().await.unwrap();
-        assert_eq!(
-            (third.from, third.payload),
-            (published(ids[0], &three), b"again".to_vec())
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.reachable.contains(&ids[1]))
+            .await?
+    );
+    running.nodes[1]
+        .subscribe(pattern("thr**").unwrap())
+        .unwrap();
+    running.nodes[1]
+        .subscribe(pattern("fo**").unwrap())
+        .unwrap();
+    running.advance(1_000).await?;
+    running.nodes[0]
+        .publish(three.clone(), b"unsubscribed".to_vec())
+        .unwrap();
+    running.nodes[0]
+        .publish(four.clone(), b"still held".to_vec())
+        .unwrap();
+    running.nodes[0].send(ids[1], b"sent".to_vec()).unwrap();
+    running.advance_only(0, 200).await?;
+    running.nodes[1].unsubscribe(&pattern("thr**").unwrap());
+    let first = running.next_delivery(1).await?;
+    assert_eq!(
+        (first.from, first.payload),
+        (published(ids[0], &four), b"still held".to_vec()),
+        "a publish that arrived before the unsubscribe was returned after it"
+    );
+    let second = running.next_delivery(1).await?;
+    assert_eq!(
+        (second.from, second.payload),
+        (Source::Sent { claimed: ids[0] }, b"sent".to_vec())
+    );
+    running.nodes[1]
+        .subscribe(pattern("thr**").unwrap())
+        .unwrap();
+    running.advance(1_000).await?;
+    running.nodes[0]
+        .publish(three.clone(), b"again".to_vec())
+        .unwrap();
+    let third = running.next_delivery(1).await?;
+    assert_eq!(
+        (third.from, third.payload),
+        (published(ids[0], &three), b"again".to_vec())
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_65th_pattern_is_refused() {
-    let Mesh {
-        runtimes, handles, ..
-    } = mesh(1, &[]).unwrap();
-    let r0 = runtimes.into_iter().next().unwrap();
-    let driver = async {
-        for i in 0..MAX_SUBSCRIPTIONS {
-            handles[0]
-                .subscribe(pattern(&format!("p{i}")).unwrap())
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            handles[0].subscribe(pattern("one-more").unwrap()).await,
-            Err(HandleError::TooManySubscriptions)
-        );
-        handles[0].subscribe(pattern("p0").unwrap()).await.unwrap();
-        handles[0]
-            .unsubscribe(pattern("p0").unwrap())
-            .await
+async fn the_65th_pattern_is_refused() -> TestResult {
+    let Mesh { mut running, .. } = mesh(1, &[]).unwrap();
+    for i in 0..MAX_SUBSCRIPTIONS {
+        running.nodes[0]
+            .subscribe(pattern(&format!("p{i}")).unwrap())
             .unwrap();
-        handles[0]
-            .subscribe(pattern("one-more").unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            handles[0].status().await.unwrap().subscriptions,
-            MAX_SUBSCRIPTIONS
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        () = driver => {}
     }
+    assert_eq!(
+        running.nodes[0].subscribe(pattern("one-more").unwrap()),
+        Err(RequestError::TooManySubscriptions)
+    );
+    running.nodes[0].subscribe(pattern("p0").unwrap()).unwrap();
+    running.nodes[0].unsubscribe(&pattern("p0").unwrap());
+    running.nodes[0]
+        .subscribe(pattern("one-more").unwrap())
+        .unwrap();
+    assert_eq!(running.nodes[0].status().subscriptions, MAX_SUBSCRIPTIONS);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn full_writer_queue_drops_publishes_and_keeps_the_link() {
+async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
     let Mesh {
-        runtimes,
-        handles,
+        mut running,
         ids,
         net,
-        ..
     } = mesh_with(2, &[(0, 1)], 4).unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let (r0, r1) = (runtimes.next().unwrap(), runtimes.next().unwrap());
     let peer = ids[1];
-    let driver = async {
-        handles[1].subscribe(pattern("**").unwrap()).await.unwrap();
-        assert!(advance_until(&handles[0], 2_000, |s| s.reachable.contains(&peer)).await);
-        advance(&handles[0], 1_000).await;
-        stall_dialed_links_of(&net, 0).unwrap();
-        for _ in 0..8 {
-            handles[0]
-                .publish(Topic::new(b"one".to_vec()).unwrap(), b"x".to_vec())
-                .await
-                .unwrap();
-        }
-        let status = handles[0].status().await.unwrap();
-        assert!(
-            status.adjacent.contains(&peer),
-            "a full queue of publishes ended the link"
-        );
-        assert_eq!(status.publishes_without_subscriber, 0);
-        assert!(
-            status.publishes_dropped > 0,
-            "no publish was counted as dropped"
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
+    running.nodes[1].subscribe(pattern("**").unwrap()).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(1_000).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        running.nodes[0]
+            .publish(Topic::new(b"one".to_vec()).unwrap(), b"x".to_vec())
+            .unwrap();
     }
+    let status = running.nodes[0].status();
+    assert!(
+        status.adjacent.contains(&peer),
+        "a full queue of publishes ended the link"
+    );
+    assert_eq!(status.publishes_without_subscriber, 0);
+    assert!(
+        status.publishes_dropped > 0,
+        "no publish was counted as dropped"
+    );
+    Ok(())
 }
 
 struct Member {
@@ -892,19 +914,11 @@ impl Segment {
         )?)
     }
 
-    fn start(
-        &self,
-        i: usize,
-        start_seq: u64,
-    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MessagingHandle)> {
+    fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
         self.start_with(i, Spec::on_interface_1(start_seq))
     }
 
-    fn start_with(
-        &self,
-        i: usize,
-        spec: Spec,
-    ) -> TestResult<(Runtime<MemTransport, MemBeacon>, MessagingHandle)> {
+    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
@@ -933,7 +947,7 @@ impl Segment {
             u64::try_from(i)?,
             Time::ZERO,
         )?;
-        let (runtime, handle, _) = Runtime::with_discovery(
+        Ok(LinkRuntime::with_discovery(
             self.node(i)?,
             self.transport(i)?,
             spec.dial,
@@ -944,21 +958,20 @@ impl Segment {
                 interface_poll_ms: spec.interface_poll_ms,
                 ..RuntimeConfig::default()
             },
-        );
-        Ok((runtime, handle))
+        ))
     }
 
-    fn start_plain(
-        &self,
-        i: usize,
-        dial: Vec<usize>,
-    ) -> TestResult<(Runtime<MemTransport>, MessagingHandle)> {
+    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
         let config = RuntimeConfig {
             redial_after_ms: 200,
             ..RuntimeConfig::default()
         };
-        let (runtime, handle, _) = Runtime::new(self.node(i)?, self.transport(i)?, dial, config);
-        Ok((runtime, handle))
+        Ok(LinkRuntime::new(
+            self.node(i)?,
+            self.transport(i)?,
+            dial,
+            config,
+        ))
     }
 
     fn set_interface(&self, i: usize, interface: u32, up: bool) -> TestResult {
@@ -980,132 +993,104 @@ impl Segment {
 }
 
 #[tokio::test(start_paused = true)]
-async fn runtimes_on_a_segment_find_each_other_without_static_dials() {
+async fn runtimes_on_a_segment_find_each_other_without_static_dials() -> TestResult {
     let segment = Segment::new(4).unwrap();
-    let mut started: Vec<_> = (0..4).map(|i| segment.start(i, 1).unwrap()).collect();
-    let (r3, h3) = started.pop().unwrap();
-    let (r2, h2) = started.pop().unwrap();
-    let (r1, h1) = started.pop().unwrap();
-    let (r0, h0) = started.pop().unwrap();
+    let mut running = Running::default();
+    for i in 0..4 {
+        running.start(segment.start(i, 1).unwrap());
+    }
     let everyone = segment.ids.clone();
-    let driver = async {
-        for handle in [&h0, &h1, &h2, &h3] {
-            assert!(
-                advance_until(handle, 5_000, |s| {
+    for i in 0..4 {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| {
                     s.discovered.len() == 3
                         && everyone
                             .iter()
                             .all(|id| *id == s.node_id || s.reachable.contains(id))
                 })
-                .await,
-                "{:?} did not find and reach everyone",
-                handle.status().await
-            );
-        }
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-        r = r3.run() => panic!("runtime 3 stopped: {r:?}"),
-        () = driver => {}
+                .await?,
+            "{:?} did not find and reach everyone",
+            running.nodes[i].status()
+        );
     }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restarted_runtime_is_found_and_linked_again() {
+async fn a_restarted_runtime_is_found_and_linked_again() -> TestResult {
     let segment = Segment::new(3).unwrap();
-    let (r0, h0) = segment.start(0, 1).unwrap();
-    let (r1, h1) = segment.start(1, 1).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start(0, 1).unwrap());
+    running.start(segment.start(1, 1).unwrap());
     let victim = segment.ids[2];
-    let driver = async {
-        {
-            let (r2, _h2) = segment.start(2, 1).unwrap();
-            let reached = async {
-                for handle in [&h0, &h1] {
-                    assert!(advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await);
-                }
-            };
-            tokio::select! {
-                r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-                () = reached => {}
-            }
-        }
-        for handle in [&h0, &h1] {
-            assert!(
-                advance_until(handle, 5_000, |s| !s.reachable.contains(&victim)).await,
-                "stopped runtime still reachable"
-            );
-        }
-        let (r2, _h2) = segment.start(2, 1_000_000).unwrap();
-        let rejoined = async {
-            for handle in [&h0, &h1] {
-                assert!(
-                    advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await,
-                    "restarted runtime never rejoined"
-                );
-            }
-        };
-        tokio::select! {
-            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-            () = rejoined => {}
-        }
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
+    running.start(segment.start(2, 1).unwrap());
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| s.reachable.contains(&victim))
+                .await?
+        );
     }
+    running.stop_last();
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| !s.reachable.contains(&victim))
+                .await?,
+            "stopped runtime still reachable"
+        );
+    }
+    running.start(segment.start(2, 1_000_000).unwrap());
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| s.reachable.contains(&victim))
+                .await?,
+            "restarted runtime never rejoined"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_runtime_restarted_with_a_lower_start_seq_is_linked_again() {
+async fn a_runtime_restarted_with_a_lower_start_seq_is_linked_again() -> TestResult {
     let segment = Segment::new(3).unwrap();
-    let (r0, h0) = segment.start(0, 1).unwrap();
-    let (r1, h1) = segment.start(1, 1).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start(0, 1).unwrap());
+    running.start(segment.start(1, 1).unwrap());
     let victim = segment.ids[2];
-    let driver = async {
-        {
-            let (r2, _h2) = segment.start(2, 1_000_000).unwrap();
-            let reached = async {
-                for handle in [&h0, &h1] {
-                    assert!(advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await);
-                }
-            };
-            tokio::select! {
-                r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-                () = reached => {}
-            }
-        }
-        for handle in [&h0, &h1] {
-            assert!(
-                advance_until(handle, 10_000, |s| !s.discovered.contains(&victim)).await,
-                "stopped runtime never forgotten"
-            );
-        }
-        let (r2, _h2) = segment.start(2, 1).unwrap();
-        let rejoined = async {
-            for handle in [&h0, &h1] {
-                assert!(
-                    advance_until(handle, 5_000, |s| s.reachable.contains(&victim)).await,
-                    "runtime restarted with a lower start seq never rejoined"
-                );
-            }
-        };
-        tokio::select! {
-            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-            () = rejoined => {}
-        }
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
+    running.start(segment.start(2, 1_000_000).unwrap());
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| s.reachable.contains(&victim))
+                .await?
+        );
     }
+    running.stop_last();
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 10_000, |s| !s.discovered.contains(&victim))
+                .await?,
+            "stopped runtime never forgotten"
+        );
+    }
+    running.start(segment.start(2, 1).unwrap());
+    for i in [0, 1] {
+        assert!(
+            running
+                .advance_until(i, 5_000, |s| s.reachable.contains(&victim))
+                .await?,
+            "runtime restarted with a lower start seq never rejoined"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn interface_events_reach_discovery() {
+async fn interface_events_reach_discovery() -> TestResult {
     let segment = Segment::new(2).unwrap();
     let quiet = |interfaces: Vec<u32>| Spec {
         interfaces,
@@ -1113,77 +1098,83 @@ async fn interface_events_reach_discovery() {
         interface_poll_ms: 100,
         ..Spec::on_interface_1(1)
     };
-    let (r0, h0) = segment.start_with(0, quiet(vec![1])).unwrap();
-    let (r1, h1) = segment.start_with(1, quiet(Vec::new())).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start_with(0, quiet(vec![1])).unwrap());
+    running.start(segment.start_with(1, quiet(Vec::new())).unwrap());
     let (id0, id1) = (segment.ids[0], segment.ids[1]);
-    let driver = async {
-        assert!(
-            !advance_until(&h1, 2_000, |s| !s.discovered.is_empty()).await,
-            "a node without interfaces discovered someone"
-        );
-        assert!(h0.status().await.unwrap().discovered.is_empty());
+    assert!(
+        !running
+            .advance_until(1, 2_000, |s| !s.discovered.is_empty())
+            .await?,
+        "a node without interfaces discovered someone"
+    );
+    assert!(running.nodes[0].status().discovered.is_empty());
 
-        segment.set_interface(1, 1, true).unwrap();
-        assert!(advance_until(&h1, 2_000, |s| s.discovered == vec![id0]).await);
-        assert!(advance_until(&h0, 2_000, |s| s.discovered == vec![id1]).await);
+    segment.set_interface(1, 1, true).unwrap();
+    assert!(
+        running
+            .advance_until(1, 2_000, |s| s.discovered == vec![id0])
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.discovered == vec![id1])
+            .await?
+    );
 
-        segment.set_interface(1, 1, false).unwrap();
-        assert!(
-            advance_until(&h1, 1_000, |s| s.discovered.is_empty()).await,
-            "a peer heard only on a downed interface was not forgotten"
-        );
-        tokio::time::advance(Duration::from_millis(500)).await;
-        let sent_before = segment.sent(1, 1).unwrap();
-        let peer_sent_before = segment.sent(0, 1).unwrap();
-        assert!(
-            advance_until(&h0, 4_000, |s| s.discovered.is_empty()).await,
-            "a peer that stopped announcing was never forgotten"
-        );
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(
-            segment.sent(1, 1).unwrap(),
-            sent_before,
-            "announced on an interface that is down"
-        );
-        assert!(segment.sent(0, 1).unwrap() > peer_sent_before);
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    segment.set_interface(1, 1, false).unwrap();
+    assert!(
+        running
+            .advance_until(1, 1_000, |s| s.discovered.is_empty())
+            .await?,
+        "a peer heard only on a downed interface was not forgotten"
+    );
+    running.advance(500).await?;
+    let sent_before = segment.sent(1, 1).unwrap();
+    let peer_sent_before = segment.sent(0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 4_000, |s| s.discovered.is_empty())
+            .await?,
+        "a peer that stopped announcing was never forgotten"
+    );
+    running.advance(2_000).await?;
+    assert_eq!(
+        segment.sent(1, 1).unwrap(),
+        sent_before,
+        "announced on an interface that is down"
+    );
+    assert!(segment.sent(0, 1).unwrap() > peer_sent_before);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() {
+async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() -> TestResult {
     let segment = Segment::new(2).unwrap();
     let on = |interfaces: Vec<u32>| Spec {
         interfaces,
         interface_poll_ms: 100,
         ..Spec::on_interface_1(1)
     };
-    let (r0, h0) = segment.start_with(0, on(vec![1, 2])).unwrap();
-    let (r1, _h1) = segment.start_with(1, on(vec![2])).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start_with(0, on(vec![1, 2])).unwrap());
+    running.start(segment.start_with(1, on(vec![2])).unwrap());
     let peer = segment.ids[1];
-    let driver = async {
-        assert!(
-            advance_until(&h0, 5_000, |s| s.reachable.contains(&peer)).await,
-            "{:?}: never linked over interface 2",
-            h0.status().await
-        );
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.reachable.contains(&peer))
+            .await?,
+        "{:?}: never linked over interface 2",
+        running.nodes[0].status()
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() {
+async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -> TestResult {
     let segment = Segment::new(4).unwrap();
     let ids = segment.ids.clone();
-    let (mut r0, h0) = segment
+    let mut r0 = segment
         .start_with(
             0,
             Spec {
@@ -1196,126 +1187,116 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() {
         .unwrap();
     let mut notices = r0.take_notices().unwrap();
     assert!(r0.take_notices().is_none(), "notices taken twice");
-    let (r1, _h1) = segment.start_plain(1, vec![0]).unwrap();
-    let driver = async {
-        assert!(advance_until(&h0, 2_000, |s| s.adjacent == vec![ids[1]]).await);
-        let (r2, _h2) = segment.start_plain(2, vec![0]).unwrap();
-        let refused = async {
-            assert!(
-                advance_until(&h0, 2_000, |s| s.links_refused > 0).await,
-                "the second inbound link was not refused"
-            );
-            assert_eq!(
-                notices.next().await,
-                Some(Notice::LinkRefused { peer: ids[2] })
-            );
-            assert!(
-                advance_until(&h0, 2_000, |s| s.links_refused >= 2).await,
-                "a re-dial was not refused"
-            );
-            assert_eq!(h0.status().await.unwrap().adjacent, vec![ids[1]]);
+    let mut running = Running::default();
+    running.start(r0);
+    running.start(segment.start_plain(1, vec![0]).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
+            .await?
+    );
+    running.start(segment.start_plain(2, vec![0]).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.links_refused > 0)
+            .await?,
+        "the second inbound link was not refused"
+    );
+    assert_eq!(
+        notices.next().await,
+        Some(Notice::LinkRefused { peer: ids[2] })
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.links_refused >= 2)
+            .await?,
+        "a re-dial was not refused"
+    );
+    assert_eq!(running.nodes[0].status().adjacent, vec![ids[1]]);
 
-            let (r3, _h3) = segment.start_plain(3, Vec::new()).unwrap();
-            let admitted = async {
-                assert!(
-                    advance_until(&h0, 2_000, |s| s.adjacent.contains(&ids[3])).await,
-                    "the static link was refused at the limit"
-                );
-                let status = h0.status().await.unwrap();
-                assert!(status.adjacent.contains(&ids[1]));
-                assert!(!status.adjacent.contains(&ids[2]));
-            };
-            tokio::select! {
-                r = r3.run() => panic!("runtime 3 stopped: {r:?}"),
-                () = admitted => {}
-            }
-        };
-        tokio::select! {
-            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-            () = refused => {}
-        }
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    running.start(segment.start_plain(3, Vec::new()).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[3]))
+            .await?,
+        "the static link was refused at the limit"
+    );
+    let status = running.nodes[0].status();
+    assert!(status.adjacent.contains(&ids[1]));
+    assert!(!status.adjacent.contains(&ids[2]));
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() {
+async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -> TestResult {
     let segment = Segment::new(3).unwrap();
     let ids = segment.ids.clone();
-    let (r0, h0) = segment
-        .start_with(
-            0,
-            Spec {
-                interfaces: Vec::new(),
-                max_neighbors: 1,
-                ..Spec::on_interface_1(1)
-            },
-        )
-        .unwrap();
-    let (r1, _h1) = segment.start_plain(1, vec![0]).unwrap();
-    let driver = async {
-        assert!(advance_until(&h0, 2_000, |s| s.adjacent == vec![ids[1]]).await);
-        let (r2, _h2) = segment.start_plain(2, vec![0]).unwrap();
-        let refused = async {
-            assert!(advance_until(&h0, 2_000, |s| s.links_refused > 0).await);
-            let window_ms = 60_000;
-            advance_until(&h0, window_ms, |_| false).await;
-            let refused = h0.status().await.unwrap().links_refused;
-            let config = RuntimeConfig {
-                redial_after_ms: 200,
-                ..RuntimeConfig::default()
-            };
-            let doublings = (config.redial_max_ms / config.redial_after_ms).ilog2();
-            let at_max = window_ms / config.redial_max_ms;
-            let bound = u64::from(doublings) + at_max + 2;
-            assert!(
-                refused <= bound,
-                "{refused} refusals of one static dial in {window_ms} ms (bound {bound})"
-            );
-            assert_eq!(h0.status().await.unwrap().adjacent, vec![ids[1]]);
-        };
-        tokio::select! {
-            r = r2.run() => panic!("runtime 2 stopped: {r:?}"),
-            () = refused => {}
-        }
+    let mut running = Running::default();
+    running.start(
+        segment
+            .start_with(
+                0,
+                Spec {
+                    interfaces: Vec::new(),
+                    max_neighbors: 1,
+                    ..Spec::on_interface_1(1)
+                },
+            )
+            .unwrap(),
+    );
+    running.start(segment.start_plain(1, vec![0]).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
+            .await?
+    );
+    running.start(segment.start_plain(2, vec![0]).unwrap());
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.links_refused > 0)
+            .await?
+    );
+    let window_ms = 60_000;
+    running.advance(window_ms).await?;
+    let refused = running.nodes[0].status().links_refused;
+    let config = RuntimeConfig {
+        redial_after_ms: 200,
+        ..RuntimeConfig::default()
     };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
-    }
+    let doublings = (config.redial_max_ms / config.redial_after_ms).ilog2();
+    let at_max = window_ms / config.redial_max_ms;
+    let bound = u64::from(doublings) + at_max + 2;
+    assert!(
+        refused <= bound,
+        "{refused} refusals of one static dial in {window_ms} ms (bound {bound})"
+    );
+    assert_eq!(running.nodes[0].status().adjacent, vec![ids[1]]);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_node_on_twenty_interfaces_is_announced_on_every_one() {
+async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
     let segment = Segment::new(2).unwrap();
     let on = |interfaces: Vec<u32>| Spec {
         interfaces,
         interface_poll_ms: 100,
         ..Spec::on_interface_1(1)
     };
-    let (r0, _h0) = segment.start_with(0, on((1..=20).collect())).unwrap();
-    let (r1, h1) = segment.start_with(1, on(vec![20])).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start_with(0, on((1..=20).collect())).unwrap());
+    running.start(segment.start_with(1, on(vec![20])).unwrap());
     let id0 = segment.ids[0];
-    let driver = async {
+    assert!(
+        running
+            .advance_until(1, 10_000, |s| s.discovered.contains(&id0))
+            .await?,
+        "node 1 never heard node 0 on its twentieth interface"
+    );
+    for interface in 1..=20 {
         assert!(
-            advance_until(&h1, 10_000, |s| s.discovered.contains(&id0)).await,
-            "node 1 never heard node 0 on its twentieth interface"
+            segment.sent(0, interface).unwrap() > 0,
+            "nothing announced on interface {interface}"
         );
-        for interface in 1..=20 {
-            assert!(
-                segment.sent(0, interface).unwrap() > 0,
-                "nothing announced on interface {interface}"
-            );
-        }
-    };
-    tokio::select! {
-        r = r0.run() => panic!("runtime 0 stopped: {r:?}"),
-        r = r1.run() => panic!("runtime 1 stopped: {r:?}"),
-        () = driver => {}
     }
+    Ok(())
 }

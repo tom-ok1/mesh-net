@@ -10,9 +10,10 @@
 //! it (docs/adr/0015). [`start_on`] starts coordination on a mesh node the caller built
 //! with messaging-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
 //! settings [`Config`] does not hold; the mesh node's address and notices then stay with
-//! the caller (docs/adr/0012). Either way coordination reads every delivery of that
-//! node. Like messaging-node it spawns nothing: keep [`Runner::run`] polled for as long as
-//! the node should run; it drives the mesh node as well.
+//! the caller (docs/adr/0012). Either way coordination owns that node and calls it
+//! directly: one loop drives the engine and the mesh node
+//! (docs/adr/0017-owned-messaging-node.md). It spawns nothing: keep [`Runner::run`]
+//! polled for as long as the node should run.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -57,9 +58,9 @@ pub use coordination_proto::{
     encode_body,
 };
 use coordination_proto::{Creation, Engine, Output};
-use messaging_node::{Deliveries, Discovery, HandleError, MessagingHandle, NodeConfig};
+use messaging_node::{Discovery, NodeConfig, RequestError};
 pub use messaging_node::{
-    MessagingParts, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
+    MessagingNode, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
     Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -235,8 +236,7 @@ impl fmt::Debug for Runner {
 
 impl Runner {
     /// Runs the node, the mesh node included, until every [`CoordinationHandle`] is
-    /// dropped or the mesh node stops, whichever comes first. A clone of the mesh
-    /// handle kept elsewhere does not keep it running.
+    /// dropped.
     ///
     /// # Errors
     ///
@@ -255,48 +255,39 @@ impl Runner {
 /// [`StartError::Messaging`] if a trusted id is not a usable key or a socket cannot be
 /// bound, or [`StartError::Random`] if the OS random source fails.
 pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut mesh = NodeConfig::new(config.seed, config.listen, config.trust);
-    mesh.dial = config.dial;
+    let mut node = NodeConfig::new(config.seed, config.listen, config.trust);
+    node.dial = config.dial;
     if !config.discover {
-        mesh.discovery = Discovery::Off;
+        node.discovery = Discovery::Off;
     }
-    let mesh = messaging_node::start(mesh).map_err(StartError::Messaging)?;
-    let local_addr = mesh.local_addr;
-    let (parts, notices) = mesh.into_parts();
+    let started = messaging_node::start(node).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
         runner,
-    } = start_on(parts)?;
+    } = start_on(started.node)?;
     Ok(Started {
         node_id,
-        local_addr,
+        local_addr: started.local_addr,
         handle,
-        notices,
+        notices: started.notices,
         runner,
     })
 }
 
-/// Starts coordination on a mesh node the caller built: pass the [`MessagingParts`] of
-/// messaging-node's `Started::into_parts` or `StartedWith::into_parts`. Must be called
-/// inside a tokio runtime. Reads the wall clock once, for the first entity version,
-/// and 32 bytes from the OS random source, for the task ids.
+/// Starts coordination on a mesh node the caller built: pass the `node` of
+/// messaging-node's `Started` or `StartedWith`. Must be called inside a tokio runtime.
+/// Reads the wall clock once, for the first entity version, and 32 bytes from the OS
+/// random source, for the task ids.
 ///
-/// Coordination reads every delivery from then on, so the application does not send
-/// or publish on a clone of the mesh handle beside it: a send carries nothing that
-/// tells two readers apart (docs/adr/0011, Interface).
+/// Coordination owns the mesh node from then on and reads every delivery: a send
+/// carries nothing that tells two readers apart (docs/adr/0011, Interface).
 ///
 /// # Errors
 ///
 /// [`StartError::Random`] if the OS random source fails.
-pub fn start_on(mesh: MessagingParts) -> Result<StartedOn, StartError> {
-    let MessagingParts {
-        node_id,
-        handle: mesh,
-        deliveries,
-        runner,
-        ..
-    } = mesh;
+pub fn start_on(messaging: MessagingNode) -> Result<StartedOn, StartError> {
+    let node_id = messaging.node_id();
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
@@ -305,23 +296,16 @@ pub fn start_on(mesh: MessagingParts) -> Result<StartedOn, StartError> {
     let driver = Driver {
         engine,
         clock: Clock::start(),
-        mesh,
+        messaging,
         events,
         closed,
         served: BTreeMap::new(),
         generation: 0,
     };
-    let running = async move {
-        tokio::select! {
-            biased;
-            stopped = runner.run() => stopped,
-            () = driver.run(inbox, dropped, deliveries) => Ok(()),
-        }
-    };
     Ok(StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
-        runner: Runner(Box::pin(running)),
+        runner: Runner(Box::pin(driver.run(inbox, dropped))),
     })
 }
 
@@ -698,7 +682,7 @@ impl CoordinationHandle {
     ///
     /// [`Error::Stopped`].
     pub async fn messaging_status(&self) -> Result<MessagingStatus, Error> {
-        self.ask(|reply| Command::MessagingStatus { reply }).await?
+        self.ask(|reply| Command::MessagingStatus { reply }).await
     }
 
     /// Publishes `value` as entity `id`, accepting no task. An entity that takes
@@ -860,7 +844,7 @@ enum Command {
         reply: Reply<Counters>,
     },
     MessagingStatus {
-        reply: Reply<Result<MessagingStatus, Error>>,
+        reply: Reply<MessagingStatus>,
     },
     Cancel {
         id: TaskId,
@@ -944,7 +928,7 @@ impl fmt::Debug for Command {
 struct Driver {
     engine: Engine,
     clock: Clock,
-    mesh: MessagingHandle,
+    messaging: MessagingNode,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,
@@ -956,32 +940,29 @@ impl Driver {
         mut self,
         mut inbox: mpsc::Receiver<Command>,
         mut dropped: mpsc::UnboundedReceiver<Closed>,
-        mut deliveries: Deliveries,
-    ) {
+    ) -> Result<(), RuntimeError> {
         loop {
             let deadline = self.engine.poll_timeout();
             tokio::select! {
                 command = inbox.recv() => match command {
                     Some(command) => {
                         self.close_dropped(&mut dropped);
-                        self.flush().await;
-                        self.command(command).await;
+                        self.flush();
+                        self.command(command);
                     }
-                    None => return,
+                    None => return Ok(()),
                 },
                 Some(closed) = dropped.recv() => self.close(closed),
-                delivery = deliveries.next() => match delivery {
-                    Some(d) => {
-                        let now = self.clock.now();
-                        self.engine.receive(now, d.from, &d.payload);
-                    }
-                    None => return,
-                },
+                delivery = self.messaging.next() => {
+                    let delivery = delivery?;
+                    let now = self.clock.now();
+                    self.engine.receive(now, delivery.from, &delivery.payload);
+                }
                 () = self.clock.sleep_until(deadline) => {
                     self.engine.handle_timeout(self.clock.now());
                 }
             }
-            self.flush().await;
+            self.flush();
         }
     }
 
@@ -1106,7 +1087,7 @@ impl Driver {
         drop(self.events.send(event));
     }
 
-    async fn command(&mut self, command: Command) {
+    fn command(&mut self, command: Command) {
         let now = self.clock.now();
         match command {
             Command::Publish { entity, reply } => {
@@ -1135,8 +1116,7 @@ impl Driver {
                 drop(reply.send(result));
             }
             Command::CreateTask { task, reply } => {
-                let result = self.create(now, task).await;
-                drop(reply.send(result));
+                drop(reply.send(self.create(now, task)));
             }
             Command::Tasks { reply } => drop(reply.send(self.engine.tasks())),
             Command::WatchTasks { reply } => {
@@ -1160,10 +1140,7 @@ impl Driver {
                 reply,
             } => drop(reply.send(self.engine.update_task(now, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
-            Command::MessagingStatus { reply } => {
-                let status = self.mesh.status().await.map_err(|_| Error::Stopped);
-                drop(reply.send(status));
-            }
+            Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
             Command::Cancel { id, reply } => drop(reply.send(self.engine.cancel_task(now, id))),
             Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),
@@ -1199,37 +1176,29 @@ impl Driver {
         }
     }
 
-    async fn create(
-        &mut self,
-        now: coordination_proto::Time,
-        task: NewTask,
-    ) -> Result<TaskView, Error> {
+    fn create(&mut self, now: coordination_proto::Time, task: NewTask) -> Result<TaskView, Error> {
         match self.engine.create_task(now, task).map_err(Error::Create)? {
             Creation::Local(view) => Ok(view),
             Creation::Remote(pending) => {
                 match self
-                    .mesh
+                    .messaging
                     .send(pending.dst(), pending.payload().to_vec())
-                    .await
                 {
-                    Ok(()) => Ok(self.engine.commit(self.clock.now(), pending)),
-                    Err(HandleError::NoRoute(_)) => Err(Error::NoRoute),
-                    Err(HandleError::PayloadTooLarge) => Err(Error::Create(CreateError::TooLarge)),
-                    Err(_) => Err(Error::Stopped),
+                    Ok(()) => Ok(self.engine.commit(now, pending)),
+                    Err(RequestError::PayloadTooLarge) => Err(Error::Create(CreateError::TooLarge)),
+                    Err(_) => Err(Error::NoRoute),
                 }
             }
         }
     }
 
-    async fn flush(&mut self) {
+    fn flush(&mut self) {
         while let Some(output) = self.engine.poll_output() {
             match output {
-                Output::Subscribe(pattern) => drop(self.mesh.subscribe(pattern).await),
-                Output::Unsubscribe(pattern) => drop(self.mesh.unsubscribe(pattern).await),
-                Output::Publish { topic, payload } => {
-                    drop(self.mesh.publish(topic, payload).await);
-                }
-                Output::Send { dst, payload } => drop(self.mesh.send(dst, payload).await),
+                Output::Subscribe(pattern) => drop(self.messaging.subscribe(pattern)),
+                Output::Unsubscribe(pattern) => self.messaging.unsubscribe(&pattern),
+                Output::Publish { topic, payload } => drop(self.messaging.publish(topic, payload)),
+                Output::Send { dst, payload } => drop(self.messaging.send(dst, payload)),
                 Output::Event(event) => self.route(event),
             }
         }

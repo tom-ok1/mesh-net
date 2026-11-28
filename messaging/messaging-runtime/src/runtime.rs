@@ -1,5 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use messaging_link::{
@@ -7,14 +9,12 @@ use messaging_link::{
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkId, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, NodeId, Pattern, Payload, Topic};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::sys::{Clock, Supervisor};
 
 const EVENT_QUEUE: usize = 1024;
-const COMMAND_QUEUE: usize = 64;
-const DELIVERY_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
 
@@ -82,8 +82,6 @@ pub struct Status {
     pub publishes_without_subscriber: u64,
     /// Publish frames dropped because a link's writer queue was full, since start.
     pub publishes_dropped: u64,
-    /// Deliveries dropped because the application did not read them fast enough.
-    pub deliveries_dropped: u64,
     /// Links closed at once because this node was at its neighbour limit, since start
     /// (docs/adr/0007).
     pub links_refused: u64,
@@ -114,12 +112,10 @@ impl fmt::Display for Notice {
     }
 }
 
-/// Why a [`MessagingHandle`] request failed.
+/// Why a request to a [`Runtime`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum HandleError {
-    /// The runtime has stopped.
-    Stopped,
+pub enum RequestError {
     /// No route to the destination is known.
     NoRoute(NodeId),
     /// The payload exceeds `messaging_wire::MAX_PAYLOAD_LEN`.
@@ -128,13 +124,12 @@ pub enum HandleError {
     TooManySubscriptions,
 }
 
-impl fmt::Display for HandleError {
+impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HandleError::Stopped => f.write_str("mesh runtime has stopped"),
-            HandleError::NoRoute(dst) => write!(f, "no route to {dst}"),
-            HandleError::PayloadTooLarge => f.write_str("payload too large"),
-            HandleError::TooManySubscriptions => {
+            RequestError::NoRoute(dst) => write!(f, "no route to {dst}"),
+            RequestError::PayloadTooLarge => f.write_str("payload too large"),
+            RequestError::TooManySubscriptions => {
                 write!(
                     f,
                     "a node holds at most {} patterns",
@@ -145,9 +140,9 @@ impl fmt::Display for HandleError {
     }
 }
 
-impl std::error::Error for HandleError {}
+impl std::error::Error for RequestError {}
 
-/// Why [`Runtime::run`] stopped abnormally.
+/// Why [`Runtime::next`] failed: the node cannot go on.
 #[derive(Debug)]
 pub struct RuntimeError {
     detail: String,
@@ -161,178 +156,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-enum Command {
-    Send {
-        dst: NodeId,
-        payload: Payload,
-        reply: oneshot::Sender<Result<(), HandleError>>,
-    },
-    Publish {
-        topic: Topic,
-        payload: Payload,
-        reply: oneshot::Sender<()>,
-    },
-    Subscribe {
-        pattern: Pattern,
-        reply: oneshot::Sender<Result<(), HandleError>>,
-    },
-    Unsubscribe {
-        pattern: Pattern,
-        reply: oneshot::Sender<()>,
-    },
-    Status {
-        reply: oneshot::Sender<Status>,
-    },
-}
-
-/// Asks a running [`Runtime`] to send, publish, subscribe or report status. Cheap to
-/// clone.
-///
-/// The runtime stops once every handle is dropped.
-#[derive(Debug, Clone)]
-pub struct MessagingHandle {
-    commands: mpsc::Sender<Command>,
-}
-
-impl fmt::Debug for Command {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Command::Send { dst, .. } => write!(f, "Send({dst})"),
-            Command::Publish { topic, .. } => write!(f, "Publish({topic})"),
-            Command::Subscribe { pattern, .. } => write!(f, "Subscribe({pattern})"),
-            Command::Unsubscribe { pattern, .. } => write!(f, "Unsubscribe({pattern})"),
-            Command::Status { .. } => f.write_str("Status"),
-        }
-    }
-}
-
-impl MessagingHandle {
-    /// Sends `payload` towards `dst` over the mesh.
-    ///
-    /// # Errors
-    ///
-    /// [`HandleError::NoRoute`] if `dst` is unreachable right now,
-    /// [`HandleError::PayloadTooLarge`] or [`HandleError::Stopped`].
-    pub async fn send(&self, dst: NodeId, payload: Vec<u8>) -> Result<(), HandleError> {
-        let payload = Payload::new(payload).map_err(|_| HandleError::PayloadTooLarge)?;
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Send {
-                dst,
-                payload,
-                reply,
-            })
-            .await
-            .map_err(|_| HandleError::Stopped)?;
-        answer.await.map_err(|_| HandleError::Stopped)?
-    }
-
-    /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
-    /// from this one, and whose subscription the nodes on that path have learned
-    /// (docs/adr/0013). It is not delivered to this node. Succeeds even when nobody
-    /// subscribes, and then sends nothing: publishing reports nothing about who
-    /// received it, and [`Status::publishes_without_subscriber`] counts those.
-    ///
-    /// # Errors
-    ///
-    /// [`HandleError::PayloadTooLarge`] or [`HandleError::Stopped`].
-    pub async fn publish(&self, topic: Topic, payload: Vec<u8>) -> Result<(), HandleError> {
-        let payload = Payload::new(payload).map_err(|_| HandleError::PayloadTooLarge)?;
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Publish {
-                topic,
-                payload,
-                reply,
-            })
-            .await
-            .map_err(|_| HandleError::Stopped)?;
-        answer.await.map_err(|_| HandleError::Stopped)
-    }
-
-    /// Subscribes this node to `pattern`: publishes on topics it matches are
-    /// delivered here once this node's LSA has reached the nodes on the way, up to
-    /// one LSA hold-down after this call. The held patterns are a set: subscribing
-    /// twice holds one, and whoever shares a handle counts its own users.
-    ///
-    /// # Errors
-    ///
-    /// [`HandleError::TooManySubscriptions`] if `pattern` is new and the node already
-    /// holds `messaging_wire::MAX_SUBSCRIPTIONS` patterns, or [`HandleError::Stopped`].
-    pub async fn subscribe(&self, pattern: Pattern) -> Result<(), HandleError> {
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Subscribe { pattern, reply })
-            .await
-            .map_err(|_| HandleError::Stopped)?;
-        answer.await.map_err(|_| HandleError::Stopped)?
-    }
-
-    /// Stops holding `pattern`, if held. Publishes it alone matched stop being
-    /// delivered at once, those already waiting in [`Deliveries`] included, and stop
-    /// being sent here once the LSA has spread.
-    ///
-    /// # Errors
-    ///
-    /// [`HandleError::Stopped`] if the runtime has stopped.
-    pub async fn unsubscribe(&self, pattern: Pattern) -> Result<(), HandleError> {
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Unsubscribe { pattern, reply })
-            .await
-            .map_err(|_| HandleError::Stopped)?;
-        answer.await.map_err(|_| HandleError::Stopped)
-    }
-
-    /// The node's current view of the mesh.
-    ///
-    /// # Errors
-    ///
-    /// [`HandleError::Stopped`] if the runtime has stopped.
-    pub async fn status(&self) -> Result<Status, HandleError> {
-        let (reply, answer) = oneshot::channel();
-        self.commands
-            .send(Command::Status { reply })
-            .await
-            .map_err(|_| HandleError::Stopped)?;
-        answer.await.map_err(|_| HandleError::Stopped)
-    }
-}
-
-/// Payloads delivered to this node, in arrival order.
-#[derive(Debug)]
-pub struct Deliveries {
-    inner: mpsc::Receiver<Delivery>,
-    held: watch::Receiver<Vec<Pattern>>,
-}
-
-impl Deliveries {
-    /// Waits for the next delivery; `None` once the runtime has stopped.
-    ///
-    /// A publish is yielded only if a pattern this node holds when it is read matches
-    /// its topic, so one that arrived before [`MessagingHandle::unsubscribe`] returned is
-    /// skipped when no pattern still held matches it (docs/adr/0013). Sends are always
-    /// yielded.
-    pub async fn next(&mut self) -> Option<Delivery> {
-        loop {
-            let delivery = self.inner.recv().await?;
-            if self.wanted(&delivery.from) {
-                return Some(delivery);
-            }
-        }
-    }
-
-    fn wanted(&self, from: &messaging_wire::Source) -> bool {
-        match from {
-            messaging_wire::Source::Published { topic, .. } => {
-                self.held.borrow().iter().any(|p| p.matches(topic))
-            }
-            _ => true,
-        }
-    }
-}
-
-/// [`Notice`]s from a [`Runtime`], in the order they happened. When the application
+/// [`Notice`]s from a [`Runtime`], in the order they happened. When the owner
 /// does not keep up, further notices are dropped and counted in
 /// [`Status::notices_dropped`] rather than slowing the runtime down.
 #[derive(Debug)]
@@ -387,59 +211,194 @@ fn interface_of(segment: SegmentId) -> Interface {
     Interface::from_index(segment.as_raw())
 }
 
-/// Drives one [`Node`] over a [`Transport`] (docs/adr/0002-swappable-links.md).
+/// A future of [`Runtime::next`].
+pub type NextDelivery<'a> =
+    Pin<Box<dyn Future<Output = Result<Delivery, RuntimeError>> + Send + 'a>>;
+
+/// One messaging node as its owner sees it, whatever its link
+/// (docs/adr/0017-owned-messaging-node.md). The requests return at once, and the
+/// node runs while its owner awaits [`Runtime::next`] in its own loop. The node stops
+/// when it is dropped.
+///
+/// [`LinkRuntime`] is the implementation. The trait is there so that a node can be
+/// held without naming its link, as `Box<dyn Runtime>`.
+pub trait Runtime: Send {
+    /// This node.
+    fn node_id(&self) -> NodeId;
+
+    /// Sends `payload` towards `dst` over the mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::NoRoute`] if `dst` is unreachable right now, or
+    /// [`RequestError::PayloadTooLarge`].
+    fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError>;
+
+    /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
+    /// from this one, and whose subscription the nodes on that path have learned
+    /// (docs/adr/0013). It is not delivered to this node. Succeeds even when nobody
+    /// subscribes, and then sends nothing: publishing reports nothing about who
+    /// received it, and [`Status::publishes_without_subscriber`] counts those.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::PayloadTooLarge`].
+    fn publish(&mut self, topic: Topic, payload: Vec<u8>) -> Result<(), RequestError>;
+
+    /// Subscribes this node to `pattern`: publishes on topics it matches are
+    /// delivered here once this node's LSA has reached the nodes on the way, up to
+    /// one LSA hold-down after this call. The held patterns are a set: subscribing
+    /// twice holds one.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::TooManySubscriptions`] if `pattern` is new and the node already
+    /// holds `messaging_wire::MAX_SUBSCRIPTIONS` patterns.
+    fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError>;
+
+    /// Stops holding `pattern`, if held. Publishes it alone matched stop being
+    /// delivered at once, those that arrived and that [`Runtime::next`] has not
+    /// handled yet included, and stop being sent here once the LSA has spread.
+    fn unsubscribe(&mut self, pattern: &Pattern);
+
+    /// The node's current view of the mesh.
+    fn status(&self) -> Status;
+
+    /// Drives the node until a payload is delivered to it: sent to it, or published
+    /// on a topic one of its patterns matches. Links are accepted and dialed, what
+    /// they read is handled, and the protocol's timers fire, only while this is
+    /// awaited, so the owner calls it again as soon as it has dealt with the delivery.
+    /// Nothing is sent before the first call. The future may be dropped at any await
+    /// and `next` called again; no delivery is lost by that. Must be awaited inside a
+    /// tokio runtime, and the requests called from the same one.
+    ///
+    /// The future fails with [`RuntimeError`] if a supervised task panicked, which is
+    /// a bug.
+    fn next(&mut self) -> NextDelivery<'_>;
+}
+
+/// The [`Runtime`] over a [`Transport`] (docs/adr/0002-swappable-links.md).
 ///
 /// It accepts inbound links, keeps a link to every configured address (re-dialing
-/// after failures), feeds link events and timers to the node and carries out its outputs.
-/// With [`Runtime::with_discovery`] it also finds predefined nodes on every interface
-/// through a [`Beacon`], dials the ones [`Discovery`] chooses and refuses links beyond
-/// the neighbour limit, reporting each refusal as a [`Notice`] (docs/adr/0004,
-/// docs/adr/0007).
-pub struct Runtime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
+/// after failures), feeds link events and timers to the protocol and carries out its
+/// outputs. With [`LinkRuntime::with_discovery`] it also finds predefined nodes on
+/// every interface through a [`Beacon`], dials the ones [`Discovery`] chooses and
+/// refuses links beyond the neighbour limit, reporting each refusal as a [`Notice`]
+/// (docs/adr/0004, docs/adr/0007).
+pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     node: Node,
     transport: Arc<T>,
     dial: Vec<T::Addr>,
     discovering: Option<Discovering<B>>,
     config: RuntimeConfig,
-    commands: mpsc::Receiver<Command>,
-    deliveries: mpsc::Sender<Delivery>,
-    held: watch::Sender<Vec<Pattern>>,
+    clock: Clock,
+    tasks: Supervisor<()>,
+    events: mpsc::Sender<Event<T::Sender, T::Receiver>>,
+    inbox: mpsc::Receiver<Event<T::Sender, T::Receiver>>,
+    links: BTreeMap<LinkId, Attached>,
+    next_link: u64,
+    started: bool,
+    delivered: VecDeque<Delivery>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
     publishes_dropped: u64,
     publishes_without_subscriber: u64,
-    deliveries_dropped: u64,
     links_refused: u64,
     notices_dropped: u64,
     announcements_dropped: u64,
     static_backoff: Vec<u64>,
 }
 
-impl<T: Transport, B> fmt::Debug for Runtime<T, B> {
+impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime for LinkRuntime<T, B> {
+    fn node_id(&self) -> NodeId {
+        self.node.node_id()
+    }
+
+    fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError> {
+        let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
+        let result = self
+            .node
+            .send(dst, payload)
+            .map_err(|e| RequestError::NoRoute(e.dst()));
+        self.flush();
+        result
+    }
+
+    fn publish(&mut self, topic: Topic, payload: Vec<u8>) -> Result<(), RequestError> {
+        let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
+        if self.node.publish(topic, payload).is_none() {
+            self.publishes_without_subscriber += 1;
+        }
+        self.flush();
+        Ok(())
+    }
+
+    fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError> {
+        let result = self
+            .node
+            .subscribe(self.clock.now(), pattern)
+            .map_err(|_| RequestError::TooManySubscriptions);
+        self.flush();
+        result
+    }
+
+    fn unsubscribe(&mut self, pattern: &Pattern) {
+        self.node.unsubscribe(self.clock.now(), pattern);
+        self.flush();
+    }
+
+    fn status(&self) -> Status {
+        let known: Vec<NodeId> = self.node.lsdb().map(|body| body.origin).collect();
+        let reachable = known
+            .iter()
+            .copied()
+            .filter(|id| self.node.next_hop(id).is_some())
+            .collect();
+        let discovered = self
+            .discovering
+            .as_ref()
+            .map(|d| d.discovery.known().copied().collect())
+            .unwrap_or_default();
+        Status {
+            node_id: self.node.node_id(),
+            adjacent: self.node.adjacent_peers().into_iter().collect(),
+            reachable,
+            known,
+            discovered,
+            subscriptions: self.node.subscriptions().count(),
+            publishes_without_subscriber: self.publishes_without_subscriber,
+            publishes_dropped: self.publishes_dropped,
+            links_refused: self.links_refused,
+            notices_dropped: self.notices_dropped,
+            announcements_dropped: self.announcements_dropped,
+        }
+    }
+
+    fn next(&mut self) -> NextDelivery<'_> {
+        Box::pin(self.drive())
+    }
+}
+
+impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Runtime")
+        f.debug_struct("LinkRuntime")
             .field("node", &self.node.node_id())
             .field("dial", &self.dial)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Transport> Runtime<T> {
-    /// Prepares a runtime that links only to `dial` and to whoever dials it; nothing
-    /// happens until [`Runtime::run`] is awaited.
+impl<T: Transport> LinkRuntime<T> {
+    /// Prepares a node that links only to `dial` and to whoever dials it; nothing
+    /// is sent until [`Runtime::next`] is awaited.
     #[must_use]
-    pub fn new(
-        node: Node,
-        transport: T,
-        dial: Vec<T::Addr>,
-        config: RuntimeConfig,
-    ) -> (Self, MessagingHandle, Deliveries) {
+    pub fn new(node: Node, transport: T, dial: Vec<T::Addr>, config: RuntimeConfig) -> Self {
         Self::build(node, transport, dial, None, config)
     }
 }
 
-impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
-    /// Prepares a runtime that also announces itself through `beacon` and dials the
+impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
+    /// Prepares a node that also announces itself through `beacon` and dials the
     /// peers `discovery` chooses, in addition to `dial`.
     #[must_use]
     pub fn with_discovery(
@@ -449,7 +408,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         discovery: Discovery,
         beacon: B,
         config: RuntimeConfig,
-    ) -> (Self, MessagingHandle, Deliveries) {
+    ) -> Self {
         let discovering = Discovering {
             discovery,
             beacon: Arc::new(beacon),
@@ -458,150 +417,150 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         Self::build(node, transport, dial, Some(discovering), config)
     }
 
+    /// The node's [`Notices`]; `Some` only on the first call. Notices are counted as
+    /// dropped while nobody reads them.
+    pub fn take_notices(&mut self) -> Option<Notices> {
+        self.notices_rx.take()
+    }
+
     fn build(
         node: Node,
         transport: T,
         dial: Vec<T::Addr>,
         discovering: Option<Discovering<B>>,
         config: RuntimeConfig,
-    ) -> (Self, MessagingHandle, Deliveries) {
-        let (commands_tx, commands) = mpsc::channel(COMMAND_QUEUE);
-        let (deliveries, deliveries_rx) = mpsc::channel(DELIVERY_QUEUE);
+    ) -> Self {
+        let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
-        let (held, held_rx) = watch::channel(node.subscriptions().cloned().collect());
         let static_backoff = vec![config.redial_after_ms; dial.len()];
-        let runtime = Self {
+        Self {
             node,
             transport: Arc::new(transport),
             dial,
             discovering,
             config,
-            commands,
-            deliveries,
-            held,
+            clock: Clock::start(),
+            tasks: Supervisor::new(),
+            events,
+            inbox,
+            links: BTreeMap::new(),
+            next_link: 0,
+            started: false,
+            delivered: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
             publishes_dropped: 0,
             publishes_without_subscriber: 0,
-            deliveries_dropped: 0,
             links_refused: 0,
             notices_dropped: 0,
             announcements_dropped: 0,
             static_backoff,
-        };
-        (
-            runtime,
-            MessagingHandle {
-                commands: commands_tx,
-            },
-            Deliveries {
-                inner: deliveries_rx,
-                held: held_rx,
-            },
-        )
-    }
-
-    fn share_held(&self) {
-        self.held
-            .send_replace(self.node.subscriptions().cloned().collect());
-    }
-
-    /// The runtime's [`Notices`]; `Some` only on the first call. Notices are counted as
-    /// dropped while nobody reads them.
-    pub fn take_notices(&mut self) -> Option<Notices> {
-        self.notices_rx.take()
-    }
-
-    /// Runs until every [`MessagingHandle`] is dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] if a supervised task panicked, which is a bug.
-    pub async fn run(mut self) -> Result<(), RuntimeError> {
-        let clock = Clock::start();
-        let mut tasks: Supervisor<()> = Supervisor::new();
-        let (events, mut inbox) = mpsc::channel::<Event<T::Sender, T::Receiver>>(EVENT_QUEUE);
-        let mut links: BTreeMap<LinkId, Attached> = BTreeMap::new();
-        let mut next_link = 0u64;
-
-        tasks.spawn(accept_loop(Arc::clone(&self.transport), events.clone()));
-        for index in 0..self.dial.len() {
-            self.spawn_dialer(&mut tasks, clock, &events, index, 0);
         }
-        if let Some(discovering) = &mut self.discovering {
-            let (announce_tx, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
-            discovering.announcements = Some(announce_tx);
-            tasks.spawn(beacon_send_loop(
-                Arc::clone(&discovering.beacon),
-                announce_rx,
-            ));
-            tasks.spawn(beacon_recv_loop(
-                Arc::clone(&discovering.beacon),
-                events.clone(),
-            ));
-            tasks.spawn(beacon_rescan_loop(
-                Arc::clone(&discovering.beacon),
-                clock,
-                self.config.interface_poll_ms,
-            ));
-        }
-        self.flush(&mut links, &mut tasks, clock, &events);
+    }
 
+    async fn drive(&mut self) -> Result<Delivery, RuntimeError> {
+        if !self.started {
+            self.start();
+        }
         loop {
-            let wake = self.poll_timeout();
+            if let Some(delivery) = self.delivered.pop_front() {
+                return Ok(delivery);
+            }
+            let (clock, wake) = (self.clock, self.poll_timeout());
             tokio::select! {
                 biased;
-                exit = tasks.next_exit() => {
+                exit = self.tasks.next_exit() => {
                     if let Some(Err(error)) = exit
                         && error.is_panic()
                     {
                         return Err(RuntimeError { detail: format!("a supervised task panicked: {error}") });
                     }
                 }
-                command = self.commands.recv() => match command {
-                    None => return Ok(()),
-                    Some(command) => self.on_command(clock.now(), command),
+                event = self.inbox.recv() => match event {
+                    Some(event) => self.on_event(event),
+                    None => return Err(RuntimeError { detail: "the event queue closed".to_owned() }),
                 },
-                event = inbox.recv() => {
-                    let Some(event) = event else { return Ok(()) };
-                    let now = clock.now();
-                    match event {
-                        Event::Up { link, source } => {
-                            let peer = NodeId::from_bytes(*link.peer.as_bytes());
-                            if self.admit(now, peer, source) {
-                                let id = LinkId::from_raw(next_link);
-                                next_link += 1;
-                                let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
-                                let reader = tasks.spawn(read_loop(id, link.receiver, events.clone()));
-                                let writer = tasks.spawn(write_loop(id, link.sender, out_rx, events.clone()));
-                                links.insert(id, Attached { out, reader, writer, peer, source, up_at: now });
-                                self.node.link_up(now, id, peer);
-                            } else {
-                                drop(link);
-                                self.refused(peer);
-                            }
-                        }
-                        Event::DialFailed { peer } => {
-                            if let Some(d) = &mut self.discovering {
-                                d.discovery.dial_failed(now, peer);
-                            }
-                        }
-                        Event::Beacon(event) => self.on_beacon(now, event),
-                        Event::Received { link, bytes } => self.node.receive(now, link, &bytes),
-                        Event::Down { link } => {
-                            self.detach(&mut links, &mut tasks, clock, &events, link);
-                        }
-                    }
-                }
                 () = clock.sleep_until(wake) => {
-                    let now = clock.now();
+                    let now = self.clock.now();
                     self.node.handle_timeout(now);
                     if let Some(d) = &mut self.discovering {
                         d.discovery.handle_timeout(now);
                     }
                 }
             }
-            self.flush(&mut links, &mut tasks, clock, &events);
+            self.flush();
+        }
+    }
+
+    fn start(&mut self) {
+        self.started = true;
+        self.tasks.spawn(accept_loop(
+            Arc::clone(&self.transport),
+            self.events.clone(),
+        ));
+        for index in 0..self.dial.len() {
+            self.spawn_dialer(index, 0);
+        }
+        if let Some(discovering) = &mut self.discovering {
+            let (announce_tx, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
+            discovering.announcements = Some(announce_tx);
+            self.tasks.spawn(beacon_send_loop(
+                Arc::clone(&discovering.beacon),
+                announce_rx,
+            ));
+            self.tasks.spawn(beacon_recv_loop(
+                Arc::clone(&discovering.beacon),
+                self.events.clone(),
+            ));
+            self.tasks.spawn(beacon_rescan_loop(
+                Arc::clone(&discovering.beacon),
+                self.clock,
+                self.config.interface_poll_ms,
+            ));
+        }
+        self.flush();
+    }
+
+    fn on_event(&mut self, event: Event<T::Sender, T::Receiver>) {
+        let now = self.clock.now();
+        match event {
+            Event::Up { link, source } => {
+                let peer = NodeId::from_bytes(*link.peer.as_bytes());
+                if self.admit(now, peer, source) {
+                    let id = LinkId::from_raw(self.next_link);
+                    self.next_link += 1;
+                    let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
+                    let reader =
+                        self.tasks
+                            .spawn(read_loop(id, link.receiver, self.events.clone()));
+                    let writer =
+                        self.tasks
+                            .spawn(write_loop(id, link.sender, out_rx, self.events.clone()));
+                    self.links.insert(
+                        id,
+                        Attached {
+                            out,
+                            reader,
+                            writer,
+                            peer,
+                            source,
+                            up_at: now,
+                        },
+                    );
+                    self.node.link_up(now, id, peer);
+                } else {
+                    drop(link);
+                    self.refused(peer);
+                }
+            }
+            Event::DialFailed { peer } => {
+                if let Some(d) = &mut self.discovering {
+                    d.discovery.dial_failed(now, peer);
+                }
+            }
+            Event::Beacon(event) => self.on_beacon(now, event),
+            Event::Received { link, bytes } => self.node.receive(now, link, &bytes),
+            Event::Down { link } => self.detach(link),
         }
     }
 
@@ -644,82 +603,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         }
     }
 
-    fn on_command(&mut self, now: messaging_proto::Time, command: Command) {
-        match command {
-            Command::Send {
-                dst,
-                payload,
-                reply,
-            } => {
-                let result = self
-                    .node
-                    .send(dst, payload)
-                    .map_err(|e| HandleError::NoRoute(e.dst()));
-                drop(reply.send(result));
-            }
-            Command::Publish {
-                topic,
-                payload,
-                reply,
-            } => {
-                if self.node.publish(topic, payload).is_none() {
-                    self.publishes_without_subscriber += 1;
-                }
-                reply.send(()).ok();
-            }
-            Command::Subscribe { pattern, reply } => {
-                let result = self
-                    .node
-                    .subscribe(now, pattern)
-                    .map_err(|_| HandleError::TooManySubscriptions);
-                self.share_held();
-                drop(reply.send(result));
-            }
-            Command::Unsubscribe { pattern, reply } => {
-                self.node.unsubscribe(now, &pattern);
-                self.share_held();
-                reply.send(()).ok();
-            }
-            Command::Status { reply } => {
-                let known: Vec<NodeId> = self.node.lsdb().map(|body| body.origin).collect();
-                let reachable = known
-                    .iter()
-                    .copied()
-                    .filter(|id| self.node.next_hop(id).is_some())
-                    .collect();
-                let discovered = self
-                    .discovering
-                    .as_ref()
-                    .map(|d| d.discovery.known().copied().collect())
-                    .unwrap_or_default();
-                drop(reply.send(Status {
-                    node_id: self.node.node_id(),
-                    adjacent: self.node.adjacent_peers().into_iter().collect(),
-                    reachable,
-                    known,
-                    discovered,
-                    subscriptions: self.node.subscriptions().count(),
-                    publishes_without_subscriber: self.publishes_without_subscriber,
-                    publishes_dropped: self.publishes_dropped,
-                    deliveries_dropped: self.deliveries_dropped,
-                    links_refused: self.links_refused,
-                    notices_dropped: self.notices_dropped,
-                    announcements_dropped: self.announcements_dropped,
-                }));
-            }
+    fn flush(&mut self) {
+        if !self.started {
+            return;
         }
-    }
-
-    fn flush(
-        &mut self,
-        links: &mut BTreeMap<LinkId, Attached>,
-        tasks: &mut Supervisor<()>,
-        clock: Clock,
-        events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
-    ) {
         loop {
-            let progressed =
-                self.flush_node(links, tasks, clock, events) | self.flush_discovery(tasks, events);
+            let progressed = self.flush_node() | self.flush_discovery();
             if !progressed {
                 return;
             }
@@ -733,11 +622,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
             .map_or(node, |d| node.min(d.discovery.poll_timeout()))
     }
 
-    fn flush_discovery(
-        &mut self,
-        tasks: &mut Supervisor<()>,
-        events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
-    ) -> bool {
+    fn flush_discovery(&mut self) -> bool {
         let mut progressed = false;
         let mut batch = Vec::new();
         loop {
@@ -769,24 +654,18 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                                 .filter_map(move |bytes| beacon.decode_addr(interface, bytes))
                         })
                         .collect();
-                    tasks.spawn(discovered_dial(
+                    self.tasks.spawn(discovered_dial(
                         Arc::clone(&self.transport),
                         peer,
                         addrs,
-                        events.clone(),
+                        self.events.clone(),
                     ));
                 }
             }
         }
     }
 
-    fn flush_node(
-        &mut self,
-        links: &mut BTreeMap<LinkId, Attached>,
-        tasks: &mut Supervisor<()>,
-        clock: Clock,
-        events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
-    ) -> bool {
+    fn flush_node(&mut self) -> bool {
         let mut progressed = false;
         let mut stuck = Vec::new();
         while let Some(output) = self.node.poll_output() {
@@ -797,7 +676,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     bytes,
                     droppable,
                 } => {
-                    if let Some(attached) = links.get(&link)
+                    if let Some(attached) = self.links.get(&link)
                         && attached.out.try_send(bytes).is_err()
                     {
                         if droppable {
@@ -808,44 +687,32 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
                     }
                 }
                 Output::Close { link } => stuck.push(link),
-                Output::Deliver { from, payload } => {
-                    let delivery = Delivery {
-                        from,
-                        payload: payload.into_bytes(),
-                    };
-                    if self.deliveries.try_send(delivery).is_err() {
-                        self.deliveries_dropped += 1;
-                    }
-                }
+                Output::Deliver { from, payload } => self.delivered.push_back(Delivery {
+                    from,
+                    payload: payload.into_bytes(),
+                }),
             }
         }
         for link in stuck {
-            self.detach(links, tasks, clock, events, link);
+            self.detach(link);
         }
         progressed
     }
 
-    fn detach(
-        &mut self,
-        links: &mut BTreeMap<LinkId, Attached>,
-        tasks: &mut Supervisor<()>,
-        clock: Clock,
-        events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
-        link: LinkId,
-    ) {
-        let Some(attached) = links.remove(&link) else {
+    fn detach(&mut self, link: LinkId) {
+        let Some(attached) = self.links.remove(&link) else {
             return;
         };
         attached.reader.abort();
         attached.writer.abort();
-        let now = clock.now();
+        let now = self.clock.now();
         self.node.link_down(now, link);
         if let Some(d) = &mut self.discovering {
             d.discovery.link_down(now, attached.peer);
         }
         if let Source::Static(index) = attached.source {
             let delay = self.static_redial_delay(index, now.millis_since(attached.up_at));
-            self.spawn_dialer(tasks, clock, events, index, delay);
+            self.spawn_dialer(index, delay);
         }
     }
 
@@ -862,21 +729,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Runtime<T, B> {
         current
     }
 
-    fn spawn_dialer(
-        &self,
-        tasks: &mut Supervisor<()>,
-        clock: Clock,
-        events: &mpsc::Sender<Event<T::Sender, T::Receiver>>,
-        index: usize,
-        delay_ms: u64,
-    ) {
+    fn spawn_dialer(&mut self, index: usize, delay_ms: u64) {
         let Some(addr) = self.dial.get(index).cloned() else {
             return;
         };
         let transport = Arc::clone(&self.transport);
-        let events = events.clone();
+        let events = self.events.clone();
+        let clock = self.clock;
         let retry_ms = self.config.redial_after_ms;
-        tasks.spawn(async move {
+        self.tasks.spawn(async move {
             if delay_ms > 0 {
                 clock.sleep_for(delay_ms).await;
             }

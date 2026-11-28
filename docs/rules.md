@@ -18,7 +18,7 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 | <a id="r-008"></a>R-008 | No silent `as` casts | clippy `as_conversions` | canary `no_panicking_unwrap.rs` |
 | <a id="r-010"></a>R-010 | messaging-types, messaging-wire and messaging-identity are pure (no I/O, no async runtime) | `xtask arch-check` (harness/arch.toml) | xtask arch unit tests |
 | <a id="r-011"></a>R-011 | messaging-proto is sans-IO | `xtask arch-check` | xtask arch unit tests |
-| <a id="r-012"></a>R-012 | Links are swappable: only the composition (messaging-node, which meshd wraps) depends on a concrete link | `xtask arch-check` | xtask arch unit test `concrete_link_leaking_into_runtime_is_rejected` |
+| <a id="r-012"></a>R-012 | Links are swappable: only the composition (messaging-node) depends on a concrete link | `xtask arch-check` | xtask arch unit test `concrete_link_leaking_into_runtime_is_rejected` |
 | <a id="r-013"></a>R-013 | messaging-sim is deterministic: no runtime, sockets or OS randomness | `xtask arch-check` | xtask arch unit tests |
 | <a id="r-014"></a>R-014 | Every workspace crate declares its allowed dependencies | `xtask arch-check` | xtask arch unit test `every_member_must_be_declared...` |
 | <a id="r-015"></a>R-015 | Supply chain: known licenses, crates.io only, no OpenSSL, no yanked/advisory crates | cargo-deny (deny.toml) | — |

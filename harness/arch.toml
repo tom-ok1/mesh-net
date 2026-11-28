@@ -70,13 +70,8 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging
 
 [crate.messaging-node]
 rule = "R-012"
-why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by meshd and by other processes (docs/adr/0005)."
+why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by coordination-node and by other processes (docs/adr/0005, docs/adr/0018)."
 workspace-deps = ["messaging-runtime", "messaging-link", "messaging-link-quinn", "messaging-link-tls", "messaging-proto", "messaging-wire", "messaging-identity"]
-
-[crate.meshd]
-rule = "R-012"
-why = "meshd is a thin command-line wrapper over messaging-node; it composes nothing itself."
-workspace-deps = ["messaging-node"]
 
 [crate.coordination-proto]
 rule = "R-011"

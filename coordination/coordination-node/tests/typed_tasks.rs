@@ -98,8 +98,7 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
 fn start(air: &Air, config: LinkConfig<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let (parts, _notices) = start_with_static(config, transport)?.into_parts();
-    let node = coordination_node::start_on(parts)?;
+    let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
     Ok((node, station))
 }
 

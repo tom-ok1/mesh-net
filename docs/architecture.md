@@ -4,7 +4,8 @@ Crate boundaries. The protocol and MVP scope are decided in docs/adr/0003, the l
 contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer in
 docs/adr/0011, the messaging contract and the coordination layer's name in docs/adr/0012,
 publishing to subscribers in docs/adr/0013, how coordination starts and the in-memory
-link in docs/adr/0015, and the messaging layer's name in docs/adr/0016. Crate names and boundaries are enforced by `harness/arch.toml`.
+link in docs/adr/0015, the messaging layer's name in docs/adr/0016, who owns a
+messaging node in docs/adr/0017, and that the repository ships no binary in docs/adr/0018. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -31,13 +32,12 @@ dev dependency only (R-017, `cargo xtask arch-check`).
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link (ADR 0009) | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed (ADR 0015) | messaging-link |
-| messaging-runtime | Drives messaging-proto over any messaging-link | messaging-proto, messaging-link, messaging-wire, messaging-identity |
+| messaging-runtime | Drives messaging-proto over any messaging-link: the trait `Runtime`, a node as its owner sees it, and `LinkRuntime`, which implements it over a link (ADR 0017) | messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, picks concrete link(s); embeddable (ADR 0005) | all product crates except messaging-sim |
-| meshd | Command-line wrapper over messaging-node | messaging-node |
 
 ```
-messaging-types ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node ← meshd
+messaging-types ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node
                                                                ↑                  ↑                  ↑
                                                          messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
                                                                                   ↑
@@ -50,7 +50,7 @@ messaging-types ← messaging-wire ← messaging-identity ← messaging-proto �
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | messaging-types |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, messaging-types |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on the `MessagingParts` of a mesh node the caller built with messaging-node (docs/adr/0015); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `MessagingNode` the caller built with messaging-node (docs/adr/0015); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, messaging-node; messaging-link-memory in tests |
 
 ```
 messaging-types ← coordination-proto ← coordination-sim
@@ -72,11 +72,15 @@ does in its own; no other coordination file does (R-001, R-002).
 
 ## The messaging contract
 
-Applications program against messaging-node's re-exported contract (`MessagingHandle`,
-`Deliveries`, `Delivery`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
+Applications program against messaging-node's re-exported contract (`MessagingNode`,
+`Delivery`, `Source`, `Topic`, `Pattern`, `Status`): `send` to one
 node (docs/adr/0005), `subscribe` and `unsubscribe` to exact or prefix patterns, and
 `publish` on a topic to the nodes that subscribe to it, along a delivery tree every
 node computes from its LSDB (docs/adr/0013). They embed messaging-node in their own process.
+Whoever uses a node owns its `MessagingNode`: the requests return at once, and the
+node runs while its owner awaits `next`, which returns the next delivery. There is
+no handle to clone and no queue between the node and its owner; an embedder that
+sends from several tasks puts its own channel in front (docs/adr/0017).
 A delivery's `Source` says how it arrived and how far its node can be trusted: a
 send names the sender it claims, a publish its verified origin and topic
 (docs/adr/0012). The same values, without any frame, are messaging-types, which is all a
@@ -102,7 +106,7 @@ without touching messaging-proto or messaging-runtime.
 
 - messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
 - messaging-runtime is generic over the contract and may not depend on any concrete link (R-012).
-- Only messaging-node (the composition, which meshd wraps) names a concrete link.
+- Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours (ADR 0004, ADR 0007) follows the same split: messaging-link defines the
   `Beacon` contract (datagrams and interface events per interface), messaging-proto's

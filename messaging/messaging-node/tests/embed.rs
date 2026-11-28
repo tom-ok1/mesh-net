@@ -2,13 +2,28 @@
 //! real QUIC on loopback, and subscribes, publishes and sends through the contract it
 //! re-exports.
 
+mod common;
+
 use std::time::Duration;
 
-use messaging_node::{Discovery, NodeConfig, Pattern, Source, Topic, node_id};
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+use common::{Running, TestResult};
+use messaging_node::{Delivery, Discovery, NodeConfig, Pattern, Source, Topic, node_id};
 
 const PROBE: Duration = Duration::from_millis(200);
+const WAIT: Duration = Duration::from_secs(10);
+
+/// The next payload delivered to node `i` that is not on `probe`.
+async fn after_probes(running: &mut Running, i: usize, probe: &Topic) -> TestResult<Delivery> {
+    loop {
+        let delivery = running
+            .delivery(i, WAIT)
+            .await?
+            .ok_or("nothing was delivered")?;
+        if delivery.from.topic() != Some(probe) {
+            return Ok(delivery);
+        }
+    }
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
@@ -24,40 +39,34 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     config_a.dial = vec![b.local_addr];
     let a = messaging_node::start(config_a)?;
     assert_eq!((a.node_id, b.node_id), (id_a, id_b));
+    assert_eq!((a.node.node_id(), b.node.node_id()), (id_a, id_b));
 
-    let (handle_a, handle_b, mut deliveries_b) = (a.handle.clone(), b.handle.clone(), b.deliveries);
+    let mut running = Running::default();
+    running.start(a.node);
+    running.start(b.node);
+    let (a, b) = (0, 1);
     let topic = Topic::new(b"five".to_vec())?;
     let probe = Topic::new(b"probe".to_vec())?;
     let driver = async {
-        handle_b.subscribe(Pattern::topic(&probe)).await?;
-        handle_b.subscribe("fi**".parse()?).await?;
+        running.nodes[b].subscribe(Pattern::topic(&probe))?;
+        running.nodes[b].subscribe("fi**".parse()?)?;
         // A publish before the link is up reaches nobody: probe until one arrives.
         loop {
-            handle_a.publish(probe.clone(), b"probe".to_vec()).await?;
-            let got = tokio::time::timeout(PROBE, deliveries_b.next()).await;
-            if matches!(got, Ok(Some(d)) if d.from.topic() == Some(&probe)) {
+            running.nodes[a].publish(probe.clone(), b"probe".to_vec())?;
+            let got = running.delivery(b, PROBE).await?;
+            if got.is_some_and(|d| d.from.topic() == Some(&probe)) {
                 break;
             }
         }
         // A route lags the link by up to the LSA hold-down.
-        while !handle_a.status().await?.reachable.contains(&id_b) {
-            drop(tokio::time::timeout(PROBE, deliveries_b.next()).await);
+        while !running.nodes[a].status().reachable.contains(&id_b) {
+            running.advance(PROBE).await?;
         }
-        handle_a
-            .publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())
-            .await?;
-        handle_a
-            .publish(topic.clone(), b"to subscribers".to_vec())
-            .await?;
-        handle_a.send(id_b, b"to b".to_vec()).await?;
-        let mut next = async || loop {
-            let d = deliveries_b.next().await.ok_or("b stopped")?;
-            if d.from.topic() != Some(&probe) {
-                return Ok::<_, Box<dyn std::error::Error>>(d);
-            }
-        };
-        let first = next().await?;
-        let second = next().await?;
+        running.nodes[a].publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())?;
+        running.nodes[a].publish(topic.clone(), b"to subscribers".to_vec())?;
+        running.nodes[a].send(id_b, b"to b".to_vec())?;
+        let first = after_probes(&mut running, b, &probe).await?;
+        let second = after_probes(&mut running, b, &probe).await?;
         assert_eq!(
             (first.from, first.payload),
             (
@@ -74,16 +83,7 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         );
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::select! {
-            r = a.runner.run() => Err(format!("node a stopped: {r:?}").into()),
-            r = b.runner.run() => Err(format!("node b stopped: {r:?}").into()),
-            r = driver => r,
-        }
-    })
-    .await?;
-    drop((a.handle, b.handle));
-    result
+    tokio::time::timeout(Duration::from_secs(20), driver).await?
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -112,11 +112,6 @@ fn on_lo0(
 }
 
 #[cfg(target_os = "macos")]
-async fn pause() {
-    drop(tokio::time::timeout(PROBE, std::future::pending::<()>()).await);
-}
-
-#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "current_thread")]
 async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and_reported()
 -> TestResult {
@@ -140,44 +135,36 @@ async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and
     ))];
     let late = messaging_node::start(late)?;
 
-    let (full_handle, mut full_notices) = (full.handle.clone(), full.notices);
-    let (late_gate, late_start) = tokio::sync::oneshot::channel::<()>();
+    let mut full_notices = full.notices;
+    let mut running = Running::default();
+    running.start(full.node);
+    running.start(first.node);
     let driver = async {
-        while full_handle.status().await?.adjacent != vec![ids[1]] {
-            pause().await;
+        while running.nodes[0].status().adjacent != vec![ids[1]] {
+            running.advance(PROBE).await?;
         }
-        late_gate.send(()).map_err(|()| "late node gone")?;
-        let notice = full_notices.next().await.ok_or("notices ended")?;
+        running.start(late.node);
+        let notice = loop {
+            running.advance(PROBE).await?;
+            if let Ok(notice) = tokio::time::timeout(Duration::ZERO, full_notices.next()).await {
+                break notice.ok_or("notices ended")?;
+            }
+        };
         assert_eq!(notice, messaging_node::Notice::LinkRefused { peer: ids[2] });
         assert_eq!(
             notice.to_string(),
             format!("refused {} neighbour-limit", ids[2])
         );
         loop {
-            let status = full_handle.status().await?;
+            let status = running.nodes[0].status();
             assert_eq!(status.adjacent, vec![ids[1]], "the limit was exceeded");
             if status.reachable.contains(&ids[2]) {
                 assert!(status.links_refused >= 1, "{status:?}");
                 break;
             }
-            pause().await;
+            running.advance(PROBE).await?;
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let late_runner = async {
-        late_start.await.map_err(|_| "never started")?;
-        late.runner.run().await.map_err(|e| e.to_string())?;
-        Err::<(), String>("late node stopped".to_owned())
-    };
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::select! {
-            r = Box::pin(full.runner.run()) => Err(format!("node stopped: {r:?}").into()),
-            r = Box::pin(first.runner.run()) => Err(format!("node stopped: {r:?}").into()),
-            r = Box::pin(late_runner) => Err(format!("late node: {r:?}").into()),
-            r = driver => r,
-        }
-    })
-    .await?;
-    drop((full_handle, full.handle, first.handle, late.handle));
-    result
+    tokio::time::timeout(Duration::from_secs(30), driver).await?
 }

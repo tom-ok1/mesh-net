@@ -4,8 +4,9 @@
 //!
 //! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
 //! link-local multicast, docs/adr/0007).
-//! `meshd` is a thin binary over it; another process embeds it the same way and talks
-//! to the mesh through [`MessagingHandle`] and [`Deliveries`].
+//! A process embeds it: it owns the [`MessagingNode`], calls it, and awaits
+//! [`MessagingNode::next`] in its own loop (docs/adr/0017-owned-messaging-node.md).
+//! coordination-node is such an embedder.
 //!
 //! [`start`] builds a node over QUIC. [`start_with`] and [`start_with_static`] build
 //! the same node over raw channels the embedder supplies (docs/adr/0009): the embedder
@@ -19,27 +20,24 @@
 //! let seed = [7; 32];
 //! let peer = node_id([8; 32]);
 //! let config = NodeConfig::new(seed, "[::]:7300".parse()?, vec![peer]);
-//! let node = messaging_node::start(config)?;
-//! let (handle, mut deliveries) = (node.handle.clone(), node.deliveries);
-//! let running = node.runner.run();
-//! handle.subscribe("drone**".parse()?).await?;
-//! handle.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec()).await?;
-//! # drop((running, deliveries.next()));
+//! let mut node = messaging_node::start(config)?.node;
+//! node.subscribe("drone**".parse()?)?;
+//! node.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec())?;
+//! let delivery = node.next().await?;
+//! # drop(delivery);
 //! # Ok(())
 //! # }
 //! ```
 
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Time};
-use messaging_runtime::{Runtime, wall_clock_ms};
+use messaging_runtime::{LinkRuntime, Runtime, wall_clock_ms};
 
 pub use messaging_link::{
     Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
@@ -48,8 +46,8 @@ pub use messaging_link::{
 pub use messaging_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
 pub use messaging_proto::{Config, DiscoveryConfig};
 pub use messaging_runtime::{
-    Deliveries, Delivery, HandleError, MessagingHandle, Notice, Notices, Pattern, RuntimeConfig,
-    RuntimeError, Source, Status, Topic,
+    Delivery, Notice, Notices, Pattern, RequestError, RuntimeConfig, RuntimeError, Source, Status,
+    Topic,
 };
 pub use messaging_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId};
 
@@ -126,8 +124,101 @@ pub fn node_id(seed: [u8; 32]) -> NodeId {
     NodeKey::from_seed(seed).node_id()
 }
 
-/// A started node: talk to it through `handle` and `deliveries`, and keep
-/// `runner.run()` polled (await or spawn it) for as long as it should run.
+/// One running messaging node, over QUIC or over an embedder's channels: the type
+/// does not name the link. Whoever uses the node owns this value, asks it with
+/// [`MessagingNode::send`], [`MessagingNode::publish`], [`MessagingNode::subscribe`],
+/// [`MessagingNode::unsubscribe`] and [`MessagingNode::status`], which return at once,
+/// and awaits [`MessagingNode::next`] in its own loop
+/// (docs/adr/0017-owned-messaging-node.md). The node stops when it is dropped.
+pub struct MessagingNode {
+    runtime: Box<dyn Runtime>,
+}
+
+impl fmt::Debug for MessagingNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessagingNode")
+            .field("node_id", &self.runtime.node_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MessagingNode {
+    fn new(runtime: impl Runtime + 'static) -> Self {
+        Self {
+            runtime: Box::new(runtime),
+        }
+    }
+
+    /// This node.
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.runtime.node_id()
+    }
+
+    /// Sends `payload` towards `dst` over the mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::NoRoute`] if `dst` is unreachable right now, or
+    /// [`RequestError::PayloadTooLarge`].
+    pub fn send(&mut self, dst: NodeId, payload: Vec<u8>) -> Result<(), RequestError> {
+        self.runtime.send(dst, payload)
+    }
+
+    /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
+    /// from this one, and whose subscription the nodes on that path have learned
+    /// (docs/adr/0013). It is not delivered to this node, and it succeeds even when
+    /// nobody subscribes; [`Status::publishes_without_subscriber`] counts those.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::PayloadTooLarge`].
+    pub fn publish(&mut self, topic: Topic, payload: Vec<u8>) -> Result<(), RequestError> {
+        self.runtime.publish(topic, payload)
+    }
+
+    /// Subscribes this node to `pattern`: publishes on topics it matches are
+    /// delivered here once this node's LSA has reached the nodes on the way, up to
+    /// one LSA hold-down after this call. The held patterns are a set.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::TooManySubscriptions`] if `pattern` is new and the node already
+    /// holds [`MAX_SUBSCRIPTIONS`] patterns.
+    pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError> {
+        self.runtime.subscribe(pattern)
+    }
+
+    /// Stops holding `pattern`, if held. Publishes it alone matched stop being
+    /// delivered at once and stop being sent here once the LSA has spread.
+    pub fn unsubscribe(&mut self, pattern: &Pattern) {
+        self.runtime.unsubscribe(pattern);
+    }
+
+    /// The node's current view of the mesh.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        self.runtime.status()
+    }
+
+    /// Drives the node until a payload is delivered to it: sent to it, or published
+    /// on a topic one of its patterns matches. Links are accepted and dialed, what
+    /// they read is handled, and the protocol's timers fire, only while this is
+    /// awaited, so the owner calls it again as soon as it has dealt with the
+    /// delivery; work that takes long belongs in another task. It may be dropped at any await and called again; no
+    /// delivery is lost by that. Must be awaited inside a tokio runtime, and the
+    /// requests called from the same one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a supervised task panicked, which is a bug.
+    pub async fn next(&mut self) -> Result<Delivery, RuntimeError> {
+        self.runtime.next().await
+    }
+}
+
+/// A started node: own `node`, call it, and await [`MessagingNode::next`] for as long
+/// as it should run.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Started {
@@ -135,84 +226,11 @@ pub struct Started {
     pub node_id: NodeId,
     /// The address the QUIC listener is bound to (useful with port 0).
     pub local_addr: SocketAddr,
-    /// Sends, publishes, subscribes and asks for status. Cheap to clone; the node stops once every
-    /// clone is dropped.
-    pub handle: MessagingHandle,
-    /// Payloads delivered to this node.
-    pub deliveries: Deliveries,
+    /// The node.
+    pub node: MessagingNode,
     /// Things the node reports about itself, such as a link refused at the neighbour
     /// limit.
     pub notices: Notices,
-    /// Drives the node.
-    pub runner: Runner,
-}
-
-/// The parts of one started node that a layer above the messaging layer takes over
-/// as a whole (docs/adr/0012). Only [`Started::into_parts`] and
-/// [`StartedWith::into_parts`] make one, so its handle, deliveries and runner always
-/// belong to the node `node_id` names.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct MessagingParts {
-    /// This node's id.
-    pub node_id: NodeId,
-    /// Sends, publishes and asks for status.
-    pub handle: MessagingHandle,
-    /// Payloads delivered to this node.
-    pub deliveries: Deliveries,
-    /// Drives the node.
-    pub runner: Runner,
-}
-
-impl Started {
-    /// Splits the node into the parts a layer above takes over, and its notices,
-    /// which stay with the caller. Read `local_addr` first if it is needed.
-    #[must_use]
-    pub fn into_parts(self) -> (MessagingParts, Notices) {
-        let parts = MessagingParts {
-            node_id: self.node_id,
-            handle: self.handle,
-            deliveries: self.deliveries,
-            runner: self.runner,
-        };
-        (parts, self.notices)
-    }
-}
-
-impl StartedWith {
-    /// Splits the node into the parts a layer above takes over, and its notices,
-    /// which stay with the caller.
-    #[must_use]
-    pub fn into_parts(self) -> (MessagingParts, Notices) {
-        let parts = MessagingParts {
-            node_id: self.node_id,
-            handle: self.handle,
-            deliveries: self.deliveries,
-            runner: self.runner,
-        };
-        (parts, self.notices)
-    }
-}
-
-/// Drives a started node; see [`Runner::run`]. It does not name the node's link, so
-/// nodes over QUIC and over an embedder's channels are driven the same way.
-pub struct Runner(Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>);
-
-impl fmt::Debug for Runner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Runner")
-    }
-}
-
-impl Runner {
-    /// Runs the node until every [`MessagingHandle`] is dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] if a supervised task panicked, which is a bug.
-    pub async fn run(self) -> Result<(), RuntimeError> {
-        self.0.await
-    }
 }
 
 /// Why [`start`] failed: a bad key or configuration, or a socket that could not be bound.
@@ -244,8 +262,8 @@ impl std::error::Error for StartError {
 /// Builds the node: binds the QUIC listener, opens the announcement socket if
 /// discovery is on, and reads the wall clock once for the start time that both publish
 /// seqs and announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a
-/// tokio runtime; nothing is sent until [`Runner::run`] is polled, and interfaces are
-/// joined from then on.
+/// tokio runtime; nothing is sent until [`MessagingNode::next`] is awaited, and
+/// interfaces are joined from then on.
 ///
 /// # Errors
 ///
@@ -279,10 +297,8 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     Ok(Started {
         node_id: node.node_id,
         local_addr,
-        handle: node.handle,
-        deliveries: node.deliveries,
+        node: node.node,
         notices: node.notices,
-        runner: node.runner,
     })
 }
 
@@ -337,22 +353,17 @@ impl<A> LinkConfig<A> {
 pub struct StartedWith {
     /// This node's id.
     pub node_id: NodeId,
-    /// Sends, publishes, subscribes and asks for status. Cheap to clone; the node stops once every
-    /// clone is dropped.
-    pub handle: MessagingHandle,
-    /// Payloads delivered to this node.
-    pub deliveries: Deliveries,
+    /// The node.
+    pub node: MessagingNode,
     /// Things the node reports about itself.
     pub notices: Notices,
-    /// Drives the node.
-    pub runner: Runner,
 }
 
 /// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
 /// embedder supplies (docs/adr/0009). Every channel is secured by a TLS 1.3 session
 /// with this node's key before it becomes a link, so the embedder never handles keys.
-/// Must be called inside a tokio runtime; nothing is sent until [`Runner::run`] is
-/// polled.
+/// Must be called inside a tokio runtime; nothing is sent until
+/// [`MessagingNode::next`] is awaited.
 ///
 /// The raw transport must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
 /// order or fail, and must fail rather than wait forever on a silent peer
@@ -370,8 +381,8 @@ pub struct StartedWith {
 /// use messaging_node::{LinkBeacon, LinkConfig, RawTransport, start_with};
 ///
 /// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, peer: messaging_node::NodeId) -> Result<(), messaging_node::StartError> {
-/// let node = start_with(LinkConfig::new([7; 32], vec![peer]), raw, beacon)?;
-/// let running = node.runner.run();
+/// let mut node = start_with(LinkConfig::new([7; 32], vec![peer]), raw, beacon)?.node;
+/// let running = node.next();
 /// # drop(running);
 /// # Ok(())
 /// # }
@@ -468,12 +479,10 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime_notices, handle, deliveries, runner) = match beacon {
+    let (mut runtime_notices, node) = match beacon {
         None => {
-            let (mut runtime, handle, deliveries) =
-                Runtime::new(node, transport, settings.dial, settings.runtime);
-            let notices = runtime.take_notices();
-            (notices, handle, deliveries, Runner(Box::pin(runtime.run())))
+            let mut runtime = LinkRuntime::new(node, transport, settings.dial, settings.runtime);
+            (runtime.take_notices(), MessagingNode::new(runtime))
         }
         Some(beacon) => {
             let rng_seed =
@@ -487,7 +496,7 @@ where
                 Time::ZERO,
             )
             .map_err(StartError::new)?;
-            let (mut runtime, handle, deliveries) = Runtime::with_discovery(
+            let mut runtime = LinkRuntime::with_discovery(
                 node,
                 transport,
                 settings.dial,
@@ -495,8 +504,7 @@ where
                 beacon,
                 settings.runtime,
             );
-            let notices = runtime.take_notices();
-            (notices, handle, deliveries, Runner(Box::pin(runtime.run())))
+            (runtime.take_notices(), MessagingNode::new(runtime))
         }
     };
     let notices = runtime_notices
@@ -504,9 +512,7 @@ where
         .ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(StartedWith {
         node_id: me,
-        handle,
-        deliveries,
+        node,
         notices,
-        runner,
     })
 }

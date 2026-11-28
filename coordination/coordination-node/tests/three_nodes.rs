@@ -81,8 +81,7 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
 fn start(air: &Air, config: LinkConfig<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let (parts, _notices) = start_with_static(config, transport)?.into_parts();
-    let node = coordination_node::start_on(parts)?;
+    let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
     Ok((node, station))
 }
 
@@ -383,16 +382,13 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_runner_stops_with_the_last_handle_even_if_a_mesh_handle_is_kept() -> TestResult {
+async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
     let mesh = start_with_static(config([63; 32], &[]), transport)?;
-    let kept = mesh.handle.clone();
-    let (parts, _notices) = mesh.into_parts();
-    let node = coordination_node::start_on(parts)?;
+    let node = coordination_node::start_on(mesh.node)?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
-    drop(kept);
     Ok(())
 }
 

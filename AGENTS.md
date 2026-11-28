@@ -25,14 +25,14 @@ Done means `cargo xtask check` passes **and** you have evidence the behaviour wo
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    messaging-types ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node ← meshd
+    messaging-types ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node
                                                                        messaging-link ← messaging-link-quinn ← messaging-node
                                                                        messaging-link ← messaging-link-memory (tests)
     messaging-types ← coordination-proto (sans-IO) ← coordination-sim (+ messaging-sim)
                                                 ← coordination-node (+ messaging-node)
 
 - messaging-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
-- messaging-runtime is generic over the messaging-link contract. Only messaging-node (embedded by meshd) picks a concrete link.
+- messaging-runtime is generic over the messaging-link contract. Only messaging-node picks a concrete link.
 - Dependencies point downward only. Coordination reaches the messaging layer only through messaging-node,
   messaging-sim and messaging-types, and through messaging-link-memory in dev dependencies only (R-017).
 - Applications start coordination with `coordination_node::start(Config)`; an embedder with
