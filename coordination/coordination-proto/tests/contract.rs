@@ -1,0 +1,687 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::time::Duration;
+
+use coordination_proto::wire::Message;
+use coordination_proto::{
+    Cause, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Output, Purpose,
+    RequestTag, TaskId, TaskKind, TaskState, Time,
+};
+use messaging_types::{ChannelId, NodeId, Pattern};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+
+const KIND: TaskKind = TaskKind::from_raw(7);
+
+type Check<T = ()> = Result<T, TestCaseError>;
+
+fn ok<T, E: Debug>(result: Result<T, E>) -> Check<T> {
+    result.map_err(|e| TestCaseError::fail(format!("{e:?}")))
+}
+
+fn at(ms: u64) -> Time {
+    Time::from_millis(ms)
+}
+
+fn task_of(channel: ChannelId) -> TaskId {
+    TaskId::from_bytes(*channel.as_bytes())
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Who {
+    Author,
+    Owner,
+}
+
+impl Who {
+    fn other(self) -> Self {
+        match self {
+            Who::Author => Who::Owner,
+            Who::Owner => Who::Author,
+        }
+    }
+
+    fn node(self) -> NodeId {
+        match self {
+            Who::Author => NodeId::from_bytes([1; 32]),
+            Who::Owner => NodeId::from_bytes([2; 32]),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Flight {
+    from: Who,
+    channel: ChannelId,
+    payload: Vec<u8>,
+    tag: RequestTag,
+    number: u64,
+    deadline_at: u64,
+    responses: Vec<(Vec<u8>, Option<u64>)>,
+    ended: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Note {
+    from: Who,
+    channel: ChannelId,
+    payload: Vec<u8>,
+    number: u64,
+    done: bool,
+}
+
+#[derive(Debug)]
+struct Side {
+    engine: Engine,
+    open: BTreeSet<ChannelId>,
+    high: BTreeMap<ChannelId, u64>,
+    next_number: u64,
+}
+
+impl Side {
+    fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            open: BTreeSet::new(),
+            high: BTreeMap::new(),
+            next_number: 1,
+        }
+    }
+
+    fn stamp(&mut self) -> u64 {
+        let n = self.next_number;
+        self.next_number += 1;
+        n
+    }
+
+    fn outputs(&mut self) -> Vec<Output> {
+        std::iter::from_fn(|| self.engine.poll_output()).collect()
+    }
+}
+
+/// One author and one owner over a model of the messaging contract of ADR 0019 and
+/// ADR 0021: every copy of a request is handed over, a request ends once, with the
+/// answer of one delivered copy or a timeout, and a notification or a response on a
+/// channel is dropped once a newer message of its sender on that channel was handed
+/// over. What each property catches, shown by breaking the engine:
+/// T1 the DONE guard of `apply_status`; T2 the held check of `on_create`; T3 the
+/// cancelled flag of `store_owned`; T10 the "already requested" return of
+/// `cancel_task`; T6 the `owner_cancel` call of `on_cancel`. The state rank check of
+/// `apply_status` is not reachable here, since the channel order already keeps an
+/// older Status away; the engine test
+/// `duplicated_and_reordered_statuses_never_move_a_task_backwards` catches it.
+#[derive(Debug)]
+struct Model {
+    now: u64,
+    author: Side,
+    owner: Side,
+    flights: Vec<Flight>,
+    notes: Vec<Note>,
+    tasks: Vec<TaskId>,
+    author_states: BTreeMap<TaskId, TaskState>,
+    offers: BTreeMap<TaskId, u32>,
+    create_seen: BTreeSet<TaskId>,
+    cancel_first: BTreeSet<TaskId>,
+    sent: BTreeMap<(Who, RequestTag), u32>,
+}
+
+impl Model {
+    fn new() -> Check<Self> {
+        let mut author = Engine::new(Who::Author.node(), 1_000, [1; 32]);
+        ok(author.subscribe(ok(Pattern::prefix(Vec::new()))?))?;
+        let mut owner = Engine::new(Who::Owner.node(), 1_000, [2; 32]);
+        ok(owner.publish_entity(
+            at(0),
+            NewEntity {
+                id: ok(EntityId::new("e"))?,
+                kind: EntityKind::from_raw(1),
+                lifetime: Duration::from_secs(1_000_000),
+                accepts: vec![KIND],
+                live: true,
+                body: Vec::new(),
+            },
+        ))?;
+        while let Some(o) = owner.poll_output() {
+            if let Output::Publish { topic, payload } = o {
+                author.handle_published(at(0), Who::Owner.node(), &topic, &payload);
+            }
+        }
+        while author.poll_output().is_some() {}
+        author.handle_reachable(at(0), Who::Owner.node());
+        owner.handle_reachable(at(0), Who::Author.node());
+        Ok(Self {
+            now: 0,
+            author: Side::new(author),
+            owner: Side::new(owner),
+            flights: Vec::new(),
+            notes: Vec::new(),
+            tasks: Vec::new(),
+            author_states: BTreeMap::new(),
+            offers: BTreeMap::new(),
+            create_seen: BTreeSet::new(),
+            cancel_first: BTreeSet::new(),
+            sent: BTreeMap::new(),
+        })
+    }
+
+    fn side(&mut self, who: Who) -> &mut Side {
+        match who {
+            Who::Author => &mut self.author,
+            Who::Owner => &mut self.owner,
+        }
+    }
+
+    fn flush(&mut self, who: Who, from_timer: bool) -> Check {
+        for o in self.side(who).outputs() {
+            match o {
+                Output::OpenChannel { peer, channel } => {
+                    prop_assert_eq!(peer, who.other().node());
+                    let side = self.side(who);
+                    if side.open.insert(channel) {
+                        side.high.insert(channel, 0);
+                    }
+                }
+                Output::CloseChannel { peer, channel } => {
+                    prop_assert_eq!(peer, who.other().node());
+                    let side = self.side(who);
+                    side.open.remove(&channel);
+                    side.high.remove(&channel);
+                    if who == Who::Owner {
+                        let task = task_of(channel);
+                        self.offers.remove(&task);
+                        self.sent.remove(&(
+                            Who::Owner,
+                            RequestTag {
+                                task,
+                                purpose: Purpose::Done,
+                            },
+                        ));
+                    }
+                }
+                Output::Request {
+                    dst,
+                    channel,
+                    payload,
+                    deadline,
+                    tag,
+                } => {
+                    prop_assert_eq!(dst, who.other().node());
+                    prop_assert_eq!(channel, tag.task.channel());
+                    self.on_request(who, from_timer, payload, deadline, tag)?;
+                }
+                Output::Notify {
+                    dst,
+                    channel,
+                    payload,
+                } => {
+                    prop_assert!(!from_timer, "T10: a timer notified");
+                    prop_assert_eq!((who, dst), (Who::Owner, Who::Author.node()));
+                    let side = self.side(who);
+                    prop_assert!(
+                        side.open.contains(&channel),
+                        "a notification on a closed channel"
+                    );
+                    let number = side.stamp();
+                    self.notes.push(Note {
+                        from: who,
+                        channel,
+                        payload,
+                        number,
+                        done: false,
+                    });
+                }
+                Output::Event(Event::TaskOffered(view)) => {
+                    prop_assert_eq!(who, Who::Owner);
+                    prop_assert!(
+                        !self.cancel_first.contains(&view.id),
+                        "T3: a task cancelled before its Create was offered"
+                    );
+                    let count = self.offers.entry(view.id).or_insert(0);
+                    *count += 1;
+                    prop_assert!(*count <= 1, "T2: offered twice while held");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn on_request(
+        &mut self,
+        who: Who,
+        from_timer: bool,
+        payload: Vec<u8>,
+        deadline: Duration,
+        tag: RequestTag,
+    ) -> Check {
+        let channel = tag.task.channel();
+        prop_assert!(
+            self.side(who).open.contains(&channel),
+            "a request on a closed channel"
+        );
+        if from_timer {
+            prop_assert_eq!(
+                (who, tag.purpose),
+                (Who::Owner, Purpose::Done),
+                "T10: a timer sent"
+            );
+            prop_assert_eq!(
+                self.owner.engine.task(&tag.task).map(|v| v.state),
+                Some(TaskState::Done(Outcome::Failed(Cause::Expired))),
+                "T10: a timer sent for a task it did not fail"
+            );
+        }
+        let expected = match who {
+            Who::Author => [Purpose::Create, Purpose::Cancel].contains(&tag.purpose),
+            Who::Owner => tag.purpose == Purpose::Done,
+        };
+        prop_assert!(expected, "{:?} from {:?}", tag, who);
+        let count = self.sent.entry((who, tag)).or_insert(0);
+        *count += 1;
+        prop_assert!(*count <= 1, "T10: {:?} requested twice", tag);
+        let number = self.side(who).stamp();
+        self.flights.push(Flight {
+            from: who,
+            channel,
+            payload,
+            tag,
+            number,
+            deadline_at: self.now + millis(deadline),
+            responses: Vec::new(),
+            ended: false,
+        });
+        Ok(())
+    }
+
+    fn check_author(&mut self) -> Check {
+        for id in self.tasks.clone() {
+            let now = self.author.engine.task(&id).map(|v| v.state);
+            match (self.author_states.get(&id).copied(), now) {
+                (Some(before), Some(now)) => {
+                    prop_assert!(now >= before, "T1: {:?} moved back to {:?}", before, now);
+                    if before.is_done() {
+                        prop_assert_eq!(now, before, "T1: changed after DONE");
+                    }
+                    self.author_states.insert(id, now);
+                }
+                (_, Some(now)) => {
+                    self.author_states.insert(id, now);
+                }
+                (_, None) => {
+                    self.author_states.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, lifetime_ms: u64) -> Check {
+        if self.tasks.len() >= 5 {
+            return Ok(());
+        }
+        let view = ok(self.author.engine.create_task(
+            at(self.now),
+            NewTask {
+                assignee: ok(EntityId::new("e"))?,
+                kind: KIND,
+                lifetime: Duration::from_millis(lifetime_ms),
+                spec: b"go".to_vec(),
+            },
+        ))?;
+        self.tasks.push(view.id);
+        self.flush(Who::Author, false)
+    }
+
+    fn deliver_copy(&mut self, k: usize, remaining_pick: u64) -> Check {
+        let Some(f) = self.flights.get(k).cloned() else {
+            return Ok(());
+        };
+        let to = f.from.other();
+        let time_left = f.deadline_at.saturating_sub(self.now);
+        let remaining = remaining_pick % (time_left + 1);
+        if let Some(h) = self.side(to).high.get_mut(&f.channel) {
+            *h = (*h).max(f.number);
+        }
+        let id = f.tag.task;
+        let held_before = self.owner.engine.task(&id).is_some();
+        if to == Who::Owner && f.tag.purpose == Purpose::Create {
+            self.create_seen.insert(id);
+        }
+        let now = at(self.now);
+        let response = self.side(to).engine.handle_request(
+            now,
+            f.from.node(),
+            Some(f.channel),
+            Duration::from_millis(remaining),
+            &f.payload,
+        );
+        prop_assert!(
+            Message::decode(&response).is_ok(),
+            "a request was not answered"
+        );
+        if to == Who::Owner
+            && f.tag.purpose == Purpose::Cancel
+            && !held_before
+            && !self.create_seen.contains(&id)
+            && self.owner.engine.task(&id).is_some()
+        {
+            self.cancel_first.insert(id);
+        }
+        self.flush(to, false)?;
+        let side = self.side(to);
+        let number = side.open.contains(&f.channel).then(|| side.stamp());
+        if let Some(f) = self.flights.get_mut(k) {
+            f.responses.push((response, number));
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, k: usize, pick: usize) -> Check {
+        let Some(f) = self.flights.get_mut(k) else {
+            return Ok(());
+        };
+        if f.ended || f.responses.is_empty() {
+            return Ok(());
+        }
+        f.ended = true;
+        let Some((payload, number)) = f.responses.get(pick % f.responses.len()).cloned() else {
+            return Ok(());
+        };
+        let (from, channel, tag) = (f.from, f.channel, f.tag);
+        let delivered = match (number, self.side(from).high.get_mut(&channel)) {
+            (Some(n), Some(h)) if n <= *h => None,
+            (Some(n), Some(h)) => {
+                *h = n;
+                Some(payload)
+            }
+            _ => Some(payload),
+        };
+        let now = at(self.now);
+        self.side(from)
+            .engine
+            .handle_answered(now, tag, delivered.as_deref());
+        self.flush(from, false)
+    }
+
+    fn time_out(&mut self, k: usize) -> Check {
+        let Some(f) = self.flights.get_mut(k) else {
+            return Ok(());
+        };
+        if f.ended {
+            return Ok(());
+        }
+        f.ended = true;
+        let (from, tag) = (f.from, f.tag);
+        let now = at(self.now);
+        self.side(from).engine.handle_timed_out(now, tag);
+        self.flush(from, false)
+    }
+
+    fn deliver_note(&mut self, k: usize, lose: bool) -> Check {
+        let Some(n) = self.notes.get_mut(k) else {
+            return Ok(());
+        };
+        if n.done {
+            return Ok(());
+        }
+        n.done = true;
+        let n = n.clone();
+        if lose {
+            return Ok(());
+        }
+        let to = n.from.other();
+        let Some(h) = self.side(to).high.get_mut(&n.channel) else {
+            return Ok(());
+        };
+        if n.number <= *h {
+            return Ok(());
+        }
+        *h = n.number;
+        let now = at(self.now);
+        self.side(to)
+            .engine
+            .handle_notification(now, n.from.node(), Some(n.channel), &n.payload);
+        self.flush(to, false)
+    }
+
+    fn agent(&mut self, pick: usize, state: TaskState, detail: Vec<u8>) -> Check {
+        let held = self.owner.engine.tasks();
+        if let Some(view) = held.get(pick % held.len().max(1)) {
+            let _ = self
+                .owner
+                .engine
+                .update_task(at(self.now), view.id, state, detail);
+            self.flush(Who::Owner, false)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, pick: usize) -> Check {
+        if let Some(id) = self.tasks.get(pick % self.tasks.len().max(1)).copied() {
+            let _ = self.author.engine.cancel_task(at(self.now), id);
+            self.flush(Who::Author, false)?;
+        }
+        Ok(())
+    }
+
+    fn notice(&mut self, which: u16, pick: usize) -> Check {
+        let channel = self
+            .tasks
+            .get(pick % self.tasks.len().max(1))
+            .map(TaskId::channel);
+        let now = at(self.now);
+        let (author, owner) = (Who::Author.node(), Who::Owner.node());
+        match which % 7 {
+            0 => self.author.engine.handle_unreachable(now, owner),
+            1 => self.author.engine.handle_reachable(now, owner),
+            2 => self.owner.engine.handle_unreachable(now, author),
+            3 => self.owner.engine.handle_reachable(now, author),
+            4 => self.author.engine.handle_restarted(now, owner),
+            5 => {
+                if let Some(channel) = channel {
+                    self.author
+                        .engine
+                        .handle_peer_restarted(now, owner, channel);
+                }
+            }
+            _ => {
+                self.owner.engine.handle_restarted(now, author);
+                if let Some(channel) = channel {
+                    self.owner
+                        .engine
+                        .handle_peer_restarted(now, author, channel);
+                }
+            }
+        }
+        self.flush(Who::Author, false)?;
+        self.flush(Who::Owner, false)
+    }
+
+    fn advance(&mut self, dt: u64) -> Check {
+        self.now += dt;
+        for k in 0..self.flights.len() {
+            if self
+                .flights
+                .get(k)
+                .is_some_and(|f| !f.ended && f.deadline_at <= self.now)
+            {
+                self.time_out(k)?;
+            }
+        }
+        for who in [Who::Author, Who::Owner] {
+            let now = at(self.now);
+            self.side(who).engine.handle_timeout(now);
+            self.flush(who, true)?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, op: u8, a: u16, b: u16) -> Check {
+        let pick = |len: usize| usize::from(a) % len.max(1);
+        match op {
+            0 => self.create(u64::from(a) * 4)?,
+            1 => self.deliver_copy(pick(self.flights.len()), u64::from(b) * 8)?,
+            2 => self.answer(pick(self.flights.len()), usize::from(b))?,
+            3 => self.time_out(pick(self.flights.len()))?,
+            4 | 5 => self.deliver_note(pick(self.notes.len()), op == 5)?,
+            6 => self.agent(
+                usize::from(a),
+                TaskState::Running,
+                vec![ok(u8::try_from(b % 4))?],
+            )?,
+            7 => {
+                let state = match b % 3 {
+                    0 => TaskState::Done(Outcome::Ok),
+                    1 => TaskState::Done(Outcome::Failed(Cause::Agent)),
+                    _ => TaskState::Done(Outcome::Cancelled),
+                };
+                self.agent(usize::from(a), state, Vec::new())?;
+            }
+            8 => self.cancel(usize::from(a))?,
+            9 => self.notice(b, usize::from(a))?,
+            _ => self.advance(u64::from(a % 30_000))?,
+        }
+        self.check_author()
+    }
+
+    fn settle(&mut self) -> Check<Vec<Flight>> {
+        let mut delivered = Vec::new();
+        loop {
+            let mut progressed = false;
+            for k in 0..self.notes.len() {
+                if self.notes.get(k).is_some_and(|n| !n.done) {
+                    self.deliver_note(k, false)?;
+                    progressed = true;
+                }
+            }
+            for k in 0..self.flights.len() {
+                let Some(f) = self.flights.get(k) else {
+                    continue;
+                };
+                if f.ended {
+                    continue;
+                }
+                progressed = true;
+                if f.deadline_at > self.now {
+                    let left = f.deadline_at - self.now;
+                    self.deliver_copy(k, left)?;
+                    self.answer(k, usize::MAX)?;
+                    if let Some(f) = self.flights.get(k) {
+                        delivered.push(f.clone());
+                    }
+                } else {
+                    self.time_out(k)?;
+                }
+            }
+            self.check_author()?;
+            if !progressed {
+                return Ok(delivered);
+            }
+        }
+    }
+
+    fn heal(&mut self) -> Check {
+        let now = at(self.now);
+        self.author.engine.handle_reachable(now, Who::Owner.node());
+        self.owner.engine.handle_reachable(now, Who::Author.node());
+        self.flush(Who::Author, false)?;
+        self.flush(Who::Owner, false)?;
+
+        let creates: Vec<TaskId> = self
+            .flights
+            .iter()
+            .filter(|f| !f.ended && f.tag.purpose == Purpose::Create && f.deadline_at > self.now)
+            .map(|f| f.tag.task)
+            .collect();
+        self.settle()?;
+        for id in creates {
+            prop_assert!(
+                self.owner.engine.task(&id).is_some(),
+                "T6: a Create within its deadline did not reach the owner"
+            );
+        }
+
+        for id in self.tasks.clone() {
+            if self
+                .author
+                .engine
+                .task(&id)
+                .is_some_and(|v| !v.state.is_done())
+            {
+                let _ = self.author.engine.cancel_task(now, id);
+                self.flush(Who::Author, false)?;
+            }
+        }
+        for f in self.settle()? {
+            if f.tag.purpose == Purpose::Cancel
+                && let Some(owned) = self.owner.engine.task(&f.tag.task)
+            {
+                prop_assert!(
+                    owned.state.is_done() || owned.cancel_requested,
+                    "T6: a cancel did not reach the owner: {:?}",
+                    owned
+                );
+            }
+        }
+
+        for view in self.owner.engine.tasks() {
+            if !view.state.is_done() {
+                let _ = self.owner.engine.update_task(
+                    now,
+                    view.id,
+                    TaskState::Done(Outcome::Ok),
+                    Vec::new(),
+                );
+                self.flush(Who::Owner, false)?;
+            }
+        }
+        for f in self.settle()? {
+            if f.tag.purpose == Purpose::Done
+                && let Some(authored) = self.author.engine.task(&f.tag.task)
+            {
+                prop_assert!(
+                    authored.state.is_done(),
+                    "T6: the end did not reach the author: {:?}",
+                    authored
+                );
+            }
+        }
+        prop_assert!(self.owner.engine.tasks().iter().all(|v| v.state.is_done()));
+        prop_assert!(self.author.engine.requests().is_empty());
+        prop_assert!(self.owner.engine.requests().is_empty());
+        Ok(())
+    }
+}
+
+fn schedule() -> impl Strategy<Value = Vec<(u8, u16, u16)>> {
+    proptest::collection::vec((0u8..11, any::<u16>(), any::<u16>()), 1..160)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn under_the_messaging_contract_a_task_never_goes_back_is_offered_once_and_never_runs_after_its_cancel(
+        ops in schedule(),
+    ) {
+        let mut m = Model::new()?;
+        for (op, a, b) in ops {
+            m.step(op, a, b)?;
+        }
+    }
+
+    #[test]
+    fn once_faults_stop_the_create_a_cancel_and_the_end_of_a_task_get_through(
+        ops in schedule(),
+    ) {
+        let mut m = Model::new()?;
+        for (op, a, b) in ops {
+            m.step(op, a, b)?;
+        }
+        m.heal()?;
+    }
+}

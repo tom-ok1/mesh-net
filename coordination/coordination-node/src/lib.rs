@@ -15,6 +15,13 @@
 //! (docs/adr/0017-owned-messaging-node.md). It spawns nothing: keep [`Runner::run`]
 //! polled for as long as the node should run.
 //!
+//! A task is a channel between its author and its owner (docs/adr/0019,
+//! docs/adr/0021): the author requests its Create and its Cancel once, the owner
+//! notifies each change while RUNNING and requests that the author take its DONE,
+//! and the mesh retries the requests until they are answered or reach their
+//! deadline. A task is created whether or not its owner can be reached; the author
+//! reports it lost when the owner stays unreachable, restarts or forgot it.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //!
@@ -53,12 +60,12 @@ use std::time::Duration;
 pub use coordination_proto::{
     Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
     EntityRecord, EntityType, Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask,
-    Outcome, Pattern, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS,
-    TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, accepts, decode_body,
-    encode_body,
+    Outcome, Pattern, PublishError, SubscribeError, TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS,
+    TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
+    UpdateError, accepts, decode_body, encode_body,
 };
-use coordination_proto::{Creation, Engine, Output};
-use messaging_node::{Discovery, Event as MessagingEvent, NodeConfig, RequestError, Source};
+use coordination_proto::{Engine, Output, RequestTag};
+use messaging_node::{Discovery, Event as MessagingEvent, NodeConfig, RequestId};
 pub use messaging_node::{
     MessagingNode, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
     Status as MessagingStatus,
@@ -82,8 +89,6 @@ pub enum Error {
     Publish(PublishError),
     /// The task was refused: `UnknownAssignee`, `KindNotAccepted` or `TooLarge`.
     Create(CreateError),
-    /// The mesh has no route to the task's owner right now; nothing was stored.
-    NoRoute,
     /// The update was refused: `UnknownTask`, `InvalidTransition` or `TooLarge`.
     Update(UpdateError),
     /// The subscription was refused: `TooManyPatterns`.
@@ -104,7 +109,6 @@ impl fmt::Display for Error {
         match self {
             Error::Publish(e) => e.fmt(f),
             Error::Create(e) => e.fmt(f),
-            Error::NoRoute => f.write_str("no route to the task's owner"),
             Error::Update(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
             Error::Cancel(e) => e.fmt(f),
@@ -293,7 +297,7 @@ pub fn start_on(messaging: MessagingNode) -> Result<StartedOn, StartError> {
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
-    let driver = Driver {
+    let mut driver = Driver {
         engine,
         clock: Clock::start(),
         messaging,
@@ -301,7 +305,9 @@ pub fn start_on(messaging: MessagingNode) -> Result<StartedOn, StartError> {
         closed,
         served: BTreeMap::new(),
         generation: 0,
+        requests: BTreeMap::new(),
     };
+    driver.seed_reachable();
     Ok(StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
@@ -572,12 +578,18 @@ impl CoordinationHandle {
 
     /// Creates a task for an entity, checked against this node's record of it,
     /// which a subscription that covers the entity provides; without one it fails with
-    /// `UnknownAssignee` unless this node publishes the entity.
+    /// `UnknownAssignee` unless this node publishes the entity. A task for another
+    /// node is stored PENDING and its Create is sent once, which the mesh retries for
+    /// the task's lifetime, whether or not the owner can be reached now
+    /// (docs/adr/0021, A1). If the owner stays unreachable for
+    /// [`TASK_LOST_GRACE_MS`], restarts, or answers that it does not hold the task,
+    /// the task is reported lost with `TaskLost`; a Status that arrives later is
+    /// applied and reports it again.
     ///
     /// # Errors
     ///
-    /// [`Error::Create`], [`Error::NoRoute`] or [`Error::Stopped`]; nothing is
-    /// stored then.
+    /// [`Error::Create`] or [`Error::Stopped`]; nothing is stored then. A creation
+    /// never fails for lack of a route (docs/adr/0019, T4).
     pub async fn create_task_raw(&self, task: NewTask) -> Result<TaskView, Error> {
         self.ask(|reply| Command::CreateTask { task, reply })
             .await?
@@ -653,14 +665,16 @@ impl CoordinationHandle {
         .map_err(Error::Update)
     }
 
-    /// Asks the owner to stop a task this node authored. The request is repeated
-    /// with every Create and Query for the task, and the outcome tells whether the
-    /// owner cancelled it (docs/adr/0014, Cancel).
+    /// Asks the owner to stop a task this node authored, with one Cancel request
+    /// that the mesh retries for at least [`TASK_CANCEL_DEADLINE_MS`], and for as
+    /// long as the Create can still arrive; asking again sends nothing. A task
+    /// reported lost can be cancelled. The outcome tells whether the owner cancelled
+    /// it (docs/adr/0014, Cancel; docs/adr/0021, A4).
     ///
     /// # Errors
     ///
     /// [`Error::Cancel`] with `UnknownTask` if this node did not author it, or
-    /// `Ended` if it is DONE or reported lost; or [`Error::Stopped`].
+    /// `Ended` if it is DONE; or [`Error::Stopped`].
     pub async fn cancel_task(&self, id: TaskId) -> Result<TaskView, Error> {
         self.ask(|reply| Command::Cancel { id, reply })
             .await?
@@ -925,22 +939,6 @@ impl fmt::Debug for Command {
     }
 }
 
-fn engine_input(event: MessagingEvent) -> Option<(Source, Vec<u8>)> {
-    match event {
-        MessagingEvent::Notification {
-            claimed,
-            channel: None,
-            payload,
-        } => Some((Source::Sent { claimed }, payload)),
-        MessagingEvent::Published {
-            origin,
-            topic,
-            payload,
-        } => Some((Source::Published { origin, topic }, payload)),
-        _ => None,
-    }
-}
-
 struct Driver {
     engine: Engine,
     clock: Clock,
@@ -949,6 +947,7 @@ struct Driver {
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,
     generation: u64,
+    requests: BTreeMap<RequestId, RequestTag>,
 }
 
 impl Driver {
@@ -969,17 +968,77 @@ impl Driver {
                     None => return Ok(()),
                 },
                 Some(closed) = dropped.recv() => self.close(closed),
-                event = self.messaging.next() => {
-                    if let Some((from, payload)) = engine_input(event?) {
-                        let now = self.clock.now();
-                        self.engine.receive(now, from, &payload);
-                    }
-                }
+                event = self.messaging.next() => self.handle(event?),
                 () = self.clock.sleep_until(deadline) => {
                     self.engine.handle_timeout(self.clock.now());
                 }
             }
             self.flush();
+        }
+    }
+
+    /// Tells the engine of every node the mesh has a route to now. The mesh reports
+    /// a node reachable once, and its embedder may have read that report before
+    /// coordination took the node over.
+    fn seed_reachable(&mut self) {
+        let now = self.clock.now();
+        let me = self.engine.node_id();
+        for node in self.messaging.status().reachable {
+            if node != me {
+                self.engine.handle_reachable(now, node);
+            }
+        }
+    }
+
+    /// Gives one event of the mesh to the engine. A request is answered after the
+    /// outputs it caused are taken, so a channel the engine opened for it is open
+    /// when the response leaves; it is always answered, and a response the mesh
+    /// refuses is made up by the requester's retry.
+    fn handle(&mut self, event: MessagingEvent) {
+        let now = self.clock.now();
+        match event {
+            MessagingEvent::Published {
+                origin,
+                topic,
+                payload,
+            } => self.engine.handle_published(now, origin, &topic, &payload),
+            MessagingEvent::Request {
+                claimed,
+                channel,
+                token,
+                remaining,
+                payload,
+            } => {
+                let response = self
+                    .engine
+                    .handle_request(now, claimed, channel, remaining, &payload);
+                self.flush();
+                drop(self.messaging.respond(token, response));
+            }
+            MessagingEvent::Notification {
+                claimed,
+                channel,
+                payload,
+            } => self
+                .engine
+                .handle_notification(now, claimed, channel, &payload),
+            MessagingEvent::Answered { request, payload } => {
+                if let Some(tag) = self.requests.remove(&request) {
+                    self.engine.handle_answered(now, tag, payload.as_deref());
+                }
+            }
+            MessagingEvent::TimedOut { request } => {
+                if let Some(tag) = self.requests.remove(&request) {
+                    self.engine.handle_timed_out(now, tag);
+                }
+            }
+            MessagingEvent::Unreachable(node) => self.engine.handle_unreachable(now, node),
+            MessagingEvent::Reachable(node) => self.engine.handle_reachable(now, node),
+            MessagingEvent::Restarted(node) => self.engine.handle_restarted(now, node),
+            MessagingEvent::ChannelPeerRestarted { peer, channel } => {
+                self.engine.handle_peer_restarted(now, peer, channel);
+            }
+            _ => {}
         }
     }
 
@@ -1133,7 +1192,8 @@ impl Driver {
                 drop(reply.send(result));
             }
             Command::CreateTask { task, reply } => {
-                drop(reply.send(self.create(now, task)));
+                let created = self.engine.create_task(now, task).map_err(Error::Create);
+                drop(reply.send(created));
             }
             Command::Tasks { reply } => drop(reply.send(self.engine.tasks())),
             Command::WatchTasks { reply } => {
@@ -1193,30 +1253,45 @@ impl Driver {
         }
     }
 
-    fn create(&mut self, now: coordination_proto::Time, task: NewTask) -> Result<TaskView, Error> {
-        match self.engine.create_task(now, task).map_err(Error::Create)? {
-            Creation::Local(view) => Ok(view),
-            Creation::Remote(pending) => {
-                match self
-                    .messaging
-                    .send(pending.dst(), pending.payload().to_vec())
-                {
-                    Ok(()) => Ok(self.engine.commit(now, pending)),
-                    Err(RequestError::PayloadTooLarge) => Err(Error::Create(CreateError::TooLarge)),
-                    Err(_) => Err(Error::NoRoute),
-                }
-            }
-        }
-    }
-
+    /// Carries out the engine's outputs in order. A channel that does not open is
+    /// left: the request that follows on it fails, and a request the mesh refuses
+    /// at once is given back to the engine as a timeout. A notification the mesh
+    /// refuses is left to the next Status.
     fn flush(&mut self) {
         while let Some(output) = self.engine.poll_output() {
             match output {
                 Output::Subscribe(pattern) => drop(self.messaging.subscribe(pattern)),
                 Output::Unsubscribe(pattern) => self.messaging.unsubscribe(&pattern),
                 Output::Publish { topic, payload } => drop(self.messaging.publish(topic, payload)),
-                Output::Send { dst, payload } => drop(self.messaging.send(dst, payload)),
                 Output::Event(event) => self.route(event),
+                Output::OpenChannel { peer, channel } => {
+                    drop(self.messaging.open_channel(peer, channel));
+                }
+                Output::CloseChannel { peer, channel } => {
+                    self.messaging.close_channel(peer, &channel);
+                }
+                Output::Request {
+                    dst,
+                    channel,
+                    payload,
+                    deadline,
+                    tag,
+                } => {
+                    let sent = self
+                        .messaging
+                        .request(dst, Some(channel), payload, deadline);
+                    if let Ok(request) = sent {
+                        self.requests.insert(request, tag);
+                    } else {
+                        let now = self.clock.now();
+                        self.engine.handle_timed_out(now, tag);
+                    }
+                }
+                Output::Notify {
+                    dst,
+                    channel,
+                    payload,
+                } => drop(self.messaging.notify(dst, Some(channel), payload)),
             }
         }
     }

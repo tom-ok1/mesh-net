@@ -1,5 +1,5 @@
 use coordination_proto::wire::{
-    Create, DecodeError, Entity, FORMAT_VERSION, Message, Query, Report, TaskStatus, TooLarge,
+    Cancel, Create, DecodeError, Entity, FORMAT_VERSION, Message, TaskStatus, TooLarge,
 };
 use coordination_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
@@ -10,34 +10,18 @@ fn id(s: &str) -> Result<EntityId, InvalidEntityId> {
     EntityId::new(s)
 }
 
+fn envelope(bytes: &mut Vec<u8>, task: u8) {
+    bytes.extend([task; 16]);
+    bytes.extend([2; 32]);
+    bytes.extend([3; 32]);
+    bytes.extend([1, b'b']);
+    bytes.extend([0, 0, 0, 0, 0, 0, 0, 6]);
+}
+
+const CANCEL_FLAGS_AT: usize = 2 + 16 + 32 + 32 + 2 + 8 + 8;
+
 fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
-    let mut create = vec![2, 2];
-    create.extend([1; 16]);
-    create.extend([2; 32]);
-    create.extend([3; 32]);
-    create.extend([1, b'b']);
-    create.extend([0, 0, 0, 0, 0, 0, 0, 6]);
-    create.extend([0, 0, 0, 0, 0, 0, 0, 7]);
-    create.extend([1, 0, 0]);
-
-    let mut query = vec![2, 3];
-    query.extend([7; 16]);
-    query.push(1);
-
-    let mut unknown = vec![2, 4];
-    unknown.extend([9; 16]);
-    unknown.push(0);
-
-    let mut report = vec![2, 4];
-    report.extend([9; 16]);
-    report.push(1);
-    report.extend([2; 32]);
-    report.extend([3; 32]);
-    report.extend([1, b'b']);
-    report.extend([0, 0, 0, 0, 0, 0, 0, 6]);
-    report.extend([6, 0, 2, b'o', b'k']);
-
-    let mut entity = vec![2, 1];
+    let mut entity = vec![3, 1];
     entity.extend([0, 0, 0, 0, 0, 0, 0, 2]);
     entity.extend([0, 0, 0, 0, 0, 0, 0, 3]);
     entity.push(1);
@@ -45,6 +29,25 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
     entity.push(1);
     entity.extend([0, 0, 0, 0, 0, 0, 0, 5]);
     entity.extend([0, 1, b'x']);
+
+    let mut create = vec![3, 2];
+    envelope(&mut create, 1);
+    create.extend([0, 2, b'g', b'o']);
+
+    let mut status = vec![3, 4];
+    envelope(&mut status, 9);
+    status.extend([6, 0, 2, b'o', b'k']);
+
+    let mut cancel = vec![3, 5];
+    envelope(&mut cancel, 5);
+    cancel.extend([0, 0, 0, 0, 0, 0, 0, 7]);
+    cancel.push(1);
+
+    let mut unknown = vec![3, 6];
+    unknown.extend([9; 16]);
+
+    let mut receipt = vec![3, 7];
+    receipt.extend([8; 16]);
 
     Ok(vec![
         (
@@ -65,46 +68,52 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
                 owner: NodeId::from_bytes([3; 32]),
                 assignee: id("b")?,
                 kind: TaskKind::from_raw(6),
-                remaining_ms: 7,
-                cancel: true,
-                spec: Vec::new(),
+                spec: b"go".to_vec(),
             }),
             create,
         ),
         (
-            Message::Query(Query {
-                task: TaskId::from_bytes([7; 16]),
-                cancel: true,
-            }),
-            query,
-        ),
-        (
             Message::Status(TaskStatus {
                 task: TaskId::from_bytes([9; 16]),
-                report: None,
+                author: NodeId::from_bytes([2; 32]),
+                owner: NodeId::from_bytes([3; 32]),
+                assignee: id("b")?,
+                kind: TaskKind::from_raw(6),
+                state: TaskState::Done(Outcome::Cancelled),
+                detail: b"ok".to_vec(),
             }),
-            unknown,
+            status,
         ),
         (
-            Message::Status(TaskStatus {
-                task: TaskId::from_bytes([9; 16]),
-                report: Some(Report {
-                    author: NodeId::from_bytes([2; 32]),
-                    owner: NodeId::from_bytes([3; 32]),
-                    assignee: id("b")?,
-                    kind: TaskKind::from_raw(6),
-                    state: TaskState::Done(Outcome::Cancelled),
-                    detail: b"ok".to_vec(),
-                }),
+            Message::Cancel(Cancel {
+                task: TaskId::from_bytes([5; 16]),
+                author: NodeId::from_bytes([2; 32]),
+                owner: NodeId::from_bytes([3; 32]),
+                assignee: id("b")?,
+                kind: TaskKind::from_raw(6),
+                remaining_ms: 7,
+                before_status: true,
             }),
-            report,
+            cancel,
         ),
+        (Message::Unknown(TaskId::from_bytes([9; 16])), unknown),
+        (Message::Receipt(TaskId::from_bytes([8; 16])), receipt),
     ])
+}
+
+fn golden_of(kind: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    golden()?
+        .into_iter()
+        .map(|(_, b)| b)
+        .find(|b| b.get(1) == Some(&kind))
+        .ok_or_else(|| format!("no golden vector of kind {kind}").into())
 }
 
 #[test]
 fn golden_vectors_encode_and_decode() {
-    for (message, bytes) in golden().unwrap() {
+    let vectors = golden().unwrap();
+    assert_eq!(vectors.len(), 6);
+    for (message, bytes) in vectors {
         assert_eq!(message.encode().unwrap(), bytes, "{message:?}");
         assert_eq!(Message::decode(&bytes).unwrap(), message);
     }
@@ -122,43 +131,26 @@ fn every_state_round_trips() {
         TaskState::Done(Outcome::Cancelled),
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
     ];
-    for (code, state) in (0u8..).zip(states) {
-        let mut bytes = Message::Status(TaskStatus {
+    let message = |state| {
+        Message::Status(TaskStatus {
             task: TaskId::from_bytes([0; 16]),
-            report: Some(Report {
-                author: NodeId::from_bytes([1; 32]),
-                owner: NodeId::from_bytes([1; 32]),
-                assignee: id("e").unwrap(),
-                kind: TaskKind::from_raw(0),
-                state,
-                detail: Vec::new(),
-            }),
+            author: NodeId::from_bytes([1; 32]),
+            owner: NodeId::from_bytes([1; 32]),
+            assignee: id("e").unwrap(),
+            kind: TaskKind::from_raw(0),
+            state,
+            detail: Vec::new(),
         })
-        .encode()
-        .unwrap();
+    };
+    for (code, state) in (0u8..).zip(states) {
+        let mut bytes = message(state).encode().unwrap();
         let state_at = bytes.len() - 3;
         assert_eq!(bytes[state_at], code, "{state:?}");
+        assert_eq!(Message::decode(&bytes).unwrap(), message(state));
         bytes[state_at] = 8;
         assert_eq!(
             Message::decode(&bytes),
             Err(DecodeError::Invalid("task state"))
-        );
-    }
-    for state in states {
-        let message = Message::Status(TaskStatus {
-            task: TaskId::from_bytes([0; 16]),
-            report: Some(Report {
-                author: NodeId::from_bytes([1; 32]),
-                owner: NodeId::from_bytes([1; 32]),
-                assignee: id("e").unwrap(),
-                kind: TaskKind::from_raw(0),
-                state,
-                detail: Vec::new(),
-            }),
-        });
-        assert_eq!(
-            Message::decode(&message.encode().unwrap()).unwrap(),
-            message
         );
     }
 }
@@ -186,94 +178,115 @@ fn trailing_bytes_are_rejected() {
 
 #[test]
 fn unknown_version_and_kind_are_rejected() {
-    assert_eq!(FORMAT_VERSION, 2);
-    let (_, mut bytes) = golden().unwrap().remove(2);
+    assert_eq!(FORMAT_VERSION, 3);
+    let mut bytes = golden_of(6).unwrap();
+    bytes[0] = 4;
+    assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(4)));
     bytes[0] = 3;
-    assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(3)));
-    bytes[0] = 2;
-    bytes[1] = 9;
-    assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownKind(9)));
+    for kind in [0, 8, 9, 0xff] {
+        bytes[1] = kind;
+        assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownKind(kind)));
+    }
 }
 
 #[test]
-fn a_version_1_message_is_rejected() {
-    // A version 1 Query: the task id and no flags.
-    let mut query = vec![1, 3];
+fn the_retired_query_kind_is_unknown() {
+    let mut query = vec![3, 3];
     query.extend([7; 16]);
-    assert_eq!(Message::decode(&query), Err(DecodeError::UnknownVersion(1)));
-    // A version 1 Entity, whose kind was 16 bits.
-    let entity = [
+    query.push(1);
+    assert_eq!(Message::decode(&query), Err(DecodeError::UnknownKind(3)));
+}
+
+#[test]
+fn a_version_1_or_2_message_is_rejected() {
+    let mut v2_query = vec![2, 3];
+    v2_query.extend([7; 16]);
+    v2_query.push(1);
+    assert_eq!(
+        Message::decode(&v2_query),
+        Err(DecodeError::UnknownVersion(2))
+    );
+    let mut v2_unknown = vec![2, 4];
+    v2_unknown.extend([9; 16]);
+    v2_unknown.push(0);
+    assert_eq!(
+        Message::decode(&v2_unknown),
+        Err(DecodeError::UnknownVersion(2))
+    );
+    for (_, mut bytes) in golden().unwrap() {
+        for version in [1, 2] {
+            bytes[0] = version;
+            assert_eq!(
+                Message::decode(&bytes),
+                Err(DecodeError::UnknownVersion(version))
+            );
+        }
+    }
+    let mut v1_query = vec![1, 3];
+    v1_query.extend([7; 16]);
+    assert_eq!(
+        Message::decode(&v1_query),
+        Err(DecodeError::UnknownVersion(1))
+    );
+    let v1_entity = [
         1, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 5, 0, 1, b'x',
     ];
     assert_eq!(
-        Message::decode(&entity),
+        Message::decode(&v1_entity),
         Err(DecodeError::UnknownVersion(1))
     );
 }
 
 #[test]
-fn flags_other_than_cancel_are_rejected() {
-    let (_, create) = golden().unwrap().remove(1);
-    let flags_at = 2 + 16 + 32 + 32 + 2 + 8 + 8;
-    assert_eq!(create[flags_at], 1);
-    let (_, query) = golden().unwrap().remove(2);
-    let query_flags_at = 2 + 16;
+fn cancel_flags_other_than_bit_0_are_rejected() {
+    let cancel = golden_of(5).unwrap();
+    assert_eq!(cancel.len(), CANCEL_FLAGS_AT + 1);
+    assert_eq!(cancel[CANCEL_FLAGS_AT], 1);
     for flags in [0b10, 0b11, 0x80, 0xff] {
-        let mut c = create.clone();
-        c[flags_at] = flags;
+        let mut c = cancel.clone();
+        c[CANCEL_FLAGS_AT] = flags;
         assert_eq!(Message::decode(&c), Err(DecodeError::Invalid("flags")));
-        let mut q = query.clone();
-        q[query_flags_at] = flags;
-        assert_eq!(Message::decode(&q), Err(DecodeError::Invalid("flags")));
     }
-    let mut not_cancelled = query.clone();
-    not_cancelled[query_flags_at] = 0;
-    assert_eq!(
-        Message::decode(&not_cancelled),
-        Ok(Message::Query(Query {
-            task: TaskId::from_bytes([7; 16]),
-            cancel: false,
-        }))
-    );
+    let mut after_status = cancel.clone();
+    after_status[CANCEL_FLAGS_AT] = 0;
+    let Ok(Message::Cancel(decoded)) = Message::decode(&after_status) else {
+        panic!("not a Cancel");
+    };
+    assert!(!decoded.before_status);
 }
 
 #[test]
 fn oversize_input_is_rejected() {
     let mut bytes = vec![0; MAX_PAYLOAD_LEN + 1];
-    bytes[0] = 1;
+    bytes[0] = FORMAT_VERSION;
     assert_eq!(Message::decode(&bytes), Err(DecodeError::Oversize));
 }
 
 #[test]
 fn invalid_fields_are_rejected() {
-    let (_, entity) = golden().unwrap().remove(0);
-    let mut live = entity.clone();
+    let mut live = golden_of(1).unwrap();
     live[18] = 2;
-    assert!(matches!(
+    assert_eq!(
         Message::decode(&live),
-        Err(DecodeError::Invalid(_))
-    ));
-    let (_, create) = golden().unwrap().remove(1);
+        Err(DecodeError::Invalid("live flag"))
+    );
     let id_at = 2 + 16 + 32 + 32;
-    let mut empty_id = create[..id_at].to_vec();
-    empty_id.push(0);
-    empty_id.extend_from_slice(&create[id_at + 2..]);
-    assert!(matches!(
-        Message::decode(&empty_id),
-        Err(DecodeError::Invalid(_))
-    ));
-    let mut not_utf8 = create.clone();
-    not_utf8[id_at + 1] = 0xff;
-    assert!(matches!(
-        Message::decode(&not_utf8),
-        Err(DecodeError::Invalid(_))
-    ));
-    let (_, mut status) = golden().unwrap().remove(3);
-    status[18] = 2;
-    assert!(matches!(
-        Message::decode(&status),
-        Err(DecodeError::Invalid(_))
-    ));
+    for kind in [2, 4, 5] {
+        let bytes = golden_of(kind).unwrap();
+        let mut empty_id = bytes[..id_at].to_vec();
+        empty_id.push(0);
+        empty_id.extend_from_slice(&bytes[id_at + 2..]);
+        assert_eq!(
+            Message::decode(&empty_id),
+            Err(DecodeError::Invalid("entity id"))
+        );
+        let mut not_utf8 = bytes.clone();
+        not_utf8[id_at + 1] = 0xff;
+        assert_eq!(
+            Message::decode(&not_utf8),
+            Err(DecodeError::Invalid("entity id"))
+        );
+    }
 }
 
 #[test]
@@ -322,6 +335,19 @@ mod prop {
 
     use super::*;
 
+    fn state(code: u8) -> TaskState {
+        match code % 8 {
+            0 => TaskState::Pending,
+            1 => TaskState::Running,
+            2 => TaskState::Done(Outcome::Ok),
+            3 => TaskState::Done(Outcome::Failed(Cause::Agent)),
+            4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
+            5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
+            6 => TaskState::Done(Outcome::Cancelled),
+            _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+        }
+    }
+
     proptest! {
         #[test]
         fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
@@ -349,26 +375,39 @@ mod prop {
         }
 
         #[test]
-        fn creates_and_queries_round_trip(
+        fn task_messages_round_trip(
             task in any::<[u8; 16]>(),
+            author in any::<[u8; 32]>(),
+            owner in any::<[u8; 32]>(),
+            assignee in "[a-z0-9/-]{1,64}",
             kind in any::<u64>(),
             remaining_ms in any::<u64>(),
-            cancel in any::<bool>(),
-            spec in proptest::collection::vec(any::<u8>(), 0..300),
+            before_status in any::<bool>(),
+            code in any::<u8>(),
+            bytes in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
-            let create = Message::Create(Create {
-                task: TaskId::from_bytes(task),
-                author: NodeId::from_bytes([1; 32]),
-                owner: NodeId::from_bytes([2; 32]),
-                assignee: id("pump").unwrap(),
-                kind: TaskKind::from_raw(kind),
-                remaining_ms,
-                cancel,
-                spec,
-            });
-            prop_assert_eq!(Message::decode(&create.encode().unwrap()).unwrap(), create);
-            let query = Message::Query(Query { task: TaskId::from_bytes(task), cancel });
-            prop_assert_eq!(Message::decode(&query.encode().unwrap()).unwrap(), query);
+            let task = TaskId::from_bytes(task);
+            let author = NodeId::from_bytes(author);
+            let owner = NodeId::from_bytes(owner);
+            let assignee = id(&assignee).unwrap();
+            let kind = TaskKind::from_raw(kind);
+            let messages = [
+                Message::Create(Create {
+                    task, author, owner, assignee: assignee.clone(), kind, spec: bytes.clone(),
+                }),
+                Message::Cancel(Cancel {
+                    task, author, owner, assignee: assignee.clone(), kind, remaining_ms, before_status,
+                }),
+                Message::Status(TaskStatus {
+                    task, author, owner, assignee, kind, state: state(code), detail: bytes,
+                }),
+                Message::Unknown(task),
+                Message::Receipt(task),
+            ];
+            for message in messages {
+                prop_assert_eq!(message.task(), Some(task));
+                prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
+            }
         }
     }
 }

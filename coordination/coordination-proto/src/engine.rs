@@ -1,19 +1,26 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use messaging_types::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
+use messaging_types::{ChannelId, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
-use crate::wire::{Create, Entity, MAX_ACCEPTS, Message, Query, Report, TaskStatus};
+use crate::wire::{Cancel, Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
 
-/// How often an author repeats a Create or a Query for an open task.
-pub const TASK_RESEND_INTERVAL_MS: u64 = 1_000;
-
-/// How long a task is kept after it ends, and how long an author keeps asking
-/// without an answer before it reports the task lost.
+/// How long a task is kept after it ends, or after its author reported it lost.
 pub const TASK_RETENTION_MS: u64 = 60_000;
+
+/// How long the owner of a task may stay unreachable before the author reports the
+/// task lost (docs/adr/0021, A7).
+pub const TASK_LOST_GRACE_MS: u64 = 60_000;
+
+/// The deadline of the request that carries a DONE Status to the author.
+pub const TASK_DONE_DEADLINE_MS: u64 = 60_000;
+
+/// The shortest deadline of a Cancel request. It waits longer while the Create
+/// can still arrive (docs/adr/0021, A4).
+pub const TASK_CANCEL_DEADLINE_MS: u64 = 60_000;
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -56,7 +63,8 @@ pub struct NewTask {
     pub assignee: EntityId,
     /// What it asks for.
     pub kind: TaskKind,
-    /// How long it may wait for an agent. Carried in whole milliseconds, rounded up.
+    /// How long it may wait for an agent, and the deadline of its Create request.
+    /// Carried in whole milliseconds, rounded up.
     pub lifetime: Duration,
     /// The parameters.
     pub spec: Vec<u8>,
@@ -86,8 +94,9 @@ pub struct TaskView {
     /// author asked while the task was RUNNING, and the agent was told
     /// (docs/adr/0014, Cancel). Not a state of the task.
     pub cancel_requested: bool,
-    /// At the author only: it stopped asking the owner (docs/adr/0011, Lost). Not a
-    /// state of the task.
+    /// At the author only: it has reason to think the owner does not hold the task
+    /// (docs/adr/0019, T7). Not a state: a Status that arrives later is applied and
+    /// clears it.
     pub lost: bool,
 }
 
@@ -111,8 +120,37 @@ pub enum Event {
     /// The author of a RUNNING task this node owns asked to cancel it: tell the
     /// agent. Reported once per task.
     TaskCancelRequested(TaskView),
-    /// The author stopped asking about a task.
+    /// The author has reason to think the owner does not hold the task. Reported
+    /// once each time the task becomes lost.
     TaskLost(TaskView),
+}
+
+/// Why a task's request was made: a task has at most one request of each purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Purpose {
+    /// The author's Create, answered with a Status.
+    Create,
+    /// The author's Cancel, answered with a Status.
+    Cancel,
+    /// The owner's DONE Status, answered with a Receipt.
+    Done,
+}
+
+/// The engine's name for one of its requests (docs/adr/0021). The driver maps it to
+/// the messaging layer's request id and hands the result back with it.
+///
+/// ```
+/// use coordination_proto::{Purpose, RequestTag, TaskId};
+///
+/// let tag = RequestTag { task: TaskId::from_bytes([1; 16]), purpose: Purpose::Create };
+/// assert!(tag < RequestTag { purpose: Purpose::Done, ..tag });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestTag {
+    /// The task the request is about.
+    pub task: TaskId,
+    /// What it is for.
+    pub purpose: Purpose,
 }
 
 /// What the engine asks its runtime to do.
@@ -129,16 +167,46 @@ pub enum Output {
         /// An encoded message.
         payload: Vec<u8>,
     },
-    /// Send `payload` to `dst` with the mesh. A failure is ignored: the engine repeats
-    /// what needs repeating.
-    Send {
+    /// Report a change to readers.
+    Event(Event),
+    /// Open `channel` toward `peer`: a task is stored here.
+    OpenChannel {
+        /// The other end of the task.
+        peer: NodeId,
+        /// The task's channel.
+        channel: ChannelId,
+    },
+    /// Close `channel` toward `peer`: the task is forgotten here.
+    CloseChannel {
+        /// The other end of the task.
+        peer: NodeId,
+        /// The task's channel.
+        channel: ChannelId,
+    },
+    /// Send a request. Its one result goes back to the engine with `tag`, through
+    /// [`Engine::handle_answered`] or [`Engine::handle_timed_out`]; a request the
+    /// mesh refuses at once is given back as a timeout.
+    Request {
         /// The destination.
         dst: NodeId,
+        /// The task's channel.
+        channel: ChannelId,
+        /// An encoded message.
+        payload: Vec<u8>,
+        /// How long the mesh may try.
+        deadline: Duration,
+        /// The engine's name for the request.
+        tag: RequestTag,
+    },
+    /// Send a notification. A failure is ignored: the next Status makes up for it.
+    Notify {
+        /// The destination.
+        dst: NodeId,
+        /// The task's channel.
+        channel: ChannelId,
         /// An encoded message.
         payload: Vec<u8>,
     },
-    /// Report a change to readers.
-    Event(Event),
 }
 
 /// Why a publish failed.
@@ -217,7 +285,7 @@ impl std::error::Error for CreateError {}
 pub enum CancelError {
     /// This node did not author the task, or has forgotten it.
     UnknownTask,
-    /// The task is DONE, or reported lost.
+    /// The task is DONE.
     Ended,
 }
 
@@ -225,7 +293,7 @@ impl fmt::Display for CancelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             CancelError::UnknownTask => "this node did not author the task",
-            CancelError::Ended => "the task has ended or is lost",
+            CancelError::Ended => "the task has ended",
         })
     }
 }
@@ -270,12 +338,16 @@ impl std::error::Error for UpdateError {}
 pub struct Counters {
     /// Entities that lost to the record held.
     pub entities_dropped: u64,
-    /// Creates that failed the owner's checks.
+    /// Creates that failed the owner's checks, answered unknown.
     pub creates_dropped: u64,
-    /// Queries from a node that is not the task's author.
-    pub queries_dropped: u64,
-    /// Statuses not applied: wrong source, unknown task, behind, or after DONE.
+    /// Cancels that failed the owner's checks, answered unknown.
+    pub cancels_dropped: u64,
+    /// Statuses not applied: wrong sender or channel, unknown task, inconsistent,
+    /// behind, or after DONE.
     pub statuses_dropped: u64,
+    /// Answers to a request this node no longer waits for, or that do not decode as
+    /// an answer about the request's task.
+    pub answers_dropped: u64,
     /// Payloads that did not decode, a message on the wrong path, or an entity whose
     /// topic is not UTF-8.
     pub undecodable: u64,
@@ -285,45 +357,6 @@ pub struct Counters {
     /// Entity bodies an application's type could not decode, as reported with
     /// [`Engine::count_undecodable_bodies`].
     pub bodies_undecodable: u64,
-}
-
-/// A creation that must be sent to the owner. Pass it to [`Engine::commit`] once
-/// the mesh took the send; drop it if the send failed, and nothing is stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use = "a remote task is stored only once committed"]
-pub struct PendingCreate {
-    view: TaskView,
-    deadline: Time,
-    payload: Vec<u8>,
-}
-
-impl PendingCreate {
-    /// The owner to send to.
-    #[must_use]
-    pub fn dst(&self) -> NodeId {
-        self.view.owner
-    }
-
-    /// The encoded Create.
-    #[must_use]
-    pub fn payload(&self) -> &[u8] {
-        &self.payload
-    }
-
-    /// The task as it will be stored.
-    #[must_use]
-    pub fn view(&self) -> &TaskView {
-        &self.view
-    }
-}
-
-/// The result of [`Engine::create_task`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Creation {
-    /// This node owns the assignee: the task is stored and offered here.
-    Local(TaskView),
-    /// The task must go to its owner first.
-    Remote(PendingCreate),
 }
 
 #[derive(Debug, Clone)]
@@ -339,8 +372,9 @@ impl Owned {
             .map(|done| done.plus_millis(TASK_RETENTION_MS).max(self.deadline))
     }
 
-    fn report(&self) -> Report {
-        Report {
+    fn status(&self) -> TaskStatus {
+        TaskStatus {
+            task: self.view.id,
             author: self.view.author,
             owner: self.view.owner,
             assignee: self.view.assignee.clone(),
@@ -355,59 +389,28 @@ impl Owned {
 struct Authored {
     view: TaskView,
     deadline: Time,
-    status_seen: bool,
-    next_send: Time,
-    last_heard: Time,
-    lost_at: Option<Time>,
+    status_applied: bool,
     done_at: Option<Time>,
+    lost_at: Option<Time>,
+    grace_until: Option<Time>,
 }
 
 impl Authored {
-    fn asking(&self) -> bool {
-        self.done_at.is_none() && self.lost_at.is_none()
-    }
-
     fn forget_at(&self) -> Option<Time> {
         self.done_at
             .or(self.lost_at)
             .map(|t| t.plus_millis(TASK_RETENTION_MS))
     }
 
-    fn give_up_at(&self) -> Time {
-        self.last_heard.plus_millis(TASK_RETENTION_MS)
-    }
-
-    /// The message that asks the owner about the task now: the Create until a
-    /// Status has arrived, a Query after, each carrying the cancel request.
-    fn ask(&self, now: Time) -> Option<Output> {
-        let cancel = self.view.cancel_requested;
-        let message = if self.status_seen {
-            Message::Query(Query {
-                task: self.view.id,
-                cancel,
-            })
-        } else {
-            Message::Create(Create {
-                task: self.view.id,
-                author: self.view.author,
-                owner: self.view.owner,
-                assignee: self.view.assignee.clone(),
-                kind: self.view.kind,
-                remaining_ms: now.millis_until(self.deadline),
-                cancel,
-                spec: self.view.spec.clone(),
-            })
-        };
-        let payload = message.encode().ok()?;
-        Some(Output::Send {
-            dst: self.view.owner,
-            payload,
-        })
+    fn may_become_lost(&self) -> bool {
+        self.done_at.is_none() && self.lost_at.is_none()
     }
 }
 
-/// The coordination state machine of one node (docs/adr/0011). Sans-IO: deliveries,
-/// local requests and the time are inputs; publishes, sends and events are outputs.
+/// The coordination state machine of one node (docs/adr/0011, docs/adr/0021).
+/// Sans-IO: deliveries, results of requests, notices about other nodes, local
+/// requests and the time are inputs; publishes, requests, notifications, channels
+/// and events are outputs.
 ///
 /// ```
 /// use std::time::Duration;
@@ -437,6 +440,8 @@ pub struct Engine {
     subscriptions: BTreeMap<Pattern, usize>,
     owned: BTreeMap<TaskId, Owned>,
     authored: BTreeMap<TaskId, Authored>,
+    reachable: BTreeSet<NodeId>,
+    requests: BTreeSet<RequestTag>,
     outputs: VecDeque<Output>,
     counters: Counters,
 }
@@ -444,7 +449,8 @@ pub struct Engine {
 impl Engine {
     /// An engine for node `me`. `wall_clock_ms` is read once at process start and
     /// seeds the entity versions; `seed` seeds the task ids and must differ between
-    /// two starts of the same node.
+    /// two starts of the same node. It knows of no reachable node until told with
+    /// [`Engine::handle_reachable`].
     #[must_use]
     pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
         Self {
@@ -455,6 +461,8 @@ impl Engine {
             subscriptions: BTreeMap::new(),
             owned: BTreeMap::new(),
             authored: BTreeMap::new(),
+            reachable: BTreeSet::new(),
+            requests: BTreeSet::new(),
             outputs: VecDeque::new(),
             counters: Counters::default(),
         }
@@ -481,6 +489,12 @@ impl Engine {
     /// The next output, if any.
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
+    }
+
+    /// The requests this node sent whose result it still waits for, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<RequestTag> {
+        self.requests.iter().copied().collect()
     }
 
     /// Opens a subscription to `pattern` over entity ids. The first subscription to a
@@ -624,20 +638,10 @@ impl Engine {
         Ok(record)
     }
 
-    /// Takes a payload the mesh delivered. `from` says how far its sender can be
-    /// trusted (docs/adr/0012): an entity is applied only from a publish, whose
-    /// origin the mesh verified, and a task message only from a send.
-    pub fn receive(&mut self, now: Time, from: Source, payload: &[u8]) {
-        match from {
-            Source::Published { origin, topic } => self.on_published(now, origin, &topic, payload),
-            Source::Sent { claimed } => self.on_sent(now, claimed, payload),
-            _ => self.counters.undecodable += 1,
-        }
-    }
-
-    /// The topic of an entity's publish is its id (docs/adr/0013). A topic that is
-    /// not UTF-8 is dropped and counted, and so is an id no open subscription covers.
-    fn on_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
+    /// Takes a publish the mesh delivered, whose origin it verified. The topic of an
+    /// entity's publish is its id (docs/adr/0013). A topic that is not UTF-8 is
+    /// dropped and counted, and so is an id no open subscription covers.
+    pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
         if origin == self.me {
             return;
         }
@@ -670,23 +674,146 @@ impl Engine {
         self.event(Event::EntityChanged(record));
     }
 
-    fn on_sent(&mut self, now: Time, src: NodeId, payload: &[u8]) {
-        match Message::decode(payload) {
-            Ok(Message::Create(create)) => self.on_create(now, src, create),
-            Ok(Message::Query(query)) => self.on_query(now, src, query),
-            Ok(Message::Status(status)) => self.on_status(now, src, status),
-            Ok(Message::Entity(_)) | Err(_) => self.counters.undecodable += 1,
+    /// Takes one copy of a request to this node and returns the response, which the
+    /// driver sends once it has taken every output this call queued, so that a
+    /// channel opened here is open when the response leaves. `claimed` is the sender
+    /// the frame names, `remaining` the time the request had left when this copy
+    /// was sent. A Create or a Cancel is answered with the task's Status or
+    /// unknown, a DONE Status with a receipt or unknown (docs/adr/0021, O1 to O6
+    /// and A3). Anything else is answered with an empty payload and counted.
+    pub fn handle_request(
+        &mut self,
+        now: Time,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+        remaining: Duration,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        self.fail_overdue(now);
+        let response = match Message::decode(payload) {
+            Ok(Message::Create(create)) => self.on_create(now, claimed, channel, remaining, create),
+            Ok(Message::Cancel(cancel)) => self.on_cancel(now, claimed, channel, cancel),
+            Ok(Message::Status(status)) => self.on_done_request(now, claimed, channel, status),
+            Ok(Message::Entity(_) | Message::Unknown(_) | Message::Receipt(_)) | Err(_) => {
+                self.counters.undecodable += 1;
+                return Vec::new();
+            }
+        };
+        response.encode().unwrap_or_default()
+    }
+
+    /// Takes a notification to this node: a Status of a task it authored, applied by
+    /// the rules of docs/adr/0021, A2. Anything else is counted.
+    pub fn handle_notification(
+        &mut self,
+        now: Time,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+        payload: &[u8],
+    ) {
+        let Ok(Message::Status(status)) = Message::decode(payload) else {
+            self.counters.undecodable += 1;
+            return;
+        };
+        if self.sent_by_owner(&status.task, claimed, channel) {
+            self.apply_status(now, status);
+        } else {
+            self.counters.statuses_dropped += 1;
+        }
+    }
+
+    /// Takes the result of the request `tag`: its response, or `None` when the mesh
+    /// dropped the response as older than something already handed over on the
+    /// channel. Either way the request has ended.
+    pub fn handle_answered(&mut self, now: Time, tag: RequestTag, payload: Option<&[u8]>) {
+        if !self.requests.remove(&tag) {
+            self.counters.answers_dropped += 1;
+            return;
+        }
+        let Some(payload) = payload else {
+            return;
+        };
+        let answer = Message::decode(payload)
+            .ok()
+            .filter(|m| m.task() == Some(tag.task));
+        match (tag.purpose, answer) {
+            (Purpose::Done, Some(Message::Receipt(_) | Message::Unknown(_))) => {}
+            (Purpose::Create | Purpose::Cancel, Some(Message::Status(status))) => {
+                self.apply_status(now, status);
+            }
+            (Purpose::Create | Purpose::Cancel, Some(Message::Unknown(_))) => {
+                self.make_lost(now, tag.task);
+            }
+            _ => {
+                self.counters.answers_dropped += 1;
+                self.request_timed_out(now, tag);
+            }
+        }
+    }
+
+    /// Takes the end of the request `tag` without an answer: it reached its
+    /// deadline, or the mesh refused it at once.
+    pub fn handle_timed_out(&mut self, now: Time, tag: RequestTag) {
+        if self.requests.remove(&tag) {
+            self.request_timed_out(now, tag);
+        }
+    }
+
+    /// The mesh has a route to `node` again, or for the first time. The driver
+    /// reports every reachable node at start.
+    pub fn handle_reachable(&mut self, _now: Time, node: NodeId) {
+        self.reachable.insert(node);
+        for a in self.authored.values_mut().filter(|a| a.view.owner == node) {
+            a.grace_until = None;
+        }
+    }
+
+    /// The mesh has no route to `node`. A task it owns is reported lost if the node
+    /// stays unreachable for [`TASK_LOST_GRACE_MS`].
+    pub fn handle_unreachable(&mut self, now: Time, node: NodeId) {
+        self.reachable.remove(&node);
+        for a in self
+            .authored
+            .values_mut()
+            .filter(|a| a.view.owner == node && a.may_become_lost() && a.grace_until.is_none())
+        {
+            a.grace_until = Some(now.plus_millis(TASK_LOST_GRACE_MS));
+        }
+    }
+
+    /// `node` started again: the tasks it owns are reported lost.
+    pub fn handle_restarted(&mut self, now: Time, node: NodeId) {
+        let ids: Vec<TaskId> = self
+            .authored
+            .values()
+            .filter(|a| a.view.owner == node)
+            .map(|a| a.view.id)
+            .collect();
+        for id in ids {
+            self.make_lost(now, id);
+        }
+    }
+
+    /// The peer of `channel` started again: the task of the channel is reported lost
+    /// if `peer` owns it.
+    pub fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
+        let id = TaskId::from_bytes(*channel.as_bytes());
+        if self.authored.get(&id).is_some_and(|a| a.view.owner == peer) {
+            self.make_lost(now, id);
         }
     }
 
     /// Creates a task for `new.assignee`, checked against this node's record of it,
-    /// which needs a subscription that covers the assignee unless this node publishes it.
+    /// which needs a subscription that covers the assignee unless this node publishes
+    /// it. A task for another node is stored PENDING, its channel opened and its
+    /// Create requested once with the lifetime as deadline, whether or not the owner
+    /// can be reached now (docs/adr/0021, A1).
     ///
     /// # Errors
     ///
     /// [`CreateError::UnknownAssignee`], [`CreateError::KindNotAccepted`] or
     /// [`CreateError::TooLarge`]; nothing is stored then.
-    pub fn create_task(&mut self, now: Time, new: NewTask) -> Result<Creation, CreateError> {
+    pub fn create_task(&mut self, now: Time, new: NewTask) -> Result<TaskView, CreateError> {
         let record = self
             .entity(now, &new.assignee)
             .ok_or(CreateError::UnknownAssignee)?;
@@ -701,15 +828,14 @@ impl Engine {
             owner,
             assignee: new.assignee,
             kind: new.kind,
-            remaining_ms: millis(new.lifetime),
-            cancel: false,
             spec: new.spec,
         };
         let payload = Message::Create(create.clone())
             .encode()
             .map_err(|_| CreateError::TooLarge)?;
+        let lifetime_ms = millis(new.lifetime);
         if owner == self.me {
-            return Ok(Creation::Local(self.accept(now, create, true)));
+            return Ok(self.store_owned(now, create, lifetime_ms, false));
         }
         let view = TaskView {
             id,
@@ -723,34 +849,41 @@ impl Engine {
             cancel_requested: false,
             lost: false,
         };
-        Ok(Creation::Remote(PendingCreate {
-            view,
-            deadline: now.plus_millis(millis(new.lifetime)),
-            payload,
-        }))
-    }
-
-    /// Stores a task whose Create the mesh took, and starts repeating it.
-    pub fn commit(&mut self, now: Time, pending: PendingCreate) -> TaskView {
-        let view = pending.view;
+        let grace_until =
+            (!self.reachable.contains(&owner)).then(|| now.plus_millis(TASK_LOST_GRACE_MS));
         self.authored.insert(
-            view.id,
+            id,
             Authored {
                 view: view.clone(),
-                deadline: pending.deadline,
-                status_seen: false,
-                next_send: now.plus_millis(TASK_RESEND_INTERVAL_MS),
-                last_heard: now,
-                lost_at: None,
+                deadline: now.plus_millis(lifetime_ms),
+                status_applied: false,
                 done_at: None,
+                lost_at: None,
+                grace_until,
+            },
+        );
+        let channel = id.channel();
+        self.outputs.push_back(Output::OpenChannel {
+            peer: owner,
+            channel,
+        });
+        self.request(
+            owner,
+            payload,
+            Duration::from_millis(lifetime_ms),
+            RequestTag {
+                task: id,
+                purpose: Purpose::Create,
             },
         );
         self.event(Event::TaskChanged(view.clone()));
-        view
+        Ok(view)
     }
 
     /// The agent moves a task this node owns forward, or changes its detail while
-    /// RUNNING.
+    /// RUNNING. A change while RUNNING notifies the author once; a move to DONE
+    /// requests that the author take it. An update that changes nothing sends
+    /// nothing (docs/adr/0021, O7).
     ///
     /// # Errors
     ///
@@ -779,15 +912,16 @@ impl Engine {
         if !allowed {
             return Err(UpdateError::InvalidTransition { from, to: state });
         }
+        if from == TaskState::Running && state == TaskState::Running && owned.view.detail == detail
+        {
+            return Ok(owned.view.clone());
+        }
         let mut next = owned.clone();
         next.view.state = state;
         next.view.detail = detail;
-        let payload = Message::Status(TaskStatus {
-            task: id,
-            report: Some(next.report()),
-        })
-        .encode()
-        .map_err(|_| UpdateError::TooLarge)?;
+        let payload = Message::Status(next.status())
+            .encode()
+            .map_err(|_| UpdateError::TooLarge)?;
         if state.is_done() {
             next.done_at = Some(now);
         }
@@ -795,24 +929,31 @@ impl Engine {
         let author = view.author;
         self.owned.insert(id, next);
         if author != self.me {
-            self.outputs.push_back(Output::Send {
-                dst: author,
-                payload,
-            });
+            if state.is_done() {
+                self.request_done_with(id, author, payload);
+            } else {
+                self.outputs.push_back(Output::Notify {
+                    dst: author,
+                    channel: id.channel(),
+                    payload,
+                });
+            }
         }
         self.event(Event::TaskChanged(view.clone()));
         Ok(view)
     }
 
-    /// The author asks the owner to stop task `id`. From now on every Create and
-    /// Query for it carries the request, and one is sent at once. For a task this
-    /// node both authored and owns the request applies here directly. The outcome
-    /// tells whether the owner cancelled it (docs/adr/0014, Cancel).
+    /// The author asks the owner to stop task `id`, with one Cancel request; asking
+    /// again sends nothing. The request waits at least
+    /// [`TASK_CANCEL_DEADLINE_MS`], and as long as the Create can still arrive. A
+    /// task reported lost may be cancelled. For a task this node both authored and
+    /// owns the request applies here directly. The outcome tells whether the owner
+    /// cancelled it (docs/adr/0014, Cancel; docs/adr/0021, A4).
     ///
     /// # Errors
     ///
     /// [`CancelError::UnknownTask`] if this node did not author it, and
-    /// [`CancelError::Ended`] if it is DONE or reported lost; nothing is sent then.
+    /// [`CancelError::Ended`] if it is DONE; nothing is sent then.
     pub fn cancel_task(&mut self, now: Time, id: TaskId) -> Result<TaskView, CancelError> {
         self.fail_overdue(now);
         if let Some(owned) = self.owned.get(&id)
@@ -824,46 +965,79 @@ impl Engine {
             self.owner_cancel(now, id);
             return self.task(&id).ok_or(CancelError::UnknownTask);
         }
-        let a = self.authored.get_mut(&id).ok_or(CancelError::UnknownTask)?;
-        if !a.asking() {
+        let create_waits = self.requests.contains(&RequestTag {
+            task: id,
+            purpose: Purpose::Create,
+        });
+        let a = self.authored.get(&id).ok_or(CancelError::UnknownTask)?;
+        if a.done_at.is_some() {
             return Err(CancelError::Ended);
         }
-        let changed = !a.view.cancel_requested;
-        a.view.cancel_requested = true;
-        a.next_send = now.plus_millis(TASK_RESEND_INTERVAL_MS);
-        let send = a.ask(now);
-        let view = a.view.clone();
-        self.outputs.extend(send);
-        if changed {
-            self.event(Event::TaskChanged(view.clone()));
+        if a.view.cancel_requested {
+            return Ok(a.view.clone());
         }
+        let remaining_ms = now.millis_until(a.deadline);
+        let cancel = Cancel {
+            task: id,
+            author: a.view.author,
+            owner: a.view.owner,
+            assignee: a.view.assignee.clone(),
+            kind: a.view.kind,
+            remaining_ms,
+            before_status: !a.status_applied,
+        };
+        let owner = a.view.owner;
+        let deadline_ms = TASK_CANCEL_DEADLINE_MS.max(if create_waits { remaining_ms } else { 0 });
+        let payload = Message::Cancel(cancel).encode().unwrap_or_default();
+        let Some(a) = self.authored.get_mut(&id) else {
+            return Err(CancelError::UnknownTask);
+        };
+        a.view.cancel_requested = true;
+        let view = a.view.clone();
+        self.request(
+            owner,
+            payload,
+            Duration::from_millis(deadline_ms),
+            RequestTag {
+                task: id,
+                purpose: Purpose::Cancel,
+            },
+        );
+        self.event(Event::TaskChanged(view.clone()));
         Ok(view)
     }
 
-    /// When [`Engine::handle_timeout`] next has work, if ever.
+    /// When [`Engine::handle_timeout`] next has work, if ever. It may be at or before
+    /// the time of the last input, when a request that held a task back has ended.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         let entities = self.entities.values().map(|r| r.expires_at);
         let owned = self.owned.values().filter_map(|o| {
             if o.view.state == TaskState::Pending {
                 Some(o.deadline)
+            } else if self.has_request(o.view.id, Purpose::Done) {
+                None
             } else {
                 o.forget_at()
             }
         });
         let authored = self.authored.values().filter_map(|a| {
-            if a.asking() {
-                Some(a.next_send.min(a.give_up_at()))
+            let forget = if self.has_request(a.view.id, Purpose::Create)
+                || self.has_request(a.view.id, Purpose::Cancel)
+            {
+                None
             } else {
                 a.forget_at()
-            }
+            };
+            [a.grace_until, forget].into_iter().flatten().min()
         });
         entities.chain(owned).chain(authored).min()
     }
 
     /// Does everything due at `now`: expires records, fails PENDING tasks at their
-    /// deadline, repeats Creates and Queries, gives up on silent owners and forgets
-    /// ended tasks.
+    /// deadline, reports tasks lost whose owner stayed unreachable for the grace
+    /// period and forgets ended tasks, closing their channels. The only message it
+    /// can send is the DONE request of a task it failed at its deadline.
     pub fn handle_timeout(&mut self, now: Time) {
         let expired: Vec<EntityId> = self
             .entities
@@ -881,28 +1055,54 @@ impl Engine {
         }
 
         self.fail_overdue(now);
-        self.owned
-            .retain(|_, o| o.forget_at().is_none_or(|t| t > now));
 
-        self.authored
-            .retain(|_, a| a.forget_at().is_none_or(|t| t > now));
-        let mut lost = Vec::new();
-        let mut sends = Vec::new();
-        for a in self.authored.values_mut().filter(|a| a.asking()) {
-            if a.give_up_at() <= now {
-                a.lost_at = Some(now);
-                a.view.lost = true;
-                lost.push(a.view.clone());
-            } else if a.next_send <= now {
-                a.next_send = now.plus_millis(TASK_RESEND_INTERVAL_MS);
-                if let Some(send) = a.ask(now) {
-                    sends.push(send);
-                }
+        let forgotten: Vec<TaskId> = self
+            .owned
+            .values()
+            .filter(|o| {
+                o.forget_at().is_some_and(|t| t <= now)
+                    && !self.has_request(o.view.id, Purpose::Done)
+            })
+            .map(|o| o.view.id)
+            .collect();
+        for id in forgotten {
+            if let Some(o) = self.owned.remove(&id)
+                && o.view.author != self.me
+            {
+                self.outputs.push_back(Output::CloseChannel {
+                    peer: o.view.author,
+                    channel: id.channel(),
+                });
             }
         }
-        self.outputs.extend(sends);
-        for view in lost {
-            self.event(Event::TaskLost(view));
+
+        let silent: Vec<TaskId> = self
+            .authored
+            .values()
+            .filter(|a| a.may_become_lost() && a.grace_until.is_some_and(|t| t <= now))
+            .map(|a| a.view.id)
+            .collect();
+        for id in silent {
+            self.make_lost(now, id);
+        }
+
+        let forgotten: Vec<TaskId> = self
+            .authored
+            .values()
+            .filter(|a| {
+                a.forget_at().is_some_and(|t| t <= now)
+                    && !self.has_request(a.view.id, Purpose::Create)
+                    && !self.has_request(a.view.id, Purpose::Cancel)
+            })
+            .map(|a| a.view.id)
+            .collect();
+        for id in forgotten {
+            if let Some(a) = self.authored.remove(&id) {
+                self.outputs.push_back(Output::CloseChannel {
+                    peer: a.view.owner,
+                    channel: id.channel(),
+                });
+            }
         }
     }
 
@@ -910,13 +1110,62 @@ impl Engine {
         self.outputs.push_back(Output::Event(event));
     }
 
-    fn reply(&mut self, dst: NodeId, task: TaskId, report: Option<Report>) {
-        if dst == self.me {
+    fn has_request(&self, task: TaskId, purpose: Purpose) -> bool {
+        self.requests.contains(&RequestTag { task, purpose })
+    }
+
+    fn request(&mut self, dst: NodeId, payload: Vec<u8>, deadline: Duration, tag: RequestTag) {
+        self.requests.insert(tag);
+        self.outputs.push_back(Output::Request {
+            dst,
+            channel: tag.task.channel(),
+            payload,
+            deadline,
+            tag,
+        });
+    }
+
+    fn request_done_with(&mut self, id: TaskId, author: NodeId, payload: Vec<u8>) {
+        self.request(
+            author,
+            payload,
+            Duration::from_millis(TASK_DONE_DEADLINE_MS),
+            RequestTag {
+                task: id,
+                purpose: Purpose::Done,
+            },
+        );
+    }
+
+    fn request_done(&mut self, id: TaskId) {
+        let Some(owned) = self.owned.get(&id) else {
+            return;
+        };
+        let author = owned.view.author;
+        if author == self.me {
             return;
         }
-        if let Ok(payload) = Message::Status(TaskStatus { task, report }).encode() {
-            self.outputs.push_back(Output::Send { dst, payload });
+        if let Ok(payload) = Message::Status(owned.status()).encode() {
+            self.request_done_with(id, author, payload);
         }
+    }
+
+    fn status_of(&self, id: TaskId) -> Message {
+        self.owned
+            .get(&id)
+            .map_or(Message::Unknown(id), |o| Message::Status(o.status()))
+    }
+
+    fn publishes(&self, now: Time, id: &EntityId) -> bool {
+        self.entity(now, id).is_some_and(|r| r.owner == self.me)
+    }
+
+    fn sent_by_owner(&self, id: &TaskId, claimed: NodeId, channel: Option<ChannelId>) -> bool {
+        channel == Some(id.channel())
+            && self
+                .authored
+                .get(id)
+                .is_some_and(|a| a.view.owner == claimed)
     }
 
     fn fail_overdue(&mut self, now: Time) {
@@ -927,57 +1176,127 @@ impl Engine {
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {
-            self.owner_fail(now, id, Cause::Expired);
-        }
-    }
-
-    fn on_create(&mut self, now: Time, src: NodeId, create: Create) {
-        if src != create.author || src == self.me || create.owner != self.me {
-            self.counters.creates_dropped += 1;
-            return;
-        }
-        self.fail_overdue(now);
-        if let Some(held) = self.owned.get(&create.task) {
-            if held.view.author == src {
-                if create.cancel {
-                    self.owner_cancel(now, create.task);
-                }
-                let report = self.owned.get(&create.task).map(Owned::report);
-                self.reply(src, create.task, report);
-            } else {
-                self.counters.creates_dropped += 1;
+            if let Some(owned) = self.owned.get_mut(&id) {
+                owned.view.state = TaskState::Done(Outcome::Failed(Cause::Expired));
+                owned.done_at = Some(now);
+                let view = owned.view.clone();
+                self.request_done(id);
+                self.event(Event::TaskChanged(view));
             }
-            return;
         }
-        let ours = self
-            .entity(now, &create.assignee)
-            .is_some_and(|r| r.owner == self.me);
-        if !ours {
-            self.counters.creates_dropped += 1;
-            return;
-        }
-        let task = create.task;
-        self.accept(now, create, false);
-        let report = self.owned.get(&task).map(Owned::report);
-        self.reply(src, task, report);
     }
 
-    fn accept(&mut self, now: Time, create: Create, local: bool) -> TaskView {
+    fn on_create(
+        &mut self,
+        now: Time,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+        remaining: Duration,
+        create: Create,
+    ) -> Message {
+        let task = create.task;
+        let valid = claimed == create.author
+            && claimed != self.me
+            && create.owner == self.me
+            && channel == Some(task.channel());
+        if !valid {
+            self.counters.creates_dropped += 1;
+            return Message::Unknown(task);
+        }
+        if let Some(held) = self.owned.get(&task) {
+            if held.view.author == claimed {
+                return Message::Status(held.status());
+            }
+            self.counters.creates_dropped += 1;
+            return Message::Unknown(task);
+        }
+        if !self.publishes(now, &create.assignee) {
+            self.counters.creates_dropped += 1;
+            return Message::Unknown(task);
+        }
+        self.store_owned(now, create, millis(remaining), false);
+        self.status_of(task)
+    }
+
+    fn on_cancel(
+        &mut self,
+        now: Time,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+        cancel: Cancel,
+    ) -> Message {
+        let task = cancel.task;
+        let valid =
+            claimed == cancel.author && claimed != self.me && channel == Some(task.channel());
+        if !valid {
+            self.counters.cancels_dropped += 1;
+            return Message::Unknown(task);
+        }
+        if let Some(held) = self.owned.get(&task) {
+            if held.view.author != claimed {
+                self.counters.cancels_dropped += 1;
+                return Message::Unknown(task);
+            }
+            self.owner_cancel(now, task);
+            return self.status_of(task);
+        }
+        if !cancel.before_status {
+            return Message::Unknown(task);
+        }
+        if cancel.owner != self.me || !self.publishes(now, &cancel.assignee) {
+            self.counters.cancels_dropped += 1;
+            return Message::Unknown(task);
+        }
+        let create = Create {
+            task,
+            author: cancel.author,
+            owner: cancel.owner,
+            assignee: cancel.assignee,
+            kind: cancel.kind,
+            spec: Vec::new(),
+        };
+        self.store_owned(now, create, cancel.remaining_ms, true);
+        self.status_of(task)
+    }
+
+    fn on_done_request(
+        &mut self,
+        now: Time,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+        status: TaskStatus,
+    ) -> Message {
+        let task = status.task;
+        if !self.sent_by_owner(&task, claimed, channel) {
+            self.counters.statuses_dropped += 1;
+            return Message::Unknown(task);
+        }
+        self.apply_status(now, status);
+        Message::Receipt(task)
+    }
+
+    fn store_owned(
+        &mut self,
+        now: Time,
+        create: Create,
+        remaining_ms: u64,
+        cancelled: bool,
+    ) -> TaskView {
         let accepts = self
             .entity(now, &create.assignee)
             .is_some_and(|r| r.entity.accepts.contains(&create.kind));
         let state = if !accepts {
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted))
-        } else if create.remaining_ms == 0 {
+        } else if remaining_ms == 0 {
             TaskState::Done(Outcome::Failed(Cause::Expired))
-        } else if create.cancel {
+        } else if cancelled {
             TaskState::Done(Outcome::Cancelled)
         } else {
             TaskState::Pending
         };
         let view = TaskView {
             id: create.task,
-            author: if local { self.me } else { create.author },
+            author: create.author,
             owner: self.me,
             assignee: create.assignee,
             kind: create.kind,
@@ -991,42 +1310,24 @@ impl Engine {
             view.id,
             Owned {
                 view: view.clone(),
-                deadline: now.plus_millis(create.remaining_ms),
+                deadline: now.plus_millis(remaining_ms),
                 done_at: state.is_done().then_some(now),
             },
         );
+        if view.author != self.me {
+            self.outputs.push_back(Output::OpenChannel {
+                peer: view.author,
+                channel: view.id.channel(),
+            });
+        }
         self.event(Event::TaskChanged(view.clone()));
         if state == TaskState::Pending {
             self.event(Event::TaskOffered(view.clone()));
         }
-        view
-    }
-
-    fn owner_fail(&mut self, now: Time, id: TaskId, cause: Cause) {
-        let Some(owned) = self.owned.get_mut(&id) else {
-            return;
-        };
-        owned.view.state = TaskState::Done(Outcome::Failed(cause));
-        owned.done_at = Some(now);
-        let view = owned.view.clone();
-        let report = owned.report();
-        self.reply(view.author, id, Some(report));
-        self.event(Event::TaskChanged(view));
-    }
-
-    fn on_query(&mut self, now: Time, src: NodeId, query: Query) {
-        let task = query.task;
-        match self.owned.get(&task) {
-            Some(held) if held.view.author == src => {
-                if query.cancel {
-                    self.owner_cancel(now, task);
-                }
-                let report = self.owned.get(&task).map(Owned::report);
-                self.reply(src, task, report);
-            }
-            Some(_) => self.counters.queries_dropped += 1,
-            None => self.reply(src, task, None),
+        if state.is_done() {
+            self.request_done(view.id);
         }
+        view
     }
 
     /// Applies an author's cancel request to a task this node owns, by its state:
@@ -1042,6 +1343,7 @@ impl Engine {
                 owned.view.state = TaskState::Done(Outcome::Cancelled);
                 owned.done_at = Some(now);
                 let view = owned.view.clone();
+                self.request_done(id);
                 self.event(Event::TaskChanged(view));
             }
             TaskState::Running if !owned.view.cancel_requested => {
@@ -1054,48 +1356,61 @@ impl Engine {
         }
     }
 
-    fn on_status(&mut self, now: Time, src: NodeId, status: TaskStatus) {
-        let Some(held) = self.authored.get_mut(&status.task) else {
+    fn request_timed_out(&mut self, now: Time, tag: RequestTag) {
+        if tag.purpose == Purpose::Create
+            && self
+                .authored
+                .get(&tag.task)
+                .is_some_and(|a| !a.status_applied)
+        {
+            self.make_lost(now, tag.task);
+        }
+    }
+
+    fn make_lost(&mut self, now: Time, id: TaskId) {
+        let Some(a) = self.authored.get_mut(&id) else {
+            return;
+        };
+        if !a.may_become_lost() {
+            return;
+        }
+        a.lost_at = Some(now);
+        a.grace_until = None;
+        a.view.lost = true;
+        let view = a.view.clone();
+        self.event(Event::TaskLost(view));
+    }
+
+    fn apply_status(&mut self, now: Time, status: TaskStatus) {
+        let Some(a) = self.authored.get_mut(&status.task) else {
             self.counters.statuses_dropped += 1;
             return;
         };
-        if src != held.view.owner || held.done_at.is_some() {
+        let consistent = status.author == a.view.author
+            && status.owner == a.view.owner
+            && status.assignee == a.view.assignee
+            && status.kind == a.view.kind;
+        if a.done_at.is_some() || !consistent || status.state.rank() < a.view.state.rank() {
             self.counters.statuses_dropped += 1;
             return;
         }
-        let Some(report) = status.report else {
-            if !held.status_seen || held.lost_at.is_some() {
-                self.counters.statuses_dropped += 1;
-                return;
-            }
-            held.lost_at = Some(now);
-            held.view.lost = true;
-            let view = held.view.clone();
-            self.event(Event::TaskLost(view));
-            return;
-        };
-        let consistent = report.author == held.view.author
-            && report.owner == held.view.owner
-            && report.assignee == held.view.assignee
-            && report.kind == held.view.kind;
-        if !consistent || report.state.rank() < held.view.state.rank() {
-            self.counters.statuses_dropped += 1;
-            return;
+        let was_lost = a.lost_at.is_some();
+        let changed = was_lost || a.view.state != status.state || a.view.detail != status.detail;
+        a.status_applied = true;
+        a.view.state = status.state;
+        a.view.detail = status.detail;
+        if was_lost {
+            a.lost_at = None;
+            a.view.lost = false;
+            a.grace_until = (!self.reachable.contains(&a.view.owner))
+                .then(|| now.plus_millis(TASK_LOST_GRACE_MS));
         }
-        let changed = held.view.state != report.state
-            || held.view.detail != report.detail
-            || held.lost_at.is_some();
-        held.status_seen = true;
-        held.last_heard = now;
-        held.lost_at = None;
-        held.view.lost = false;
-        held.view.state = report.state;
-        held.view.detail = report.detail;
-        if report.state.is_done() {
-            held.done_at = Some(now);
+        if status.state.is_done() {
+            a.done_at = Some(now);
+            a.grace_until = None;
         }
         if changed {
-            let view = held.view.clone();
+            let view = a.view.clone();
             self.event(Event::TaskChanged(view));
         }
     }

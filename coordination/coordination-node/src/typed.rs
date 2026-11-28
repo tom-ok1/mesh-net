@@ -582,8 +582,9 @@ pub enum Step<F, R> {
     /// It ended, with the agent's result if it wrote one. A DONE the engine wrote
     /// (expired, kind not accepted, cancelled before it ran) has none.
     Done(Outcome, Option<R>),
-    /// The author stopped hearing from the owner (docs/adr/0011, Lost). A later
-    /// answer can still move it on.
+    /// The author has reason to think the owner does not hold it: the owner stayed
+    /// unreachable, restarted, or answered that it does not hold the task
+    /// (docs/adr/0019, T7). A later step can follow.
     Lost,
 }
 

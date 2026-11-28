@@ -2,9 +2,14 @@
 //! only by the node that publishes them, and tasks, commands that only the owner's
 //! node moves forward.
 //!
-//! Sans-IO like messaging-proto: the [`Engine`] takes deliveries, local requests, the
-//! local monotonic time and a seed as inputs, and returns publishes, sends,
-//! subscriptions and events as [`Output`]s. An entity is published on the topic
+//! Sans-IO like messaging-proto: the [`Engine`] takes deliveries, the results of its
+//! requests, notices about other nodes, local requests, the local monotonic time
+//! and a seed as inputs, and returns publishes, requests, notifications, channels,
+//! subscriptions and events as [`Output`]s. A task is a channel between its author
+//! and its owner: the author requests its Create and its Cancel once, the owner
+//! notifies each change while RUNNING and requests that the author take its DONE,
+//! and the messaging layer does the retrying (docs/adr/0019, docs/adr/0021). An
+//! entity is published on the topic
 //! that is its id, and a node reads the entities its subscriptions cover
 //! (docs/adr/0013). Bodies, specs and details are the application's bytes;
 //! coordination reads the envelope and never decodes them. Applications that embed
@@ -17,7 +22,7 @@
 //!
 //! use messaging_types::NodeId;
 //! use coordination_proto::{
-//!     Creation, Engine, EntityId, EntityKind, NewEntity, NewTask, TaskKind, TaskState, Time,
+//!     Engine, EntityId, EntityKind, NewEntity, NewTask, Output, TaskKind, TaskState, Time,
 //! };
 //!
 //! let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1, [9; 32]);
@@ -29,14 +34,17 @@
 //!     live: true,
 //!     body: Vec::new(),
 //! })?;
-//! let Creation::Local(task) = engine.create_task(Time::ZERO, NewTask {
+//! let task = engine.create_task(Time::ZERO, NewTask {
 //!     assignee: EntityId::new("pump")?,
 //!     kind: TaskKind::from_raw(2),
 //!     lifetime: Duration::from_millis(1_000),
 //!     spec: b"start".to_vec(),
-//! })? else { unreachable!() };
+//! })?;
 //! let task = engine.update_task(Time::ZERO, task.id, TaskState::Running, Vec::new())?;
 //! assert_eq!(task.state, TaskState::Running);
+//! let sent = std::iter::from_fn(|| engine.poll_output())
+//!     .any(|o| matches!(o, Output::Request { .. } | Output::Notify { .. }));
+//! assert!(!sent, "a task this node owns itself sends nothing");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -47,9 +55,9 @@ mod types;
 pub mod wire;
 
 pub use engine::{
-    CancelError, Counters, CreateError, Creation, Engine, EntityRecord, Event, NewEntity, NewTask,
-    Output, PendingCreate, PublishError, SubscribeError, TASK_RESEND_INTERVAL_MS,
-    TASK_RETENTION_MS, TaskView, UpdateError,
+    CancelError, Counters, CreateError, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
+    PublishError, Purpose, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,
+    TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskView, UpdateError,
 };
 pub use messaging_types::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};

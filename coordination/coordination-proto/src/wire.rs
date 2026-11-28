@@ -1,9 +1,10 @@
-//! The binary format of the four messages (docs/adr/0011, Wire format, as changed
-//! by docs/adr/0014): a format version byte, a message kind byte, then fields in a
-//! fixed order with explicit lengths, all integers big-endian. Kinds are 64 bits,
-//! and a Create and a Query carry one byte of flags whose bit 0 asks the owner to
-//! cancel the task. An entity carries no id: it is published on the
-//! topic that is its id, and a receiver takes the id from there (docs/adr/0013).
+//! The binary format of coordination's messages, version 3 (docs/adr/0021, The
+//! coordination wire format): a format version byte, a message kind byte, then
+//! fields in a fixed order with explicit lengths, all integers big-endian. Kinds
+//! are 64 bits. An entity carries no id: it is published on the topic that is its
+//! id, and a receiver takes the id from there (docs/adr/0013). A task's messages
+//! travel as requests, responses and notifications on the task's channel. A Create
+//! carries no lifetime: the owner takes it from the time the request has left.
 
 use std::fmt;
 
@@ -12,17 +13,19 @@ use messaging_types::{MAX_PAYLOAD_LEN, NodeId};
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 
 /// The format version every message starts with.
-pub const FORMAT_VERSION: u8 = 2;
+pub const FORMAT_VERSION: u8 = 3;
 
 /// The most task kinds one entity may accept.
 pub const MAX_ACCEPTS: usize = 255;
 
 const KIND_ENTITY: u8 = 1;
 const KIND_CREATE: u8 = 2;
-const KIND_QUERY: u8 = 3;
 const KIND_STATUS: u8 = 4;
+const KIND_CANCEL: u8 = 5;
+const KIND_UNKNOWN: u8 = 6;
+const KIND_RECEIPT: u8 = 7;
 
-const FLAG_CANCEL: u8 = 0b1;
+const FLAG_BEFORE_STATUS: u8 = 0b1;
 
 /// An entity as published: the envelope coordination reads and the body it carries.
 /// Its id is the topic it is published on, not a field.
@@ -42,7 +45,8 @@ pub struct Entity {
     pub body: Vec<u8>,
 }
 
-/// A task as its author sends it to the owner.
+/// A task as its author asks the owner to take it: a request whose deadline is the
+/// task's lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Create {
     /// The task.
@@ -55,35 +59,16 @@ pub struct Create {
     pub assignee: EntityId,
     /// What it asks for.
     pub kind: TaskKind,
-    /// Lifetime left when this copy was sent, in milliseconds.
-    pub remaining_ms: u64,
-    /// The author asked the owner to cancel the task.
-    pub cancel: bool,
     /// The parameters, fixed at creation.
     pub spec: Vec<u8>,
 }
 
-/// An author's question about a task it created, once a Status has arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Query {
-    /// The task.
-    pub task: TaskId,
-    /// The author asked the owner to cancel the task.
-    pub cancel: bool,
-}
-
-/// The owner's answer about a task.
+/// A task as its owner holds it: a notification while RUNNING, the response to a
+/// Create or a Cancel, and a request when DONE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStatus {
     /// The task.
     pub task: TaskId,
-    /// The task as the owner holds it, or `None` for an id it does not hold.
-    pub report: Option<Report>,
-}
-
-/// A task's envelope and detail as the owner holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Report {
     /// The node that created it.
     pub author: NodeId,
     /// The node that holds it.
@@ -98,17 +83,43 @@ pub struct Report {
     pub detail: Vec<u8>,
 }
 
+/// The author's request to stop a task. It carries the task's envelope, so that one
+/// that reaches the owner before the Create can store the task (docs/adr/0021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancel {
+    /// The task.
+    pub task: TaskId,
+    /// The node that created it.
+    pub author: NodeId,
+    /// The node that owns the assignee, by the author's record.
+    pub owner: NodeId,
+    /// The entity it is for.
+    pub assignee: EntityId,
+    /// What it asks for.
+    pub kind: TaskKind,
+    /// The time the task had left to its deadline when the author asked, in
+    /// milliseconds.
+    pub remaining_ms: u64,
+    /// Flag bit 0: the author had applied no Status when it asked.
+    pub before_status: bool,
+}
+
 /// One coordination message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Published by the entity's owner on the topic that is the entity's id.
     Entity(Entity),
-    /// Sent by a task's author to its owner.
+    /// Requested by a task's author of its owner.
     Create(Create),
-    /// Sent by a task's author to its owner once a Status has arrived.
-    Query(Query),
     /// Sent by a task's owner to its author.
     Status(TaskStatus),
+    /// Requested by a task's author of its owner.
+    Cancel(Cancel),
+    /// The response about a task the responding node does not hold, or will not
+    /// take from the requester.
+    Unknown(TaskId),
+    /// The author's response to a DONE Status for a task it holds.
+    Receipt(TaskId),
 }
 
 /// Why a message could not be encoded.
@@ -171,11 +182,10 @@ impl Message {
     /// use coordination_proto::TaskId;
     /// use coordination_proto::wire::Message;
     ///
-    /// use coordination_proto::wire::Query;
-    ///
-    /// let query = Message::Query(Query { task: TaskId::from_bytes([7; 16]), cancel: true });
-    /// let bytes = query.encode()?;
-    /// assert_eq!(Message::decode(&bytes)?, query);
+    /// let receipt = Message::Receipt(TaskId::from_bytes([7; 16]));
+    /// let bytes = receipt.encode()?;
+    /// assert_eq!(bytes[..2], [3, 7]);
+    /// assert_eq!(Message::decode(&bytes)?, receipt);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn encode(&self) -> Result<Vec<u8>, TooLarge> {
@@ -195,35 +205,32 @@ impl Message {
             }
             Message::Create(c) => {
                 w.u8(KIND_CREATE);
-                w.0.extend_from_slice(c.task.as_bytes());
-                w.0.extend_from_slice(c.author.as_bytes());
-                w.0.extend_from_slice(c.owner.as_bytes());
-                w.entity_id(&c.assignee);
-                w.u64(c.kind.as_raw());
-                w.u64(c.remaining_ms);
-                w.u8(flags(c.cancel));
+                w.envelope(c.task, c.author, c.owner, &c.assignee, c.kind);
                 w.bytes(&c.spec)?;
-            }
-            Message::Query(q) => {
-                w.u8(KIND_QUERY);
-                w.0.extend_from_slice(q.task.as_bytes());
-                w.u8(flags(q.cancel));
             }
             Message::Status(s) => {
                 w.u8(KIND_STATUS);
-                w.0.extend_from_slice(s.task.as_bytes());
-                match &s.report {
-                    None => w.u8(0),
-                    Some(r) => {
-                        w.u8(1);
-                        w.0.extend_from_slice(r.author.as_bytes());
-                        w.0.extend_from_slice(r.owner.as_bytes());
-                        w.entity_id(&r.assignee);
-                        w.u64(r.kind.as_raw());
-                        w.u8(state_code(r.state));
-                        w.bytes(&r.detail)?;
-                    }
-                }
+                w.envelope(s.task, s.author, s.owner, &s.assignee, s.kind);
+                w.u8(state_code(s.state));
+                w.bytes(&s.detail)?;
+            }
+            Message::Cancel(c) => {
+                w.u8(KIND_CANCEL);
+                w.envelope(c.task, c.author, c.owner, &c.assignee, c.kind);
+                w.u64(c.remaining_ms);
+                w.u8(if c.before_status {
+                    FLAG_BEFORE_STATUS
+                } else {
+                    0
+                });
+            }
+            Message::Unknown(task) => {
+                w.u8(KIND_UNKNOWN);
+                w.0.extend_from_slice(task.as_bytes());
+            }
+            Message::Receipt(task) => {
+                w.u8(KIND_RECEIPT);
+                w.0.extend_from_slice(task.as_bytes());
             }
         }
         if w.0.len() > MAX_PAYLOAD_LEN {
@@ -232,8 +239,29 @@ impl Message {
         Ok(w.0)
     }
 
-    /// Decodes one message, rejecting oversize input, truncation, trailing bytes and
-    /// an unknown version or kind.
+    /// The task a task message is about; `None` for an entity.
+    ///
+    /// ```
+    /// use coordination_proto::TaskId;
+    /// use coordination_proto::wire::Message;
+    ///
+    /// let task = TaskId::from_bytes([2; 16]);
+    /// assert_eq!(Message::Unknown(task).task(), Some(task));
+    /// ```
+    #[must_use]
+    pub fn task(&self) -> Option<TaskId> {
+        match self {
+            Message::Entity(_) => None,
+            Message::Create(c) => Some(c.task),
+            Message::Status(s) => Some(s.task),
+            Message::Cancel(c) => Some(c.task),
+            Message::Unknown(task) | Message::Receipt(task) => Some(*task),
+        }
+    }
+
+    /// Decodes one message, rejecting oversize input, truncation, trailing bytes, an
+    /// unknown version or kind (the retired Query, kind 3, included) and Cancel
+    /// flags other than bit 0.
     ///
     /// # Errors
     ///
@@ -277,30 +305,28 @@ impl Message {
                 owner: NodeId::from_bytes(r.array()?),
                 assignee: r.entity_id()?,
                 kind: TaskKind::from_raw(r.u64()?),
-                remaining_ms: r.u64()?,
-                cancel: r.flags()?,
                 spec: r.bytes()?,
             }),
-            KIND_QUERY => Message::Query(Query {
+            KIND_STATUS => Message::Status(TaskStatus {
                 task: TaskId::from_bytes(r.array()?),
-                cancel: r.flags()?,
+                author: NodeId::from_bytes(r.array()?),
+                owner: NodeId::from_bytes(r.array()?),
+                assignee: r.entity_id()?,
+                kind: TaskKind::from_raw(r.u64()?),
+                state: state_from_code(r.u8()?)?,
+                detail: r.bytes()?,
             }),
-            KIND_STATUS => {
-                let task = TaskId::from_bytes(r.array()?);
-                let report = match r.u8()? {
-                    0 => None,
-                    1 => Some(Report {
-                        author: NodeId::from_bytes(r.array()?),
-                        owner: NodeId::from_bytes(r.array()?),
-                        assignee: r.entity_id()?,
-                        kind: TaskKind::from_raw(r.u64()?),
-                        state: state_from_code(r.u8()?)?,
-                        detail: r.bytes()?,
-                    }),
-                    _ => return Err(DecodeError::Invalid("status flag")),
-                };
-                Message::Status(TaskStatus { task, report })
-            }
+            KIND_CANCEL => Message::Cancel(Cancel {
+                task: TaskId::from_bytes(r.array()?),
+                author: NodeId::from_bytes(r.array()?),
+                owner: NodeId::from_bytes(r.array()?),
+                assignee: r.entity_id()?,
+                kind: TaskKind::from_raw(r.u64()?),
+                remaining_ms: r.u64()?,
+                before_status: r.flags()?,
+            }),
+            KIND_UNKNOWN => Message::Unknown(TaskId::from_bytes(r.array()?)),
+            KIND_RECEIPT => Message::Receipt(TaskId::from_bytes(r.array()?)),
             other => return Err(DecodeError::UnknownKind(other)),
         };
         if !r.0.is_empty() {
@@ -321,10 +347,6 @@ fn state_code(state: TaskState) -> u8 {
         TaskState::Done(Outcome::Cancelled) => 6,
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)) => 7,
     }
-}
-
-fn flags(cancel: bool) -> u8 {
-    if cancel { FLAG_CANCEL } else { 0 }
 }
 
 fn state_from_code(code: u8) -> Result<TaskState, DecodeError> {
@@ -354,6 +376,21 @@ impl Writer {
 
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn envelope(
+        &mut self,
+        task: TaskId,
+        author: NodeId,
+        owner: NodeId,
+        assignee: &EntityId,
+        kind: TaskKind,
+    ) {
+        self.0.extend_from_slice(task.as_bytes());
+        self.0.extend_from_slice(author.as_bytes());
+        self.0.extend_from_slice(owner.as_bytes());
+        self.entity_id(assignee);
+        self.u64(kind.as_raw());
     }
 
     fn entity_id(&mut self, id: &EntityId) {
@@ -392,7 +429,7 @@ impl<'a> Reader<'a> {
     fn flags(&mut self) -> Result<bool, DecodeError> {
         match self.u8()? {
             0 => Ok(false),
-            FLAG_CANCEL => Ok(true),
+            FLAG_BEFORE_STATUS => Ok(true),
             _ => Err(DecodeError::Invalid("flags")),
         }
     }

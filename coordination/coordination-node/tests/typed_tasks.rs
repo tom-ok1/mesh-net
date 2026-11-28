@@ -1,6 +1,7 @@
 //! docs/adr/0014: derived types only, an entity served with handlers, a task client,
 //! typed steps, cancel, and a dropped server. The relay test runs three nodes,
-//! A - B - C; the others run one node. Every node runs over messaging-link-memory under
+//! A - B - C; the out-of-range test two, A - C, with fast messaging timing (docs/adr/0019,
+//! T7); the others run one node. Every node runs over messaging-link-memory under
 //! paused tokio time (docs/adr/0015).
 
 use std::future::Future;
@@ -12,11 +13,11 @@ use std::time::Duration;
 
 use coordination_node::{
     CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityType, Error, Event,
-    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
-    TaskStep, TaskType, TypedTask, accepts,
+    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TASK_LOST_GRACE_MS,
+    TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts,
 };
 use messaging_link_memory::Air;
-use messaging_node::{LinkConfig, node_id, start_with_static};
+use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -422,4 +423,104 @@ async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running(
         Ok(())
     })
     .await
+}
+
+/// Messaging timing fast enough that a link out of range is noticed within a second.
+fn fast(config: &mut LinkConfig<usize>) {
+    config.protocol = Config {
+        hello_interval_ms: 100,
+        dead_interval_ms: 400,
+        lsa_refresh_ms: 2_000,
+        lsa_lifetime_ms: 6_000,
+        hop_decrement_ms: 100,
+        lsa_holddown_ms: 200,
+        default_ttl: 16,
+    };
+    config.runtime = RuntimeConfig {
+        redial_after_ms: 200,
+        redial_max_ms: 400,
+        ..RuntimeConfig::default()
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done() -> TestResult {
+    let air = Air::new();
+    let (sa, sc) = ([75; 32], [76; 32]);
+    let mut c_config = config(sc, &[sa]);
+    fast(&mut c_config);
+    let (c, c_addr) = start(&air, c_config)?;
+    let mut a_config = config(sa, &[sc]);
+    fast(&mut a_config);
+    a_config.dial = vec![c_addr];
+    let (a, a_addr) = start(&air, a_config)?;
+
+    let (ma, mc) = (a.handle.clone(), c.handle.clone());
+    let runners = async {
+        let (ra, rc) = tokio::join!(a.runner.run(), c.runner.run());
+        ra.and(rc)
+    };
+    let gate = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let long = Duration::from_mins(10);
+    let driver = async {
+        let id = EntityId::new("pump-c")?;
+        let (pump, tasks) = mc
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(Arc::clone(&gate), Arc::clone(&calls)))
+            .start()
+            .await?;
+        let work = async {
+            let fill = ma.task_client::<Pump, Fill>(&id).await?;
+            loop {
+                pump.publish(long, &Pump { on: true }).await?;
+                if tokio::time::timeout(PROBE, fill.ready()).await.is_ok() {
+                    break;
+                }
+            }
+            let mut task = fill
+                .create(
+                    long,
+                    &Fill {
+                        litres: 4,
+                        hold: false,
+                    },
+                )
+                .await?;
+            assert_eq!(
+                until(&mut task, reported_level).await?,
+                Step::Running(Some(Level { litres: 1 }))
+            );
+
+            air.set_range(a_addr, c_addr, false);
+            let grace = Duration::from_millis(TASK_LOST_GRACE_MS);
+            let lost = tokio::time::timeout(grace * 2, until(&mut task, |s| *s == Step::Lost))
+                .await
+                .map_err(|_| "the task never stepped to lost")??;
+            assert_eq!(lost, Step::Lost);
+            assert!(task.view.lost);
+
+            gate.notify_one();
+            air.set_range(a_addr, c_addr, true);
+            assert_eq!(
+                until(&mut task, done).await?,
+                Step::Done(Outcome::Ok, Some(Filled { litres: 4 }))
+            );
+            assert!(task.next().await.is_none(), "steps after DONE");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            () = tasks => Err("the server stopped".into()),
+            r = work => r,
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_mins(10), async {
+        tokio::select! {
+            r = runners => Err(format!("a node stopped: {r:?}").into()),
+            r = driver => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
 }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use messaging_types::Topic;
+use messaging_types::{ChannelId, Topic};
 
 /// A point on this node's monotonic clock, in milliseconds since an arbitrary origin.
 /// Never compared with another node's clock (docs/adr/0011, Time).
@@ -258,6 +258,20 @@ impl TaskId {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+
+    /// The channel of the task: a task is a channel, and its id is the channel's
+    /// (docs/adr/0019, A task is a channel).
+    ///
+    /// ```
+    /// use coordination_proto::TaskId;
+    ///
+    /// let task = TaskId::from_bytes([4; 16]);
+    /// assert_eq!(task.channel().as_bytes(), task.as_bytes());
+    /// ```
+    #[must_use]
+    pub const fn channel(&self) -> ChannelId {
+        ChannelId::from_bytes(self.0)
     }
 }
 

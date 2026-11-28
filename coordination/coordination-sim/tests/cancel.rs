@@ -1,17 +1,19 @@
-//! Cancel scenarios of docs/adr/0014, on a line, a ring and a 100-node mesh over 20
-//! seeds. Every reader subscribes to every entity, and every node reads its own
-//! clock, offset by up to four hours. A failure names the seed and the topology.
+//! Cancel scenarios of docs/adr/0014 and docs/adr/0021 (A4, O5, O6), on a line, a
+//! ring and a 100-node mesh over 20 seeds. Every reader subscribes to every entity,
+//! and every node reads its own clock, offset by up to four hours. A task's messages
+//! are faulted below the mesh nodes, so the mesh's own retries run. A failure names
+//! the seed and the topology.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_proto::wire::{Create, Message, Query};
+use coordination_proto::wire::Message;
 use coordination_proto::{
-    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, TaskId, TaskKind, TaskState,
+    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, TaskId, TaskKind, TaskState,
 };
-use coordination_sim::{Arrival, Config, CoordinationSim, Fault};
+use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, SentKind};
 
 type R<T = ()> = Result<T, String>;
 
@@ -215,8 +217,32 @@ fn eid(s: &str) -> R<EntityId> {
     EntityId::new(s).map_err(|e| e.to_string())
 }
 
-fn decoded(a: &Arrival) -> Option<Message> {
-    Message::decode(a.payload()?).ok()
+/// How many requests for `purpose` node `i`'s engine handed its mesh node for task `id`.
+fn requests_of(sim: &CoordinationSim, i: usize, id: TaskId, purpose: Purpose) -> usize {
+    sim.sent(i)
+        .iter()
+        .filter(|s| {
+            matches!(s.kind, SentKind::Request { tag, .. } if tag.task == id && tag.purpose == purpose)
+        })
+        .count()
+}
+
+/// How many responses node `i`'s engine gave for task `id` that decode as `wanted`.
+fn responses_of(
+    sim: &CoordinationSim,
+    i: usize,
+    id: TaskId,
+    wanted: fn(&Message) -> bool,
+) -> usize {
+    sim.sent(i)
+        .iter()
+        .filter(|s| {
+            s.kind == SentKind::Response
+                && s.message
+                    .as_ref()
+                    .is_some_and(|m| m.task() == Some(id) && wanted(m))
+        })
+        .count()
 }
 
 fn every(shapes: &[Shape], scenario: fn(u64, Shape) -> R) -> R {
@@ -228,7 +254,8 @@ fn every(shapes: &[Shape], scenario: fn(u64, Shape) -> R) -> R {
     Ok(())
 }
 
-fn a_cancel_whose_first_query_is_lost_is_delivered_by_the_next(seed: u64, shape: Shape) -> R {
+/// A task created at the author and RUNNING at the owner.
+fn running(seed: u64, shape: Shape) -> R<(Net, Agent, TaskId)> {
     let mut net = Net::new(seed, shape)?;
     let mut agent = Agent::default();
     let id = net.create(30_000)?;
@@ -237,21 +264,28 @@ fn a_cancel_whose_first_query_is_lost_is_delivered_by_the_next(seed: u64, shape:
         net.state(net.author, id) == Some(TaskState::Running),
         &format!("author holds {:?}", net.state(net.author, id)),
     )?;
+    Ok((net, agent, id))
+}
+
+fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry(
+    seed: u64,
+    shape: Shape,
+) -> R {
+    let (mut net, mut agent, id) = running(seed, shape)?;
     let dropped = Rc::new(Cell::new(0u32));
     let d = dropped.clone();
     let owner = net.owner;
-    net.sim.set_fault(move |a| {
-        let cancel = matches!(decoded(a), Some(Message::Query(Query { cancel: true, .. })));
-        if a.node == owner && cancel && d.get() == 0 {
+    net.sim.set_data_fault(move |a| {
+        if a.to == owner && a.class == DataClass::Request && d.get() == 0 {
             d.set(1);
-            Fault::Drop
+            DataFault::Drop
         } else {
-            Fault::Deliver
+            DataFault::Deliver
         }
     });
     net.cancel(id)?;
     net.run_with_agent(5_000, &mut agent)?;
-    net.check(dropped.get() == 1, "no cancelling Query was dropped")?;
+    net.check(dropped.get() == 1, "no Cancel was dropped")?;
     net.check(
         net.state(net.author, id) == Some(TaskState::Done(Outcome::Cancelled)),
         &format!("author holds {:?}", net.state(net.author, id)),
@@ -260,22 +294,82 @@ fn a_cancel_whose_first_query_is_lost_is_delivered_by_the_next(seed: u64, shape:
         net.cancel_requests(id) == 1,
         &format!("the agent was told {} times", net.cancel_requests(id)),
     )?;
+    net.check(
+        requests_of(&net.sim, net.author, id, Purpose::Cancel) == 1,
+        "the author's engine sent the Cancel more than once",
+    )?;
+    net.check(
+        net.sim.mesh().counters(net.author).request_retransmissions >= 1,
+        "the mesh never sent the Cancel again",
+    )?;
     net.check(net.offered(id) == 1, "offered more than once")
 }
 
 #[test]
-fn a_cancel_whose_first_query_is_lost_is_delivered_by_the_next_on_line_and_ring() -> R {
+fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
-        a_cancel_whose_first_query_is_lost_is_delivered_by_the_next,
+        a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry,
     )
 }
 
 #[test]
-fn a_cancel_whose_first_query_is_lost_is_delivered_by_the_next_on_100_nodes() -> R {
+fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_100_nodes() -> R {
     every(
         &[Shape::Mesh100],
-        a_cancel_whose_first_query_is_lost_is_delivered_by_the_next,
+        a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry,
+    )
+}
+
+fn a_cancel_arriving_several_times_tells_the_agent_once(seed: u64, shape: Shape) -> R {
+    let (mut net, mut agent, id) = running(seed, shape)?;
+    let (author, owner) = (net.author, net.owner);
+    let first_answer = Rc::new(Cell::new(true));
+    let f = first_answer.clone();
+    net.sim.set_data_fault(move |a| {
+        if a.to == owner && a.class == DataClass::Request {
+            DataFault::Duplicate(300)
+        } else if a.to == author && a.class == DataClass::Response && f.get() {
+            f.set(false);
+            DataFault::Drop
+        } else {
+            DataFault::Deliver
+        }
+    });
+    net.cancel(id)?;
+    net.run_with_agent(5_000, &mut agent)?;
+    let copies = responses_of(&net.sim, owner, id, |m| matches!(m, Message::Status(_)));
+    net.check(
+        copies >= 3,
+        &format!("the owner answered {copies} copies of the Cancel"),
+    )?;
+    net.check(
+        net.cancel_requests(id) == 1,
+        &format!("the agent was told {} times", net.cancel_requests(id)),
+    )?;
+    net.check(
+        net.state(net.author, id) == Some(TaskState::Done(Outcome::Cancelled)),
+        &format!("author holds {:?}", net.state(net.author, id)),
+    )?;
+    net.check(
+        requests_of(&net.sim, author, id, Purpose::Cancel) == 1,
+        "the author's engine sent the Cancel more than once",
+    )
+}
+
+#[test]
+fn a_cancel_arriving_several_times_tells_the_agent_once_on_line_and_ring() -> R {
+    every(
+        &[Shape::Line, Shape::Ring],
+        a_cancel_arriving_several_times_tells_the_agent_once,
+    )
+}
+
+#[test]
+fn a_cancel_arriving_several_times_tells_the_agent_once_on_100_nodes() -> R {
+    every(
+        &[Shape::Mesh100],
+        a_cancel_arriving_several_times_tells_the_agent_once,
     )
 }
 
@@ -283,21 +377,31 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered(seed: u64, shape:
     let mut net = Net::new(seed, shape)?;
     let mut agent = Agent::default();
     let owner = net.owner;
-    // Every Create without the flag arrives late, the first one 4 s late and later
-    // copies later still; the cancelling Create arrives as sent.
-    let late = Rc::new(Cell::new(0u64));
-    let l = late.clone();
-    net.sim.set_fault(move |a| match decoded(a) {
-        Some(Message::Create(Create { cancel: false, .. })) if a.node == owner => {
-            l.set(l.get() + 1);
-            Fault::Delay(4_000 + 1_000 * l.get())
+    // The Create and the Cancel leave the author at the same instant on the same
+    // route, so the owner's mesh node reads the first copy of the Create first and
+    // the first copy of the Cancel second. Every copy but the Cancel's arrives late,
+    // the first 4 s late and later ones later still.
+    let requests = Rc::new(Cell::new(0u64));
+    let r = requests.clone();
+    net.sim.set_data_fault(move |a| {
+        if a.to != owner || a.class != DataClass::Request {
+            return DataFault::Deliver;
         }
-        _ => Fault::Deliver,
+        r.set(r.get() + 1);
+        if r.get() == 2 {
+            DataFault::Deliver
+        } else {
+            DataFault::Delay(4_000 + 1_000 * r.get())
+        }
     });
     let id = net.create(30_000)?;
     net.cancel(id)?;
     net.run_with_agent(12_000, &mut agent)?;
-    net.check(late.get() >= 1, "no plain Create was delayed")?;
+    net.check(requests.get() >= 2, "the Create was not delayed")?;
+    net.check(
+        responses_of(&net.sim, owner, id, |m| matches!(m, Message::Status(_))) >= 2,
+        "the late Create never reached the owner",
+    )?;
     net.check(net.offered(id) == 0, "the cancelled task was offered")?;
     net.check(
         net.state(net.owner, id) == Some(TaskState::Done(Outcome::Cancelled)),
@@ -326,14 +430,7 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_100_nodes() ->
 }
 
 fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape) -> R {
-    let mut net = Net::new(seed, shape)?;
-    let mut agent = Agent::default();
-    let id = net.create(30_000)?;
-    net.run_with_agent(1_500, &mut agent)?;
-    net.check(
-        net.state(net.author, id) == Some(TaskState::Running),
-        "not running",
-    )?;
+    let (mut net, mut agent, id) = running(seed, shape)?;
     let offers_before = net.sim.offered(net.owner).len();
     let owner = net.owner;
     let r = net.sim.restart(owner, 0);
@@ -347,15 +444,18 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape
         view.as_ref().is_some_and(|t| t.lost && t.cancel_requested),
         &format!("author holds {view:?}"),
     )?;
-    let owner_id = net.sim.id(owner).ok_or("no owner")?;
-    let unknown_after_cancel =
-        net.sim.sent(owner).iter().any(
-            |s| matches!(&s.message, Message::Status(st) if st.task == id && st.report.is_none()),
-        ) && net.sim.sent(net.author).iter().any(|s| {
-            s.dst == owner_id
-                && matches!(s.message, Message::Query(Query { task, cancel: true }) if task == id)
-        });
-    net.check(unknown_after_cancel, "the cancel was not answered unknown")?;
+    net.check(
+        requests_of(&net.sim, net.author, id, Purpose::Cancel) == 1,
+        "the author did not request the Cancel once",
+    )?;
+    net.check(
+        responses_of(&net.sim, owner, id, |m| matches!(m, Message::Unknown(_))) >= 1,
+        "the restarted owner did not answer the Cancel unknown",
+    )?;
+    net.check(
+        net.sim.task(owner, &id).is_none(),
+        "the restarted owner holds the task",
+    )?;
     net.check(
         net.sim.offered(owner).len() == offers_before,
         "the task was offered again",

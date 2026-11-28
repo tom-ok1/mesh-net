@@ -1,7 +1,9 @@
 //! Done criteria of docs/adr/0011, as seeded simulations, with every reader
 //! subscribed to every entity, and those of docs/adr/0013: a node holds exactly the
 //! entities its subscriptions cover and the ones it publishes, and a task needs a
-//! subscription to its assignee.
+//! subscription to its assignee. Tasks travel as the requests and notifications of
+//! docs/adr/0021; a fault on a task's messages acts below the mesh nodes, so the
+//! mesh's own retries and channel rule run.
 //! Every run gives each node a different clock offset of up to four hours. A failure
 //! names the seed; rerun that seed alone to reproduce it exactly.
 
@@ -10,12 +12,14 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_proto::wire::{Message, Query, Report, TaskStatus};
+use coordination_proto::wire::{Cancel, Message, TaskStatus};
 use coordination_proto::{
-    Cause, CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern,
-    PublishError, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
+    CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern, PublishError,
+    Purpose, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
 };
-use coordination_sim::{Arrival, Config, CoordinationSim, Fault, FaultHook, TaskError};
+use coordination_sim::{
+    Config, CoordinationSim, DataArrival, DataClass, DataFault, RequestEnd, SentKind, TaskError,
+};
 
 type R<T = ()> = Result<T, String>;
 
@@ -175,10 +179,6 @@ fn state(sim: &CoordinationSim, i: usize, id: TaskId) -> Option<TaskState> {
     sim.task(i, &id).map(|t| t.state)
 }
 
-fn decoded(a: &Arrival) -> Option<Message> {
-    Message::decode(a.payload()?).ok()
-}
-
 fn task_states_at(sim: &CoordinationSim, i: usize, id: TaskId) -> Vec<TaskView> {
     sim.events(i)
         .iter()
@@ -216,30 +216,122 @@ fn never_backwards(seed: u64, views: &[TaskView]) -> R {
     Ok(())
 }
 
-fn no_query_before_first_status(
+type DataHook = Box<dyn FnMut(&DataArrival) -> DataFault>;
+
+/// How many requests for `purpose` node `i`'s engine handed its mesh node for task `id`.
+fn requests_of(sim: &CoordinationSim, i: usize, id: TaskId, purpose: Purpose) -> usize {
+    sim.sent(i)
+        .iter()
+        .filter(|s| {
+            matches!(s.kind, SentKind::Request { tag, .. } if tag.task == id && tag.purpose == purpose)
+        })
+        .count()
+}
+
+/// How many notifications node `i`'s engine handed its mesh node for task `id`.
+fn notifications_of(sim: &CoordinationSim, i: usize, id: TaskId) -> usize {
+    sim.sent(i)
+        .iter()
+        .filter(|s| {
+            s.kind == SentKind::Notification
+                && s.message.as_ref().and_then(Message::task) == Some(id)
+        })
+        .count()
+}
+
+/// How many times the owner's agent changed task `id` into or within RUNNING: each
+/// change of state or detail its engine reported, not the mark of a cancel.
+fn running_changes(sim: &CoordinationSim, owner: usize, id: TaskId) -> usize {
+    let mut last: Option<(TaskState, Vec<u8>)> = None;
+    let mut changes = 0;
+    for view in task_states_at(sim, owner, id) {
+        let now = (view.state, view.detail.clone());
+        if view.state == TaskState::Running && last.as_ref() != Some(&now) {
+            changes += 1;
+        }
+        last = Some(now);
+    }
+    changes
+}
+
+/// docs/adr/0019, T10, from the logs of what each engine handed its mesh node: the
+/// author sent one Create request, at most one Cancel request and nothing else for
+/// the task; the owner one notification per change while RUNNING, one DONE request
+/// if it ended (none otherwise) and nothing else.
+fn within_budget(
     sim: &CoordinationSim,
     seed: u64,
     author: usize,
     owner: usize,
+    id: TaskId,
+    ended: bool,
 ) -> R {
-    let author_id = sim.id(author).ok_or("no author")?;
-    for sent in sim.sent(author) {
-        let Message::Query(Query { task: id, .. }) = sent.message else {
-            continue;
-        };
-        let first_status = sim
-            .sent(owner)
-            .iter()
-            .filter(|s| s.dst == author_id)
-            .find(|s| matches!(&s.message, Message::Status(st) if st.task == id))
-            .map(|s| s.at);
-        check(
-            seed,
-            first_status.is_some_and(|t| t < sent.at),
-            &format!("Query for {id} at {:?} before any Status", sent.at),
-        )?;
+    let creates = requests_of(sim, author, id, Purpose::Create);
+    let cancels = requests_of(sim, author, id, Purpose::Cancel);
+    let dones = requests_of(sim, owner, id, Purpose::Done);
+    let notified = notifications_of(sim, owner, id);
+    let changes = running_changes(sim, owner, id);
+    check(seed, creates == 1, &format!("{creates} Create requests"))?;
+    check(seed, cancels <= 1, &format!("{cancels} Cancel requests"))?;
+    check(
+        seed,
+        dones == usize::from(ended),
+        &format!("{dones} DONE requests, ended {ended}"),
+    )?;
+    check(
+        seed,
+        notified == changes,
+        &format!("{notified} notifications for {changes} changes"),
+    )?;
+    check(
+        seed,
+        notifications_of(sim, author, id) == 0
+            && requests_of(sim, author, id, Purpose::Done) == 0
+            && requests_of(sim, owner, id, Purpose::Create) == 0
+            && requests_of(sim, owner, id, Purpose::Cancel) == 0,
+        "a node sent what its role does not send",
+    )
+}
+
+/// The links of node `i` that are up now.
+fn links_of(sim: &CoordinationSim, i: usize) -> Vec<messaging_sim::LinkId> {
+    sim.mesh()
+        .up_links()
+        .into_iter()
+        .filter(|(_, a, b)| *a == i || *b == i)
+        .map(|(l, _, _)| l)
+        .collect()
+}
+
+fn cut(sim: &mut CoordinationSim, links: &[messaging_sim::LinkId]) {
+    for l in links {
+        sim.mesh_mut().disconnect(*l);
     }
-    Ok(())
+}
+
+fn heal(sim: &mut CoordinationSim, links: &[messaging_sim::LinkId]) {
+    for l in links {
+        sim.mesh_mut().reconnect(*l);
+    }
+}
+
+fn lost_reports(sim: &CoordinationSim, i: usize, id: TaskId) -> usize {
+    sim.events(i)
+        .iter()
+        .filter(|e| matches!(e, Event::TaskLost(v) if v.id == id))
+        .count()
+}
+
+/// Drops the first frame of `class` that reaches node `to`, and counts it in the cell.
+fn drop_first(to: usize, class: DataClass, dropped: Rc<Cell<u32>>) -> DataHook {
+    Box::new(move |a: &DataArrival| {
+        if a.to == to && a.class == class && dropped.get() == 0 {
+            dropped.set(1);
+            DataFault::Drop
+        } else {
+            DataFault::Deliver
+        }
+    })
 }
 
 #[test]
@@ -401,12 +493,12 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     Ok(())
 }
 
-fn relay_task(seed: u64, fault: Option<FaultHook>) -> R<(CoordinationSim, TaskId)> {
+fn relay_task(seed: u64, fault: Option<DataHook>) -> R<(CoordinationSim, TaskId)> {
     let mut sim = line(seed, 3)?;
     at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
     at(seed, sim.run_for(1_000))?;
     if let Some(mut f) = fault {
-        sim.set_fault(move |a| f(a));
+        sim.set_data_fault(move |a| f(a));
     }
     let view = at(seed, sim.create_task(0, task("c", 30_000)?))?;
     let mut handled = BTreeSet::new();
@@ -425,26 +517,18 @@ fn a_task_through_a_relay_reaches_its_owner_and_its_end_reaches_the_author() -> 
         )?;
         check(seed, sim.task(0, &id).unwrap().detail == b"all", "detail")?;
         check(seed, sim.offered(2).len() == 1, "offered more than once")?;
-        no_query_before_first_status(&sim, seed, 0, 2)?;
+        within_budget(&sim, seed, 0, 2, id, true)?;
     }
     Ok(())
 }
 
 #[test]
-fn a_lost_first_create_is_delivered_by_the_retransmission() -> R {
+fn a_create_whose_first_copy_is_lost_is_delivered_by_messagings_retry() -> R {
     for seed in SEEDS {
         let dropped = Rc::new(Cell::new(0));
-        let d = dropped.clone();
         let (sim, id) = relay_task(
             seed,
-            Some(Box::new(move |a| {
-                if a.node == 2 && d.get() == 0 && matches!(decoded(a), Some(Message::Create(_))) {
-                    d.set(1);
-                    Fault::Drop
-                } else {
-                    Fault::Deliver
-                }
-            })),
+            Some(drop_first(2, DataClass::Request, dropped.clone())),
         )?;
         check(seed, dropped.get() == 1, "no Create was dropped")?;
         check(
@@ -453,101 +537,187 @@ fn a_lost_first_create_is_delivered_by_the_retransmission() -> R {
             &format!("author holds {:?}", state(&sim, 0, id)),
         )?;
         check(seed, sim.offered(2).len() == 1, "offered more than once")?;
+        check(
+            seed,
+            sim.mesh().counters(0).request_retransmissions >= 1,
+            "the mesh never sent the Create again",
+        )?;
+        within_budget(&sim, seed, 0, 2, id, true)?;
     }
     Ok(())
 }
 
 #[test]
-fn a_lost_status_is_recovered_by_the_next_query() -> R {
+fn a_running_status_lost_on_the_way_is_made_up_by_the_next_change() -> R {
+    for seed in SEEDS {
+        let mut sim = line(seed, 3)?;
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.run_for(1_000))?;
+        let dropped = Rc::new(Cell::new(0));
+        let mut hook = drop_first(0, DataClass::Notification, dropped.clone());
+        sim.set_data_fault(move |a| hook(a));
+        let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
+        at(seed, sim.run_for(1_000))?;
+        at(
+            seed,
+            sim.update_task(2, id, TaskState::Running, b"1".to_vec()),
+        )?;
+        at(seed, sim.run_for(1_000))?;
+        check(seed, dropped.get() == 1, "no notification was dropped")?;
+        check(
+            seed,
+            state(&sim, 0, id) == Some(TaskState::Pending),
+            &format!("author holds {:?}", sim.task(0, &id)),
+        )?;
+        at(
+            seed,
+            sim.update_task(2, id, TaskState::Running, b"2".to_vec()),
+        )?;
+        at(seed, sim.run_for(1_000))?;
+        let view = sim.task(0, &id);
+        check(
+            seed,
+            view.as_ref()
+                .is_some_and(|v| v.state == TaskState::Running && v.detail == b"2"),
+            &format!("the next change did not make it up: {view:?}"),
+        )?;
+        at(
+            seed,
+            sim.update_task(2, id, TaskState::Done(Outcome::Ok), b"3".to_vec()),
+        )?;
+        at(seed, sim.run_for(2_000))?;
+        check(
+            seed,
+            state(&sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
+            "not done",
+        )?;
+        within_budget(&sim, seed, 0, 2, id, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_done_whose_response_is_lost_still_reached_the_author() -> R {
     for seed in SEEDS {
         let dropped = Rc::new(Cell::new(0));
-        let d = dropped.clone();
         let (sim, id) = relay_task(
             seed,
-            Some(Box::new(move |a| {
-                let done = matches!(
-                    decoded(a),
-                    Some(Message::Status(TaskStatus { report: Some(Report { state, .. }), .. })) if state.is_done()
-                );
-                if a.node == 0 && done && d.get() == 0 {
-                    d.set(1);
-                    Fault::Drop
-                } else {
-                    Fault::Deliver
-                }
-            })),
+            Some(drop_first(2, DataClass::Response, dropped.clone())),
         )?;
-        check(seed, dropped.get() == 1, "no DONE Status was dropped")?;
+        check(seed, dropped.get() == 1, "no Receipt was dropped")?;
         check(
             seed,
             state(&sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
             &format!("author holds {:?}", state(&sim, 0, id)),
         )?;
+        let receipts = sim
+            .sent(0)
+            .iter()
+            .filter(|s| s.kind == SentKind::Response && s.message == Some(Message::Receipt(id)))
+            .count();
         check(
             seed,
-            sim.sent(0)
-                .iter()
-                .any(|s| matches!(s.message, Message::Query(q) if q.task == id)),
-            "the author never queried",
+            receipts >= 2,
+            &format!("the DONE was answered {receipts} times"),
         )?;
+        let applied = task_states_at(&sim, 0, id)
+            .iter()
+            .filter(|v| v.state.is_done())
+            .count();
+        check(seed, applied == 1, &format!("DONE applied {applied} times"))?;
+        let ended = sim.results(2).iter().any(|r| {
+            r.tag.task == id
+                && r.tag.purpose == Purpose::Done
+                && matches!(r.end, RequestEnd::Answered(Some(_)))
+        });
+        check(seed, ended, "the owner's DONE request was never answered")?;
+        within_budget(&sim, seed, 0, 2, id, true)?;
     }
     Ok(())
 }
 
-fn block_creates(blocked: Rc<Cell<bool>>) -> impl FnMut(&Arrival) -> Fault {
-    move |a| {
-        if a.node == 2 && blocked.get() && matches!(decoded(a), Some(Message::Create(_))) {
-            Fault::Drop
-        } else {
-            Fault::Deliver
-        }
-    }
-}
-
 #[test]
-fn a_task_that_reaches_its_owner_only_after_its_lifetime_is_never_run_and_reported_expired() -> R {
+fn a_task_that_cannot_reach_its_owner_within_its_lifetime_is_lost_and_never_run() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
         at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let blocked = Rc::new(Cell::new(true));
-        sim.set_fault(block_creates(blocked.clone()));
+        let b = blocked.clone();
+        sim.set_data_fault(move |a| {
+            if a.to == 2 && a.class == DataClass::Request && b.get() {
+                DataFault::Drop
+            } else {
+                DataFault::Deliver
+            }
+        });
         let id = at(seed, sim.create_task(0, task("c", 2_000)?))?.id;
         at(seed, sim.run_for(3_000))?;
         blocked.set(false);
         at(seed, sim.run_for(3_000))?;
+        check(seed, sim.offered(2).is_empty(), "the task was offered")?;
+        check(seed, sim.task(2, &id).is_none(), "the owner holds the task")?;
+        let view = sim.task(0, &id);
         check(
             seed,
-            sim.offered(2).is_empty(),
-            "the expired task was offered",
+            view.as_ref()
+                .is_some_and(|v| v.lost && v.state == TaskState::Pending),
+            &format!("author holds {view:?}"),
         )?;
         check(
             seed,
-            state(&sim, 0, id) == Some(TaskState::Done(Outcome::Failed(Cause::Expired))),
-            &format!("author holds {:?}", state(&sim, 0, id)),
+            lost_reports(&sim, 0, id) == 1,
+            "not reported lost once",
         )?;
+        let timed_out = sim.results(0).iter().any(|r| {
+            r.tag.task == id && r.tag.purpose == Purpose::Create && r.end == RequestEnd::TimedOut
+        });
+        check(seed, timed_out, "the Create did not time out")?;
     }
     Ok(())
 }
 
 #[test]
-fn a_task_that_never_reaches_its_owner_is_reported_lost() -> R {
+fn a_task_whose_owner_stays_unreachable_is_lost_after_the_grace_period_and_runs_when_it_comes_back()
+-> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
         at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
-        sim.set_fault(block_creates(Rc::new(Cell::new(true))));
-        let id = at(seed, sim.create_task(0, task("c", 2_000)?))?.id;
-        at(seed, sim.run_for(TASK_RETENTION_MS + 1_000))?;
-        check(seed, sim.offered(2).is_empty(), "the task was offered")?;
+        let links = links_of(&sim, 2);
+        cut(&mut sim, &links);
+        at(seed, sim.run_for(1_000))?;
+        let id = at(seed, sim.create_task(0, task("c", 300_000)?))?.id;
+        at(seed, sim.run_for(TASK_LOST_GRACE_MS - 2_000))?;
         check(
             seed,
-            sim.events(0)
-                .iter()
-                .any(|e| matches!(e, Event::TaskLost(v) if v.id == id)),
-            "not reported lost",
+            sim.task(0, &id).is_some_and(|t| !t.lost),
+            "lost before the grace period ended",
         )?;
+        at(seed, sim.run_for(4_000))?;
         check(seed, sim.task(0, &id).is_some_and(|t| t.lost), "not lost")?;
+        check(
+            seed,
+            lost_reports(&sim, 0, id) == 1,
+            "not reported lost once",
+        )?;
+        check(
+            seed,
+            sim.offered(2).is_empty(),
+            "offered across the partition",
+        )?;
+        heal(&mut sim, &links);
+        let mut handled = BTreeSet::new();
+        run_with_agent(&mut sim, seed, 2, 10_000, true, &mut handled)?;
+        check(seed, sim.offered(2).len() == 1, "not offered once")?;
+        let view = sim.task(0, &id);
+        check(
+            seed,
+            view.as_ref()
+                .is_some_and(|v| v.state == TaskState::Done(Outcome::Ok) && !v.lost),
+            &format!("author holds {view:?}"),
+        )?;
+        within_budget(&sim, seed, 0, 2, id, true)?;
     }
     Ok(())
 }
@@ -561,16 +731,16 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
         at(seed, sim.run_for(1_000))?;
         let count = Rc::new(Cell::new(0u64));
         let c = count.clone();
-        sim.set_fault(move |a| {
-            if a.node == 2 && matches!(decoded(a), Some(Message::Create(_))) {
+        sim.set_data_fault(move |a| {
+            if a.to == 2 && a.class == DataClass::Request {
                 c.set(c.get() + 1);
                 match c.get() % 3 {
-                    0 => Fault::Duplicate(lifetime - 1),
-                    1 => Fault::Delay(lifetime / 2),
-                    _ => Fault::Duplicate(seed * 100),
+                    0 => DataFault::Duplicate(lifetime - 1),
+                    1 => DataFault::Delay(lifetime / 2),
+                    _ => DataFault::Duplicate(seed * 100),
                 }
             } else {
-                Fault::Deliver
+                DataFault::Deliver
             }
         });
         let new_task = task("c", lifetime)?;
@@ -579,6 +749,7 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
             .collect::<Result<_, _>>()
             .map_err(|e| format!("seed {seed}: {e}"))?;
         at(seed, sim.run_for(2 * lifetime))?;
+        check(seed, count.get() >= 3, "the Creates were not faulted")?;
         for id in ids {
             let offers = sim.offered(2).iter().filter(|v| v.id == id).count();
             check(
@@ -592,126 +763,78 @@ fn a_create_duplicated_or_delayed_up_to_the_lifetime_is_offered_once() -> R {
 }
 
 #[test]
-fn after_the_owner_restarts_a_query_is_answered_unknown_and_the_task_is_lost_not_rerun() -> R {
-    for seed in SEEDS {
-        let mut sim = line(seed, 3)?;
-        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
-        at(seed, sim.run_for(1_000))?;
-        let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
-        let mut handled = BTreeSet::new();
-        run_with_agent(&mut sim, seed, 2, 1_000, false, &mut handled)?;
-        check(
-            seed,
-            state(&sim, 0, id) == Some(TaskState::Running),
-            "not running",
-        )?;
-        let offers_before = sim.offered(2).len();
-        at(seed, sim.restart(2, 0))?;
-        subscribe_all(&mut sim, seed, 2)?;
-        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
-        at(seed, sim.run_for(5_000))?;
-        check(
-            seed,
-            sim.task(0, &id).is_some_and(|t| t.lost),
-            &format!("author holds {:?}", sim.task(0, &id)),
-        )?;
-        check(
-            seed,
-            sim.offered(2).len() == offers_before,
-            "the task was offered again",
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_create_that_first_arrives_expired_wins_over_an_earlier_copy_that_arrives_later() -> R {
-    for seed in SEEDS {
-        let lifetime = 2_000;
-        let mut sim = line(seed, 3)?;
-        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
-        at(seed, sim.run_for(1_000))?;
-        let delayed = Rc::new(Cell::new(false));
-        let d = delayed.clone();
-        sim.set_fault(move |a| match decoded(a) {
-            Some(Message::Create(c)) if a.node == 2 && c.remaining_ms > 0 => {
-                if d.get() {
-                    Fault::Drop
-                } else {
-                    d.set(true);
-                    Fault::Delay(lifetime + 3_000)
-                }
-            }
-            _ => Fault::Deliver,
-        });
-        let id = at(seed, sim.create_task(0, task("c", lifetime)?))?.id;
-        at(seed, sim.run_for(lifetime + 6_000))?;
-        check(seed, delayed.get(), "the first copy was not delayed")?;
-        check(
-            seed,
-            sim.offered(2).is_empty(),
-            "the earlier copy was offered",
-        )?;
-        check(
-            seed,
-            state(&sim, 2, id) == Some(TaskState::Done(Outcome::Failed(Cause::Expired))),
-            "owner",
-        )?;
-        check(
-            seed,
-            state(&sim, 0, id) == Some(TaskState::Done(Outcome::Failed(Cause::Expired))),
-            "author",
-        )?;
-        no_query_before_first_status(&sim, seed, 0, 2)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_status_or_query_from_the_wrong_node_is_ignored() -> R {
+fn a_status_or_cancel_from_the_wrong_node_is_ignored() -> R {
     for seed in SEEDS {
         let mut sim = line(seed, 3)?;
         at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
         at(seed, sim.run_for(1_000))?;
         let view = at(seed, sim.create_task(0, task("c", 30_000)?))?;
         at(seed, sim.run_for(1_000))?;
+        let channel = Some(view.id.channel());
+        let relay = sim.id(1).ok_or("no relay")?;
         let forged = Message::Status(TaskStatus {
             task: view.id,
-            report: Some(Report {
-                author: view.author,
-                owner: view.owner,
-                assignee: view.assignee.clone(),
-                kind: view.kind,
-                state: TaskState::Done(Outcome::Ok),
-                detail: Vec::new(),
-            }),
+            author: view.author,
+            owner: view.owner,
+            assignee: view.assignee.clone(),
+            kind: view.kind,
+            state: TaskState::Done(Outcome::Ok),
+            detail: Vec::new(),
         })
         .encode()
         .unwrap();
-        let relay = sim.id(1).unwrap();
-        sim.inject_sent(0, relay, &forged);
+        let dropped_before = sim.engine(0).unwrap().counters().statuses_dropped;
+        sim.inject_notification(0, relay, channel, &forged);
+        sim.inject_notification(0, view.owner, None, &forged);
+        let answer = sim.inject_request(0, relay, channel, Duration::ZERO, &forged);
+        check(
+            seed,
+            Message::decode(&answer) == Ok(Message::Unknown(view.id)),
+            "a forged DONE was not answered unknown",
+        )?;
         check(
             seed,
             state(&sim, 0, view.id) == Some(TaskState::Pending),
             "forged Status applied",
         )?;
-        let sent_before = sim.sent(2).len();
-        let query = Message::Query(Query {
+        check(
+            seed,
+            sim.engine(0).unwrap().counters().statuses_dropped == dropped_before + 3,
+            "forged Statuses not counted",
+        )?;
+        let cancel = Message::Cancel(Cancel {
             task: view.id,
-            cancel: false,
+            author: view.author,
+            owner: view.owner,
+            assignee: view.assignee.clone(),
+            kind: view.kind,
+            remaining_ms: 30_000,
+            before_status: true,
         })
         .encode()
         .unwrap();
-        sim.inject_sent(2, relay, &query);
+        let remaining = Duration::from_secs(30);
+        let from_relay = sim.inject_request(2, relay, channel, remaining, &cancel);
+        let off_channel = sim.inject_request(2, view.author, None, remaining, &cancel);
+        for answer in [from_relay, off_channel] {
+            check(
+                seed,
+                Message::decode(&answer) == Ok(Message::Unknown(view.id)),
+                "a forged Cancel was not answered unknown",
+            )?;
+        }
+        let owned = sim.task(2, &view.id);
         check(
             seed,
-            sim.sent(2).len() == sent_before,
-            "forged Query answered",
+            owned
+                .as_ref()
+                .is_some_and(|v| v.state == TaskState::Pending && !v.cancel_requested),
+            &format!("forged Cancel applied: {owned:?}"),
         )?;
         check(
             seed,
-            sim.engine(2).unwrap().counters().queries_dropped == 1,
-            "not counted",
+            sim.engine(2).unwrap().counters().cancels_dropped == 2,
+            "forged Cancels not counted",
         )?;
     }
     Ok(())
@@ -762,47 +885,13 @@ fn only_the_author_and_the_owner_hold_a_task_and_both_forget_it() -> R {
             });
             check(
                 seed,
-                !touched && sim.engine(i).unwrap().tasks().is_empty(),
+                !touched && sim.engine(i).unwrap().tasks().is_empty() && sim.sent(i).is_empty(),
                 &format!("relay {i} held the task"),
             )?;
         }
         at(seed, sim.run_for(TASK_RETENTION_MS + 1_000))?;
         check(seed, sim.task(0, &id).is_none(), "author kept it")?;
         check(seed, sim.task(4, &id).is_none(), "owner kept it")?;
-    }
-    Ok(())
-}
-
-#[test]
-fn duplicated_and_reordered_statuses_never_move_a_task_back_at_the_author() -> R {
-    for seed in SEEDS {
-        let count = Rc::new(Cell::new(seed));
-        let c = count.clone();
-        let (sim, id) = relay_task(
-            seed,
-            Some(Box::new(move |a| {
-                if a.node == 0 && matches!(decoded(a), Some(Message::Status(_))) {
-                    c.set(
-                        c.get()
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1),
-                    );
-                    match (c.get() >> 33) % 4 {
-                        0 => Fault::Duplicate((c.get() >> 40) % 3_000),
-                        1 => Fault::Delay((c.get() >> 40) % 2_000),
-                        _ => Fault::Deliver,
-                    }
-                } else {
-                    Fault::Deliver
-                }
-            })),
-        )?;
-        never_backwards(seed, &task_states_at(&sim, 0, id))?;
-        check(
-            seed,
-            state(&sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
-            "not done",
-        )?;
     }
     Ok(())
 }
@@ -815,12 +904,12 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
         at(seed, sim.run_for(1_000))?;
         let first = Rc::new(Cell::new(true));
         let f = first.clone();
-        sim.set_fault(move |a| {
-            if a.node == 2 && f.get() && matches!(decoded(a), Some(Message::Create(_))) {
+        sim.set_data_fault(move |a| {
+            if a.to == 2 && a.class == DataClass::Request && f.get() {
                 f.set(false);
-                Fault::Duplicate(4_000)
+                DataFault::Duplicate(4_000)
             } else {
-                Fault::Deliver
+                DataFault::Deliver
             }
         });
         let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
@@ -840,7 +929,14 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
             sim.offered(2).len() == 2,
             "the late Create was not run again",
         )?;
-        never_backwards(seed, &task_states_at(&sim, 0, id))?;
+        let views = task_states_at(&sim, 0, id);
+        never_backwards(seed, &views)?;
+        check(seed, lost_reports(&sim, 0, id) >= 1, "never reported lost")?;
+        check(
+            seed,
+            views.last().is_some_and(|v| !v.lost),
+            "not reported again after lost",
+        )?;
         check(
             seed,
             state(&sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
@@ -851,52 +947,23 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
 }
 
 #[test]
-fn a_task_that_ends_during_a_long_partition_is_lost_and_its_outcome_never_arrives() -> R {
-    for seed in SEEDS {
-        let mut sim = line(seed, 3)?;
-        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
-        at(seed, sim.run_for(1_000))?;
-        let id = at(seed, sim.create_task(0, task("c", 30_000)?))?.id;
-        let mut handled = BTreeSet::new();
-        run_with_agent(&mut sim, seed, 2, 1_000, false, &mut handled)?;
-        check(
-            seed,
-            state(&sim, 0, id) == Some(TaskState::Running),
-            "not running",
-        )?;
-        let cut: Vec<_> = sim
-            .mesh()
-            .up_links()
-            .into_iter()
-            .filter(|(_, a, b)| (*a).max(*b) == 2)
-            .map(|(l, _, _)| l)
-            .collect();
-        for l in &cut {
-            sim.mesh_mut().disconnect(*l);
-        }
-        at(seed, sim.run_for(1_000))?;
-        let _ = sim.update_task(2, id, TaskState::Done(Outcome::Ok), Vec::new());
-        at(seed, sim.run_for(TASK_RETENTION_MS + 5_000))?;
-        check(seed, sim.task(0, &id).is_some_and(|t| t.lost), "not lost")?;
-        for l in &cut {
-            sim.mesh_mut().reconnect(*l);
-        }
-        at(seed, sim.run_for(TASK_RETENTION_MS + 5_000))?;
-        let done_at_author = task_states_at(&sim, 0, id)
-            .iter()
-            .any(|v| v.state.is_done());
-        check(seed, !done_at_author, "the outcome reached the author")?;
-    }
-    Ok(())
-}
-
-#[test]
 fn the_same_seed_gives_the_same_run() -> R {
-    let run = |seed| -> R<Vec<Event>> {
-        let (sim, _) = relay_task(seed, None)?;
-        Ok(sim.events(0).to_vec())
+    type Logs = (
+        Vec<Event>,
+        Vec<coordination_sim::Sent>,
+        Vec<coordination_sim::RequestResult>,
+    );
+    let run = |seed| -> R<Logs> {
+        let dropped = Rc::new(Cell::new(0));
+        let (sim, _) = relay_task(seed, Some(drop_first(2, DataClass::Request, dropped)))?;
+        Ok((
+            sim.events(0).to_vec(),
+            sim.sent(2).to_vec(),
+            sim.results(2).to_vec(),
+        ))
     };
     check(3, run(3)? == run(3)?, "two runs differ")?;
+    check(3, run(3)? != run(4)?, "two seeds give the same run")?;
     Ok(())
 }
 

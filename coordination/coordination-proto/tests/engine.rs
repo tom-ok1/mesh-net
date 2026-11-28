@@ -1,31 +1,15 @@
 use std::time::Duration;
 
-use coordination_proto::wire::{Create, Entity, Message, Query, Report, TaskStatus};
+use coordination_proto::wire::{Cancel, Create, Entity, Message, TaskStatus};
 use coordination_proto::{
-    Accepts, CancelError, Cause, CreateError, Creation, Engine, EntityId, EntityKind, EntityType,
-    Event, NewEntity, NewTask, Outcome, Output, PublishError, SubscribeError,
-    TASK_RESEND_INTERVAL_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
-    Time, UpdateError, accepts,
+    Accepts, CancelError, Cause, CreateError, Engine, EntityId, EntityKind, EntityType, Event,
+    NewEntity, NewTask, Outcome, Output, PublishError, Purpose, RequestTag, SubscribeError,
+    TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
+    TaskKind, TaskState, TaskType, TaskView, Time, UpdateError, accepts,
 };
-use messaging_types::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Source, Topic};
+use messaging_types::{ChannelId, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 
 const KIND: TaskKind = TaskKind::from_raw(7);
-
-trait Delivered {
-    fn receive_sent(&mut self, now: Time, claimed: NodeId, payload: &[u8]);
-    fn receive_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]);
-}
-
-impl Delivered for Engine {
-    fn receive_sent(&mut self, now: Time, claimed: NodeId, payload: &[u8]) {
-        self.receive(now, Source::Sent { claimed }, payload);
-    }
-
-    fn receive_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
-        let topic = topic.clone();
-        self.receive(now, Source::Published { origin, topic }, payload);
-    }
-}
 
 fn node(n: u8) -> NodeId {
     NodeId::from_bytes([n; 32])
@@ -48,6 +32,10 @@ fn at(ms: u64) -> Time {
     Time::from_millis(ms)
 }
 
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn eid(s: &str) -> TestResult<EntityId> {
@@ -65,6 +53,15 @@ fn new_entity(id: &str, lifetime_ms: u64, accepts: Vec<TaskKind>) -> TestResult<
     })
 }
 
+fn new_task(lifetime_ms: u64) -> TestResult<NewTask> {
+    Ok(NewTask {
+        assignee: eid("e")?,
+        kind: KIND,
+        lifetime: Duration::from_millis(lifetime_ms),
+        spec: b"go".to_vec(),
+    })
+}
+
 fn outputs(e: &mut Engine) -> Vec<Output> {
     std::iter::from_fn(|| e.poll_output()).collect()
 }
@@ -79,14 +76,59 @@ fn published(e: &mut Engine) -> Vec<(Topic, Vec<u8>)> {
         .collect()
 }
 
-fn sends(e: &mut Engine) -> TestResult<Vec<(NodeId, Message)>> {
-    let mut sent = Vec::new();
-    for o in outputs(e) {
-        if let Output::Send { dst, payload } = o {
-            sent.push((dst, Message::decode(&payload)?));
-        }
-    }
-    Ok(sent)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Req {
+    dst: NodeId,
+    channel: ChannelId,
+    payload: Vec<u8>,
+    deadline: Duration,
+    tag: RequestTag,
+}
+
+fn requests(out: &[Output]) -> Vec<Req> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Request {
+                dst,
+                channel,
+                payload,
+                deadline,
+                tag,
+            } => Some(Req {
+                dst: *dst,
+                channel: *channel,
+                payload: payload.clone(),
+                deadline: *deadline,
+                tag: *tag,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notifications(out: &[Output]) -> Vec<(NodeId, ChannelId, Vec<u8>)> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Notify {
+                dst,
+                channel,
+                payload,
+            } => Some((*dst, *channel, payload.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sends_anything(out: &[Output]) -> bool {
+    out.iter()
+        .any(|o| matches!(o, Output::Request { .. } | Output::Notify { .. }))
+}
+
+fn channels(out: &[Output]) -> Vec<Output> {
+    out.iter()
+        .filter(|o| matches!(o, Output::OpenChannel { .. } | Output::CloseChannel { .. }))
+        .cloned()
+        .collect()
 }
 
 fn offered(out: &[Output]) -> Vec<TaskView> {
@@ -98,12 +140,67 @@ fn offered(out: &[Output]) -> Vec<TaskView> {
         .collect()
 }
 
+fn lost(out: &[Output]) -> Vec<TaskView> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Event(Event::TaskLost(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn changed(out: &[Output]) -> Vec<TaskView> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Event(Event::TaskChanged(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cancel_requests(out: &[Output]) -> Vec<TaskView> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Event(Event::TaskCancelRequested(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn decode(bytes: &[u8]) -> TestResult<Message> {
+    Ok(Message::decode(bytes)?)
+}
+
 fn encode(m: &Message) -> TestResult<Vec<u8>> {
     Ok(m.encode()?)
 }
 
-fn query(task: TaskId, cancel: bool) -> Message {
-    Message::Query(Query { task, cancel })
+fn state_of(response: &[u8]) -> TestResult<TaskState> {
+    match decode(response)? {
+        Message::Status(s) => Ok(s.state),
+        other => Err(format!("not a Status: {other:?}").into()),
+    }
+}
+
+fn status(id: TaskId, state: TaskState, detail: &[u8]) -> TestResult<Vec<u8>> {
+    encode(&Message::Status(TaskStatus {
+        task: id,
+        author: node(1),
+        owner: node(2),
+        assignee: eid("e")?,
+        kind: KIND,
+        state,
+        detail: detail.to_vec(),
+    }))
+}
+
+fn one<T: std::fmt::Debug>(items: Vec<T>) -> TestResult<T> {
+    let [item] = <[T; 1]>::try_from(items).map_err(|v| format!("expected one, got {v:?}"))?;
+    Ok(item)
+}
+
+fn tag(task: TaskId, purpose: Purpose) -> RequestTag {
+    RequestTag { task, purpose }
 }
 
 struct Pair {
@@ -112,33 +209,88 @@ struct Pair {
 }
 
 impl Pair {
-    fn new() -> TestResult<Self> {
+    fn unlinked() -> TestResult<Self> {
         let mut owner = engine(2);
         owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
         let mut author = engine(1);
         for (t, p) in published(&mut owner) {
-            author.receive_published(at(0), node(2), &t, &p);
+            author.handle_published(at(0), node(2), &t, &p);
         }
+        outputs(&mut author);
         Ok(Self { author, owner })
     }
 
-    fn create(&mut self, now: u64, lifetime_ms: u64) -> TestResult<(TaskId, Vec<u8>)> {
-        let Creation::Remote(pending) = self.author.create_task(
+    fn new() -> TestResult<Self> {
+        let mut p = Self::unlinked()?;
+        p.author.handle_reachable(at(0), node(2));
+        p.owner.handle_reachable(at(0), node(1));
+        Ok(p)
+    }
+
+    fn create(&mut self, now: u64, lifetime_ms: u64) -> TestResult<(TaskId, Req)> {
+        let view = self.author.create_task(at(now), new_task(lifetime_ms)?)?;
+        let out = outputs(&mut self.author);
+        Ok((view.id, one(requests(&out))?))
+    }
+
+    fn deliver(&mut self, now: u64, req: &Req, remaining_ms: u64) -> (Vec<u8>, Vec<Output>) {
+        let response = self.owner.handle_request(
             at(now),
-            NewTask {
-                assignee: eid("e")?,
-                kind: KIND,
-                lifetime: Duration::from_millis(lifetime_ms),
-                spec: b"go".to_vec(),
-            },
-        )?
-        else {
-            return Err("expected a remote task".into());
-        };
-        let payload = pending.payload().to_vec();
-        let view = self.author.commit(at(now), pending);
-        outputs(&mut self.author);
-        Ok((view.id, payload))
+            node(1),
+            Some(req.channel),
+            ms(remaining_ms),
+            &req.payload,
+        );
+        (response, outputs(&mut self.owner))
+    }
+
+    fn answer(&mut self, now: u64, req: &Req, response: &[u8]) -> Vec<Output> {
+        self.author
+            .handle_answered(at(now), req.tag, Some(response));
+        outputs(&mut self.author)
+    }
+
+    fn created(&mut self, now: u64, lifetime_ms: u64) -> TestResult<TaskId> {
+        let (id, create) = self.create(now, lifetime_ms)?;
+        let (response, _) = self.deliver(now, &create, lifetime_ms);
+        self.answer(now, &create, &response);
+        Ok(id)
+    }
+
+    fn cancel(&mut self, now: u64, id: TaskId) -> TestResult<Req> {
+        self.author.cancel_task(at(now), id)?;
+        let out = outputs(&mut self.author);
+        one(requests(&out))
+    }
+
+    fn relay_from_owner(&mut self, now: u64) {
+        for o in outputs(&mut self.owner) {
+            match o {
+                Output::Notify {
+                    channel, payload, ..
+                } => {
+                    self.author
+                        .handle_notification(at(now), node(2), Some(channel), &payload);
+                }
+                Output::Request {
+                    channel,
+                    payload,
+                    deadline,
+                    tag,
+                    ..
+                } => {
+                    let response = self.author.handle_request(
+                        at(now),
+                        node(2),
+                        Some(channel),
+                        deadline,
+                        &payload,
+                    );
+                    self.owner.handle_answered(at(now), tag, Some(&response));
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -146,201 +298,793 @@ impl Pair {
 fn a_task_reaches_its_owner_and_its_end_reaches_the_author() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(5), node(1), &create);
-    let out = outputs(&mut p.owner);
+    let (response, out) = p.deliver(5, &create, 9_995);
     assert_eq!(offered(&out).len(), 1);
-    let replies: Vec<_> = out
-        .iter()
-        .filter_map(|o| match o {
-            Output::Send { dst, payload } => Some((*dst, payload.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(replies.len(), 1);
-    p.author.receive_sent(at(6), node(2), &replies[0].1);
+    assert_eq!(state_of(&response).unwrap(), TaskState::Pending);
+    p.answer(6, &create, &response);
+    assert!(p.author.requests().is_empty());
     p.owner
         .update_task(at(7), id, TaskState::Running, b"10%".to_vec())
         .unwrap();
-    for (_, m) in sends(&mut p.owner).unwrap() {
-        p.author.receive_sent(at(8), node(2), &encode(&m).unwrap());
-    }
-    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Running);
-    assert_eq!(p.author.task(&id).unwrap().detail, b"10%");
+    p.relay_from_owner(8);
+    let held = p.author.task(&id).unwrap();
+    assert_eq!(
+        (held.state, held.detail),
+        (TaskState::Running, b"10%".to_vec())
+    );
     p.owner
         .update_task(at(9), id, TaskState::Done(Outcome::Ok), Vec::new())
         .unwrap();
-    for (_, m) in sends(&mut p.owner).unwrap() {
-        p.author.receive_sent(at(10), node(2), &encode(&m).unwrap());
-    }
+    p.relay_from_owner(10);
     assert_eq!(
         p.author.task(&id).unwrap().state,
         TaskState::Done(Outcome::Ok)
     );
+    assert!(p.owner.requests().is_empty());
+    outputs(&mut p.author);
     p.author.handle_timeout(at(10 + TASK_RETENTION_MS));
     p.owner.handle_timeout(at(10 + TASK_RETENTION_MS));
     assert!(p.author.tasks().is_empty());
     assert!(p.owner.tasks().is_empty());
+    assert_eq!(
+        channels(&outputs(&mut p.author)),
+        vec![Output::CloseChannel {
+            peer: node(2),
+            channel: id.channel()
+        }]
+    );
+    assert_eq!(
+        channels(&outputs(&mut p.owner)),
+        vec![Output::CloseChannel {
+            peer: node(1),
+            channel: id.channel()
+        }]
+    );
 }
 
 #[test]
-fn the_author_repeats_the_create_until_a_status_then_only_queries() {
+fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lifetime_as_deadline()
+{
     let mut p = Pair::new().unwrap();
-    let (id, _) = p.create(0, 10_000).unwrap();
-    assert_eq!(p.author.poll_timeout(), Some(at(TASK_RESEND_INTERVAL_MS)));
-    p.author.handle_timeout(at(1_000));
-    let sent = sends(&mut p.author).unwrap();
-    let [(dst, Message::Create(c))] = sent.as_slice() else {
-        panic!("expected one Create, got {sent:?}");
-    };
-    assert_eq!((*dst, c.remaining_ms), (node(2), 9_000));
-    p.owner.receive_sent(
-        at(1_001),
-        node(1),
-        &encode(&Message::Create(c.clone())).unwrap(),
+    let view = p
+        .author
+        .create_task(at(0), new_task(10_000).unwrap())
+        .unwrap();
+    let out = outputs(&mut p.author);
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(
+        out[0],
+        Output::OpenChannel {
+            peer: node(2),
+            channel: view.id.channel()
+        }
     );
-    for (_, m) in sends(&mut p.owner).unwrap() {
-        p.author
-            .receive_sent(at(1_002), node(2), &encode(&m).unwrap());
+    let [req] = requests(&out).try_into().unwrap();
+    assert_eq!(
+        (req.dst, req.channel, req.deadline, req.tag),
+        (
+            node(2),
+            view.id.channel(),
+            ms(10_000),
+            tag(view.id, Purpose::Create)
+        )
+    );
+    assert_eq!(
+        decode(&req.payload).unwrap(),
+        Message::Create(Create {
+            task: view.id,
+            author: node(1),
+            owner: node(2),
+            assignee: eid("e").unwrap(),
+            kind: KIND,
+            spec: b"go".to_vec(),
+        })
+    );
+    assert!(matches!(&out[1], Output::Request { .. }));
+    assert_eq!(changed(&out), vec![view.clone()]);
+    assert_eq!(p.author.requests(), vec![req.tag]);
+    for t in [1_000, 2_000, 5_000, 9_999, 10_000, 30_000] {
+        p.author.handle_timeout(at(t));
+        assert!(!sends_anything(&outputs(&mut p.author)));
     }
-    p.author.handle_timeout(at(2_000));
-    assert_eq!(
-        sends(&mut p.author).unwrap(),
-        vec![(node(2), query(id, false))]
-    );
 }
 
 #[test]
-fn a_create_sent_after_the_lifetime_carries_zero_and_is_failed_expired() {
+fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() {
     let mut p = Pair::new().unwrap();
-    let (id, _) = p.create(0, 1_500).unwrap();
-    p.author.handle_timeout(at(1_000));
-    sends(&mut p.author).unwrap();
-    p.author.handle_timeout(at(2_000));
-    let sent = sends(&mut p.author).unwrap();
-    let [(_, Message::Create(late))] = sent.as_slice() else {
-        panic!("expected a Create");
-    };
-    assert_eq!(late.remaining_ms, 0);
-    p.owner.receive_sent(
-        at(2_001),
-        node(1),
-        &encode(&Message::Create(late.clone())).unwrap(),
-    );
-    let out = outputs(&mut p.owner);
+    p.author.handle_unreachable(at(0), node(2));
+    let view = p
+        .author
+        .create_task(at(1), new_task(10_000).unwrap())
+        .unwrap();
+    assert_eq!(view.state, TaskState::Pending);
+    assert!(!view.lost);
+    let out = outputs(&mut p.author);
+    assert_eq!(requests(&out).len(), 1);
+    assert_eq!(p.author.task(&view.id).unwrap().state, TaskState::Pending);
+}
+
+#[test]
+fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offered() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 1_500).unwrap();
+    let (response, out) = p.deliver(1_499, &create, 0);
     assert!(offered(&out).is_empty());
-    assert_eq!(
-        p.owner.task(&id).unwrap().state,
-        TaskState::Done(Outcome::Failed(Cause::Expired))
-    );
+    let expired = TaskState::Done(Outcome::Failed(Cause::Expired));
+    assert_eq!(p.owner.task(&id).unwrap().state, expired);
+    assert_eq!(state_of(&response).unwrap(), expired);
+    let done = requests(&out);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].tag, tag(id, Purpose::Done));
+    assert_eq!(done[0].deadline, ms(TASK_DONE_DEADLINE_MS));
 }
 
 #[test]
-fn a_duplicated_create_is_offered_once() {
+fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once() {
     let mut p = Pair::new().unwrap();
-    let (_, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
-    p.owner.receive_sent(at(2), node(1), &create);
-    let out = outputs(&mut p.owner);
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let mut out = Vec::new();
+    for t in 1..4 {
+        let (response, o) = p.deliver(t, &create, 10_000 - t);
+        assert_eq!(state_of(&response).unwrap(), TaskState::Pending);
+        out.extend(o);
+    }
     assert_eq!(offered(&out).len(), 1);
+    assert_eq!(channels(&out).len(), 1);
+    assert_eq!(
+        out[0],
+        Output::OpenChannel {
+            peer: node(1),
+            channel: id.channel()
+        }
+    );
+    p.owner
+        .update_task(at(4), id, TaskState::Running, b"x".to_vec())
+        .unwrap();
+    outputs(&mut p.owner);
+    let (response, out) = p.deliver(5, &create, 9_000);
+    assert_eq!(state_of(&response).unwrap(), TaskState::Running);
+    assert!(out.is_empty());
+    assert_eq!(p.owner.counters().creates_dropped, 0);
 }
 
 #[test]
 fn the_owner_checks_the_source_and_its_own_record() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(3), &create);
+    let unknown = encode(&Message::Unknown(id)).unwrap();
+    let response =
+        p.owner
+            .handle_request(at(1), node(3), Some(id.channel()), ms(10), &create.payload);
+    assert_eq!(response, unknown);
     assert!(p.owner.task(&id).is_none());
     assert_eq!(p.owner.counters().creates_dropped, 1);
+
     let mut stranger = engine(3);
-    stranger.receive_sent(at(1), node(1), &create);
+    let response =
+        stranger.handle_request(at(1), node(1), Some(id.channel()), ms(10), &create.payload);
+    assert_eq!(response, unknown);
     assert_eq!(stranger.counters().creates_dropped, 1);
     assert!(stranger.tasks().is_empty());
-}
 
-#[test]
-fn a_query_from_another_node_is_not_answered_and_an_unknown_id_is() {
-    let mut p = Pair::new().unwrap();
-    let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
-    outputs(&mut p.owner);
-    p.owner
-        .receive_sent(at(2), node(3), &encode(&query(id, false)).unwrap());
-    assert!(sends(&mut p.owner).unwrap().is_empty());
-    assert_eq!(p.owner.counters().queries_dropped, 1);
-    let other = TaskId::from_bytes([0xee; 16]);
-    p.owner
-        .receive_sent(at(3), node(3), &encode(&query(other, false)).unwrap());
-    assert_eq!(
-        sends(&mut p.owner).unwrap(),
-        vec![(
-            node(3),
-            Message::Status(TaskStatus {
-                task: other,
-                report: None
-            })
-        )]
+    let Message::Create(c) = decode(&create.payload).unwrap() else {
+        panic!("not a Create");
+    };
+    let from_itself = Create {
+        author: node(2),
+        ..c.clone()
+    };
+    let response = p.owner.handle_request(
+        at(2),
+        node(2),
+        Some(id.channel()),
+        ms(10),
+        &encode(&Message::Create(from_itself)).unwrap(),
     );
+    assert_eq!(response, unknown);
+    let elsewhere = Create {
+        owner: node(3),
+        ..c
+    };
+    let response = p.owner.handle_request(
+        at(3),
+        node(1),
+        Some(id.channel()),
+        ms(10),
+        &encode(&Message::Create(elsewhere)).unwrap(),
+    );
+    assert_eq!(response, unknown);
+    assert_eq!(p.owner.counters().creates_dropped, 3);
+    assert!(p.owner.tasks().is_empty());
 }
 
 #[test]
-fn unknown_after_a_status_reports_the_task_lost() {
+fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
-    for (_, m) in sends(&mut p.owner).unwrap() {
-        p.author.receive_sent(at(2), node(2), &encode(&m).unwrap());
+    p.deliver(1, &create, 9_000);
+    let Message::Create(c) = decode(&create.payload).unwrap() else {
+        panic!("not a Create");
+    };
+    let other = Create {
+        author: node(3),
+        ..c
+    };
+    let response = p.owner.handle_request(
+        at(2),
+        node(3),
+        Some(id.channel()),
+        ms(9_000),
+        &encode(&Message::Create(other)).unwrap(),
+    );
+    assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
+    assert_eq!(p.owner.counters().creates_dropped, 1);
+    assert_eq!(p.owner.task(&id).unwrap().author, node(1));
+    assert!(outputs(&mut p.owner).is_empty());
+}
+
+#[test]
+fn a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let unknown = encode(&Message::Unknown(id)).unwrap();
+    let other = ChannelId::from_bytes([0xee; 16]);
+    for channel in [None, Some(other)] {
+        let response = p
+            .owner
+            .handle_request(at(1), node(1), channel, ms(9_000), &create.payload);
+        assert_eq!(response, unknown);
     }
-    let unknown = encode(&Message::Status(TaskStatus {
-        task: id,
-        report: None,
-    }))
-    .unwrap();
-    p.author.receive_sent(at(3), node(2), &unknown);
-    let out = outputs(&mut p.author);
-    assert!(
-        out.iter()
-            .any(|o| matches!(o, Output::Event(Event::TaskLost(v)) if v.id == id))
+    assert_eq!(p.owner.counters().creates_dropped, 2);
+    assert!(p.owner.tasks().is_empty());
+
+    let cancel = p.cancel(2, id).unwrap();
+    p.deliver(3, &create, 9_000);
+    let response = p
+        .owner
+        .handle_request(at(4), node(1), Some(other), ms(60_000), &cancel.payload);
+    assert_eq!(response, unknown);
+    assert_eq!(p.owner.counters().cancels_dropped, 1);
+    assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
+
+    let done = status(id, TaskState::Done(Outcome::Ok), b"").unwrap();
+    let response = p
+        .author
+        .handle_request(at(5), node(2), Some(other), ms(60_000), &done);
+    assert_eq!(response, unknown);
+    p.author.handle_notification(
+        at(5),
+        node(2),
+        None,
+        &status(id, TaskState::Running, b"").unwrap(),
     );
-    assert!(p.author.task(&id).unwrap().lost);
-    p.author.handle_timeout(at(5_000));
-    assert!(sends(&mut p.author).unwrap().is_empty());
+    assert_eq!(p.author.counters().statuses_dropped, 2);
+    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
 }
 
 #[test]
-fn an_owner_that_never_answers_is_given_up_after_the_retention_period() {
+fn an_undecodable_request_is_answered_and_counted() -> TestResult {
+    let mut p = Pair::new().unwrap();
+    let id = TaskId::from_bytes([3; 16]);
+    let mut owner = engine(2);
+    owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
+    let (_, entity) = published(&mut owner).remove(0);
+    let payloads = [
+        vec![0xde, 0xad],
+        entity.clone(),
+        encode(&Message::Unknown(id)).unwrap(),
+        encode(&Message::Receipt(id)).unwrap(),
+    ];
+    for payload in &payloads {
+        let response = p
+            .owner
+            .handle_request(at(1), node(1), Some(id.channel()), ms(1), payload);
+        assert!(response.is_empty());
+    }
+    assert_eq!(p.owner.counters().undecodable, 4);
+    p.owner
+        .handle_notification(at(1), node(1), Some(id.channel()), &entity);
+    assert_eq!(p.owner.counters().undecodable, 5);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let out = p.answer(1, &create, &encode(&Message::Unknown(id)).unwrap());
+    let [view] = lost(&out).try_into().unwrap();
+    assert!(view.lost);
+    assert!(p.author.task(&id).unwrap().lost);
+    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
+    p.author.handle_notification(
+        at(2),
+        node(2),
+        Some(id.channel()),
+        &status(id, TaskState::Running, b"x").unwrap(),
+    );
+    let out = outputs(&mut p.author);
+    let [again] = changed(&out).try_into().unwrap();
+    assert!(!again.lost);
+    assert_eq!(again.state, TaskState::Running);
+}
+
+#[test]
+fn an_answer_with_no_payload_changes_nothing() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.author.handle_answered(at(1), create.tag, None);
+    assert!(outputs(&mut p.author).is_empty());
+    assert!(p.author.requests().is_empty());
+    let view = p.author.task(&id).unwrap();
+    assert!(!view.lost);
+    assert_eq!(view.state, TaskState::Pending);
+}
+
+#[test]
+fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() {
     let mut p = Pair::new().unwrap();
     let (id, _) = p.create(0, 600_000).unwrap();
-    let mut now = 0;
-    while now < TASK_RETENTION_MS {
-        now = p.author.poll_timeout().unwrap().as_millis();
-        p.author.handle_timeout(at(now));
-    }
+    p.author.handle_unreachable(at(1_000), node(2));
+    assert_eq!(
+        p.author.poll_timeout(),
+        Some(at(1_000 + TASK_LOST_GRACE_MS))
+    );
+    p.author.handle_timeout(at(1_000 + TASK_LOST_GRACE_MS - 1));
+    assert!(!p.author.task(&id).unwrap().lost);
+    p.author.handle_timeout(at(1_000 + TASK_LOST_GRACE_MS));
+    let out = outputs(&mut p.author);
+    assert_eq!(lost(&out).len(), 1);
+    assert!(!sends_anything(&out));
     assert!(p.author.task(&id).unwrap().lost);
-    p.author.handle_timeout(at(2 * TASK_RETENTION_MS));
-    assert!(p.author.task(&id).is_none());
 }
 
 #[test]
-fn a_pending_task_fails_at_the_owners_deadline() {
+fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 6_000_000).unwrap();
+    for t in (0..=5_000_000).step_by(10_000) {
+        p.author.handle_timeout(at(t));
+        let out = outputs(&mut p.author);
+        assert!(lost(&out).is_empty());
+        assert!(!sends_anything(&out));
+    }
+    assert!(!p.author.task(&id).unwrap().lost);
+}
+
+#[test]
+fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost() {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 600_000).unwrap();
+    p.author.handle_unreachable(at(1_000), node(2));
+    p.author
+        .handle_reachable(at(1_000 + TASK_LOST_GRACE_MS - 1), node(2));
+    assert_ne!(
+        p.author.poll_timeout(),
+        Some(at(1_000 + TASK_LOST_GRACE_MS))
+    );
+    p.author.handle_timeout(at(1_000 + 2 * TASK_LOST_GRACE_MS));
+    assert!(lost(&outputs(&mut p.author)).is_empty());
+    assert!(!p.author.task(&id).unwrap().lost);
+}
+
+#[test]
+fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
+    let mut p = Pair::unlinked().unwrap();
+    let (id, _) = p.create(500, 600_000).unwrap();
+    assert_eq!(p.author.poll_timeout(), Some(at(500 + TASK_LOST_GRACE_MS)));
+    p.author.handle_timeout(at(500 + TASK_LOST_GRACE_MS));
+    assert_eq!(lost(&outputs(&mut p.author)).len(), 1);
+    assert!(p.author.task(&id).unwrap().lost);
+}
+
+#[test]
+fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 600_000).unwrap();
+    p.author.handle_restarted(at(1), node(3));
+    assert!(outputs(&mut p.author).is_empty());
+    p.author.handle_restarted(at(2), node(2));
+    assert_eq!(lost(&outputs(&mut p.author)).len(), 1);
+    assert!(p.author.task(&id).unwrap().lost);
+
+    let mut q = Pair::new().unwrap();
+    let (id, _) = q.create(0, 600_000).unwrap();
+    q.author.handle_peer_restarted(at(1), node(3), id.channel());
+    q.author
+        .handle_peer_restarted(at(1), node(2), ChannelId::from_bytes([0xee; 16]));
+    assert!(outputs(&mut q.author).is_empty());
+    q.author.handle_peer_restarted(at(2), node(2), id.channel());
+    assert_eq!(lost(&outputs(&mut q.author)).len(), 1);
+    assert!(q.author.task(&id).unwrap().lost);
+}
+
+#[test]
+fn a_create_that_times_out_without_any_status_makes_the_task_lost() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.author.handle_timed_out(at(10_000), create.tag);
+    assert_eq!(lost(&outputs(&mut p.author)).len(), 1);
+    assert!(p.author.task(&id).unwrap().lost);
+    assert!(p.author.requests().is_empty());
+}
+
+#[test]
+fn a_create_that_times_out_after_a_status_changes_nothing() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.deliver(1, &create, 9_999);
+    p.owner
+        .update_task(at(2), id, TaskState::Running, b"x".to_vec())
+        .unwrap();
+    p.relay_from_owner(3);
+    outputs(&mut p.author);
+    p.author.handle_timed_out(at(10_000), create.tag);
+    assert!(outputs(&mut p.author).is_empty());
+    let view = p.author.task(&id).unwrap();
+    assert!(!view.lost);
+    assert_eq!(view.state, TaskState::Running);
+}
+
+#[test]
+fn lost_is_reported_once_per_transition() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 600_000).unwrap();
+    let out = p.answer(1, &create, &encode(&Message::Unknown(id)).unwrap());
+    assert_eq!(lost(&out).len(), 1);
+    p.author.handle_restarted(at(2), node(2));
+    p.author.handle_peer_restarted(at(3), node(2), id.channel());
+    p.author.handle_unreachable(at(4), node(2));
+    p.author.handle_timeout(at(30_000));
+    p.author.handle_timed_out(at(30_000), create.tag);
+    assert!(outputs(&mut p.author).is_empty());
+    p.author.handle_notification(
+        at(30_000),
+        node(2),
+        Some(id.channel()),
+        &status(id, TaskState::Pending, b"").unwrap(),
+    );
+    let out = outputs(&mut p.author);
+    assert_eq!(changed(&out).len(), 1);
+    assert!(!p.author.task(&id).unwrap().lost);
+    assert_eq!(
+        p.author.poll_timeout(),
+        Some(at(30_000 + TASK_LOST_GRACE_MS))
+    );
+    p.author.handle_timeout(at(30_000 + TASK_LOST_GRACE_MS));
+    p.author
+        .handle_restarted(at(30_001 + TASK_LOST_GRACE_MS), node(2));
+    p.author
+        .handle_peer_restarted(at(30_002 + TASK_LOST_GRACE_MS), node(2), id.channel());
+    assert_eq!(lost(&outputs(&mut p.author)).len(), 1);
+}
+
+#[test]
+fn a_done_task_is_never_made_lost() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 600_000).unwrap();
+    let cancel_tag = p.cancel(1, id).unwrap().tag;
+    p.owner
+        .update_task(at(2), id, TaskState::Done(Outcome::Ok), Vec::new())
+        .unwrap();
+    p.relay_from_owner(3);
+    outputs(&mut p.author);
+    p.author.handle_restarted(at(4), node(2));
+    p.author.handle_peer_restarted(at(5), node(2), id.channel());
+    p.author.handle_unreachable(at(6), node(2));
+    p.author.handle_timed_out(at(7), cancel_tag);
+    p.author.handle_answered(
+        at(8),
+        tag(id, Purpose::Create),
+        Some(&encode(&Message::Unknown(id)).unwrap()),
+    );
+    let view = p.author.task(&id).unwrap();
+    assert!(!view.lost);
+    assert_eq!(view.state, TaskState::Done(Outcome::Ok));
+    p.author.handle_timeout(at(6 + TASK_LOST_GRACE_MS));
+    assert!(lost(&outputs(&mut p.author)).is_empty());
+}
+
+#[test]
+fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 3_000).unwrap();
-    p.owner.receive_sent(at(100), node(1), &create);
-    outputs(&mut p.owner);
+    p.deliver(100, &create, 3_000);
     p.owner.handle_timeout(at(3_099));
     assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
+    assert!(outputs(&mut p.owner).is_empty());
+    assert_eq!(p.owner.poll_timeout(), Some(at(3_100)));
     p.owner.handle_timeout(at(3_100));
+    let expired = TaskState::Done(Outcome::Failed(Cause::Expired));
+    assert_eq!(p.owner.task(&id).unwrap().state, expired);
+    let out = outputs(&mut p.owner);
+    assert!(notifications(&out).is_empty());
+    let [done] = requests(&out).try_into().unwrap();
+    assert_eq!(done.tag, tag(id, Purpose::Done));
+    assert_eq!(state_of(&done.payload).unwrap(), expired);
+    p.owner.handle_timeout(at(3_200));
+    assert!(!sends_anything(&outputs(&mut p.owner)));
+}
+
+#[test]
+fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    outputs(&mut p.owner);
+    for detail in [b"a", b"b"] {
+        p.owner
+            .update_task(at(1), id, TaskState::Running, detail.to_vec())
+            .unwrap();
+        let out = outputs(&mut p.owner);
+        assert!(requests(&out).is_empty());
+        let [(dst, channel, message)] = notifications(&out).try_into().unwrap();
+        assert_eq!((dst, channel), (node(1), id.channel()));
+        let Message::Status(s) = decode(&message).unwrap() else {
+            panic!("not a Status");
+        };
+        assert_eq!((s.state, s.detail), (TaskState::Running, detail.to_vec()));
+    }
+    p.owner
+        .update_task(at(2), id, TaskState::Done(Outcome::Ok), b"r".to_vec())
+        .unwrap();
+    let out = outputs(&mut p.owner);
+    assert!(notifications(&out).is_empty());
+    let [done] = requests(&out).try_into().unwrap();
     assert_eq!(
-        p.owner.task(&id).unwrap().state,
-        TaskState::Done(Outcome::Failed(Cause::Expired))
+        (done.dst, done.channel, done.deadline, done.tag),
+        (
+            node(1),
+            id.channel(),
+            ms(TASK_DONE_DEADLINE_MS),
+            tag(id, Purpose::Done)
+        )
     );
-    assert_eq!(sends(&mut p.owner).unwrap().len(), 1);
+    assert_eq!(p.owner.requests(), vec![done.tag]);
+    p.owner.handle_answered(
+        at(3),
+        done.tag,
+        Some(&encode(&Message::Receipt(id)).unwrap()),
+    );
+    assert!(p.owner.requests().is_empty());
+    assert!(outputs(&mut p.owner).is_empty());
+}
+
+#[test]
+fn an_update_that_changes_nothing_sends_nothing() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    p.owner
+        .update_task(at(1), id, TaskState::Running, b"a".to_vec())
+        .unwrap();
+    outputs(&mut p.owner);
+    let view = p
+        .owner
+        .update_task(at(2), id, TaskState::Running, b"a".to_vec())
+        .unwrap();
+    assert_eq!(
+        (view.state, view.detail),
+        (TaskState::Running, b"a".to_vec())
+    );
+    assert!(outputs(&mut p.owner).is_empty());
+}
+
+#[test]
+fn the_author_answers_a_done_request_with_a_receipt_and_unknown_when_not_held() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    let done = status(id, TaskState::Done(Outcome::Ok), b"r").unwrap();
+    let receipt = encode(&Message::Receipt(id)).unwrap();
+    for t in [1, 2] {
+        let response =
+            p.author
+                .handle_request(at(t), node(2), Some(id.channel()), ms(60_000), &done);
+        assert_eq!(response, receipt);
+    }
+    let view = p.author.task(&id).unwrap();
+    assert_eq!(
+        (view.state, view.detail),
+        (TaskState::Done(Outcome::Ok), b"r".to_vec())
+    );
+
+    let unknown = encode(&Message::Unknown(id)).unwrap();
+    let response = p
+        .author
+        .handle_request(at(3), node(3), Some(id.channel()), ms(60_000), &done);
+    assert_eq!(response, unknown);
+    let other = TaskId::from_bytes([0xee; 16]);
+    let response = p.author.handle_request(
+        at(4),
+        node(2),
+        Some(other.channel()),
+        ms(60_000),
+        &status(other, TaskState::Done(Outcome::Ok), b"").unwrap(),
+    );
+    assert_eq!(response, encode(&Message::Unknown(other)).unwrap());
+}
+
+#[test]
+fn a_status_in_the_same_state_replaces_the_detail() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    for detail in [b"a", b"b", b"a"] {
+        p.author.handle_notification(
+            at(1),
+            node(2),
+            Some(id.channel()),
+            &status(id, TaskState::Running, detail).unwrap(),
+        );
+        assert_eq!(p.author.task(&id).unwrap().detail, detail.to_vec());
+    }
+    assert_eq!(p.author.counters().statuses_dropped, 0);
+}
+
+#[test]
+fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let other = TaskId::from_bytes([0xee; 16]);
+    p.author.handle_answered(
+        at(1),
+        create.tag,
+        Some(&status(other, TaskState::Running, b"").unwrap()),
+    );
+    assert_eq!(p.author.counters().answers_dropped, 1);
+    assert!(p.author.task(&id).unwrap().lost);
+    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
+
+    p.author.handle_answered(
+        at(2),
+        tag(other, Purpose::Create),
+        Some(&status(other, TaskState::Running, b"").unwrap()),
+    );
+    p.author.handle_answered(
+        at(3),
+        create.tag,
+        Some(&status(id, TaskState::Running, b"").unwrap()),
+    );
+    assert_eq!(p.author.counters().answers_dropped, 3);
+    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
+
+    let mut q = Pair::new().unwrap();
+    let (id, create) = q.create(0, 10_000).unwrap();
+    q.author
+        .handle_answered(at(1), create.tag, Some(&[0xde, 0xad]));
+    assert_eq!(q.author.counters().answers_dropped, 1);
+    assert!(q.author.task(&id).unwrap().lost);
+
+    let mut r = Pair::new().unwrap();
+    let id = r.created(0, 10_000).unwrap();
+    r.owner
+        .update_task(at(1), id, TaskState::Done(Outcome::Ok), Vec::new())
+        .unwrap();
+    let [done] = requests(&outputs(&mut r.owner)).try_into().unwrap();
+    r.owner.handle_answered(
+        at(2),
+        done.tag,
+        Some(&status(id, TaskState::Done(Outcome::Ok), b"").unwrap()),
+    );
+    assert_eq!(r.owner.counters().answers_dropped, 1);
+    assert!(r.owner.requests().is_empty());
+}
+
+#[test]
+fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 600_000).unwrap();
+    let cancel = p.cancel(1, id).unwrap();
+    p.author.handle_request(
+        at(100),
+        node(2),
+        Some(id.channel()),
+        ms(60_000),
+        &status(id, TaskState::Done(Outcome::Ok), b"").unwrap(),
+    );
+    outputs(&mut p.author);
+    p.author.handle_timeout(at(100 + TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_some());
+    assert!(channels(&outputs(&mut p.author)).is_empty());
+    assert!(
+        p.author
+            .poll_timeout()
+            .is_none_or(|t| t > at(100 + TASK_RETENTION_MS))
+    );
+    p.author
+        .handle_answered(at(200 + TASK_RETENTION_MS), cancel.tag, None);
+    let due = p.author.poll_timeout().unwrap();
+    assert!(due <= at(200 + TASK_RETENTION_MS));
+    p.author.handle_timeout(at(200 + TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.author)),
+        vec![Output::CloseChannel {
+            peer: node(2),
+            channel: id.channel()
+        }]
+    );
+}
+
+#[test]
+fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 600_000).unwrap();
+    p.author.handle_restarted(at(10), node(2));
+    outputs(&mut p.author);
+    p.author.handle_timeout(at(10 + 2 * TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_some());
+    p.author.handle_timed_out(at(600_000), create.tag);
+    p.author.handle_timeout(at(600_000));
+    assert!(p.author.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.author)),
+        vec![Output::CloseChannel {
+            peer: node(2),
+            channel: id.channel()
+        }]
+    );
+}
+
+#[test]
+fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 100_000).unwrap();
+    p.deliver(0, &create, 100_000);
+    p.owner
+        .update_task(at(10), id, TaskState::Done(Outcome::Ok), Vec::new())
+        .unwrap();
+    let [done] = requests(&outputs(&mut p.owner)).try_into().unwrap();
+    p.owner.handle_timeout(at(10 + TASK_RETENTION_MS));
+    assert!(p.owner.task(&id).is_some());
+    p.owner.handle_timeout(at(100_000));
+    assert!(p.owner.task(&id).is_some());
+    p.owner.handle_answered(
+        at(100_001),
+        done.tag,
+        Some(&encode(&Message::Receipt(id)).unwrap()),
+    );
+    assert_eq!(p.owner.poll_timeout(), Some(at(100_000)));
+    p.owner.handle_timeout(at(100_001));
+    assert!(p.owner.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.owner)),
+        vec![Output::CloseChannel {
+            peer: node(1),
+            channel: id.channel()
+        }]
+    );
+
+    let mut q = Pair::new().unwrap();
+    let (id, create) = q.create(0, 100_000).unwrap();
+    q.deliver(0, &create, 100_000);
+    q.owner
+        .update_task(at(10), id, TaskState::Done(Outcome::Ok), Vec::new())
+        .unwrap();
+    let [done] = requests(&outputs(&mut q.owner)).try_into().unwrap();
+    q.owner.handle_timed_out(at(20), done.tag);
+    q.owner.handle_timeout(at(99_999));
+    assert!(q.owner.task(&id).is_some());
+    q.owner.handle_timeout(at(100_000));
+    assert!(q.owner.task(&id).is_none());
+}
+
+#[test]
+fn what_messaging_reports_about_an_author_changes_nothing_at_the_owner() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 600_000).unwrap();
+    p.deliver(1, &create, 600_000);
+    p.owner.handle_unreachable(at(2), node(1));
+    p.owner.handle_restarted(at(3), node(1));
+    p.owner.handle_peer_restarted(at(4), node(1), id.channel());
+    p.owner.handle_timeout(at(5 + TASK_LOST_GRACE_MS));
+    assert!(outputs(&mut p.owner).is_empty());
+    let view = p.owner.task(&id).unwrap();
+    assert_eq!(view.state, TaskState::Pending);
+    assert!(!view.lost);
 }
 
 #[test]
 fn the_agent_moves_only_forward() {
     let mut p = Pair::new().unwrap();
-    let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
+    let id = p.created(0, 10_000).unwrap();
     assert_eq!(
         p.owner
             .update_task(at(2), id, TaskState::Pending, Vec::new()),
@@ -403,6 +1147,8 @@ fn creation_checks_the_assignee_record() {
         },
     );
     assert_eq!(wrong, Err(CreateError::KindNotAccepted));
+    assert!(p.author.tasks().is_empty());
+    assert!(outputs(&mut p.author).is_empty());
 }
 
 #[test]
@@ -413,70 +1159,89 @@ fn a_kind_the_owner_no_longer_accepts_is_stored_failed() {
         .publish_entity(at(1), new_entity("e", 600_000, Vec::new()).unwrap())
         .unwrap();
     outputs(&mut p.owner);
-    p.owner.receive_sent(at(2), node(1), &create);
-    assert_eq!(
-        p.owner.task(&id).unwrap().state,
-        TaskState::Done(Outcome::Failed(Cause::KindNotAccepted))
-    );
+    let (response, out) = p.deliver(2, &create, 9_000);
+    let failed = TaskState::Done(Outcome::Failed(Cause::KindNotAccepted));
+    assert_eq!(p.owner.task(&id).unwrap().state, failed);
+    assert_eq!(state_of(&response).unwrap(), failed);
+    assert!(offered(&out).is_empty());
+    assert_eq!(requests(&out).len(), 1);
 }
 
 #[test]
 fn a_status_from_another_node_or_behind_is_not_applied() {
     let mut p = Pair::new().unwrap();
-    let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
-    outputs(&mut p.owner);
-    let report = |state| {
-        encode(&Message::Status(TaskStatus {
-            task: id,
-            report: Some(Report {
-                author: node(1),
-                owner: node(2),
-                assignee: eid("e").unwrap(),
-                kind: KIND,
-                state,
-                detail: Vec::new(),
-            }),
-        }))
-        .unwrap()
+    let (id, _) = p.create(0, 10_000).unwrap();
+    let notify = |p: &mut Pair, from: u8, bytes: &[u8]| {
+        p.author
+            .handle_notification(at(1), node(from), Some(id.channel()), bytes);
     };
-    p.author
-        .receive_sent(at(2), node(3), &report(TaskState::Done(Outcome::Ok)));
+    notify(
+        &mut p,
+        3,
+        &status(id, TaskState::Done(Outcome::Ok), b"").unwrap(),
+    );
     assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
-    p.author
-        .receive_sent(at(3), node(2), &report(TaskState::Running));
-    p.author
-        .receive_sent(at(4), node(2), &report(TaskState::Pending));
+    let inconsistent = encode(&Message::Status(TaskStatus {
+        task: id,
+        author: node(1),
+        owner: node(2),
+        assignee: eid("other").unwrap(),
+        kind: KIND,
+        state: TaskState::Running,
+        detail: Vec::new(),
+    }))
+    .unwrap();
+    notify(&mut p, 2, &inconsistent);
+    assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
+    notify(&mut p, 2, &status(id, TaskState::Running, b"").unwrap());
+    notify(&mut p, 2, &status(id, TaskState::Pending, b"").unwrap());
     assert_eq!(p.author.task(&id).unwrap().state, TaskState::Running);
-    p.author
-        .receive_sent(at(5), node(2), &report(TaskState::Done(Outcome::Ok)));
-    p.author.receive_sent(
-        at(6),
-        node(2),
-        &report(TaskState::Done(Outcome::Failed(Cause::Agent))),
+    notify(
+        &mut p,
+        2,
+        &status(id, TaskState::Done(Outcome::Ok), b"").unwrap(),
+    );
+    notify(
+        &mut p,
+        2,
+        &status(id, TaskState::Done(Outcome::Failed(Cause::Agent)), b"").unwrap(),
     );
     assert_eq!(
         p.author.task(&id).unwrap().state,
         TaskState::Done(Outcome::Ok)
     );
-    assert_eq!(p.author.counters().statuses_dropped, 3);
+    assert_eq!(p.author.counters().statuses_dropped, 4);
+    let unheld = TaskId::from_bytes([0xee; 16]);
+    p.author.handle_notification(
+        at(2),
+        node(2),
+        Some(unheld.channel()),
+        &status(unheld, TaskState::Running, b"").unwrap(),
+    );
+    assert_eq!(p.author.counters().statuses_dropped, 5);
 }
 
 #[test]
-fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_send() -> TestResult {
+fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> TestResult {
     let mut owner = engine(2);
     owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
     let (_, entity) = published(&mut owner).remove(0);
 
     let mut author = engine(1);
-    author.receive_sent(at(0), node(2), &entity);
+    let channel = Some(ChannelId::from_bytes([1; 16]));
+    assert!(
+        author
+            .handle_request(at(0), node(2), channel, ms(1), &entity)
+            .is_empty()
+    );
+    author.handle_notification(at(0), node(2), channel, &entity);
     assert_eq!(author.entity(at(0), &eid("e")?), None);
-    assert_eq!(author.counters().undecodable, 1);
+    assert_eq!(author.counters().undecodable, 2);
 
-    let mut p = Pair::new()?;
-    let (_, create) = p.create(0, 5_000)?;
+    let mut p = Pair::new().unwrap();
+    let (_, create) = p.create(0, 5_000).unwrap();
     p.owner
-        .receive_published(at(1), node(1), &topic("e")?, &create);
+        .handle_published(at(1), node(1), &topic("e")?, &create.payload);
     assert_eq!(p.owner.tasks(), Vec::new());
     assert_eq!(p.owner.counters().undecodable, 1);
     Ok(())
@@ -490,7 +1255,7 @@ fn a_lifetime_under_a_millisecond_is_not_zero() -> TestResult {
     entity.lifetime = short;
     assert_eq!(e.publish_entity(at(0), entity)?.entity.lifetime_ms, 1);
     assert!(e.entity(at(0), &eid("e")?).is_some());
-    let Creation::Local(task) = e.create_task(
+    let task = e.create_task(
         at(0),
         NewTask {
             assignee: eid("e")?,
@@ -498,11 +1263,19 @@ fn a_lifetime_under_a_millisecond_is_not_zero() -> TestResult {
             lifetime: short,
             spec: Vec::new(),
         },
-    )?
-    else {
-        return Err("not local".into());
-    };
+    )?;
+    assert_eq!(task.owner, node(1));
     assert_eq!(task.state, TaskState::Pending);
+
+    let mut p = Pair::new().unwrap();
+    let (_, create) = p.create(0, 1).unwrap();
+    let response =
+        p.owner
+            .handle_request(at(0), node(1), Some(create.channel), short, &create.payload);
+    assert_eq!(state_of(&response).unwrap(), TaskState::Pending);
+    let held = p.owner.tasks();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, TaskState::Pending);
     Ok(())
 }
 
@@ -515,10 +1288,10 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
     low.publish_entity(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
         .unwrap();
     for (t, p) in published(&mut high) {
-        low.receive_published(at(1), node(2), &t, &p);
+        low.handle_published(at(1), node(2), &t, &p);
     }
     for (t, p) in published(&mut low) {
-        high.receive_published(at(1), node(1), &t, &p);
+        high.handle_published(at(1), node(1), &t, &p);
     }
     assert_eq!(
         low.entity(at(1), &eid("x").unwrap()).unwrap().owner,
@@ -542,7 +1315,7 @@ fn an_expired_record_is_forgotten_and_taken_by_anyone() {
     low.publish_entity(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
         .unwrap();
     for (t, p) in published(&mut low) {
-        high.receive_published(at(0), node(1), &t, &p);
+        high.handle_published(at(0), node(1), &t, &p);
     }
     assert!(
         high.publish_entity(at(999), new_entity("x", 1_000, Vec::new()).unwrap())
@@ -566,12 +1339,12 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     gone.live = false;
     p.owner.publish_entity(at(1), gone).unwrap();
     for (t, b) in published(&mut p.owner) {
-        p.author.receive_published(at(2), node(2), &t, &b);
+        p.author.handle_published(at(2), node(2), &t, &b);
     }
     let record = p.author.entity(at(2), &eid("e").unwrap()).unwrap();
     assert!(!record.entity.live);
     let (id, create) = p.create(3, 10_000).unwrap();
-    p.owner.receive_sent(at(4), node(1), &create);
+    p.deliver(4, &create, 10_000);
     assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
 }
 
@@ -607,20 +1380,26 @@ fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() {
         lifetime: Duration::from_millis(1),
         spec: vec![0; len],
     };
-    let Creation::Remote(empty) = p.author.create_task(at(0), task(0)).unwrap() else {
-        panic!("remote");
-    };
-    let room = MAX_PAYLOAD_LEN - empty.payload().len();
+    let empty = encode(&Message::Create(Create {
+        task: TaskId::from_bytes([0; 16]),
+        author: node(1),
+        owner: node(2),
+        assignee: eid("e").unwrap(),
+        kind: KIND,
+        spec: Vec::new(),
+    }))
+    .unwrap();
+    let room = MAX_PAYLOAD_LEN - empty.len();
     assert_eq!(
         p.author.create_task(at(0), task(room + 1)),
         Err(CreateError::TooLarge)
     );
     assert!(p.author.create_task(at(0), task(room)).is_ok());
+    outputs(&mut p.author);
 
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.owner.receive_sent(at(1), node(1), &create);
-    let sent = sends(&mut p.owner).unwrap();
-    let room = MAX_PAYLOAD_LEN - encode(&sent[0].1).unwrap().len();
+    let (response, _) = p.deliver(1, &create, 10_000);
+    let room = MAX_PAYLOAD_LEN - response.len();
     assert_eq!(
         p.owner
             .update_task(at(2), id, TaskState::Running, vec![0; room + 1]),
@@ -641,21 +1420,17 @@ fn two_seeds_give_different_task_ids() {
             let mut e = Engine::new(node(1), 0, seed);
             e.publish_entity(at(0), new_entity("e", 1_000, vec![KIND]).unwrap())
                 .unwrap();
-            match e
-                .create_task(
-                    at(0),
-                    NewTask {
-                        assignee: eid("e").unwrap(),
-                        kind: KIND,
-                        lifetime: Duration::from_millis(1),
-                        spec: Vec::new(),
-                    },
-                )
-                .unwrap()
-            {
-                Creation::Local(v) => v.id,
-                Creation::Remote(p) => p.view().id,
-            }
+            e.create_task(
+                at(0),
+                NewTask {
+                    assignee: eid("e").unwrap(),
+                    kind: KIND,
+                    lifetime: Duration::from_millis(1),
+                    spec: Vec::new(),
+                },
+            )
+            .unwrap()
+            .id
         })
         .collect();
     assert_ne!(ids[0], ids[1]);
@@ -697,7 +1472,6 @@ fn a_kind_is_the_hash_of_its_name() {
         kind_if_accepted::<Drone, Arm>(&Drone),
         TaskKind::named("test/Arm")
     );
-    // FNV-1a 64 of the UTF-8 bytes, computed outside this crate.
     assert_eq!(EntityKind::named("").as_raw(), 0xcbf2_9ce4_8422_2325);
     assert_eq!(TaskKind::named("a").as_raw(), 0xaf63_dc4c_8601_ec8c);
     assert_eq!(
@@ -707,99 +1481,11 @@ fn a_kind_is_the_hash_of_its_name() {
     assert_ne!(TaskKind::of::<GoTo>(), TaskKind::of::<Arm>());
 }
 
-mod prop {
-    use proptest::prelude::*;
-
-    use super::*;
-
-    fn entity_bytes(version: u64) -> TestResult<Vec<u8>> {
-        encode(&Message::Entity(Entity {
-            kind: EntityKind::from_raw(1),
-            version,
-            live: true,
-            lifetime_ms: 1_000_000,
-            accepts: Vec::new(),
-            body: Vec::new(),
-        }))
-    }
-
-    proptest! {
-        #[test]
-        fn duplicated_and_reordered_versions_never_apply_an_older_one(
-            deliveries in proptest::collection::vec((1u8..4, 0u64..20), 1..60),
-        ) {
-            let mut e = engine(9);
-            let mut held: Option<(NodeId, u64)> = None;
-            for (origin, version) in deliveries {
-                e.receive_published(at(0), node(origin), &topic("x").unwrap(), &entity_bytes(version).unwrap());
-                let now = e.entity(at(0), &eid("x").unwrap()).map(|r| (r.owner, r.entity.version));
-                if let (Some((old_owner, old_version)), Some((owner, version))) = (held, now) {
-                    prop_assert!(owner <= old_owner);
-                    if owner == old_owner {
-                        prop_assert!(version >= old_version);
-                    }
-                }
-                held = now;
-            }
-        }
-
-        #[test]
-        fn duplicated_and_reordered_statuses_never_move_a_task_backwards(
-            statuses in proptest::collection::vec((0u8..8, any::<bool>(), 0u8..3), 1..60),
-        ) {
-            let mut p = Pair::new().unwrap();
-            let (id, _) = p.create(0, 10_000).unwrap();
-            let mut rank_seen = 0u8;
-            let mut done: Option<TaskState> = None;
-            for (code, from_owner, detail) in statuses {
-                let state = match code {
-                    0 => TaskState::Pending,
-                    1 => TaskState::Running,
-                    2 => TaskState::Done(Outcome::Ok),
-                    3 => TaskState::Done(Outcome::Failed(Cause::Agent)),
-                    4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
-                    5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
-                    6 => TaskState::Done(Outcome::Cancelled),
-                    _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-                };
-                let bytes = encode(&Message::Status(TaskStatus {
-                    task: id,
-                    report: Some(Report {
-                        author: node(1),
-                        owner: node(2),
-                        assignee: eid("e").unwrap(),
-                        kind: KIND,
-                        state,
-                        detail: vec![detail],
-                    }),
-                })).unwrap();
-                let src = if from_owner { node(2) } else { node(3) };
-                p.author.receive_sent(at(1), src, &bytes);
-                let held = p.author.task(&id).unwrap().state;
-                let rank = match held {
-                    TaskState::Pending => 0,
-                    TaskState::Running => 1,
-                    TaskState::Done(_) => 2,
-                };
-                prop_assert!(rank >= rank_seen);
-                rank_seen = rank;
-                if let Some(d) = done {
-                    prop_assert_eq!(held, d);
-                }
-                if held.is_done() {
-                    done = Some(held);
-                }
-            }
-        }
-    }
-}
-
 #[test]
 fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 3_000).unwrap();
-    p.owner.receive_sent(at(100), node(1), &create);
-    outputs(&mut p.owner);
+    p.deliver(100, &create, 3_000);
     assert_eq!(p.owner.pending(at(3_099)).len(), 1);
     assert!(p.owner.pending(at(3_100)).is_empty());
     assert!(matches!(
@@ -811,6 +1497,7 @@ fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
         p.owner.task(&id).unwrap().state,
         TaskState::Done(Outcome::Failed(Cause::Expired))
     );
+    assert_eq!(requests(&outputs(&mut p.owner)).len(), 1);
 }
 
 #[test]
@@ -821,39 +1508,34 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
         .unwrap();
     let mut author = engine(1);
     for (t, p) in published(&mut owner) {
-        author.receive_published(at(0), node(2), &t, &p);
+        author.handle_published(at(0), node(2), &t, &p);
     }
-    let Creation::Remote(pending) = author
-        .create_task(
-            at(0),
-            NewTask {
-                assignee: eid("e").unwrap(),
-                kind: KIND,
-                lifetime: Duration::from_mins(10),
-                spec: Vec::new(),
-            },
-        )
+    let id = author
+        .create_task(at(0), new_task(600_000).unwrap())
         .unwrap()
-    else {
-        panic!("expected a remote task");
-    };
-    let create = pending.payload().to_vec();
-    let id = author.commit(at(0), pending).id;
-    owner.receive_sent(at(10), node(1), &create);
+        .id;
+    let [create] = requests(&outputs(&mut author)).try_into().unwrap();
+    owner.handle_request(
+        at(10),
+        node(1),
+        Some(id.channel()),
+        ms(600_000),
+        &create.payload,
+    );
     owner
         .update_task(at(20), id, TaskState::Running, b"x".to_vec())
         .unwrap();
-    outputs(&mut owner);
     owner.handle_timeout(at(5_000));
     outputs(&mut owner);
-    owner.receive_sent(at(6_000), node(1), &create);
-    let replies = sends(&mut owner).unwrap();
+    let response = owner.handle_request(
+        at(6_000),
+        node(1),
+        Some(id.channel()),
+        ms(594_000),
+        &create.payload,
+    );
     assert_eq!(owner.counters().creates_dropped, 0);
-    assert_eq!(replies.len(), 1);
-    assert!(matches!(
-        &replies[0].1,
-        Message::Status(TaskStatus { report: Some(r), .. }) if r.state == TaskState::Running
-    ));
+    assert_eq!(state_of(&response).unwrap(), TaskState::Running);
 }
 
 fn bare(n: u8) -> Engine {
@@ -887,7 +1569,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
 
     let mut reader = bare(1);
     reader.subscribe(pattern("**")?)?;
-    reader.receive_published(at(0), node(2), &topic("drone-b")?, payload);
+    reader.handle_published(at(0), node(2), &topic("drone-b")?, payload);
     let record = reader.entity(at(0), &eid("drone-b")?).ok_or("not held")?;
     assert_eq!((record.id.as_str(), record.owner), ("drone-b", node(2)));
     assert!(reader.entity(at(0), &eid("drone-a")?).is_none());
@@ -944,8 +1626,8 @@ fn a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_c
     let (_, payload) = published(&mut owner).pop().ok_or("no publish")?;
     let mut reader = bare(1);
     reader.subscribe(pattern("drone**")?)?;
-    reader.receive_published(at(0), node(2), &topic("car-a")?, &payload);
-    reader.receive_published(at(0), node(2), &Topic::new(vec![b'd', 0xff])?, &payload);
+    reader.handle_published(at(0), node(2), &topic("car-a")?, &payload);
+    reader.handle_published(at(0), node(2), &Topic::new(vec![b'd', 0xff])?, &payload);
     assert_eq!(reader.entities(at(0)).count(), 0);
     let counters = reader.counters();
     assert_eq!((counters.unsubscribed, counters.undecodable), (1, 1));
@@ -965,7 +1647,7 @@ fn closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_nod
     reader.subscribe(pattern("drone-a")?)?;
     reader.subscribe(pattern("car-a")?)?;
     for (t, p) in published(&mut other) {
-        reader.receive_published(at(1), node(2), &t, &p);
+        reader.handle_published(at(1), node(2), &t, &p);
     }
     let ids = |e: &Engine| -> Vec<String> { e.entities(at(2)).map(|r| r.id.to_string()).collect() };
     assert_eq!(ids(&reader), vec!["car-a", "drone-a", "drone-b", "mine"]);
@@ -993,7 +1675,7 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() -> TestResult {
 
     let mut author = bare(1);
     for (t, p) in &sent {
-        author.receive_published(at(0), node(2), t, p);
+        author.handle_published(at(0), node(2), t, p);
     }
     assert_eq!(
         author.create_task(at(0), task()?),
@@ -1002,16 +1684,10 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() -> TestResult {
 
     author.subscribe(pattern("pump")?)?;
     for (t, p) in &sent {
-        author.receive_published(at(1), node(2), t, p);
+        author.handle_published(at(1), node(2), t, p);
     }
-    assert!(matches!(
-        author.create_task(at(1), task()?)?,
-        Creation::Remote(_)
-    ));
-    assert!(matches!(
-        owner.create_task(at(1), task()?)?,
-        Creation::Local(_)
-    ));
+    assert_eq!(author.create_task(at(1), task()?)?.owner, node(2));
+    assert_eq!(owner.create_task(at(1), task()?)?.owner, node(2));
     Ok(())
 }
 
@@ -1022,7 +1698,7 @@ fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> T
     let sent = published(&mut low);
     let mut high = bare(2);
     for (t, p) in &sent {
-        high.receive_published(at(0), node(1), t, p);
+        high.handle_published(at(0), node(1), t, p);
     }
     assert!(
         high.publish_entity(at(1), new_entity("x", 10_000, Vec::new())?)
@@ -1031,7 +1707,7 @@ fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> T
 
     high.subscribe(pattern("x")?)?;
     for (t, p) in &sent {
-        high.receive_published(at(2), node(1), t, p);
+        high.handle_published(at(2), node(1), t, p);
     }
     assert_eq!(
         high.publish_entity(at(3), new_entity("x", 10_000, Vec::new())?),
@@ -1040,72 +1716,123 @@ fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> T
     Ok(())
 }
 
-// Cancel (docs/adr/0014).
-
-fn cancel_requests(out: &[Output]) -> Vec<TaskView> {
-    out.iter()
-        .filter_map(|o| match o {
-            Output::Event(Event::TaskCancelRequested(v)) => Some(v.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn deliver_all(from: &mut Engine, from_id: NodeId, to: &mut Engine, now: u64) -> TestResult {
-    for (_, m) in sends(from)? {
-        to.receive_sent(at(now), from_id, &encode(&m)?);
-    }
+#[test]
+fn a_local_task_opens_no_channel_and_sends_nothing() -> TestResult {
+    let mut e = engine(1);
+    e.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
+    outputs(&mut e);
+    let view = e.create_task(at(1), new_task(10_000).unwrap())?;
+    assert_eq!((view.author, view.owner), (node(1), node(1)));
+    let mut out = outputs(&mut e);
+    assert_eq!(offered(&out).len(), 1);
+    e.handle_unreachable(at(2), node(1));
+    e.handle_restarted(at(3), node(1));
+    e.handle_peer_restarted(at(4), node(1), view.id.channel());
+    e.update_task(at(5), view.id, TaskState::Running, b"a".to_vec())?;
+    e.update_task(at(6), view.id, TaskState::Done(Outcome::Ok), Vec::new())?;
+    e.handle_timeout(at(5 + TASK_RETENTION_MS));
+    out.extend(outputs(&mut e));
+    assert!(!sends_anything(&out));
+    assert!(channels(&out).is_empty());
+    assert!(lost(&out).is_empty());
+    assert!(e.requests().is_empty());
+    assert!(e.task(&view.id).is_some());
+    e.handle_timeout(at(6 + TASK_RETENTION_MS));
+    assert!(e.task(&view.id).is_none());
+    assert!(channels(&outputs(&mut e)).is_empty());
     Ok(())
 }
 
 #[test]
-fn a_cancel_is_sent_at_once_as_a_create_before_a_status_and_a_query_after() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, _) = p.create(0, 10_000)?;
-    let view = p.author.cancel_task(at(10), id)?;
+fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 10_000).unwrap();
+    let view = p.author.cancel_task(at(10), id).unwrap();
     assert!(view.cancel_requested);
-    let sent = sends(&mut p.author)?;
-    let [(dst, Message::Create(c))] = sent.as_slice() else {
-        return Err(format!("expected one Create, got {sent:?}").into());
-    };
-    assert_eq!(*dst, node(2));
-    assert!(c.cancel);
-    assert_eq!(c.remaining_ms, 9_990);
+    let out = outputs(&mut p.author);
+    let [req] = requests(&out).try_into().unwrap();
+    assert_eq!(changed(&out).len(), 1);
     assert_eq!(
-        p.author.poll_timeout(),
-        Some(at(10 + TASK_RESEND_INTERVAL_MS))
+        (req.dst, req.channel, req.deadline, req.tag),
+        (
+            node(2),
+            id.channel(),
+            ms(TASK_CANCEL_DEADLINE_MS),
+            tag(id, Purpose::Cancel)
+        )
     );
+    assert_eq!(
+        decode(&req.payload).unwrap(),
+        Message::Cancel(Cancel {
+            task: id,
+            author: node(1),
+            owner: node(2),
+            assignee: eid("e").unwrap(),
+            kind: KIND,
+            remaining_ms: 9_990,
+            before_status: true,
+        })
+    );
+    assert_eq!(p.author.cancel_task(at(20), id), Ok(view));
+    assert!(outputs(&mut p.author).is_empty());
+    for t in [1_000, 9_000, 30_000, 59_000] {
+        p.author.handle_timeout(at(t));
+        assert!(!sends_anything(&outputs(&mut p.author)));
+    }
 
-    let mut q = Pair::new()?;
-    let (id, create) = q.create(0, 10_000)?;
-    q.owner.receive_sent(at(1), node(1), &create);
-    deliver_all(&mut q.owner, node(2), &mut q.author, 2)?;
-    q.author.cancel_task(at(3), id)?;
-    assert_eq!(sends(&mut q.author)?, vec![(node(2), query(id, true))]);
-    q.author.handle_timeout(at(3 + TASK_RESEND_INTERVAL_MS));
-    assert_eq!(sends(&mut q.author)?, vec![(node(2), query(id, true))]);
-    Ok(())
+    let mut q = Pair::new().unwrap();
+    let id = q.created(0, 10_000).unwrap();
+    let req = q.cancel(3, id).unwrap();
+    let Message::Cancel(c) = decode(&req.payload).unwrap() else {
+        panic!("not a Cancel");
+    };
+    assert!(!c.before_status);
 }
 
 #[test]
-fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
-    assert_eq!(offered(&outputs(&mut p.owner)).len(), 1);
-    p.author.cancel_task(at(2), id)?;
-    let sent = sends(&mut p.author)?;
-    let [(_, Message::Create(c))] = sent.as_slice() else {
-        return Err("expected a Create".into());
-    };
-    p.owner
-        .receive_sent(at(3), node(1), &encode(&Message::Create(c.clone()))?);
-    let owned = p.owner.task(&id).ok_or("owner forgot")?;
+fn a_cancel_waits_as_long_as_the_create_can_still_arrive() {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 600_000).unwrap();
+    let req = p.cancel(10, id).unwrap();
+    assert_eq!(req.deadline, ms(599_990));
+
+    let mut q = Pair::new().unwrap();
+    let id = q.created(0, 600_000).unwrap();
+    let req = q.cancel(10, id).unwrap();
+    assert_eq!(req.deadline, ms(TASK_CANCEL_DEADLINE_MS));
+}
+
+#[test]
+fn a_cancel_that_times_out_changes_nothing() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 600_000).unwrap();
+    let req = p.cancel(1, id).unwrap();
+    p.author.handle_timed_out(at(60_001), req.tag);
+    assert!(outputs(&mut p.author).is_empty());
+    let view = p.author.task(&id).unwrap();
+    assert!(view.cancel_requested);
+    assert!(!view.lost);
+    p.author.cancel_task(at(60_002), id).unwrap();
+    assert!(outputs(&mut p.author).is_empty());
+}
+
+#[test]
+fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let (response, out) = p.deliver(1, &create, 10_000);
+    assert_eq!(offered(&out).len(), 1);
+    p.answer(1, &create, &response);
+    let cancel = p.cancel(2, id).unwrap();
+    let (response, out) = p.deliver(3, &cancel, 60_000);
+    let owned = p.owner.task(&id).unwrap();
     assert_eq!(owned.state, TaskState::Done(Outcome::Cancelled));
     assert!(owned.detail.is_empty());
     assert!(p.owner.pending(at(4)).is_empty());
-    deliver_all(&mut p.owner, node(2), &mut p.author, 4)?;
-    let authored = p.author.task(&id).ok_or("author forgot")?;
+    assert!(offered(&out).is_empty());
+    assert_eq!(requests(&out).len(), 1);
+    p.answer(4, &cancel, &response);
+    let authored = p.author.task(&id).unwrap();
     assert_eq!(authored.state, TaskState::Done(Outcome::Cancelled));
     assert!(authored.cancel_requested);
     assert!(
@@ -1113,82 +1840,121 @@ fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() 
             .update_task(at(5), id, TaskState::Running, Vec::new())
             .is_err()
     );
-    Ok(())
 }
 
 #[test]
-fn a_cancel_that_arrives_before_the_create_stores_the_task_cancelled_and_never_offers_it()
--> TestResult {
-    let mut p = Pair::new()?;
-    let (id, plain) = p.create(0, 10_000)?;
-    p.author.cancel_task(at(1), id)?;
-    let sent = sends(&mut p.author)?;
-    let [(_, Message::Create(c))] = sent.as_slice() else {
-        return Err("expected a Create".into());
-    };
-    p.owner
-        .receive_sent(at(2), node(1), &encode(&Message::Create(c.clone()))?);
-    let out = outputs(&mut p.owner);
-    assert!(offered(&out).is_empty());
+fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_cancelled() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    let cancel = p.cancel(1, id).unwrap();
+    let (response, out) = p.deliver(2, &cancel, 60_000);
     assert_eq!(
-        p.owner.task(&id).ok_or("not stored")?.state,
+        out[0],
+        Output::OpenChannel {
+            peer: node(1),
+            channel: id.channel()
+        }
+    );
+    assert!(offered(&out).is_empty());
+    assert_eq!(requests(&out).len(), 1);
+    assert_eq!(
+        state_of(&response).unwrap(),
         TaskState::Done(Outcome::Cancelled)
     );
-    // The first copy, without the flag, arrives late and changes nothing.
-    p.owner.receive_sent(at(3), node(1), &plain);
-    let out = outputs(&mut p.owner);
-    assert!(offered(&out).is_empty());
+    let owned = p.owner.task(&id).unwrap();
+    assert_eq!(owned.state, TaskState::Done(Outcome::Cancelled));
+    assert!(owned.spec.is_empty());
+
+    let (response, out) = p.deliver(3, &create, 9_997);
     assert_eq!(
-        p.owner.task(&id).ok_or("forgot")?.state,
+        state_of(&response).unwrap(),
         TaskState::Done(Outcome::Cancelled)
     );
-    Ok(())
+    assert!(offered(&out).is_empty());
+    assert!(out.is_empty());
+    assert_eq!(
+        p.owner.task(&id).unwrap().state,
+        TaskState::Done(Outcome::Cancelled)
+    );
 }
 
 #[test]
-fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_queries_carry_it() -> TestResult
-{
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
+fn a_cancel_after_a_status_for_a_task_not_held_is_answered_unknown() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
+    let cancel = p.cancel(1, id).unwrap();
+    let mut restarted = engine(2);
+    restarted
+        .publish_entity(at(0), new_entity("e", 600_000, vec![KIND]).unwrap())
+        .unwrap();
+    outputs(&mut restarted);
+    let response = restarted.handle_request(
+        at(2),
+        node(1),
+        Some(id.channel()),
+        ms(60_000),
+        &cancel.payload,
+    );
+    assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
+    assert!(restarted.tasks().is_empty());
+    assert!(outputs(&mut restarted).is_empty());
+    assert_eq!(restarted.counters().cancels_dropped, 0);
+    let out = p.answer(3, &cancel, &response);
+    assert_eq!(lost(&out).len(), 1);
+    let view = p.author.task(&id).unwrap();
+    assert!(view.lost);
+    assert!(!view.state.is_done());
+}
+
+#[test]
+fn a_cancel_before_a_status_for_an_assignee_the_owner_does_not_publish_is_answered_unknown_and_counted()
+ {
+    let mut p = Pair::new().unwrap();
+    let (id, _) = p.create(0, 10_000).unwrap();
+    let cancel = p.cancel(1, id).unwrap();
+    let mut stranger = engine(3);
+    let response = stranger.handle_request(
+        at(2),
+        node(1),
+        Some(id.channel()),
+        ms(60_000),
+        &cancel.payload,
+    );
+    assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
+    assert_eq!(stranger.counters().cancels_dropped, 1);
+    assert!(stranger.tasks().is_empty());
+}
+
+#[test]
+fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arrive() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.deliver(1, &create, 10_000);
     p.owner
-        .update_task(at(2), id, TaskState::Running, b"half".to_vec())?;
+        .update_task(at(2), id, TaskState::Running, b"half".to_vec())
+        .unwrap();
     outputs(&mut p.owner);
-    let ask = encode(&query(id, true))?;
+    let cancel = p.cancel(2, id).unwrap();
     let mut told = Vec::new();
-    let mut replies = 0;
     for t in 3..10 {
-        p.owner.receive_sent(at(t), node(1), &ask);
-        let out = outputs(&mut p.owner);
+        let (response, out) = p.deliver(t, &cancel, 60_000);
+        assert_eq!(state_of(&response).unwrap(), TaskState::Running);
+        assert!(!sends_anything(&out));
         told.extend(cancel_requests(&out));
-        replies += out
-            .iter()
-            .filter(|o| matches!(o, Output::Send { .. }))
-            .count();
     }
     assert_eq!(told.len(), 1);
     assert!(told[0].cancel_requested);
-    assert_eq!(replies, 7);
-    let owned = p.owner.task(&id).ok_or("forgot")?;
+    let owned = p.owner.task(&id).unwrap();
     assert_eq!(owned.state, TaskState::Running);
     assert_eq!(owned.detail, b"half");
-    // A Create repeated with the flag does not tell it again either.
-    let mut c = match Message::decode(&create)? {
-        Message::Create(c) => c,
-        other => return Err(format!("not a Create: {other:?}").into()),
-    };
-    c.cancel = true;
-    p.owner
-        .receive_sent(at(11), node(1), &encode(&Message::Create(c))?);
-    assert!(cancel_requests(&outputs(&mut p.owner)).is_empty());
-    Ok(())
+    let (_, out) = p.deliver(11, &create, 9_000);
+    assert!(cancel_requests(&out).is_empty());
 }
 
 #[test]
-fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
+fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
     let cancelled = TaskState::Done(Outcome::Cancelled);
     assert_eq!(
         p.owner.update_task(at(2), id, cancelled, Vec::new()),
@@ -1198,7 +1964,8 @@ fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() -
         })
     );
     p.owner
-        .update_task(at(3), id, TaskState::Running, Vec::new())?;
+        .update_task(at(3), id, TaskState::Running, Vec::new())
+        .unwrap();
     assert_eq!(
         p.owner.update_task(at(4), id, cancelled, Vec::new()),
         Err(UpdateError::InvalidTransition {
@@ -1206,63 +1973,69 @@ fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() -
             to: cancelled
         })
     );
-    p.owner
-        .receive_sent(at(5), node(1), &encode(&query(id, true))?);
+    let cancel = p.cancel(5, id).unwrap();
+    p.deliver(5, &cancel, 60_000);
     let done = p
         .owner
-        .update_task(at(6), id, cancelled, b"stopped".to_vec())?;
+        .update_task(at(6), id, cancelled, b"stopped".to_vec())
+        .unwrap();
     assert_eq!(done.state, cancelled);
     assert_eq!(done.detail, b"stopped");
 
-    let mut q = Pair::new()?;
-    let (id, create) = q.create(0, 10_000)?;
-    q.owner.receive_sent(at(1), node(1), &create);
+    let mut q = Pair::new().unwrap();
+    let id = q.created(0, 10_000).unwrap();
     q.owner
-        .update_task(at(2), id, TaskState::Running, Vec::new())?;
-    q.owner
-        .receive_sent(at(3), node(1), &encode(&query(id, true))?);
+        .update_task(at(2), id, TaskState::Running, Vec::new())
+        .unwrap();
+    let cancel = q.cancel(3, id).unwrap();
+    q.deliver(3, &cancel, 60_000);
     let done = q
         .owner
-        .update_task(at(4), id, TaskState::Done(Outcome::Ok), b"made it".to_vec())?;
+        .update_task(at(4), id, TaskState::Done(Outcome::Ok), b"made it".to_vec())
+        .unwrap();
     assert_eq!(done.state, TaskState::Done(Outcome::Ok));
-    Ok(())
 }
 
 #[test]
-fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
-    outputs(&mut p.owner);
-    p.owner
-        .receive_sent(at(2), node(3), &encode(&query(id, true))?);
-    assert_eq!(p.owner.counters().queries_dropped, 1);
-    let mut forged = match Message::decode(&create)? {
-        Message::Create(c) => c,
-        other => return Err(format!("not a Create: {other:?}").into()),
+fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 10_000).unwrap();
+    p.deliver(1, &create, 10_000);
+    let cancel = p.cancel(1, id).unwrap();
+    let unknown = encode(&Message::Unknown(id)).unwrap();
+    let response = p.owner.handle_request(
+        at(2),
+        node(3),
+        Some(id.channel()),
+        ms(60_000),
+        &cancel.payload,
+    );
+    assert_eq!(response, unknown);
+    assert_eq!(p.owner.counters().cancels_dropped, 1);
+    let Message::Cancel(c) = decode(&cancel.payload).unwrap() else {
+        panic!("not a Cancel");
     };
-    forged.cancel = true;
-    p.owner
-        .receive_sent(at(3), node(3), &encode(&Message::Create(forged.clone()))?);
-    assert_eq!(p.owner.counters().creates_dropped, 1);
-    // A Create claiming another author, from that author, does not match the task.
-    let other = Create {
+    let other = Cancel {
         author: node(3),
-        ..forged
+        ..c
     };
-    p.owner
-        .receive_sent(at(4), node(3), &encode(&Message::Create(other))?);
-    assert_eq!(p.owner.counters().creates_dropped, 2);
-    assert!(sends(&mut p.owner)?.is_empty());
-    assert_eq!(p.owner.task(&id).ok_or("forgot")?.state, TaskState::Pending);
-    Ok(())
+    let response = p.owner.handle_request(
+        at(3),
+        node(3),
+        Some(id.channel()),
+        ms(60_000),
+        &encode(&Message::Cancel(other)).unwrap(),
+    );
+    assert_eq!(response, unknown);
+    assert_eq!(p.owner.counters().cancels_dropped, 2);
+    assert!(!sends_anything(&outputs(&mut p.owner)));
+    assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
 }
 
 #[test]
-fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
+fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() {
+    let mut p = Pair::new().unwrap();
+    let id = p.created(0, 10_000).unwrap();
     assert_eq!(
         p.owner.cancel_task(at(2), id),
         Err(CancelError::UnknownTask)
@@ -1272,75 +2045,209 @@ fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() -> 
         Err(CancelError::UnknownTask)
     );
     p.owner
-        .update_task(at(3), id, TaskState::Done(Outcome::Ok), Vec::new())?;
-    deliver_all(&mut p.owner, node(2), &mut p.author, 4)?;
+        .update_task(at(3), id, TaskState::Done(Outcome::Ok), Vec::new())
+        .unwrap();
+    p.relay_from_owner(4);
+    outputs(&mut p.author);
     assert_eq!(p.author.cancel_task(at(5), id), Err(CancelError::Ended));
-    assert!(sends(&mut p.author)?.is_empty());
+    assert!(outputs(&mut p.author).is_empty());
+}
 
-    let mut lost = Pair::new()?;
-    let (id, create) = lost.create(0, 10_000)?;
-    lost.owner.receive_sent(at(1), node(1), &create);
-    deliver_all(&mut lost.owner, node(2), &mut lost.author, 2)?;
-    let unknown = encode(&Message::Status(TaskStatus {
-        task: id,
-        report: None,
-    }))?;
-    lost.author.receive_sent(at(3), node(2), &unknown);
-    assert!(lost.author.task(&id).ok_or("forgot")?.lost);
-    assert_eq!(lost.author.cancel_task(at(4), id), Err(CancelError::Ended));
-    Ok(())
+#[test]
+fn a_lost_task_can_be_cancelled() {
+    let mut p = Pair::new().unwrap();
+    let (id, create) = p.create(0, 600_000).unwrap();
+    p.author.handle_timed_out(at(1), create.tag);
+    assert!(p.author.task(&id).unwrap().lost);
+    outputs(&mut p.author);
+    let view = p.author.cancel_task(at(2), id).unwrap();
+    assert!(view.cancel_requested);
+    assert!(view.lost);
+    let [req] = requests(&outputs(&mut p.author)).try_into().unwrap();
+    assert_eq!(req.tag, tag(id, Purpose::Cancel));
+    let Message::Cancel(c) = decode(&req.payload).unwrap() else {
+        panic!("not a Cancel");
+    };
+    assert!(c.before_status);
+    let (response, out) = p.deliver(3, &req, 60_000);
+    assert!(offered(&out).is_empty());
+    p.answer(4, &req, &response);
+    let view = p.author.task(&id).unwrap();
+    assert!(!view.lost);
+    assert_eq!(view.state, TaskState::Done(Outcome::Cancelled));
 }
 
 #[test]
 fn a_task_this_node_authored_and_owns_is_cancelled_here() -> TestResult {
     let mut e = engine(1);
     e.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
-    let new = || -> TestResult<NewTask> {
-        Ok(NewTask {
-            assignee: eid("e")?,
-            kind: KIND,
-            lifetime: Duration::from_secs(10),
-            spec: Vec::new(),
-        })
-    };
-    let Creation::Local(pending) = e.create_task(at(1), new()?)? else {
-        return Err("expected a local task".into());
-    };
+    let pending = e.create_task(at(1), new_task(10_000).unwrap())?;
     let view = e.cancel_task(at(2), pending.id)?;
     assert_eq!(view.state, TaskState::Done(Outcome::Cancelled));
     assert_eq!(e.cancel_task(at(3), pending.id), Err(CancelError::Ended));
 
-    let Creation::Local(running) = e.create_task(at(4), new()?)? else {
-        return Err("expected a local task".into());
-    };
+    let running = e.create_task(at(4), new_task(10_000).unwrap())?;
     e.update_task(at(5), running.id, TaskState::Running, Vec::new())?;
     outputs(&mut e);
     e.cancel_task(at(6), running.id)?;
     let out = outputs(&mut e);
     assert_eq!(cancel_requests(&out).len(), 1);
-    assert!(!out.iter().any(|o| matches!(o, Output::Send { .. })));
+    assert!(!sends_anything(&out));
     e.update_task(
         at(7),
         running.id,
         TaskState::Done(Outcome::Cancelled),
         Vec::new(),
     )?;
+    assert!(!sends_anything(&outputs(&mut e)));
     Ok(())
 }
 
-#[test]
-fn after_the_owner_restarts_a_cancel_is_answered_unknown_and_the_task_is_lost() -> TestResult {
-    let mut p = Pair::new()?;
-    let (id, create) = p.create(0, 10_000)?;
-    p.owner.receive_sent(at(1), node(1), &create);
-    deliver_all(&mut p.owner, node(2), &mut p.author, 2)?;
-    let mut restarted = engine(2);
-    p.author.cancel_task(at(3), id)?;
-    deliver_all(&mut p.author, node(1), &mut restarted, 4)?;
-    deliver_all(&mut restarted, node(2), &mut p.author, 5)?;
-    let view = p.author.task(&id).ok_or("forgot")?;
-    assert!(view.lost);
-    assert!(!view.state.is_done());
-    assert!(restarted.tasks().is_empty());
-    Ok(())
+mod prop {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn entity_bytes(version: u64) -> TestResult<Vec<u8>> {
+        encode(&Message::Entity(Entity {
+            kind: EntityKind::from_raw(1),
+            version,
+            live: true,
+            lifetime_ms: 1_000_000,
+            accepts: Vec::new(),
+            body: Vec::new(),
+        }))
+    }
+
+    fn state(code: u8) -> TaskState {
+        match code % 8 {
+            0 => TaskState::Pending,
+            1 => TaskState::Running,
+            2 => TaskState::Done(Outcome::Ok),
+            3 => TaskState::Done(Outcome::Failed(Cause::Agent)),
+            4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
+            5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
+            6 => TaskState::Done(Outcome::Cancelled),
+            _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn duplicated_and_reordered_versions_never_apply_an_older_one(
+            deliveries in proptest::collection::vec((1u8..4, 0u64..20), 1..60),
+        ) {
+            let mut e = engine(9);
+            let mut held: Option<(NodeId, u64)> = None;
+            for (origin, version) in deliveries {
+                e.handle_published(at(0), node(origin), &topic("x").unwrap(), &entity_bytes(version).unwrap());
+                let now = e.entity(at(0), &eid("x").unwrap()).map(|r| (r.owner, r.entity.version));
+                if let (Some((old_owner, old_version)), Some((owner, version))) = (held, now) {
+                    prop_assert!(owner <= old_owner);
+                    if owner == old_owner {
+                        prop_assert!(version >= old_version);
+                    }
+                }
+                held = now;
+            }
+        }
+
+        #[test]
+        fn duplicated_and_reordered_statuses_never_move_a_task_backwards(
+            statuses in proptest::collection::vec((0u8..8, any::<bool>(), 0u8..3, 0u8..3), 1..60),
+        ) {
+            let mut p = Pair::new().unwrap();
+            let (id, _) = p.create(0, 10_000).unwrap();
+            let mut held = TaskState::Pending;
+            let mut done: Option<TaskState> = None;
+            for (code, from_owner, detail, path) in statuses {
+                let bytes = status(id, state(code), &[detail]).unwrap();
+                let src = if from_owner { node(2) } else { node(3) };
+                match path {
+                    0 => p.author.handle_notification(at(1), src, Some(id.channel()), &bytes),
+                    1 => {
+                        let response = p.author.handle_request(at(1), src, Some(id.channel()), ms(1), &bytes);
+                        let expected = if from_owner { Message::Receipt(id) } else { Message::Unknown(id) };
+                        prop_assert_eq!(decode(&response).unwrap(), expected);
+                    }
+                    _ => p.author.handle_answered(at(1), tag(id, Purpose::Create), Some(&bytes)),
+                }
+                let now = p.author.task(&id).unwrap().state;
+                prop_assert!(now >= held);
+                if let Some(d) = done {
+                    prop_assert_eq!(now, d);
+                }
+                if now.is_done() {
+                    done = Some(now);
+                }
+                held = now;
+            }
+        }
+
+        #[test]
+        fn a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed(
+            ops in proptest::collection::vec((0u8..10, 0u64..20_000), 1..80),
+        ) {
+            let mut p = Pair::new().unwrap();
+            let mut now = 0u64;
+            let mut ids: Vec<TaskId> = Vec::new();
+            let mut to_owner: Vec<Req> = Vec::new();
+            for (op, arg) in ops {
+                let pick = |ids: &[TaskId]| ids.get(usize::try_from(arg).unwrap() % ids.len().max(1)).copied();
+                match op {
+                    0 => {
+                        let view = p.author.create_task(at(now), new_task(arg).unwrap()).unwrap();
+                        ids.push(view.id);
+                    }
+                    1 => if let Some(req) = to_owner.first().cloned() {
+                        let response = p.owner.handle_request(at(now), node(1), Some(req.channel), ms(arg), &req.payload);
+                        p.author.handle_answered(at(now), req.tag, Some(&response));
+                        to_owner.remove(0);
+                    },
+                    2 => if let Some(id) = pick(&ids) {
+                        let _ = p.owner.update_task(at(now), id, TaskState::Running, vec![u8::try_from(arg % 3).unwrap()]);
+                    },
+                    3 => if let Some(id) = pick(&ids) {
+                        let _ = p.owner.update_task(at(now), id, TaskState::Done(Outcome::Ok), Vec::new());
+                    },
+                    4 => if let Some(id) = pick(&ids) {
+                        let _ = p.author.cancel_task(at(now), id);
+                    },
+                    5 => p.author.handle_unreachable(at(now), node(2)),
+                    6 => p.author.handle_reachable(at(now), node(2)),
+                    7 => p.author.handle_restarted(at(now), node(2)),
+                    8 => if let Some(req) = to_owner.first().cloned() {
+                        p.author.handle_timed_out(at(now), req.tag);
+                        to_owner.remove(0);
+                    },
+                    _ => {
+                        now += arg;
+                        for e in [&mut p.author, &mut p.owner] {
+                            let pending: Vec<TaskId> = e.pending(Time::ZERO).iter().map(|v| v.id).collect();
+                            e.handle_timeout(at(now));
+                            let out = outputs(e);
+                            prop_assert!(notifications(&out).is_empty());
+                            for req in requests(&out) {
+                                prop_assert_eq!(req.tag.purpose, Purpose::Done);
+                                prop_assert!(pending.contains(&req.tag.task));
+                                prop_assert_eq!(
+                                    e.task(&req.tag.task).map(|v| v.state),
+                                    Some(TaskState::Done(Outcome::Failed(Cause::Expired)))
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+                to_owner.extend(requests(&outputs(&mut p.author)));
+                let owner_out = outputs(&mut p.owner);
+                for req in requests(&owner_out) {
+                    let response = p.author.handle_request(at(now), node(2), Some(req.channel), req.deadline, &req.payload);
+                    p.owner.handle_answered(at(now), req.tag, Some(&response));
+                }
+                outputs(&mut p.author);
+                outputs(&mut p.owner);
+            }
+        }
+    }
 }
