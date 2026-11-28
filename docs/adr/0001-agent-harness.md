@@ -1,6 +1,7 @@
 # 0001: Agent harness before code
 
-Status: accepted
+Status: accepted. Amended by ADR 0020: agent hooks run `cargo xtask lint` on stop, and
+the git hook is pre-commit, not pre-push.
 
 ## Context
 

@@ -5,7 +5,25 @@ use crate::{Failure, Outcome, arch, ratchet, selftest};
 
 const CANARY: &str = "harness-canary";
 
+pub(crate) fn lint(root: &Path) -> Outcome {
+    static_steps(root)?;
+    eprintln!("\nlint: all gates passed");
+    Ok(())
+}
+
 pub(crate) fn check(root: &Path) -> Outcome {
+    static_steps(root)?;
+    step("tests", || tests(root))?;
+    step("doctests", || {
+        cargo(root, &["test", "--doc", "--workspace", "--exclude", CANARY])
+    })?;
+    eprintln!("\ncheck: all gates passed");
+    Ok(())
+}
+
+/// The static gate: every step of `check` that runs no test. The agent Stop hook
+/// runs only these, through `lint` (docs/adr/0020).
+fn static_steps(root: &Path) -> Outcome {
     step("fmt", || {
         cargo(root, &["fmt", "--all", "--", "--check"])
             .map_err(|e| with_hint(e, "run `cargo xtask fmt`"))
@@ -27,13 +45,7 @@ pub(crate) fn check(root: &Path) -> Outcome {
                 "warnings",
             ],
         )
-    })?;
-    step("tests", || tests(root))?;
-    step("doctests", || {
-        cargo(root, &["test", "--doc", "--workspace", "--exclude", CANARY])
-    })?;
-    eprintln!("\ncheck: all gates passed");
-    Ok(())
+    })
 }
 
 pub(crate) fn ci(root: &Path) -> Outcome {
@@ -83,7 +95,9 @@ pub(crate) fn install_git_hooks(root: &Path) -> Outcome {
             .current_dir(root),
         "git config core.hooksPath",
     )?;
-    eprintln!("git hooks installed: .githooks/pre-push runs `cargo xtask check`");
+    eprintln!(
+        "git hooks installed: .githooks/pre-commit runs `cargo xtask check` unless only Markdown is staged"
+    );
     Ok(())
 }
 

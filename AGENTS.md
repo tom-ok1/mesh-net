@@ -11,9 +11,10 @@ Messaging crates never interpret payloads. Entities and tasks live in `coordinat
 The types of a particular application (what a drone is, what GoTo means) are out of
 scope for the whole repository; they stay in the application.
 
-## Commands (identical locally, in hooks, in pre-push and in CI)
+## Commands (identical locally, in hooks, in pre-commit and in CI)
 
-- `cargo xtask check`: fast gate (fmt, comments, arch-check, ratchet, clippy, tests, doctests)
+- `cargo xtask lint`: static gate (fmt, comments, arch-check, ratchet, clippy); runs when an agent stops
+- `cargo xtask check`: fast gate (lint + tests, doctests); runs on every commit that stages anything but Markdown (docs/adr/0020)
 - `cargo xtask ci`: check + lint-selftest + ast-grep rule tests + cargo-deny
 - `cargo xtask fmt`: format
 - `cargo xtask install-git-hooks`: once per clone

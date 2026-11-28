@@ -1,5 +1,7 @@
 //! Single entry point for every gate. The same commands run locally, in agent
-//! hooks, in the git pre-push hook and in CI.
+//! hooks, in the git pre-commit hook and in CI: `lint` when an agent stops,
+//! `check` on a commit that stages anything but Markdown, `ci` in CI
+//! (docs/adr/0020).
 
 mod arch;
 mod hooks;
@@ -14,7 +16,8 @@ const USAGE: &str = "\
 cargo xtask <command>
 
 Gates:
-  check            fast gate: fmt, ast-grep, arch-check, ratchet, clippy, tests, doctests
+  lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
+  check            fast gate: lint + tests, doctests (git pre-commit hook, unless only Markdown is staged)
   ci               check + lint-selftest + ast-grep rule tests + cargo-deny
 
 Individual steps:
@@ -27,6 +30,7 @@ Individual steps:
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
   hook stop        Claude Code Stop hook (reads hook JSON on stdin)
+  pre-commit       git pre-commit hook: check, skipped when only Markdown is staged
   install-git-hooks  point git at .githooks/
 ";
 
@@ -35,6 +39,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let root = workspace_root();
     let result = match args.as_slice() {
+        ["lint"] => run::lint(&root),
         ["check"] => run::check(&root),
         ["ci"] => run::ci(&root),
         ["fmt"] => run::fmt(&root),
@@ -44,6 +49,7 @@ fn main() -> ExitCode {
         ["comments"] => run::comments(&root, &[]),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),
+        ["pre-commit"] => hooks::pre_commit(&root),
         ["install-git-hooks"] => run::install_git_hooks(&root),
         _ => {
             eprint!("{USAGE}");
