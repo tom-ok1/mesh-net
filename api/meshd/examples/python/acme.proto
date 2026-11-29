@@ -1,0 +1,30 @@
+// The application types of the drone example (drone.py and ../drone.rs).
+// They belong to the application, not to meshd: meshd only carries their names
+// and their encoded bytes.
+
+syntax = "proto3";
+
+package acme;
+
+// The body of a drone entity.
+message Drone {
+  string name = 1;
+  uint32 battery = 2;
+}
+
+// A task: fly to (x, y).
+message GoTo {
+  sint32 x = 1;
+  sint32 y = 2;
+}
+
+// The feedback of a GoTo while it runs.
+message Progress {
+  uint32 percent = 1;
+}
+
+// The result of a GoTo.
+message Arrived {
+  sint32 x = 1;
+  sint32 y = 2;
+}

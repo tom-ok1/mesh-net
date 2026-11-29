@@ -5,25 +5,28 @@ contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer i
 docs/adr/0011, the messaging contract and the coordination layer's name in docs/adr/0012,
 publishing to subscribers in docs/adr/0013, how coordination starts and the in-memory
 link in docs/adr/0015, the messaging layer's name in docs/adr/0016, who owns a
-messaging node in docs/adr/0017, that the repository ships no binary in docs/adr/0018,
-and the model layer and its port in docs/adr/0022. Crate names and boundaries are enforced by `harness/arch.toml`.
+messaging node in docs/adr/0017, the model layer and its port in docs/adr/0022, and the
+API layer, protobuf bodies and the one binary the repository ships, meshd, in
+docs/adr/0027 (which amends docs/adr/0018). Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
 | Layer | What it does | What it knows | Directory |
 |-------|--------------|---------------|-----------|
-| Application | Uses coordination | Its domain types | other repositories |
+| Application | Uses coordination, embedded in Rust or through meshd | Its domain types | other repositories |
+| API | One node served over gRPC on a Unix domain socket, and the contract mesh.proto | Type names, which it hashes into kinds; bodies are opaque | `api/` |
 | Coordination | Entities and tasks | That an entity has an owner and a version, that a task has a state | `coordination/` |
 | Messaging | Links, identity, membership, dissemination | Nodes, links, routes; payloads are opaque | `messaging/` |
 | Model | What coordination and messaging share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it | Node ids, topics, events; no frame, no link, no async runtime | `model/` |
 
-    coordination  ->  model  <-  messaging
+    api  ->  coordination  ->  model  <-  messaging
 
 The layer of a crate is the directory it lives in. Dependencies point downward only,
 and any crate may depend on a crate of the model layer. A coordination crate reaches
 the messaging layer only through the contract crates messaging-node and messaging-sim,
 dev dependencies included, and through messaging-link-memory as a dev dependency only
-(R-017, `cargo xtask arch-check`).
+(R-017, `cargo xtask arch-check`). The same holds for a crate of the API layer, whose
+entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 
 ## Model crates (`model/`)
 
@@ -61,7 +64,7 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body (docs/adr/0027). Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node (docs/adr/0015, docs/adr/0022); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | model, coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node (docs/adr/0015, docs/adr/0022); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd (docs/adr/0027) | model, coordination-proto, messaging-node; messaging-link-memory in tests |
 
 ```
 model           ← coordination-proto ← coordination-sim
@@ -77,10 +80,37 @@ with one call, `coordination_node::start(Config)`; `Config` holds what a node mu
 told to join a mesh (key, listen address, trusted nodes, static dials, discovery) and
 nothing that tunes one. Whatever else, such as its own link or protocol timing, it
 builds with messaging-node and passes to `start_on`. coordination-node re-exports from
-messaging-node and model only the types its own signatures name.
+messaging-node and model only the types its own signatures name, and `node_id`, which
+turns a seed into the `NodeId` that `Config::trust` takes. An application in another
+language runs meshd instead (API crates, below).
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
 does in its own; no other coordination file does (R-001, R-002).
+
+## API crates (`api/`)
+
+| Crate | Role | May depend on (workspace) |
+|-------|------|---------------------------|
+| api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and the tonic client and server stubs generated from it when the crate is built, by protox, a protobuf compiler written in Rust, so no build needs `protoc`. No logic (docs/adr/0027) | — |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` and serves it (docs/adr/0027) | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+
+```
+api-grpc ← meshd → coordination-node
+messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
+```
+
+One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
+told on its command line what `Config` holds and the socket path; `meshd node-id`
+prints the id of a seed. Who may open the socket may use the node; there is no TCP
+listener. meshd holds no type: a request names a type by its protobuf full name,
+meshd hashes it into the kind, and a reading call fills in the name of each record
+whose kind is one the client declared. It maps each call to the raw interface of
+coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
+`task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. Its streams
+are built inside each call; nothing is spawned. A client in another language is
+generated from mesh.proto by that language's own tools; the repository ships the
+contract, not the clients. meshd installs no tracing subscriber (R-019), so it
+prints nothing but the error it exits with.
 
 ## The messaging contract
 

@@ -4,11 +4,23 @@
 // domain socket; whoever may open the socket may use the node. An application in
 // any language generates a client from this file with its own gRPC tools.
 //
+// Connecting
+//
+//   The target is "unix:<socket path>". A client built on gRPC's C core (Python,
+//   C++, Ruby, PHP) sends a path that holds a "/" percent-encoded as its
+//   ":authority", which meshd's HTTP/2 server refuses: every call fails with
+//   INTERNAL and "RST_STREAM with error code 1". Such a client sets the channel
+//   option "grpc.default_authority" to a plain name such as "localhost".
+//
 // Entities and tasks
 //
 //   An entity is shared state: an id, a type, and a body that only the node that
 //   publishes it writes. A task is a command for an entity: its author creates it,
 //   and the node that publishes the entity runs it, from PENDING to RUNNING to DONE.
+//   A node holds a record of another node's entity only from a publish made while
+//   it subscribes to the entity: a Subscribe or RunTask opened after a publish
+//   waits for the next one. A publisher that wants to be found publishes again at
+//   an interval, well inside the lifetime.
 //
 // Types are names in, kinds and names out
 //

@@ -1,14 +1,15 @@
 # mesh
 
-P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers over a model layer they share (docs/adr/0010, docs/adr/0016, docs/adr/0022):
+P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers over a model layer they share, and an API layer above them (docs/adr/0010, docs/adr/0016, docs/adr/0022, docs/adr/0027):
 
 | Layer | What it does | Where |
 |-------|--------------|-------|
+| API | The daemon meshd, one node served over gRPC on a Unix domain socket, and its contract mesh.proto (docs/adr/0027) | `api/` |
 | Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011, docs/adr/0012) | `coordination/` |
 | Messaging | Links, identity, membership, dissemination: requests, notifications, `publish` (docs/adr/0021) | `messaging/` |
 | Model | What both share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it (docs/adr/0022) | `model/` |
 
-Messaging crates never interpret payloads. Entities and tasks live in `coordination/`.
+Messaging crates never interpret payloads, and meshd never decodes a body. Entities and tasks live in `coordination/`.
 The types of a particular application (what a drone is, what GoTo means) are out of
 scope for the whole repository; they stay in the application.
 
@@ -28,7 +29,7 @@ simulations, which only `cargo xtask ci` runs (docs/adr/0025).
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    coordination  ->  model  <-  messaging
+    api  ->  coordination  ->  model  <-  messaging
 
     model ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node
                                                              messaging-link ← messaging-link-quinn ← messaging-node
@@ -36,6 +37,7 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
     model ← coordination-proto (sans-IO) ← coordination-sim (+ messaging-sim)
                                       ← coordination-node (+ messaging-node)
     model ← messaging-proto, messaging-runtime, messaging-node, coordination-sim, coordination-node
+    api-grpc (mesh.proto, no workspace dependency) ← meshd → coordination-node
 
 - messaging-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - messaging-runtime is generic over the messaging-link contract. Only messaging-node picks a concrete link.
@@ -43,9 +45,13 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
   `LinkRuntime` implements it, messaging-node hands a started node out as `Box<dyn Messaging>`.
 - Dependencies point downward only, and any crate may depend on model. Coordination reaches the messaging layer
   only through messaging-node and messaging-sim, and through messaging-link-memory in dev dependencies only (R-017).
-- Applications start coordination with `coordination_node::start(Config)`; an embedder with
-  its own link builds the mesh node with messaging-node and passes it, a `Box<dyn Messaging>`,
-  to `start_on` (docs/adr/0015, docs/adr/0022).
+  meshd depends on api-grpc and coordination-node only, and its tests on messaging-node and messaging-link-memory
+  besides; coordination-node re-exports what meshd needs from below, `node_id` among it.
+- An application uses the mesh in one of two ways. In Rust it embeds coordination-node and starts a node with
+  `coordination_node::start(Config)`; an embedder with its own link builds the mesh node with messaging-node and
+  passes it, a `Box<dyn Messaging>`, to `start_on` (docs/adr/0015, docs/adr/0022). In any language it runs
+  `meshd` and talks to it over gRPC, with a client generated from `api/api-grpc/proto/mesh/v1/mesh.proto`
+  (docs/adr/0027).
 
 ## Rules
 
