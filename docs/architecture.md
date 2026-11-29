@@ -119,6 +119,18 @@ This is what makes deterministic simulation (messaging-sim) and model checking p
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
 (R-016, ast-grep), and forbidden calls anywhere outside sanctioned sites (R-001..R-005, clippy).
 
+## <a id="tracing"></a>Tracing
+
+Each node traces itself, and the ids the protocol carries join the traces of several
+nodes (docs/adr/0024). The pure crates of R-016 and the link contract messaging-link
+name no `tracing` or `log` crate (R-018): what they drop or fail at leaves as a value
+or an error. The crates that emit are the ones that drive them or do I/O:
+messaging-runtime and messaging-link-quinn depend on `tracing`, without its proc
+macros, and coordination-node will (step 3 of docs/adr/0024). The subscriber stamps
+and times what they emit; no crate reads a clock for it. No product crate installs a
+subscriber or an exporter (R-019): the application chooses one, and tests may install
+one through a dev dependency.
+
 ## <a id="links"></a>Links are swappable
 
 A *link* is a point-to-point connection between two neighbouring nodes. QUIC (quinn)
