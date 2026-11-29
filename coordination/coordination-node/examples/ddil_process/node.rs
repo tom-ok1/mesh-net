@@ -4,13 +4,18 @@
 //! node's clock, so the records of several processes line up. Every other line is a
 //! [`Command`], carried out by the same [`App`] as the in-process run, which writes
 //! each record as one line on stdout. `stop`, a final sample or the end of stdin
-//! ends the process; diagnostics go to stderr. The runtime is shut down without
-//! waiting for the read of stdin, which tokio cannot cancel.
+//! ends the process. The runtime is shut down without waiting for the read of stdin,
+//! which tokio cannot cancel.
+//!
+//! stderr is the node's log: before the node starts, the process installs the
+//! subscriber of [`super::trace`], which writes every event of this repository's
+//! crates from `--log` up (default INFO), and quinn's from WARN up, as one line with
+//! the spans it is inside, stamped with the time of the run, or `-` before the `clock`
+//! line. The few diagnostics of the process itself are lines without a stamp.
 //!
 //! The clock reads no time (R-001): a tokio interval ticks every millisecond and the
 //! time of the run is the clock line's plus the ticks' instants less the first's.
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -22,6 +27,7 @@ use tokio::time::Instant;
 use super::Exit;
 use super::app::{App, Ended, Recorder};
 use super::args::{NodeArgs, Seed, bytes32};
+use super::trace::{self, TimeOfRun};
 use super::transcript::{Command, Millis, Record, What, hex};
 use super::{out, say};
 
@@ -48,7 +54,8 @@ pub(crate) fn parse_clock(line: &str) -> Option<Millis> {
 }
 
 struct Clock {
-    now: Cell<Millis>,
+    /// Shared with the subscriber, which stamps each line with it.
+    now: TimeOfRun,
     start: Instant,
     offset: Millis,
 }
@@ -58,7 +65,7 @@ struct Lines(Rc<Clock>);
 
 impl Recorder for Lines {
     fn now(&self) -> Millis {
-        self.0.now.get()
+        self.0.now.get().unwrap_or(self.0.offset)
     }
 
     fn instant(&self, at: Millis) -> Instant {
@@ -94,6 +101,8 @@ fn seed(source: &Seed) -> Result<[u8; 32], String> {
 }
 
 pub(crate) fn main(args: &NodeArgs) -> Exit {
+    let time = TimeOfRun::unknown();
+    trace::install(args.log, time.clone());
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -104,7 +113,7 @@ pub(crate) fn main(args: &NodeArgs) -> Exit {
             return Exit::NodeFailed;
         }
     };
-    let exit = runtime.block_on(Box::pin(run(args)));
+    let exit = runtime.block_on(Box::pin(run(args, time)));
     runtime.shutdown_background();
     exit
 }
@@ -132,7 +141,7 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     Ok(started)
 }
 
-async fn run(args: &NodeArgs) -> Exit {
+async fn run(args: &NodeArgs, time: TimeOfRun) -> Exit {
     let n = args.index;
     let failed = |why: String| {
         say(&format!("n{n}: {why}"));
@@ -163,8 +172,9 @@ async fn run(args: &NodeArgs) -> Exit {
     };
     let mut tick = tokio::time::interval(Duration::from_millis(1));
     let start = tick.tick().await;
+    time.set(offset);
     let clock = Lines(Rc::new(Clock {
-        now: Cell::new(offset),
+        now: time,
         start,
         offset,
     }));
@@ -241,8 +251,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_clock_starts_at_the_offset_and_a_timer_before_it_fires_at_once() {
         let start = tokio::time::interval(Duration::from_millis(1)).tick().await;
+        let now = TimeOfRun::unknown();
+        now.set(5_000);
         let clock = Lines(Rc::new(Clock {
-            now: Cell::new(5_000),
+            now,
             start,
             offset: 5_000,
         }));

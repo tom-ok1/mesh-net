@@ -1,9 +1,9 @@
 # 0024: Each node traces itself, and ids join the traces
 
-Status: proposed, implemented in part. Amends ADR 0019 (N5: whatever a node
+Status: proposed, implemented. Amends ADR 0019 (N5: whatever a node
 drops, it counts, and now also says which message and why) and ADR 0021 (the
 outputs of the protocol and of the engine gain one variant). The wire format does
-not change. "Built so far" says what exists and what building it changed.
+not change. "Built" says what exists and what building it changed.
 
 ## Context
 
@@ -90,35 +90,49 @@ The ids B needs are on the wire already:
 ### Diagnostics: a count names its message
 
 messaging-proto and coordination-proto each gain a type `Diagnostic` and a variant
-`Output::Diagnostic(Diagnostic)`. One private function grows the counter and pushes
-the output, and nothing else writes to `counters`, so a count without a diagnostic
-cannot be written.
+`Output::Diagnostic(Diagnostic)`. The counters of a node sit in a private type with
+one writer, which takes a diagnostic, grows the counter its variant names and pushes
+the output. The node and the engine cannot reach the counters, so a count without a
+diagnostic cannot be written.
 
 messaging-proto:
 
-| Counter | The diagnostic names |
-|---|---|
-| `frames_malformed` | the link |
-| `frames_unroutable` | `src`, `dst`, the request id if the frame is a request or a response, and the reason: no route, or no ttl left |
-| `messages_untrusted` | the claimed `src` |
-| `responses_unmatched` | `src`, the request id |
-| `responses_stale`, `notifications_stale` | `src`, the channel, the number |
-| `notifications_unopened` | `src`, the channel |
-| `messages_old_run` | `src`, the channel, the run in the stamp |
-| `requests_timed_out`, `requests_timed_out_early` | the request id, `dst`, and whether it ended early to make room |
-| `request_retransmissions` | the request id, `dst`, the link it went out on |
+| Counter | Diagnostic | It names |
+|---|---|---|
+| `frames_malformed` | `Malformed` | the link |
+| `frames_unroutable` | `Unroutable` | `src`, `dst`, the class, the channel if the frame is stamped, and the reason: no route, or no ttl left |
+| none | `Relayed` | `src`, `dst`, the class, the channel if the frame is stamped, the link it left on |
+| `messages_untrusted` | `Untrusted` | the claimed `src`, `dst`, the class |
+| `responses_unmatched` | `Unmatched` | `src`, `dst`, the request id |
+| `responses_stale` | `StaleResponse` | `src`, `dst`, the request id, the channel, the number |
+| `notifications_stale` | `StaleNotification` | `src`, `dst`, the channel, the number |
+| `notifications_unopened` | `Unopened` | `src`, `dst`, the channel |
+| `messages_old_run` | `OldRun` | `src`, `dst`, the class, the channel, the run in the stamp |
+| `requests_timed_out`, and `requests_timed_out_early` when it made room | `TimedOut` | the request id, `dst`, and the reason: its deadline, or to make room |
+| `request_retransmissions` | `Retransmitted` | the request id, `dst`, the link it went out on |
+
+- The class of a Data frame is a request or a response, each with the id of the
+  request, or a notification.
+- A diagnostic names a frame as it travelled: on a response, `src` is the
+  responder. Whoever emits it swaps the two for a response (Field names).
+- `Relayed` is the one diagnostic no counter counts. A relay that sends a Data frame
+  on says so, so that a request or a task is followed through the nodes between
+  its ends. A publish or an LSA sent on gives none.
 
 coordination-proto:
 
-| Counter | The diagnostic names |
-|---|---|
-| `entities_dropped` | the entity, the origin, the version received and the version held |
-| `creates_dropped` | the task, the claimed sender, and the reason: not a valid Create for this node, held for another author, or the assignee is not published here |
-| `cancels_dropped` | the task, the claimed sender, and the reason: not a valid Cancel, held for another author, or another node owns it |
-| `statuses_dropped` | the task, the claimed sender, and the reason: not sent by the owner on the task's channel, unknown task, inconsistent, behind, or after DONE |
-| `answers_dropped` | the task if the answer names one, and the reason |
-| `undecodable` | where it arrived: a publish, a request or a notification, and from whom |
-| `unsubscribed` | the entity, the origin |
+| Counter | Diagnostic | It names |
+|---|---|---|
+| `entities_dropped` | `EntityDropped` | the entity, the origin, the version received, the version held, and the reason: its publisher holds a version at least as high, or a node with a lower id holds the record |
+| `unsubscribed` | `Unsubscribed` | the entity, the origin |
+| `creates_dropped` | `CreateDropped` | the task, the claimed sender, and the reason: not a valid Create for this node, held for another author, or the assignee is not published here |
+| `cancels_dropped` | `CancelDropped` | the task, the claimed sender, and the reason: not a valid Cancel, held for another author, or another node owns it |
+| `statuses_dropped` | `StatusDropped` | the task, the claimed sender, and the reason: not sent by the owner on the task's channel, unknown task, inconsistent, behind, or after DONE |
+| `answers_dropped` | `AnswerDropped` | the task and the purpose of the request it answers, and the reason: the engine no longer waits for it, or it is not an answer |
+| `undecodable` | `Undecodable` | how it arrived: a publish, a request or a notification, and from whom |
+
+- A Status that came as the answer to this node's own request has no claimed
+  sender: the engine is told the request it answers, not who answered.
 
 A diagnostic holds ids, node ids, numbers and a reason, and never a payload.
 `bodies_undecodable` is reported by coordination-node, which emits the event itself.
@@ -186,12 +200,33 @@ same step that removes that state.
 | Level | What |
 |---|---|
 | ERROR | the node cannot go on (`RuntimeError`) |
-| WARN | every diagnostic but a retransmission; a link refused at the neighbour limit; a link ended at a full writer queue; a publish dropped at one; a dial that failed; an error of the accept loop or of the beacon; a task lost; a task's request the port refused; an entity's body that did not decode |
+| WARN | every diagnostic but a retransmission and a relayed frame; a link refused at the neighbour limit; a link ended at a full writer queue; a publish dropped at one; a dial that failed; an error of the accept loop or of the beacon; a task lost; a task's request the port refused; an entity's body that did not decode |
 | INFO | a link up or down; a node reachable, unreachable or restarted; a channel's peer restarted; a task offered, its state changed, its cancel requested, a lost task found; a pattern subscribed or unsubscribed |
-| DEBUG | one message: a request sent, received, answered, sent again; a notification; a publish sent or handed over; a request made for a task, with its purpose; a task's detail changed; an entity published, applied or expired |
+| DEBUG | one message: a request sent, received, answered, sent again; a notification; a Data frame relayed; a publish sent or handed over; a request made for a task, with its purpose; a task's detail changed; an entity published, applied or expired |
 | TRACE | one frame; one turn of a loop |
 
 A retransmission is DEBUG: on these links it is the protocol working, not a fault.
+So is a relayed frame.
+
+Each diagnostic is one event, where the thing it names is:
+
+| Diagnostic | Event | Inside |
+|---|---|---|
+| `Malformed` | WARN "frame dropped" | the `link` span of the link it arrived on |
+| `Unroutable`, `Untrusted`, `Unmatched`, `Unopened`, `OldRun`, `StaleResponse`, `StaleNotification` | WARN "message dropped" | the `node` span |
+| `Relayed` | DEBUG "message relayed" | the `node` span |
+| `Retransmitted` | DEBUG "request sent again" | the `request` span |
+| `TimedOut` | none of its own: it is the `reason` of the WARN "request timed out" | the `request` span |
+| `EntityDropped`, `Unsubscribed` | WARN "entity dropped" | where the engine was run |
+| `CreateDropped`, `CancelDropped`, `StatusDropped`, `AnswerDropped` | WARN "create dropped", "cancel dropped", "status dropped", "answer dropped" | the `task` span if one is open, else where the engine was run |
+| `Undecodable` | WARN "message dropped" | where the engine was run |
+
+- A request that times out gives one WARN, the runtime's, when `next` returns its
+  end. The diagnostic leaves earlier, in the step that ended the request, and the
+  runtime keeps its reason until then.
+- A dropped message never opens a `task` span. A Status for a task this node does
+  not hold warns outside any.
+- Both layers say "message dropped". The span tells which: `node` or `coordination`.
 
 The `reason` of a link, a dial or a drop is one of these words:
 
@@ -204,6 +239,20 @@ The `reason` of a link, a dial or a drop is one of these words:
 | `stopped` | the runtime was dropped with the link up |
 | `neighbour-limit` | a link was refused |
 | `other-peer`, `no-address` | a discovered dial reached another node, or had no address to try |
+| `malformed` | a frame did not decode |
+| `no-route`, `no-ttl` | a relay could not send a Data frame on |
+| `untrusted` | also: a Data frame for this node claims a sender outside the trust list |
+| `unmatched` | a response names no request this node holds toward its sender |
+| `unopened` | a notification on a channel this node has not opened toward its sender |
+| `old-run` | a response or a notification stamped with another run of its sender than the one kept |
+| `stale` | a response or a notification numbered at or below the highest handed over on its channel |
+| `deadline`, `make-room` | a request ended unanswered: at its deadline, or before it to make room for a later one |
+| `not-newer`, `owned-elsewhere`, `unsubscribed` | an entity dropped: its publisher holds a version at least as high, a node with a lower id holds the record, or no open subscription covers it |
+| `undecodable` | a publish, a request or a notification the engine could not decode or that came on the wrong path |
+| `invalid`, `other-author`, `not-published` | a Create dropped |
+| `invalid`, `other-author`, `other-owner` | a Cancel dropped |
+| `not-owner`, `unknown-task`, `inconsistent`, `behind`, `after-done` | a Status dropped |
+| `not-waiting`, `not-an-answer` | an answer dropped |
 
 ### Field names
 
@@ -215,15 +264,18 @@ has one, and as its number where it has none (`RequestId`, `LinkId`, the run).
 |---|---|
 | `node`, `run` | the node emitting, and its run |
 | `peer`, `link`, `source` | the neighbour of a link, the link's id on this node, and how the link came: accepted, static, discovered |
-| `src`, `dst` | the node a request or a notification claims to come from, and the node it is for |
-| `request` | a `RequestId`, always with `src`, the node that made the request. An event about a response names the request it answers the same way, so `src` is not the responder there |
+| `src`, `dst` | the node a request or a notification claims to come from, and the node it is for. On an event about a response both are those of the request it answers, so `src` is not the responder there. On a message coordination drops, `src` is the sender it claims |
+| `request` | a `RequestId`, always with `src`, the node that made the request |
+| `class` | what a message is: request, response or notification; on a message coordination could not decode, how it arrived: publish, request or notification |
 | `channel` | a `ChannelId` |
+| `stamp_run`, `number` | the run and the number in the stamp of a channel message, on the drop they explain. `run` alone is always the emitting node's |
 | `task`, `kind`, `author`, `owner`, `assignee` | of a task; `task` prints the same bytes as its `channel`, `kind` is its number, `assignee` the entity it is for |
 | `state`, `outcome`, `cause` | a task's state: pending, running or done; when done, ok, failed or cancelled; when failed, agent, expired, kind-not-accepted or spec-undecodable |
 | `purpose` | why a request was made for a task: create, cancel or done |
 | `origin`, `seq`, `topic` | of a publish or an LSA. `origin` is also the node an event of reachability or of a restart is about, since that is learned from its LSA |
 | `pattern` | a pattern subscribed or unsubscribed |
 | `entity`, `version`, `live` | of an entity; its publisher is `origin` |
+| `held_version` | the version of the record an entity lost to |
 | `reason` | why something was dropped, refused or ended, from the list above |
 | `error` | the text of the error behind a `reason`, where there is one |
 | `interface` | the index of the interface a beacon call was for |
@@ -316,6 +368,10 @@ application chose for its entities appear in its logs.
   caused. It would join the two without holding the application's span open.
 - Why a task was lost. `TaskLost` of the engine does not say whether the owner
   restarted, answered unknown, or stayed out of reach.
+- A diagnostic for a publish or an LSA a node sends on. A publish is followed by
+  the events of the nodes that hand it over, not by the ones that only pass it.
+- Whether messaging-sim's `DataClass` gives way to messaging-proto's `MessageClass`,
+  which says the same and carries the request id.
 
 ## Consequences
 
@@ -334,13 +390,27 @@ application chose for its entities appear in its logs.
   the diagnostic: the simulators, messaging-runtime and coordination-node.
 - A node that receives many frames it drops makes one output and one event for
   each. With no subscriber the event is one check; the output is always built.
+- A relay makes one output for every Data frame it sends on, and a simulator keeps
+  each one for as long as it runs. The tests of the six crates, without the
+  100-node simulations, took no longer with it (17 to 26 s, as before).
+- The simulators check counters against diagnostics after every advance of time,
+  so an existing scenario fails if a count and its diagnostic part ways.
+  messaging-sim's `Violation` gains a public constructor for coordination-sim's
+  check.
 - The open spans cost memory in step with what they describe: one per link, per
   pending request and per held task.
 - Under tokio's paused clock, as in the in-process run of ADR 0023, a span's
   duration means nothing. The durations that run reports stay those of its
   transcripts.
-- quinn's and rustls's events reach the same subscriber. The application filters
-  them by target.
+- quinn's events reach the same subscriber. The application filters them by
+  target; the example node keeps them from WARN up. rustls emits nothing in this
+  build: its logging is a feature the workspace does not turn on.
+- A subscriber that prints lines, as `tracing_subscriber::fmt` does, writes a word
+  given as a string in quotes: `reason="dead"`, `state="pending"`. An id or an
+  error, given by its `Display`, has none. A search of such lines names the word
+  with its quotes.
+- A link that ends prints its `reason` twice on the line of "link down": once among
+  the fields of the `link` span, which records it at its end, and once on the event.
 - An application that installs no subscriber sees no change. drone-mesh was not
   looked at.
 - A fault that lasts repeats its WARN: a group the beacon cannot join, every rescan;
@@ -356,11 +426,9 @@ application chose for its entities appear in its logs.
   it last reported of it, and asks the engine for each task a step touched, which
   copies its view. It does both with no subscriber installed.
 
-## Built so far
+## Built
 
-Steps 1, 2 and 3 of the order of work are built. Steps 4 and 5 are not: what the
-protocol and the engine drop is still a count only, so a relay says nothing about a
-task it forwards, and the example node installs no subscriber.
+The five steps of the order of work are built.
 
 - **Step 1.** `tracing` 0.1 without its proc macros in the workspace, and
   `tracing-subscriber` for tests. harness/arch.toml gains `[[forbid]]`: a rule with
@@ -379,6 +447,27 @@ task it forwards, and the example node installs no subscriber.
   the tests that install no subscriber pass as they were. The capturing subscriber
   of the tests is one module, in messaging-runtime's tests, that coordination-node's
   tests include by path.
+- **Step 4.** `Diagnostic` in messaging-proto and in coordination-proto, each in a
+  module that also holds the counters, so that only it can grow one. Both
+  simulators keep the diagnostics and check them against the counters;
+  messaging-runtime and coordination-node emit them. No behaviour of the protocol
+  or of the engine changed: the verdicts of `cargo xtask ddil` are the ones
+  expected, and the scenarios of both simulators pass as they were, the 100-node
+  ones included.
+- **Step 5.** The node process of ADR 0023 (`ddil_node`) installs, before its node
+  starts, a subscriber that writes one line an event on stderr, which the harness
+  already kept as a file per node and run. It is one small module,
+  `coordination/coordination-node/examples/ddil_process/trace.rs`, the worked
+  example: the events of this repository's crates from a level up, every other
+  target from WARN up, no colour codes. `--log LEVEL` of the harness reaches every
+  node (default info; trace for the frames and the turns). Each line is stamped
+  with the time of the run in milliseconds, the number the records on stdout carry,
+  from the node's own clock, which reads none (R-001); `-` until the harness has
+  told the node the time. `tracing-subscriber`'s `fmt` is a feature of
+  coordination-node's dev dependency only, and brought no new crate. stdout is the
+  transcript as before, and the runs over processes on loopback, `nominal` and
+  `restart` on the clear profile, gave the verdicts expected. The in-process run
+  is unchanged.
 
 What building it changed in this text: the parent of a `request` span, the error on
 `Input::Down` instead of a kind on two inputs, no span for a refused link, ids
@@ -387,14 +476,24 @@ reachability, the fields `pattern`, `error`, `interface` and `input`, and the li
 of reasons; with step 3, the `coordination` span, when a `task` span opens and how
 its end is decided, what follows a loss, that an application's span is not its
 parent, the fields of a task's state and of a request's purpose, and that a
-decoder's error is not emitted.
+decoder's error is not emitted; with step 4, one diagnostic for each counter and
+one, the relayed frame, without, the class of a message, the reasons of the drops,
+the fields `class`, `stamp_run`, `number` and `held_version`, where each diagnostic
+is emitted, and that a timed-out request warns once; with step 5, that rustls
+emits nothing, and how a line prints a word.
 
-Left for the steps to come:
+Left untested, accepted:
 
-- Step 4 must not add a second WARN for a request that timed out. The runtime's,
-  inside the `request` span, stays; the diagnostic adds whether it ended early.
-- Two events have no test: the WARN of a task's request the port refuses at once,
-  and the DEBUG of a detail that changed.
+- The WARN of a task's request the port refuses at once, and the DEBUG of a detail
+  that changed.
+- The WARNs of a Create, a Cancel and an answer that coordination-node drops. Their
+  diagnostics are tested as values in coordination-proto, and the event of a dropped
+  Status, which takes the same path, is tested.
+- The reason `no-route` as an event. The relay of the runtime's test drops for
+  `no-ttl`; `no-route` is tested as a value in messaging-proto.
+
+Not reported:
+
 - A PENDING task handed back to `agent()` when its server is dropped is not
   reported: it does not pass through the engine.
 
@@ -413,8 +512,19 @@ Left for the steps to come:
   `subscriber_as_a_dev_dependency_passes` and
   `repository_config_keeps_subscribers_and_exporters_out_of_every_product_crate`.
 - The compiler: `Output::Diagnostic` must be handled wherever `Output` is matched.
-- By construction, and a check in both simulators at the end of every scenario: for
-  each node, the diagnostics of each kind are as many as the counter of that kind.
+- By construction, and a check in both simulators: for each node, the diagnostics
+  of each kind since it started are as many as the counter of that kind. Each
+  simulator pairs diagnostic and counter in its own function, apart from the proto
+  crate's, so that the two can disagree. The check runs whenever messaging-sim has
+  advanced time, at the end of coordination-sim's `run_for`, and on a node before a
+  restart replaces it; every scenario that runs passes through it. messaging-sim
+  `every_node_names_as_many_messages_of_each_kind_as_it_counts_under_random_flaps`
+  (20 seeds, with crashes) and coordination-sim
+  `every_engine_names_as_many_messages_of_each_kind_as_it_counts` make the counts
+  non-zero.
+- What each diagnostic names, as values: messaging-proto `tests/request.rs` and
+  `tests/channel.rs`, one test for each variant, and coordination-proto
+  `tests/engine.rs`, one for each variant and every reason.
 - Tests that capture events with a subscriber:
   - messaging-runtime `tests/trace.rs`, written with step 2: a request is a span
     from the call until `next` returns its end, and a timeout is a WARN inside it;
@@ -423,8 +533,12 @@ Left for the steps to come:
     that fails warns inside its `dial` span; with two nodes in one process every
     span and event is inside the `node` span of its node; and a payload of marked
     bytes, sent every way the port takes one, reaches no field and no message.
-  - To be written with step 4: a relay that drops a request names `src` and
-    `request`.
+  - The same file, with step 4: a request is followed through its relays by `src`
+    and `request`, and the relay that drops it says why; a response relayed or
+    dropped names the `src` of its request, not the responder; a copy sent again is
+    a DEBUG inside the `request` span; a request that times out, at its deadline or
+    to make room, warns once and with that reason; a frame that does not decode
+    warns inside the span of its link.
   - coordination-node `tests/trace.rs`, written with step 3: a task through a relay
     is one `task` span on its author and one on its owner, its requests are their
     children, and every event of the messaging layer about it on those two nodes
@@ -434,6 +548,21 @@ Left for the steps to come:
     nodes in one process every span and event of coordination is inside the
     `coordination` span of its node; and marked bytes as a spec, a detail, a result
     and a body reach no field and no message.
+  - The same file, with step 4: on the relay every Data frame of the task is a
+    "message relayed" whose `channel` is the task; and a Status that is not the
+    owner's warns with its reason inside the open span of its task, one for a task
+    not held here warns outside any and opens none, and an undecodable notification
+    and an entity that loses each warn with theirs.
+- The example node, example `ddil_netns` of coordination-node, test
+  `a_node_process_logs_its_traces_on_stderr_and_only_records_on_stdout`: two node
+  processes on loopback at `--log trace`; stdout holds nothing but `ready` and
+  records; the log of one holds a line inside its `node` span, one inside a `task`
+  span and one inside a `turn`; no line below WARN is from another crate; and the
+  stamp of "task offered" is the time of its record, within a second. It plays 8 s
+  of real time and creates its task at 6 s, late enough for a first dial that is
+  made again; at 3 s the gate failed it once. It runs the
+  `ddil_node` built beside it, which a test of the package or of the workspace
+  builds and `cargo test --example ddil_netns` alone does not.
 - That every field keeps the meaning of the table above is checked only where a
   test reads it. The rest is prose, accepted while the table is this short.
 - The one WARN of messaging-link-quinn has no test: it needs an interface that

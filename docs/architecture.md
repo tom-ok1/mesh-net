@@ -113,7 +113,8 @@ messaging-proto contains state machines only. Everything nondeterministic enters
 and leaves as an output:
 
 - inputs: received frames, link up/down events, timer expiries, the current time, random values
-- outputs: frames to send, timers to arm, payloads to deliver, links to open/close
+- outputs: frames to send, timers to arm, payloads to deliver, links to open/close,
+  and a diagnostic for each message dropped (docs/adr/0024)
 
 This is what makes deterministic simulation (messaging-sim) and model checking possible.
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
@@ -124,12 +125,17 @@ Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pu
 Each node traces itself, and the ids the protocol carries join the traces of several
 nodes (docs/adr/0024). The pure crates of R-016 and the link contract messaging-link
 name no `tracing` or `log` crate (R-018): what they drop or fail at leaves as a value
-or an error. The crates that emit are the ones that drive them or do I/O:
+or an error. messaging-proto and coordination-proto name each message they drop, and
+why, in an `Output::Diagnostic`; a count grows only with one, and the simulators
+keep them per node (`diagnostics(i)`). The crates that emit are the ones that drive
+them or do I/O:
 messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing`,
 without its proc macros. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
-one through a dev dependency.
+one through a dev dependency. The worked example is the node process of docs/adr/0023,
+`coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
+an event on stderr.
 
 ## <a id="links"></a>Links are swappable
 
