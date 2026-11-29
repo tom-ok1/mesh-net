@@ -14,9 +14,11 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 getrandom.workspace = true
 futures-util.workspace = true
 serde.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 messaging-link-memory.workspace = true
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util", "io-std", "io-util", "process", "signal"] }
 
 [[example]]

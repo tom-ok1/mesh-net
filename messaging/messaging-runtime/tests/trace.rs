@@ -3,8 +3,9 @@
 //! by a subscriber each test installs as its thread's default. The runtimes run over
 //! an in-memory transport with tokio's clock paused.
 
+mod capture;
+
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -18,84 +19,13 @@ use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use model::{ChannelId, Event, Messaging, NextEvent, NodeId, Pattern, RuntimeError, Status, Topic};
 use tokio::sync::{mpsc, watch};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::subscriber::DefaultGuard;
-use tracing::{Event as TraceEvent, Level, Subscriber};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use tracing_subscriber::registry::{LookupSpan, Registry};
+use tracing::Level;
+
+use crate::capture::{Capture, Seen, SpanSeen};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The place of a span in [`Seen::spans`], kept in the span's extensions: the
-/// registry reuses the ids of closed spans.
-#[derive(Debug, Clone, Copy)]
-struct Seq(usize);
-
-/// One span as the subscriber saw it.
-#[derive(Debug, Clone)]
-struct SpanSeen {
-    name: &'static str,
-    fields: BTreeMap<String, String>,
-    parent: Option<usize>,
-    closed: bool,
-}
-
-impl SpanSeen {
-    fn field(&self, name: &str) -> Option<&str> {
-        self.fields.get(name).map(String::as_str)
-    }
-}
-
-/// One event as the subscriber saw it, in the span it was in.
-#[derive(Debug, Clone)]
-struct EventSeen {
-    level: Level,
-    fields: BTreeMap<String, String>,
-    span: Option<usize>,
-}
-
-impl EventSeen {
-    fn field(&self, name: &str) -> Option<&str> {
-        self.fields.get(name).map(String::as_str)
-    }
-
-    fn message(&self) -> &str {
-        self.field("message").unwrap_or("")
-    }
-}
-
-/// Everything captured so far, spans in the order they opened.
-#[derive(Debug, Clone, Default)]
-struct Seen {
-    spans: Vec<SpanSeen>,
-    events: Vec<EventSeen>,
-}
-
 impl Seen {
-    fn spans_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (usize, &'a SpanSeen)> {
-        self.spans
-            .iter()
-            .enumerate()
-            .filter(move |(_, span)| span.name == name)
-    }
-
-    fn events_saying<'a>(&'a self, message: &'a str) -> impl Iterator<Item = &'a EventSeen> {
-        self.events.iter().filter(move |e| e.message() == message)
-    }
-
-    /// The nearest span named `name` among `at` and its ancestors.
-    fn ancestor_named(&self, mut at: Option<usize>, name: &str) -> Option<usize> {
-        while let Some(i) = at {
-            let span = self.spans.get(i)?;
-            if span.name == name {
-                return Some(i);
-            }
-            at = span.parent;
-        }
-        None
-    }
-
     /// The `node` field of the `node` span that `at` is inside.
     fn node_of(&self, at: Option<usize>) -> Option<&str> {
         let node = self.ancestor_named(at, "node")?;
@@ -106,105 +36,6 @@ impl Seen {
         let id = id.to_string();
         self.spans_named("request")
             .find(|(_, span)| span.field("request") == Some(id.as_str()))
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct Capture(Arc<Mutex<Seen>>);
-
-impl Capture {
-    /// A new capture, the subscriber of this thread until the guard drops.
-    fn install() -> (Self, DefaultGuard) {
-        let capture = Self::default();
-        let guard = tracing::subscriber::set_default(Registry::default().with(capture.clone()));
-        (capture, guard)
-    }
-
-    fn seen(&self) -> Seen {
-        self.0.lock().map(|seen| seen.clone()).unwrap_or_default()
-    }
-}
-
-struct Fields<'a>(&'a mut BTreeMap<String, String>);
-
-impl Visit for Fields<'_> {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.to_owned());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.0.insert(field.name().to_owned(), format!("{value:?}"));
-    }
-}
-
-impl<S> Layer<S> for Capture
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        let Some(span) = ctx.span(id) else {
-            return;
-        };
-        let parent = span
-            .parent()
-            .and_then(|p| p.extensions().get::<Seq>().map(|seq| seq.0));
-        let mut fields = BTreeMap::new();
-        attrs.record(&mut Fields(&mut fields));
-        let Ok(mut seen) = self.0.lock() else {
-            return;
-        };
-        let seq = Seq(seen.spans.len());
-        seen.spans.push(SpanSeen {
-            name: attrs.metadata().name(),
-            fields,
-            parent,
-            closed: false,
-        });
-        drop(seen);
-        span.extensions_mut().insert(seq);
-    }
-
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        let Some(Seq(at)) = ctx
-            .span(id)
-            .and_then(|span| span.extensions().get::<Seq>().copied())
-        else {
-            return;
-        };
-        if let Ok(mut seen) = self.0.lock()
-            && let Some(span) = seen.spans.get_mut(at)
-        {
-            values.record(&mut Fields(&mut span.fields));
-        }
-    }
-
-    fn on_event(&self, event: &TraceEvent<'_>, ctx: Context<'_, S>) {
-        let span = ctx
-            .event_span(event)
-            .and_then(|span| span.extensions().get::<Seq>().map(|seq| seq.0));
-        let mut fields = BTreeMap::new();
-        event.record(&mut Fields(&mut fields));
-        if let Ok(mut seen) = self.0.lock() {
-            seen.events.push(EventSeen {
-                level: *event.metadata().level(),
-                fields,
-                span,
-            });
-        }
-    }
-
-    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        let Some(Seq(at)) = ctx
-            .span(&id)
-            .and_then(|span| span.extensions().get::<Seq>().copied())
-        else {
-            return;
-        };
-        if let Ok(mut seen) = self.0.lock()
-            && let Some(span) = seen.spans.get_mut(at)
-        {
-            span.closed = true;
-        }
     }
 }
 
@@ -932,6 +763,7 @@ fn assert_each_inside_the_node_that_emitted_it(seen: &Seen, zero: &str, one: &st
         .collect();
     assert_eq!(nodes, vec![(Some(zero), Some("1")), (Some(one), Some("2"))]);
     for (at, span) in seen.spans.iter().enumerate() {
+        assert!(span.target.starts_with("messaging_runtime"), "{span:?}");
         if span.name == "node" {
             continue;
         }
@@ -949,6 +781,7 @@ fn assert_each_inside_the_node_that_emitted_it(seen: &Seen, zero: &str, one: &st
         }
     }
     for event in &seen.events {
+        assert!(event.target.starts_with("messaging_runtime"), "{event:?}");
         let node = seen.node_of(event.span);
         assert!(
             node.is_some(),

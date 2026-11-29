@@ -156,6 +156,8 @@ dependencies = [
  "model",
  "serde",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

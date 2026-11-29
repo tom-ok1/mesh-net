@@ -23,6 +23,11 @@
 //! deadline. A task is created whether or not its owner can be reached; the author
 //! reports it lost when the owner stays unreachable, restarts or forgot it.
 //!
+//! A node traces its coordination through `tracing`: a `coordination` span around
+//! all it does, a `task` span for each task it authored or owns, and events for
+//! what happens to its tasks and entities, with the field names of docs/adr/0024.
+//! It installs no subscriber; without one, nothing is recorded.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //!
@@ -49,6 +54,7 @@
 //! ```
 
 mod sys;
+mod traces;
 mod typed;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,8 +77,10 @@ pub use messaging_node::{Notice, Notices, StartError as MessagingStartError};
 use model::{Event as MessagingEvent, RequestId};
 pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::{Instrument, trace_span};
 
 use crate::sys::Clock;
+use crate::traces::Traces;
 pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
@@ -299,6 +307,8 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
+    let traces = Traces::new(node_id);
+    let coordination = traces.coordination();
     let mut driver = Driver {
         engine,
         clock: Clock::start(),
@@ -308,12 +318,15 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
         served: BTreeMap::new(),
         generation: 0,
         requests: BTreeMap::new(),
+        traces,
     };
     driver.seed_reachable();
     Ok(StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
-        runner: Runner(Box::pin(driver.run(inbox, dropped))),
+        runner: Runner(Box::pin(
+            driver.run(inbox, dropped).instrument(coordination),
+        )),
     })
 }
 
@@ -747,10 +760,13 @@ impl CoordinationHandle {
             .filter(|r| r.entity.kind == EntityKind::of::<E>() && pattern.matches(r.id.topic()))
             .map(seen::<E>)
             .collect();
-        let undecodable = seen.iter().filter(|s| s.is_err()).count();
-        if undecodable > 0 {
-            let n = u64::try_from(undecodable).unwrap_or(u64::MAX);
-            self.ask(|reply| Command::CountUndecodable { n, reply })
+        let bodies: Vec<(EntityId, NodeId)> = seen
+            .iter()
+            .filter_map(|s| s.as_ref().err())
+            .map(|u| (u.id.clone(), u.owner))
+            .collect();
+        if !bodies.is_empty() {
+            self.ask(|reply| Command::CountUndecodable { bodies, reply })
                 .await?;
         }
         Ok(seen)
@@ -847,7 +863,7 @@ enum Command {
         reply: Reply<Vec<TaskView>>,
     },
     CountUndecodable {
-        n: u64,
+        bodies: Vec<(EntityId, NodeId)>,
         reply: Reply<()>,
     },
     UpdateTask {
@@ -950,6 +966,7 @@ struct Driver {
     served: BTreeMap<EntityId, ServedEntity>,
     generation: u64,
     requests: BTreeMap<RequestId, RequestTag>,
+    traces: Traces,
 }
 
 impl Driver {
@@ -962,20 +979,30 @@ impl Driver {
             let deadline = self.engine.poll_timeout();
             tokio::select! {
                 command = inbox.recv() => match command {
-                    Some(command) => {
+                    Some(command) => trace_span!("turn", input = "command").in_scope(|| {
                         self.close_dropped(&mut dropped);
                         self.flush();
                         self.command(command);
-                    }
+                        self.flush();
+                    }),
                     None => return Ok(()),
                 },
-                Some(closed) = dropped.recv() => self.close(closed),
-                event = self.messaging.next() => self.handle(event?),
-                () = self.clock.sleep_until(deadline) => {
-                    self.engine.handle_timeout(self.clock.now());
+                Some(closed) = dropped.recv() => trace_span!("turn", input = "dropped").in_scope(|| {
+                    self.close(closed);
+                    self.flush();
+                }),
+                event = self.messaging.next() => {
+                    let event = event?;
+                    trace_span!("turn", input = "mesh").in_scope(|| {
+                        self.handle(event);
+                        self.flush();
+                    });
                 }
+                () = self.clock.sleep_until(deadline) => trace_span!("turn", input = "timer").in_scope(|| {
+                    self.engine.handle_timeout(self.clock.now());
+                    self.flush();
+                }),
             }
-            self.flush();
         }
     }
 
@@ -1208,8 +1235,10 @@ impl Driver {
             Command::Pending { reply } => {
                 drop(reply.send(self.unserved(self.engine.pending(now))));
             }
-            Command::CountUndecodable { n, reply } => {
+            Command::CountUndecodable { bodies, reply } => {
+                let n = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
                 self.engine.count_undecodable_bodies(n);
+                Traces::undecodable(&bodies);
                 let _ = reply.send(());
             }
             Command::UpdateTask {
@@ -1265,11 +1294,15 @@ impl Driver {
                 Output::Subscribe(pattern) => drop(self.messaging.subscribe(pattern)),
                 Output::Unsubscribe(pattern) => self.messaging.unsubscribe(&pattern),
                 Output::Publish { topic, payload } => drop(self.messaging.publish(topic, payload)),
-                Output::Event(event) => self.route(event),
+                Output::Event(event) => {
+                    self.traces.event(&event);
+                    self.route(event);
+                }
                 Output::OpenChannel { peer, channel } => {
                     drop(self.messaging.open_channel(peer, channel));
                 }
                 Output::CloseChannel { peer, channel } => {
+                    self.traces.closing(TaskId::from_bytes(*channel.as_bytes()));
                     self.messaging.close_channel(peer, &channel);
                 }
                 Output::Request {
@@ -1279,14 +1312,21 @@ impl Driver {
                     deadline,
                     tag,
                 } => {
-                    let sent = self
-                        .messaging
-                        .request(dst, Some(channel), payload, deadline);
-                    if let Ok(request) = sent {
-                        self.requests.insert(request, tag);
-                    } else {
-                        let now = self.clock.now();
-                        self.engine.handle_timed_out(now, tag);
+                    let span = self.traces.span_of(tag.task, &self.engine);
+                    let sent = span.in_scope(|| {
+                        self.messaging
+                            .request(dst, Some(channel), payload, deadline)
+                    });
+                    match sent {
+                        Ok(request) => {
+                            self.traces.request_made(&span, tag, request);
+                            self.requests.insert(request, tag);
+                        }
+                        Err(error) => {
+                            Traces::request_refused(&span, tag, &error);
+                            let now = self.clock.now();
+                            self.engine.handle_timed_out(now, tag);
+                        }
                     }
                 }
                 Output::Notify {
@@ -1296,5 +1336,6 @@ impl Driver {
                 } => drop(self.messaging.notify(dst, Some(channel), payload)),
             }
         }
+        self.traces.settle(&self.engine);
     }
 }

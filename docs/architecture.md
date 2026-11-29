@@ -125,8 +125,8 @@ Each node traces itself, and the ids the protocol carries join the traces of sev
 nodes (docs/adr/0024). The pure crates of R-016 and the link contract messaging-link
 name no `tracing` or `log` crate (R-018): what they drop or fail at leaves as a value
 or an error. The crates that emit are the ones that drive them or do I/O:
-messaging-runtime and messaging-link-quinn depend on `tracing`, without its proc
-macros, and coordination-node will (step 3 of docs/adr/0024). The subscriber stamps
+messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing`,
+without its proc macros. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
 one through a dev dependency.

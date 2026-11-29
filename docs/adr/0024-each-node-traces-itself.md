@@ -139,8 +139,9 @@ same step that removes that state.
 | `dial` | messaging-runtime | before `connect` | when it gives a link or fails | `peer` if known, `source` |
 | `link` | messaging-runtime | when a link is admitted | when it is detached | `peer`, `link`, `source`, and `reason` once it ends |
 | `request` | messaging-runtime | in `request` | when `next` returns its `Answered` or `TimedOut` | `src`, `request`, `dst`, `channel` |
-| `task` | coordination-node | author: at the Create; owner: when the Create is accepted | at its final state, or when it is lost | `task`, `kind`, `author`, `owner` |
-| `turn` | both | before one input is handled | after it | the kind of input; TRACE only |
+| `coordination` | coordination-node | when the node's coordination starts | when its runner ends | `node` |
+| `task` | coordination-node | at the first event or request of a task this node authored or owns | at its final state, or when it is lost | `task`, `kind`, `author`, `owner`, `assignee` |
+| `turn` | both | before one input is handled | after it and the flush it causes | `input`; TRACE only |
 
 - What a node does on its own is inside its `node` span: the future of `next`, every
   task the supervisor spawns, and the calls of the port. Several nodes in one
@@ -157,15 +158,37 @@ same step that removes that state.
   loop; `Input::DialFailed` stays as it is.
 - A link refused at the neighbour limit is never admitted, so it has no `link` span:
   it is one WARN with `peer`, `source` and `reason`.
+- What coordination-node does is inside its `coordination` span, which its runner
+  runs in. It and messaging-runtime's `node` span are neither parent nor child of
+  each other; both carry the same `node`.
+- A `task` span is a child of the `coordination` span, never of a `turn`. It opens
+  at the first event or request that names the task: the Create on the author, the
+  accepted Create on the owner, or a Cancel that arrives before its Create.
+- Whether a `task` span ends is decided once the engine's outputs of one step are
+  all taken, not at the event that reports the final state. The owner's DONE
+  request leaves in the same step as that event and may come after it; it is made
+  inside the span either way.
+- The owner's `task` span is let go at the final state and stays open in the
+  subscriber while its DONE request runs, since a span closes after its children.
+  On the owner a task lasts until the author acknowledged its end, or the request
+  gave up.
+- A lost task is not over: it can be cancelled, and found again when a Status
+  arrives. The span closes at the loss, and each later episode, the Cancel made
+  while lost or the task found, is a new `task` span with the same `task`. A state
+  already reported is not reported again.
+- The span of an application is not the parent of a `task` span. A span stays open
+  until its children close, so a task would hold the application's span open for
+  as long as it runs. The application writes the `TaskId` it got into its own span
+  and joins by it.
 
 ### Events and levels
 
 | Level | What |
 |---|---|
 | ERROR | the node cannot go on (`RuntimeError`) |
-| WARN | every diagnostic but a retransmission; a link refused at the neighbour limit; a link ended at a full writer queue; a publish dropped at one; a dial that failed; an error of the accept loop or of the beacon |
-| INFO | a link up or down; a node reachable, unreachable or restarted; a channel's peer restarted; a task's state changed; a pattern subscribed or unsubscribed |
-| DEBUG | one message: a request sent, received, answered, sent again; a notification; a publish sent or handed over; an entity published or applied |
+| WARN | every diagnostic but a retransmission; a link refused at the neighbour limit; a link ended at a full writer queue; a publish dropped at one; a dial that failed; an error of the accept loop or of the beacon; a task lost; a task's request the port refused; an entity's body that did not decode |
+| INFO | a link up or down; a node reachable, unreachable or restarted; a channel's peer restarted; a task offered, its state changed, its cancel requested, a lost task found; a pattern subscribed or unsubscribed |
+| DEBUG | one message: a request sent, received, answered, sent again; a notification; a publish sent or handed over; a request made for a task, with its purpose; a task's detail changed; an entity published, applied or expired |
 | TRACE | one frame; one turn of a loop |
 
 A retransmission is DEBUG: on these links it is the protocol working, not a fault.
@@ -195,14 +218,16 @@ has one, and as its number where it has none (`RequestId`, `LinkId`, the run).
 | `src`, `dst` | the node a request or a notification claims to come from, and the node it is for |
 | `request` | a `RequestId`, always with `src`, the node that made the request. An event about a response names the request it answers the same way, so `src` is not the responder there |
 | `channel` | a `ChannelId` |
-| `task`, `kind`, `author`, `owner` | of a task; `task` prints the same bytes as its `channel` |
+| `task`, `kind`, `author`, `owner`, `assignee` | of a task; `task` prints the same bytes as its `channel`, `kind` is its number, `assignee` the entity it is for |
+| `state`, `outcome`, `cause` | a task's state: pending, running or done; when done, ok, failed or cancelled; when failed, agent, expired, kind-not-accepted or spec-undecodable |
+| `purpose` | why a request was made for a task: create, cancel or done |
 | `origin`, `seq`, `topic` | of a publish or an LSA. `origin` is also the node an event of reachability or of a restart is about, since that is learned from its LSA |
 | `pattern` | a pattern subscribed or unsubscribed |
-| `entity`, `version` | of an entity |
+| `entity`, `version`, `live` | of an entity; its publisher is `origin` |
 | `reason` | why something was dropped, refused or ended, from the list above |
 | `error` | the text of the error behind a `reason`, where there is one |
 | `interface` | the index of the interface a beacon call was for |
-| `input` | on a `turn`: up, dial-failed, beacon, received, down or timer |
+| `input` | on a `turn` of messaging-runtime: up, dial-failed, beacon, received, down or timer; of coordination-node: command, dropped, mesh or timer |
 | `len` | the length of a payload or of a frame in bytes |
 
 How a message is followed across nodes:
@@ -220,6 +245,8 @@ the clocks of two nodes (ADR 0019).
 ### What is never emitted
 
 - A payload, a body, a spec, a detail or a result. Only `len`.
+- The text of a decoder's error. It can quote the value it could not decode, so an
+  undecodable body is reported by its entity and its publisher alone.
 - A seed or a key.
 
 Topics and node ids are emitted. An entity's id is its topic, so the names an
@@ -285,6 +312,10 @@ application chose for its entities appear in its logs.
 - Distributions as metrics: round-trip times, retries per request. A backend can
   derive them from the spans; `Counters` does not hold them.
 - A node's health seen from another node, over the mesh.
+- A link, in the sense of tracing, from an application's span to the `task` span it
+  caused. It would join the two without holding the application's span open.
+- Why a task was lost. `TaskLost` of the engine does not say whether the owner
+  restarted, answered unknown, or stayed out of reach.
 
 ## Consequences
 
@@ -317,11 +348,19 @@ application chose for its entities appear in its logs.
   called again. Nothing limits the rate. The application filters or samples.
 - `LinkRuntime` has a `Drop` now, to close the spans of the links that are up with
   `stopped`.
+- A request keeps the span it was made in open until it ends. coordination-node
+  makes its requests inside `task` spans, which is what is meant. An embedder of
+  messaging-node that calls `request` inside a short span of its own sees that span
+  last as long as the request.
+- coordination-node keeps, for every task that is neither done nor forgotten, what
+  it last reported of it, and asks the engine for each task a step touched, which
+  copies its view. It does both with no subscriber installed.
 
 ## Built so far
 
-Steps 1 and 2 of the order of work are built. Steps 3, 4 and 5 are not: coordination
-emits nothing yet, and the protocol's drops are still counts only.
+Steps 1, 2 and 3 of the order of work are built. Steps 4 and 5 are not: what the
+protocol and the engine drop is still a count only, so a relay says nothing about a
+task it forwards, and the example node installs no subscriber.
 
 - **Step 1.** `tracing` 0.1 without its proc macros in the workspace, and
   `tracing-subscriber` for tests. harness/arch.toml gains `[[forbid]]`: a rule with
@@ -334,19 +373,30 @@ emits nothing yet, and the protocol's drops are still counts only.
   cannot be spawned outside it. messaging-proto, the port and `Notice` are
   unchanged, and the 31 tests of `tests/memory.rs`, which install no subscriber,
   pass as they were.
+- **Step 3.** coordination-node emits the `coordination`, `task` and `turn` spans
+  and its events. A private module holds the open spans and, for each task, what was
+  last reported of it. The engine, the handle and the public API are unchanged, and
+  the tests that install no subscriber pass as they were. The capturing subscriber
+  of the tests is one module, in messaging-runtime's tests, that coordination-node's
+  tests include by path.
 
 What building it changed in this text: the parent of a `request` span, the error on
 `Input::Down` instead of a kind on two inputs, no span for a refused link, ids
 without a `Display`, what `src` means on a response, `origin` on events of
 reachability, the fields `pattern`, `error`, `interface` and `input`, and the list
-of reasons.
+of reasons; with step 3, the `coordination` span, when a `task` span opens and how
+its end is decided, what follows a loss, that an application's span is not its
+parent, the fields of a task's state and of a request's purpose, and that a
+decoder's error is not emitted.
 
 Left for the steps to come:
 
 - Step 4 must not add a second WARN for a request that timed out. The runtime's,
   inside the `request` span, stays; the diagnostic adds whether it ended early.
-- docs/architecture.md says coordination-node will depend on `tracing`. Step 3
-  makes that the present tense.
+- Two events have no test: the WARN of a task's request the port refuses at once,
+  and the DEBUG of a detail that changed.
+- A PENDING task handed back to `agent()` when its server is dropped is not
+  reported: it does not pass through the engine.
 
 ## Enforced by
 
@@ -375,9 +425,15 @@ Left for the steps to come:
     bytes, sent every way the port takes one, reaches no field and no message.
   - To be written with step 4: a relay that drops a request names `src` and
     `request`.
-  - To be written with step 3, in coordination-node: one task over three nodes on
-    the in-memory link, where every event of the messaging layer about it carries a
-    `channel` equal to its `task`; and the marked payload again, through the handle.
+  - coordination-node `tests/trace.rs`, written with step 3: a task through a relay
+    is one `task` span on its author and one on its owner, its requests are their
+    children, and every event of the messaging layer about it on those two nodes
+    carries a `channel` equal to its `task`; the author's span closes at the final
+    state and the owner's once its DONE has ended; a Cancel is requested inside the
+    span of its task; a lost task warns inside its span, which closes; with three
+    nodes in one process every span and event of coordination is inside the
+    `coordination` span of its node; and marked bytes as a spec, a detail, a result
+    and a body reach no field and no message.
 - That every field keeps the meaning of the table above is checked only where a
   test reads it. The rest is prose, accepted while the table is this short.
 - The one WARN of messaging-link-quinn has no test: it needs an interface that
