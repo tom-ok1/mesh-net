@@ -9,11 +9,11 @@ use messaging_wire::{
     ChannelId, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId,
     Pattern, Payload, Publish, Subscriptions, Topic,
 };
+use model::Counters;
 
 use self::channel::Channel;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
-use crate::message::Counters;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;

@@ -88,6 +88,14 @@ only orders them. An item moves into an ADR when work on it starts.
   is learned through routing. A task's Create, Cancel and DONE are requests and its
   changes while RUNNING are notifications; the frame version and the coordination
   format both become 3.
+- ADR 0022 (proposed, implemented): a model layer, `model/`, below messaging and
+  coordination. messaging-types becomes the crate model and also holds the port
+  `Messaging`, the former `Runtime` trait of messaging-runtime, with `Status` and
+  `Counters`. `MessagingNode` is removed: messaging-node hands out a
+  `Box<dyn Messaging>` and coordination-node's `start_on` takes one. Any crate may
+  depend on model; the contract crates of R-017 are messaging-node and messaging-sim.
+  drone-mesh renames `messaging_types` to `model` and `MessagingNode` to
+  `Box<dyn Messaging>` next, where it names them.
 
 ## Future (not scheduled, each needs its own ADR)
 

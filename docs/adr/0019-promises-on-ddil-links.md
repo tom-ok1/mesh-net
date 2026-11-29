@@ -6,7 +6,8 @@ Amends ADR 0005 (the contract of `send`), ADR 0017 (a send with no route), ADR 0
 (what the author sends, the Query, lost, a creation with no route, the order of
 Statuses) and ADR 0014 (how a cancel travels, and a request and reply primitive,
 which it did not choose). States, without changing them, promises of ADRs 0002,
-0003, 0005, 0007, 0011, 0013 and 0014.
+0003, 0005, 0007, 0011, 0013 and 0014. Amended by ADR 0022 (the rows of a node and
+of the delivery of a publish bind every implementation of model's `Messaging`).
 
 ## Context
 

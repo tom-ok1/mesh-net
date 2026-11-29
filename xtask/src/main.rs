@@ -65,14 +65,18 @@ fn main() -> ExitCode {
     }
 }
 
-/// Layer directories, lowest first (docs/adr/0010). A product crate lives directly
-/// under one of them, and its layer is that directory.
-pub(crate) const LAYERS: [&str; 2] = ["messaging", "coordination"];
+/// Layer directories, lowest first (docs/adr/0010, docs/adr/0022). A product crate
+/// lives directly under one of them, and its layer is that directory. Any crate may
+/// depend on a crate of the lowest layer, model.
+pub(crate) const LAYERS: [&str; 3] = ["model", "messaging", "coordination"];
+
+/// The layer that a crate of a higher layer reaches only through [`CONTRACT_CRATES`]
+/// and [`DEV_CONTRACT_CRATES`] (docs/adr/0010, docs/adr/0022).
+pub(crate) const CONTRACT_LAYER: &str = "messaging";
 
 /// The messaging crates a crate of a higher layer may depend on directly (docs/adr/0010,
-/// docs/adr/0012).
-pub(crate) const CONTRACT_CRATES: [&str; 3] =
-    ["messaging-node", "messaging-sim", "messaging-types"];
+/// docs/adr/0012, docs/adr/0022).
+pub(crate) const CONTRACT_CRATES: [&str; 2] = ["messaging-node", "messaging-sim"];
 
 /// The messaging crates a crate of a higher layer may use in its tests only: as a dev
 /// dependency, never a normal or build one (docs/adr/0015).

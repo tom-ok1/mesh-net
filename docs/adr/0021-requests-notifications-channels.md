@@ -6,7 +6,8 @@ protocol, the interface and the numbers of a task. Amends ADR 0003 (the Data fra
 what a relay counts, a claimed source outside the trust list), ADR 0006 and ADR 0013
 (the LSA carries a run; the frame version), ADR 0011 (the wire format and the engine
 of tasks), ADR 0014 (how a cancel travels; cancelling a lost task) and ADR 0017 (what
-`next` returns).
+`next` returns). Amended by ADR 0022 (its vocabulary is in model, `Runtime` and
+`MessagingNode` are model's `Messaging`, and coordination-proto names model only).
 
 ## Context
 

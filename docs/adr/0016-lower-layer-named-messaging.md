@@ -3,6 +3,8 @@
 Status: proposed, implemented. Amends ADR 0010 (the lower layer's name, its directory
 and crates) and ADR 0012 (the contract crates of R-017, the names of the types
 coordination-node re-exports). ADRs 0001 to 0015 keep the names of their day.
+Amended by ADR 0022 (messaging-types leaves the messaging layer as model, and the
+contract crates of R-017 are messaging-node and messaging-sim).
 
 ## Context
 

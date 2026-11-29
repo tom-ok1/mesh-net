@@ -174,7 +174,7 @@ pub enum DataClass {
 }
 
 /// A Data frame that reached its destination node and is about to be read by it,
-/// in the vocabulary of messaging-types, as [`Sim::set_data_fault`] shows it.
+/// in the vocabulary of model, as [`Sim::set_data_fault`] shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DataArrival {

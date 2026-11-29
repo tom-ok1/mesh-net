@@ -130,7 +130,8 @@ impl std::fmt::Display for Violation {
                 f,
                 "R-017: `{krate}` ({layer} layer) depends on messaging crate `{dep}`, dev dependencies included. \
                  A crate above the messaging layer uses only the contract crates {}, and {} as a dev dependency; \
-                 have one of them re-export what you need (docs/adr/0010).",
+                 have one of them re-export what you need, or move what both layers share into the model layer \
+                 (docs/adr/0010, docs/adr/0022).",
                 crate::CONTRACT_CRATES.join(", "),
                 crate::DEV_CONTRACT_CRATES.join(", ")
             ),
@@ -391,8 +392,8 @@ fn evaluate_layers(graph: &Graph, member_names: &BTreeMap<String, &str>) -> Vec<
                     dep: dep_name,
                     dep_layer: layer_name(dep_layer),
                 });
-            } else if layer > 0
-                && dep_layer == 0
+            } else if dep_layer < layer
+                && crate::LAYERS.get(dep_layer) == Some(&crate::CONTRACT_LAYER)
                 && !crate::CONTRACT_CRATES.contains(&dep_name.as_str())
             {
                 if !crate::DEV_CONTRACT_CRATES.contains(&dep_name.as_str()) {
@@ -448,24 +449,29 @@ mod tests {
     }
 
     const LAYERED_RULES: &str = r#"
-        [crate.messaging-types]
+        [crate.model]
+        rule = "R-010"
+        why = "pure"
+        workspace-deps = ["model-extra", "messaging-wire"]
+
+        [crate.model-extra]
         rule = "R-010"
         why = "pure"
 
         [crate.messaging-wire]
         rule = "R-010"
         why = "pure"
-        workspace-deps = ["messaging-types"]
+        workspace-deps = ["model"]
 
         [crate.messaging-proto]
         rule = "R-011"
         why = "sans-IO"
-        workspace-deps = ["messaging-wire"]
+        workspace-deps = ["model", "messaging-wire"]
 
         [crate.messaging-node]
         rule = "R-012"
         why = "composition"
-        workspace-deps = ["messaging-proto", "messaging-wire", "coordination-proto"]
+        workspace-deps = ["model", "messaging-proto", "messaging-wire", "coordination-proto"]
 
         [crate.messaging-link-memory]
         rule = "R-012"
@@ -474,18 +480,19 @@ mod tests {
         [crate.coordination-proto]
         rule = "R-011"
         why = "sans-IO"
-        workspace-deps = ["messaging-types", "messaging-wire"]
+        workspace-deps = ["model", "messaging-wire"]
 
         [crate.coordination-node]
         rule = "R-012"
         why = "composition"
-        workspace-deps = ["coordination-proto", "messaging-node"]
+        workspace-deps = ["model", "coordination-proto", "messaging-node"]
     "#;
 
     fn layered(edges: &[(&str, &str)]) -> Graph {
         let mut g = graph(
             &[
-                "messaging-types",
+                "model",
+                "model-extra",
                 "messaging-wire",
                 "messaging-proto",
                 "messaging-node",
@@ -495,6 +502,8 @@ mod tests {
             ],
             edges,
         );
+        place(&mut g, "model", &["model", "model"]);
+        place(&mut g, "model-extra", &["model", "model-extra"]);
         place(
             &mut g,
             "coordination-proto",
@@ -511,14 +520,53 @@ mod tests {
     #[test]
     fn layered_graph_with_contract_dependencies_passes() {
         let g = layered(&[
-            ("messaging-wire", "messaging-types"),
+            ("messaging-wire", "model"),
             ("messaging-proto", "messaging-wire"),
             ("messaging-node", "messaging-proto"),
-            ("coordination-proto", "messaging-types"),
+            ("coordination-proto", "model"),
             ("coordination-node", "coordination-proto"),
             ("coordination-node", "messaging-node"),
         ]);
         assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+    }
+
+    #[test]
+    fn every_layer_may_depend_on_a_model_crate() {
+        let mut g = layered(&[
+            ("model", "model-extra"),
+            ("messaging-wire", "model"),
+            ("messaging-proto", "model"),
+            ("messaging-node", "model"),
+            ("coordination-proto", "model"),
+            ("coordination-node", "model"),
+        ]);
+        dev_dep(&mut g, "messaging-link-memory", "model");
+        dev_dep(&mut g, "coordination-node", "model-extra");
+        assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+    }
+
+    #[test]
+    fn model_crate_depending_on_a_messaging_or_coordination_crate_is_rejected() {
+        let mut g = layered(&[("model", "messaging-wire")]);
+        dev_dep(&mut g, "model-extra", "coordination-proto");
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![
+                Violation::UpwardDependency {
+                    krate: "model".into(),
+                    layer: "model".into(),
+                    dep: "messaging-wire".into(),
+                    dep_layer: "messaging".into(),
+                },
+                Violation::UpwardDependency {
+                    krate: "model-extra".into(),
+                    layer: "model".into(),
+                    dep: "coordination-proto".into(),
+                    dep_layer: "coordination".into(),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -569,7 +617,7 @@ mod tests {
 
     #[test]
     fn coordination_dev_dependency_on_mesh_proto_is_rejected() {
-        let mut g = layered(&[("coordination-proto", "messaging-types")]);
+        let mut g = layered(&[("coordination-proto", "model")]);
         dev_dep(&mut g, "coordination-proto", "messaging-proto");
         let violations = evaluate(&config(LAYERED_RULES), &g);
         assert_eq!(

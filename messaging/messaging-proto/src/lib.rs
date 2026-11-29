@@ -53,10 +53,11 @@ pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
 pub use message::{
-    Counters, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError,
-    RETRY_BURST, RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
+    MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,
+    RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
+pub use model::Counters;
 pub use node::{LinkId, Node, Output, Run, TooManySubscriptions};
 pub use seq::MAX_SEQ;
 pub use time::Time;

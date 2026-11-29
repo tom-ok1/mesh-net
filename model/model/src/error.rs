@@ -3,7 +3,7 @@ use std::fmt;
 /// A value exceeded a limit of the messaging contract when it was built.
 ///
 /// ```
-/// use messaging_types::{MAX_TOPIC_LEN, Topic};
+/// use model::{MAX_TOPIC_LEN, Topic};
 ///
 /// let err = Topic::new(vec![b'x'; MAX_TOPIC_LEN + 1]).unwrap_err();
 /// assert_eq!(err.rejected_len(), MAX_TOPIC_LEN + 1);
@@ -49,7 +49,7 @@ impl CapacityError {
     /// The smallest accepted length.
     ///
     /// ```
-    /// use messaging_types::Topic;
+    /// use model::Topic;
     ///
     /// let err = Topic::new(Vec::new()).unwrap_err();
     /// assert_eq!((err.rejected_len(), err.min()), (0, 1));

@@ -18,7 +18,7 @@ use coordination_proto::{
 };
 use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, RequestEnd, SentKind};
 use messaging_sim::LinkId;
-use messaging_types::Event as MeshEvent;
+use model::Event as MeshEvent;
 
 type R<T = ()> = Result<T, String>;
 

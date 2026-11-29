@@ -80,7 +80,7 @@ use coordination_proto::{
     TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
     TaskKind, TaskState, TaskType, TaskView, Time, UpdateError, accepts,
 };
-use messaging_types::{ChannelId, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
+use model::{ChannelId, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 
 const KIND: TaskKind = TaskKind::from_raw(7);
 

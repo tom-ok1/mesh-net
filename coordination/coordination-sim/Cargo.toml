@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 coordination-proto.workspace = true
 messaging-sim.workspace = true
-messaging-types.workspace = true
+model.workspace = true
 
 [lints]
 workspace = true

@@ -1,26 +1,31 @@
-//! The plain values of the messaging contract (docs/adr/0012): what a layer above
-//! the messaging layer names without seeing a frame. Topics, patterns and subscriptions are
-//! specified in docs/adr/0013. Pure: no I/O, no time, no randomness, and no
-//! encoding.
+//! The model layer: what the coordination layer and the messaging layer share
+//! (docs/adr/0022-model-layer.md). The plain values of the messaging contract
+//! (docs/adr/0012), which a layer above the messaging layer names without seeing a
+//! frame, and the port [`Messaging`], one messaging node as its owner sees it, with
+//! what its calls return (docs/adr/0017, docs/adr/0021). Topics, patterns and
+//! subscriptions are specified in docs/adr/0013. Pure: no I/O, no time, no
+//! randomness, no async runtime, and no encoding.
 //!
 //! ```
-//! use messaging_types::{Event, NodeId, Topic};
+//! use model::{Event, NodeId, Topic};
 //!
 //! let peer = NodeId::from_bytes([2; 32]);
 //! let topic = Topic::new(b"drone-a".to_vec())?;
 //! let published = Event::Published { origin: peer, topic, payload: b"hi".to_vec() };
 //! assert!(matches!(published, Event::Published { origin, .. } if origin == peer));
-//! # Ok::<(), messaging_types::CapacityError>(())
+//! # Ok::<(), model::CapacityError>(())
 //! ```
 
 use std::fmt;
 
 mod error;
 mod message;
+mod messaging;
 mod topic;
 
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
+pub use messaging::{Counters, Messaging, NextEvent, RequestError, RuntimeError, Status};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 /// The largest application payload, the same for a notification, a request, a
@@ -35,7 +40,7 @@ pub const MAX_PAYLOAD_LEN: usize = 65_363;
 /// tie-break order used by routing.
 ///
 /// ```
-/// use messaging_types::NodeId;
+/// use model::NodeId;
 ///
 /// let id = NodeId::from_bytes([0xab; 32]);
 /// assert_eq!(id.as_bytes(), &[0xab; 32]);

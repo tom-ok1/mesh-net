@@ -8,7 +8,7 @@ use crate::{NodeId, Topic};
 /// channel and never reads what the bytes mean.
 ///
 /// ```
-/// use messaging_types::ChannelId;
+/// use model::ChannelId;
 ///
 /// let channel = ChannelId::from_bytes([0x0f; 16]);
 /// assert_eq!(channel.as_bytes(), &[0x0f; 16]);
@@ -50,7 +50,7 @@ impl fmt::Debug for ChannelId {
 /// requests of one run of that node only.
 ///
 /// ```
-/// use messaging_types::RequestId;
+/// use model::RequestId;
 ///
 /// assert_eq!(RequestId::from_raw(7).as_raw(), 7);
 /// ```
@@ -75,7 +75,7 @@ impl RequestId {
 /// (docs/adr/0021). Each copy has its own token, and each is answered once.
 ///
 /// ```
-/// use messaging_types::{ChannelId, NodeId, RequestId, ResponseToken};
+/// use model::{ChannelId, NodeId, RequestId, ResponseToken};
 ///
 /// let a = NodeId::from_bytes([1; 32]);
 /// let token = ResponseToken::new(a, RequestId::from_raw(3), Some(ChannelId::from_bytes([9; 16])));
@@ -125,7 +125,7 @@ impl ResponseToken {
 /// requests ended, and what it learned about other nodes.
 ///
 /// ```
-/// use messaging_types::{Event, NodeId};
+/// use model::{Event, NodeId};
 ///
 /// let a = NodeId::from_bytes([1; 32]);
 /// let event = Event::Notification { claimed: a, channel: None, payload: b"hi".to_vec() };

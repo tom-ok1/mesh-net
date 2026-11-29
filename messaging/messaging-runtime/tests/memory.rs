@@ -13,12 +13,13 @@ use messaging_link::{
     Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
-use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
-use messaging_runtime::{
-    ChannelId, Event, LinkRuntime, MAX_OPEN_CHANNELS, NextEvent, Notice, Pattern, RequestError,
-    RequestId, Runtime, RuntimeConfig, RuntimeError, Status, Topic,
-};
+use messaging_proto::{Config, Discovery, DiscoveryConfig, MAX_OPEN_CHANNELS, Node, Run, Time};
+use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
+use model::{
+    ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
+    Topic,
+};
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -220,7 +221,7 @@ fn delivery(event: Event) -> Option<Delivery> {
 /// the test turns them together and keeps what each was delivered.
 #[derive(Default)]
 struct Running {
-    nodes: Vec<Box<dyn Runtime>>,
+    nodes: Vec<Box<dyn Messaging>>,
     delivered: Vec<VecDeque<Delivery>>,
     events: Vec<VecDeque<Event>>,
 }
@@ -228,7 +229,7 @@ struct Running {
 /// Awaits `next` of every node, or of `only`, until one is delivered a payload. The
 /// other nodes' `next` are dropped unfinished.
 async fn turn(
-    nodes: &mut [Box<dyn Runtime>],
+    nodes: &mut [Box<dyn Messaging>],
     only: Option<usize>,
 ) -> Result<(usize, Event), RuntimeError> {
     let mut waiting: Vec<(usize, NextEvent<'_>)> = nodes
@@ -282,7 +283,7 @@ fn take_first(
 
 impl Running {
     /// Adds a node at the next index.
-    fn start(&mut self, node: impl Runtime + 'static) {
+    fn start(&mut self, node: impl Messaging + 'static) {
         self.nodes.push(Box::new(node));
     }
 
@@ -2035,7 +2036,7 @@ async fn status_reports_pending_requests_open_channels_and_counters() -> TestRes
     let node = &mut running.nodes[0];
     let status = node.status();
     assert_eq!((status.pending_requests, status.open_channels), (0, 0));
-    assert_eq!(status.counters, messaging_runtime::Counters::default());
+    assert_eq!(status.counters, model::Counters::default());
 
     node.open_channel(b, CHANNEL).unwrap();
     node.open_channel(b, CHANNEL).unwrap();

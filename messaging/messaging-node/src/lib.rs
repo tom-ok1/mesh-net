@@ -4,8 +4,9 @@
 //!
 //! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
 //! link-local multicast, docs/adr/0007).
-//! A process embeds it: it owns the [`MessagingNode`], calls it, and awaits
-//! [`MessagingNode::next`] in its own loop (docs/adr/0017-owned-messaging-node.md).
+//! A process embeds it: it owns the started node, a `Box<dyn` [`Messaging`]`>`, calls
+//! it, and awaits [`Messaging::next`] in its own loop
+//! (docs/adr/0017-owned-messaging-node.md, docs/adr/0022-model-layer.md).
 //! Besides publishing, a node sends requests, which it retries until they are
 //! answered or reach their deadline, notifications and responses, and orders what
 //! arrives on the channels it opened (docs/adr/0021). Each start of a node is a new
@@ -34,27 +35,28 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
-use messaging_runtime::{LinkRuntime, Runtime, random_run, wall_clock_ms};
+use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
 pub use messaging_link::{
     Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
     LinkSender, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
-pub use messaging_proto::{Config, DiscoveryConfig};
-pub use messaging_runtime::{
-    ChannelId, Counters, Event, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, Notice,
-    Notices, Pattern, RequestError, RequestId, ResponseToken, RuntimeConfig, RuntimeError, Status,
+pub use messaging_proto::{
+    Config, DiscoveryConfig, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
+};
+pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
+pub use model::{
+    ChannelId, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
+    NextEvent, NodeId, Pattern, RequestError, RequestId, ResponseToken, RuntimeError, Status,
     Topic,
 };
-pub use messaging_wire::{MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId};
 
 /// How a node finds its neighbours besides the static `dial` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,166 +131,8 @@ pub fn node_id(seed: [u8; 32]) -> NodeId {
     NodeKey::from_seed(seed).node_id()
 }
 
-/// One running messaging node, over QUIC or over an embedder's channels: the type
-/// does not name the link. Whoever uses the node owns this value, asks it with
-/// [`MessagingNode::request`], [`MessagingNode::notify`], [`MessagingNode::respond`],
-/// [`MessagingNode::open_channel`], [`MessagingNode::close_channel`],
-/// [`MessagingNode::publish`], [`MessagingNode::subscribe`],
-/// [`MessagingNode::unsubscribe`] and [`MessagingNode::status`], which return at once,
-/// and awaits [`MessagingNode::next`] in its own loop
-/// (docs/adr/0017-owned-messaging-node.md). The node stops when it is dropped.
-pub struct MessagingNode {
-    runtime: Box<dyn Runtime>,
-}
-
-impl fmt::Debug for MessagingNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessagingNode")
-            .field("node_id", &self.runtime.node_id())
-            .finish_non_exhaustive()
-    }
-}
-
-impl MessagingNode {
-    fn new(runtime: impl Runtime + 'static) -> Self {
-        Self {
-            runtime: Box::new(runtime),
-        }
-    }
-
-    /// This node.
-    #[must_use]
-    pub fn node_id(&self) -> NodeId {
-        self.runtime.node_id()
-    }
-
-    /// Sends `payload` to `dst` as a request, on `channel` if one is named, and
-    /// returns its id (docs/adr/0021). The request ends exactly once, and
-    /// [`MessagingNode::next`] says how: [`Event::Answered`], or [`Event::TimedOut`]
-    /// at the latest `deadline` from now, counted in whole milliseconds. Without a
-    /// route it waits for one; with one it is sent now and again, doubling the wait,
-    /// until it ends. Whatever answers it may see several copies, and answers each.
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NotFound`] if `dst` is outside the trust list,
-    /// [`RequestError::ChannelNotOpen`] if `channel` is not open toward `dst`, or
-    /// [`RequestError::PayloadTooLarge`]. Never [`RequestError::NoRoute`].
-    pub fn request(
-        &mut self,
-        dst: NodeId,
-        channel: Option<ChannelId>,
-        payload: Vec<u8>,
-        deadline: Duration,
-    ) -> Result<RequestId, RequestError> {
-        self.runtime.request(dst, channel, payload, deadline)
-    }
-
-    /// Sends `payload` to `dst` once as a notification, on `channel` if one is
-    /// named: it arrives as [`Event::Notification`] (docs/adr/0021). On a channel,
-    /// the receiver drops it if it has not opened the channel or has handed over
-    /// something newer from this node on it.
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NotFound`], [`RequestError::ChannelNotOpen`],
-    /// [`RequestError::NoRoute`] if `dst` is unreachable right now, or
-    /// [`RequestError::PayloadTooLarge`].
-    pub fn notify(
-        &mut self,
-        dst: NodeId,
-        channel: Option<ChannelId>,
-        payload: Vec<u8>,
-    ) -> Result<(), RequestError> {
-        self.runtime.notify(dst, channel, payload)
-    }
-
-    /// Answers the copy of a request that `token`, from [`Event::Request`], names,
-    /// once, to the sender it claims (docs/adr/0021).
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NotFound`], [`RequestError::NoRoute`] if the sender is
-    /// unreachable right now, or [`RequestError::PayloadTooLarge`].
-    pub fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError> {
-        self.runtime.respond(token, payload)
-    }
-
-    /// Opens `channel` toward `peer`: what arrives on it from `peer` is handed over
-    /// in order and older messages are dropped, and requests and notifications can
-    /// be sent on it (docs/adr/0021). Opening an open channel changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::NotFound`], or [`RequestError::TooManyChannels`] if
-    /// [`MAX_OPEN_CHANNELS`] are open already.
-    pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), RequestError> {
-        self.runtime.open_channel(peer, channel)
-    }
-
-    /// Closes `channel` toward `peer`, if open, and forgets what was handed over on
-    /// it. Requests sent on it keep running.
-    pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
-        self.runtime.close_channel(peer, channel);
-    }
-
-    /// Publishes `payload` on `topic` to every node that subscribes to it, has a path
-    /// from this one, and whose subscription the nodes on that path have learned
-    /// (docs/adr/0013). It is not delivered to this node, and it succeeds even when
-    /// nobody subscribes; [`Status::publishes_without_subscriber`] counts those.
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::PayloadTooLarge`].
-    pub fn publish(&mut self, topic: Topic, payload: Vec<u8>) -> Result<(), RequestError> {
-        self.runtime.publish(topic, payload)
-    }
-
-    /// Subscribes this node to `pattern`: publishes on topics it matches are
-    /// delivered here once this node's LSA has reached the nodes on the way, up to
-    /// one LSA hold-down after this call. The held patterns are a set.
-    ///
-    /// # Errors
-    ///
-    /// [`RequestError::TooManySubscriptions`] if `pattern` is new and the node already
-    /// holds [`MAX_SUBSCRIPTIONS`] patterns.
-    pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError> {
-        self.runtime.subscribe(pattern)
-    }
-
-    /// Stops holding `pattern`, if held. Publishes it alone matched stop being
-    /// delivered at once and stop being sent here once the LSA has spread.
-    pub fn unsubscribe(&mut self, pattern: &Pattern) {
-        self.runtime.unsubscribe(pattern);
-    }
-
-    /// The node's current view of the mesh.
-    #[must_use]
-    pub fn status(&self) -> Status {
-        self.runtime.status()
-    }
-
-    /// Drives the node until it has an [`Event`] for its owner (docs/adr/0021): a
-    /// request, a notification, or a publish on a topic one of its patterns matches;
-    /// how one of its own requests ended; or a node that became unreachable,
-    /// reachable, or restarted. Links are accepted and dialed, what they read is
-    /// handled, and the protocol's timers, retries and deadlines included, fire only
-    /// while this is awaited, so the owner calls it again as soon as it has dealt
-    /// with the event; work that takes long belongs in another task.
-    /// It may be dropped at any await and called again; no event is lost by that.
-    /// Must be awaited inside a tokio runtime, and the requests called from the same
-    /// one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] if a supervised task panicked, which is a bug.
-    pub async fn next(&mut self) -> Result<Event, RuntimeError> {
-        self.runtime.next().await
-    }
-}
-
-/// A started node: own `node`, call it, and await [`MessagingNode::next`] for as long
-/// as it should run.
+/// A started node: own `node`, call it, and await [`Messaging::next`] for as long as
+/// it should run.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Started {
@@ -296,8 +140,8 @@ pub struct Started {
     pub node_id: NodeId,
     /// The address the QUIC listener is bound to (useful with port 0).
     pub local_addr: SocketAddr,
-    /// The node.
-    pub node: MessagingNode,
+    /// The node, whatever its link.
+    pub node: Box<dyn Messaging>,
     /// Things the node reports about itself, such as a link refused at the neighbour
     /// limit.
     pub notices: Notices,
@@ -332,7 +176,7 @@ impl std::error::Error for StartError {
 /// Builds the node: binds the QUIC listener, opens the announcement socket if
 /// discovery is on, and reads the wall clock once for the start time that both publish
 /// seqs and announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a
-/// tokio runtime; nothing is sent until [`MessagingNode::next`] is awaited, and
+/// tokio runtime; nothing is sent until [`Messaging::next`] is awaited, and
 /// interfaces are joined from then on.
 ///
 /// # Errors
@@ -423,8 +267,8 @@ impl<A> LinkConfig<A> {
 pub struct StartedWith {
     /// This node's id.
     pub node_id: NodeId,
-    /// The node.
-    pub node: MessagingNode,
+    /// The node, whatever its link.
+    pub node: Box<dyn Messaging>,
     /// Things the node reports about itself.
     pub notices: Notices,
 }
@@ -433,7 +277,7 @@ pub struct StartedWith {
 /// embedder supplies (docs/adr/0009). Every channel is secured by a TLS 1.3 session
 /// with this node's key before it becomes a link, so the embedder never handles keys.
 /// Must be called inside a tokio runtime; nothing is sent until
-/// [`MessagingNode::next`] is awaited.
+/// [`Messaging::next`] is awaited.
 ///
 /// The raw transport must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
 /// order or fail, and must fail rather than wait forever on a silent peer
@@ -551,10 +395,10 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime_notices, node) = match beacon {
+    let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
         None => {
             let mut runtime = LinkRuntime::new(node, transport, settings.dial, settings.runtime);
-            (runtime.take_notices(), MessagingNode::new(runtime))
+            (runtime.take_notices(), Box::new(runtime))
         }
         Some(beacon) => {
             let rng_seed =
@@ -576,7 +420,7 @@ where
                 beacon,
                 settings.runtime,
             );
-            (runtime.take_notices(), MessagingNode::new(runtime))
+            (runtime.take_notices(), Box::new(runtime))
         }
     };
     let notices = runtime_notices

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "model/*",
     "messaging/*",
     "coordination/*",
     "xtask",
@@ -15,7 +16,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-messaging-types = { path = "messaging/messaging-types" }
+model = { path = "model/model" }
 messaging-wire = { path = "messaging/messaging-wire" }
 messaging-identity = { path = "messaging/messaging-identity" }
 messaging-link = { path = "messaging/messaging-link" }
@@ -71,7 +72,7 @@ large_futures = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
-[profile.dev.package.messaging-types]
+[profile.dev.package.model]
 opt-level = 2
 
 [profile.dev.package.messaging-wire]

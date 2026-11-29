@@ -2,7 +2,9 @@
 
 Status: proposed, implemented. Amends ADR 0012 (how coordination-node starts, what it re-exports,
 the contract crates of R-017). Independent of ADR 0014, which changes what
-coordination-node offers once it runs; either can land first.
+coordination-node offers once it runs; either can land first. Amended by ADR 0022
+(`start_on` takes model's trait `Messaging`, the trait between coordination and the
+messaging layer this ADR did not choose; messaging-types leaves the contract crates).
 
 ## Context
 

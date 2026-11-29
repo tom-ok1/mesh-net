@@ -3,6 +3,8 @@
 Status: accepted. Amended by ADR 0012: the upper layer is named coordination and the
 contract crates are mesh-node, mesh-sim and mesh-types. Amended by ADR 0016: the
 lower layer is named messaging, in `messaging/`, and its crates are messaging-*.
+Amended by ADR 0022 (a model layer in `model/` below both layers, which any crate
+may depend on; the contract crates are messaging-node and messaging-sim).
 
 ## Context
 

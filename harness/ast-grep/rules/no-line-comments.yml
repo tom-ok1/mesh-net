@@ -10,6 +10,7 @@ rule:
   kind: line_comment
   regex: '^//([^/!]|$|//)'
 files:
+  - model/**/*.rs
   - messaging/**/*.rs
   - coordination/**/*.rs
 ignores:

@@ -13,14 +13,14 @@ pub const MAX_SUBSCRIPTIONS: usize = 64;
 /// compares topics byte by byte and gives them no other meaning.
 ///
 /// ```
-/// use messaging_types::{MAX_TOPIC_LEN, Topic};
+/// use model::{MAX_TOPIC_LEN, Topic};
 ///
 /// let topic = Topic::new(b"drone-a".to_vec())?;
 /// assert_eq!(topic.as_bytes(), b"drone-a");
 /// assert_eq!(topic.to_string(), "drone-a");
 /// assert!(Topic::new(Vec::new()).is_err());
 /// assert!(Topic::new(vec![b'x'; MAX_TOPIC_LEN + 1]).is_err());
-/// # Ok::<(), messaging_types::CapacityError>(())
+/// # Ok::<(), model::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Topic(Vec<u8>);
@@ -73,7 +73,7 @@ pub enum PatternKind {
 /// In text a pattern that ends in `**` is a prefix and any other is exact.
 ///
 /// ```
-/// use messaging_types::{Pattern, Topic};
+/// use model::{Pattern, Topic};
 ///
 /// let drones: Pattern = "drone**".parse()?;
 /// assert_eq!(drones, Pattern::prefix(b"drone".to_vec())?);
@@ -86,7 +86,7 @@ pub enum PatternKind {
 /// assert!(!one.matches(&Topic::new(b"drone-ab".to_vec())?));
 /// assert_eq!(one.to_string(), "drone-a");
 /// assert_eq!(drones.to_string(), "drone**");
-/// # Ok::<(), messaging_types::CapacityError>(())
+/// # Ok::<(), model::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pattern {
@@ -140,11 +140,11 @@ impl Pattern {
     /// exact pattern.
     ///
     /// ```
-    /// use messaging_types::{Pattern, Topic};
+    /// use model::{Pattern, Topic};
     ///
     /// let topic = Topic::new(b"pump".to_vec())?;
     /// assert!(Pattern::topic(&topic).matches(&topic));
-    /// # Ok::<(), messaging_types::CapacityError>(())
+    /// # Ok::<(), model::CapacityError>(())
     /// ```
     #[must_use]
     pub fn topic(topic: &Topic) -> Self {
@@ -175,10 +175,10 @@ impl Pattern {
     /// Whether a topic equal to `bytes` would match.
     ///
     /// ```
-    /// use messaging_types::Pattern;
+    /// use model::Pattern;
     ///
     /// assert!(Pattern::prefix(Vec::new())?.matches_bytes(b"anything"));
-    /// # Ok::<(), messaging_types::CapacityError>(())
+    /// # Ok::<(), model::CapacityError>(())
     /// ```
     #[must_use]
     pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
@@ -192,13 +192,13 @@ impl Pattern {
     /// two differ: this is a prefix of which `other`'s bytes start with.
     ///
     /// ```
-    /// use messaging_types::Pattern;
+    /// use model::Pattern;
     ///
     /// let drones = Pattern::prefix(b"drone".to_vec())?;
     /// assert!(drones.covers(&Pattern::exact(b"drone".to_vec())?));
     /// assert!(drones.covers(&Pattern::prefix(b"drone-".to_vec())?));
     /// assert!(!drones.covers(&drones));
-    /// # Ok::<(), messaging_types::CapacityError>(())
+    /// # Ok::<(), model::CapacityError>(())
     /// ```
     #[must_use]
     pub fn covers(&self, other: &Pattern) -> bool {
@@ -234,7 +234,7 @@ impl fmt::Display for Pattern {
 /// the same subscriptions always sign the same bytes.
 ///
 /// ```
-/// use messaging_types::{Pattern, Subscriptions, Topic};
+/// use model::{Pattern, Subscriptions, Topic};
 ///
 /// let subs = Subscriptions::new([
 ///     Pattern::exact(b"drone-a".to_vec())?,
@@ -245,7 +245,7 @@ impl fmt::Display for Pattern {
 /// assert_eq!(subs.as_slice(), &[Pattern::exact(b"car".to_vec())?, Pattern::prefix(b"drone".to_vec())?]);
 /// assert!(subs.matches(&Topic::new(b"drone-b".to_vec())?));
 /// assert!(!subs.matches(&Topic::new(b"cars".to_vec())?));
-/// # Ok::<(), messaging_types::CapacityError>(())
+/// # Ok::<(), model::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Subscriptions {

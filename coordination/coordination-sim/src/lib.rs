@@ -67,7 +67,7 @@ use coordination_proto::{
 pub use messaging_sim::{
     Arrival, Config, DataArrival, DataClass, DataFault, Sim, Time as MessagingTime, Violation,
 };
-use messaging_types::{ChannelId, Event as MessagingEvent, NodeId, RequestId};
+use model::{ChannelId, Event as MessagingEvent, NodeId, RequestId};
 
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;

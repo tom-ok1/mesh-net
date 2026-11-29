@@ -5,7 +5,8 @@ contract in docs/adr/0002, the layers in docs/adr/0010, the coordination layer i
 docs/adr/0011, the messaging contract and the coordination layer's name in docs/adr/0012,
 publishing to subscribers in docs/adr/0013, how coordination starts and the in-memory
 link in docs/adr/0015, the messaging layer's name in docs/adr/0016, who owns a
-messaging node in docs/adr/0017, and that the repository ships no binary in docs/adr/0018. Crate names and boundaries are enforced by `harness/arch.toml`.
+messaging node in docs/adr/0017, that the repository ships no binary in docs/adr/0018,
+and the model layer and its port in docs/adr/0022. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -14,47 +15,58 @@ messaging node in docs/adr/0017, and that the repository ships no binary in docs
 | Application | Uses coordination | Its domain types | other repositories |
 | Coordination | Entities and tasks | That an entity has an owner and a version, that a task has a state | `coordination/` |
 | Messaging | Links, identity, membership, dissemination | Nodes, links, routes; payloads are opaque | `messaging/` |
+| Model | What coordination and messaging share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it | Node ids, topics, events; no frame, no link, no async runtime | `model/` |
+
+    coordination  ->  model  <-  messaging
 
 The layer of a crate is the directory it lives in. Dependencies point downward only,
-and a coordination crate reaches the messaging layer only through the contract crates messaging-node,
-messaging-sim and messaging-types, dev dependencies included, and through messaging-link-memory as a
-dev dependency only (R-017, `cargo xtask arch-check`).
+and any crate may depend on a crate of the model layer. A coordination crate reaches
+the messaging layer only through the contract crates messaging-node and messaging-sim,
+dev dependencies included, and through messaging-link-memory as a dev dependency only
+(R-017, `cargo xtask arch-check`).
+
+## Model crates (`model/`)
+
+| Crate | Role | May depend on (workspace) |
+|-------|------|---------------------------|
+| model | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken` (ADR 0012, ADR 0013, ADR 0021). The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError` (ADR 0017, ADR 0022). Pure, no encoding, no async runtime | — |
 
 ## Messaging crates (`messaging/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-types | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. Pure, no encoding (ADR 0012, ADR 0013, ADR 0021) | — |
-| messaging-wire | Frame encoding/decoding. Pure. | messaging-types |
+| messaging-wire | Frame encoding/decoding. Pure. | model |
 | messaging-identity | Node keys, signed peer assertions. Pure. | messaging-wire |
-| messaging-proto | Protocol state machines. Sans-IO. | messaging-wire, messaging-identity |
+| messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link (ADR 0009) | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed (ADR 0015) | messaging-link |
-| messaging-runtime | Drives messaging-proto over any messaging-link: the trait `Runtime`, a node as its owner sees it, and `LinkRuntime`, which implements it over a link (ADR 0017) | messaging-proto, messaging-link, messaging-wire, messaging-identity |
+| messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link (ADR 0017, ADR 0022) | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
-| messaging-node | The composition: builds a running node, picks concrete link(s); embeddable (ADR 0005) | all product crates except messaging-sim |
+| messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable (ADR 0005) | model and all product crates of the messaging layer except messaging-sim |
 
 ```
-messaging-types ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node
-                                                               ↑                  ↑                  ↑
-                                                         messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
-                                                                                  ↑
-                                                                        messaging-link-memory   (tests: through start_with)
+model ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node
+                                                     ↑                  ↑                  ↑
+                                               messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
+                                                                        ↑
+                                                              messaging-link-memory   (tests: through start_with)
+model ← messaging-proto (Counters), messaging-runtime and messaging-node (the port Messaging)
 ```
 
 ## Coordination crates (`coordination/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | messaging-types |
-| coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, messaging-types |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `MessagingNode` the caller built with messaging-node (docs/adr/0015); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | model |
+| coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
+| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node (docs/adr/0015, docs/adr/0022); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | model, coordination-proto, messaging-node; messaging-link-memory in tests |
 
 ```
-messaging-types ← coordination-proto ← coordination-sim
+model           ← coordination-proto ← coordination-sim
                                      ← coordination-node
+model           ← coordination-sim, coordination-node
 messaging-sim   ← coordination-sim
 messaging-node  ← coordination-node
 messaging-link-memory ⇠ coordination-node   (dev dependency only)
@@ -65,28 +77,35 @@ with one call, `coordination_node::start(Config)`; `Config` holds what a node mu
 told to join a mesh (key, listen address, trusted nodes, static dials, discovery) and
 nothing that tunes one. Whatever else, such as its own link or protocol timing, it
 builds with messaging-node and passes to `start_on`. coordination-node re-exports from
-messaging-node only the types its own signatures name.
+messaging-node and model only the types its own signatures name.
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
 does in its own; no other coordination file does (R-001, R-002).
 
 ## The messaging contract
 
-Applications program against messaging-node's re-exported contract (`MessagingNode`,
-`Event`, `Topic`, `Pattern`, `Status`): `subscribe` and `unsubscribe` to exact or
-prefix patterns, and `publish` on a topic to the nodes that subscribe to it, along a
-delivery tree every node computes from its LSDB (docs/adr/0013). A node also sends requests, which it
-retries until they are answered or reach their deadline, notifications and responses,
-and orders what arrives on the channels it opened (`request`, `notify`, `respond`,
-`open_channel`, `close_channel`, docs/adr/0021). They embed messaging-node in their own process.
-Whoever uses a node owns its `MessagingNode`: the requests return at once, and the
-node runs while its owner awaits `next`, which returns the next `Event` (docs/adr/0021). There is
-no handle to clone and no queue between the node and its owner; an embedder that
-sends from several tasks puts its own channel in front (docs/adr/0017).
+Embedders program against model's port `Messaging`, which messaging-node re-exports
+with the values it names (`Event`, `Topic`, `Pattern`, `Status`): `subscribe` and
+`unsubscribe` to exact or prefix patterns, and `publish` on a topic to the nodes that
+subscribe to it, along a delivery tree every node computes from its LSDB
+(docs/adr/0013). A node also sends requests, which it retries until they are answered
+or reach their deadline, notifications and responses, and orders what arrives on the
+channels it opened (`request`, `notify`, `respond`, `open_channel`, `close_channel`,
+docs/adr/0021). They embed messaging-node in their own process. Whoever uses a node
+owns it, a `Box<dyn Messaging>`: the requests return at once, and the node runs while
+its owner awaits `next`, which returns the next `Event` (docs/adr/0021). There is no
+handle to clone and no queue between the node and its owner; an embedder that sends
+from several tasks puts its own channel in front (docs/adr/0017).
 An event says how what it carries arrived and how far its node can be trusted: a
 notification names the sender it claims, a publish its verified origin and topic
-(docs/adr/0012). The same values, without any frame, are messaging-types, which is all a
-crate above the messaging layer may name besides messaging-node and messaging-sim.
+(docs/adr/0012). The same values, without any frame, and the port are model, which
+every layer may name; a crate above the messaging layer names no other messaging
+crate but messaging-node and messaging-sim.
+
+messaging-runtime's `LinkRuntime` is the one implementation of `Messaging`.
+coordination-node's `start_on` takes any `Box<dyn Messaging>`, so the promises
+docs/adr/0019 states for a node and for the delivery of a publish bind every
+implementation; nothing but the tests of `LinkRuntime` checks them (docs/adr/0022).
 
 ## <a id="sans-io"></a>Sans-IO
 

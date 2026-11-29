@@ -20,7 +20,7 @@
 //! ```
 //! use std::time::Duration;
 //!
-//! use messaging_types::NodeId;
+//! use model::NodeId;
 //! use coordination_proto::{
 //!     Engine, EntityId, EntityKind, NewEntity, NewTask, Output, TaskKind, TaskState, Time,
 //! };
@@ -59,7 +59,7 @@ pub use engine::{
     PublishError, Purpose, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,
     TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskView, UpdateError,
 };
-pub use messaging_types::{MAX_SUBSCRIPTIONS, Pattern, Topic};
+pub use model::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};
 pub use types::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState, Time,

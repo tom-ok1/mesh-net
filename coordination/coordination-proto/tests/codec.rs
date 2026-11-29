@@ -4,7 +4,7 @@ use coordination_proto::wire::{
 use coordination_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
 };
-use messaging_types::{MAX_PAYLOAD_LEN, NodeId};
+use model::{MAX_PAYLOAD_LEN, NodeId};
 
 fn id(s: &str) -> Result<EntityId, InvalidEntityId> {
     EntityId::new(s)

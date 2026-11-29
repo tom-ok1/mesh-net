@@ -125,4 +125,4 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-pub use messaging_types::CapacityError;
+pub use model::CapacityError;

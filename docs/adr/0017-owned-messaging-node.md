@@ -2,7 +2,9 @@
 
 Status: proposed, implemented. Amends ADR 0005 (the contract an embedder programs against),
 ADR 0012 (`MessagingParts`), ADR 0013 (where a publish is checked against the held
-patterns after an unsubscribe) and ADR 0015 (what `start_on` takes).
+patterns after an unsubscribe) and ADR 0015 (what `start_on` takes). Amended by
+ADR 0022 (the trait `Runtime` is `Messaging`, in model; `MessagingNode` is gone, a
+started node is a `Box<dyn Messaging>`, and `start_on` takes one).
 
 ## Context
 

@@ -16,7 +16,7 @@ use coordination_node::{
 };
 use messaging_link_memory::Air;
 use messaging_node::{
-    Config, LinkConfig, MAX_OPEN_CHANNELS, MessagingNode, NodeId, RuntimeConfig, node_id,
+    Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, RuntimeConfig, node_id,
     start_with_static,
 };
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ fn messaging(
     seed: [u8; 32],
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
-) -> TestResult<MessagingNode> {
+) -> TestResult<Box<dyn Messaging>> {
     let mut config = LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect());
     fast(&mut config);
     config.dial = dial.iter().map(|s| station(*s)).collect();

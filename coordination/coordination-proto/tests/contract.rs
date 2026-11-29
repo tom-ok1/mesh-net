@@ -7,7 +7,7 @@ use coordination_proto::{
     Cause, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Output, Purpose,
     RequestTag, TaskId, TaskKind, TaskState, Time,
 };
-use messaging_types::{ChannelId, NodeId, Pattern};
+use model::{ChannelId, NodeId, Pattern};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 

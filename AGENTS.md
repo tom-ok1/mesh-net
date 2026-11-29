@@ -1,11 +1,12 @@
 # mesh
 
-P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers (docs/adr/0010, docs/adr/0016):
+P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers over a model layer they share (docs/adr/0010, docs/adr/0016, docs/adr/0022):
 
 | Layer | What it does | Where |
 |-------|--------------|-------|
 | Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011, docs/adr/0012) | `coordination/` |
-| Messaging | Links, identity, membership, dissemination: `send`, `publish` | `messaging/` |
+| Messaging | Links, identity, membership, dissemination: requests, notifications, `publish` (docs/adr/0021) | `messaging/` |
+| Model | What both share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it (docs/adr/0022) | `model/` |
 
 Messaging crates never interpret payloads. Entities and tasks live in `coordination/`.
 The types of a particular application (what a drone is, what GoTo means) are out of
@@ -26,18 +27,24 @@ Done means `cargo xtask check` passes **and** you have evidence the behaviour wo
 
 Read docs/architecture.md before adding a dependency or crossing a crate boundary.
 
-    messaging-types ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node
-                                                                       messaging-link ← messaging-link-quinn ← messaging-node
-                                                                       messaging-link ← messaging-link-memory (tests)
-    messaging-types ← coordination-proto (sans-IO) ← coordination-sim (+ messaging-sim)
-                                                ← coordination-node (+ messaging-node)
+    coordination  ->  model  <-  messaging
+
+    model ← messaging-wire ← messaging-identity ← messaging-proto (sans-IO) ← messaging-runtime ← messaging-node
+                                                             messaging-link ← messaging-link-quinn ← messaging-node
+                                                             messaging-link ← messaging-link-memory (tests)
+    model ← coordination-proto (sans-IO) ← coordination-sim (+ messaging-sim)
+                                      ← coordination-node (+ messaging-node)
+    model ← messaging-proto, messaging-runtime, messaging-node, coordination-sim, coordination-node
 
 - messaging-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - messaging-runtime is generic over the messaging-link contract. Only messaging-node picks a concrete link.
-- Dependencies point downward only. Coordination reaches the messaging layer only through messaging-node,
-  messaging-sim and messaging-types, and through messaging-link-memory in dev dependencies only (R-017).
+- model is pure: no workspace dependency, no tokio, no frame. Its trait `Messaging` is the port: messaging-runtime's
+  `LinkRuntime` implements it, messaging-node hands a started node out as `Box<dyn Messaging>`.
+- Dependencies point downward only, and any crate may depend on model. Coordination reaches the messaging layer
+  only through messaging-node and messaging-sim, and through messaging-link-memory in dev dependencies only (R-017).
 - Applications start coordination with `coordination_node::start(Config)`; an embedder with
-  its own link builds the mesh node with messaging-node and calls `start_on` (docs/adr/0015).
+  its own link builds the mesh node with messaging-node and passes it, a `Box<dyn Messaging>`,
+  to `start_on` (docs/adr/0015, docs/adr/0022).
 
 ## Rules
 

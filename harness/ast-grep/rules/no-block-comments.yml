@@ -10,6 +10,7 @@ rule:
   not:
     regex: '^/\*[*!][^*/]'
 files:
+  - model/**/*.rs
   - messaging/**/*.rs
   - coordination/**/*.rs
 ignores:

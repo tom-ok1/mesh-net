@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use messaging_node::{Event, MessagingNode, NodeId, RuntimeError, Topic};
+use messaging_node::{Event, Messaging, NodeId, RuntimeError, Topic};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -58,13 +58,13 @@ fn as_delivery(event: &Event) -> Option<Delivery> {
 /// The nodes of one test, by index.
 #[derive(Default)]
 pub(crate) struct Running {
-    pub(crate) nodes: Vec<MessagingNode>,
+    pub(crate) nodes: Vec<Box<dyn Messaging>>,
     events: Vec<VecDeque<Event>>,
 }
 
 /// Awaits `next` of every node until one is delivered a payload. The other nodes'
 /// `next` are dropped unfinished.
-async fn turn(nodes: &mut [MessagingNode]) -> Result<(usize, Event), RuntimeError> {
+async fn turn(nodes: &mut [Box<dyn Messaging>]) -> Result<(usize, Event), RuntimeError> {
     let mut waiting: Vec<(usize, Next<'_>)> = nodes
         .iter_mut()
         .enumerate()
@@ -104,7 +104,7 @@ fn take_first(
 
 impl Running {
     /// Adds a node at the next index.
-    pub(crate) fn start(&mut self, node: MessagingNode) {
+    pub(crate) fn start(&mut self, node: Box<dyn Messaging>) {
         self.nodes.push(node);
     }
 

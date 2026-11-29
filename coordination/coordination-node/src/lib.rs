@@ -10,8 +10,9 @@
 //! it (docs/adr/0015). [`start_on`] starts coordination on a mesh node the caller built
 //! with messaging-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
 //! settings [`Config`] does not hold; the mesh node's address and notices then stay with
-//! the caller (docs/adr/0012). Either way coordination owns that node and calls it
-//! directly: one loop drives the engine and the mesh node
+//! the caller (docs/adr/0012). It takes the node as model's port, a
+//! `Box<dyn` [`Messaging`]`>` (docs/adr/0022-model-layer.md). Either way coordination
+//! owns that node and calls it directly: one loop drives the engine and the mesh node
 //! (docs/adr/0017-owned-messaging-node.md). It spawns nothing: keep [`Runner::run`]
 //! polled for as long as the node should run.
 //!
@@ -65,11 +66,10 @@ pub use coordination_proto::{
     UpdateError, accepts, decode_body, encode_body,
 };
 use coordination_proto::{Engine, Output, RequestTag};
-use messaging_node::{Discovery, Event as MessagingEvent, NodeConfig, RequestId};
-pub use messaging_node::{
-    MessagingNode, NodeId, Notice, Notices, RuntimeError, StartError as MessagingStartError,
-    Status as MessagingStatus,
-};
+use messaging_node::{Discovery, NodeConfig};
+pub use messaging_node::{Notice, Notices, StartError as MessagingStartError};
+use model::{Event as MessagingEvent, RequestId};
+pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::sys::Clock;
@@ -280,9 +280,11 @@ pub fn start(config: Config) -> Result<Started, StartError> {
 }
 
 /// Starts coordination on a mesh node the caller built: pass the `node` of
-/// messaging-node's `Started` or `StartedWith`. Must be called inside a tokio runtime.
-/// Reads the wall clock once, for the first entity version, and 32 bytes from the OS
-/// random source, for the task ids.
+/// messaging-node's `Started` or `StartedWith`. Any other [`Messaging`] is taken as
+/// well, and must keep the promises of a node and of the delivery of a publish that
+/// docs/adr/0019 states for the messaging layer (docs/adr/0022). Must be called inside
+/// a tokio runtime. Reads the wall clock once, for the first entity version, and 32
+/// bytes from the OS random source, for the task ids.
 ///
 /// Coordination owns the mesh node from then on and reads every event: a notification or a
 /// request carries nothing that tells two readers apart (docs/adr/0011, Interface).
@@ -290,7 +292,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
 /// # Errors
 ///
 /// [`StartError::Random`] if the OS random source fails.
-pub fn start_on(messaging: MessagingNode) -> Result<StartedOn, StartError> {
+pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
     let node_id = messaging.node_id();
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
@@ -942,7 +944,7 @@ impl fmt::Debug for Command {
 struct Driver {
     engine: Engine,
     clock: Clock,
-    messaging: MessagingNode,
+    messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,

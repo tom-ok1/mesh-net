@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+model.workspace = true
 messaging-wire.workspace = true
 messaging-identity.workspace = true
 
