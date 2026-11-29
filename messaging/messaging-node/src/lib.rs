@@ -38,7 +38,7 @@ use std::net::SocketAddr;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{Beacon, NoBeacon, Transport};
-use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnTransport};
+use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
@@ -47,7 +47,9 @@ pub use messaging_link::{
     Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
     LinkSender, MAX_MESSAGE_LEN, RawTransport,
 };
-pub use messaging_link_quinn::{DEFAULT_PORT as DEFAULT_BEACON_PORT, InterfaceSelection};
+pub use messaging_link_quinn::{
+    DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
+};
 pub use messaging_proto::{
     Config, DiscoveryConfig, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
 };
@@ -97,6 +99,10 @@ pub struct NodeConfig {
     pub protocol: Config,
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
+    /// The bytes each QUIC link may hold unsent, [`DEFAULT_SEND_WINDOW`] by default
+    /// (docs/adr/0026, L17). A small value bounds how stale a message can get inside a
+    /// link, and costs throughput on a fast path with a long delay.
+    pub link_send_window: u64,
 }
 
 impl NodeConfig {
@@ -116,6 +122,7 @@ impl NodeConfig {
             neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
+            link_send_window: DEFAULT_SEND_WINDOW,
         }
     }
 }
@@ -185,8 +192,10 @@ impl std::error::Error for StartError {
 /// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let trusted = trust_list(config.seed, &config.trust)?;
-    let transport =
-        QuinnTransport::bind(config.listen, config.seed, &trusted).map_err(StartError::new)?;
+    let mut link = QuinnConfig::default();
+    link.send_window = config.link_send_window;
+    let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
+        .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
     let settings = Settings {
         seed: config.seed,
@@ -243,6 +252,10 @@ pub struct LinkConfig<A> {
     pub protocol: Config,
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
+    /// The bytes each QUIC link may hold unsent, [`DEFAULT_SEND_WINDOW`] by default
+    /// (docs/adr/0026, L17). A small value bounds how stale a message can get inside a
+    /// link, and costs throughput on a fast path with a long delay.
+    pub link_send_window: u64,
 }
 
 impl<A> LinkConfig<A> {
@@ -256,6 +269,7 @@ impl<A> LinkConfig<A> {
             neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
+            link_send_window: DEFAULT_SEND_WINDOW,
         }
     }
 }

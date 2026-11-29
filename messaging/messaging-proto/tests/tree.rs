@@ -21,6 +21,8 @@ const FAST: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 32,
+    link_message_bytes: messaging_proto::LINK_MESSAGE_BYTES,
+    link_publish_bytes: messaging_proto::LINK_PUBLISH_BYTES,
 };
 
 const STEP_MS: u64 = 10;
@@ -87,17 +89,28 @@ impl Net {
             while let Some(out) = self.node(i)?.poll_output() {
                 any = true;
                 match out {
-                    Output::Transmit { link, bytes, .. } => {
-                        let &(a, b) = self.ends.get(&link).ok_or("unknown link")?;
-                        let to = if a == i { b } else { a };
-                        self.queue.push_back((i, to, link, bytes));
-                    }
                     Output::Event(Event::Published {
                         origin,
                         topic,
                         payload,
                     }) => self.delivered.push((i, origin, topic, payload)),
                     Output::Event(_) | Output::Close { .. } => {}
+                }
+            }
+            let now = self.now;
+            let ends: Vec<(LinkId, usize)> = self
+                .ends
+                .iter()
+                .filter_map(|(link, &(a, b))| match i {
+                    _ if i == a => Some((*link, b)),
+                    _ if i == b => Some((*link, a)),
+                    _ => None,
+                })
+                .collect();
+            for (link, to) in ends {
+                while let Some(bytes) = self.node(i)?.poll_transmit(now, link) {
+                    any = true;
+                    self.queue.push_back((i, to, link, bytes));
                 }
             }
         }

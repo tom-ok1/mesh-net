@@ -66,6 +66,9 @@
 //! - A10: `the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended`,
 //!   `a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended`,
 //!   `a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends`.
+//! - A11: `the_first_status_abandons_the_create_whichever_way_it_came`,
+//!   `a_status_that_answers_the_create_abandons_nothing`,
+//!   `an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing`.
 //! - E1: `duplicated_and_reordered_versions_never_apply_an_older_one`.
 //! - E3: `a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock`,
 //!   `an_expired_record_is_forgotten_and_taken_by_anyone`.
@@ -797,6 +800,116 @@ fn a_create_that_times_out_after_a_status_changes_nothing() {
     let view = p.author.task(&id).unwrap();
     assert!(!view.lost);
     assert_eq!(view.state, TaskState::Running);
+}
+
+fn abandoned(out: &[Output]) -> Vec<RequestTag> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Abandon { tag } => Some(*tag),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A11: the author abandons the Create when it applies the first Status of the task,
+/// whether the Status came as a notification, as the DONE request, or as the response
+/// to a Cancel; it abandons nothing for a later Status.
+#[test]
+fn the_first_status_abandons_the_create_whichever_way_it_came() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 600_000)?;
+    p.author.handle_notification(
+        at(10),
+        node(2),
+        Some(id.channel()),
+        &status(id, TaskState::Running, b"")?,
+    );
+    assert_eq!(abandoned(&outputs(&mut p.author)), [create.tag]);
+    assert!(p.author.requests().is_empty());
+    p.author.handle_notification(
+        at(20),
+        node(2),
+        Some(id.channel()),
+        &status(id, TaskState::Running, b"more")?,
+    );
+    assert_eq!(abandoned(&outputs(&mut p.author)), []);
+
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 600_000)?;
+    p.author.handle_request(
+        at(10),
+        node(2),
+        Some(id.channel()),
+        ms(60_000),
+        &status(id, TaskState::Done(Outcome::Ok), b"")?,
+    );
+    assert_eq!(abandoned(&outputs(&mut p.author)), [create.tag]);
+    assert!(p.author.requests().is_empty());
+
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 600_000)?;
+    let cancel = p.cancel(1, id)?;
+    let (response, _) = p.deliver(2, &cancel, 600_000);
+    let out = p.answer(3, &cancel, &response);
+    assert_eq!(abandoned(&out), [create.tag]);
+    assert_eq!(
+        p.author.task(&id).map(|t| t.state),
+        Some(TaskState::Done(Outcome::Cancelled))
+    );
+    assert!(p.author.requests().is_empty());
+    Ok(())
+}
+
+/// A11: a Status that comes as the response to the Create ends the Create by itself,
+/// and nothing is abandoned.
+#[test]
+fn a_status_that_answers_the_create_abandons_nothing() -> TestResult {
+    let mut p = Pair::new()?;
+    let (_, create) = p.create(0, 600_000)?;
+    let (response, _) = p.deliver(1, &create, 600_000);
+    assert_eq!(abandoned(&p.answer(2, &create, &response)), []);
+    assert!(p.author.requests().is_empty());
+    Ok(())
+}
+
+/// A11, A10: once the Create is abandoned the author treats it as ended: it forgets a
+/// DONE task 60 s later without a result of the Create, and a result that still comes
+/// changes nothing and is counted.
+#[test]
+fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 600_000)?;
+    p.author.handle_request(
+        at(10),
+        node(2),
+        Some(id.channel()),
+        ms(60_000),
+        &status(id, TaskState::Done(Outcome::Ok), b"")?,
+    );
+    outputs(&mut p.author);
+    assert_eq!(p.author.poll_timeout(), Some(at(10 + TASK_RETENTION_MS)));
+    let before = p.author.counters();
+    p.author.handle_answered(
+        at(20),
+        create.tag,
+        Some(&status(id, TaskState::Pending, b"")?),
+    );
+    p.author.handle_timed_out(at(30), create.tag);
+    assert!(changed(&outputs(&mut p.author)).is_empty());
+    assert_eq!(
+        p.author.counters().answers_dropped,
+        before.answers_dropped + 1
+    );
+    p.author.handle_timeout(at(10 + TASK_RETENTION_MS));
+    assert!(p.author.task(&id).is_none());
+    assert_eq!(
+        channels(&outputs(&mut p.author)),
+        vec![Output::CloseChannel {
+            peer: node(2),
+            channel: id.channel()
+        }]
+    );
+    Ok(())
 }
 
 #[test]

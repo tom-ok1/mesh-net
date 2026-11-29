@@ -4,6 +4,8 @@
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
 //! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
+//! A link holds no more unsent than [`QuinnConfig::send_window`] bytes
+//! (docs/adr/0026, L17).
 //!
 //! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
 //! selected interface by multicast so trusted neighbours find each other
@@ -67,6 +69,41 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
+/// The bytes a QUIC link holds unsent by default: 16 KiB.
+pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
+
+/// How a [`QuinnTransport`] sets up its links. Build it with
+/// [`QuinnConfig::default`] and adjust the public fields.
+///
+/// ```
+/// use messaging_link_quinn::{DEFAULT_SEND_WINDOW, QuinnConfig};
+///
+/// let mut config = QuinnConfig::default();
+/// assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
+/// config.send_window = 64 * 1024;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuinnConfig {
+    /// The bytes a link may hold that it took and the peer has not acknowledged,
+    /// whether sent or not: while it holds that many, [`LinkSender::send`] waits
+    /// (docs/adr/0026, L17). It is quinn's `send_window`; [`DEFAULT_SEND_WINDOW`] by
+    /// default.
+    ///
+    /// A small value bounds how stale a message can get inside the link, and costs
+    /// throughput on a fast path with a long delay, which can carry no more than this
+    /// many bytes per round trip.
+    pub send_window: u64,
+}
+
+impl Default for QuinnConfig {
+    fn default() -> Self {
+        Self {
+            send_window: DEFAULT_SEND_WINDOW,
+        }
+    }
+}
+
 /// A UDP endpoint that accepts and dials authenticated QUIC links.
 ///
 /// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
@@ -100,10 +137,25 @@ impl QuinnTransport {
         seed: [u8; 32],
         trusted: &TrustedKeys,
     ) -> Result<Self, SetupError> {
+        Self::bind_with(addr, seed, trusted, QuinnConfig::default())
+    }
+
+    /// Binds as [`QuinnTransport::bind`] does, with the links set up by `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetupError`] if the socket cannot be bound or TLS cannot be configured.
+    pub fn bind_with(
+        addr: SocketAddr,
+        seed: [u8; 32],
+        trusted: &TrustedKeys,
+        config: QuinnConfig,
+    ) -> Result<Self, SetupError> {
         let TlsConfigs { client, server, .. } =
             tls_configs(seed, trusted, ALPN).map_err(SetupError::new)?;
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
+        transport_config.send_window(config.send_window);
         let transport_config = Arc::new(transport_config);
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server).map_err(SetupError::new)?,

@@ -282,6 +282,27 @@ pub struct ChannelStamp {
 }
 
 impl Data {
+    /// The length of this frame as [`Frame::encode`] writes it, without encoding it.
+    ///
+    /// ```
+    /// use messaging_wire::{Class, Data, Frame, NodeId, Payload};
+    ///
+    /// let data = Data {
+    ///     src: NodeId::from_bytes([1; 32]),
+    ///     dst: NodeId::from_bytes([2; 32]),
+    ///     ttl: 8,
+    ///     class: Class::Notification,
+    ///     channel: None,
+    ///     payload: Payload::new(b"hi".to_vec())?,
+    /// };
+    /// assert_eq!(data.encoded_len(), Frame::Data(data).encode().len());
+    /// # Ok::<(), messaging_wire::CapacityError>(())
+    /// ```
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.header_len() + self.payload.as_bytes().len()
+    }
+
     fn header_len(&self) -> usize {
         let class = match self.class {
             Class::Notification => 1,
@@ -416,6 +437,33 @@ pub struct Publish {
     pub body: PublishBody,
     /// The origin's signature over [`PublishBody::signing_bytes`].
     pub signature: Signature,
+}
+
+impl Publish {
+    /// The length of this frame as [`Frame::encode`] writes it, without encoding it.
+    ///
+    /// ```
+    /// use messaging_wire::{Frame, NodeId, Payload, Publish, PublishBody, Signature, Topic};
+    ///
+    /// let publish = Publish {
+    ///     ttl: 8,
+    ///     body: PublishBody {
+    ///         origin: NodeId::from_bytes([1; 32]),
+    ///         seq: 7,
+    ///         topic: Topic::new(b"drone-a".to_vec())?,
+    ///         payload: Payload::new(b"hi".to_vec())?,
+    ///     },
+    ///     signature: Signature::from_bytes([0; 64]),
+    /// };
+    /// assert_eq!(publish.encoded_len(), Frame::Publish(publish).encode().len());
+    /// # Ok::<(), messaging_wire::CapacityError>(())
+    /// ```
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        PUBLISH_HEADER_LEN - MAX_TOPIC_LEN
+            + self.body.topic.as_bytes().len()
+            + self.body.payload.as_bytes().len()
+    }
 }
 
 impl Frame {

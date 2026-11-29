@@ -26,7 +26,10 @@ pub struct Status {
     /// Publishes of this node that no known node subscribed to, so that nothing was
     /// sent, since start.
     pub publishes_without_subscriber: u64,
-    /// Publish frames dropped because a link's writer queue was full, since start.
+    /// Publishes that waited at a link and were replaced by a newer one of their
+    /// origin and topic, were older than the one waiting, or were dropped to keep the
+    /// publishes of a link under their limit, since start (docs/adr/0026, S6, S8).
+    /// The same count as [`Counters::publishes_dropped`].
     pub publishes_dropped: u64,
     /// Links closed at once because this node was at its neighbour limit, since start
     /// (docs/adr/0007).
@@ -36,9 +39,16 @@ pub struct Status {
     /// Batches of announcements dropped because the beacon could not send them fast
     /// enough, since start.
     pub announcements_dropped: u64,
-    /// Links this node ended because their writer queue was full for a frame that
-    /// may not be dropped: anything but a publish, since start (docs/adr/0019, L6).
+    /// Links this node ended because the requests, responses and notifications
+    /// waiting for them passed their limit in bytes, since start (docs/adr/0019, L6;
+    /// docs/adr/0026, S7). The same count as [`Counters::links_ended_full_queue`].
     pub links_ended_full_queue: u64,
+    /// Frames this node took for a link and had not handed to it when the link ended,
+    /// for whatever reason it ended, since start (docs/adr/0019, N5; docs/adr/0026,
+    /// S14): what waited for the link, as [`Counters::frames_unsent_at_link_end`]
+    /// counts it, and the frame being handed to the link. A frame the link had
+    /// already taken is not counted, whether or not it arrived.
+    pub frames_unsent_at_link_end: u64,
     /// What the protocol dropped, timed out or sent again since start
     /// (docs/adr/0021).
     pub counters: Counters,
@@ -84,6 +94,38 @@ pub struct Counters {
     pub frames_unroutable: u64,
     /// Frames that did not decode (M17).
     pub frames_malformed: u64,
+    /// Publishes that waited at a link and were replaced by a newer one of their
+    /// origin and topic, publishes older than the one waiting, and publishes dropped
+    /// because they had waited longest when the publishes of a link passed their
+    /// limit (docs/adr/0026, S6, S8).
+    pub publishes_dropped: u64,
+    /// LSAs that waited at a link and were dropped for a newer one of their origin
+    /// (docs/adr/0026, S3).
+    pub lsas_replaced: u64,
+    /// LSAs that waited at a link and whose lifetime was gone when the link took a
+    /// frame, so they were not sent (docs/adr/0026, S3).
+    pub lsas_expired_unsent: u64,
+    /// Copies of a request that waited at a link and were replaced by a newer copy
+    /// of the same request (docs/adr/0026, S4).
+    pub request_copies_replaced: u64,
+    /// Responses that waited at a link and were replaced by a newer response to the
+    /// same request (docs/adr/0026, S4).
+    pub responses_replaced: u64,
+    /// Copies of requests, this node's own or relayed, that had no time left when
+    /// the link took a frame or when the messages of the link passed their limit, so
+    /// they were not sent (docs/adr/0026, S5, S11).
+    pub request_copies_expired: u64,
+    /// Copies of this node's requests that waited at a link when their request
+    /// ended other than at its deadline: answered, timed out early to make room, or
+    /// given up, so they were not sent. A copy that waited when its request reached
+    /// its deadline counts in [`Counters::request_copies_expired`].
+    pub request_copies_ended: u64,
+    /// Links ended because the requests, responses and notifications waiting for
+    /// them passed their limit in bytes (docs/adr/0019, L6; docs/adr/0026, S7).
+    pub links_ended_full_queue: u64,
+    /// Frames that waited for a link when it ended, for whatever reason it ended: a
+    /// Hello it owed counts as one (docs/adr/0026, S14).
+    pub frames_unsent_at_link_end: u64,
 }
 
 /// Why a call on a [`Messaging`] node was refused. Nothing changed in the node.
@@ -186,8 +228,8 @@ pub trait Messaging: Send {
     fn node_id(&self) -> NodeId;
 
     /// Sends `payload` to `dst` as a request, on `channel` if one is named, and
-    /// returns its id (docs/adr/0021). The request ends exactly once, and
-    /// [`Messaging::next`] says how: [`Event::Answered`], or [`Event::TimedOut`] at
+    /// returns its id (docs/adr/0021). The request ends exactly once, and unless it
+    /// is given up with [`Messaging::abandon`], [`Messaging::next`] says how: [`Event::Answered`], or [`Event::TimedOut`] at
     /// the latest `deadline` from now. Without a route it waits for one; with one it
     /// is sent now and again, doubling the wait, until it is answered or the deadline
     /// passes. A deadline is counted in whole milliseconds, and one too long for that
@@ -206,6 +248,14 @@ pub trait Messaging: Send {
         payload: Vec<u8>,
         deadline: Duration,
     ) -> Result<RequestId, RequestError>;
+
+    /// Gives up `request`, a request of this node (docs/adr/0026, Giving up a
+    /// request). It ends with no result: [`Messaging::next`] returns neither
+    /// [`Event::Answered`] nor [`Event::TimedOut`] for it. Its copies that still wait
+    /// for a link are not sent, and a response that arrives later matches nothing
+    /// and is counted in [`Counters::responses_unmatched`]. A request that has
+    /// ended, or that this node never sent, is left alone.
+    fn abandon(&mut self, request: RequestId);
 
     /// Sends `payload` to `dst` once as a notification, on `channel` if one is
     /// named: it arrives as [`Event::Notification`] (docs/adr/0021). On a channel,

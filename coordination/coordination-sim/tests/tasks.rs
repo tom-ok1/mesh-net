@@ -30,6 +30,8 @@ const FAST: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 32,
+    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
+    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
 };
 const SETTLE_MS: u64 = 3_000;
 const SEEDS: std::ops::Range<u64> = 0..20;
@@ -950,5 +952,112 @@ fn the_response_to_a_create_names_the_tasks_channel_on_100_nodes() -> R {
         &[Shape::Mesh100],
         MESH_SEEDS,
         the_response_to_a_create_names_the_tasks_channel,
+    )
+}
+
+/// A task whose Create is never answered, since every response to the author is
+/// dropped, and whose first Status reaches the author as the RUNNING notification.
+/// Returns the net, the task, the shared count of Create copies that reached the
+/// owner, and that count 500 ms after the author applied the first Status.
+fn first_status_by_notification(seed: u64, shape: Shape) -> R<(Net, TaskId, Rc<Cell<u32>>, u32)> {
+    let mut net = Net::new(seed, shape)?;
+    let (author, owner) = (net.author, net.owner);
+    let task = Rc::new(Cell::new(None::<model::ChannelId>));
+    let copies = Rc::new(Cell::new(0_u32));
+    let (watched, counted) = (task.clone(), copies.clone());
+    net.sim.set_data_fault(move |a| {
+        if a.to == author && a.class == DataClass::Response {
+            return DataFault::Drop;
+        }
+        if a.to == owner && a.class == DataClass::Request && a.channel == watched.get() {
+            counted.set(counted.get() + 1);
+        }
+        DataFault::Deliver
+    });
+    let id = net.create(600_000)?;
+    task.set(Some(id.channel()));
+    let mut agent = Agent::default();
+    let mut waited = 0;
+    while net.state(author, id) != Some(TaskState::Running) {
+        net.check(waited < 10_000, "the first Status never reached the author")?;
+        net.run_with_agent(50, &mut agent)?;
+        waited += 50;
+    }
+    net.run(500)?;
+    let after = copies.get();
+    Ok((net, id, copies, after))
+}
+
+/// docs/adr/0026, A11 and "Giving up a request": once the author applied the first
+/// Status, it gives up the Create, and no copy of it reaches the owner again.
+fn after_the_first_status_no_further_copy_of_the_create_is_sent(seed: u64, shape: Shape) -> R {
+    let (mut net, id, copies, after) = first_status_by_notification(seed, shape)?;
+    net.run(60_000)?;
+    net.check(
+        copies.get() == after,
+        &format!(
+            "{} copies of the Create reached the owner after the first Status",
+            copies.get() - after
+        ),
+    )?;
+    let end = net.request_end(net.author, id, Purpose::Create);
+    net.check(
+        end == Some(RequestEnd::Abandoned),
+        &format!("the Create ended {end:?}"),
+    )?;
+    net.check(
+        !net.create_waits(id),
+        "the engine still waits for the Create",
+    )?;
+    net.check(
+        net.sim.mesh().pending_requests(net.author) == 0,
+        "the mesh still holds the Create",
+    )?;
+    net.check(
+        net.state(net.author, id) == Some(TaskState::Running),
+        "the task is not RUNNING at the author",
+    )
+}
+
+#[test]
+fn after_the_first_status_no_further_copy_of_the_create_is_sent_on_line_and_ring() -> R {
+    every(
+        &[Shape::Line, Shape::Ring],
+        SEEDS,
+        after_the_first_status_no_further_copy_of_the_create_is_sent,
+    )
+}
+
+/// docs/adr/0026, A11: a partition of the owner that heals after the first Status
+/// sends no copy of the given-up Create again (docs/adr/0021, M19).
+fn after_the_first_status_a_healed_partition_sends_no_copy_of_the_create(
+    seed: u64,
+    shape: Shape,
+) -> R {
+    let (mut net, id, copies, after) = first_status_by_notification(seed, shape)?;
+    let links = net.cut_owner();
+    net.run(10_000)?;
+    net.heal(&links);
+    net.run(30_000)?;
+    net.check(
+        copies.get() == after,
+        &format!(
+            "{} copies of the Create reached the owner after the partition healed",
+            copies.get() - after
+        ),
+    )?;
+    net.check(
+        net.request_end(net.author, id, Purpose::Create) == Some(RequestEnd::Abandoned),
+        "the Create was not abandoned",
+    )?;
+    net.check(net.lost_reports(id) == 0, "reported lost")
+}
+
+#[test]
+fn after_the_first_status_a_healed_partition_sends_no_copy_of_the_create_on_line_and_ring() -> R {
+    every(
+        &[Shape::Line, Shape::Ring],
+        SEEDS,
+        after_the_first_status_a_healed_partition_sends_no_copy_of_the_create,
     )
 }

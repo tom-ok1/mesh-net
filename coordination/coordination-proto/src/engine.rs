@@ -184,8 +184,9 @@ pub enum Output {
         channel: ChannelId,
     },
     /// Send a request. Its one result goes back to the engine with `tag`, through
-    /// [`Engine::handle_answered`] or [`Engine::handle_timed_out`]; a request the
-    /// mesh refuses at once is given back as a timeout.
+    /// [`Engine::handle_answered`] or [`Engine::handle_timed_out`], unless the engine
+    /// gives it up with [`Output::Abandon`] first; a request the mesh refuses at once
+    /// is given back as a timeout.
     Request {
         /// The destination.
         dst: NodeId,
@@ -195,6 +196,14 @@ pub enum Output {
         payload: Vec<u8>,
         /// How long the mesh may try.
         deadline: Duration,
+        /// The engine's name for the request.
+        tag: RequestTag,
+    },
+    /// Give up the request `tag`, which [`Output::Request`] asked for: the driver
+    /// abandons the mesh's request it mapped to `tag`, if it has not ended
+    /// (docs/adr/0026, A11). The engine has ended the request already and waits for
+    /// no result of it; one that still comes is ignored and counted.
+    Abandon {
         /// The engine's name for the request.
         tag: RequestTag,
     },
@@ -1399,6 +1408,7 @@ impl Engine {
         }
         let was_lost = a.lost_at.is_some();
         let changed = was_lost || a.view.state != status.state || a.view.detail != status.detail;
+        let first = !a.status_applied;
         a.status_applied = true;
         a.view.state = status.state;
         a.view.detail = status.detail;
@@ -1412,9 +1422,23 @@ impl Engine {
             a.done_at = Some(now);
             a.grace_until = None;
         }
-        if changed {
-            let view = a.view.clone();
+        let view = changed.then(|| a.view.clone());
+        if first {
+            self.abandon(RequestTag {
+                task: status.task,
+                purpose: Purpose::Create,
+            });
+        }
+        if let Some(view) = view {
             self.event(Event::TaskChanged(view));
+        }
+    }
+
+    /// Ends the request `tag` here and asks the driver to give it up, if it has not
+    /// ended (docs/adr/0026, A11).
+    fn abandon(&mut self, tag: RequestTag) {
+        if self.requests.remove(&tag) {
+            self.outputs.push_back(Output::Abandon { tag });
         }
     }
 }

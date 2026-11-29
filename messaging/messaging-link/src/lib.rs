@@ -9,6 +9,10 @@
 //! docs/adr/0007-neighbour-mesh-on-every-interface.md). This crate knows no
 //! concrete transport and no protocol.
 //!
+//! [`LinkSender::send`] returns when the link has taken the message, and a link holds
+//! no more unsent than a number of bytes that is part of its configuration
+//! (docs/adr/0026, L17).
+//!
 //! ```
 //! use messaging_link::{LinkError, LinkErrorKind, MAX_MESSAGE_LEN, PeerKey};
 //!
@@ -124,6 +128,10 @@ impl Error for LinkError {
 /// The sending half of a link. Messages arrive at the peer in order, or the link fails.
 pub trait LinkSender: Send + 'static {
     /// Sends one message of at most [`MAX_MESSAGE_LEN`] bytes.
+    ///
+    /// Returns when the link has taken the message. A link holds no more unsent than
+    /// a number of bytes stated in its configuration: while it holds that many, `send`
+    /// waits (docs/adr/0026, L17).
     fn send(&mut self, message: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send;
 }
 

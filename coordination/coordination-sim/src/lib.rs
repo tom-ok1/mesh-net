@@ -150,6 +150,9 @@ pub enum RequestEnd {
     TimedOut,
     /// The mesh refused it at once; the engine was given a timeout.
     Refused,
+    /// The engine gave it up (docs/adr/0026, A11), and the mesh was told to abandon
+    /// it; no result of it reaches the engine.
+    Abandoned,
 }
 
 /// The end of one request of an engine, as logged by [`CoordinationSim::results`].
@@ -766,6 +769,7 @@ impl CoordinationSim {
                     deadline,
                     tag,
                 } => self.request(i, dst, channel, &payload, deadline, tag),
+                Output::Abandon { tag } => self.abandon(i, tag),
                 Output::Notify {
                     dst,
                     channel,
@@ -819,6 +823,23 @@ impl CoordinationSim {
         let now = self.local_now(i);
         if let Some(engine) = self.engines.get_mut(i) {
             engine.handle_timed_out(now, tag);
+        }
+    }
+
+    /// Abandons the mesh's request that `tag` names at node `i`, if it has not
+    /// ended, and logs that it ended so.
+    fn abandon(&mut self, i: usize, tag: RequestTag) {
+        let request = self
+            .requests
+            .get(i)
+            .and_then(|requests| requests.iter().find(|(_, t)| **t == tag))
+            .map(|(id, _)| *id);
+        if let Some(request) = request
+            && self
+                .end_request(i, request, RequestEnd::Abandoned)
+                .is_some()
+        {
+            self.mesh.abandon(i, request);
         }
     }
 

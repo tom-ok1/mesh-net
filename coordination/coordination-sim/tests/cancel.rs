@@ -27,6 +27,8 @@ const FAST: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 32,
+    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
+    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
 };
 const SETTLE_MS: u64 = 3_000;
 const SEEDS: std::ops::Range<u64> = 0..20;
@@ -510,11 +512,13 @@ const HELD_BACK: u8 = 0;
 const FIRST_ONLY: u8 = 1;
 const AFTER_FIRST: u8 = 2;
 const ALL: u8 = 3;
+const CREATE_DELAY_MS: u64 = 6_000;
 
-/// The author's Create and Cancel both wait while every request to the owner is
-/// dropped; the owner loses its record of the entity; the first copy to reach it
-/// after the Cancel was made is let through alone, then everything is once the owner
-/// publishes the entity again.
+/// The first copy of the author's Create is delayed by [`CREATE_DELAY_MS`] on its
+/// last hop and every other request to the owner is dropped; the owner loses its
+/// record of the entity; the first copy to reach it after the Cancel was made is let
+/// through alone, then everything is once the owner publishes the entity again. The
+/// delayed Create arrives after that, at an owner that holds the task cancelled.
 fn a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the_task(
     seed: u64,
     shape: Shape,
@@ -529,11 +533,17 @@ fn a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the
     }
     let phase = Rc::new(Cell::new(HELD_BACK));
     let p = phase.clone();
+    let delayed = Rc::new(Cell::new(false));
+    let d = delayed.clone();
     net.sim.set_data_fault(move |a| {
         if a.to != owner || a.class != DataClass::Request {
             return DataFault::Deliver;
         }
         match p.get() {
+            HELD_BACK if !d.get() => {
+                d.set(true);
+                DataFault::Delay(CREATE_DELAY_MS)
+            }
             FIRST_ONLY => {
                 p.set(AFTER_FIRST);
                 DataFault::Deliver
@@ -544,6 +554,7 @@ fn a_cancel_that_reaches_an_owner_with_no_record_of_the_assignee_first_stops_the
     });
     let id = net.create(30_000)?;
     net.run(1_000)?;
+    net.check(delayed.get(), "no copy of the Create was delayed")?;
     match forgets {
         Forgets::Restart => {
             let r = net.sim.restart(owner, 0);

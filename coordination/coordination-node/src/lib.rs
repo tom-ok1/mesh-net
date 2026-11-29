@@ -1257,7 +1257,8 @@ impl Driver {
 
     /// Carries out the engine's outputs in order. A channel that does not open is
     /// left: the request that follows on it fails, and a request the mesh refuses
-    /// at once is given back to the engine as a timeout. A notification the mesh
+    /// at once is given back to the engine as a timeout. A request the engine gives
+    /// up is abandoned in the mesh and forgotten here. A notification the mesh
     /// refuses is left to the next Status.
     fn flush(&mut self) {
         while let Some(output) = self.engine.poll_output() {
@@ -1287,6 +1288,17 @@ impl Driver {
                     } else {
                         let now = self.clock.now();
                         self.engine.handle_timed_out(now, tag);
+                    }
+                }
+                Output::Abandon { tag } => {
+                    let request = self
+                        .requests
+                        .iter()
+                        .find(|(_, t)| **t == tag)
+                        .map(|(id, _)| *id);
+                    if let Some(request) = request {
+                        self.requests.remove(&request);
+                        self.messaging.abandon(request);
                     }
                 }
                 Output::Notify {

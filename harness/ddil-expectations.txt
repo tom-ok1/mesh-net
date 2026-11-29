@@ -33,11 +33,11 @@ limited-9k6 E1 met
 limited-9k6 E4 met
 limited-9k6 E6 met
 limited-9k6 T1 met
-limited-9k6 T2 unmet 0011 at 99389 ms n4 was handed again a task first handed at 33432 ms, after its 60 s lifetime ran out (partition-30s seed 1)
+limited-9k6 T2 met
 limited-9k6 T4 met
-limited-9k6 T6 unmet 0021 n2 ended a task of n4 at 75094 ms, n4 listed n2 reachable from 75501 ms and had not seen the end at 120001 ms; its RUNNING arrived 41 s late (nominal seed 1; 11 of 18 runs)
+limited-9k6 T6 met
 limited-9k6 T7 met
-limited-9k6 L4 unmet 0005 under the nominal load no node ever dropped a publish: the writer queue of 1024 frames never filled, latency grew instead (every nominal-load run, 15 of 15)
+limited-9k6 L4 met
 limited-9k6 L5 met
 limited-9k6 L6 not-exercised links_ended_full_queue never rose; on a limited link only a rise is judged
 

@@ -136,6 +136,9 @@ impl Side {
 /// of `owner_cancel`; once it handled one for a RUNNING task, the agent was told
 /// exactly once, caught by the `cancel_requested` guard and the
 /// `TaskCancelRequested` event of `owner_cancel`.
+/// A11: the author gives up only a Create whose result it still waits for, and the
+/// model then hands it no result, as messaging promises (docs/adr/0026, Giving up a
+/// request); every property above must hold with that.
 #[derive(Debug)]
 struct Model {
     now: u64,
@@ -231,6 +234,7 @@ impl Model {
                     prop_assert_eq!(channel, tag.task.channel());
                     self.on_request(who, from_timer, payload, deadline, tag)?;
                 }
+                Output::Abandon { tag } => self.on_abandon(who, tag)?,
                 Output::Notify {
                     dst,
                     channel,
@@ -329,6 +333,32 @@ impl Model {
             responses: Vec::new(),
             ended: false,
         });
+        Ok(())
+    }
+
+    /// A11: only the author gives up a request, only its Create, and only one whose
+    /// result it still waits for. The request then ends with no result; its copies
+    /// already on their way may still arrive.
+    fn on_abandon(&mut self, who: Who, tag: RequestTag) -> Check {
+        prop_assert_eq!(
+            (who, tag.purpose),
+            (Who::Author, Purpose::Create),
+            "A11: abandoned {:?} from {:?}",
+            tag,
+            who
+        );
+        let flight = self
+            .flights
+            .iter_mut()
+            .find(|f| f.from == who && f.tag == tag && !f.ended);
+        prop_assert!(
+            flight.is_some(),
+            "A11: abandoned {:?}, which had ended",
+            tag
+        );
+        if let Some(f) = flight {
+            f.ended = true;
+        }
         Ok(())
     }
 

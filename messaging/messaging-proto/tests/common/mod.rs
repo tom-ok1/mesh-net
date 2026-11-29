@@ -4,13 +4,45 @@
 use std::num::NonZeroU64;
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+use messaging_proto::{Config, LinkId, Node, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
 };
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// What the node under test did: what it gave in an output, or a frame one of its
+/// links took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// A frame link `link` took.
+    Transmit { link: LinkId, bytes: Vec<u8> },
+    /// The node closed `link`.
+    Close { link: LinkId },
+    /// The node handed its owner `event`.
+    Event(Event),
+}
+
+/// The links a test may bring up, by raw id.
+pub(crate) const LINKS: u64 = 64;
+
+/// Drains the outputs of `node`, then lets every link take every frame waiting for
+/// it at `now`, as a link faster than anything the node gives it.
+pub(crate) fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
+    let mut out: Vec<Output> = std::iter::from_fn(|| node.poll_output())
+        .map(|output| match output {
+            messaging_proto::Output::Close { link } => Output::Close { link },
+            messaging_proto::Output::Event(event) => Output::Event(event),
+        })
+        .collect();
+    for link in (0..LINKS).map(LinkId::from_raw) {
+        while let Some(bytes) = node.poll_transmit(now, link) {
+            out.push(Output::Transmit { link, bytes });
+        }
+    }
+    out
+}
 
 pub(crate) const RUN: u64 = 1;
 pub(crate) const PEER_RUN: u64 = 500;
@@ -154,7 +186,7 @@ impl Harness {
     }
 
     pub(crate) fn drain(&mut self) -> Vec<Output> {
-        std::iter::from_fn(|| self.node.poll_output()).collect()
+        take_all(&mut self.node, self.now)
     }
 
     /// Advances time by `ms`, running every timer on the way as a runtime would,

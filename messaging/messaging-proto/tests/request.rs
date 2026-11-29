@@ -5,10 +5,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, RUN, TestResult, channel, copies, events, payload, sent, stamp};
+use common::{Harness, Output, RUN, TestResult, channel, copies, events, payload, sent, stamp};
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, Output, RETRY_BURST, Time,
+    LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
 };
 use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
@@ -662,5 +662,58 @@ fn a_request_keeps_its_stamp_on_every_retry() -> TestResult {
         .collect();
     stamps.extend(sent(&h.advance(4_000)).into_iter().map(|(_, d)| d.channel));
     assert_eq!(stamps, vec![stamp(c, RUN, 1); 3]);
+    Ok(())
+}
+
+/// docs/adr/0026, Giving up a request: an abandoned request is removed and gives no
+/// result; its waiting copy leaves unsent and is counted, no copy follows, and a
+/// response that arrives later matches nothing and is counted (M15).
+#[test]
+fn an_abandoned_request_gives_no_result_and_sends_no_further_copy() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    h.node.abandon(id);
+    assert_eq!(h.node.pending_requests(), 0);
+    let at_once = h.drain();
+    assert!(copies(&at_once).is_empty(), "the waiting copy was sent");
+    assert_eq!(h.node.counters().request_copies_ended, 1);
+    let later = h.advance(60_000);
+    assert!(
+        copies(&later).is_empty(),
+        "an abandoned request was sent again"
+    );
+    assert!(
+        events(&at_once)
+            .into_iter()
+            .chain(events(&later))
+            .all(|e| !matches!(e, Event::Answered { .. } | Event::TimedOut { .. })),
+        "an abandoned request gave a result"
+    );
+    let reply = response(&h, 1, id, b"late");
+    assert!(events(&h.deliver(1, reply)).is_empty());
+    assert_eq!(h.node.counters().responses_unmatched, 1);
+    assert_eq!(h.node.counters().requests_timed_out, 0);
+    Ok(())
+}
+
+/// Abandoning a request that ended, or one this node never sent, changes nothing.
+#[test]
+fn abandoning_an_ended_or_unknown_request_does_nothing() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    let answered = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    let running = h.node.request(h.now, h.id(1), None, payload(b"y"), 5_000)?;
+    h.drain();
+    let reply = response(&h, 1, answered, b"done");
+    h.deliver(1, reply);
+    let before = h.node.counters();
+    h.node.abandon(answered);
+    h.node.abandon(answered);
+    h.node.abandon(RequestId::from_raw(9_999));
+    assert!(h.drain().is_empty());
+    assert_eq!(h.node.counters(), before);
+    assert_eq!(h.node.pending_requests(), 1);
+    assert_eq!(timed_out(&h.advance(5_000)), vec![running]);
     Ok(())
 }

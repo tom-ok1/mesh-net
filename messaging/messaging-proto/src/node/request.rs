@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{
-    ChannelId, ChannelStamp, Class, Data, Event, Frame, NodeId, Payload, RequestId, ResponseToken,
+    ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, RequestId, ResponseToken,
 };
 
 use super::{LinkId, Node};
@@ -107,6 +107,7 @@ impl Node {
     ) -> Result<RequestId, MessageError> {
         self.check_trusted(dst)?;
         self.check_open(dst, channel)?;
+        self.at(now);
         self.burst = 0;
         let id = self.requests.allocate();
         let deadline = now.plus_millis(deadline_ms);
@@ -135,6 +136,7 @@ impl Node {
             }
         }
         self.expire(now);
+        self.settle();
         Ok(id)
     }
 
@@ -167,7 +169,20 @@ impl Node {
             payload,
         };
         self.dispatch(link, data);
+        self.settle();
         Ok(())
+    }
+
+    /// Gives up request `request` of this node (docs/adr/0026, Giving up a
+    /// request). It is removed and ends with no [`Event::Answered`] and no
+    /// [`Event::TimedOut`]; its copies still waiting for a link leave unsent and are
+    /// counted, and a response that arrives later matches nothing and is counted
+    /// (M15). A request that has ended, or that this node never sent, is left
+    /// alone.
+    pub fn abandon(&mut self, request: RequestId) {
+        if self.requests.remove(request) {
+            self.counters.request_copies_ended += self.remove_copies(request);
+        }
     }
 
     /// How many requests of this node have not ended.
@@ -179,6 +194,7 @@ impl Node {
     /// Ends request `id` with `payload` (M13, M14).
     pub(super) fn answer(&mut self, id: RequestId, payload: Option<Vec<u8>>) {
         if self.requests.remove(id) {
+            self.counters.request_copies_ended += self.remove_copies(id);
             self.emit(Event::Answered {
                 request: id,
                 payload,
@@ -202,6 +218,7 @@ impl Node {
             };
             if victim != id {
                 self.requests.remove(victim);
+                self.counters.request_copies_ended += self.remove_copies(victim);
             }
             self.counters.requests_timed_out += 1;
             self.counters.requests_timed_out_early += 1;
@@ -233,8 +250,10 @@ impl Node {
         self.deliver_here(data);
     }
 
-    /// Sends one copy of request `id` now if it has a route and the burst allows,
-    /// and schedules the next (M18, M20). Without a route it waits for one.
+    /// Puts one copy of request `id` in the schedule of its link now if it has a
+    /// route and the burst allows, and schedules the next (M18, M20). Without a
+    /// route it waits for one. Its time left is written when the link takes it
+    /// (docs/adr/0026, S10).
     fn send_copy(&mut self, id: RequestId, now: Time) {
         let me = self.node_id();
         let Some(p) = self.requests.pending.get_mut(&id) else {
@@ -266,18 +285,19 @@ impl Node {
             self.counters.request_retransmissions += 1;
         }
         p.sent = true;
-        let frame = Frame::Data(Data {
+        let deadline = p.deadline;
+        let data = Data {
             src: me,
             dst: p.dst,
             ttl: self.config.default_ttl,
             class: Class::Request {
                 id,
-                remaining_ms: p.deadline.millis_since(now),
+                remaining_ms: deadline.millis_since(now),
             },
             channel: p.stamp,
             payload: p.payload.clone(),
-        });
-        self.transmit(link, &frame);
+        };
+        self.queue_message(link, data, Some(deadline));
     }
 
     /// Removes every request whose deadline is at or before `now` and reports it
@@ -293,9 +313,20 @@ impl Node {
         due.sort_unstable();
         for (_, id) in due {
             self.requests.remove(id);
+            self.counters.request_copies_expired += self.remove_copies(id);
             self.counters.requests_timed_out += 1;
             self.emit(Event::TimedOut { request: id });
         }
+    }
+
+    /// Removes the copies of request `id` of this node that wait in the schedules of
+    /// its links, and says how many there were.
+    fn remove_copies(&mut self, id: RequestId) -> u64 {
+        let me = self.node_id();
+        self.links
+            .values_mut()
+            .map(|link| u64::from(link.schedule.remove_copy(me, id)))
+            .sum()
     }
 
     /// Sends the copies whose time has come, the earliest first (M18, M20).

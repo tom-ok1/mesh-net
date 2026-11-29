@@ -1,0 +1,308 @@
+//! Two nodes with default protocol timing over the in-memory radio shaped as the
+//! `limited-9k6` profile of docs/adr/0023: 9 600 bit/s each way and 1 200 bytes that may
+//! wait to cross. A frame of 60 KiB takes about 51 s on such a link, while the dead
+//! interval is 4 s. Whether the adjacency outlives such a frame, and whether the frame
+//! arrives, is not promised (docs/adr/0026, L19), so no test here asserts either for a
+//! large frame. What is promised there is checked instead: a small notification
+//! crosses a link that stays up; a large notification being sent when the link ends
+//! is counted as unsent (N5); a large request gets exactly one result by its deadline
+//! (N10), and what each ended link took and did not send is counted (N5,
+//! docs/adr/0026, S14). Each failure message carries the timeline the run gave, in
+//! virtual milliseconds.
+
+mod common;
+
+use std::fmt::Write as _;
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use common::{Running, Source, TestResult};
+use messaging_link_memory::{Air, Shape};
+use messaging_node::{
+    Event, LinkConfig, NodeId, RuntimeError, StartError, StartedWith, node_id, start_with_static,
+};
+
+const RATE_BPS: u64 = 9_600;
+const WAITING_BYTES: usize = 1_200;
+const STEP: Duration = Duration::from_millis(50);
+const SMALL: usize = 100;
+const LARGE: usize = 60 * 1_024;
+
+fn seed(i: usize) -> [u8; 32] {
+    [u8::try_from(i + 90).unwrap_or(u8::MAX); 32]
+}
+
+fn id(i: usize) -> NodeId {
+    node_id(seed(i))
+}
+
+fn limited_9k6() -> Shape {
+    Shape {
+        rate_bps: NonZeroU64::new(RATE_BPS),
+        waiting_bytes: Some(WAITING_BYTES),
+        ..Shape::default()
+    }
+}
+
+/// Node 1 dials node 0; both keep the default protocol and runtime configuration.
+fn slow_pair(air: &Air) -> Result<Running, StartError> {
+    air.set_shape(0, 1, limited_9k6());
+    air.set_shape(1, 0, limited_9k6());
+    let all = [0, 1];
+    let mut running = Running::default();
+    for me in all {
+        let (transport, _) = air.radio(me);
+        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        config.dial = me.checked_sub(1).into_iter().collect();
+        let started: StartedWith = start_with_static(config, transport)?;
+        running.start(started.node);
+    }
+    Ok(running)
+}
+
+/// What a run gave, by virtual time since the air was made.
+#[derive(Default)]
+struct Timeline {
+    text: String,
+    adjacent: [bool; 2],
+    lost: [u32; 2],
+    delivered: u32,
+    answered: u32,
+    timed_out: u32,
+    requests_seen: u32,
+    results_at: Vec<u128>,
+}
+
+impl Timeline {
+    fn note(&mut self, air: &Air, what: &str) {
+        let _ = writeln!(self.text, "{:>7} ms  {what}", air.elapsed().as_millis());
+    }
+
+    /// Lets `ms` pass in steps, noting every change of adjacency and every event that
+    /// matters here. Node 1 answers every request it is handed with `answer`.
+    async fn run(
+        &mut self,
+        running: &mut Running,
+        air: &Air,
+        ms: u64,
+        answer: &[u8],
+    ) -> Result<(), RuntimeError> {
+        for _ in 0..ms / 50 {
+            running.advance(STEP).await?;
+            for i in 0..2 {
+                let peer = id(1 - i);
+                let now = running
+                    .nodes
+                    .get(i)
+                    .is_some_and(|node| node.status().adjacent.contains(&peer));
+                let was = self.adjacent.get(i).copied().unwrap_or(false);
+                if now != was {
+                    if was && let Some(lost) = self.lost.get_mut(i) {
+                        *lost += 1;
+                    }
+                    if let Some(slot) = self.adjacent.get_mut(i) {
+                        *slot = now;
+                    }
+                    let change = if now { "adjacent" } else { "NOT adjacent" };
+                    self.note(air, &format!("node {i}: {change} to node {}", 1 - i));
+                }
+                while let Some(delivery) = running.delivery(i, Duration::ZERO).await? {
+                    let expected = Source::Notified { claimed: id(1 - i) };
+                    if delivery.from == expected {
+                        self.delivered += 1;
+                    }
+                    let (from, len) = (delivery.from, delivery.payload.len());
+                    self.note(air, &format!("node {i}: {from:?}, {len} bytes"));
+                }
+                let other =
+                    |e: &Event| !matches!(e, Event::Notification { .. } | Event::Published { .. });
+                while let Some(event) = running.event(i, Duration::ZERO, other).await? {
+                    self.on_event(running, air, i, event, answer);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_event(
+        &mut self,
+        running: &mut Running,
+        air: &Air,
+        i: usize,
+        event: Event,
+        answer: &[u8],
+    ) {
+        match event {
+            Event::Request { token, payload, .. } => {
+                self.requests_seen += 1;
+                self.note(
+                    air,
+                    &format!("node {i}: request of {} bytes", payload.len()),
+                );
+                if let Some(node) = running.nodes.get_mut(i) {
+                    let responded = node.respond(token, answer.to_vec());
+                    self.note(air, &format!("node {i}: respond -> {responded:?}"));
+                }
+            }
+            Event::Answered { payload, .. } => {
+                self.answered += 1;
+                self.results_at.push(air.elapsed().as_millis());
+                let len = payload.map(|p| p.len());
+                self.note(air, &format!("node {i}: answered, payload {len:?}"));
+            }
+            Event::TimedOut { .. } => {
+                self.timed_out += 1;
+                self.results_at.push(air.elapsed().as_millis());
+                self.note(air, &format!("node {i}: request timed out"));
+            }
+            Event::Unreachable(peer) => self.note(air, &format!("node {i}: Unreachable {peer}")),
+            Event::Reachable(peer) => self.note(air, &format!("node {i}: Reachable {peer}")),
+            Event::Restarted(peer) => self.note(air, &format!("node {i}: Restarted {peer}")),
+            _ => {}
+        }
+    }
+
+    fn summary(&self, running: &Running) -> String {
+        let mut text = format!(
+            "links lost (node 0, node 1): {:?}; notifications delivered: {}; requests seen: {}; answered: {}; timed out: {}\n",
+            self.lost, self.delivered, self.requests_seen, self.answered, self.timed_out
+        );
+        for (i, node) in running.nodes.iter().enumerate() {
+            let status = node.status();
+            let _ = writeln!(
+                text,
+                "node {i}: links_ended_full_queue {}, frames_unsent_at_link_end {}, retransmissions {}, pending {}",
+                status.links_ended_full_queue,
+                status.frames_unsent_at_link_end,
+                status.counters.request_retransmissions,
+                status.pending_requests
+            );
+        }
+        text.push_str(&self.text);
+        text
+    }
+}
+
+/// Starts the pair and waits until node 0 reaches node 1.
+async fn linked(air: &Air) -> TestResult<(Running, Timeline)> {
+    let mut running = slow_pair(air)?;
+    let mut timeline = Timeline::default();
+    for _ in 0..600 {
+        timeline.run(&mut running, air, 50, b"").await?;
+        if running
+            .nodes
+            .first()
+            .is_some_and(|node| node.status().reachable.contains(&id(1)))
+        {
+            timeline.note(air, "node 0 reaches node 1");
+            return Ok((running, timeline));
+        }
+    }
+    Err(format!("never linked\n{}", timeline.summary(&running)).into())
+}
+
+async fn notify_and_watch(size: usize, watch_ms: u64) -> TestResult<(Running, Timeline)> {
+    let air = Air::new();
+    let (mut running, mut timeline) = linked(&air).await?;
+    timeline.run(&mut running, &air, 2_000, b"").await?;
+    running
+        .nodes
+        .first_mut()
+        .ok_or("no node 0")?
+        .notify(id(1), None, vec![7; size])?;
+    timeline.note(&air, &format!("node 0: notify {size} bytes"));
+    timeline.run(&mut running, &air, watch_ms, b"").await?;
+    Ok((running, timeline))
+}
+
+/// The harness: a small notification crosses the slow link, which stays up.
+#[tokio::test(start_paused = true)]
+async fn a_small_notification_crosses_a_9k6_link_that_stays_up() -> TestResult {
+    let (running, timeline) = notify_and_watch(SMALL, 30_000).await?;
+    let summary = timeline.summary(&running);
+    assert_eq!(timeline.lost, [0, 0], "the link ended\n{summary}");
+    assert_eq!(timeline.delivered, 1, "{summary}");
+    Ok(())
+}
+
+/// ADR 0019, N5: a 60 KiB notification being sent when the link ends is counted
+/// as unsent by its sender.
+#[tokio::test(start_paused = true)]
+async fn a_60_kib_notification_being_sent_when_the_9k6_link_ends_is_counted() -> TestResult {
+    let air = Air::new();
+    let (mut running, mut timeline) = linked(&air).await?;
+    timeline.run(&mut running, &air, 2_000, b"").await?;
+    running
+        .nodes
+        .first_mut()
+        .ok_or("no node 0")?
+        .notify(id(1), None, vec![7; LARGE])?;
+    timeline.note(&air, &format!("node 0: notify {LARGE} bytes"));
+    for _ in 0..600 {
+        timeline.run(&mut running, &air, 50, b"").await?;
+        if timeline.lost.first().is_some_and(|lost| *lost > 0) {
+            break;
+        }
+    }
+    let summary = timeline.summary(&running);
+    assert!(
+        timeline.lost.first().is_some_and(|lost| *lost > 0),
+        "node 0 kept the link\n{summary}"
+    );
+    let unsent = running
+        .nodes
+        .first()
+        .ok_or("no node 0")?
+        .status()
+        .frames_unsent_at_link_end;
+    assert!(unsent >= 1, "the notification was not counted\n{summary}");
+    Ok(())
+}
+
+/// ADR 0019, N10 and N5 (docs/adr/0026, L19, S14): a request of one frame longer to
+/// send than the dead interval, with a deadline of 120 s, ends exactly once by its
+/// deadline, answered or timed out, and whenever node 0 lost the link it counted what
+/// the link had taken and not sent. Whether and how often the link ends is not
+/// promised and not asserted.
+#[tokio::test(start_paused = true)]
+async fn a_60_kib_request_over_a_9k6_link_gets_one_result_by_its_deadline_and_losses_are_counted()
+-> TestResult {
+    const DEADLINE_MS: u64 = 120_000;
+    let air = Air::new();
+    let (mut running, mut timeline) = linked(&air).await?;
+    timeline.run(&mut running, &air, 2_000, b"").await?;
+    let requested_at = air.elapsed().as_millis();
+    running.nodes.first_mut().ok_or("no node 0")?.request(
+        id(1),
+        None,
+        vec![7; LARGE],
+        Duration::from_millis(DEADLINE_MS),
+    )?;
+    timeline.note(
+        &air,
+        &format!("node 0: request {LARGE} bytes, deadline 120 s"),
+    );
+    timeline
+        .run(&mut running, &air, DEADLINE_MS + 5_000, b"answer")
+        .await?;
+    let summary = timeline.summary(&running);
+    assert_eq!(
+        timeline.answered + timeline.timed_out,
+        1,
+        "not exactly one result\n{summary}"
+    );
+    let latest = requested_at + u128::from(DEADLINE_MS) + STEP.as_millis();
+    assert!(
+        timeline.results_at.iter().all(|at| *at <= latest),
+        "a result came after the deadline\n{summary}"
+    );
+    let sender = running.nodes.first().ok_or("no node 0")?.status();
+    if timeline.lost.first().is_some_and(|lost| *lost > 0) {
+        assert!(
+            sender.frames_unsent_at_link_end > 0,
+            "node 0 lost the link and counted nothing unsent\n{summary}"
+        );
+    }
+    assert_eq!(sender.pending_requests, 0, "{summary}");
+    Ok(())
+}

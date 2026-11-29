@@ -2,12 +2,38 @@
 //! feeding one Node hand-made frames and inspecting what it emits.
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+use messaging_proto::{Config, LinkId, Node, Run, Time};
 use messaging_wire::{
     Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// What the node under test did: what it gave in an output, or a frame one of its
+/// links took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Output {
+    Transmit { link: LinkId, bytes: Vec<u8> },
+    Close { link: LinkId },
+    Event(Event),
+}
+
+/// Drains the outputs of `node`, then lets each of links `0..16` take every frame
+/// waiting for it at `now`.
+fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
+    let mut out: Vec<Output> = std::iter::from_fn(|| node.poll_output())
+        .map(|output| match output {
+            messaging_proto::Output::Close { link } => Output::Close { link },
+            messaging_proto::Output::Event(event) => Output::Event(event),
+        })
+        .collect();
+    for link in (0..16).map(LinkId::from_raw) {
+        while let Some(bytes) = node.poll_transmit(now, link) {
+            out.push(Output::Transmit { link, bytes });
+        }
+    }
+    out
+}
 
 struct Harness {
     node: Node,
@@ -79,7 +105,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Vec<Output> {
-        std::iter::from_fn(|| self.node.poll_output()).collect()
+        take_all(&mut self.node, self.now)
     }
 }
 

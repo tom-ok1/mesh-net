@@ -58,12 +58,13 @@ mod rng;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::TrustedKeys;
 pub use messaging_proto::{
-    ChannelId, Config, Counters, DiscoveryConfig, Event, LinkId, MessageError, RequestId,
-    ResponseToken, Run, Time, TooManySubscriptions,
+    ChannelId, Config, Counters, DiscoveryConfig, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
+    LinkId, MessageError, RequestId, ResponseToken, Run, Time, TooManySubscriptions,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, Class, Frame, NodeId, Pattern, Payload, Topic};
@@ -159,6 +160,10 @@ enum Datagram {
         link: LinkId,
         bytes: Vec<u8>,
     },
+    Free {
+        from: usize,
+        link: LinkId,
+    },
 }
 
 /// The kind of a Data frame, as [`Sim::set_data_fault`] shows it (docs/adr/0021).
@@ -216,7 +221,7 @@ struct InFlight {
     to: usize,
     link: LinkId,
     bytes: Vec<u8>,
-    droppable: bool,
+    publish: bool,
 }
 
 /// An event a node handed its owner, returned once by [`Sim::next_delivery`]
@@ -294,6 +299,8 @@ pub struct Sim {
     rng: SplitMix64,
     arrivals: VecDeque<Arrival>,
     data_fault: Option<DataFaultHook>,
+    rates: BTreeMap<LinkId, NonZeroU64>,
+    busy_until: BTreeMap<(LinkId, usize), Time>,
 }
 
 impl Sim {
@@ -365,6 +372,8 @@ impl Sim {
             rng,
             arrivals: VecDeque::new(),
             data_fault: None,
+            rates: BTreeMap::new(),
+            busy_until: BTreeMap::new(),
         })
     }
 
@@ -513,6 +522,41 @@ impl Sim {
         self.blocked.remove(&pair(a, b));
     }
 
+    /// Gives `link` a rate of `bytes_per_second` in each direction, or lifts it with
+    /// `None`. A link without a rate takes every frame a node has for it at once. A
+    /// link with one takes a frame only once it has sent the last, which takes the
+    /// frame's length at that rate, rounded up to whole milliseconds; meanwhile what
+    /// the node means to send waits in its schedule (docs/adr/0026).
+    ///
+    /// ```
+    /// use std::num::NonZeroU64;
+    /// use messaging_sim::{Config, Event, Sim};
+    ///
+    /// let mut sim = Sim::new(7, 2, Config::default())?;
+    /// let link = sim.connect(0, 1);
+    /// sim.run_for(5_000)?;
+    /// sim.set_link_rate(link, NonZeroU64::new(1_000));
+    /// sim.notify(0, 1, None, &[0; 2_000])?;
+    /// sim.run_for(1_000)?;
+    /// assert!(!sim.events(1).iter().any(|(_, e)| matches!(e, Event::Notification { .. })));
+    /// sim.run_for(2_000)?;
+    /// assert!(sim.events(1).iter().any(|(_, e)| matches!(e, Event::Notification { .. })));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
+        if let Some(rate) = bytes_per_second {
+            self.rates.insert(link, rate);
+            return;
+        }
+        self.rates.remove(&link);
+        self.busy_until.retain(|(id, _), _| *id != link);
+        if let Some(l) = self.links.get(&link).copied() {
+            for end in [l.a, l.b] {
+                self.drain(end);
+            }
+        }
+    }
+
     /// Makes every link between `a` and `b` that comes up from now on go down at both
     /// ends `lifetime_ms` after it came up, or lifts that with `None`.
     pub fn set_link_lifetime(&mut self, a: usize, b: usize, lifetime_ms: Option<u64>) {
@@ -594,7 +638,7 @@ impl Sim {
         }
         self.datagrams.retain(|_, d| match d {
             Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
-            Datagram::Dial { from, .. } => *from != i,
+            Datagram::Dial { from, .. } | Datagram::Free { from, .. } => *from != i,
             Datagram::Expire { .. } => true,
         });
         self.refresh_timer(i);
@@ -880,6 +924,7 @@ impl Sim {
         l.up = false;
         let (a, b) = (l.a, l.b);
         self.in_flight.retain(|_, f| f.link != link);
+        self.busy_until.retain(|(id, _), _| *id != link);
         let now = self.now;
         let ids = (self.id(b), self.id(a));
         for (end, peer) in [(a, ids.0), (b, ids.1)] {
@@ -1129,6 +1174,15 @@ impl Sim {
             .request(now, dst, channel, payload, deadline_ms)?;
         self.drain(from);
         Ok(id)
+    }
+
+    /// Node `i` gives up its request `request`: it ends with no event, and its
+    /// copies that still wait for a link are not sent (docs/adr/0026, Giving up a
+    /// request). A request that has ended, or a bad index, is left alone.
+    pub fn abandon(&mut self, i: usize, request: RequestId) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.abandon(request);
+        }
     }
 
     /// Asks node `from` to send `payload` to node `to` as a notification, on
@@ -1418,7 +1472,7 @@ impl Sim {
                 && self
                     .in_flight
                     .first_key_value()
-                    .is_some_and(|(_, f)| f.droppable);
+                    .is_some_and(|(_, f)| f.publish);
             if !publish_arrival {
                 events += 1;
                 if events > budget {
@@ -1705,19 +1759,18 @@ impl Sim {
     fn drain(&mut self, i: usize) {
         while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
             match output {
-                Output::Transmit {
-                    link,
-                    bytes,
-                    droppable,
-                } => {
-                    if !droppable {
-                        self.count_origination(i, &bytes);
-                    }
-                    self.enqueue(i, link, bytes, droppable);
-                }
                 Output::Close { link } => self.close_by_node(link),
                 Output::Event(event) => self.on_event(i, event),
             }
+        }
+        let links: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.up && l.other(i).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for link in links {
+            self.feed(i, link);
         }
         while let Some(output) = self
             .discoveries
@@ -1746,18 +1799,54 @@ impl Sim {
         self.arrivals.push_back(Arrival { node, event });
     }
 
-    fn count_origination(&mut self, i: usize, bytes: &[u8]) {
-        let Ok(Frame::Lsa(lsa)) = Frame::decode(bytes) else {
+    /// Lets node `i` hand `link` the frames it has for it: every one at once, or,
+    /// on a link with a rate, the next one when the last has been sent.
+    fn feed(&mut self, i: usize, link: LinkId) {
+        let now = self.now;
+        loop {
+            if self.busy_until.get(&(link, i)).is_some_and(|t| *t > now) {
+                return;
+            }
+            let Some(bytes) = self
+                .nodes
+                .get_mut(i)
+                .and_then(|node| node.poll_transmit(now, link))
+            else {
+                return;
+            };
+            let frame = Frame::decode(&bytes).ok();
+            if let Some(Frame::Lsa(lsa)) = &frame {
+                self.count_origination(i, lsa.body.origin, lsa.body.seq);
+            }
+            let publish = match &frame {
+                Some(Frame::Publish(publish)) => Some((publish.body.origin, publish.body.seq)),
+                _ => None,
+            };
+            let Some(rate) = self.rates.get(&link).copied() else {
+                self.enqueue(i, link, bytes, publish, 0);
+                continue;
+            };
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let sending_ms = len.saturating_mul(1_000).div_ceil(rate.get()).max(1);
+            self.enqueue(i, link, bytes, publish, sending_ms);
+            let free = now.plus_millis(sending_ms);
+            self.busy_until.insert((link, i), free);
+            self.datagrams
+                .insert((free, self.next_event), Datagram::Free { from: i, link });
+            self.next_event += 1;
             return;
-        };
-        if self.id(i) != Some(lsa.body.origin) {
+        }
+    }
+
+    fn count_origination(&mut self, i: usize, origin: NodeId, seq: u64) {
+        if self.id(i) != Some(origin) {
             return;
         }
         let Some(last) = self.last_own_lsa.get_mut(i) else {
             return;
         };
-        if *last != Some(lsa.body.seq) {
-            *last = Some(lsa.body.seq);
+        if *last != Some(seq) {
+            *last = Some(seq);
             if let Some(count) = self.lsa_originations.get_mut(i) {
                 *count += 1;
             }
@@ -1859,6 +1948,11 @@ impl Sim {
                     node.receive(now, link, &bytes);
                 }
                 self.drain(to);
+            }
+            Datagram::Free { from, link } => {
+                if self.is_running(from) && self.links.get(&link).is_some_and(|l| l.up) {
+                    self.feed(from, link);
+                }
             }
         }
     }
@@ -1962,7 +2056,16 @@ impl Sim {
         self.timers.insert((next, i));
     }
 
-    fn enqueue(&mut self, from: usize, link: LinkId, bytes: Vec<u8>, droppable: bool) {
+    /// Puts `bytes` on `link` from node `from`, to arrive after `sending_ms` and the
+    /// latency of the link. `publish` names the publish it carries, if any.
+    fn enqueue(
+        &mut self,
+        from: usize,
+        link: LinkId,
+        bytes: Vec<u8>,
+        publish: Option<(NodeId, u64)>,
+        sending_ms: u64,
+    ) {
         if !self.links.get(&link).is_some_and(|l| self.carries(l)) {
             return;
         }
@@ -1972,16 +2075,11 @@ impl Sim {
         let Some(to) = l.other(from) else {
             return;
         };
-        if droppable {
+        if let Some(key) = publish {
             self.publish_transmissions += 1;
-            if let Ok(Frame::Publish(publish)) = Frame::decode(&bytes) {
-                self.transmissions
-                    .entry((publish.body.origin, publish.body.seq))
-                    .or_default()
-                    .push((from, to));
-            }
+            self.transmissions.entry(key).or_default().push((from, to));
         }
-        let earliest = self.now.plus_millis(l.latency_ms);
+        let earliest = self.now.plus_millis(sending_ms).plus_millis(l.latency_ms);
         let last = if to == l.a {
             &mut l.last_arrival_at_a
         } else {
@@ -1995,7 +2093,7 @@ impl Sim {
                 to,
                 link,
                 bytes,
-                droppable,
+                publish: publish.is_some(),
             },
         );
         self.next_event += 1;

@@ -19,7 +19,7 @@ socket2.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
 quinn.workspace = true
 rustls.workspace = true
 

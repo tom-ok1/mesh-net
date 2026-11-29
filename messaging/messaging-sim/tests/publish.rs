@@ -21,6 +21,8 @@ const FAST: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 32,
+    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
+    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
 };
 const SEEDS: std::ops::Range<u64> = 0..20;
 const PUBLISH_MS: u64 = 1_000;

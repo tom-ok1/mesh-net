@@ -100,6 +100,7 @@ impl Node {
             payload,
         };
         self.dispatch(link, data);
+        self.settle();
         Ok(())
     }
 
@@ -140,11 +141,11 @@ impl Node {
         }
     }
 
-    /// Sends `data` on `link`, or reads it here when there is no link: it is for
-    /// this node.
+    /// Puts `data` in the schedule of `link`, or reads it here when there is no
+    /// link: it is for this node.
     pub(super) fn dispatch(&mut self, link: Option<super::LinkId>, data: Data) {
         match link {
-            Some(link) => self.transmit(link, &messaging_wire::Frame::Data(data)),
+            Some(link) => self.queue_message(link, data, None),
             None => self.deliver_here(data),
         }
     }

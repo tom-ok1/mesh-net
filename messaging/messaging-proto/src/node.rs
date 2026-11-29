@@ -1,18 +1,20 @@
 mod channel;
 mod request;
+mod schedule;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use messaging_identity::{NodeKey, TrustedKeys, VerifiedLsa};
 use messaging_wire::{
-    ChannelId, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId,
-    Pattern, Payload, Publish, Subscriptions, Topic,
+    ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList,
+    NodeId, Pattern, Payload, Publish, Subscriptions, Topic,
 };
 use model::Counters;
 
 use self::channel::Channel;
 use self::request::Requests;
+use self::schedule::{Schedule, Taken};
 use crate::config::{Config, ConfigError};
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
@@ -71,21 +73,14 @@ impl Run {
     }
 }
 
-/// Something the caller must do on the node's behalf.
+/// Something the caller must do on the node's behalf. Frames are not among them:
+/// the caller takes them with [`Node::poll_transmit`] when a link can send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// Send `bytes` as one message on `link`.
-    Transmit {
-        /// The link to send on.
-        link: LinkId,
-        /// One encoded frame.
-        bytes: Vec<u8>,
-        /// The caller may drop this frame instead of ending the link when the link
-        /// cannot take it (a Publish). Other frames must be sent or the link ended.
-        droppable: bool,
-    },
-    /// Close `link`: nothing was heard on it for the dead interval. The node has
-    /// already forgotten it; the caller should tear it down and may re-dial.
+    /// Close `link`: nothing was heard on it for the dead interval, or the requests,
+    /// responses and notifications waiting for it passed
+    /// [`Config::link_message_bytes`]. The node has already forgotten it; the caller
+    /// should tear it down and may re-dial.
     Close {
         /// The link to close.
         link: LinkId,
@@ -114,12 +109,13 @@ impl fmt::Display for TooManySubscriptions {
 
 impl std::error::Error for TooManySubscriptions {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LinkState {
     peer: NodeId,
     heard: bool,
     two_way: bool,
     last_heard: Time,
+    schedule: Schedule,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +152,8 @@ pub struct Node {
     reported: BTreeSet<NodeId>,
     counters: Counters,
     burst: usize,
+    latest: Time,
+    overfull: BTreeSet<LinkId>,
 }
 
 impl Node {
@@ -202,6 +200,8 @@ impl Node {
             reported: BTreeSet::new(),
             counters: Counters::default(),
             burst: 0,
+            latest: now,
+            overfull: BTreeSet::new(),
         };
         node.originate(now);
         Ok(node)
@@ -219,7 +219,8 @@ impl Node {
         self.run
     }
 
-    /// A link to the authenticated `peer` came up. A Hello is sent on it immediately.
+    /// A link to the authenticated `peer` came up. It owes a Hello at once, which
+    /// [`Node::poll_transmit`] makes when the link takes it.
     ///
     /// The link layer has proven `peer` holds that key (ADR 0002). A link to an
     /// untrusted key or to this node itself is ignored.
@@ -227,27 +228,33 @@ impl Node {
         if peer == self.node_id() || !self.trusted.contains(&peer) {
             return;
         }
+        self.at(now);
         self.burst = 0;
         let before = self.two_way_links();
-        self.links.insert(
+        let mut schedule = Schedule::new();
+        schedule.owe_hello();
+        let replaced = self.links.insert(
             link,
             LinkState {
                 peer,
                 heard: false,
                 two_way: false,
                 last_heard: now,
+                schedule,
             },
         );
-        self.send_hello(link);
+        self.forget_link(replaced);
         self.after_adjacency_change(now, &before);
         self.after_input(now);
     }
 
     /// A link went down.
     pub fn link_down(&mut self, now: Time, link: LinkId) {
+        self.at(now);
         self.burst = 0;
         let before = self.two_way_links();
-        self.links.remove(&link);
+        let removed = self.links.remove(&link);
+        self.forget_link(removed);
         self.after_adjacency_change(now, &before);
         self.after_input(now);
     }
@@ -257,11 +264,12 @@ impl Node {
         if !self.links.contains_key(&link) {
             return;
         }
+        self.at(now);
         self.burst = 0;
         match Frame::decode(bytes) {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
-            Ok(Frame::Data(data)) => self.on_data(data),
+            Ok(Frame::Data(data)) => self.on_data(now, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
             Err(_) => self.counters.frames_malformed += 1,
         }
@@ -286,6 +294,7 @@ impl Node {
             .sign_publish(self.publish_seq, topic, payload, self.config.default_ttl)
             .into_publish();
         self.forward_publish(&tree, &publish, None);
+        self.settle();
         Some(self.publish_seq)
     }
 
@@ -301,17 +310,21 @@ impl Node {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
             return Err(TooManySubscriptions);
         }
+        self.at(now);
         self.held.insert(pattern);
         self.after_subscription_change(now);
+        self.settle();
         Ok(())
     }
 
     /// Stops holding `pattern`, if held, and advertises the held set in this node's
     /// LSA within one hold-down.
     pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+        self.at(now);
         if self.held.remove(pattern) {
             self.after_subscription_change(now);
         }
+        self.settle();
     }
 
     /// The patterns this node holds, in ascending order.
@@ -328,6 +341,7 @@ impl Node {
 
     /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
+        self.at(now);
         self.burst = 0;
         let before = self.two_way_links();
         let dead_ms = self.config.dead_interval_ms;
@@ -338,15 +352,15 @@ impl Node {
             .map(|(id, _)| *id)
             .collect();
         for link in dead {
-            self.links.remove(&link);
+            let removed = self.links.remove(&link);
+            self.forget_link(removed);
             self.outputs.push_back(Output::Close { link });
         }
         self.after_adjacency_change(now, &before);
 
         if now >= self.next_hello {
-            let links: Vec<LinkId> = self.links.keys().copied().collect();
-            for link in links {
-                self.send_hello(link);
+            for link in self.links.values_mut() {
+                link.schedule.owe_hello();
             }
             self.next_hello = now.plus_millis(self.config.hello_interval_ms);
         }
@@ -366,13 +380,91 @@ impl Node {
         self.seen.retain(|_, window| window.expires_at() > now);
         self.after_input(now);
         self.retry_due(now);
+        self.settle();
     }
 
-    /// What every input ends with: requests past their deadline time out before any
-    /// copy is sent, then reachability is reported (docs/adr/0021, M18, M19).
+    /// What every input ends with: links whose messages passed their limit end,
+    /// requests past their deadline time out before any copy is sent, then
+    /// reachability is reported (docs/adr/0021, M18, M19; docs/adr/0026, S7).
     fn after_input(&mut self, now: Time) {
-        self.expire(now);
-        self.report_reachability(now);
+        loop {
+            self.end_overfull(now);
+            self.expire(now);
+            self.report_reachability(now);
+            if self.overfull.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Ends the links of [`Node::after_input`] if an input without its own end left
+    /// any.
+    fn settle(&mut self) {
+        if !self.overfull.is_empty() {
+            self.after_input(self.latest);
+        }
+    }
+
+    fn at(&mut self, now: Time) {
+        self.latest = self.latest.max(now);
+    }
+
+    fn end_overfull(&mut self, now: Time) {
+        while let Some(link) = self.overfull.pop_first() {
+            let before = self.two_way_links();
+            let Some(state) = self.links.remove(&link) else {
+                continue;
+            };
+            self.counters.links_ended_full_queue += 1;
+            self.forget_link(Some(state));
+            self.outputs.push_back(Output::Close { link });
+            self.after_adjacency_change(now, &before);
+        }
+    }
+
+    /// Counts what waited for a link that is gone (docs/adr/0026, S14).
+    fn forget_link(&mut self, link: Option<LinkState>) {
+        if let Some(link) = link {
+            self.counters.frames_unsent_at_link_end += link.schedule.frames();
+        }
+    }
+
+    /// The next frame to send on `link`, made now, or `None` if nothing waits for it
+    /// (docs/adr/0026, S1 to S6). The caller asks when `link` can take a frame: at
+    /// once, or when the link took the last one. This is the only way a frame
+    /// leaves the node.
+    ///
+    /// ```
+    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_proto::{Config, LinkId, Node, Run, Time};
+    /// use messaging_wire::Frame;
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let peer = NodeKey::from_seed([2; 32]).node_id();
+    /// let trusted = TrustedKeys::new([key.node_id(), peer])?;
+    /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
+    /// let link = LinkId::from_raw(7);
+    /// node.link_up(Time::ZERO, link, peer);
+    /// let hello = node.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
+    /// assert!(matches!(Frame::decode(&hello)?, Frame::Hello(_)));
+    /// assert_eq!(node.poll_transmit(Time::ZERO, link), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+        let me = self.node_id();
+        let hop_decrement_ms = self.config.hop_decrement_ms;
+        let state = self.links.get_mut(&link)?;
+        let frame = match state
+            .schedule
+            .take(now, hop_decrement_ms, &mut self.counters)?
+        {
+            Taken::Hello => Frame::Hello(Hello {
+                sender: me,
+                heard: state.heard.then_some(state.peer),
+            }),
+            Taken::Frame(frame) => frame,
+        };
+        Some(frame.encode())
     }
 
     /// What this node dropped, timed out or sent again since it started.
@@ -447,16 +539,18 @@ impl Node {
         let became_two_way = !was_two_way && link.two_way;
 
         if first_contact {
-            self.send_hello(link_id);
+            link.schedule.owe_hello();
         }
         if became_two_way {
-            let entries: Vec<Option<VerifiedLsa>> = self
+            let hop_decrement_ms = self.config.hop_decrement_ms;
+            let entries: Vec<Entry> = self
                 .lsdb
                 .values()
-                .map(|entry| self.aged(entry, now))
+                .filter(|entry| aged(entry, now, hop_decrement_ms).is_some())
+                .cloned()
                 .collect();
-            for lsa in entries.into_iter().flatten() {
-                self.transmit(link_id, &Frame::Lsa(lsa.into_lsa()));
+            for entry in entries {
+                self.queue_lsa(link_id, entry);
             }
         }
         self.after_adjacency_change(now, &before);
@@ -552,20 +646,20 @@ impl Node {
             .filter(|child| Some(*child) != except)
             .filter_map(|child| lowest.get(&child).copied())
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let bytes = Frame::Publish(publish.clone()).encode();
+        let limit = self.config.link_publish_bytes;
         for link in targets {
-            self.outputs.push_back(Output::Transmit {
-                link,
-                bytes: bytes.clone(),
-                droppable: true,
-            });
+            if let Some(state) = self.links.get_mut(&link) {
+                state
+                    .schedule
+                    .queue_publish(publish.clone(), limit, &mut self.counters);
+            }
         }
     }
 
-    fn on_data(&mut self, data: Data) {
+    /// Reads `data` here or forwards it. A relayed copy of a request takes as its
+    /// deadline the time it arrived plus the time left it carried, by this node's
+    /// clock (docs/adr/0026, S11).
+    fn on_data(&mut self, now: Time, data: Data) {
         if data.dst == self.node_id() {
             self.deliver_here(data);
             return;
@@ -575,12 +669,17 @@ impl Node {
             self.counters.frames_unroutable += 1;
             return;
         };
-        self.transmit(
+        let deadline = match data.class {
+            Class::Request { remaining_ms, .. } => Some(now.plus_millis(remaining_ms)),
+            Class::Response(_) | Class::Notification => None,
+        };
+        self.queue_message(
             link,
-            &Frame::Data(Data {
+            Data {
                 ttl: data.ttl - 1,
                 ..data
-            }),
+            },
+            deadline,
         );
     }
 
@@ -658,28 +757,45 @@ impl Node {
     }
 
     fn flood(&mut self, now: Time, entry: &Entry, except: Option<LinkId>) {
-        let Some(lsa) = self.aged(entry, now) else {
+        if aged(entry, now, self.config.hop_decrement_ms).is_none() {
             return;
-        };
+        }
         let targets: Vec<LinkId> = self
             .links
             .iter()
             .filter(|(id, link)| link.two_way && Some(**id) != except)
             .map(|(id, _)| *id)
             .collect();
-        let frame = Frame::Lsa(lsa.into_lsa());
         for link in targets {
-            self.transmit(link, &frame);
+            self.queue_lsa(link, entry.clone());
         }
     }
 
-    fn aged(&self, entry: &Entry, now: Time) -> Option<VerifiedLsa> {
-        let remaining = entry
-            .expires_at
-            .millis_since(now)
-            .saturating_sub(u64::from(self.config.hop_decrement_ms));
-        let remaining = u32::try_from(remaining).unwrap_or(u32::MAX);
-        (remaining > 0).then(|| entry.lsa.clone().with_lifetime_ms(remaining))
+    fn queue_lsa(&mut self, link: LinkId, entry: Entry) {
+        if let Some(state) = self.links.get_mut(&link) {
+            state.schedule.queue_lsa(entry, &mut self.counters);
+        }
+    }
+
+    /// Puts `data` in the schedule of `link`; `deadline` is that of a copy of a
+    /// request, of this node or relayed. A link whose messages pass their limit, once the copies with no
+    /// time left are dropped, is ended at the end of the input (S5, S7).
+    fn queue_message(&mut self, link: LinkId, data: Data, deadline: Option<Time>) {
+        let limit = self.config.link_message_bytes;
+        let Some(state) = self.links.get_mut(&link) else {
+            return;
+        };
+        state
+            .schedule
+            .queue_message(data, deadline, &mut self.counters);
+        if state.schedule.message_bytes() > limit {
+            state
+                .schedule
+                .drop_expired_copies(self.latest, &mut self.counters);
+            if state.schedule.message_bytes() > limit {
+                self.overfull.insert(link);
+            }
+        }
     }
 
     fn recompute_routes(&mut self) {
@@ -696,23 +812,15 @@ impl Node {
             |id| adjacency.get(id).copied(),
         );
     }
+}
 
-    fn send_hello(&mut self, link_id: LinkId) {
-        let Some(link) = self.links.get(&link_id) else {
-            return;
-        };
-        let hello = Hello {
-            sender: self.node_id(),
-            heard: link.heard.then_some(link.peer),
-        };
-        self.transmit(link_id, &Frame::Hello(hello));
-    }
-
-    fn transmit(&mut self, link: LinkId, frame: &Frame) {
-        self.outputs.push_back(Output::Transmit {
-            link,
-            bytes: frame.encode(),
-            droppable: false,
-        });
-    }
+/// `entry` with the lifetime it has left at `now`, less one hop, or `None` if
+/// nothing is left.
+fn aged(entry: &Entry, now: Time, hop_decrement_ms: u32) -> Option<VerifiedLsa> {
+    let remaining = entry
+        .expires_at
+        .millis_since(now)
+        .saturating_sub(u64::from(hop_decrement_ms));
+    let remaining = u32::try_from(remaining).unwrap_or(u32::MAX);
+    (remaining > 0).then(|| entry.lsa.clone().with_lifetime_ms(remaining))
 }

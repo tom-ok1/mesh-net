@@ -13,9 +13,14 @@ use messaging_link::{
     Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
-use messaging_proto::{Config, Discovery, DiscoveryConfig, MAX_OPEN_CHANNELS, Node, Run, Time};
+use messaging_proto::{
+    Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS,
+    Node, Run, Time,
+};
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
-use messaging_wire::{MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
+use messaging_wire::{
+    Class, Data, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload, Publish, PublishBody, Signature,
+};
 use model::{
     ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
     Topic,
@@ -409,7 +414,6 @@ struct Plan {
     keys: Vec<PeerKey>,
     trusted: TrustedKeys,
     config: Config,
-    writer_queue: usize,
     dials: Vec<(usize, usize)>,
     net: Arc<Mutex<Net>>,
 }
@@ -447,7 +451,6 @@ impl Plan {
             .collect();
         let runtime_config = RuntimeConfig {
             redial_after_ms: REDIAL_AFTER_MS,
-            writer_queue: self.writer_queue,
             ..RuntimeConfig::default()
         };
         Ok(LinkRuntime::new(node, transport, dial, runtime_config))
@@ -465,22 +468,61 @@ const MESH_PROTO: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 16,
+    link_message_bytes: LINK_MESSAGE_BYTES,
+    link_publish_bytes: LINK_PUBLISH_BYTES,
 };
 
 fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
-    mesh_with(n, dials, RuntimeConfig::default().writer_queue)
+    mesh_of(n, dials, MESH_PROTO)
 }
 
-fn mesh_with(n: usize, dials: &[(usize, usize)], writer_queue: usize) -> TestResult<Mesh> {
-    mesh_of(n, dials, writer_queue, MESH_PROTO)
+/// A mesh whose links end once the messages waiting for one pass
+/// `link_message_bytes` (docs/adr/0026, S7).
+fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> TestResult<Mesh> {
+    mesh_of(
+        n,
+        dials,
+        Config {
+            link_message_bytes,
+            ..MESH_PROTO
+        },
+    )
 }
 
-fn mesh_of(
-    n: usize,
-    dials: &[(usize, usize)],
-    writer_queue: usize,
-    config: Config,
-) -> TestResult<Mesh> {
+/// The length of a Data frame of `class` with `payload` bytes and no channel.
+fn data_len(class: Class, payload: usize) -> usize {
+    Data {
+        src: NodeId::from_bytes([0; 32]),
+        dst: NodeId::from_bytes([0; 32]),
+        ttl: 0,
+        class,
+        channel: None,
+        payload: Payload::new(vec![0; payload]).unwrap_or_default(),
+    }
+    .encoded_len()
+}
+
+/// The length of a notification of one byte.
+fn note_len() -> usize {
+    data_len(Class::Notification, 1)
+}
+
+/// The length of a publish of one byte on a topic of three.
+fn publish_len() -> TestResult<usize> {
+    Ok(Publish {
+        ttl: 0,
+        body: PublishBody {
+            origin: NodeId::from_bytes([0; 32]),
+            seq: 0,
+            topic: Topic::new(b"one".to_vec())?,
+            payload: Payload::new(vec![0]).unwrap_or_default(),
+        },
+        signature: Signature::from_bytes([0; 64]),
+    }
+    .encoded_len())
+}
+
+fn mesh_of(n: usize, dials: &[(usize, usize)], config: Config) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
         .collect();
@@ -499,7 +541,6 @@ fn mesh_of(
         keys,
         trusted,
         config,
-        writer_queue,
         dials: dials.to_vec(),
         net: Arc::clone(&net),
     };
@@ -669,7 +710,7 @@ async fn link_whose_writer_queue_overflows_is_dropped() -> TestResult {
         ids,
         net,
         ..
-    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    } = mesh_with(2, &[(0, 1)], 4 * note_len()).unwrap();
     let peer = ids[1];
     assert!(
         running
@@ -862,6 +903,9 @@ async fn the_65th_pattern_is_refused() -> TestResult {
     Ok(())
 }
 
+/// ADR 0026, S6, S8: behind a stalled link, publishes of one topic wait as one, the
+/// newest, and when the publishes of many topics pass the limit of the link the one
+/// that waited longest is dropped. Each is counted and the link stays.
 #[tokio::test(start_paused = true)]
 async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
     let Mesh {
@@ -869,7 +913,15 @@ async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
         ids,
         net,
         ..
-    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    } = mesh_of(
+        2,
+        &[(0, 1)],
+        Config {
+            link_publish_bytes: 3 * publish_len()? + publish_len()? / 2,
+            ..MESH_PROTO
+        },
+    )
+    .unwrap();
     let peer = ids[1];
     running.nodes[1].subscribe(pattern("**").unwrap()).unwrap();
     assert!(
@@ -887,13 +939,26 @@ async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
     let status = running.nodes[0].status();
     assert!(
         status.adjacent.contains(&peer),
-        "a full queue of publishes ended the link"
+        "publishes of one topic ended the link"
     );
     assert_eq!(status.publishes_without_subscriber, 0);
+    assert_eq!(status.publishes_dropped, 6, "{status:?}");
+    for i in 0..8 {
+        running.nodes[0]
+            .publish(
+                Topic::new(format!("tp{i}").into_bytes()).unwrap(),
+                b"x".to_vec(),
+            )
+            .unwrap();
+    }
+    let status = running.nodes[0].status();
     assert!(
-        status.publishes_dropped > 0,
-        "no publish was counted as dropped"
+        status.adjacent.contains(&peer),
+        "publishes past the limit ended the link"
     );
+    assert_eq!(status.publishes_dropped, 12, "{status:?}");
+    assert_eq!(status.counters.publishes_dropped, 12);
+    assert_eq!(status.links_ended_full_queue, 0);
     Ok(())
 }
 
@@ -1030,6 +1095,8 @@ const FAST_PROTO: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 16,
+    link_message_bytes: LINK_MESSAGE_BYTES,
+    link_publish_bytes: LINK_PUBLISH_BYTES,
 };
 
 struct Spec {
@@ -1608,7 +1675,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
         ids,
         net,
         ..
-    } = mesh_with(2, &[(0, 1)], 4).unwrap();
+    } = mesh_with(2, &[(0, 1)], 4 * note_len()).unwrap();
     let peer = ids[1];
     assert!(
         running
@@ -1676,10 +1743,10 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     Ok(())
 }
 
-/// ADR 0019, L6: 120 request copies sent at their call fill a stalled writer queue
-/// of 100 and end the link, which is dialed again no sooner than the static redial
-/// delay. The copies sent again over the new link leave at most `RETRY_BURST` at a
-/// time, so they do not fill its queue.
+/// ADR 0019, L6; ADR 0026, S7: 120 request copies sent at their call behind a
+/// stalled link pass a limit of 100 copies and end the link, which is dialed again
+/// no sooner than the static redial delay. The copies sent again over the new link
+/// leave at most `RETRY_BURST` at a time, so they do not pass its limit.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_after_the_delay()
 -> TestResult {
@@ -1688,7 +1755,18 @@ async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_afte
         ids,
         net,
         ..
-    } = mesh_with(2, &[(0, 1)], 100).unwrap();
+    } = mesh_with(
+        2,
+        &[(0, 1)],
+        100 * data_len(
+            Class::Request {
+                id: RequestId::from_raw(0),
+                remaining_ms: 0,
+            },
+            1,
+        ),
+    )
+    .unwrap();
     let peer = ids[1];
     assert!(
         running
@@ -1707,8 +1785,13 @@ async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_afte
     Ok(())
 }
 
-/// ADR 0019, L6: responses that fill a stalled writer queue end the link, which is
-/// dialed again no sooner than the static redial delay.
+/// The payload of a response in the test of a full queue for responses: large
+/// enough that three of them hold the eight request copies sent again on a new link.
+const RESPONSE_LEN: usize = 200;
+
+/// ADR 0019, L6; ADR 0026, S4, S7: responses to one request behind a stalled link
+/// wait as one, the newest; responses to as many requests as pass the limit of the
+/// link end it, and it is dialed again no sooner than the static redial delay.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_after_the_delay()
 -> TestResult {
@@ -1717,25 +1800,138 @@ async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_aft
         ids,
         net,
         ..
-    } = mesh_with(2, &[(1, 0)], 4).unwrap();
+    } = mesh_with(
+        2,
+        &[(1, 0)],
+        3 * data_len(Class::Response(RequestId::from_raw(0)), RESPONSE_LEN),
+    )
+    .unwrap();
     let asker = ids[0];
     assert!(
         running
             .advance_until(1, 2_000, |s| s.reachable.contains(&asker))
             .await?
     );
-    running.nodes[0]
-        .request(ids[1], None, b"x".to_vec(), Duration::from_secs(30))
-        .unwrap();
-    let Some(Event::Request { token, .. }) = running.event(1, WAIT_MS, is_request).await? else {
-        panic!("the request never arrived");
-    };
+    let mut tokens = Vec::new();
+    for _ in 0..8 {
+        running.nodes[0]
+            .request(ids[1], None, b"x".to_vec(), Duration::from_secs(30))
+            .unwrap();
+        let Some(Event::Request { token, .. }) = running.event(1, WAIT_MS, is_request).await?
+        else {
+            panic!("a request never arrived");
+        };
+        tokens.push(token);
+    }
     assert_eq!(running.nodes[1].status().links_ended_full_queue, 0);
     stall_dialed_links_of(&net, 1).unwrap();
     for _ in 0..8 {
-        drop(running.nodes[1].respond(token, b"r".to_vec()));
+        running.nodes[1]
+            .respond(tokens[0], vec![0; RESPONSE_LEN])
+            .unwrap();
+    }
+    let status = running.nodes[1].status();
+    assert!(
+        status.adjacent.contains(&asker),
+        "responses to one request ended the link"
+    );
+    assert_eq!(status.counters.responses_replaced, 6, "{status:?}");
+    for token in &tokens[1..] {
+        drop(running.nodes[1].respond(*token, vec![0; RESPONSE_LEN]));
     }
     ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(&mut running, 1, asker).await?;
+    Ok(())
+}
+
+/// ADR 0019, N5: a link cut with nothing waiting to be sent leaves nothing unsent.
+#[tokio::test(start_paused = true)]
+async fn a_link_cut_with_nothing_waiting_counts_no_unsent_frame() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    cut(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?,
+        "the cut link was kept"
+    );
+    assert_eq!(running.nodes[0].status().frames_unsent_at_link_end, 0);
+    assert_eq!(running.nodes[1].status().frames_unsent_at_link_end, 0);
+    Ok(())
+}
+
+/// ADR 0019, N5: notifications taken for a stalled link, one of them being handed to
+/// it and the others waiting in its queue, are all counted when the link is cut.
+#[tokio::test(start_paused = true)]
+async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..3 {
+        running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    }
+    running.advance(10).await?;
+    cut(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?,
+        "the cut link was kept"
+    );
+    let status = running.nodes[0].status();
+    assert_eq!(status.frames_unsent_at_link_end, 3, "{status:?}");
+    assert_eq!(status.links_ended_full_queue, 0);
+    Ok(())
+}
+
+/// ADR 0019, N5; ADR 0026, S14: a link ended because its messages passed their
+/// limit counts the frames waiting for it, the one that passed the limit among
+/// them, and the one being handed to it.
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_counts_the_frames_it_had_not_sent() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 3 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
+    }
+    let status = running.nodes[0].status();
+    assert_eq!(status.links_ended_full_queue, 1, "{status:?}");
+    assert_eq!(status.publishes_dropped, 0);
+    assert_eq!(status.frames_unsent_at_link_end, 5, "{status:?}");
     Ok(())
 }
 
@@ -1865,13 +2061,15 @@ const QUIET_PROTO: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 16,
+    link_message_bytes: LINK_MESSAGE_BYTES,
+    link_publish_bytes: LINK_PUBLISH_BYTES,
 };
 
 #[tokio::test(start_paused = true)]
 async fn a_request_times_out_at_its_deadline_when_nobody_answers() -> TestResult {
     let Mesh {
         mut running, ids, ..
-    } = mesh_of(2, &[], RuntimeConfig::default().writer_queue, QUIET_PROTO).unwrap();
+    } = mesh_of(2, &[], QUIET_PROTO).unwrap();
     running.advance_only(0, 1_000).await?;
     let id = running.nodes[0]
         .request(

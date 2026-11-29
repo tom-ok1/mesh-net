@@ -1,5 +1,10 @@
 use std::fmt;
 
+/// The default of [`Config::link_message_bytes`]: 4 MiB (docs/adr/0026, S7).
+pub const LINK_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// The default of [`Config::link_publish_bytes`]: 1 MiB (docs/adr/0026, S8).
+pub const LINK_PUBLISH_BYTES: usize = 1024 * 1024;
+
 /// Protocol timing and relay parameters.
 ///
 /// ```
@@ -30,6 +35,14 @@ pub struct Config {
     /// The ttl of Data frames this node originates. Also the largest network diameter,
     /// in hops, that LSAs are guaranteed to reach before expiring.
     pub default_ttl: u8,
+    /// The most bytes the requests, responses and notifications waiting for one link
+    /// may add up to, as encoded frames. A link they pass it on is ended
+    /// (docs/adr/0026, S7).
+    pub link_message_bytes: usize,
+    /// The most bytes the publishes waiting for one link may add up to, as encoded
+    /// frames. To hold one more, the publish that waited longest is dropped
+    /// (docs/adr/0026, S8).
+    pub link_publish_bytes: usize,
 }
 
 impl Default for Config {
@@ -42,6 +55,8 @@ impl Default for Config {
             hop_decrement_ms: 100,
             lsa_holddown_ms: 1_000,
             default_ttl: 64,
+            link_message_bytes: LINK_MESSAGE_BYTES,
+            link_publish_bytes: LINK_PUBLISH_BYTES,
         }
     }
 }
@@ -52,7 +67,7 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`ConfigError`] naming the first violated constraint: intervals must be
-    /// positive, the dead interval longer than the Hello interval, the hold-down shorter
+    /// positive, the limits of a link positive, the dead interval longer than the Hello interval, the hold-down shorter
     /// than the refresh interval, and the refresh
     /// interval shorter than the LSA lifetime, with room for an LSA to cross
     /// `default_ttl` hops of `hop_decrement_ms` each before the next refresh arrives.
@@ -76,6 +91,14 @@ impl Config {
                 "hop_decrement_ms must be positive",
             ),
             (self.default_ttl > 0, "default_ttl must be positive"),
+            (
+                self.link_message_bytes > 0,
+                "link_message_bytes must be positive",
+            ),
+            (
+                self.link_publish_bytes > 0,
+                "link_publish_bytes must be positive",
+            ),
             (
                 self.lsa_holddown_ms < self.lsa_refresh_ms,
                 "lsa_holddown_ms must be shorter than lsa_refresh_ms",

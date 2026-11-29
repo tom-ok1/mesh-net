@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use messaging_link::{
@@ -14,7 +15,6 @@ use messaging_wire::{
 };
 use model::{Messaging, NextEvent, RequestError, RuntimeError, Status};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::AbortHandle;
 
 use crate::sys::{Clock, Supervisor};
@@ -35,8 +35,6 @@ pub struct RuntimeConfig {
     pub redial_max_ms: u64,
     /// A static link that stays up this long resets its re-dial delay.
     pub stable_link_ms: u64,
-    /// Messages queued per link before the link is considered stuck and dropped.
-    pub writer_queue: usize,
     /// How often the beacon re-reads this node's interfaces, with discovery on.
     pub interface_poll_ms: u64,
 }
@@ -47,7 +45,6 @@ impl Default for RuntimeConfig {
             redial_after_ms: 1_000,
             redial_max_ms: 30_000,
             stable_link_ms: 10_000,
-            writer_queue: 1_024,
             interface_poll_ms: 2_000,
         }
     }
@@ -112,11 +109,17 @@ enum Input<S, R> {
     DialFailed { peer: NodeId },
     Beacon(BeaconEvent),
     Received { link: LinkId, bytes: Vec<u8> },
+    Sent { link: LinkId },
     Down { link: LinkId },
 }
 
+/// A link the runtime drives. Its writer holds at most the one frame in `out`;
+/// `busy` is set from the moment a frame is handed to it until its `send` returned
+/// (docs/adr/0026).
 struct Attached {
     out: mpsc::Sender<Vec<u8>>,
+    busy: bool,
+    unsent: Arc<AtomicU64>,
     reader: AbortHandle,
     writer: AbortHandle,
     peer: NodeId,
@@ -164,12 +167,11 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     events_out: VecDeque<Event>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
-    publishes_dropped: u64,
     publishes_without_subscriber: u64,
     links_refused: u64,
     notices_dropped: u64,
     announcements_dropped: u64,
-    links_ended_full_queue: u64,
+    frames_handed_at_link_end: u64,
     static_backoff: Vec<u64>,
 }
 
@@ -193,6 +195,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             .map_err(|e| request_error(e, dst));
         self.flush();
         result
+    }
+
+    fn abandon(&mut self, request: RequestId) {
+        self.node.abandon(request);
+        self.flush();
     }
 
     fn notify(
@@ -269,6 +276,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             .as_ref()
             .map(|d| d.discovery.known().copied().collect())
             .unwrap_or_default();
+        let counters = self.node.counters();
         Status {
             node_id: self.node.node_id(),
             adjacent: self.node.adjacent_peers().into_iter().collect(),
@@ -277,12 +285,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             discovered,
             subscriptions: self.node.subscriptions().count(),
             publishes_without_subscriber: self.publishes_without_subscriber,
-            publishes_dropped: self.publishes_dropped,
+            publishes_dropped: counters.publishes_dropped,
             links_refused: self.links_refused,
             notices_dropped: self.notices_dropped,
             announcements_dropped: self.announcements_dropped,
-            links_ended_full_queue: self.links_ended_full_queue,
-            counters: self.node.counters(),
+            links_ended_full_queue: counters.links_ended_full_queue,
+            frames_unsent_at_link_end: counters
+                .frames_unsent_at_link_end
+                .saturating_add(self.frames_handed_at_link_end),
+            counters,
             pending_requests: self.node.pending_requests(),
             open_channels: self.node.open_channels(),
         }
@@ -363,12 +374,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             events_out: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
-            publishes_dropped: 0,
             publishes_without_subscriber: 0,
             links_refused: 0,
             notices_dropped: 0,
             announcements_dropped: 0,
-            links_ended_full_queue: 0,
+            frames_handed_at_link_end: 0,
             static_backoff,
         }
     }
@@ -456,17 +466,24 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 if self.admit(now, peer, source) {
                     let id = LinkId::from_raw(self.next_link);
                     self.next_link += 1;
-                    let (out, out_rx) = mpsc::channel(self.config.writer_queue.max(1));
+                    let (out, out_rx) = mpsc::channel(1);
+                    let unsent = Arc::new(AtomicU64::new(0));
                     let reader =
                         self.tasks
                             .spawn(read_loop(id, link.receiver, self.events.clone()));
-                    let writer =
-                        self.tasks
-                            .spawn(write_loop(id, link.sender, out_rx, self.events.clone()));
+                    let writer = self.tasks.spawn(write_loop(
+                        id,
+                        link.sender,
+                        out_rx,
+                        Arc::clone(&unsent),
+                        self.events.clone(),
+                    ));
                     self.links.insert(
                         id,
                         Attached {
                             out,
+                            busy: false,
+                            unsent,
                             reader,
                             writer,
                             peer,
@@ -487,6 +504,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => self.node.receive(now, link, &bytes),
+            Input::Sent { link } => {
+                if let Some(attached) = self.links.get_mut(&link) {
+                    attached.busy = false;
+                }
+            }
             Input::Down { link } => {
                 self.detach(link);
             }
@@ -537,7 +559,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             return;
         }
         loop {
-            let progressed = self.flush_node() | self.flush_discovery();
+            let progressed = self.flush_node() | self.flush_discovery() | self.feed_links();
             if !progressed {
                 return;
             }
@@ -596,51 +618,53 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     fn flush_node(&mut self) -> bool {
         let mut progressed = false;
-        let mut stuck = Vec::new();
-        let mut full = Vec::new();
+        let mut closed = Vec::new();
         while let Some(output) = self.node.poll_output() {
             progressed = true;
             match output {
-                Output::Transmit {
-                    link,
-                    bytes,
-                    droppable,
-                } => {
-                    let Some(attached) = self.links.get(&link) else {
-                        continue;
-                    };
-                    match attached.out.try_send(bytes) {
-                        Ok(()) => {}
-                        Err(_) if droppable => self.publishes_dropped += 1,
-                        Err(TrySendError::Full(_)) => {
-                            if !full.contains(&link) {
-                                full.push(link);
-                            }
-                        }
-                        Err(TrySendError::Closed(_)) => stuck.push(link),
-                    }
-                }
-                Output::Close { link } => stuck.push(link),
+                Output::Close { link } => closed.push(link),
                 Output::Event(event) => self.events_out.push_back(event),
             }
         }
-        for link in full {
-            if self.detach(link) {
-                self.links_ended_full_queue += 1;
-            }
-        }
-        for link in stuck {
+        for link in closed {
             self.detach(link);
         }
         progressed
     }
 
-    fn detach(&mut self, link: LinkId) -> bool {
+    /// Hands each link whose writer is idle the next frame the node has for it.
+    fn feed_links(&mut self) -> bool {
+        let now = self.clock.now();
+        let mut progressed = false;
+        let mut closed = Vec::new();
+        for (link, attached) in &mut self.links {
+            if attached.busy {
+                continue;
+            }
+            let Some(bytes) = self.node.poll_transmit(now, *link) else {
+                continue;
+            };
+            progressed = true;
+            attached.unsent.fetch_add(1, Ordering::SeqCst);
+            if attached.out.try_send(bytes).is_ok() {
+                attached.busy = true;
+            } else {
+                closed.push(*link);
+            }
+        }
+        for link in closed {
+            self.detach(link);
+        }
+        progressed
+    }
+
+    fn detach(&mut self, link: LinkId) {
         let Some(attached) = self.links.remove(&link) else {
-            return false;
+            return;
         };
         attached.reader.abort();
         attached.writer.abort();
+        self.frames_handed_at_link_end += attached.unsent.swap(0, Ordering::SeqCst);
         let now = self.clock.now();
         self.node.link_down(now, link);
         if let Some(d) = &mut self.discovering {
@@ -650,7 +674,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             let delay = self.static_redial_delay(index, now.millis_since(attached.up_at));
             self.spawn_dialer(index, delay);
         }
-        true
     }
 
     fn static_redial_delay(&mut self, index: usize, lived_ms: u64) -> u64 {
@@ -739,11 +762,16 @@ async fn write_loop<S: LinkSender, R>(
     link: LinkId,
     mut sender: S,
     mut queue: mpsc::Receiver<Vec<u8>>,
+    unsent: Arc<AtomicU64>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
     while let Some(message) = queue.recv().await {
         if sender.send(message).await.is_err() {
             drop(events.send(Input::Down { link }).await);
+            return;
+        }
+        unsent.fetch_sub(1, Ordering::SeqCst);
+        if events.send(Input::Sent { link }).await.is_err() {
             return;
         }
     }

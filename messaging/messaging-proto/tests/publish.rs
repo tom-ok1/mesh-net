@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_proto::{
-    Config, Event, LinkId, Node, Output, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
+    Config, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
 };
 use messaging_wire::{
@@ -16,6 +16,32 @@ use messaging_wire::{
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// What the node under test did: what it gave in an output, or a frame one of its
+/// links took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Output {
+    Transmit { link: LinkId, bytes: Vec<u8> },
+    Close { link: LinkId },
+    Event(Event),
+}
+
+/// Drains the outputs of `node`, then lets each of links `0..16` take every frame
+/// waiting for it at `now`.
+fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
+    let mut out: Vec<Output> = std::iter::from_fn(|| node.poll_output())
+        .map(|output| match output {
+            messaging_proto::Output::Close { link } => Output::Close { link },
+            messaging_proto::Output::Event(event) => Output::Event(event),
+        })
+        .collect();
+    for link in (0..16).map(LinkId::from_raw) {
+        while let Some(bytes) = node.poll_transmit(now, link) {
+            out.push(Output::Transmit { link, bytes });
+        }
+    }
+    out
+}
 
 const HOLDDOWN_MS: u64 = 1_000;
 
@@ -161,7 +187,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Vec<Output> {
-        std::iter::from_fn(|| self.node.poll_output()).collect()
+        take_all(&mut self.node, self.now)
     }
 }
 
@@ -204,17 +230,13 @@ fn delivered(outputs: &[Output]) -> Vec<(Source, Vec<u8>)> {
         .collect()
 }
 
-/// `(link, publish, droppable)` for every Publish frame put on a link.
-fn sent_publishes(outputs: &[Output]) -> Vec<(LinkId, Publish, bool)> {
+/// `(link, publish)` for every Publish frame a link took.
+fn sent_publishes(outputs: &[Output]) -> Vec<(LinkId, Publish)> {
     outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Transmit {
-                link,
-                bytes,
-                droppable,
-            } => match Frame::decode(bytes) {
-                Ok(Frame::Publish(publish)) => Some((*link, publish, *droppable)),
+            Output::Transmit { link, bytes } => match Frame::decode(bytes) {
+                Ok(Frame::Publish(publish)) => Some((*link, publish)),
                 _ => None,
             },
             _ => None,
@@ -236,8 +258,8 @@ fn sent_lsas(outputs: &[Output]) -> Vec<LsaBody> {
         .collect()
 }
 
-fn links(sent: &[(LinkId, Publish, bool)]) -> BTreeSet<LinkId> {
-    sent.iter().map(|(link, _, _)| *link).collect()
+fn links(sent: &[(LinkId, Publish)]) -> BTreeSet<LinkId> {
+    sent.iter().map(|(link, _)| *link).collect()
 }
 
 fn link_set(raw: &[u64]) -> BTreeSet<LinkId> {
@@ -264,8 +286,7 @@ fn publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq()
 }
 
 #[test]
-fn publish_goes_once_to_each_subscribing_neighbour_droppable_and_is_not_delivered_here()
--> TestResult {
+fn publish_goes_once_to_each_subscribing_neighbour_and_is_not_delivered_here() -> TestResult {
     let mut h = Harness::new(4)?;
     h.adjacent(5, 1)?;
     h.adjacent(2, 1)?;
@@ -284,8 +305,7 @@ fn publish_goes_once_to_each_subscribing_neighbour_droppable_and_is_not_delivere
     let sent = sent_publishes(&outputs);
     assert_eq!(links(&sent), link_set(&[2, 9]));
     assert_eq!(sent.len(), 2);
-    for (_, publish, droppable) in &sent {
-        assert!(droppable, "a Publish must be droppable");
+    for (_, publish) in &sent {
         assert_eq!(publish.body.origin, h.node.node_id());
         assert_eq!(publish.body.topic, topic()?);
         assert_eq!(publish.ttl, Config::default().default_ttl);
@@ -297,13 +317,12 @@ fn publish_goes_once_to_each_subscribing_neighbour_droppable_and_is_not_delivere
 #[test]
 fn publishes_take_increasing_seqs_from_the_start_time() -> TestResult {
     let mut h = Harness::star(2, &[(1, &["**"])])?;
+    let mut sent = Vec::new();
     for _ in 0..3 {
         h.node.publish(topic()?, Payload::default());
+        sent.extend(sent_publishes(&h.drain()));
     }
-    let seqs: Vec<u64> = sent_publishes(&h.drain())
-        .iter()
-        .map(|(_, p, _)| p.body.seq)
-        .collect();
+    let seqs: Vec<u64> = sent.iter().map(|(_, p)| p.body.seq).collect();
     assert_eq!(seqs, vec![1_000_001, 1_000_002, 1_000_003]);
     Ok(())
 }
@@ -320,8 +339,7 @@ fn a_relay_forwards_to_its_children_only_and_delivers_nothing_without_a_pattern(
     );
     let sent = sent_publishes(&outputs);
     assert_eq!(links(&sent), link_set(&[2]));
-    for (_, onward, droppable) in sent {
-        assert!(droppable);
+    for (_, onward) in sent {
         assert_eq!(onward.ttl, 9);
         assert!(onward.body.seq == 40 && onward.body.origin == h.id(1)?);
     }

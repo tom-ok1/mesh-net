@@ -114,7 +114,9 @@ pub struct Shape {
     /// How many bytes a channel may hold that were sent and not yet received, or
     /// `None` for no limit. A sender whose channel holds that many waits in
     /// [`LinkSender::send`] until a message has been received; a channel holding
-    /// nothing always takes one more message, however large.
+    /// nothing always takes one more message, however large. This is the number of
+    /// bytes the contract of messaging-link says a link may hold (docs/adr/0026, L17);
+    /// with `None` the radio states no such number.
     pub waiting_bytes: Option<usize>,
     /// The share of beacon datagrams lost, per mille, drawn per datagram from the seed
     /// of the [`Air`]. 1000 or more loses every one. Channels lose nothing.

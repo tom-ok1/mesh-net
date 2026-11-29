@@ -7,7 +7,8 @@ Amends ADR 0005 (the contract of `send`), ADR 0017 (a send with no route), ADR 0
 Statuses) and ADR 0014 (how a cancel travels, and a request and reply primitive,
 which it did not choose). States, without changing them, promises of ADRs 0002,
 0003, 0005, 0007, 0011, 0013 and 0014. Amended by ADR 0022 (the rows of a node and
-of the delivery of a publish bind every implementation of model's `Messaging`).
+of the delivery of a publish bind every implementation of model's `Messaging`) and
+by ADR 0026 (L4, L6, N5 and N10 reworded; L15, L16, L17, L19, N19 and D7 new).
 
 ## Context
 
@@ -95,9 +96,9 @@ Keeps one authenticated, reliable, ordered channel between two neighbours.
 | L1 | Two nodes that come back into range link again | recovers | ADR 0007 | both |
 | L2 | The time L1 takes has a limit | bound | new; announce interval 5 s and backoff up to 30 s are the material | both |
 | L3 | A link that dies young is re-dialed no faster than the backoff | bound | ADR 0007 | both |
-| L4 | At a full writer queue a publish is dropped and counted, and the link stays | always | ADR 0005, ADR 0013 | both |
+| L4 | A publish that waits at a link is replaced by a newer one of its origin and topic. When the publishes of a link pass their limit, the one that waited longest is dropped. Both are counted, and the link stays | always | ADR 0026; before it ADR 0005, ADR 0013 | both |
 | L5 | While the application's load is within what the link carries, the adjacency stays up | always | new | both |
-| L6 | A link whose queue is full for a request, a notification or a control frame is ended, and made again under L3 | always | ADR 0005 ("ends the link for any other frame") | in-process |
+| L6 | A link whose waiting requests, responses and notifications pass their limit in bytes is ended, and made again under L3 | always | ADR 0026; before it ADR 0005 ("ends the link for any other frame") | in-process |
 | L7 | On a path with loss and delay, a link is established within a limit | bound | new | netns |
 | L8 | With announcements lost on a real segment, two nodes link within a number of announce intervals | bound | new | netns |
 | L9 | A pair that hears each other one way only stays unlinked | not promised | ADR 0007, Consequences | none |
@@ -105,6 +106,10 @@ Keeps one authenticated, reliable, ordered channel between two neighbours.
 | L12 | Any number of links to one peer are one adjacency: nothing is delivered twice because of them | always | ADR 0003, ADR 0005 | in-process |
 | L13 | Of the links to one peer, the lowest `LinkId` with an up adjacency carries the traffic. When it ends, the next takes over and no LSA is originated | recovers | ADR 0003 ("a lost parallel link changes the next hop without changing any LSA"), ADR 0005 | in-process |
 | L14 | Discovery holds one link per peer, whatever the number of shared interfaces, and never dials a peer that has a static link | always | ADR 0007; messaging-proto `Discovery::link_up` | both |
+| L15 | A publish waits at a link no longer than the link takes to send one publish of each origin and topic that crosses it, and the control frames and messages that came meanwhile | bound | ADR 0026 | in-process, through E5 |
+| L16 | A Hello, an LSA, a request, a response or a notification waits behind no publish but the one being sent | always | ADR 0026 | in-process, through T6 |
+| L17 | A link holds no more unsent than its configuration states | bound | ADR 0026 | none: the tests of the two links |
+| L19 | That a frame which takes longer to send than the dead interval arrives. The peer ends the link; the frame and what waited behind it are counted, and a request of that size times out | not promised | ADR 0026 | none |
 
 Links over two bearers at once, chosen by quality, are not part of this decision:
 that needs link costs (ADR 0013, Not decided here).
@@ -119,12 +124,12 @@ Knows which nodes it can reach and carries requests and notifications to them.
 | N2 | The time N1 takes after the links settle has a limit | bound | new | both |
 | N3 | While adjacencies flap, a node originates at most one LSA per hold-down (1 s) | bound | ADR 0007 | both |
 | N4 | A node killed and started again rejoins, with its wall clock set back or not | recovers | ADR 0004, ADR 0006 | both |
-| N5 | Whatever a node drops, it counts: publishes at a full writer queue, coordination messages that fail a check | always | ADR 0005, ADR 0011 | both |
+| N5 | Whatever a node drops, it counts: what the schedule of a link replaces or drops, what it had not handed to a link when the link ended, coordination messages that fail a check | always | ADR 0005, ADR 0011, ADR 0026 | both |
 | N6 | The memory a node uses has a limit under every condition | bound | new | netns |
 | N7 | With more nodes in range than `max_neighbors`, the links can leave a node cut off although radio reaches it | not promised | ADR 0007, Consequences | none |
 | N8 | A request or a notification to a node outside the trust list fails at once: not found | always | new | both |
 | N9 | A request to a trusted node with no route at the time of the call waits for one until its deadline, and is carried if a route appears | recovers | new | both |
-| N10 | Every request gives its caller exactly one result by its deadline: the response, or timed out | bound | new | both |
+| N10 | Every request its caller did not give up gives its caller exactly one result by its deadline: the response, or timed out | bound | new; giving up is ADR 0026 | both |
 | N11 | A request whose route changes on the way is answered if another route exists before its deadline. The messaging layer does the retrying | recovers | new | both |
 | N12 | That a request reaches the application of its destination once. Every copy that arrives is handed over and answered, in whatever order they arrive; being idempotent is the layer above's | not promised | new; limits ADR 0005 ("Copies per receiving node: at most one") | none |
 | N13 | The order of messages that share no channel, and that a notification arrives: it is sent once | not promised | ADR 0005 | none |
@@ -133,6 +138,7 @@ Knows which nodes it can reach and carries requests and notifications to them.
 | N16 | On a channel, a notification or a response is never handed to the application after a newer one from the same node. The older one is dropped and counted | always | new | both |
 | N17 | A notification on a channel the application has not opened is dropped and counted | always | new | in-process |
 | N18 | A message of a new run of a node is never taken for one of an earlier run, and when one arrives the application is told that the peer of its channel restarted | always | new | in-process |
+| N19 | A request is handed over with no more time left than its deadline leaves, less the time it waited at the nodes on its way. Time inside a link is not subtracted, and L17 bounds it | always | ADR 0026 | none: the tests of messaging-proto |
 
 Timed out does not mean that the request did not arrive: the response may be what
 was lost. A request that cannot be kept until its deadline times out early; it is
@@ -150,6 +156,7 @@ Hands a publish to the nodes that subscribe to its topic, and to no other.
 | D4 | A new subscription takes effect up to one hold-down (1 s) after the call plus the time its LSA takes to reach the relays | recovers | ADR 0013, Consequences | in-process |
 | D5 | That a publish arrives. A node with no path at publish time never gets it, and one dropped at a full queue is gone for every subscriber behind it | not promised | ADR 0005, ADR 0013 | none |
 | D6 | The order in which publishes arrive. When the path changes, an older publish can arrive after a newer one | not promised | ADR 0005 | none |
+| D7 | Which topics arrive in time when a link cannot send one publish of each within the time their subscribers keep them | not promised | ADR 0026 | none |
 
 A publish is best effort and stays so. Nothing here changes ADR 0005 or ADR 0013.
 

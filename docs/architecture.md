@@ -88,10 +88,10 @@ Embedders program against model's port `Messaging`, which messaging-node re-expo
 with the values it names (`Event`, `Topic`, `Pattern`, `Status`): `subscribe` and
 `unsubscribe` to exact or prefix patterns, and `publish` on a topic to the nodes that
 subscribe to it, along a delivery tree every node computes from its LSDB
-(docs/adr/0013). A node also sends requests, which it retries until they are answered
-or reach their deadline, notifications and responses, and orders what arrives on the
-channels it opened (`request`, `notify`, `respond`, `open_channel`, `close_channel`,
-docs/adr/0021). They embed messaging-node in their own process. Whoever uses a node
+(docs/adr/0013). A node also sends requests, which it retries until they are answered,
+reach their deadline or are given up (`abandon`, docs/adr/0026), notifications and
+responses, and orders what arrives on the channels it opened (`request`, `notify`,
+`respond`, `open_channel`, `close_channel`, docs/adr/0021). They embed messaging-node in their own process. Whoever uses a node
 owns it, a `Box<dyn Messaging>`: the requests return at once, and the node runs while
 its owner awaits `next`, which returns the next `Event` (docs/adr/0021). There is no
 handle to clone and no queue between the node and its owner; an embedder that sends

@@ -59,6 +59,7 @@ fn fast(config: &mut LinkConfig<usize>) {
         hop_decrement_ms: 100,
         lsa_holddown_ms: 200,
         default_ttl: 16,
+        ..Config::default()
     };
     config.runtime = RuntimeConfig {
         redial_after_ms: 200,

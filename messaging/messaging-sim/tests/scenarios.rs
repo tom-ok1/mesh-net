@@ -16,6 +16,8 @@ const FAST: Config = Config {
     hop_decrement_ms: 100,
     lsa_holddown_ms: 200,
     default_ttl: 32,
+    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
+    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
 };
 const SETTLE_MS: u64 = 3_000;
 const OUTLIVE_LSAS_MS: u64 = 8_000;

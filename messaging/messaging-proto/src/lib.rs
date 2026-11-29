@@ -19,11 +19,14 @@
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
 //! `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
-//! then drains [`Node::poll_output`] and arms a timer for [`Node::poll_timeout`].
+//! then drains [`Node::poll_output`], takes from [`Node::poll_transmit`] the next
+//! frame of each link that can send one, and arms a timer for [`Node::poll_timeout`].
+//! A node keeps, for each link, what it means to send by identity and makes the
+//! frame when the link takes it (docs/adr/0026).
 //!
 //! ```
 //! use messaging_identity::{NodeKey, TrustedKeys};
-//! use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+//! use messaging_proto::{Config, LinkId, Node, Run, Time};
 //!
 //! let key = NodeKey::from_seed([1; 32]);
 //! let peer = NodeKey::from_seed([2; 32]).node_id();
@@ -32,9 +35,10 @@
 //! let run = Run::from_raw(0x5eed);
 //! let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;
 //!
-//! node.link_up(Time::ZERO, LinkId::from_raw(7), peer);
-//! let first = node.poll_output();
-//! assert!(matches!(first, Some(Output::Transmit { link, .. }) if link == LinkId::from_raw(7)));
+//! let link = LinkId::from_raw(7);
+//! node.link_up(Time::ZERO, link, peer);
+//! assert!(node.poll_transmit(Time::ZERO, link).is_some());
+//! assert!(node.poll_transmit(Time::ZERO, LinkId::from_raw(8)).is_none());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -48,7 +52,7 @@ mod time;
 mod tree;
 mod window;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
