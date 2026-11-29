@@ -6,12 +6,14 @@ See docs/adr/0002 and 0003; what comes next is in docs/roadmap.md.
 
 ## Use it
 
-The repository ships libraries and no binary (ADR 0018). An application depends on
-coordination-node and starts a node with one call, from a key, a listen address and
-the nodes it trusts (ADR 0015); the example at the top of
-`coordination/coordination-node/src/lib.rs` is compiled with the tests. Nodes that
-trust each other find each other on the segment by IPv6 link-local multicast and
-relay for the ones out of reach (ADR 0007).
+A Rust application depends on coordination-node and starts a node with one call,
+from a key, a listen address and the nodes it trusts (ADR 0015); the example at the
+top of `coordination/coordination-node/src/lib.rs` is compiled with the tests. Nodes
+that trust each other find each other on the segment by IPv6 link-local multicast
+and relay for the ones out of reach (ADR 0007).
+
+An application in any other language runs the daemon meshd, the one binary the
+repository ships (ADR 0027), below.
 
 Whole meshes run in one process in the tests:
 
@@ -20,6 +22,44 @@ Whole meshes run in one process in the tests:
 - `messaging/messaging-node/tests/custom_link.rs`: the messaging layer over an
   embedder's own link, with nodes moving in and out of range.
 - `messaging/messaging-node/tests/embed.rs`: the messaging layer over QUIC.
+- `api/meshd/tests/two_nodes.rs`: two nodes, each behind meshd on its own socket,
+  driven through the generated gRPC client.
+
+## Use it from any language
+
+meshd is one node of a mesh, served over gRPC on a Unix domain socket; whoever may
+open the socket may use the node. The contract is
+`api/api-grpc/proto/mesh/v1/mesh.proto`: generate a client from it with your
+language's gRPC tools and connect to `unix:<socket path>`. Types are the protobuf full
+names of your own messages (`acme.Drone`), and bodies are those messages, encoded by
+the client.
+
+    cargo build -p meshd --release
+    head -c 32 /dev/urandom | xxd -p -c 64 > a.seed     # the node's key seed, 64 hex digits
+    target/release/meshd node-id --seed-file a.seed     # its id, for the other nodes' --trust
+    target/release/meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
+        --trust <id of b> [--dial <address of b>] [--no-discover]
+
+`meshd run` refuses a socket path that exists, removes the socket when it is
+interrupted or terminated, and prints nothing but the error it exits with.
+`api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
+only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
+it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
+there.
+
+`api/meshd/examples/python/drone.py` is the same client in Python, with its types in
+`acme.proto` next to it; it talks to the Rust one through the mesh either way round:
+
+    pip install grpcio grpcio-tools
+    python -m grpc_tools.protoc -I api/api-grpc/proto -I api/meshd/examples/python \
+        --python_out=<stubs> --grpc_python_out=<stubs> mesh/v1/mesh.proto acme.proto
+    PYTHONPATH=<stubs> python api/meshd/examples/python/drone.py serve <socket a> drone/7
+    PYTHONPATH=<stubs> python api/meshd/examples/python/drone.py run <socket b> drone/7 3 -4
+
+A client built on gRPC's C core, such as Python's grpcio, sends a socket path that
+holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refuses
+(`INTERNAL`, `RST_STREAM` with error code 1); set the channel option
+`grpc.default_authority` to any plain name, such as `localhost`, as drone.py does.
 
 ## Setup
 

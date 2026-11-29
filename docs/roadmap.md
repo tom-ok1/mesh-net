@@ -105,12 +105,20 @@ only orders them. An item moves into an ADR when work on it starts.
   profile; every row is met except T2, T6 and L4 at 9 600 bit/s, which wait for a
   decision each. The bounds measured for L2, N2, E5 and V1 are proposed there for
   ADR 0019. The skill verify-mesh tells an agent how to run and read both.
+- ADR 0027 (proposed, implemented): bodies are protobuf, and a fourth layer, `api/`,
+  above coordination. api-grpc holds mesh.proto and the stubs protox and tonic
+  generate from it; meshd serves one node over gRPC on a Unix domain socket, so an
+  application in any language publishes, subscribes, runs and serves tasks. The
+  repository ships one binary again, `meshd`. coordination-node gains a raw server
+  and a raw task client and re-exports `node_id`. drone-mesh moves its bodies from
+  CBOR to protobuf next.
 
 ## Future (not scheduled, each needs its own ADR)
 
-- **The coordination HTTP interface.** drone-mesh serves entities and tasks to local
-  applications over HTTP and SSE (its docs/meshd-api.md), as an adapter over the
-  coordination layer (ADR 0011). Bring it here when a second application needs it.
+- **An HTTP gateway in front of meshd.** meshd serves entities and tasks over gRPC
+  on a Unix domain socket (ADR 0027); drone-mesh's own daemon serves them over HTTP
+  and SSE (its docs/meshd-api.md). Put a gateway in front of the gRPC service when a
+  browser needs one.
 - **End-to-end authenticity of Data.** Today a relay can forge `src` (ADR 0003,
   Consequences). Sign Data at the origin so the destination can verify it. Floods
   are already signed (ADR 0005). ADR 0011 relies on this for the author of a task
