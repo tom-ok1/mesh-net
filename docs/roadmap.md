@@ -96,6 +96,15 @@ only orders them. An item moves into an ADR when work on it starts.
   depend on model; the contract crates of R-017 are messaging-node and messaging-sim.
   drone-mesh renames `messaging_types` to `model` and `MessagingNode` to
   `Box<dyn Messaging>` next, where it names them.
+- ADR 0023 (proposed, implemented in part): the two runs of ADR 0019. One set of
+  scenarios and checkers reads what an application saw; `cargo xtask ddil` plays
+  them in one process over the in-memory radio, which gains a delay, a rate, a
+  stall and a seed, and `cargo xtask ddil-netns` plays them as processes in Linux
+  network namespaces shaped by `tc netem`, in CI on pull requests.
+  `harness/ddil-expectations.txt` holds the verdict expected of each row on each
+  profile; every row is met except T2, T6 and L4 at 9 600 bit/s, which wait for a
+  decision each. The bounds measured for L2, N2, E5 and V1 are proposed there for
+  ADR 0019. The skill verify-mesh tells an agent how to run and read both.
 
 ## Future (not scheduled, each needs its own ADR)
 
