@@ -141,6 +141,21 @@ pub(crate) fn cargo(root: &Path, args: &[&str]) -> Outcome {
     )
 }
 
+/// Runs cargo with `args` and the environment variables `env` added.
+pub(crate) fn cargo_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Outcome {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut label: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    label.push(format!("cargo {}", args.join(" ")));
+    let label = label.join(" ");
+    exec(
+        Command::new(cargo)
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(root),
+        &label,
+    )
+}
+
 pub(crate) fn exec(cmd: &mut Command, label: &str) -> Outcome {
     let status = cmd
         .stdin(Stdio::null())

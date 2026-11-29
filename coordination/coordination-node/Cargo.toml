@@ -17,7 +17,11 @@ serde.workspace = true
 
 [dev-dependencies]
 messaging-link-memory.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util", "io-std", "io-util", "process", "signal"] }
+
+[[example]]
+name = "ddil_netns"
+test = true
 
 [lints]
 workspace = true

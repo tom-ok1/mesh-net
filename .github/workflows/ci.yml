@@ -32,3 +32,34 @@ jobs:
         run: npm install -g @ast-grep/cli
       - name: cargo xtask ci
         run: cargo xtask ci
+
+  ddil-netns:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: iproute2 and netem
+        run: |
+          command -v ip && command -v tc || { sudo apt-get update && sudo apt-get install -y iproute2; }
+          if ! sudo modprobe sch_netem; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          uname -r
+          lsmod | grep -E '^sch_netem|^veth' || true
+      - name: cargo xtask ddil-netns
+        run: cargo xtask ddil-netns
+      - name: Give the report back to the runner's user
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target/verify || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ddil-netns
+          path: target/verify/ddil-netns
+          if-no-files-found: warn

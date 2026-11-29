@@ -4,6 +4,7 @@
 //! (docs/adr/0020).
 
 mod arch;
+mod ddil;
 mod hooks;
 mod ratchet;
 mod run;
@@ -19,6 +20,12 @@ Gates:
   lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
   check            fast gate: lint + tests, doctests (git pre-commit hook, unless only Markdown is staged)
   ci               check + lint-selftest + ast-grep rule tests + cargo-deny
+
+DDIL runs (docs/adr/0023):
+  ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
+                   prints the table, fails where it differs from harness/ddil-expectations.txt
+  ddil-netns       builds the examples ddil_node and ddil_netns and runs the netns harness
+                   (Linux, sudo -E when not root)
 
 Individual steps:
   fmt              format the workspace
@@ -51,6 +58,8 @@ fn main() -> ExitCode {
         ["hook", "stop"] => hooks::stop(&root),
         ["pre-commit"] => hooks::pre_commit(&root),
         ["install-git-hooks"] => run::install_git_hooks(&root),
+        ["ddil", rest @ ..] => ddil::run(&root, rest),
+        ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(64);

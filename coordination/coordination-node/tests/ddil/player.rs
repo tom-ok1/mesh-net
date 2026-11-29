@@ -1,0 +1,333 @@
+//! What plays a scenario and records its transcript (docs/adr/0023, One scenario, two
+//! runs). [`InProcess`] is the in-process run: every node is a
+//! `coordination_node::start_on` over messaging-link-memory's `Air`, in this test's
+//! own task, under tokio's paused clock, driven only through its
+//! `CoordinationHandle`. The profile's shapes become the `Air`'s, per direction of
+//! every link, drawn from the scenario's seed; its stalls are `Air::stall` calls at
+//! their times, and its contact the scenario's range steps. Steps due after the
+//! last sample are not played: nothing would see them, and a mark after it would
+//! count as a fault no sample follows.
+
+use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::time::Duration;
+
+use coordination_node::{NodeId, StartedOn};
+use futures_util::StreamExt;
+use futures_util::future::LocalBoxFuture;
+use futures_util::stream::FuturesUnordered;
+use messaging_link_memory::{Air, Shape as RadioShape};
+use messaging_node::{LinkConfig, node_id, start_with_static};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use super::app::{App, Ended, Recorder};
+use super::profiles::{StallStep, stalls};
+use super::scenario::{Action, Draw, Profile, SAMPLE_AT, Scenario, Shape, Step};
+use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
+
+/// Plays a scenario on a profile.
+pub(crate) trait Player {
+    /// Plays `scenario` on `profile` and returns what every node's application saw.
+    async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError>;
+}
+
+/// Why a scenario could not be played to its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlayError {
+    /// The player cannot give this profile's links.
+    Unsupported(String),
+    /// A node did not start.
+    Start { node: usize, why: String },
+    /// Nodes still ran this long after the scenario's end.
+    Hung { at: Millis },
+}
+
+impl fmt::Display for PlayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlayError::Unsupported(why) => write!(f, "cannot play the profile: {why}"),
+            PlayError::Start { node, why } => write!(f, "n{node} did not start: {why}"),
+            PlayError::Hung { at } => write!(f, "nodes still ran at {at} ms"),
+        }
+    }
+}
+
+impl std::error::Error for PlayError {}
+
+/// How long after its end a run may take to finish before it counts as hung.
+const FINISH: Millis = 60_000;
+
+/// The in-process run. Its clock is a timer that ticks every `resolution`: a record's
+/// time is that of the last tick before it, as this test reads no clock itself (R-001).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InProcess {
+    pub(crate) resolution: Millis,
+}
+
+impl Default for InProcess {
+    fn default() -> Self {
+        Self { resolution: 1 }
+    }
+}
+
+struct Shared {
+    now: Cell<Millis>,
+    start: Instant,
+    records: RefCell<Vec<Record>>,
+}
+
+#[derive(Clone)]
+struct Recording(Rc<Shared>);
+
+impl Recorder for Recording {
+    fn now(&self) -> Millis {
+        self.0.now.get()
+    }
+
+    fn instant(&self, at: Millis) -> Instant {
+        self.0.start + Duration::from_millis(at)
+    }
+
+    fn record(&self, node: usize, what: What) {
+        let at = self.now();
+        self.0.records.borrow_mut().push(Record { at, node, what });
+    }
+}
+
+/// The key seed of node `node` of a scenario of seed `seed`: the same in every run.
+pub(crate) fn key_seed(seed: u64, node: usize) -> [u8; 32] {
+    let mut draw = Draw::new(
+        seed ^ u64::try_from(node)
+            .unwrap_or(0)
+            .wrapping_mul(0xa076_1d64_78bd_642f),
+    );
+    let mut key = [0; 32];
+    for chunk in key.chunks_mut(8) {
+        chunk.copy_from_slice(&draw.next().to_be_bytes());
+    }
+    key
+}
+
+enum NodeEnd {
+    App(Ended),
+    Runner(String),
+}
+
+type Running = LocalBoxFuture<'static, (usize, u32, NodeEnd)>;
+
+struct Stage<'a> {
+    scenario: &'a Scenario,
+    air: Air,
+    seeds: Vec<[u8; 32]>,
+    ids: Vec<NodeId>,
+    recording: Recording,
+    senders: Vec<Option<mpsc::UnboundedSender<Command>>>,
+    runs: Vec<u32>,
+    nodes: FuturesUnordered<Running>,
+}
+
+impl Stage<'_> {
+    fn mark(&self, node: usize, mark: Mark) {
+        self.recording.record(node, What::Mark(mark));
+    }
+
+    fn apply(&mut self, step: Step) -> Result<(), PlayError> {
+        match step.action {
+            Action::Range { a, b, in_range } => {
+                self.air.set_range(a, b, in_range);
+                let peer = b;
+                self.mark(
+                    a,
+                    if in_range {
+                        Mark::InRange { peer }
+                    } else {
+                        Mark::OutOfRange { peer }
+                    },
+                );
+            }
+            Action::Stop(node) => {
+                if let Some(sender) = self.senders.get_mut(node).and_then(Option::take) {
+                    drop(sender.send(Command::Stop));
+                    self.mark(node, Mark::Stop);
+                }
+            }
+            Action::Start(node) => self.start(node)?,
+            Action::Command { node, command } => {
+                if let Some(Some(sender)) = self.senders.get(node) {
+                    drop(sender.send(command));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stall(&self, stall: StallStep) {
+        self.air
+            .stall(stall.from, stall.to, Duration::from_millis(stall.length));
+        self.mark(
+            stall.from,
+            Mark::Stall {
+                peer: stall.to,
+                length: stall.length,
+            },
+        );
+    }
+
+    fn start(&mut self, node: usize) -> Result<(), PlayError> {
+        let failed = |why: String| PlayError::Start { node, why };
+        let seed = *self
+            .seeds
+            .get(node)
+            .ok_or_else(|| failed("no such node".into()))?;
+        let trust = self
+            .ids
+            .iter()
+            .enumerate()
+            .filter(|&(n, _)| n != node)
+            .map(|(_, &id)| id)
+            .collect();
+        let mut config = LinkConfig::new(seed, trust);
+        config.dial = self
+            .scenario
+            .links
+            .iter()
+            .filter(|&&(a, _)| a == node)
+            .map(|&(_, b)| b)
+            .collect();
+        let (transport, _) = self.air.radio(node);
+        let messaging = start_with_static(config, transport).map_err(|e| failed(e.to_string()))?;
+        let StartedOn { handle, runner, .. } =
+            coordination_node::start_on(messaging.node).map_err(|e| failed(e.to_string()))?;
+        let run = self.runs.get(node).copied().unwrap_or(0);
+        if let Some(runs) = self.runs.get_mut(node) {
+            *runs += 1;
+        }
+        self.mark(
+            node,
+            Mark::Start {
+                run,
+                id: hex(handle.node_id().as_bytes()),
+            },
+        );
+        let (sender, commands) = mpsc::unbounded_channel();
+        if let Some(slot) = self.senders.get_mut(node) {
+            *slot = Some(sender);
+        }
+        let app = App::new(node, handle, self.ids.clone(), self.recording.clone());
+        self.nodes.push(Box::pin(async move {
+            let end = tokio::select! {
+                biased;
+                stopped = runner.run() => NodeEnd::Runner(format!("{stopped:?}")),
+                ended = app.run(commands) => NodeEnd::App(ended),
+            };
+            (node, run, end)
+        }));
+        Ok(())
+    }
+
+    fn ended(&mut self, node: usize, run: u32, end: NodeEnd) {
+        let current = self.runs.get(node).copied().unwrap_or(0) == run + 1;
+        let why = match end {
+            NodeEnd::App(Ended::Final | Ended::Stopped) => None,
+            NodeEnd::App(Ended::Closed) => Some("the node closed under its application".to_owned()),
+            NodeEnd::Runner(why) => Some(format!("the runner stopped: {why}")),
+        };
+        if let Some(why) = why {
+            self.recording
+                .record(node, What::Note(format!("run {run}: {why}")));
+        }
+        if current && let Some(slot) = self.senders.get_mut(node) {
+            *slot = None;
+        }
+    }
+}
+
+impl Player for InProcess {
+    async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError> {
+        let forward = radio_shape(&profile.forward)
+            .map_err(|why| PlayError::Unsupported(format!("`{}` forward: {why}", profile.name)))?;
+        let back = radio_shape(&profile.back)
+            .map_err(|why| PlayError::Unsupported(format!("`{}` back: {why}", profile.name)))?;
+        let mut tick = tokio::time::interval(Duration::from_millis(self.resolution.max(1)));
+        let start = tick.tick().await;
+        let recording = Recording(Rc::new(Shared {
+            now: Cell::new(0),
+            start,
+            records: RefCell::new(Vec::new()),
+        }));
+        let seeds: Vec<[u8; 32]> = (0..scenario.nodes)
+            .map(|n| key_seed(scenario.seed, n))
+            .collect();
+        let mut stage = Stage {
+            scenario,
+            air: Air::with_seed(scenario.seed),
+            ids: seeds.iter().map(|&s| node_id(s)).collect(),
+            seeds,
+            recording: recording.clone(),
+            senders: vec![None; scenario.nodes],
+            runs: vec![0; scenario.nodes],
+            nodes: FuturesUnordered::new(),
+        };
+        for &(a, b) in &scenario.links {
+            stage.air.set_shape(a, b, forward);
+            stage.air.set_shape(b, a, back);
+        }
+        let end = scenario.duration + SAMPLE_AT;
+        let mut steps = scenario
+            .timeline(profile)
+            .into_iter()
+            .filter(|s| s.at <= end)
+            .peekable();
+        let mut stall_steps = stalls(scenario, profile).into_iter().peekable();
+        while let Some(step) = steps.next_if(|s| s.at == 0) {
+            stage.apply(step)?;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                now = tick.tick() => {
+                    let now = Millis::try_from((now - start).as_millis()).unwrap_or(Millis::MAX);
+                    recording.0.now.set(now);
+                    while let Some(stall) = stall_steps.next_if(|s| s.at <= now) {
+                        stage.stall(stall);
+                    }
+                    while let Some(step) = steps.next_if(|s| s.at <= now) {
+                        stage.apply(step)?;
+                    }
+                    if now > scenario.duration + FINISH {
+                        return Err(PlayError::Hung { at: now });
+                    }
+                }
+                Some((node, run, end)) = stage.nodes.next(), if !stage.nodes.is_empty() => {
+                    stage.ended(node, run, end);
+                }
+            }
+            if steps.peek().is_none() && stall_steps.peek().is_none() && stage.nodes.is_empty() {
+                break;
+            }
+        }
+        drop(stage);
+        let mut records = recording.0.records.take();
+        records.sort_by_key(|r| r.at);
+        Ok(Transcript { records })
+    }
+}
+
+/// The radio's shape for one direction of a profile's link, or why the radio cannot
+/// give it.
+fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
+    let rate_bps = match shape.rate_bps {
+        None => None,
+        Some(rate) => Some(NonZeroU64::new(rate).ok_or("a rate of 0 bit/s carries nothing")?),
+    };
+    Ok(RadioShape {
+        delay: Duration::from_millis(shape.delay),
+        jitter: Duration::from_millis(shape.jitter),
+        rate_bps,
+        waiting_bytes: shape.queue_bytes,
+        beacon_loss_per_mille: shape.beacon_loss_permille,
+    })
+}
