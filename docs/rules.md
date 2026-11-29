@@ -8,8 +8,8 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 
 | ID | Rule | Enforced by | Proven by |
 |----|------|-------------|-----------|
-| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()`. The real clocks are `messaging-runtime/src/sys.rs` and `coordination-node/src/sys.rs`, one per layer (docs/adr/0011) | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
-| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them (only in `messaging-runtime/src/sys.rs` and `coordination-node/src/sys.rs`) | clippy `disallowed_methods` | canary `no_sleep.rs` |
+| <a id="r-001"></a>R-001 | Time comes from an injected clock, never `Instant::now`/`SystemTime::now`/`elapsed()`. The real clocks are `messaging-runtime/src/sys.rs` and `coordination-node/src/sys.rs`, one per layer (docs/adr/0011), and `messaging-link-memory/src/sys.rs`, the in-memory radio's, which delays what it carries (docs/adr/0023) | clippy `disallowed_methods` (clippy.toml) | canary `no_wall_clock.rs` |
+| <a id="r-002"></a>R-002 | No sleeping; state machines request timers, the runtime drives them (only in `messaging-runtime/src/sys.rs` and `coordination-node/src/sys.rs`, and in `messaging-link-memory/src/sys.rs`, where a shaped channel waits for a message to arrive: docs/adr/0023) | clippy `disallowed_methods` | canary `no_sleep.rs` |
 | <a id="r-003"></a>R-003 | Tasks and threads are spawned only through the runtime supervisor (`Supervisor::spawn` in `messaging-runtime/src/sys.rs`) | clippy `disallowed_methods` | canary `no_raw_spawn.rs` |
 | <a id="r-004"></a>R-004 | Randomness comes from an injected, seedable RNG | clippy `disallowed_methods` | canary `no_os_rng.rs` |
 | <a id="r-005"></a>R-005 | Deterministic iteration order: no `HashMap`/`HashSet` with RandomState | clippy `disallowed_types` | canary `no_hash_collections.rs` |
