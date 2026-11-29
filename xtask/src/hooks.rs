@@ -1,5 +1,6 @@
-//! Hook handlers: the Claude Code hooks (post-edit, stop) and the git pre-commit
-//! hook. For the Claude Code hooks, exit code 2 (`Failure::Blocking`) feeds stderr
+//! Hook handlers: the Claude Code hooks (post-edit, stop). No git hook runs a
+//! gate; CI does, on every pull request and push to main (docs/adr/0028).
+//! Exit code 2 (`Failure::Blocking`) feeds stderr
 //! back to the agent so it fixes the problem before moving on.
 
 use std::io::Read as _;
@@ -84,8 +85,7 @@ pub(crate) fn post_edit(root: &Path) -> Outcome {
     )))
 }
 
-/// Whether changing `path` can change the outcome of a gate (the Stop gate, or
-/// `check` in the pre-commit hook). Fail-safe: only
+/// Whether changing `path` can change the outcome of the Stop gate. Fail-safe: only
 /// an absolute path outside `root` or a Markdown file is known not to; anything
 /// else, a relative path included, arms the gate, so a wrong answer costs an
 /// unnecessary run, never a skipped one.
@@ -94,40 +94,6 @@ fn can_affect_gate(root: &Path, path: &Path) -> bool {
         return false;
     }
     path.extension().is_none_or(|e| e != "md")
-}
-
-/// The git pre-commit hook: runs `check` unless only Markdown is staged
-/// (docs/adr/0020).
-pub(crate) fn pre_commit(root: &Path) -> Outcome {
-    let staged = Command::new("git")
-        .args(["diff", "--cached", "--name-only", "--no-renames", "-z"])
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| o.stdout);
-    if gate_can_be_skipped(root, staged.as_deref()) {
-        eprintln!("pre-commit: only Markdown is staged; skipping `cargo xtask check`");
-        return Ok(());
-    }
-    run::check(root)
-}
-
-/// Whether the pre-commit gate may be skipped, given the raw output of
-/// `git diff --cached --name-only -z` (`None` when git failed). True only when the
-/// list is non-empty, parses, and no path in it can affect a gate.
-fn gate_can_be_skipped(root: &Path, staged: Option<&[u8]>) -> bool {
-    let Some(raw) = staged.and_then(|s| std::str::from_utf8(s).ok()) else {
-        return false;
-    };
-    let raw = raw.strip_suffix('\0').unwrap_or(raw);
-    if raw.is_empty() {
-        return false;
-    }
-    raw.split('\0')
-        .all(|p| !p.is_empty() && !can_affect_gate(root, &root.join(p)))
 }
 
 const MAX_STOP_BLOCKS: u32 = 3;
@@ -186,7 +152,7 @@ pub(crate) fn stop(root: &Path) -> Outcome {
     let log = String::from_utf8_lossy(&output.stderr);
     Err(Failure::Blocking(format!(
         "{}\n\n`cargo xtask lint` must pass before you finish (attempt {} of {MAX_STOP_BLOCKS}). \
-         It runs no tests: tests and doctests run in `cargo xtask check`, at commit. \
+         It runs no tests: run `cargo xtask check` for those; CI runs `cargo xtask ci` on the pull request and on main. \
          Fix the cause; never weaken a lint, rule or test to get green. \
          If a check itself is wrong, stop and explain why to the human instead.",
         relevant_tail(&log, 120),
@@ -327,56 +293,11 @@ mod tests {
             "/repo/xtask/src/hooks.rs",
             "/repo/Cargo.toml",
             "/repo/harness/arch.toml",
-            "/repo/.githooks/pre-commit",
             "/repo/docs/notes.MD",
             "src/lib.rs",
         ] {
             assert!(can_affect_gate(root, Path::new(file)), "{file}");
         }
-    }
-
-    #[test]
-    fn pre_commit_with_nothing_staged_runs_the_gate() {
-        let root = Path::new("/repo");
-        assert!(!gate_can_be_skipped(root, Some(b"")));
-    }
-
-    #[test]
-    fn pre_commit_with_only_markdown_staged_skips_the_gate() {
-        let root = Path::new("/repo");
-        assert!(gate_can_be_skipped(
-            root,
-            Some(b"README.md\0docs/adr/0020-x.md\0")
-        ));
-    }
-
-    #[test]
-    fn pre_commit_with_markdown_and_rust_staged_runs_the_gate() {
-        let root = Path::new("/repo");
-        assert!(!gate_can_be_skipped(
-            root,
-            Some(b"README.md\0xtask/src/hooks.rs\0")
-        ));
-    }
-
-    #[test]
-    fn pre_commit_with_only_a_manifest_staged_runs_the_gate() {
-        let root = Path::new("/repo");
-        assert!(!gate_can_be_skipped(root, Some(b"Cargo.toml\0")));
-    }
-
-    #[test]
-    fn pre_commit_with_a_markdown_file_renamed_to_rust_runs_the_gate() {
-        let root = Path::new("/repo");
-        assert!(!gate_can_be_skipped(root, Some(b"docs/x.md\0src/x.rs\0")));
-    }
-
-    #[test]
-    fn pre_commit_runs_the_gate_when_git_fails_or_its_output_does_not_parse() {
-        let root = Path::new("/repo");
-        assert!(!gate_can_be_skipped(root, None));
-        assert!(!gate_can_be_skipped(root, Some(b"a.md\0\xff.md\0")));
-        assert!(!gate_can_be_skipped(root, Some(b"a.md\0\0b.md\0")));
     }
 
     #[test]

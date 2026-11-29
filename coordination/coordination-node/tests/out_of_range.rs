@@ -19,7 +19,6 @@ use messaging_node::{
     Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, RuntimeConfig, node_id,
     start_with_static,
 };
-use serde::{Deserialize, Serialize};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -28,22 +27,24 @@ const DEADLINE: Duration = Duration::from_mins(10);
 const LONG: Duration = Duration::from_mins(10);
 const GRACE: Duration = Duration::from_millis(TASK_LOST_GRACE_MS);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Pump {
+    #[prost(bool, tag = "1")]
     on: bool,
 }
 
 impl EntityType for Pump {
-    const NAME: &'static str = "test/Pump";
+    const NAME: &'static str = "test.Pump";
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Start {
-    litres: u8,
+    #[prost(uint32, tag = "1")]
+    litres: u32,
 }
 
 impl TaskType for Start {
-    const NAME: &'static str = "test/Start";
+    const NAME: &'static str = "test.Start";
     type Feedback = u32;
     type Result = ();
 }
@@ -110,7 +111,7 @@ async fn publish_pump(at: &CoordinationHandle, id: &EntityId) -> TestResult {
         lifetime: LONG,
         accepts: vec![TaskKind::of::<Start>()],
         live: true,
-        body: encode_body(&Pump { on: true })?,
+        body: encode_body(&Pump { on: true }),
     })
     .await?;
     Ok(())
@@ -261,7 +262,7 @@ async fn a_task_created_while_its_owner_is_out_of_range_is_pending_and_runs_once
             .await
             .ok_or("the owner was never offered the task")?;
         assert_eq!(first.id, task.id);
-        mc.update_task(task.id, TaskState::Running, encode_body(&1_u32)?)
+        mc.update_task(task.id, TaskState::Running, encode_body(&1_u32))
             .await?;
         task_event(
             &mut watch,
@@ -403,7 +404,7 @@ async fn a_task_whose_owner_stays_out_of_range_is_lost_after_the_grace_period_an
             .await
             .ok_or("the Create never reached the owner")?;
         assert_eq!(first.id, task.id);
-        mc.update_task(task.id, TaskState::Running, encode_body(&7_u32)?)
+        mc.update_task(task.id, TaskState::Running, encode_body(&7_u32))
             .await?;
         let again = task_event(
             &mut watch,
@@ -413,7 +414,7 @@ async fn a_task_whose_owner_stays_out_of_range_is_lost_after_the_grace_period_an
         )
         .await?
         .ok_or("the task was not reported again when it ran")?;
-        assert_eq!(again.detail, encode_body(&7_u32)?);
+        assert_eq!(again.detail, encode_body(&7_u32));
         assert_eq!(
             task_event(&mut watch, task.id, GRACE + Duration::from_secs(10), lost).await?,
             None,
@@ -536,7 +537,7 @@ async fn the_detail_of_a_running_task_never_goes_back_at_the_author() -> TestRes
             .ok_or("the owner was never offered the task")?;
         let feedbacks = 1..=40_u32;
         for n in feedbacks.clone() {
-            mc.update_task(task.id, TaskState::Running, encode_body(&n)?)
+            mc.update_task(task.id, TaskState::Running, encode_body(&n))
                 .await?;
             if n % 8 == 0 {
                 let direct = n % 16 != 0;
@@ -544,7 +545,7 @@ async fn the_detail_of_a_running_task_never_goes_back_at_the_author() -> TestRes
                 pass(Duration::from_millis(300)).await;
             }
         }
-        mc.update_task(task.id, TaskState::Done(Outcome::Ok), encode_body(&0_u32)?)
+        mc.update_task(task.id, TaskState::Done(Outcome::Ok), encode_body(&0_u32))
             .await?;
         let mut seen = Vec::new();
         loop {

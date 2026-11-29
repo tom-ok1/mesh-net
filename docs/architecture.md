@@ -59,7 +59,7 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement. Sans-IO | model |
+| coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body (docs/adr/0027). Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
 | coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node (docs/adr/0015, docs/adr/0022); its one loop owns that node and calls it (docs/adr/0017); its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`, docs/adr/0013) | model, coordination-proto, messaging-node; messaging-link-memory in tests |
 

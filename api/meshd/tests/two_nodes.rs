@@ -1,0 +1,781 @@
+//! docs/adr/0027, Enforced by: two coordination nodes in one process over
+//! messaging-link-memory, B dialing A, each behind its own meshd service on a Unix
+//! domain socket in a temporary directory, driven only through the generated tonic
+//! client. The application's types are protobuf messages of this test, `acme.*`;
+//! meshd sees their names and bytes only.
+//!
+//! The sockets are real, so these tests run in real time, with messaging timing
+//! fast enough that the two nodes link and a subscription spreads within a second.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::time::Duration;
+
+use api_grpc::mesh::v1 as pb;
+use api_grpc::mesh::v1::mesh_client::MeshClient;
+use coordination_node::EntityKind;
+use messaging_link_memory::Air;
+use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
+use pb::entity_event::Event as EntityEvent;
+use pb::serve_event::Event as ServeEvent;
+use pb::serve_request::Request as ServeRequest;
+use prost::Message as _;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Streaming};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PROBE: Duration = Duration::from_millis(100);
+const DEADLINE: Duration = Duration::from_mins(1);
+const LIFETIME_MS: u64 = 60_000;
+const DRONE: &str = "acme.Drone";
+const GOTO: &str = "acme.GoTo";
+const BEACON: &str = "acme.Beacon";
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Drone {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint32, tag = "2")]
+    battery: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct GoTo {
+    #[prost(sint32, tag = "1")]
+    x: i32,
+    #[prost(sint32, tag = "2")]
+    y: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Progress {
+    #[prost(uint32, tag = "1")]
+    percent: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Arrived {
+    #[prost(sint32, tag = "1")]
+    x: i32,
+    #[prost(sint32, tag = "2")]
+    y: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Beacon {
+    #[prost(string, tag = "1")]
+    label: String,
+}
+
+type Client = MeshClient<Channel>;
+
+/// The two nodes' sockets, for the test body to connect to.
+struct Mesh {
+    a: PathBuf,
+    b: PathBuf,
+}
+
+impl Mesh {
+    async fn a(&self) -> TestResult<Client> {
+        connect(&self.a).await
+    }
+
+    async fn b(&self) -> TestResult<Client> {
+        connect(&self.b).await
+    }
+}
+
+async fn connect(path: &Path) -> TestResult<Client> {
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))?
+        .connect()
+        .await?;
+    Ok(MeshClient::new(channel))
+}
+
+fn fast(config: &mut LinkConfig<usize>) {
+    config.protocol = Config {
+        hello_interval_ms: 200,
+        dead_interval_ms: 3_000,
+        lsa_refresh_ms: 5_000,
+        lsa_lifetime_ms: 20_000,
+        hop_decrement_ms: 100,
+        lsa_holddown_ms: 200,
+        default_ttl: 16,
+        ..Config::default()
+    };
+    config.runtime = RuntimeConfig {
+        redial_after_ms: 200,
+        redial_max_ms: 400,
+        ..RuntimeConfig::default()
+    };
+}
+
+/// Starts nodes A and B, B dialing A, serves each on its own socket in a fresh
+/// directory, and runs `body` beside them. The directory is removed afterwards.
+async fn with_two_nodes<F, Fut>(name: &str, body: F) -> TestResult
+where
+    F: FnOnce(Mesh) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let dir = std::env::temp_dir().join(format!("meshd-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let outcome = run_two_nodes(&dir, body).await;
+    std::fs::remove_dir_all(&dir)?;
+    outcome
+}
+
+async fn run_two_nodes<F, Fut>(dir: &Path, body: F) -> TestResult
+where
+    F: FnOnce(Mesh) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let (sa, sb) = ([1; 32], [2; 32]);
+    let air = Air::new();
+    let mut a_config = LinkConfig::new(sa, vec![node_id(sb)]);
+    fast(&mut a_config);
+    let mut b_config = LinkConfig::new(sb, vec![node_id(sa)]);
+    fast(&mut b_config);
+    b_config.dial = vec![1];
+    let a = coordination_node::start_on(start_with_static(a_config, air.radio(1).0)?.node)?;
+    let b = coordination_node::start_on(start_with_static(b_config, air.radio(2).0)?.node)?;
+    let a_socket = meshd::Socket::bind(dir.join("a.sock"))?;
+    let b_socket = meshd::Socket::bind(dir.join("b.sock"))?;
+    let mesh = Mesh {
+        a: a_socket.path().to_owned(),
+        b: b_socket.path().to_owned(),
+    };
+    let outcome = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            r = a.runner.run() => Err(format!("A stopped: {r:?}").into()),
+            r = b.runner.run() => Err(format!("B stopped: {r:?}").into()),
+            r = meshd::serve(a.handle, a_socket, std::future::pending()) => {
+                Err(format!("A's server stopped: {r:?}").into())
+            }
+            r = meshd::serve(b.handle, b_socket, std::future::pending()) => {
+                Err(format!("B's server stopped: {r:?}").into())
+            }
+            r = body(mesh) => r,
+        }
+    })
+    .await;
+    outcome.map_err(|_| "timed out")?
+}
+
+/// A Serve stream as its client sees it.
+struct Served {
+    requests: mpsc::Sender<pb::ServeRequest>,
+    events: Streaming<pb::ServeEvent>,
+    next_id: u64,
+}
+
+fn open(entity_id: &str, entity_type: &str, task_types: &[&str]) -> pb::ServeRequest {
+    pb::ServeRequest {
+        request: Some(ServeRequest::Open(pb::Open {
+            entity_id: entity_id.into(),
+            entity_type: entity_type.into(),
+            task_types: task_types.iter().map(|t| (*t).to_owned()).collect(),
+        })),
+    }
+}
+
+impl Served {
+    /// Opens a Serve stream whose first message is `first`.
+    async fn start(client: &mut Client, first: pb::ServeRequest) -> Result<Self, tonic::Status> {
+        let (requests, outbound) = mpsc::channel(64);
+        requests
+            .send(first)
+            .await
+            .map_err(|_| tonic::Status::internal("the request queue closed"))?;
+        let events = client
+            .serve(ReceiverStream::new(outbound))
+            .await?
+            .into_inner();
+        Ok(Self {
+            requests,
+            events,
+            next_id: 1,
+        })
+    }
+
+    async fn open(client: &mut Client) -> TestResult<Self> {
+        let mut served = Self::start(client, open("drone/a", DRONE, &[GOTO])).await?;
+        match served.next().await? {
+            ServeEvent::Opened(opened) => {
+                assert_eq!(opened.entity_id, "drone/a");
+                assert_eq!(opened.kind, EntityKind::named(DRONE).as_raw());
+                let accepts: Vec<&str> = opened
+                    .accepts
+                    .iter()
+                    .map(|t| t.type_name.as_str())
+                    .collect();
+                assert_eq!(accepts, [GOTO]);
+            }
+            other => return Err(format!("the stream began with {other:?}").into()),
+        }
+        Ok(served)
+    }
+
+    async fn send(&mut self, request: ServeRequest) -> TestResult<u64> {
+        self.requests
+            .send(pb::ServeRequest {
+                request: Some(request),
+            })
+            .await?;
+        self.next_id = self.next_id.saturating_add(1);
+        Ok(self.next_id)
+    }
+
+    async fn publish(&mut self, drone: &Drone) -> TestResult<u64> {
+        let request_id = self.next_id.saturating_add(1);
+        self.send(ServeRequest::Publish(pb::Publish {
+            request_id,
+            lifetime_ms: LIFETIME_MS,
+            body: drone.encode_to_vec(),
+        }))
+        .await
+    }
+
+    async fn update(
+        &mut self,
+        task_id: &[u8],
+        state: pb::TaskState,
+        outcome: pb::Outcome,
+        detail: Vec<u8>,
+    ) -> TestResult<u64> {
+        let request_id = self.next_id.saturating_add(1);
+        self.send(ServeRequest::Update(pb::Update {
+            request_id,
+            task_id: task_id.to_vec(),
+            state: state.into(),
+            outcome: outcome.into(),
+            cause: pb::Cause::Unspecified.into(),
+            detail,
+        }))
+        .await
+    }
+
+    async fn next(&mut self) -> TestResult<ServeEvent> {
+        self.events
+            .message()
+            .await?
+            .and_then(|e| e.event)
+            .ok_or_else(|| "the Serve stream ended".into())
+    }
+
+    /// The next event that is not the answer to a publish.
+    async fn next_but_published(&mut self) -> TestResult<ServeEvent> {
+        loop {
+            match self.next().await? {
+                ServeEvent::Published(_) => {}
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// The answer to the update `request_id`.
+    async fn updated(&mut self, request_id: u64) -> TestResult<pb::Task> {
+        match self.next_but_published().await? {
+            ServeEvent::Updated(pb::Updated {
+                request_id: answered,
+                task: Some(task),
+            }) if answered == request_id => Ok(task),
+            other => Err(format!("update {request_id} was answered with {other:?}").into()),
+        }
+    }
+
+    async fn offered(&mut self) -> TestResult<pb::Task> {
+        match self.next_but_published().await? {
+            ServeEvent::Offered(task) => Ok(task),
+            other => Err(format!("expected an offer, got {other:?}").into()),
+        }
+    }
+}
+
+fn drone() -> Drone {
+    Drone {
+        name: "a".into(),
+        battery: 87,
+    }
+}
+
+fn goto_request(task_type: &str, wait_ms: u64) -> pb::RunTaskRequest {
+    pb::RunTaskRequest {
+        assignee: "drone/a".into(),
+        task_type: task_type.into(),
+        entity_type: DRONE.into(),
+        lifetime_ms: LIFETIME_MS,
+        spec: GoTo { x: 3, y: -4 }.encode_to_vec(),
+        wait_ms,
+    }
+}
+
+/// Starts `RunTask` on `client` while A's server publishes the drone again every
+/// probe, until the task is created and its stream begins.
+async fn run_task_while_publishing(
+    client: &mut Client,
+    a: &mut Served,
+    request: pb::RunTaskRequest,
+) -> TestResult<Streaming<pb::Task>> {
+    let mut run = pin!(client.run_task(request));
+    loop {
+        a.publish(&drone()).await?;
+        if let Ok(response) = tokio::time::timeout(PROBE, &mut run).await {
+            return Ok(response?.into_inner());
+        }
+    }
+}
+
+async fn next_task(stream: &mut Streaming<pb::Task>) -> TestResult<pb::Task> {
+    stream
+        .message()
+        .await?
+        .ok_or_else(|| "the RunTask stream ended".into())
+}
+
+/// Reads the `RunTask` stream to its end and returns the last task, which is DONE.
+async fn last_task(stream: &mut Streaming<pb::Task>) -> TestResult<pb::Task> {
+    let mut last = None;
+    while let Some(task) = stream.message().await? {
+        last = Some(task);
+    }
+    let last = last.ok_or("the RunTask stream ended empty")?;
+    assert_eq!(last.state(), pb::TaskState::Done, "{last:?}");
+    Ok(last)
+}
+
+#[tokio::test]
+async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_their_kind()
+-> TestResult {
+    with_two_nodes("subscribe", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut events = b
+            .subscribe(pb::SubscribeRequest {
+                pattern: "**".into(),
+                known_types: vec![DRONE.into(), GOTO.into()],
+            })
+            .await?
+            .into_inner();
+        let beacon = Beacon {
+            label: "north".into(),
+        };
+        let (mut drone_seen, mut beacon_seen, mut synced) = (None, None, false);
+        while drone_seen.is_none() || beacon_seen.is_none() {
+            served.publish(&drone()).await?;
+            a.publish_entity(pb::PublishEntityRequest {
+                id: "beacon/1".into(),
+                r#type: BEACON.into(),
+                lifetime_ms: LIFETIME_MS,
+                body: beacon.encode_to_vec(),
+                ..pb::PublishEntityRequest::default()
+            })
+            .await?;
+            let Ok(event) = tokio::time::timeout(PROBE, events.message()).await else {
+                continue;
+            };
+            match event?
+                .and_then(|e| e.event)
+                .ok_or("the subscription ended")?
+            {
+                EntityEvent::Synced(_) => synced = true,
+                EntityEvent::Changed(record) if record.id == "drone/a" => drone_seen = Some(record),
+                EntityEvent::Changed(record) if record.id == "beacon/1" => {
+                    beacon_seen = Some(record);
+                }
+                other => return Err(format!("unexpected {other:?}").into()),
+            }
+        }
+        assert!(synced, "no synced before the changes");
+        let (drone_seen, beacon_seen) = (
+            drone_seen.ok_or("no drone")?,
+            beacon_seen.ok_or("no beacon")?,
+        );
+
+        assert_eq!(drone_seen.type_name, DRONE);
+        assert_eq!(drone_seen.kind, EntityKind::named(DRONE).as_raw());
+        assert_eq!(Drone::decode(drone_seen.body.as_slice())?, drone());
+        assert_eq!(drone_seen.owner.len(), 32);
+        assert!(drone_seen.live);
+        let accepts: Vec<(&str, u64)> = drone_seen
+            .accepts
+            .iter()
+            .map(|t| (t.type_name.as_str(), t.kind))
+            .collect();
+        assert_eq!(
+            accepts,
+            [(GOTO, EntityKind::named(GOTO).as_raw())],
+            "the accept list is the server's task types"
+        );
+
+        assert_eq!(
+            beacon_seen.type_name, "",
+            "a type B did not declare has no name"
+        );
+        assert_eq!(beacon_seen.kind, EntityKind::named(BEACON).as_raw());
+        assert!(beacon_seen.accepts.is_empty());
+        assert_eq!(Beacon::decode(beacon_seen.body.as_slice())?, beacon);
+
+        let listed = b
+            .list_entities(pb::ListEntitiesRequest {
+                pattern: "drone/**".into(),
+                known_types: vec![DRONE.into()],
+            })
+            .await?
+            .into_inner()
+            .records;
+        let ids: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|r| (r.id.as_str(), r.type_name.as_str()))
+            .collect();
+        assert_eq!(ids, [("drone/a", DRONE)]);
+        let node = b.get_node(pb::GetNodeRequest {}).await?.into_inner();
+        assert_eq!(node.id, node_id([2; 32]).as_bytes());
+        assert!(node.reachable.contains(&drone_seen.owner), "{node:?}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn run_task_started_before_the_assignee_is_published_waits_then_streams_to_done() -> TestResult
+{
+    with_two_nodes("run", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut run = pin!(b.run_task(goto_request(GOTO, 0)));
+        let early = tokio::time::timeout(PROBE * 5, &mut run).await;
+        assert!(
+            early.is_err(),
+            "RunTask answered before any record: {early:?}"
+        );
+
+        let mut served = Served::open(&mut a).await?;
+        let mut steps = loop {
+            served.publish(&drone()).await?;
+            if let Ok(response) = tokio::time::timeout(PROBE, &mut run).await {
+                break response?.into_inner();
+            }
+        };
+        let pending = next_task(&mut steps).await?;
+        assert_eq!(pending.state(), pb::TaskState::Pending);
+        assert_eq!(pending.type_name, GOTO);
+        assert_eq!(pending.kind, EntityKind::named(GOTO).as_raw());
+        assert_eq!(pending.id.len(), 16);
+        assert_eq!(pending.assignee, "drone/a");
+        assert_eq!(GoTo::decode(pending.spec.as_slice())?, GoTo { x: 3, y: -4 });
+
+        let offer = served.offered().await?;
+        assert_eq!(offer.id, pending.id);
+        assert_eq!(offer.type_name, GOTO);
+        assert_eq!(GoTo::decode(offer.spec.as_slice())?, GoTo { x: 3, y: -4 });
+        let half = Progress { percent: 50 }.encode_to_vec();
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                half,
+            )
+            .await?;
+        assert_eq!(served.updated(asked).await?.state(), pb::TaskState::Running);
+
+        let running = next_task(&mut steps).await?;
+        assert_eq!(running.state(), pb::TaskState::Running);
+        assert_eq!(
+            Progress::decode(running.detail.as_slice())?,
+            Progress { percent: 50 }
+        );
+        let arrived = Arrived { x: 3, y: -4 }.encode_to_vec();
+        let asked = served
+            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, arrived)
+            .await?;
+        assert_eq!(served.updated(asked).await?.outcome(), pb::Outcome::Ok);
+
+        let done = last_task(&mut steps).await?;
+        assert_eq!(done.outcome(), pb::Outcome::Ok);
+        assert_eq!(done.cause(), pb::Cause::Unspecified);
+        assert_eq!(
+            Arrived::decode(done.detail.as_slice())?,
+            Arrived { x: 3, y: -4 }
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> TestResult {
+    with_two_nodes("cancel", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut steps =
+            run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
+        let task = next_task(&mut steps).await?;
+        let offer = served.offered().await?;
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                Vec::new(),
+            )
+            .await?;
+        served.updated(asked).await?;
+        let running = next_task(&mut steps).await?;
+        assert_eq!(running.state(), pb::TaskState::Running);
+
+        let cancelled = b
+            .cancel_task(pb::CancelTaskRequest {
+                task_id: task.id.clone(),
+                known_types: vec![GOTO.into()],
+            })
+            .await?
+            .into_inner();
+        assert!(cancelled.cancel_requested);
+        assert_eq!(cancelled.type_name, GOTO);
+        match served.next_but_published().await? {
+            ServeEvent::CancelRequested(asked) => assert_eq!(asked.task_id, task.id),
+            other => return Err(format!("expected the cancel request, got {other:?}").into()),
+        }
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Done,
+                pb::Outcome::Cancelled,
+                Vec::new(),
+            )
+            .await?;
+        assert_eq!(
+            served.updated(asked).await?.outcome(),
+            pb::Outcome::Cancelled
+        );
+        let done = last_task(&mut steps).await?;
+        assert_eq!(done.outcome(), pb::Outcome::Cancelled);
+        assert!(done.detail.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entity() -> TestResult {
+    with_two_nodes("drop", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut steps =
+            run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
+        next_task(&mut steps).await?;
+        let offer = served.offered().await?;
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                Vec::new(),
+            )
+            .await?;
+        served.updated(asked).await?;
+        assert_eq!(next_task(&mut steps).await?.state(), pb::TaskState::Running);
+        let mut records = b
+            .subscribe(pb::SubscribeRequest {
+                pattern: "drone/a".into(),
+                known_types: vec![DRONE.into()],
+            })
+            .await?
+            .into_inner();
+        loop {
+            match records.message().await?.and_then(|e| e.event) {
+                Some(EntityEvent::Synced(_)) => break,
+                Some(EntityEvent::Changed(record)) => assert!(!record.accepts.is_empty()),
+                other => return Err(format!("unexpected {other:?}").into()),
+            }
+        }
+
+        drop(served);
+
+        let done = last_task(&mut steps).await?;
+        assert_eq!(
+            (done.outcome(), done.cause()),
+            (pb::Outcome::Failed, pb::Cause::Agent)
+        );
+        let freed = loop {
+            match records.message().await?.and_then(|e| e.event) {
+                Some(EntityEvent::Changed(record)) if record.accepts.is_empty() => break record,
+                Some(EntityEvent::Changed(_)) => {}
+                other => return Err(format!("unexpected {other:?}").into()),
+            }
+        };
+        assert_eq!(freed.type_name, DRONE);
+        assert_eq!(Drone::decode(freed.body.as_slice())?, drone());
+
+        let mut again = Served::open(&mut a).await?;
+        let refused = again
+            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
+            .await?;
+        match again.next_but_published().await? {
+            ServeEvent::Refused(r) if r.request_id == refused => {
+                assert_eq!(Code::from_i32(r.code), Code::FailedPrecondition, "{r:?}");
+            }
+            other => return Err(format!("the late update was answered with {other:?}").into()),
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
+    with_two_nodes("errors", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+
+        let mut wrong = b.clone();
+        let refused = run_task_while_publishing(&mut wrong, &mut served, goto_request(BEACON, 500))
+            .await
+            .err()
+            .ok_or("RunTask of a type the drone does not accept was answered")?;
+        let status = refused
+            .downcast_ref::<tonic::Status>()
+            .ok_or_else(|| format!("not a status: {refused}"))?;
+        assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+
+        let code = |r: Result<tonic::Response<pb::Task>, tonic::Status>| r.err().map(|s| s.code());
+        let unknown = b
+            .cancel_task(pb::CancelTaskRequest {
+                task_id: vec![9; 16],
+                known_types: Vec::new(),
+            })
+            .await;
+        assert_eq!(code(unknown), Some(Code::NotFound));
+        let short = b
+            .cancel_task(pb::CancelTaskRequest {
+                task_id: vec![9; 3],
+                known_types: Vec::new(),
+            })
+            .await;
+        assert_eq!(code(short), Some(Code::InvalidArgument));
+
+        let mut steps =
+            run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
+        let task = next_task(&mut steps).await?;
+        let offer = served.offered().await?;
+        let early = served
+            .update(
+                &offer.id,
+                pb::TaskState::Done,
+                pb::Outcome::Cancelled,
+                Vec::new(),
+            )
+            .await?;
+        match served.next_but_published().await? {
+            ServeEvent::Refused(r) if r.request_id == early => {
+                assert_eq!(Code::from_i32(r.code), Code::FailedPrecondition, "{r:?}");
+            }
+            other => return Err(format!("a cancel nobody asked for: {other:?}").into()),
+        }
+        let stranger = served
+            .update(
+                &[7; 16],
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                Vec::new(),
+            )
+            .await?;
+        match served.next_but_published().await? {
+            ServeEvent::Refused(r) if r.request_id == stranger => {
+                assert_eq!(Code::from_i32(r.code), Code::NotFound, "{r:?}");
+            }
+            other => return Err(format!("an update of an unknown task: {other:?}").into()),
+        }
+        let malformed = served
+            .update(
+                &offer.id,
+                pb::TaskState::Done,
+                pb::Outcome::Unspecified,
+                Vec::new(),
+            )
+            .await?;
+        match served.next_but_published().await? {
+            ServeEvent::Refused(r) if r.request_id == malformed => {
+                assert_eq!(Code::from_i32(r.code), Code::InvalidArgument, "{r:?}");
+            }
+            other => return Err(format!("a DONE without an outcome: {other:?}").into()),
+        }
+        let done = served
+            .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
+            .await?;
+        served.updated(done).await?;
+        last_task(&mut steps).await?;
+        let ended = b
+            .cancel_task(pb::CancelTaskRequest {
+                task_id: task.id,
+                known_types: Vec::new(),
+            })
+            .await;
+        assert_eq!(code(ended), Some(Code::FailedPrecondition));
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_serve_stream_used_out_of_order_and_a_subscription_too_many_end_with_their_codes()
+-> TestResult {
+    with_two_nodes("protocol", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let twice = Served::start(&mut a, open("drone/a", DRONE, &[GOTO]))
+            .await
+            .err()
+            .map(|s| s.code());
+        assert_eq!(twice, Some(Code::AlreadyExists));
+        served.send(ServeRequest::Open(pb::Open::default())).await?;
+        let reopened = loop {
+            match served.events.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("a second open ended the stream without a status".into()),
+                Err(status) => break status.code(),
+            }
+        };
+        assert_eq!(reopened, Code::InvalidArgument);
+        let before_open = pb::ServeRequest {
+            request: Some(ServeRequest::Publish(pb::Publish::default())),
+        };
+        let unopened = Served::start(&mut a, before_open)
+            .await
+            .err()
+            .map(|s| s.code());
+        assert_eq!(unopened, Some(Code::InvalidArgument));
+
+        let bad_pattern = b
+            .subscribe(pb::SubscribeRequest {
+                pattern: String::new(),
+                known_types: Vec::new(),
+            })
+            .await
+            .err()
+            .map(|s| s.code());
+        assert_eq!(bad_pattern, Some(Code::InvalidArgument));
+        let mut open = Vec::new();
+        let over = loop {
+            let subscribed = b
+                .subscribe(pb::SubscribeRequest {
+                    pattern: format!("p/{}", open.len()),
+                    known_types: Vec::new(),
+                })
+                .await;
+            match subscribed {
+                Ok(subscription) if open.len() < 64 => open.push(subscription.into_inner()),
+                Ok(_) => return Err("a 65th pattern was subscribed to".into()),
+                Err(status) => break status.code(),
+            }
+        };
+        assert_eq!(over, Code::ResourceExhausted);
+        Ok(())
+    })
+    .await
+}

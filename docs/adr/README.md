@@ -19,5 +19,5 @@ why, not for how things are.
 
 ADRs written before this rule kept their Status up to date and point forward to the
 ADRs that amend them. Those lines are frozen with the rest. ADRs 0001 to 0018, 0020
-to 0022 and 0025 are accepted, whatever their Status says. ADRs 0019, 0023, 0024 and
-0026 are still proposed.
+to 0022 and 0025 are accepted, whatever their Status says. ADRs 0019, 0023, 0024,
+0026, 0027 and 0028 are still proposed.

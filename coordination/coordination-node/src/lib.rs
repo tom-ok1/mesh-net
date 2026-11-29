@@ -54,6 +54,7 @@
 //! # }
 //! ```
 
+mod raw;
 mod sys;
 mod traces;
 mod typed;
@@ -74,18 +75,19 @@ pub use coordination_proto::{
 };
 use coordination_proto::{Engine, Output, RequestTag};
 use messaging_node::{Discovery, NodeConfig};
-pub use messaging_node::{Notice, Notices, StartError as MessagingStartError};
+pub use messaging_node::{Notice, Notices, StartError as MessagingStartError, node_id};
 use model::{Event as MessagingEvent, RequestId};
 pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
+use crate::raw::Release;
+pub use crate::raw::{RawServer, RawTask, RawTaskClient, ServerEvent};
 use crate::sys::Clock;
 use crate::traces::Traces;
 pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
-use crate::typed::{Release, ServerEvent};
 
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
@@ -107,8 +109,6 @@ pub enum Error {
     /// This node already serves the entity (docs/adr/0014, Handlers are the accept
     /// list).
     AlreadyServed,
-    /// A typed value could not be encoded.
-    Body(BodyError),
     /// The node has stopped.
     Stopped,
 }
@@ -122,7 +122,6 @@ impl fmt::Display for Error {
             Error::Subscribe(e) => e.fmt(f),
             Error::Cancel(e) => e.fmt(f),
             Error::AlreadyServed => f.write_str("this node already serves the entity"),
-            Error::Body(e) => write!(f, "could not encode: {e}"),
             Error::Stopped => f.write_str("the coordination node has stopped"),
         }
     }
@@ -721,8 +720,7 @@ impl CoordinationHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Body`] if `value` cannot be encoded, or as
-    /// [`CoordinationHandle::publish_entity_raw`].
+    /// As [`CoordinationHandle::publish_entity_raw`].
     pub async fn publish_entity<E: EntityType + Clone>(
         &self,
         id: &EntityId,
@@ -736,7 +734,7 @@ impl CoordinationHandle {
                 lifetime,
                 accepts: Vec::new(),
                 live: true,
-                body: encode_body(value).map_err(Error::Body)?,
+                body: encode_body(value),
             })
             .await?;
         Ok(seen_published(record, value))
@@ -780,8 +778,7 @@ impl CoordinationHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Body`] if the spec cannot be encoded, or as
-    /// [`CoordinationHandle::create_task_raw`].
+    /// As [`CoordinationHandle::create_task_raw`].
     pub async fn create_task<E, T>(
         &self,
         assignee: &Seen<E>,
@@ -1274,7 +1271,11 @@ impl Driver {
                 let current = self
                     .served
                     .get(&server.entity)
-                    .is_some_and(|s| s.generation == server.generation);
+                    .is_some_and(|s| s.generation == server.generation)
+                    && self
+                        .engine
+                        .task(&id)
+                        .is_some_and(|t| t.assignee == server.entity);
                 let result = if current {
                     self.engine.update_task(now, id, state, detail)
                 } else {

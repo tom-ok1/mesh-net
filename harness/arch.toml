@@ -107,6 +107,17 @@ rule = "R-012"
 why = "coordination-node is the coordination layer's composition: it drives coordination-proto over model's port `Messaging` (docs/adr/0022), and messaging-node, the only messaging crate it names, composes the node `start(Config)` builds and gives its notices and start error (docs/adr/0010, docs/adr/0011, docs/adr/0015)."
 workspace-deps = ["model", "coordination-proto", "messaging-node"]
 
+[crate.api-grpc]
+rule = "R-014"
+why = "api-grpc is the contract of meshd (docs/adr/0027): mesh.proto and the stubs generated from it, with no logic. It names no workspace crate, so a client builds it without the node, and a pure contract brings no node, link or transport of the mesh."
+workspace-deps = []
+forbid-transitive = ["coordination-node", "coordination-proto", "messaging-node", "messaging-runtime", "quinn", "rustls"]
+
+[crate.meshd]
+rule = "R-014"
+why = "meshd is the daemon (docs/adr/0027): it serves the contract of api-grpc over the raw interface of coordination-node and names no messaging crate; what it needs from below, the seed to NodeId function among it, coordination-node re-exports."
+workspace-deps = ["api-grpc", "coordination-node"]
+
 [crate.xtask]
 rule = "R-014"
 why = "xtask is tooling and must not depend on product crates."

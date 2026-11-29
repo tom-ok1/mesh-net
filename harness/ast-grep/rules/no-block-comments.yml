@@ -13,6 +13,7 @@ files:
   - model/**/*.rs
   - messaging/**/*.rs
   - coordination/**/*.rs
+  - api/**/*.rs
 ignores:
   - "**/tests/**"
   - "**/benches/**"

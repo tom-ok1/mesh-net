@@ -1,17 +1,25 @@
-//! The typed entry's body format (docs/adr/0014, Bodies are derived): one CBOR item,
-//! a struct as a map keyed by field name, and the three compatibility rules.
+//! The typed entry's body format (docs/adr/0027): one protobuf message in its binary
+//! encoding, a field that holds its default written as nothing, and protobuf's
+//! compatibility rules.
 
 use coordination_proto::{BodyError, decode_body, encode_body};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct Drone {
+    #[prost(double, tag = "1")]
     lat: f64,
+    #[prost(double, tag = "2")]
     lon: f64,
+    #[prost(float, tag = "3")]
     battery: f32,
+    #[prost(string, tag = "4")]
     name: String,
+    #[prost(bool, tag = "5")]
     armed: bool,
+    #[prost(bytes = "vec", tag = "6")]
     legs: Vec<u8>,
+    #[prost(uint32, tag = "7")]
+    altitude: u32,
 }
 
 fn sample() -> Drone {
@@ -22,49 +30,73 @@ fn sample() -> Drone {
         name: "a".to_owned(),
         armed: true,
         legs: vec![1, 2],
+        altitude: 300,
     }
 }
 
-/// The sample's bytes, written out by hand from RFC 8949, so that an upgrade of the
-/// CBOR crate cannot change the format unseen.
+/// The sample's bytes, written out by hand from the protobuf encoding spec, so that
+/// an upgrade of prost cannot change the format unseen.
 const SAMPLE: &[u8] = &[
-    0xa6, // map of 6
-    0x63, b'l', b'a', b't', 0xf9, 0x3e, 0x00, // "lat": 1.5 as a half float
-    0x63, b'l', b'o', b'n', 0xf9, 0xc0, 0x80, // "lon": -2.25 as a half float
-    0x67, b'b', b'a', b't', b't', b'e', b'r', b'y', 0xf9, 0x38, 0x00, // "battery": 0.5
-    0x64, b'n', b'a', b'm', b'e', 0x61, b'a', // "name": "a"
-    0x65, b'a', b'r', b'm', b'e', b'd', 0xf5, // "armed": true
-    0x64, b'l', b'e', b'g', b's', 0x82, 0x01, 0x02, // "legs": [1, 2]
+    0x09, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f, // 1 lat, fixed64: 1.5
+    0x11, 0, 0, 0, 0, 0, 0, 0x02, 0xc0, // 2 lon, fixed64: -2.25
+    0x1d, 0, 0, 0, 0x3f, // 3 battery, fixed32: 0.5
+    0x22, 0x01, b'a', // 4 name, length 1: "a"
+    0x28, 0x01, // 5 armed, varint: true
+    0x32, 0x02, 0x01, 0x02, // 6 legs, length 2: [1, 2]
+    0x38, 0xac, 0x02, // 7 altitude, varint: 300
 ];
+
+/// Where each field of [`SAMPLE`] ends.
+const FIELD_ENDS: [usize; 7] = [9, 18, 23, 26, 28, 32, 35];
 
 #[test]
 fn a_sample_body_has_the_golden_bytes() -> Result<(), BodyError> {
-    assert_eq!(encode_body(&sample())?, SAMPLE);
+    assert_eq!(encode_body(&sample()), SAMPLE);
     assert_eq!(decode_body::<Drone>(SAMPLE)?, sample());
     Ok(())
 }
 
 #[test]
-fn unit_is_one_item_and_never_empty() -> Result<(), BodyError> {
-    let bytes = encode_body(&())?;
-    assert_eq!(bytes, [0xf6]);
-    decode_body::<()>(&bytes)?;
-    assert!(decode_body::<()>(&[]).is_err());
+fn unit_and_a_message_whose_fields_are_all_default_encode_to_zero_bytes() {
+    assert!(encode_body(&()).is_empty());
+    assert!(encode_body(&Drone::default()).is_empty());
+    let defaults = Drone {
+        lat: 0.0,
+        lon: 0.0,
+        battery: 0.0,
+        name: String::new(),
+        armed: false,
+        legs: Vec::new(),
+        altitude: 0,
+    };
+    assert!(encode_body(&defaults).is_empty());
+}
+
+#[test]
+fn empty_bytes_decode_as_the_default_message() -> Result<(), BodyError> {
+    decode_body::<()>(&[])?;
+    assert_eq!(decode_body::<Drone>(&[])?, Drone::default());
+    assert_eq!(decode_body::<u32>(&[])?, 0);
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct DroneV1 {
+    #[prost(double, tag = "1")]
     lat: f64,
+    #[prost(double, tag = "2")]
     lon: f64,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct DroneV2 {
+    #[prost(double, tag = "1")]
     lat: f64,
+    #[prost(double, tag = "2")]
     lon: f64,
+    #[prost(float, optional, tag = "3")]
     battery: Option<f32>,
-    #[serde(default)]
+    #[prost(bytes = "vec", tag = "6")]
     legs: Vec<u8>,
 }
 
@@ -75,7 +107,7 @@ fn a_body_with_a_field_more_decodes_as_the_older_type() -> Result<(), BodyError>
         lon: 2.0,
         battery: Some(0.5),
         legs: vec![3],
-    })?;
+    });
     assert_eq!(
         decode_body::<DroneV1>(&newer)?,
         DroneV1 { lat: 1.0, lon: 2.0 }
@@ -84,9 +116,8 @@ fn a_body_with_a_field_more_decodes_as_the_older_type() -> Result<(), BodyError>
 }
 
 #[test]
-fn a_body_without_an_optional_or_defaulted_field_decodes_as_the_newer_type() -> Result<(), BodyError>
-{
-    let older = encode_body(&DroneV1 { lat: 1.0, lon: 2.0 })?;
+fn a_body_without_a_field_decodes_as_the_newer_type_with_its_default() -> Result<(), BodyError> {
+    let older = encode_body(&DroneV1 { lat: 1.0, lon: 2.0 });
     assert_eq!(
         decode_body::<DroneV2>(&older)?,
         DroneV2 {
@@ -99,33 +130,29 @@ fn a_body_without_an_optional_or_defaulted_field_decodes_as_the_newer_type() -> 
     Ok(())
 }
 
-#[test]
-fn a_missing_required_field_and_the_wrong_type_are_errors() -> Result<(), BodyError> {
-    let older = encode_body(&DroneV1 { lat: 1.0, lon: 2.0 })?;
-    assert!(decode_body::<Drone>(&older).is_err());
-    assert!(decode_body::<DroneV1>(&encode_body(&"text")?).is_err());
-    Ok(())
+#[derive(Clone, PartialEq, prost::Message)]
+struct Retyped {
+    #[prost(string, tag = "1")]
+    lat: String,
 }
 
 #[test]
-fn bytes_after_the_item_are_an_error() -> Result<(), BodyError> {
-    let mut bytes = encode_body(&DroneV1 { lat: 1.0, lon: 2.0 })?;
-    bytes.push(0x00);
-    let error = decode_body::<DroneV1>(&bytes).err();
-    assert_eq!(error, Some(BodyError::new("1 bytes follow the body")));
-    let mut two = encode_body(&1u8)?;
-    two.extend(encode_body(&2u8)?);
-    assert!(decode_body::<u8>(&two).is_err());
-    Ok(())
+fn a_field_number_read_as_another_wire_type_is_an_error() {
+    let retyped = encode_body(&Retyped {
+        lat: "north".to_owned(),
+    });
+    assert!(decode_body::<DroneV1>(&retyped).is_err());
 }
 
 #[test]
-fn a_truncated_body_is_an_error() {
+fn a_body_cut_inside_a_field_is_an_error_and_cut_between_fields_decodes_as_fewer_fields() {
     for len in 0..SAMPLE.len() {
-        assert!(
-            decode_body::<Drone>(SAMPLE.get(..len).unwrap_or_default()).is_err(),
-            "cut to {len}"
-        );
+        let cut = decode_body::<Drone>(SAMPLE.get(..len).unwrap_or_default());
+        if len == 0 || FIELD_ENDS.contains(&len) {
+            assert!(cut.is_ok_and(|d| d != sample()), "cut to {len}");
+        } else {
+            assert!(cut.is_err(), "cut to {len}");
+        }
     }
 }
 
@@ -148,9 +175,10 @@ mod prop {
             name in ".{0,20}",
             armed in any::<bool>(),
             legs in proptest::collection::vec(any::<u8>(), 0..20),
+            altitude in any::<u32>(),
         ) {
-            let drone = Drone { lat, lon, battery, name, armed, legs };
-            let bytes = encode_body(&drone).unwrap();
+            let drone = Drone { lat, lon, battery, name, armed, legs, altitude };
+            let bytes = encode_body(&drone);
             prop_assert_eq!(decode_body::<Drone>(&bytes).unwrap(), drone);
         }
     }

@@ -7,3 +7,4 @@
 "messaging/messaging-runtime/src/sys.rs" = 3
 "coordination/coordination-node/src/sys.rs" = 2
 "messaging/messaging-link-memory/src/sys.rs" = 2
+"api/api-grpc/src/lib.rs" = 1
