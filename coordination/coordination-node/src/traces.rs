@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_proto::{
-    Cause, Engine, EntityId, EntityRecord, Event, Outcome, Purpose, RequestTag, TaskId, TaskState,
-    TaskView,
+    AnswerDrop, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop, EntityId,
+    EntityRecord, Event, Outcome, Purpose, RequestTag, StatusDrop, TaskId, TaskState, TaskView,
 };
 use model::{NodeId, RequestError, RequestId};
 use tracing::{Span, debug, info, info_span, warn};
@@ -93,6 +93,96 @@ impl Traces {
 
     pub(crate) fn closing(&mut self, id: TaskId) {
         self.touched.insert(id);
+    }
+
+    /// Emits what the engine dropped as a WARN: one that names a task inside the
+    /// task's span when one is open, never opening one, and else where it is.
+    pub(crate) fn diagnostic(&self, diagnostic: &Diagnostic) {
+        match diagnostic {
+            Diagnostic::EntityDropped {
+                entity,
+                origin,
+                version,
+                held,
+                reason,
+            } => warn!(
+                entity = %entity,
+                origin = %origin,
+                version,
+                held_version = held,
+                reason = entity_drop(*reason),
+                "entity dropped"
+            ),
+            Diagnostic::Unsubscribed { entity, origin } => warn!(
+                entity = %entity,
+                origin = %origin,
+                reason = "unsubscribed",
+                "entity dropped"
+            ),
+            Diagnostic::CreateDropped { task, src, reason } => warn!(
+                parent: &self.open_span(task),
+                task = %task,
+                src = %src,
+                reason = create_drop(*reason),
+                "create dropped"
+            ),
+            Diagnostic::CancelDropped { task, src, reason } => warn!(
+                parent: &self.open_span(task),
+                task = %task,
+                src = %src,
+                reason = cancel_drop(*reason),
+                "cancel dropped"
+            ),
+            Diagnostic::StatusDropped { task, src, reason } => warn!(
+                parent: &self.open_span(task),
+                task = %task,
+                src = src.map(display),
+                reason = status_drop(*reason),
+                "status dropped"
+            ),
+            Diagnostic::AnswerDropped { tag, reason } => warn!(
+                parent: &self.open_span(&tag.task),
+                task = %tag.task,
+                purpose = purpose(tag.purpose),
+                reason = answer_drop(*reason),
+                "answer dropped"
+            ),
+            Diagnostic::Undecodable {
+                delivery: Delivery::Publish,
+                src,
+            } => warn!(
+                origin = %src,
+                class = "publish",
+                reason = "undecodable",
+                "message dropped"
+            ),
+            Diagnostic::Undecodable {
+                delivery: Delivery::Request,
+                src,
+            } => warn!(
+                src = %src,
+                class = "request",
+                reason = "undecodable",
+                "message dropped"
+            ),
+            Diagnostic::Undecodable {
+                delivery: Delivery::Notification,
+                src,
+            } => warn!(
+                src = %src,
+                class = "notification",
+                reason = "undecodable",
+                "message dropped"
+            ),
+        }
+    }
+
+    /// The span of task `id` if one is open, else the current one.
+    fn open_span(&self, id: &TaskId) -> Span {
+        self.tasks
+            .get(id)
+            .and_then(|traced| traced.span.clone())
+            .unwrap_or_else(Span::current)
     }
 
     pub(crate) fn undecodable(bodies: &[(EntityId, NodeId)]) {
@@ -203,6 +293,46 @@ fn purpose(purpose: Purpose) -> &'static str {
         Purpose::Create => "create",
         Purpose::Cancel => "cancel",
         Purpose::Done => "done",
+    }
+}
+
+fn entity_drop(reason: EntityDrop) -> &'static str {
+    match reason {
+        EntityDrop::NotNewer => "not-newer",
+        EntityDrop::OwnedElsewhere => "owned-elsewhere",
+    }
+}
+
+fn create_drop(reason: CreateDrop) -> &'static str {
+    match reason {
+        CreateDrop::Invalid => "invalid",
+        CreateDrop::OtherAuthor => "other-author",
+        CreateDrop::NotPublished => "not-published",
+    }
+}
+
+fn cancel_drop(reason: CancelDrop) -> &'static str {
+    match reason {
+        CancelDrop::Invalid => "invalid",
+        CancelDrop::OtherAuthor => "other-author",
+        CancelDrop::OtherOwner => "other-owner",
+    }
+}
+
+fn status_drop(reason: StatusDrop) -> &'static str {
+    match reason {
+        StatusDrop::NotOwner => "not-owner",
+        StatusDrop::UnknownTask => "unknown-task",
+        StatusDrop::Inconsistent => "inconsistent",
+        StatusDrop::Behind => "behind",
+        StatusDrop::AfterDone => "after-done",
+    }
+}
+
+fn answer_drop(reason: AnswerDrop) -> &'static str {
+    match reason {
+        AnswerDrop::NotWaiting => "not-waiting",
+        AnswerDrop::NotAnAnswer => "not-an-answer",
     }
 }
 

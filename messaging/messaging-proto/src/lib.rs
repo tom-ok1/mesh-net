@@ -15,6 +15,10 @@
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
+//! Each message it drops, each request that ends unanswered, each copy it sends
+//! again and each Data frame it relays leaves as an [`Output::Diagnostic`] that names
+//! the message and why; each but the relay grows one of its [`Counters`]
+//! (docs/adr/0024).
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
@@ -39,6 +43,7 @@
 //! ```
 
 mod config;
+mod diagnostic;
 mod discovery;
 mod message;
 mod node;
@@ -49,6 +54,7 @@ mod tree;
 mod window;
 
 pub use config::{Config, ConfigError};
+pub use diagnostic::{Diagnostic, MessageClass, Timeout, Unroutable};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };

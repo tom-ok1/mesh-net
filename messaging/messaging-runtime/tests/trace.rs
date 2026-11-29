@@ -15,7 +15,7 @@ use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
 };
-use messaging_proto::{Config, Discovery, DiscoveryConfig, Node, Run, Time};
+use messaging_proto::{Config, Discovery, DiscoveryConfig, MAX_PENDING_REQUESTS, Node, Run, Time};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use model::{ChannelId, Event, Messaging, NextEvent, NodeId, Pattern, RuntimeError, Status, Topic};
 use tokio::sync::{mpsc, watch};
@@ -250,11 +250,15 @@ impl Plan {
     }
 
     fn node(&self, i: usize) -> TestResult<Node> {
+        self.node_with(i, self.config)
+    }
+
+    fn node_with(&self, i: usize, config: Config) -> TestResult<Node> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         Ok(Node::new(
             NodeKey::from_seed(seed),
             self.trusted.clone(),
-            self.config,
+            config,
             1,
             Run::from_raw(u64::try_from(i)? + 1),
             Time::ZERO,
@@ -270,8 +274,17 @@ impl Plan {
     }
 
     fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
+        self.plain_with(i, dial, self.config)
+    }
+
+    fn plain_with(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+        config: Config,
+    ) -> TestResult<LinkRuntime<MemTransport>> {
         Ok(LinkRuntime::new(
-            self.node(i)?,
+            self.node_with(i, config)?,
             self.transport(i)?,
             dial,
             self.runtime_config(),
@@ -402,6 +415,16 @@ fn request_token(running: &Running, i: usize) -> Option<model::ResponseToken> {
 }
 
 async fn linked(plan: &Plan, dials: &[(usize, usize)]) -> TestResult<Running> {
+    linked_with(plan, dials, |_| plan.config).await
+}
+
+/// Starts every node of `plan`, node `i` with `config_of(i)`, dialing as `dials`
+/// say, and runs them until each reaches every other.
+async fn linked_with(
+    plan: &Plan,
+    dials: &[(usize, usize)],
+    config_of: impl Fn(usize) -> Config,
+) -> TestResult<Running> {
     let mut running = Running::default();
     for i in 0..plan.seeds.len() {
         let dial = dials
@@ -409,7 +432,7 @@ async fn linked(plan: &Plan, dials: &[(usize, usize)]) -> TestResult<Running> {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        running.start(plan.plain(i, dial)?);
+        running.start(plan.plain_with(i, dial, config_of(i))?);
     }
     let everyone = plan.ids.clone();
     let reached = running
@@ -543,6 +566,243 @@ async fn a_request_is_a_child_of_the_callers_span_or_else_of_its_node_span() -> 
     assert_eq!(parent.name, "node");
     assert_eq!(parent.field("node"), Some(plan.ids[0].to_string().as_str()));
     assert_eq!(parent.field("run"), Some("1"));
+    Ok(())
+}
+
+/// Four nodes in a line, 0 - 1 - 2 - 3. Node 0 sends with a ttl of 16 and the
+/// others with a ttl of 2, so that node 1 drops what node 3 sends, after node 2
+/// relayed it.
+async fn four_in_a_line() -> TestResult<(Plan, Running)> {
+    let plan = Plan::new(4, MESH_PROTO, 1_024)?;
+    let running = linked_with(&plan, &[(0, 1), (1, 2), (2, 3)], |i| Config {
+        default_ttl: if i == 0 { 16 } else { 2 },
+        ..MESH_PROTO
+    })
+    .await?;
+    Ok((plan, running))
+}
+
+/// Node 3 of [`four_in_a_line`] asks node 0, which its request never reaches, until
+/// the request times out after one copy sent again. Returns its id and the capture.
+async fn asked_beyond_its_ttl(
+    capture: &Capture,
+) -> TestResult<(Vec<String>, model::RequestId, Seen)> {
+    let (plan, mut running) = four_in_a_line().await?;
+    let far = *plan.ids.first().ok_or("no node 0")?;
+    let id = running.nodes.get_mut(3).ok_or("no node 3")?.request(
+        far,
+        None,
+        b"far".to_vec(),
+        Duration::from_millis(1_500),
+    )?;
+    let ended = |r: &Running| r.returned(3, |e| *e == Event::TimedOut { request: id });
+    assert!(running.until(3_000, ended).await?);
+    let ids = plan.ids.iter().map(ToString::to_string).collect();
+    Ok((ids, id, capture.seen()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_followed_through_its_relays_by_its_src_and_request() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (ids, id, seen) = asked_beyond_its_ttl(&capture).await?;
+    let (_, span) = seen.request_span(id.as_raw()).expect("no request span");
+    let (src, request) = (span.field("src"), span.field("request"));
+    assert_eq!(src, Some(ids[3].as_str()));
+    let about = |message| -> Vec<_> {
+        seen.events_saying(message)
+            .filter(|e| e.field("src") == src && e.field("request") == request)
+            .collect()
+    };
+    let relayed = about("message relayed");
+    let dropped = about("message dropped");
+    assert_eq!(relayed.len(), 2, "the first copy and the one sent again");
+    assert_eq!(dropped.len(), relayed.len());
+    for event in relayed {
+        assert_eq!(event.level, Level::DEBUG);
+        assert_eq!(seen.node_of(event.span), Some(ids[2].as_str()));
+        assert_eq!(
+            [event.field("dst"), event.field("class")],
+            [Some(ids[0].as_str()), Some("request")]
+        );
+        assert!(event.field("link").is_some(), "{event:?}");
+    }
+    for event in dropped {
+        assert_eq!(event.level, Level::WARN);
+        assert_eq!(seen.node_of(event.span), Some(ids[1].as_str()));
+        assert_eq!(
+            [
+                event.field("dst"),
+                event.field("class"),
+                event.field("reason")
+            ],
+            [Some(ids[0].as_str()), Some("request"), Some("no-ttl")]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_sent_again_debugs_inside_its_span_and_its_timeout_warns_once_with_why()
+-> TestResult {
+    let (capture, _guard) = Capture::install();
+    let (_, id, seen) = asked_beyond_its_ttl(&capture).await?;
+    let (at, span) = seen.request_span(id.as_raw()).expect("no request span");
+    assert!(span.closed);
+    let again: Vec<_> = seen.events_saying("request sent again").collect();
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].span, again[0].level), (Some(at), Level::DEBUG));
+    assert!(again[0].field("link").is_some());
+    let warned: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|e| e.level == Level::WARN && e.span == Some(at))
+        .collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(
+        (warned[0].message(), warned[0].field("reason")),
+        ("request timed out", Some("deadline"))
+    );
+    assert_eq!(seen.events_saying("request timed out").count(), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_relayed_or_dropped_names_the_src_of_its_request_not_the_responder() -> TestResult
+{
+    let (capture, _guard) = Capture::install();
+    let (plan, mut running) = four_in_a_line().await?;
+    let ids: Vec<String> = plan.ids.iter().map(ToString::to_string).collect();
+    let id = running.nodes[0]
+        .request(
+            plan.ids[3],
+            None,
+            b"near".to_vec(),
+            Duration::from_millis(900),
+        )
+        .unwrap();
+    assert!(
+        running
+            .until(500, |r| request_token(r, 3).is_some())
+            .await?
+    );
+    let token = request_token(&running, 3).unwrap();
+    running.nodes[3].respond(token, b"back".to_vec()).unwrap();
+    running.run(200).await?;
+
+    let seen = capture.seen();
+    let request = id.as_raw().to_string();
+    let responses = |message| -> Vec<_> {
+        seen.events_saying(message)
+            .filter(|e| e.field("class") == Some("response"))
+            .collect()
+    };
+    let relayed = responses("message relayed");
+    let dropped = responses("message dropped");
+    assert_eq!((relayed.len(), dropped.len()), (1, 1));
+    assert_eq!(seen.node_of(relayed[0].span), Some(ids[2].as_str()));
+    assert_eq!(seen.node_of(dropped[0].span), Some(ids[1].as_str()));
+    assert_eq!(dropped[0].level, Level::WARN);
+    assert_eq!(dropped[0].field("reason"), Some("no-ttl"));
+    for event in relayed.iter().chain(&dropped) {
+        assert_eq!(
+            [
+                event.field("src"),
+                event.field("dst"),
+                event.field("request")
+            ],
+            [
+                Some(ids[0].as_str()),
+                Some(ids[3].as_str()),
+                Some(request.as_str())
+            ],
+            "{event:?}"
+        );
+    }
+    let forward: Vec<_> = seen
+        .events_saying("message relayed")
+        .filter(|e| e.field("class") == Some("request"))
+        .map(|e| (seen.node_of(e.span), e.field("src"), e.field("request")))
+        .collect();
+    assert_eq!(
+        forward,
+        vec![
+            (
+                Some(ids[1].as_str()),
+                Some(ids[0].as_str()),
+                Some(request.as_str())
+            ),
+            (
+                Some(ids[2].as_str()),
+                Some(ids[0].as_str()),
+                Some(request.as_str())
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_ended_to_make_room_warns_once_with_the_reason_make_room() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, QUIET_PROTO, 1_024)?;
+    let mut running = Running::default();
+    running.start(plan.plain(0, Vec::new())?);
+    let mut first = None;
+    for i in 0..=MAX_PENDING_REQUESTS {
+        let deadline = Duration::from_mins(1) + Duration::from_millis(u64::try_from(i)?);
+        let id = running.nodes[0]
+            .request(plan.ids[1], None, vec![1], deadline)
+            .unwrap();
+        first.get_or_insert(id);
+    }
+    let first = first.ok_or("no request")?;
+    running.run_only(Some(0), 100).await?;
+    assert!(running.returned(0, |e| *e == Event::TimedOut { request: first }));
+
+    let seen = capture.seen();
+    let (at, span) = seen.request_span(first.as_raw()).expect("no request span");
+    assert!(span.closed);
+    let warned: Vec<_> = seen.events_saying("request timed out").collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(
+        (warned[0].span, warned[0].level, warned[0].field("reason")),
+        (Some(at), Level::WARN, Some("make-room"))
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, QUIET_PROTO, 1_024)?;
+    let mut running = Running::default();
+    running.start(plan.plain(0, Vec::new())?);
+    let impostor = plan.transport(1)?;
+    let mut link = impostor.connect(&0).await?;
+    running.run(100).await?;
+    link.sender.send(vec![0xff, 0x00]).await?;
+    running.run(100).await?;
+
+    let seen = capture.seen();
+    let (at, _) = link_span(&seen, plan.ids[0], plan.ids[1], 0).expect("no link span");
+    let dropped: Vec<_> = seen.events_saying("frame dropped").collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(
+        (
+            dropped[0].span,
+            dropped[0].level,
+            dropped[0].field("reason")
+        ),
+        (Some(at), Level::WARN, Some("malformed"))
+    );
+    assert_eq!(
+        running
+            .status(0)
+            .ok_or("no node")?
+            .counters
+            .frames_malformed,
+        1
+    );
     Ok(())
 }
 
@@ -702,6 +962,7 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
 }
 
 const CHANNEL: ChannelId = ChannelId::from_bytes([7; 16]);
+const UNOPENED: ChannelId = ChannelId::from_bytes([8; 16]);
 
 #[tokio::test(start_paused = true)]
 async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_it() -> TestResult {
@@ -839,6 +1100,7 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
         .unwrap();
     running.nodes[0].open_channel(ids[2], CHANNEL).unwrap();
     running.nodes[2].open_channel(ids[0], CHANNEL).unwrap();
+    running.nodes[0].open_channel(ids[2], UNOPENED).unwrap();
     running.run(1_000).await?;
 
     running.nodes[0]
@@ -849,6 +1111,9 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
         .unwrap();
     running.nodes[0]
         .notify(ids[2], Some(CHANNEL), mark.to_vec())
+        .unwrap();
+    running.nodes[0]
+        .notify(ids[2], Some(UNOPENED), mark.to_vec())
         .unwrap();
     let without_channel = running.nodes[0]
         .request(ids[2], None, mark.to_vec(), Duration::from_secs(5))
@@ -891,7 +1156,24 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
         })
     };
     assert!(running.until(5_000, delivered).await?);
+    running.run(100).await?;
 
+    let seen = capture.seen();
+    assert!(
+        seen.events.len() > 50,
+        "too little was captured to mean anything"
+    );
+    let relayed = seen.events_saying("message relayed").count();
+    assert!(relayed >= 6, "only {relayed} frames were said relayed");
+    let dropped: Vec<_> = seen.events_saying("message dropped").collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].field("reason"), Some("unopened"));
+    assert_holds_no_rendering_of(mark, &seen)
+}
+
+/// Asserts that no field name or value of a span or an event in `seen` holds `mark`
+/// as text, as hex, or as a debug rendering of bytes.
+fn assert_holds_no_rendering_of(mark: &[u8], seen: &Seen) -> TestResult {
     let hex: String = mark
         .iter()
         .flat_map(|b| [b >> 4, b & 0xf])
@@ -907,11 +1189,6 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
             .trim_end_matches(']')
             .to_owned(),
     ];
-    let seen = capture.seen();
-    assert!(
-        seen.events.len() > 50,
-        "too little was captured to mean anything"
-    );
     let texts = seen
         .spans
         .iter()

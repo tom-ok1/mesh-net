@@ -5,7 +5,9 @@
 //! Sans-IO like messaging-proto: the [`Engine`] takes deliveries, the results of its
 //! requests, notices about other nodes, local requests, the local monotonic time
 //! and a seed as inputs, and returns publishes, requests, notifications, channels,
-//! subscriptions and events as [`Output`]s. A task is a channel between its author
+//! subscriptions and events as [`Output`]s. What it drops leaves as an
+//! [`Output::Diagnostic`] that names the message and why, and grows one of its
+//! [`Counters`] (docs/adr/0024). A task is a channel between its author
 //! and its owner: the author requests its Create and its Cancel once, the owner
 //! notifies each change while RUNNING and requests that the author take its DONE,
 //! and the messaging layer does the retrying (docs/adr/0019, docs/adr/0021). An
@@ -48,12 +50,16 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod diagnostic;
 mod engine;
 mod rng;
 mod typed;
 mod types;
 pub mod wire;
 
+pub use diagnostic::{
+    AnswerDrop, CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop,
+};
 pub use engine::{
     CancelError, Counters, CreateError, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
     PublishError, Purpose, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,

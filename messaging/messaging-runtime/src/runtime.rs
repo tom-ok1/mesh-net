@@ -8,7 +8,8 @@ use messaging_link::{
     NoBeacon, Transport,
 };
 use messaging_proto::{
-    Discovery, DiscoveryOutput, LinkId, LinkKind, MessageError, Node, Output, SegmentId,
+    Diagnostic, Discovery, DiscoveryOutput, LinkId, LinkKind, MessageClass, MessageError, Node,
+    Output, SegmentId, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -151,6 +152,76 @@ impl Reason {
     }
 }
 
+/// The fields that name a Data frame in an event: `src` and `dst` of the request for
+/// a request and for its response, the frame's own for a notification.
+struct Named {
+    src: NodeId,
+    dst: NodeId,
+    class: &'static str,
+    request: Option<u64>,
+}
+
+impl Named {
+    fn of(src: NodeId, dst: NodeId, class: MessageClass) -> Self {
+        match class {
+            MessageClass::Request(id) => Self {
+                src,
+                dst,
+                class: "request",
+                request: Some(id.as_raw()),
+            },
+            MessageClass::Response(id) => Self {
+                src: dst,
+                dst: src,
+                class: "response",
+                request: Some(id.as_raw()),
+            },
+            MessageClass::Notification => Self {
+                src,
+                dst,
+                class: "notification",
+                request: None,
+            },
+        }
+    }
+
+    /// The WARN of a message the protocol dropped: why, the channel of its stamp,
+    /// and the run or the number in the stamp when that is why.
+    fn dropped(
+        &self,
+        channel: Option<ChannelId>,
+        reason: &str,
+        stamp_run: Option<u64>,
+        number: Option<u64>,
+    ) {
+        warn!(
+            src = %self.src,
+            dst = %self.dst,
+            class = self.class,
+            request = self.request,
+            channel = channel.map(display),
+            stamp_run,
+            number,
+            reason,
+            "message dropped"
+        );
+    }
+}
+
+fn unroutable(reason: Unroutable) -> &'static str {
+    match reason {
+        Unroutable::NoRoute => "no-route",
+        Unroutable::NoTtl => "no-ttl",
+    }
+}
+
+fn timeout(reason: Timeout) -> &'static str {
+    match reason {
+        Timeout::Deadline => "deadline",
+        Timeout::MadeRoom => "make-room",
+    }
+}
+
 enum Input<S, R> {
     Up { link: Link<S, R>, source: Source },
     DialFailed { peer: NodeId },
@@ -230,6 +301,7 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     static_backoff: Vec<u64>,
     span: Span,
     requests: BTreeMap<RequestId, Span>,
+    timed_out: BTreeMap<RequestId, Timeout>,
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
@@ -514,6 +586,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             static_backoff,
             span,
             requests: BTreeMap::new(),
+            timed_out: BTreeMap::new(),
         }
     }
 
@@ -568,7 +641,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             Event::TimedOut { request } => {
                 let span = self.requests.remove(request).unwrap_or_else(Span::current);
-                warn!(parent: &span, "request timed out");
+                let reason = self.timed_out.remove(request);
+                warn!(
+                    parent: &span,
+                    reason = reason.map(timeout),
+                    "request timed out"
+                );
             }
             Event::Request {
                 claimed,
@@ -862,6 +940,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 }
                 Output::Close { link } => stuck.push((link, Reason::Dead)),
                 Output::Event(event) => self.events_out.push_back(event),
+                Output::Diagnostic(diagnostic) => self.diagnosed(&diagnostic),
             }
         }
         for link in full {
@@ -873,6 +952,102 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.detach(link, reason, None);
         }
         progressed
+    }
+
+    /// Emits what the protocol dropped, sent again or relayed: a malformed frame in the
+    /// span of its link, a copy sent again in the span of its request, anything else
+    /// in the node's. Why a request timed out is kept for the one WARN that `next`
+    /// gives when it returns the end.
+    fn diagnosed(&mut self, diagnostic: &Diagnostic) {
+        match *diagnostic {
+            Diagnostic::Malformed { link } => {
+                let span = self
+                    .links
+                    .get(&link)
+                    .map_or_else(Span::current, |attached| attached.span.clone());
+                warn!(parent: &span, reason = "malformed", "frame dropped");
+            }
+            Diagnostic::Relayed {
+                src,
+                dst,
+                class,
+                channel,
+                link,
+            } => {
+                let named = Named::of(src, dst, class);
+                debug!(
+                    src = %named.src,
+                    dst = %named.dst,
+                    class = named.class,
+                    request = named.request,
+                    channel = channel.map(display),
+                    link = link.as_raw(),
+                    "message relayed"
+                );
+            }
+            Diagnostic::Unroutable {
+                src,
+                dst,
+                class,
+                channel,
+                reason,
+            } => Named::of(src, dst, class).dropped(channel, unroutable(reason), None, None),
+            Diagnostic::Untrusted { src, dst, class } => {
+                Named::of(src, dst, class).dropped(None, "untrusted", None, None);
+            }
+            Diagnostic::Unmatched { src, dst, request } => {
+                let named = Named::of(src, dst, MessageClass::Response(request));
+                named.dropped(None, "unmatched", None, None);
+            }
+            Diagnostic::Unopened { src, dst, channel } => {
+                let named = Named::of(src, dst, MessageClass::Notification);
+                named.dropped(Some(channel), "unopened", None, None);
+            }
+            Diagnostic::OldRun {
+                src,
+                dst,
+                class,
+                channel,
+                run,
+            } => Named::of(src, dst, class).dropped(Some(channel), "old-run", Some(run), None),
+            Diagnostic::StaleResponse {
+                src,
+                dst,
+                request,
+                channel,
+                number,
+            } => {
+                let named = Named::of(src, dst, MessageClass::Response(request));
+                named.dropped(Some(channel), "stale", None, Some(number));
+            }
+            Diagnostic::StaleNotification {
+                src,
+                dst,
+                channel,
+                number,
+            } => {
+                let named = Named::of(src, dst, MessageClass::Notification);
+                named.dropped(Some(channel), "stale", None, Some(number));
+            }
+            Diagnostic::TimedOut {
+                request, reason, ..
+            } => {
+                self.timed_out.insert(request, reason);
+            }
+            Diagnostic::Retransmitted { request, dst, link } => {
+                if let Some(span) = self.requests.get(&request) {
+                    debug!(parent: span, link = link.as_raw(), "request sent again");
+                } else {
+                    debug!(
+                        src = %self.node.node_id(),
+                        request = request.as_raw(),
+                        dst = %dst,
+                        link = link.as_raw(),
+                        "request sent again"
+                    );
+                }
+            }
+        }
     }
 
     fn detach(&mut self, link: LinkId, reason: Reason, error: Option<&LinkError>) -> bool {

@@ -14,6 +14,7 @@ use model::Counters;
 use self::channel::Channel;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
+use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
@@ -94,6 +95,9 @@ pub enum Output {
     /// publish on a topic it subscribes to, how one of its requests ended, or what it
     /// learned about another node.
     Event(Event),
+    /// Something the node dropped, ended or sent again, or a Data frame it relayed
+    /// (docs/adr/0024). The caller has nothing to do but report it.
+    Diagnostic(Diagnostic),
 }
 
 /// [`Node::subscribe`] would hold more than [`MAX_SUBSCRIPTIONS`] patterns.
@@ -154,7 +158,7 @@ pub struct Node {
     next_number: u64,
     runs: BTreeMap<NodeId, u64>,
     reported: BTreeSet<NodeId>,
-    counters: Counters,
+    tally: Tally,
     burst: usize,
 }
 
@@ -200,7 +204,7 @@ impl Node {
             next_number: 1,
             runs: BTreeMap::new(),
             reported: BTreeSet::new(),
-            counters: Counters::default(),
+            tally: Tally::default(),
             burst: 0,
         };
         node.originate(now);
@@ -263,7 +267,7 @@ impl Node {
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
-            Err(_) => self.counters.frames_malformed += 1,
+            Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
     }
@@ -378,7 +382,7 @@ impl Node {
     /// What this node dropped, timed out or sent again since it started.
     #[must_use]
     pub fn counters(&self) -> Counters {
-        self.counters
+        self.tally.counters()
     }
 
     /// The earliest time [`Node::handle_timeout`] has work to do.
@@ -570,10 +574,25 @@ impl Node {
             self.deliver_here(data);
             return;
         }
-        let route = self.routes.get(&data.dst).copied();
-        let Some(link) = route.filter(|_| data.ttl > 1) else {
-            self.counters.frames_unroutable += 1;
-            return;
+        let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));
+        let channel = data.channel.map(|stamp| stamp.id);
+        let route = match self.routes.get(&data.dst).copied() {
+            None => Err(Unroutable::NoRoute),
+            Some(_) if data.ttl <= 1 => Err(Unroutable::NoTtl),
+            Some(link) => Ok(link),
+        };
+        let link = match route {
+            Ok(link) => link,
+            Err(reason) => {
+                self.diagnose(Diagnostic::Unroutable {
+                    src,
+                    dst,
+                    class,
+                    channel,
+                    reason,
+                });
+                return;
+            }
         };
         self.transmit(
             link,
@@ -582,6 +601,13 @@ impl Node {
                 ..data
             }),
         );
+        self.diagnose(Diagnostic::Relayed {
+            src,
+            dst,
+            class,
+            channel,
+            link,
+        });
     }
 
     fn after_adjacency_change(&mut self, now: Time, before: &BTreeMap<LinkId, NodeId>) {
@@ -706,6 +732,11 @@ impl Node {
             heard: link.heard.then_some(link.peer),
         };
         self.transmit(link_id, &Frame::Hello(hello));
+    }
+
+    /// Counts `diagnostic` and hands it to the caller.
+    fn diagnose(&mut self, diagnostic: Diagnostic) {
+        self.tally.record(&mut self.outputs, diagnostic);
     }
 
     fn transmit(&mut self, link: LinkId, frame: &Frame) {

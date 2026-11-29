@@ -25,7 +25,8 @@
 //!
 //! A node traces its coordination through `tracing`: a `coordination` span around
 //! all it does, a `task` span for each task it authored or owns, and events for
-//! what happens to its tasks and entities, with the field names of docs/adr/0024.
+//! what happens to its tasks and entities and for each message it drops and why,
+//! with the field names of docs/adr/0024.
 //! It installs no subscriber; without one, nothing is recorded.
 //!
 //! ```no_run
@@ -1334,6 +1335,7 @@ impl Driver {
                     channel,
                     payload,
                 } => drop(self.messaging.notify(dst, Some(channel), payload)),
+                Output::Diagnostic(diagnostic) => self.traces.diagnostic(&diagnostic),
             }
         }
         self.traces.settle(&self.engine);

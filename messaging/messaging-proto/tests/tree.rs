@@ -97,7 +97,7 @@ impl Net {
                         topic,
                         payload,
                     }) => self.delivered.push((i, origin, topic, payload)),
-                    Output::Event(_) | Output::Close { .. } => {}
+                    Output::Event(_) | Output::Close { .. } | Output::Diagnostic(_) => {}
                 }
             }
         }

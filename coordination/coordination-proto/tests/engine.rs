@@ -75,8 +75,9 @@ use std::time::Duration;
 
 use coordination_proto::wire::{Cancel, Create, Entity, Message, TaskStatus};
 use coordination_proto::{
-    Accepts, CancelError, Cause, CreateError, Engine, EntityId, EntityKind, EntityType, Event,
-    NewEntity, NewTask, Outcome, Output, PublishError, Purpose, RequestTag, SubscribeError,
+    Accepts, AnswerDrop, CancelDrop, CancelError, Cause, CreateDrop, CreateError, Delivery,
+    Diagnostic, Engine, EntityDrop, EntityId, EntityKind, EntityType, Event, NewEntity, NewTask,
+    Outcome, Output, PublishError, Purpose, RequestTag, StatusDrop, SubscribeError,
     TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
     TaskKind, TaskState, TaskType, TaskView, Time, UpdateError, accepts,
 };
@@ -235,6 +236,15 @@ fn cancel_requests(out: &[Output]) -> Vec<TaskView> {
     out.iter()
         .filter_map(|o| match o {
             Output::Event(Event::TaskCancelRequested(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn diagnostics(out: &[Output]) -> Vec<Diagnostic> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Diagnostic(d) => Some(d.clone()),
             _ => None,
         })
         .collect()
@@ -572,6 +582,33 @@ fn the_owner_checks_the_source_and_its_own_record() {
 }
 
 #[test]
+fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    p.owner
+        .handle_request(at(1), node(3), Some(id.channel()), ms(10), &create.payload);
+    assert_eq!(
+        diagnostics(&outputs(&mut p.owner)),
+        vec![Diagnostic::CreateDropped {
+            task: id,
+            src: node(3),
+            reason: CreateDrop::Invalid,
+        }]
+    );
+    let mut unpublished = engine(2);
+    unpublished.handle_request(at(1), node(1), Some(id.channel()), ms(10), &create.payload);
+    assert_eq!(
+        diagnostics(&outputs(&mut unpublished)),
+        vec![Diagnostic::CreateDropped {
+            task: id,
+            src: node(1),
+            reason: CreateDrop::NotPublished,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
@@ -593,7 +630,14 @@ fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted(
     assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
     assert_eq!(p.owner.counters().creates_dropped, 1);
     assert_eq!(p.owner.task(&id).unwrap().author, node(1));
-    assert!(outputs(&mut p.owner).is_empty());
+    assert_eq!(
+        outputs(&mut p.owner),
+        vec![Output::Diagnostic(Diagnostic::CreateDropped {
+            task: id,
+            src: node(3),
+            reason: CreateDrop::OtherAuthor,
+        })]
+    );
 }
 
 #[test]
@@ -633,6 +677,31 @@ fn a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted() {
     );
     assert_eq!(p.author.counters().statuses_dropped, 2);
     assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
+}
+
+#[test]
+fn an_undecodable_message_names_how_it_arrived_and_from_whom() -> TestResult {
+    let mut p = Pair::new()?;
+    let id = TaskId::from_bytes([3; 16]);
+    let undecodable = |delivery, src| Diagnostic::Undecodable { delivery, src };
+    p.owner
+        .handle_request(at(1), node(1), Some(id.channel()), ms(1), &[0xde, 0xad]);
+    p.owner
+        .handle_notification(at(1), node(3), Some(id.channel()), &[0xde, 0xad]);
+    p.owner
+        .handle_published(at(1), node(1), &Topic::new(vec![b'e', 0xff])?, &[0xde]);
+    p.owner
+        .handle_published(at(1), node(3), &topic("e")?, &[0xde, 0xad]);
+    assert_eq!(
+        diagnostics(&outputs(&mut p.owner)),
+        vec![
+            undecodable(Delivery::Request, node(1)),
+            undecodable(Delivery::Notification, node(3)),
+            undecodable(Delivery::Publish, node(1)),
+            undecodable(Delivery::Publish, node(3)),
+        ]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1041,6 +1110,37 @@ fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
 }
 
 #[test]
+fn a_dropped_answer_names_its_request_and_why() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    let other = TaskId::from_bytes([0xee; 16]);
+    p.author.handle_answered(
+        at(1),
+        create.tag,
+        Some(&status(other, TaskState::Running, b"")?),
+    );
+    p.author.handle_answered(
+        at(2),
+        tag(other, Purpose::Cancel),
+        Some(&status(other, TaskState::Running, b"")?),
+    );
+    assert_eq!(
+        diagnostics(&outputs(&mut p.author)),
+        vec![
+            Diagnostic::AnswerDropped {
+                tag: tag(id, Purpose::Create),
+                reason: AnswerDrop::NotAnAnswer,
+            },
+            Diagnostic::AnswerDropped {
+                tag: tag(other, Purpose::Cancel),
+                reason: AnswerDrop::NotWaiting,
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended() {
     let mut p = Pair::new().unwrap();
     let id = p.created(0, 600_000).unwrap();
@@ -1320,6 +1420,74 @@ fn a_status_from_another_node_or_behind_is_not_applied() {
 }
 
 #[test]
+fn a_status_not_applied_names_its_task_its_sender_and_why() -> TestResult {
+    let mut p = Pair::new()?;
+    let (id, create) = p.create(0, 10_000)?;
+    let (pending, _) = p.deliver(1, &create, 9_000);
+    let notify = |p: &mut Pair, from: u8, bytes: &[u8]| {
+        p.author
+            .handle_notification(at(1), node(from), Some(id.channel()), bytes);
+        diagnostics(&outputs(&mut p.author))
+    };
+    let dropped = |src: Option<u8>, reason| Diagnostic::StatusDropped {
+        task: id,
+        src: src.map(node),
+        reason,
+    };
+    let running = status(id, TaskState::Running, b"")?;
+    let ok = status(id, TaskState::Done(Outcome::Ok), b"")?;
+    let inconsistent = encode(&Message::Status(TaskStatus {
+        task: id,
+        author: node(1),
+        owner: node(2),
+        assignee: eid("other")?,
+        kind: KIND,
+        state: TaskState::Running,
+        detail: Vec::new(),
+    }))?;
+    assert_eq!(
+        notify(&mut p, 3, &running),
+        vec![dropped(Some(3), StatusDrop::NotOwner)]
+    );
+    assert_eq!(
+        notify(&mut p, 2, &inconsistent),
+        vec![dropped(Some(2), StatusDrop::Inconsistent)]
+    );
+    assert!(notify(&mut p, 2, &running).is_empty());
+    p.author.handle_answered(at(2), create.tag, Some(&pending));
+    assert_eq!(
+        diagnostics(&outputs(&mut p.author)),
+        vec![dropped(None, StatusDrop::Behind)],
+        "the Status answering the Create came after a later one"
+    );
+    assert!(notify(&mut p, 2, &ok).is_empty());
+    let response = p
+        .author
+        .handle_request(at(3), node(2), Some(id.channel()), ms(1), &ok);
+    assert_eq!(decode(&response)?, Message::Receipt(id));
+    assert_eq!(
+        diagnostics(&outputs(&mut p.author)),
+        vec![dropped(Some(2), StatusDrop::AfterDone)]
+    );
+    let unheld = TaskId::from_bytes([0xee; 16]);
+    p.author.handle_notification(
+        at(4),
+        node(2),
+        Some(unheld.channel()),
+        &status(unheld, TaskState::Running, b"")?,
+    );
+    assert_eq!(
+        diagnostics(&outputs(&mut p.author)),
+        vec![Diagnostic::StatusDropped {
+            task: unheld,
+            src: Some(node(2)),
+            reason: StatusDrop::UnknownTask,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> TestResult {
     let mut owner = engine(2);
     owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
@@ -1404,6 +1572,47 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
         Err(PublishError::OwnedElsewhere(node(1)))
     );
     assert_eq!(low.counters().entities_dropped, 1);
+}
+
+#[test]
+fn an_entity_that_loses_names_its_publisher_both_versions_and_why() -> TestResult {
+    let mut low = engine(1);
+    let mut high = engine(2);
+    let first = high.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
+    let second = high.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
+    let mine = low.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
+    outputs(&mut low);
+    let publishes = published(&mut high);
+    for (t, p) in &publishes {
+        low.handle_published(at(1), node(2), t, p);
+    }
+    let x = eid("x")?;
+    assert_eq!(
+        diagnostics(&outputs(&mut low)),
+        [first.entity.version, second.entity.version].map(|version| Diagnostic::EntityDropped {
+            entity: x.clone(),
+            origin: node(2),
+            version,
+            held: mine.entity.version,
+            reason: EntityDrop::OwnedElsewhere,
+        })
+    );
+
+    let mut reader = engine(3);
+    for (t, p) in publishes.iter().rev() {
+        reader.handle_published(at(1), node(2), t, p);
+    }
+    assert_eq!(
+        diagnostics(&outputs(&mut reader)),
+        vec![Diagnostic::EntityDropped {
+            entity: x,
+            origin: node(2),
+            version: first.entity.version,
+            held: second.entity.version,
+            reason: EntityDrop::NotNewer,
+        }]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1758,6 +1967,19 @@ fn a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_c
     assert_eq!(reader.entities(at(0)).count(), 0);
     let counters = reader.counters();
     assert_eq!((counters.unsubscribed, counters.undecodable), (1, 1));
+    assert_eq!(
+        diagnostics(&outputs(&mut reader)),
+        vec![
+            Diagnostic::Unsubscribed {
+                entity: eid("car-a")?,
+                origin: node(2),
+            },
+            Diagnostic::Undecodable {
+                delivery: Delivery::Publish,
+                src: node(2),
+            },
+        ]
+    );
     Ok(())
 }
 
@@ -2135,7 +2357,14 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
     assert_eq!(response, encode(&Message::Unknown(id)).unwrap());
     assert_eq!(stranger.counters().cancels_dropped, 1);
     assert!(stranger.tasks().is_empty());
-    assert!(outputs(&mut stranger).is_empty());
+    assert_eq!(
+        outputs(&mut stranger),
+        vec![Output::Diagnostic(Diagnostic::CancelDropped {
+            task: id,
+            src: node(1),
+            reason: CancelDrop::OtherOwner,
+        })]
+    );
 }
 
 fn assert_stored_cancelled_by(owner: &mut Engine, id: TaskId, response: &[u8]) -> TestResult {
@@ -2354,8 +2583,21 @@ fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
     );
     assert_eq!(response, unknown);
     assert_eq!(p.owner.counters().cancels_dropped, 2);
-    assert!(!sends_anything(&outputs(&mut p.owner)));
+    let out = outputs(&mut p.owner);
+    assert!(!sends_anything(&out));
     assert_eq!(p.owner.task(&id).unwrap().state, TaskState::Pending);
+    assert_eq!(
+        diagnostics(&out),
+        [
+            (node(3), CancelDrop::Invalid),
+            (node(3), CancelDrop::OtherAuthor)
+        ]
+        .map(|(src, reason)| Diagnostic::CancelDropped {
+            task: id,
+            src,
+            reason
+        })
+    );
 }
 
 #[test]

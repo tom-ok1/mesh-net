@@ -15,12 +15,15 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, EntityId, EntityKind, EntityType, Event, NewEntity, NewTask, Outcome,
-    Pattern, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch, encode_body,
+    CoordinationHandle, EntityId, EntityKind, EntityType, Event, Messaging, NewEntity, NewTask,
+    Outcome, Pattern, RuntimeError, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView,
+    Watch, encode_body,
 };
+use coordination_proto::wire::{Entity, Message, TaskStatus};
 use messaging_link_memory::Air;
 use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tracing::Level;
 
 use crate::capture::{Capture, EventSeen, Seen, SpanSeen};
@@ -58,6 +61,18 @@ fn start(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<StartedOn> {
+    Ok(coordination_node::start_on(mesh_node(
+        air, seed, trust, dial,
+    )?)?)
+}
+
+/// The messaging node of [`start`], without coordination.
+fn mesh_node(
+    air: &Air,
+    seed: [u8; 32],
+    trust: &[[u8; 32]],
+    dial: &[[u8; 32]],
+) -> TestResult<Box<dyn Messaging>> {
     let mut config = LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect());
     config.protocol = Config {
         hello_interval_ms: 100,
@@ -75,9 +90,27 @@ fn start(
     };
     config.dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(coordination_node::start_on(
-        start_with_static(config, transport)?.node,
-    )?)
+    Ok(start_with_static(config, transport)?.node)
+}
+
+/// What [`forger`] is told to do with its messaging node.
+type Order = Box<dyn FnOnce(&mut dyn Messaging)>;
+
+/// Runs a messaging node with no coordination above it, which does what it is
+/// ordered: sends what a coordination node never would.
+async fn forger(
+    mut node: Box<dyn Messaging>,
+    mut orders: mpsc::UnboundedReceiver<Order>,
+) -> Result<(), RuntimeError> {
+    loop {
+        tokio::select! {
+            order = orders.recv() => match order {
+                Some(order) => order(node.as_mut()),
+                None => return Ok(()),
+            },
+            event = node.next() => drop(event?),
+        }
+    }
 }
 
 /// Lets `time` pass with whatever runs beside it.
@@ -337,6 +370,204 @@ fn pump() -> TestResult<Vec<u8>> {
     Ok(encode_body(&Pump { on: true })?)
 }
 
+/// The first seed of a station after C's whose node id is above C's, so that the
+/// entities it publishes lose to C's.
+fn above_c() -> TestResult<[u8; 32]> {
+    (74..=u8::MAX)
+        .map(|n| [n; 32])
+        .find(|seed| node_id(*seed) > node_id(SC))
+        .ok_or_else(|| "no seed above C".into())
+}
+
+/// What [`drops`] captured, with the task, the one it named that no node holds,
+/// and the forger's id.
+struct Dropped {
+    task: String,
+    unheld: String,
+    forger: String,
+    seen: Seen,
+}
+
+/// A and C linked, and D, a messaging node with no coordination, linked to A. C
+/// publishes `pump-c` and A creates a task for it, which C's agent runs. Then D
+/// sends A a Status of that task and of one nobody holds, `mark` as a notification,
+/// a notification on the task's channel, which A has not opened toward D, and
+/// publishes `pump-c` itself. `mark` is also the task's spec, its detail, the
+/// forged Statuses' detail and D's entity body.
+async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
+    let sd = above_c()?;
+    let air = Air::new();
+    let c = start(&air, SC, &[SA, sd], &[])?;
+    let a = start(&air, SA, &[SC, sd], &[SC])?;
+    let d = mesh_node(&air, sd, &[SA, SC], &[SA])?;
+    let (orders, ordered) = mpsc::unbounded_channel::<Order>();
+    let (ma, mc) = (a.handle.clone(), c.handle.clone());
+    let runners = async { tokio::join!(a.runner.run(), c.runner.run(), forger(d, ordered)) };
+    beside(runners, async {
+        let id = EntityId::new("pump-c")?;
+        let _subscription = until_seen(&ma, &mc, &id, &pump()?, DEADLINE).await?;
+        let mut agent = mc.agent().await?;
+        let (_, mut watch) = ma.watch_tasks().await?;
+        let task = ma.create_task_raw(new_task(&id, DEADLINE, mark)).await?;
+        tokio::time::timeout(Duration::from_secs(10), agent.next())
+            .await?
+            .ok_or("the agent stopped")?;
+        mc.update_task(task.id, TaskState::Running, mark.to_vec())
+            .await?;
+        task_event(
+            &mut watch,
+            task.id,
+            Duration::from_secs(10),
+            changed_to(TaskState::Running),
+        )
+        .await?
+        .ok_or("the author never saw the task run")?;
+        let forger_id = node_id(sd);
+        while !ma.messaging_status().await?.reachable.contains(&forger_id) {
+            pass(PROBE).await;
+        }
+
+        let (author, unheld) = (ma.node_id(), TaskId::from_bytes([0x5a; 16]));
+        let forged = |task| {
+            Message::Status(TaskStatus {
+                task,
+                author,
+                owner: mc.node_id(),
+                assignee: id.clone(),
+                kind: START,
+                state: TaskState::Done(Outcome::Ok),
+                detail: mark.to_vec(),
+            })
+            .encode()
+        };
+        let entity = Message::Entity(Entity {
+            kind: PUMP,
+            version: 1,
+            live: true,
+            lifetime_ms: 60_000,
+            accepts: Vec::new(),
+            body: mark.to_vec(),
+        })
+        .encode()?;
+        let (held, other, topic) = (forged(task.id)?, forged(unheld)?, id.topic().clone());
+        let channel = task.id.channel();
+        let (note, raw) = (mark.to_vec(), mark.to_vec());
+        let order: Order = Box::new(move |node| {
+            drop(node.notify(author, None, held));
+            drop(node.notify(author, None, other));
+            drop(node.notify(author, None, raw));
+            drop(node.open_channel(author, channel));
+            drop(node.notify(author, Some(channel), note));
+            drop(node.publish(topic, entity));
+        });
+        orders.send(order).map_err(|_| "the forger stopped")?;
+        pass(Duration::from_secs(1)).await;
+        Ok(Dropped {
+            task: task.id.to_string(),
+            unheld: unheld.to_string(),
+            forger: forger_id.to_string(),
+            seen: capture.seen(),
+        })
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_message_warns_with_its_reason_inside_the_span_of_a_task_held_here() -> TestResult
+{
+    let (capture, _guard) = Capture::install();
+    let dropped = drops(&capture, b"").await?;
+    let (seen, task, forger) = (
+        &dropped.seen,
+        dropped.task.as_str(),
+        dropped.forger.as_str(),
+    );
+    let [author, _, owner] = names([SA, SB, SC]);
+    let (at, span) = only(task_spans(seen, &author, task))?;
+    assert!(!span.closed, "the task ended");
+
+    let statuses: Vec<_> = seen.events_saying("status dropped").collect();
+    assert_eq!(statuses.len(), 2, "{statuses:?}");
+    for event in &statuses {
+        assert_eq!(event.level, Level::WARN);
+        assert_eq!(event.field("src"), Some(forger));
+        assert_eq!(
+            node_in(seen, event.span, "coordination"),
+            Some(author.as_str())
+        );
+    }
+    let held = only(inside(seen, at, "status dropped"))?;
+    assert_eq!(
+        (held.field("task"), held.field("reason")),
+        (Some(task), Some("not-owner"))
+    );
+    let unheld = statuses
+        .iter()
+        .find(|e| e.field("task") == Some(dropped.unheld.as_str()))
+        .ok_or("the Status of a task nobody holds was not named")?;
+    assert_eq!(unheld.field("reason"), Some("unknown-task"));
+    assert_eq!(seen.ancestor_named(unheld.span, "task"), None);
+    assert!(
+        task_spans(seen, &author, &dropped.unheld).is_empty(),
+        "a dropped Status opened a task span"
+    );
+
+    let entity = only(seen.events_saying("entity dropped").collect())?;
+    assert_eq!(entity.level, Level::WARN);
+    assert_eq!(
+        [
+            entity.field("entity"),
+            entity.field("origin"),
+            entity.field("reason")
+        ],
+        [Some("pump-c"), Some(forger), Some("owned-elsewhere")]
+    );
+    assert_eq!(entity.field("version"), Some("1"));
+    assert!(entity.field("held_version").is_some());
+    assert_eq!(
+        node_in(seen, entity.span, "coordination"),
+        Some(author.as_str())
+    );
+    assert_ne!(Some(owner.as_str()), entity.field("origin"));
+
+    let undecodable = only(
+        seen.events_saying("message dropped")
+            .filter(|e| e.field("reason") == Some("undecodable"))
+            .collect(),
+    )?;
+    assert_eq!(
+        [undecodable.field("src"), undecodable.field("class")],
+        [Some(forger), Some("notification")]
+    );
+    assert_eq!(
+        node_in(seen, undecodable.span, "coordination"),
+        Some(author.as_str())
+    );
+
+    let unopened = only(
+        seen.events_saying("message dropped")
+            .filter(|e| e.field("reason") == Some("unopened"))
+            .collect(),
+    )?;
+    assert_eq!(unopened.level, Level::WARN);
+    assert_eq!(
+        [
+            unopened.field("src"),
+            unopened.field("channel"),
+            unopened.field("class"),
+            unopened.field("reason")
+        ],
+        [
+            Some(forger),
+            Some(task),
+            Some("notification"),
+            Some("unopened")
+        ]
+    );
+    assert_eq!(node_in(seen, unopened.span, "node"), Some(author.as_str()));
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner() -> TestResult {
     let (capture, _guard) = Capture::install();
@@ -383,6 +614,27 @@ async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner()
         }
     }
     assert!(task_spans(seen, &relay, task).is_empty());
+    let relayed: Vec<_> = seen
+        .events_saying("message relayed")
+        .filter(|e| node_in(seen, e.span, "node") == Some(relay.as_str()))
+        .collect();
+    let classes: BTreeSet<_> = relayed.iter().filter_map(|e| e.field("class")).collect();
+    assert_eq!(
+        classes,
+        BTreeSet::from(["notification", "request", "response"])
+    );
+    for event in relayed {
+        assert_eq!(event.level, Level::DEBUG);
+        assert_eq!(event.field("channel"), Some(task), "{event:?}");
+        if let Some(src) = event.field("src")
+            && event.field("class") != Some("notification")
+        {
+            assert!(
+                request_by(seen, src, event.field("request")).is_some(),
+                "the relay names a request nobody made: {event:?}"
+            );
+        }
+    }
     let offered: Vec<_> = seen.events_saying("task offered").collect();
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].level, Level::INFO);
@@ -744,8 +996,16 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
         result: mark,
     };
     let followed = follow(&capture, &bytes).await?;
+    let dropped = drops(&capture, mark).await?;
     let seen = &followed.after;
     let [author, _, owner] = names([SA, SB, SC]);
+    assert!(seen.events_saying("message relayed").next().is_some());
+    for message in ["status dropped", "entity dropped", "message dropped"] {
+        assert!(
+            dropped.seen.events_saying(message).next().is_some(),
+            "nothing said {message:?}"
+        );
+    }
 
     let undecodable = only(seen.events_saying("entity body undecodable").collect())?;
     assert_eq!(undecodable.level, Level::WARN);
@@ -772,6 +1032,7 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
             .trim_end_matches(']')
             .to_owned(),
     ];
+    let seen = &dropped.seen;
     let texts = seen
         .spans
         .iter()

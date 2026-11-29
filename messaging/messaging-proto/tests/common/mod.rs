@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, LinkId, Node, Output, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, Node, Output, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
@@ -216,6 +216,16 @@ pub(crate) fn events(outputs: &[Output]) -> Vec<Event> {
         .iter()
         .filter_map(|out| match out {
             Output::Event(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn diagnostics(outputs: &[Output]) -> Vec<Diagnostic> {
+    outputs
+        .iter()
+        .filter_map(|out| match out {
+            Output::Diagnostic(diagnostic) => Some(diagnostic.clone()),
             _ => None,
         })
         .collect()
