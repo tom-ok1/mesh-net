@@ -5,10 +5,14 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, Output, RUN, TestResult, channel, copies, events, payload, sent, stamp};
+use common::{
+    Harness, Output, PEER_RUN, RUN, TestResult, channel, copies, diagnostics, events, payload,
+    sent, stamp,
+};
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
+    Diagnostic, LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
+    Timeout, Unroutable,
 };
 use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
@@ -110,6 +114,29 @@ fn request_times_out_exactly_once_at_its_deadline() -> TestResult {
 }
 
 #[test]
+fn a_request_that_reaches_its_deadline_names_itself_its_node_and_the_deadline_before_its_end()
+-> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
+    assert!(diagnostics(&h.drain()).is_empty());
+    h.advance(4_999);
+    let out = h.advance(1);
+    let named = Diagnostic::TimedOut {
+        request: id,
+        dst: h.id(1),
+        reason: Timeout::Deadline,
+    };
+    assert_eq!(diagnostics(&out), vec![named.clone()]);
+    let at = |wanted: &Output| out.iter().position(|o| o == wanted);
+    assert!(
+        at(&Output::Diagnostic(named)) < at(&Output::Event(Event::TimedOut { request: id })),
+        "the diagnostic came after the end it explains: {out:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_answered_request_never_times_out() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
@@ -145,6 +172,24 @@ fn a_response_after_the_timeout_is_counted_unmatched() -> TestResult {
 }
 
 #[test]
+fn an_unmatched_response_names_its_responder_and_the_request_it_names() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 1_000)?;
+    h.advance(1_000);
+    let reply = response(&h, 1, id, b"late");
+    assert_eq!(
+        diagnostics(&h.deliver(1, reply)),
+        vec![Diagnostic::Unmatched {
+            src: h.id(1),
+            dst: h.me(),
+            request: id,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_response_from_another_node_than_the_destination_matches_nothing() -> TestResult {
     let mut h = Harness::new(3)?;
     h.connect(1, 1);
@@ -174,6 +219,28 @@ fn retries_double_from_one_second_to_thirty() -> TestResult {
         ]
     );
     assert_eq!(h.node.counters().request_retransmissions, 10);
+    Ok(())
+}
+
+#[test]
+fn every_copy_after_the_first_names_its_request_its_node_and_its_link() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let id = h
+        .node
+        .request(h.now, h.id(1), None, payload(b"x"), 200_000)?;
+    assert!(
+        diagnostics(&h.drain()).is_empty(),
+        "the first copy is no retry"
+    );
+    let again = Diagnostic::Retransmitted {
+        request: id,
+        dst: h.id(1),
+        link: LinkId::from_raw(1),
+    };
+    assert_eq!(diagnostics(&h.advance(1_000)), vec![again.clone()]);
+    assert_eq!(diagnostics(&h.advance(2_000)), vec![again]);
+    assert_eq!(h.node.counters().request_retransmissions, 2);
     Ok(())
 }
 
@@ -470,6 +537,44 @@ fn the_1025th_request_times_out_the_one_with_the_earliest_deadline() -> TestResu
 }
 
 #[test]
+fn a_request_ended_to_make_room_says_so_and_names_its_node() -> TestResult {
+    let mut h = Harness::new(3)?;
+    let mut first = None;
+    for i in 0..MAX_PENDING_REQUESTS {
+        let deadline = 10_000 + u64::try_from(i)?;
+        let id = h
+            .node
+            .request(h.now, h.id(1), None, payload(b"x"), deadline)?;
+        first.get_or_insert(id);
+    }
+    assert!(diagnostics(&h.drain()).is_empty());
+
+    let later = h
+        .node
+        .request(h.now, h.id(2), None, payload(b"x"), 50_000)?;
+    assert_eq!(
+        diagnostics(&h.drain()),
+        vec![Diagnostic::TimedOut {
+            request: first.ok_or("no request")?,
+            dst: h.id(1),
+            reason: Timeout::MadeRoom,
+        }]
+    );
+    let newest = h.node.request(h.now, h.id(2), None, payload(b"x"), 1)?;
+    assert_ne!(later, newest);
+    assert_eq!(
+        diagnostics(&h.drain()),
+        vec![Diagnostic::TimedOut {
+            request: newest,
+            dst: h.id(2),
+            reason: Timeout::MadeRoom,
+        }],
+        "the new request has the earliest deadline"
+    );
+    Ok(())
+}
+
+#[test]
 fn pending_bytes_limit_times_out_early() -> TestResult {
     let mut h = Harness::new(2)?;
     let big = vec![0u8; MAX_PAYLOAD_LEN];
@@ -618,6 +723,88 @@ fn an_untrusted_claimed_source_is_counted() -> TestResult {
 }
 
 #[test]
+fn an_untrusted_claimed_source_is_named_with_its_frame() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let frame = Data {
+        src: stranger(),
+        dst: h.me(),
+        ttl: 4,
+        class: Class::Response(RequestId::from_raw(5)),
+        channel: None,
+        payload: payload(b"who"),
+    };
+    assert_eq!(
+        diagnostics(&h.deliver(1, frame)),
+        vec![Diagnostic::Untrusted {
+            src: stranger(),
+            dst: h.me(),
+            class: messaging_proto::MessageClass::Response(RequestId::from_raw(5)),
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_relay_names_the_frame_it_cannot_send_on_and_why_and_the_one_it_sends_on() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    let id = RequestId::from_raw(9);
+    let c = channel(3);
+    let mut frame = h.data_from(
+        1,
+        Class::Request {
+            id,
+            remaining_ms: 2_000,
+        },
+        stamp(c, PEER_RUN, 4),
+        b"on",
+    );
+    frame.dst = h.id(2);
+    let (one, two) = (h.id(1), h.id(2));
+    let named = move |reason| Diagnostic::Unroutable {
+        src: one,
+        dst: two,
+        class: messaging_proto::MessageClass::Request(id),
+        channel: Some(c),
+        reason,
+    };
+    let no_route = named(Unroutable::NoRoute);
+    assert_eq!(diagnostics(&h.deliver(1, frame.clone())), vec![no_route]);
+
+    h.connect(2, 2);
+    frame.ttl = 1;
+    let no_ttl = named(Unroutable::NoTtl);
+    assert_eq!(diagnostics(&h.deliver(1, frame.clone())), vec![no_ttl]);
+
+    frame.ttl = 2;
+    assert_eq!(
+        diagnostics(&h.deliver(1, frame)),
+        vec![Diagnostic::Relayed {
+            src: h.id(1),
+            dst: h.id(2),
+            class: messaging_proto::MessageClass::Request(id),
+            channel: Some(c),
+            link: LinkId::from_raw(2),
+        }]
+    );
+    let mut answer = h.data_from(2, Class::Response(id), None, b"back");
+    answer.dst = h.id(1);
+    assert_eq!(
+        diagnostics(&h.deliver(2, answer)),
+        vec![Diagnostic::Relayed {
+            src: h.id(2),
+            dst: h.id(1),
+            class: messaging_proto::MessageClass::Response(id),
+            channel: None,
+            link: LinkId::from_raw(1),
+        }]
+    );
+    assert_eq!(h.node.counters().frames_unroutable, 2);
+    Ok(())
+}
+
+#[test]
 fn a_relay_without_a_route_counts_the_frame() -> TestResult {
     let mut h = Harness::new(3)?;
     h.connect(1, 1);
@@ -638,12 +825,17 @@ fn a_relay_without_a_route_counts_the_frame() -> TestResult {
 }
 
 #[test]
-fn a_frame_that_does_not_decode_is_counted() -> TestResult {
+fn a_frame_that_does_not_decode_is_counted_and_names_its_link() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     h.node
         .receive(h.now, LinkId::from_raw(1), &[0xff, 0x00, 0x01]);
-    assert!(h.drain().is_empty());
+    assert_eq!(
+        h.drain(),
+        vec![Output::Diagnostic(Diagnostic::Malformed {
+            link: LinkId::from_raw(1)
+        })]
+    );
     assert_eq!(h.node.counters().frames_malformed, 1);
     Ok(())
 }

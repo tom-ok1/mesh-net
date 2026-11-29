@@ -7,9 +7,10 @@ use std::rc::Rc;
 
 use messaging_proto::RETRY_BURST;
 use messaging_sim::{
-    ChannelId, Config, DataClass, DataFault, Event, LinkId, MessageError, NodeKey, RequestId,
-    ResponseToken, Sim, Time,
+    ChannelId, Config, Counters, DataClass, DataFault, Diagnostic, Event, LinkId, MessageClass,
+    MessageError, NodeKey, RequestId, ResponseToken, Sim, Time, Timeout, Unroutable,
 };
+use messaging_wire::{Class, Data, Frame, Payload};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -290,6 +291,139 @@ fn every_request_gets_exactly_one_result_under_random_flaps() -> TestResult {
     }
     assert!(checked > 500, "only {checked} requests checked");
     assert!(answered > checked / 2, "{answered} of {checked} answered");
+    Ok(())
+}
+
+/// Adds the counters of `more` to `total`.
+fn add(total: &mut Counters, more: Counters) {
+    total.requests_timed_out += more.requests_timed_out;
+    total.requests_timed_out_early += more.requests_timed_out_early;
+    total.request_retransmissions += more.request_retransmissions;
+    total.responses_unmatched += more.responses_unmatched;
+    total.responses_stale += more.responses_stale;
+    total.notifications_stale += more.notifications_stale;
+    total.notifications_unopened += more.notifications_unopened;
+    total.messages_old_run += more.messages_old_run;
+    total.messages_untrusted += more.messages_untrusted;
+    total.frames_unroutable += more.frames_unroutable;
+    total.frames_malformed += more.frames_malformed;
+}
+
+#[test]
+fn every_node_names_as_many_messages_of_each_kind_as_it_counts_under_random_flaps() -> TestResult {
+    let mut counted = Counters::default();
+    let mut relayed = 0;
+    let mut restarted = 0;
+    for seed in 0..40 {
+        let (sim, _, crashes) = flapping(seed)?;
+        sim.check_diagnostics()?;
+        restarted += crashes.iter().map(Vec::len).sum::<usize>();
+        for i in 0..sim.len() {
+            add(&mut counted, sim.counters(i));
+            relayed += sim
+                .diagnostics(i)
+                .iter()
+                .filter(|(_, d)| matches!(d, Diagnostic::Relayed { .. }))
+                .count();
+        }
+    }
+    assert!(
+        restarted > 0,
+        "no node restarted, so no count started again"
+    );
+    assert!(relayed > 0, "no frame was relayed");
+    let kinds = [
+        counted.requests_timed_out,
+        counted.request_retransmissions,
+        counted.frames_unroutable,
+        counted.responses_unmatched,
+    ];
+    assert!(
+        kinds.iter().all(|n| *n > 0),
+        "the flaps left a kind uncounted: {counted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() -> TestResult {
+    let (mut sim, links) = line(9, 3)?;
+    let (zero, two) = (sim.id(0).ok_or("no 0")?, sim.id(2).ok_or("no 2")?);
+    let asked = sim.now();
+    let id = sim.request(0, 2, None, b"q", 10_000)?;
+    run_answering(&mut sim, 500)?;
+    let relayed: Vec<_> = sim.diagnostics(1).iter().map(|(_, d)| d.clone()).collect();
+    assert_eq!(
+        relayed,
+        vec![
+            Diagnostic::Relayed {
+                src: zero,
+                dst: two,
+                class: MessageClass::Request(id),
+                channel: None,
+                link: links[1],
+            },
+            Diagnostic::Relayed {
+                src: two,
+                dst: zero,
+                class: MessageClass::Response(id),
+                channel: None,
+                link: links[0],
+            },
+        ]
+    );
+    let answered = asked.plus_millis(500);
+    assert!(
+        sim.diagnostics(1)
+            .iter()
+            .all(|(at, _)| *at > asked && *at < answered),
+        "{:?}",
+        sim.diagnostics(1)
+    );
+
+    let stray = Frame::Data(Data {
+        src: zero,
+        dst: NodeKey::from_seed([77; 32]).node_id(),
+        ttl: 4,
+        class: Class::Notification,
+        channel: None,
+        payload: Payload::new(b"lost".to_vec())?,
+    });
+    sim.inject(1, links[0], &stray.encode());
+    sim.inject(1, links[0], &[0xff]);
+    let injected = sim.now();
+    assert_eq!(
+        sim.diagnostics(1)[2..],
+        [
+            (
+                injected,
+                Diagnostic::Unroutable {
+                    src: zero,
+                    dst: NodeKey::from_seed([77; 32]).node_id(),
+                    class: MessageClass::Notification,
+                    channel: None,
+                    reason: Unroutable::NoRoute,
+                }
+            ),
+            (injected, Diagnostic::Malformed { link: links[0] }),
+        ]
+    );
+    assert_eq!(sim.counters(1).frames_unroutable, 1);
+    assert_eq!(sim.counters(1).frames_malformed, 1);
+    sim.check_diagnostics()?;
+
+    let late = sim.request(0, 2, None, b"q", 1_000)?;
+    sim.disconnect(links[1]);
+    sim.run_for(2_000)?;
+    let ended = sim.diagnostics(0).iter().find_map(|(_, d)| match d {
+        Diagnostic::TimedOut {
+            request,
+            dst,
+            reason,
+        } if *request == late => Some((*dst, *reason)),
+        _ => None,
+    });
+    assert_eq!(ended, Some((two, Timeout::Deadline)));
     Ok(())
 }
 

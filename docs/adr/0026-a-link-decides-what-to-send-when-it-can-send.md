@@ -5,8 +5,9 @@ run on `limited-9k6`. The owner decided on 2026-11-29 that the schedule lives in
 that what is unsent when a link ends is counted, that the lanes wait, and that the
 rest is built. Amends ADR 0002 (the writer queue, and what a link may hold),
 ADR 0005 (droppable frames, and "queues stay first in, first out"), ADR 0019 (L4,
-L6, N5 and N10 reworded, six new rows) and ADR 0021 (`remaining_ms`, giving up a
-request, the author's rules). The wire format does not change. "Built" says what
+L6, N5 and N10 reworded, six new rows), ADR 0021 (`remaining_ms`, giving up a
+request, the author's rules) and ADR 0024 (the diagnostics of the schedule, the end
+of a `request` span, and what `full-queue` means). The wire format does not change. "Built" says what
 exists, what building it changed and what the runs gave.
 
 ## Context
@@ -489,11 +490,59 @@ ADR 0019 has the rows, and the lines of T2, T6 and L4 for `limited-9k6` in
   link had not sent is counted (N5). In that play the link ends three times and
   nine frames are counted.
 
+### Written against ADR 0024
+
+ADR 0024 landed first and this ADR was merged onto it. The schedule grows no counter
+itself: it records each count through the node's tally, and so names what it counts.
+`Diagnostic` gains nine variants. Each is one event of messaging-runtime, in the
+span of the link it names, but a copy of a request of this node, which is in the
+span of its request while that is open.
+
+| Counter | Diagnostic | It names | Event |
+|---|---|---|---|
+| `publishes_dropped` | `PublishDropped` | `origin`, `seq` of the one not sent, the link, the reason | DEBUG "publish dropped", `replaced` or `not-newer`; WARN, `full-queue` |
+| `lsas_replaced` | `LsaReplaced` | `origin`, `seq` of the one not sent, the link | DEBUG "lsa dropped", `replaced` |
+| `lsas_expired_unsent` | `LsaExpired` | `origin`, `seq`, the link | WARN "lsa dropped", `expired` |
+| `request_copies_replaced` | `CopyReplaced` | `src`, `dst`, the request id, the link | DEBUG, `replaced` |
+| `responses_replaced` | `ResponseReplaced` | the responder, the requester, the request id, the link | DEBUG "message dropped", `replaced` |
+| `request_copies_expired` | `CopyExpired` | `src`, `dst`, the request id, the link | DEBUG, `expired` |
+| `request_copies_ended` | `CopyEnded` | `src` (this node), `dst`, the request id, the link | DEBUG, `ended` |
+| `links_ended_full_queue` | `LinkFull` | the link | none of its own: the link's "link down" is a WARN with `full-queue` |
+| `frames_unsent_at_link_end` | `UnsentAtLinkEnd` | the link, the frames, and how many were requests, responses and notifications | WARN "frames unsent at link end" if any was, else DEBUG |
+
+- A copy of a request says "request copy dropped" inside its `request` span when it
+  is this node's and the span is open, and "message dropped" in the link's span
+  otherwise, with `src`, `dst`, `class` and `request` as ADR 0024 names a response.
+  Neither is a WARN: a request of this node that times out still gives one WARN,
+  "request timed out".
+- `UnsentAtLinkEnd` grows its counter by the frames it names, a Hello owed counting
+  as one, and is not recorded when nothing waited. The simulators' check, which
+  compares the whole of `Counters`, covers it and the eight others.
+- `frames_handed_at_link_end` of messaging-runtime is one WARN, "frames handed to
+  the link unsent at link end", with `frames`, in the link's span.
+- `Relayed` and `Retransmitted` are recorded when the frame is placed in the
+  schedule of the link, where the decision is made, not when it leaves.
+- `full-queue` now means that a byte limit of the schedule was passed: the messages
+  of a link (S7), which ends it, or its publishes (S8), which drops the one that
+  waited longest. The writer queue it named is gone.
+- New `reason` words: `replaced`, `expired`, `ended`; `not-newer` now also names a
+  publish older than the one waiting. New fields: `frames`, `requests`, `responses`,
+  `notifications`, counts on "frames unsent at link end". The `input` of a `turn`
+  gains `sent`, the writer of a link telling that its `send` returned.
+- A `request` span also closes when the request is abandoned, at the call, with a
+  DEBUG "request abandoned" inside it and no "request timed out". coordination-node
+  abandons inside its flush, before it decides whether a task's span ends, so an
+  abandoned Create no longer holds its task's span open.
+
 ### The runs
 
-- `cargo xtask ci`: all gates passed; 684 tests and the 37 simulations of 100 nodes.
-- `cargo xtask ddil`, three seeds and six scenarios: three verdicts differ from the
-  expectations, and no other.
+- Before ADR 0024 was merged: `cargo xtask ci` passed, 684 tests and the 37
+  simulations of 100 nodes.
+- With ADR 0024 merged: `cargo xtask ci` passed, 745 tests and the simulations of
+  100 nodes, and the measures below did not move.
+- `cargo xtask ddil`, three seeds and six scenarios, both times: three verdicts
+  differ from the expectations as they were, and no other. With the three lines
+  changed, no verdict differs.
 
 | Row on `limited-9k6` | Expected | Seen |
 |----------------------|----------|------|
@@ -562,7 +611,8 @@ E5, and ADR 0023 states V1 for clear links only.
 
 - The tests of Done when: `messaging-proto/tests/schedule.rs` (S1 to S12 and S14, by
   hand-fed frames) and `tests/request.rs` (`abandon`), `messaging-sim/tests/rate.rs`,
-  `messaging-runtime/tests/memory.rs`, `messaging-link-quinn/tests/send_window.rs`
+  `messaging-runtime/tests/memory.rs` and `tests/trace.rs` (the events of the
+  schedule), `messaging-link-quinn/tests/send_window.rs`
   (L17), `messaging-node/tests/slow_link.rs`, `coordination-proto/tests/engine.rs`
   (A11) and `tests/contract.rs` (the property test), `coordination-sim/tests/tasks.rs`
   and `tests/cancel.rs`.

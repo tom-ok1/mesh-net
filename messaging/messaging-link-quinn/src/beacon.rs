@@ -260,7 +260,12 @@ impl Beacon for LinkLocalBeacon {
                     true
                 }
                 None => {
-                    if self.receiver.join_multicast_v6(&GROUP, index).is_err() {
+                    if let Err(error) = self.receiver.join_multicast_v6(&GROUP, index) {
+                        tracing::warn!(
+                            interface = index,
+                            %error,
+                            "beacon cannot join the multicast group"
+                        );
                         continue;
                     }
                     let Ok(sender) = sender_socket(index) else {

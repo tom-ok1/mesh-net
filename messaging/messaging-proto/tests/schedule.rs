@@ -3,7 +3,9 @@
 //! link can send.
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, Counters, Event, LinkId, Node, Output, Run, Time};
+use messaging_proto::{
+    Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
+};
 use messaging_wire::{
     Class, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload, Publish, Subscriptions,
     Topic,
@@ -705,5 +707,354 @@ fn the_waiting_copies_of_an_answered_request_leave_every_link() -> TestResult {
     assert_eq!(datas(&h.take_all(0)?), []);
     assert_eq!(datas(&h.take_all(1)?), []);
     assert_eq!(h.counters().request_copies_ended, 2);
+    Ok(())
+}
+
+fn diagnostics(outputs: Vec<Output>) -> Vec<Diagnostic> {
+    outputs
+        .into_iter()
+        .filter_map(|out| match out {
+            Output::Diagnostic(diagnostic) => Some(diagnostic),
+            _ => None,
+        })
+        .collect()
+}
+
+/// docs/adr/0024, docs/adr/0026 S6, S9: a publish replaced by a newer one and a
+/// publish older than the one waiting each name the publish not sent, its link and
+/// why.
+#[test]
+fn a_replaced_or_older_publish_names_its_origin_its_seq_its_link_and_why() -> TestResult {
+    let mut h = Harness::star(3, config(), &[(2, &["**"])])?;
+    h.publish_from(1, 1, 10, "a")?;
+    h.publish_from(1, 1, 11, "a")?;
+    h.publish_from(1, 1, 9, "a")?;
+    let one = h.id(1);
+    let named = |seq, reason| Diagnostic::PublishDropped {
+        origin: one,
+        seq,
+        link: link(2),
+        reason,
+    };
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [
+            named(10, PublishDrop::Replaced),
+            named(9, PublishDrop::NotNewer)
+        ]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S8, S9: the publish dropped at the byte limit of a
+/// link is named, the one that waited longest.
+#[test]
+fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
+    let len = NodeKey::from_seed([2; 32])
+        .sign_publish(1, topic("a")?, payload(b"a"), 8)
+        .into_publish()
+        .encoded_len();
+    let limited = Config {
+        link_publish_bytes: 2 * len + len / 2,
+        ..config()
+    };
+    let mut h = Harness::star(3, limited, &[(2, &["**"])])?;
+    h.publish_from(1, 1, 1, "a")?;
+    h.publish_from(1, 1, 2, "b")?;
+    h.publish_from(1, 1, 3, "c")?;
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [Diagnostic::PublishDropped {
+            origin: h.id(1),
+            seq: 1,
+            link: link(2),
+            reason: PublishDrop::Full,
+        }]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S3, S9: an LSA that gave way to a newer one names its
+/// origin, its seq and its link; so does one whose lifetime was gone when the link
+/// took a frame.
+#[test]
+fn a_replaced_or_expired_lsa_names_its_origin_its_seq_and_its_link() -> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    let origin = h.id(2);
+    let first = h.lsa(2, 2, &[0], &[], 50_000)?;
+    h.lsa(2, 2, &[0], &[], 50_000)?;
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [Diagnostic::LsaReplaced {
+            origin,
+            seq: first,
+            link: link(1),
+        }]
+    );
+    h.take_all(1)?;
+    let late = h.lsa(2, 2, &[0], &[], 1_000)?;
+    h.outputs();
+    h.now = h.now.plus_millis(2_000);
+    h.take_all(1)?;
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [Diagnostic::LsaExpired {
+            origin,
+            seq: late,
+            link: link(1),
+        }]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S4, S9: a copy replaced by a retry names its request,
+/// before the retry says it was sent again.
+#[test]
+fn a_replaced_copy_names_its_request_and_its_link() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    let request = h
+        .node
+        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
+    h.outputs();
+    h.now = h.now.plus_millis(1_000);
+    h.node.handle_timeout(h.now);
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [
+            Diagnostic::CopyReplaced {
+                src: h.me(),
+                dst: h.id(1),
+                request,
+                link: link(1),
+            },
+            Diagnostic::Retransmitted {
+                request,
+                dst: h.id(1),
+                link: link(1),
+            }
+        ]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S4, S9: a replaced response names its responder, the
+/// node that asked, the request and its link.
+#[test]
+fn a_replaced_response_names_its_request_and_its_link() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    let id = messaging_wire::RequestId::from_raw(3);
+    let request = Data {
+        src: h.id(1),
+        dst: h.me(),
+        ttl: 8,
+        class: Class::Request {
+            id,
+            remaining_ms: 5_000,
+        },
+        channel: None,
+        payload: payload(b"ask"),
+    };
+    h.node
+        .receive(h.now, link(1), &Frame::Data(request).encode());
+    let token = h
+        .outputs()
+        .into_iter()
+        .find_map(|out| match out {
+            Output::Event(Event::Request { token, .. }) => Some(token),
+            _ => None,
+        })
+        .ok_or("the request was not handed over")?;
+    h.node.respond(token, payload(b"old"))?;
+    h.node.respond(token, payload(b"new"))?;
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [Diagnostic::ResponseReplaced {
+            src: h.me(),
+            dst: h.id(1),
+            request: id,
+            link: link(1),
+        }]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S5, S9: a copy with no time left when the link takes
+/// it names its request and its link; so does a relayed one, and a copy still waiting
+/// when its request reaches its deadline, before the request's own end.
+#[test]
+fn a_copy_with_no_time_left_names_its_request_and_its_link() -> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    let mine = h.node.request(h.now, h.id(1), None, payload(b"ask"), 100)?;
+    let id = messaging_wire::RequestId::from_raw(7);
+    let copy = relayed(
+        &h,
+        Class::Request {
+            id,
+            remaining_ms: 100,
+        },
+    );
+    h.node.receive(h.now, link(1), &Frame::Data(copy).encode());
+    h.outputs();
+    h.now = h.now.plus_millis(100);
+    h.take_all(1)?;
+    h.take_all(2)?;
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [
+            Diagnostic::CopyExpired {
+                src: h.me(),
+                dst: h.id(1),
+                request: mine,
+                link: link(1),
+            },
+            Diagnostic::CopyExpired {
+                src: h.id(1),
+                dst: h.id(2),
+                request: id,
+                link: link(2),
+            }
+        ]
+    );
+
+    let waiting = h.node.request(h.now, h.id(1), None, payload(b"ask"), 100)?;
+    h.outputs();
+    h.now = h.now.plus_millis(100);
+    h.node.handle_timeout(h.now);
+    assert_eq!(
+        diagnostics(h.outputs()),
+        [
+            Diagnostic::CopyExpired {
+                src: h.me(),
+                dst: h.id(1),
+                request: waiting,
+                link: link(1),
+            },
+            Diagnostic::TimedOut {
+                request: waiting,
+                dst: h.id(1),
+                reason: Timeout::Deadline,
+            }
+        ]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S5, S9: a copy that waits when its request is
+/// answered, or given up, names its request and its link.
+#[test]
+fn a_copy_of_an_ended_request_names_its_request_and_its_link() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    let answered = h
+        .node
+        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
+    h.outputs();
+    let response = Data {
+        src: h.id(1),
+        dst: h.me(),
+        ttl: 8,
+        class: Class::Response(answered),
+        channel: None,
+        payload: payload(b"done"),
+    };
+    h.node
+        .receive(h.now, link(1), &Frame::Data(response).encode());
+    let (me, one) = (h.me(), h.id(1));
+    let ended = |request| Diagnostic::CopyEnded {
+        src: me,
+        dst: one,
+        request,
+        link: link(1),
+    };
+    assert_eq!(diagnostics(h.outputs()), [ended(answered)]);
+
+    let abandoned = h
+        .node
+        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
+    h.outputs();
+    h.node.abandon(abandoned);
+    assert_eq!(diagnostics(h.outputs()), [ended(abandoned)]);
+    assert_eq!(h.counters().request_copies_ended, 2);
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S7, S14: a link ended at the limit of its messages
+/// says so, then names what waited for it and of which kind, before it is closed.
+#[test]
+fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
+    let h = Harness::star(2, config(), &[])?;
+    let len = Data {
+        src: h.me(),
+        dst: h.id(1),
+        ttl: config().default_ttl,
+        class: Class::Notification,
+        channel: None,
+        payload: payload(b"x"),
+    }
+    .encoded_len();
+    let limited = Config {
+        link_message_bytes: 2 * len + len / 2,
+        ..config()
+    };
+    let mut h = Harness::star(2, limited, &[])?;
+    for _ in 0..3 {
+        h.node.notify(h.id(1), None, payload(b"x"))?;
+    }
+    let outputs = h.outputs();
+    let close = outputs
+        .iter()
+        .position(|out| *out == Output::Close { link: link(1) })
+        .ok_or("the link was not closed")?;
+    let named: Vec<Diagnostic> = diagnostics(outputs.get(..close).unwrap_or_default().to_vec());
+    assert_eq!(
+        named,
+        [
+            Diagnostic::LinkFull { link: link(1) },
+            Diagnostic::UnsentAtLinkEnd {
+                link: link(1),
+                frames: 3,
+                requests: 0,
+                responses: 0,
+                notifications: 3,
+            }
+        ]
+    );
+    Ok(())
+}
+
+/// docs/adr/0024, docs/adr/0026 S14: what waited for a link that went down is named
+/// by kind, a Hello it owed counting as a frame, and a link with nothing waiting
+/// names nothing.
+#[test]
+fn what_waited_for_a_link_that_went_down_is_named_by_kind() -> TestResult {
+    let mut h = Harness::star(3, config(), &[(1, &["**"])])?;
+    h.node
+        .request(h.now, h.id(1), None, payload(b"ask"), 2 * HELLO_MS)?;
+    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.publish(topic("a")?, payload(b"a"));
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.node.handle_timeout(h.now);
+    let unsent = |outputs: Vec<Output>| -> Vec<Diagnostic> {
+        diagnostics(outputs)
+            .into_iter()
+            .filter(|d| matches!(d, Diagnostic::UnsentAtLinkEnd { .. }))
+            .collect()
+    };
+    h.node.link_down(h.now, link(1));
+    let first = unsent(h.outputs());
+    h.take_all(2)?;
+    h.outputs();
+    h.node.link_down(h.now, link(2));
+    assert_eq!(unsent(h.outputs()), []);
+    assert_eq!(
+        first,
+        [Diagnostic::UnsentAtLinkEnd {
+            link: link(1),
+            frames: 4,
+            requests: 1,
+            responses: 0,
+            notifications: 1,
+        }]
+    );
+    assert_eq!(h.counters().frames_unsent_at_link_end, 4);
     Ok(())
 }

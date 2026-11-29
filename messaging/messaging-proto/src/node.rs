@@ -16,6 +16,7 @@ use self::channel::Channel;
 use self::request::Requests;
 use self::schedule::{Schedule, Taken};
 use crate::config::{Config, ConfigError};
+use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::spf;
 use crate::time::Time;
@@ -89,6 +90,9 @@ pub enum Output {
     /// publish on a topic it subscribes to, how one of its requests ended, or what it
     /// learned about another node.
     Event(Event),
+    /// Something the node dropped, ended or sent again, or a Data frame it relayed
+    /// (docs/adr/0024). The caller has nothing to do but report it.
+    Diagnostic(Diagnostic),
 }
 
 /// [`Node::subscribe`] would hold more than [`MAX_SUBSCRIPTIONS`] patterns.
@@ -150,7 +154,7 @@ pub struct Node {
     next_number: u64,
     runs: BTreeMap<NodeId, u64>,
     reported: BTreeSet<NodeId>,
-    counters: Counters,
+    tally: Tally,
     burst: usize,
     latest: Time,
     overfull: BTreeSet<LinkId>,
@@ -198,7 +202,7 @@ impl Node {
             next_number: 1,
             runs: BTreeMap::new(),
             reported: BTreeSet::new(),
-            counters: Counters::default(),
+            tally: Tally::default(),
             burst: 0,
             latest: now,
             overfull: BTreeSet::new(),
@@ -231,7 +235,7 @@ impl Node {
         self.at(now);
         self.burst = 0;
         let before = self.two_way_links();
-        let mut schedule = Schedule::new();
+        let mut schedule = Schedule::new(link);
         schedule.owe_hello();
         let replaced = self.links.insert(
             link,
@@ -271,7 +275,7 @@ impl Node {
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(now, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
-            Err(_) => self.counters.frames_malformed += 1,
+            Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
     }
@@ -415,7 +419,7 @@ impl Node {
             let Some(state) = self.links.remove(&link) else {
                 continue;
             };
-            self.counters.links_ended_full_queue += 1;
+            self.diagnose(Diagnostic::LinkFull { link });
             self.forget_link(Some(state));
             self.outputs.push_back(Output::Close { link });
             self.after_adjacency_change(now, &before);
@@ -425,14 +429,15 @@ impl Node {
     /// Counts what waited for a link that is gone (docs/adr/0026, S14).
     fn forget_link(&mut self, link: Option<LinkState>) {
         if let Some(link) = link {
-            self.counters.frames_unsent_at_link_end += link.schedule.frames();
+            link.schedule.end(&mut self.tally.report(&mut self.outputs));
         }
     }
 
     /// The next frame to send on `link`, made now, or `None` if nothing waits for it
     /// (docs/adr/0026, S1 to S6). The caller asks when `link` can take a frame: at
     /// once, or when the link took the last one. This is the only way a frame
-    /// leaves the node.
+    /// leaves the node. An LSA or a copy of a request found expired on the way is
+    /// dropped and leaves as an [`Output::Diagnostic`].
     ///
     /// ```
     /// use messaging_identity::{NodeKey, TrustedKeys};
@@ -454,10 +459,8 @@ impl Node {
         let me = self.node_id();
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let state = self.links.get_mut(&link)?;
-        let frame = match state
-            .schedule
-            .take(now, hop_decrement_ms, &mut self.counters)?
-        {
+        let mut report = self.tally.report(&mut self.outputs);
+        let frame = match state.schedule.take(now, hop_decrement_ms, &mut report)? {
             Taken::Hello => Frame::Hello(Hello {
                 sender: me,
                 heard: state.heard.then_some(state.peer),
@@ -470,7 +473,7 @@ impl Node {
     /// What this node dropped, timed out or sent again since it started.
     #[must_use]
     pub fn counters(&self) -> Counters {
-        self.counters
+        self.tally.counters()
     }
 
     /// The earliest time [`Node::handle_timeout`] has work to do.
@@ -649,9 +652,11 @@ impl Node {
         let limit = self.config.link_publish_bytes;
         for link in targets {
             if let Some(state) = self.links.get_mut(&link) {
-                state
-                    .schedule
-                    .queue_publish(publish.clone(), limit, &mut self.counters);
+                state.schedule.queue_publish(
+                    publish.clone(),
+                    limit,
+                    &mut self.tally.report(&mut self.outputs),
+                );
             }
         }
     }
@@ -664,10 +669,25 @@ impl Node {
             self.deliver_here(data);
             return;
         }
-        let route = self.routes.get(&data.dst).copied();
-        let Some(link) = route.filter(|_| data.ttl > 1) else {
-            self.counters.frames_unroutable += 1;
-            return;
+        let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));
+        let channel = data.channel.map(|stamp| stamp.id);
+        let route = match self.routes.get(&data.dst).copied() {
+            None => Err(Unroutable::NoRoute),
+            Some(_) if data.ttl <= 1 => Err(Unroutable::NoTtl),
+            Some(link) => Ok(link),
+        };
+        let link = match route {
+            Ok(link) => link,
+            Err(reason) => {
+                self.diagnose(Diagnostic::Unroutable {
+                    src,
+                    dst,
+                    class,
+                    channel,
+                    reason,
+                });
+                return;
+            }
         };
         let deadline = match data.class {
             Class::Request { remaining_ms, .. } => Some(now.plus_millis(remaining_ms)),
@@ -681,6 +701,13 @@ impl Node {
             },
             deadline,
         );
+        self.diagnose(Diagnostic::Relayed {
+            src,
+            dst,
+            class,
+            channel,
+            link,
+        });
     }
 
     fn after_adjacency_change(&mut self, now: Time, before: &BTreeMap<LinkId, NodeId>) {
@@ -773,7 +800,9 @@ impl Node {
 
     fn queue_lsa(&mut self, link: LinkId, entry: Entry) {
         if let Some(state) = self.links.get_mut(&link) {
-            state.schedule.queue_lsa(entry, &mut self.counters);
+            state
+                .schedule
+                .queue_lsa(entry, &mut self.tally.report(&mut self.outputs));
         }
     }
 
@@ -785,13 +814,10 @@ impl Node {
         let Some(state) = self.links.get_mut(&link) else {
             return;
         };
-        state
-            .schedule
-            .queue_message(data, deadline, &mut self.counters);
+        let mut report = self.tally.report(&mut self.outputs);
+        state.schedule.queue_message(data, deadline, &mut report);
         if state.schedule.message_bytes() > limit {
-            state
-                .schedule
-                .drop_expired_copies(self.latest, &mut self.counters);
+            state.schedule.drop_expired_copies(self.latest, &mut report);
             if state.schedule.message_bytes() > limit {
                 self.overfull.insert(link);
             }
@@ -811,6 +837,11 @@ impl Node {
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
             |id| adjacency.get(id).copied(),
         );
+    }
+
+    /// Counts `diagnostic` and hands it to the caller.
+    fn diagnose(&mut self, diagnostic: Diagnostic) {
+        self.tally.record(&mut self.outputs, diagnostic);
     }
 }
 

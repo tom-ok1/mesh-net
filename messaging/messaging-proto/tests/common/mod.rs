@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_identity::{NodeKey, TrustedKeys};
-use messaging_proto::{Config, LinkId, Node, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
@@ -22,26 +22,38 @@ pub(crate) enum Output {
     Close { link: LinkId },
     /// The node handed its owner `event`.
     Event(Event),
+    /// The node counted what `diagnostic` names.
+    Diagnostic(Diagnostic),
 }
 
 /// The links a test may bring up, by raw id.
 pub(crate) const LINKS: u64 = 64;
 
 /// Drains the outputs of `node`, then lets every link take every frame waiting for
-/// it at `now`, as a link faster than anything the node gives it.
+/// it at `now`, as a link faster than anything the node gives it, with what taking
+/// a frame gave in an output after it.
 pub(crate) fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
-    let mut out: Vec<Output> = std::iter::from_fn(|| node.poll_output())
-        .map(|output| match output {
-            messaging_proto::Output::Close { link } => Output::Close { link },
-            messaging_proto::Output::Event(event) => Output::Event(event),
-        })
-        .collect();
+    let mut out = Vec::new();
+    drain_outputs(node, &mut out);
     for link in (0..LINKS).map(LinkId::from_raw) {
-        while let Some(bytes) = node.poll_transmit(now, link) {
+        loop {
+            let frame = node.poll_transmit(now, link);
+            drain_outputs(node, &mut out);
+            let Some(bytes) = frame else { break };
             out.push(Output::Transmit { link, bytes });
         }
     }
     out
+}
+
+fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
+    out.extend(
+        std::iter::from_fn(|| node.poll_output()).map(|output| match output {
+            messaging_proto::Output::Close { link } => Output::Close { link },
+            messaging_proto::Output::Event(event) => Output::Event(event),
+            messaging_proto::Output::Diagnostic(diagnostic) => Output::Diagnostic(diagnostic),
+        }),
+    );
 }
 
 pub(crate) const RUN: u64 = 1;
@@ -248,6 +260,16 @@ pub(crate) fn events(outputs: &[Output]) -> Vec<Event> {
         .iter()
         .filter_map(|out| match out {
             Output::Event(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn diagnostics(outputs: &[Output]) -> Vec<Diagnostic> {
+    outputs
+        .iter()
+        .filter_map(|out| match out {
+            Output::Diagnostic(diagnostic) => Some(diagnostic.clone()),
             _ => None,
         })
         .collect()

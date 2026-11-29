@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 use messaging_proto::Time;
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
+use tracing::{Instrument, Span};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
@@ -91,12 +92,14 @@ async fn wait_until(deadline: Instant) {
 #[derive(Debug)]
 pub(crate) struct Supervisor<T> {
     tasks: JoinSet<T>,
+    span: Span,
 }
 
 impl<T: Send + 'static> Supervisor<T> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(span: Span) -> Self {
         Self {
             tasks: JoinSet::new(),
+            span,
         }
     }
 
@@ -105,7 +108,7 @@ impl<T: Send + 'static> Supervisor<T> {
         reason = "R-003: the supervisor is the single spawn site; exits and panics come back through next_exit"
     )]
     pub(crate) fn spawn(&mut self, task: impl Future<Output = T> + Send + 'static) -> AbortHandle {
-        self.tasks.spawn(task)
+        self.tasks.spawn(task.instrument(self.span.clone()))
     }
 
     pub(crate) async fn next_exit(&mut self) -> Option<Result<T, JoinError>> {

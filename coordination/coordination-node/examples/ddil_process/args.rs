@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use coordination_node::NodeId;
+use tracing::level_filters::LevelFilter;
 
 pub(crate) const USAGE: &str = "\
 usage:
-  ddil_netns [--local | --in-process] [--node PATH] [--report DIR]
+  ddil_netns [--local | --in-process] [--node PATH] [--report DIR] [--log LEVEL]
              [--scenario NAME]... [--profile NAME]... [--seed N] [--base-port N]
       Plays the scenarios of the netns run (docs/adr/0023) and judges them.
       default     Linux only, as root or with CAP_NET_ADMIN: one network namespace
@@ -19,15 +20,20 @@ usage:
       --node      the ddil_node example (default: this program).
       --report    where transcripts, tables and node logs go
                   (default: target/verify/ddil-netns).
+      --log       the level of this repository's events in each node's log: off,
+                  error, warn, info, debug or trace (default info). --in-process
+                  writes no log.
       --scenario, --profile  play only these (repeatable); `--list` shows them.
       --seed      the seed of every scenario (default 1).
       --base-port --local only: node i listens on base+i (default 47300).
   ddil_netns --list       the scenarios and profiles of the run
   ddil_netns --cleanup    removes the namespaces and processes a crashed run left
   ddil_netns node --index I --nodes ID,ID,... (--seed HEX | --seed-file PATH)
-             --listen ADDR [--dial ADDR,...] [--no-discover]
+             --listen ADDR [--dial ADDR,...] [--no-discover] [--log LEVEL]
       One node: prints `ready id=… listen=…`, then reads `clock MS` and one
-      command a line on stdin, and writes one record a line on stdout.
+      command a line on stdin, and writes one record a line on stdout. Its log
+      on stderr is one event a line, stamped with the time of the run: this
+      repository's from LEVEL up (default info), quinn's from warn up.
 exit codes: 0 every verdict as expected, 1 a verdict differs, 2 usage,
   3 not Linux (use --local), 4 this system cannot make namespaces or shape links,
   5 a scenario could not be played, 6 a node failed, 130 interrupted";
@@ -62,6 +68,8 @@ pub(crate) struct Options {
     pub(crate) profiles: Vec<String>,
     pub(crate) seed: u64,
     pub(crate) base_port: u16,
+    /// The level every node process logs this repository's events from.
+    pub(crate) log: LevelFilter,
 }
 
 /// Where a node's key seed comes from.
@@ -81,11 +89,14 @@ pub(crate) struct NodeArgs {
     pub(crate) listen: SocketAddr,
     pub(crate) dial: Vec<SocketAddr>,
     pub(crate) discover: bool,
+    /// The level the process logs this repository's events from, on stderr.
+    pub(crate) log: LevelFilter,
 }
 
 /// The default directory of the reports, under the target directory.
 pub(crate) const DEFAULT_REPORT: &str = "target/verify/ddil-netns";
 const DEFAULT_BASE_PORT: u16 = 47_300;
+const DEFAULT_LOG: LevelFilter = LevelFilter::INFO;
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, String> {
     let mut args = args.into_iter().peekable();
@@ -101,6 +112,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
         profiles: Vec::new(),
         seed: 1,
         base_port: DEFAULT_BASE_PORT,
+        log: DEFAULT_LOG,
     };
     let mut mode = None;
     while let Some(arg) = args.next() {
@@ -117,6 +129,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
             "--profile" => options.profiles.push(value()?),
             "--seed" => options.seed = number(&arg, &value()?)?,
             "--base-port" => options.base_port = number(&arg, &value()?)?,
+            "--log" => options.log = level(&value()?)?,
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
@@ -125,7 +138,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
 
 fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
     let (mut index, mut nodes, mut seed, mut listen) = (None, None, None, None);
-    let (mut dial, mut discover) = (Vec::new(), true);
+    let (mut dial, mut discover, mut log) = (Vec::new(), true, DEFAULT_LOG);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
         match arg.as_str() {
@@ -149,6 +162,7 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
                     .collect::<Result<_, _>>()?;
             }
             "--no-discover" => discover = false,
+            "--log" => log = level(&value()?)?,
             other => return Err(format!("unknown node argument `{other}`")),
         }
     }
@@ -167,12 +181,18 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
         listen: listen.ok_or("a node needs `--listen`")?,
         dial,
         discover,
+        log,
     })
 }
 
 fn number<T: std::str::FromStr>(arg: &str, text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("`{arg} {text}`: not a number in range"))
+}
+
+fn level(text: &str) -> Result<LevelFilter, String> {
+    text.parse()
+        .map_err(|_| format!("`--log {text}`: off, error, warn, info, debug or trace"))
 }
 
 fn address(text: &str) -> Result<SocketAddr, String> {
@@ -210,7 +230,7 @@ mod tests {
     #[test]
     fn the_harness_defaults_to_namespaces_and_takes_filters() {
         let Ok(Mode::Play(options)) = parse(words(
-            "--node x/ddil_node --report r --scenario restart --profile clear --seed 9",
+            "--node x/ddil_node --report r --scenario restart --profile clear --seed 9 --log trace",
         )) else {
             panic!("not a play");
         };
@@ -221,15 +241,18 @@ mod tests {
         assert_eq!(options.profiles, ["clear"]);
         assert_eq!(options.seed, 9);
         assert_eq!(options.base_port, DEFAULT_BASE_PORT);
+        assert_eq!(options.log, LevelFilter::TRACE);
         let Ok(Mode::Play(local)) = parse(words("--local --base-port 5000")) else {
             panic!("not a play");
         };
         assert_eq!((local.backend, local.base_port), (Backend::Local, 5000));
+        assert_eq!(local.log, LevelFilter::INFO);
         assert_eq!(parse(words("--cleanup")), Ok(Mode::Cleanup));
         assert_eq!(parse(words("--local --help")), Ok(Mode::Help));
         assert!(parse(words("--seed")).is_err());
         assert!(parse(words("--seed x")).is_err());
         assert!(parse(words("--bogus")).is_err());
+        assert!(parse(words("--log loud")).is_err());
     }
 
     #[test]
@@ -237,7 +260,7 @@ mod tests {
         let a = "ab".repeat(32);
         let b = "0c".repeat(32);
         let line = format!(
-            "node --index 1 --nodes {a},{b} --seed {a} --listen [::]:7300 --dial 127.0.0.1:1,127.0.0.1:2 --no-discover"
+            "node --index 1 --nodes {a},{b} --seed {a} --listen [::]:7300 --dial 127.0.0.1:1,127.0.0.1:2 --no-discover --log debug"
         );
         let Ok(Mode::Node(node)) = parse(words(&line)) else {
             panic!("not a node");
@@ -254,6 +277,7 @@ mod tests {
         assert_eq!(node.listen, "[::]:7300".parse().unwrap());
         assert_eq!(node.dial.len(), 2);
         assert!(!node.discover);
+        assert_eq!(node.log, LevelFilter::DEBUG);
         let file = parse(words(&format!(
             "node --index 0 --nodes {a} --seed-file k --listen 127.0.0.1:0"
         )));
@@ -262,6 +286,7 @@ mod tests {
             Ok(Mode::Node(NodeArgs {
                 seed: Seed::File(_),
                 discover: true,
+                log: LevelFilter::INFO,
                 ..
             }))
         ));

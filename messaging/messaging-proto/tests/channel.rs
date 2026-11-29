@@ -5,8 +5,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, PEER_RUN, RUN, TestResult, channel, copies, events, payload, sent, stamp};
-use messaging_proto::{MAX_OPEN_CHANNELS, MessageError};
+use common::{
+    Harness, PEER_RUN, RUN, TestResult, channel, copies, diagnostics, events, payload, sent, stamp,
+};
+use messaging_proto::{Diagnostic, MAX_OPEN_CHANNELS, MessageError};
 use messaging_wire::{ChannelId, ChannelStamp, Class, Event, RequestId, ResponseToken};
 
 const NEW_RUN: u64 = 777;
@@ -68,6 +70,24 @@ fn stale_notification_on_a_channel_is_dropped_and_counted() -> TestResult {
 }
 
 #[test]
+fn a_stale_notification_names_its_sender_its_channel_and_its_number() -> TestResult {
+    let (mut h, c) = with_channel()?;
+    let fresh = note(&h, stamp(c, PEER_RUN, 2), b"two");
+    assert!(diagnostics(&h.deliver(1, fresh)).is_empty());
+    let older = note(&h, stamp(c, PEER_RUN, 1), b"one");
+    assert_eq!(
+        diagnostics(&h.deliver(1, older)),
+        vec![Diagnostic::StaleNotification {
+            src: h.id(1),
+            dst: h.me(),
+            channel: c,
+            number: 1,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn stale_response_ends_its_request_with_none() -> TestResult {
     let (mut h, c) = with_channel()?;
     let id = h
@@ -86,6 +106,29 @@ fn stale_response_ends_its_request_with_none() -> TestResult {
     );
     assert_eq!(h.node.counters().responses_stale, 1);
     assert_eq!(h.node.pending_requests(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_stale_response_names_its_responder_its_request_its_channel_and_its_number() -> TestResult {
+    let (mut h, c) = with_channel()?;
+    let id = h
+        .node
+        .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
+    h.drain();
+    let ahead = note(&h, stamp(c, PEER_RUN, 5), b"five");
+    h.deliver(1, ahead);
+    let reply = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 4), b"four");
+    assert_eq!(
+        diagnostics(&h.deliver(1, reply)),
+        vec![Diagnostic::StaleResponse {
+            src: h.id(1),
+            dst: h.me(),
+            request: id,
+            channel: c,
+            number: 4,
+        }]
+    );
     Ok(())
 }
 
@@ -190,6 +233,22 @@ fn notification_on_an_unopened_channel_is_dropped_and_counted() -> TestResult {
     let frame = note(&h, stamp(channel(4), PEER_RUN, 1), b"x");
     assert!(events(&h.deliver(1, frame)).is_empty());
     assert_eq!(h.node.counters().notifications_unopened, 1);
+    Ok(())
+}
+
+#[test]
+fn a_notification_on_an_unopened_channel_names_its_sender_and_the_channel() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let frame = note(&h, stamp(channel(4), PEER_RUN, 1), b"x");
+    assert_eq!(
+        diagnostics(&h.deliver(1, frame)),
+        vec![Diagnostic::Unopened {
+            src: h.id(1),
+            dst: h.me(),
+            channel: channel(4),
+        }]
+    );
     Ok(())
 }
 
@@ -372,6 +431,40 @@ fn a_message_of_a_run_before_the_lsa_s_is_old() -> TestResult {
         }]
     );
     assert_eq!(h.node.counters().messages_old_run, 2);
+    Ok(())
+}
+
+#[test]
+fn a_message_of_an_old_run_names_its_sender_its_class_its_channel_and_the_run_in_its_stamp()
+-> TestResult {
+    let (mut h, c) = with_channel()?;
+    let id = h
+        .node
+        .request(h.now, h.id(1), Some(c), payload(b"q"), 10_000)?;
+    h.drain();
+    h.lsa(1, 1, &[0], NEW_RUN, 4_000_000_000);
+    let late = note(&h, stamp(c, PEER_RUN, 50), b"late");
+    assert_eq!(
+        diagnostics(&h.deliver(1, late)),
+        vec![Diagnostic::OldRun {
+            src: h.id(1),
+            dst: h.me(),
+            class: messaging_proto::MessageClass::Notification,
+            channel: c,
+            run: PEER_RUN,
+        }]
+    );
+    let old_reply = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 70), b"r");
+    assert_eq!(
+        diagnostics(&h.deliver(1, old_reply)),
+        vec![Diagnostic::OldRun {
+            src: h.id(1),
+            dst: h.me(),
+            class: messaging_proto::MessageClass::Response(id),
+            channel: c,
+            run: PEER_RUN,
+        }]
+    );
     Ok(())
 }
 

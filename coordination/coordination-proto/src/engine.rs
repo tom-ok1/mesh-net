@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use model::{ChannelId, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 
+use crate::diagnostic::{
+    AnswerDrop, CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop, Tally,
+};
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Cancel, Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
@@ -216,6 +219,9 @@ pub enum Output {
         /// An encoded message.
         payload: Vec<u8>,
     },
+    /// Something the engine dropped, and why (docs/adr/0024). The runtime has nothing
+    /// to do but report it.
+    Diagnostic(Diagnostic),
 }
 
 /// Why a publish failed.
@@ -452,7 +458,7 @@ pub struct Engine {
     reachable: BTreeSet<NodeId>,
     requests: BTreeSet<RequestTag>,
     outputs: VecDeque<Output>,
-    counters: Counters,
+    tally: Tally,
 }
 
 impl Engine {
@@ -473,7 +479,7 @@ impl Engine {
             reachable: BTreeSet::new(),
             requests: BTreeSet::new(),
             outputs: VecDeque::new(),
-            counters: Counters::default(),
+            tally: Tally::default(),
         }
     }
 
@@ -486,13 +492,13 @@ impl Engine {
     /// Messages dropped so far.
     #[must_use]
     pub fn counters(&self) -> Counters {
-        self.counters
+        self.tally.counters()
     }
 
     /// Counts entity bodies that an application's type could not decode. The engine
     /// never decodes a body; the typed entry reports them here.
     pub fn count_undecodable_bodies(&mut self, n: u64) {
-        self.counters.bodies_undecodable = self.counters.bodies_undecodable.saturating_add(n);
+        self.tally.bodies_undecodable(n);
     }
 
     /// The next output, if any.
@@ -654,24 +660,40 @@ impl Engine {
         if origin == self.me {
             return;
         }
+        let undecodable = Diagnostic::Undecodable {
+            delivery: Delivery::Publish,
+            src: origin,
+        };
         let Some(id) = EntityId::from_topic(topic) else {
-            self.counters.undecodable += 1;
+            self.diagnose(undecodable);
             return;
         };
         if !self.subscribed(&id) {
-            self.counters.unsubscribed += 1;
+            self.diagnose(Diagnostic::Unsubscribed { entity: id, origin });
             return;
         }
         let Ok(Message::Entity(entity)) = Message::decode(payload) else {
-            self.counters.undecodable += 1;
+            self.diagnose(undecodable);
             return;
         };
-        if let Some(held) = self.entity(now, &id) {
+        let lost = self.entity(now, &id).and_then(|held| {
             let newer = held.owner == origin && entity.version > held.entity.version;
-            if !newer && origin >= held.owner {
-                self.counters.entities_dropped += 1;
-                return;
-            }
+            let reason = if held.owner == origin {
+                EntityDrop::NotNewer
+            } else {
+                EntityDrop::OwnedElsewhere
+            };
+            (!newer && origin >= held.owner).then_some((held.entity.version, reason))
+        });
+        if let Some((held, reason)) = lost {
+            self.diagnose(Diagnostic::EntityDropped {
+                entity: id,
+                origin,
+                version: entity.version,
+                held,
+                reason,
+            });
+            return;
         }
         let record = EntityRecord {
             id,
@@ -704,7 +726,10 @@ impl Engine {
             Ok(Message::Cancel(cancel)) => self.on_cancel(now, claimed, channel, cancel),
             Ok(Message::Status(status)) => self.on_done_request(now, claimed, channel, status),
             Ok(Message::Entity(_) | Message::Unknown(_) | Message::Receipt(_)) | Err(_) => {
-                self.counters.undecodable += 1;
+                self.diagnose(Diagnostic::Undecodable {
+                    delivery: Delivery::Request,
+                    src: claimed,
+                });
                 return Vec::new();
             }
         };
@@ -721,13 +746,19 @@ impl Engine {
         payload: &[u8],
     ) {
         let Ok(Message::Status(status)) = Message::decode(payload) else {
-            self.counters.undecodable += 1;
+            self.diagnose(Diagnostic::Undecodable {
+                delivery: Delivery::Notification,
+                src: claimed,
+            });
             return;
         };
-        if self.sent_by_owner(&status.task, claimed, channel) {
-            self.apply_status(now, status);
-        } else {
-            self.counters.statuses_dropped += 1;
+        match self.sent_by_owner(&status.task, claimed, channel) {
+            Ok(()) => self.apply_status(now, Some(claimed), status),
+            Err(reason) => self.diagnose(Diagnostic::StatusDropped {
+                task: status.task,
+                src: Some(claimed),
+                reason,
+            }),
         }
     }
 
@@ -736,7 +767,10 @@ impl Engine {
     /// channel. Either way the request has ended.
     pub fn handle_answered(&mut self, now: Time, tag: RequestTag, payload: Option<&[u8]>) {
         if !self.requests.remove(&tag) {
-            self.counters.answers_dropped += 1;
+            self.diagnose(Diagnostic::AnswerDropped {
+                tag,
+                reason: AnswerDrop::NotWaiting,
+            });
             return;
         }
         let Some(payload) = payload else {
@@ -748,13 +782,16 @@ impl Engine {
         match (tag.purpose, answer) {
             (Purpose::Done, Some(Message::Receipt(_) | Message::Unknown(_))) => {}
             (Purpose::Create | Purpose::Cancel, Some(Message::Status(status))) => {
-                self.apply_status(now, status);
+                self.apply_status(now, None, status);
             }
             (Purpose::Create | Purpose::Cancel, Some(Message::Unknown(_))) => {
                 self.make_lost(now, tag.task);
             }
             _ => {
-                self.counters.answers_dropped += 1;
+                self.diagnose(Diagnostic::AnswerDropped {
+                    tag,
+                    reason: AnswerDrop::NotAnAnswer,
+                });
                 self.request_timed_out(now, tag);
             }
         }
@@ -1119,6 +1156,11 @@ impl Engine {
         self.outputs.push_back(Output::Event(event));
     }
 
+    /// Counts `diagnostic` and hands it to the runtime.
+    fn diagnose(&mut self, diagnostic: Diagnostic) {
+        self.tally.record(&mut self.outputs, diagnostic);
+    }
+
     fn has_request(&self, task: TaskId, purpose: Purpose) -> bool {
         self.requests.contains(&RequestTag { task, purpose })
     }
@@ -1169,12 +1211,20 @@ impl Engine {
         self.entity(now, id).is_some_and(|r| r.owner == self.me)
     }
 
-    fn sent_by_owner(&self, id: &TaskId, claimed: NodeId, channel: Option<ChannelId>) -> bool {
-        channel == Some(id.channel())
-            && self
-                .authored
-                .get(id)
-                .is_some_and(|a| a.view.owner == claimed)
+    /// Whether a Status of task `id` from `claimed` on `channel` was sent by the
+    /// owner of a task this node authored, on the task's channel, and else why not.
+    fn sent_by_owner(
+        &self,
+        id: &TaskId,
+        claimed: NodeId,
+        channel: Option<ChannelId>,
+    ) -> Result<(), StatusDrop> {
+        let a = self.authored.get(id).ok_or(StatusDrop::UnknownTask)?;
+        if channel == Some(id.channel()) && a.view.owner == claimed {
+            Ok(())
+        } else {
+            Err(StatusDrop::NotOwner)
+        }
     }
 
     fn fail_overdue(&mut self, now: Time) {
@@ -1208,19 +1258,24 @@ impl Engine {
             && claimed != self.me
             && create.owner == self.me
             && channel == Some(task.channel());
+        let dropped = |reason| Diagnostic::CreateDropped {
+            task,
+            src: claimed,
+            reason,
+        };
         if !valid {
-            self.counters.creates_dropped += 1;
+            self.diagnose(dropped(CreateDrop::Invalid));
             return Message::Unknown(task);
         }
         if let Some(held) = self.owned.get(&task) {
             if held.view.author == claimed {
                 return Message::Status(held.status());
             }
-            self.counters.creates_dropped += 1;
+            self.diagnose(dropped(CreateDrop::OtherAuthor));
             return Message::Unknown(task);
         }
         if !self.publishes(now, &create.assignee) {
-            self.counters.creates_dropped += 1;
+            self.diagnose(dropped(CreateDrop::NotPublished));
             return Message::Unknown(task);
         }
         self.store_owned(now, create, millis(remaining), false);
@@ -1237,13 +1292,18 @@ impl Engine {
         let task = cancel.task;
         let valid =
             claimed == cancel.author && claimed != self.me && channel == Some(task.channel());
+        let dropped = |reason| Diagnostic::CancelDropped {
+            task,
+            src: claimed,
+            reason,
+        };
         if !valid {
-            self.counters.cancels_dropped += 1;
+            self.diagnose(dropped(CancelDrop::Invalid));
             return Message::Unknown(task);
         }
         if let Some(held) = self.owned.get(&task) {
             if held.view.author != claimed {
-                self.counters.cancels_dropped += 1;
+                self.diagnose(dropped(CancelDrop::OtherAuthor));
                 return Message::Unknown(task);
             }
             self.owner_cancel(now, task);
@@ -1253,7 +1313,7 @@ impl Engine {
             return Message::Unknown(task);
         }
         if cancel.owner != self.me {
-            self.counters.cancels_dropped += 1;
+            self.diagnose(dropped(CancelDrop::OtherOwner));
             return Message::Unknown(task);
         }
         let create = Create {
@@ -1276,11 +1336,15 @@ impl Engine {
         status: TaskStatus,
     ) -> Message {
         let task = status.task;
-        if !self.sent_by_owner(&task, claimed, channel) {
-            self.counters.statuses_dropped += 1;
+        if let Err(reason) = self.sent_by_owner(&task, claimed, channel) {
+            self.diagnose(Diagnostic::StatusDropped {
+                task,
+                src: Some(claimed),
+                reason,
+            });
             return Message::Unknown(task);
         }
-        self.apply_status(now, status);
+        self.apply_status(now, Some(claimed), status);
         Message::Receipt(task)
     }
 
@@ -1393,17 +1457,33 @@ impl Engine {
         self.event(Event::TaskLost(view));
     }
 
-    fn apply_status(&mut self, now: Time, status: TaskStatus) {
-        let Some(a) = self.authored.get_mut(&status.task) else {
-            self.counters.statuses_dropped += 1;
+    /// Applies a Status of a task this node authored, from `src` when a notification
+    /// or a request claimed one.
+    fn apply_status(&mut self, now: Time, src: Option<NodeId>, status: TaskStatus) {
+        let task = status.task;
+        let Some(a) = self.authored.get_mut(&task) else {
+            self.diagnose(Diagnostic::StatusDropped {
+                task,
+                src,
+                reason: StatusDrop::UnknownTask,
+            });
             return;
         };
         let consistent = status.author == a.view.author
             && status.owner == a.view.owner
             && status.assignee == a.view.assignee
             && status.kind == a.view.kind;
-        if a.done_at.is_some() || !consistent || status.state.rank() < a.view.state.rank() {
-            self.counters.statuses_dropped += 1;
+        let refused = if !consistent {
+            Some(StatusDrop::Inconsistent)
+        } else if a.done_at.is_some() {
+            Some(StatusDrop::AfterDone)
+        } else if status.state.rank() < a.view.state.rank() {
+            Some(StatusDrop::Behind)
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            self.diagnose(Diagnostic::StatusDropped { task, src, reason });
             return;
         }
         let was_lost = a.lost_at.is_some();

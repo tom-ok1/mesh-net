@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use coordination_proto::wire::{Cancel, Message, TaskStatus};
 use coordination_proto::{
-    CreateError, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern, PublishError,
-    Purpose, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskView,
+    CreateError, Diagnostic, EntityDrop, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome,
+    Pattern, PublishError, Purpose, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
+    TaskKind, TaskState, TaskView,
 };
 use coordination_sim::{
     Config, CoordinationSim, DataArrival, DataClass, DataFault, Fault, RequestEnd, SentKind,
@@ -1030,6 +1031,93 @@ fn a_status_or_cancel_from_the_wrong_node_is_ignored() -> R {
             sim.engine(2).unwrap().counters().cancels_dropped == 2,
             "forged Cancels not counted",
         )?;
+    }
+    Ok(())
+}
+
+/// A, B and C in a line. C publishes `c` while every publish arrives again after
+/// the next one, A creates a task for it, B forges a Status of it to A and sends
+/// itself an undecodable notification, and B restarts; then B does both once more.
+/// Every run of [`CoordinationSim::run_for`] checks that each engine named as many
+/// messages of each kind as it counted.
+fn dropping(seed: u64) -> R<(CoordinationSim, TaskId)> {
+    let mut sim = line(seed, 3)?;
+    sim.set_fault(|_| Fault::Duplicate(150));
+    for _ in 0..6 {
+        at(seed, sim.publish_entity(2, entity("c", LONG_MS, true)?))?;
+        at(seed, sim.run_for(100))?;
+    }
+    sim.clear_fault();
+    at(seed, sim.run_for(1_000))?;
+    let view = at(seed, sim.create_task(0, task("c", 30_000)?))?;
+    at(seed, sim.run_for(1_000))?;
+    let relay = sim.id(1).ok_or("no relay")?;
+    let forged = Message::Status(TaskStatus {
+        task: view.id,
+        author: view.author,
+        owner: view.owner,
+        assignee: view.assignee.clone(),
+        kind: view.kind,
+        state: TaskState::Done(Outcome::Ok),
+        detail: Vec::new(),
+    })
+    .encode()
+    .map_err(|e| e.to_string())?;
+    sim.inject_notification(0, relay, Some(view.id.channel()), &forged);
+    sim.inject_notification(1, relay, None, b"not a message");
+    at(seed, sim.restart(1, 0))?;
+    subscribe_all(&mut sim, seed, 1)?;
+    at(seed, sim.run_for(SETTLE_MS))?;
+    sim.inject_notification(1, relay, None, b"not a message");
+    sim.inject_notification(0, relay, Some(view.id.channel()), &forged);
+    at(seed, sim.run_for(1_000))?;
+    Ok((sim, view.id))
+}
+
+#[test]
+fn every_engine_names_as_many_messages_of_each_kind_as_it_counts() -> R {
+    for seed in 0..5 {
+        let (sim, task) = dropping(seed)?;
+        at(seed, sim.check_diagnostics())?;
+        let author = sim.engine(0).ok_or("no author")?.counters();
+        check(
+            seed,
+            author.entities_dropped > 0 && author.statuses_dropped == 2,
+            &format!("the author counted {author:?}"),
+        )?;
+        let relay = sim.engine(1).ok_or("no relay")?.counters();
+        check(
+            seed,
+            relay.undecodable == 1,
+            &format!("the relay counted {relay:?} since its restart"),
+        )?;
+        let undecodable = sim
+            .diagnostics(1)
+            .iter()
+            .filter(|(_, d)| matches!(d, Diagnostic::Undecodable { .. }))
+            .count();
+        check(
+            seed,
+            undecodable == 2,
+            "the relay's diagnostics lost the run before its restart",
+        )?;
+        let forged = sim
+            .diagnostics(0)
+            .iter()
+            .filter(|(_, d)| {
+                *d == Diagnostic::StatusDropped {
+                    task,
+                    src: sim.id(1),
+                    reason: StatusDrop::NotOwner,
+                }
+            })
+            .count();
+        check(seed, forged == 2, "the forged Statuses were not named")?;
+        let behind = sim.diagnostics(0).iter().any(|(_, d)| {
+            matches!(d, Diagnostic::EntityDropped { origin, version, held, reason: EntityDrop::NotNewer, .. }
+                if Some(*origin) == sim.id(2) && version <= held)
+        });
+        check(seed, behind, "no entity was named behind the one held")?;
     }
     Ok(())
 }

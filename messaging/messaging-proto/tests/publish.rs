@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_proto::{
-    Config, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
+    Config, Diagnostic, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
 };
 use messaging_wire::{
@@ -24,23 +24,33 @@ enum Output {
     Transmit { link: LinkId, bytes: Vec<u8> },
     Close { link: LinkId },
     Event(Event),
+    Diagnostic(Diagnostic),
 }
 
 /// Drains the outputs of `node`, then lets each of links `0..16` take every frame
-/// waiting for it at `now`.
+/// waiting for it at `now`, with what taking a frame gave in an output after it.
 fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
-    let mut out: Vec<Output> = std::iter::from_fn(|| node.poll_output())
-        .map(|output| match output {
-            messaging_proto::Output::Close { link } => Output::Close { link },
-            messaging_proto::Output::Event(event) => Output::Event(event),
-        })
-        .collect();
+    let mut out = Vec::new();
+    drain_outputs(node, &mut out);
     for link in (0..16).map(LinkId::from_raw) {
-        while let Some(bytes) = node.poll_transmit(now, link) {
+        loop {
+            let frame = node.poll_transmit(now, link);
+            drain_outputs(node, &mut out);
+            let Some(bytes) = frame else { break };
             out.push(Output::Transmit { link, bytes });
         }
     }
     out
+}
+
+fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
+    out.extend(
+        std::iter::from_fn(|| node.poll_output()).map(|output| match output {
+            messaging_proto::Output::Close { link } => Output::Close { link },
+            messaging_proto::Output::Event(event) => Output::Event(event),
+            messaging_proto::Output::Diagnostic(diagnostic) => Output::Diagnostic(diagnostic),
+        }),
+    );
 }
 
 const HOLDDOWN_MS: u64 = 1_000;

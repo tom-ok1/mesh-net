@@ -6,6 +6,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use coordination_node::NodeId;
+use tracing::level_filters::LevelFilter;
 
 use super::args::Backend;
 use super::player::PlayError;
@@ -238,7 +239,8 @@ pub(crate) enum Place {
     Loopback(Vec<SocketAddr>),
 }
 
-/// How to start node `index` of `scenario` with key `seed` at `place`.
+/// How to start node `index` of `scenario` with key `seed` at `place`, logging from
+/// `log` up.
 pub(crate) fn spawn(
     node_program: &str,
     scenario: &Scenario,
@@ -246,6 +248,7 @@ pub(crate) fn spawn(
     ids: &[NodeId],
     seed: [u8; 32],
     place: &Place,
+    log: LevelFilter,
 ) -> Spawn {
     let nodes = ids
         .iter()
@@ -260,6 +263,8 @@ pub(crate) fn spawn(
         nodes,
         "--seed".to_owned(),
         hex(&seed),
+        "--log".to_owned(),
+        log.to_string(),
     ];
     match place {
         Place::Namespace(ns) => {
@@ -456,12 +461,13 @@ mod tests {
             &ids,
             seed,
             &Place::Namespace("mddil-1-n1".into()),
+            LevelFilter::TRACE,
         );
         assert_eq!(netns.program, "ip");
         assert_eq!(
             netns.args.join(" "),
             format!(
-                "netns exec mddil-1-n1 /t/ddil_node node --index 1 --nodes {},{} --seed {} --listen [::]:7300",
+                "netns exec mddil-1-n1 /t/ddil_node node --index 1 --nodes {},{} --seed {} --log trace --listen [::]:7300",
                 "01".repeat(32),
                 "02".repeat(32),
                 "ee".repeat(32)
@@ -475,6 +481,7 @@ mod tests {
             &ids,
             seed,
             &Place::Loopback(addresses),
+            LevelFilter::INFO,
         );
         assert_eq!(local.program, "/t/ddil_node");
         let tail = local
@@ -486,7 +493,7 @@ mod tests {
             .join(" ");
         assert_eq!(
             tail,
-            "--listen 127.0.0.1:47301 --dial 127.0.0.1:47302 --no-discover"
+            "--log info --listen 127.0.0.1:47301 --dial 127.0.0.1:47302 --no-discover"
         );
         assert!(local_addresses(3, u16::MAX - 1).is_err());
     }

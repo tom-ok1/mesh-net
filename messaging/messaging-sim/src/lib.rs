@@ -63,8 +63,9 @@ use std::num::NonZeroU64;
 pub use messaging_identity::NodeKey;
 use messaging_identity::TrustedKeys;
 pub use messaging_proto::{
-    ChannelId, Config, Counters, DiscoveryConfig, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
-    LinkId, MessageError, RequestId, ResponseToken, Run, Time, TooManySubscriptions,
+    ChannelId, Config, Counters, Diagnostic, DiscoveryConfig, Event, LINK_MESSAGE_BYTES,
+    LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PublishDrop, RequestId, ResponseToken,
+    Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, Class, Frame, NodeId, Pattern, Payload, Topic};
@@ -80,8 +81,22 @@ const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 
 /// A check on the simulated mesh failed. The message says which and why.
+///
+/// ```
+/// use messaging_sim::Violation;
+///
+/// assert_eq!(Violation::new("two links between 0 and 1").to_string(), "two links between 0 and 1");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation(String);
+
+impl Violation {
+    /// A failed check of a simulation built on this one, saying which and why.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
 
 impl fmt::Display for Violation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -289,6 +304,8 @@ pub struct Sim {
     next_event: u64,
     published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
     events: Vec<Vec<(Time, Event)>>,
+    diagnostics: Vec<Vec<(Time, Diagnostic)>>,
+    tallies: Vec<Counters>,
     runs: Vec<Run>,
     run_rng: SplitMix64,
     publishes: u64,
@@ -362,6 +379,8 @@ impl Sim {
             next_event: 0,
             published: vec![Vec::new(); n],
             events: vec![Vec::new(); n],
+            diagnostics: vec![Vec::new(); n],
+            tallies: vec![Counters::default(); n],
             runs,
             run_rng,
             publishes: 0,
@@ -1067,6 +1086,7 @@ impl Sim {
         let Some(seed) = self.seeds.get(i).copied() else {
             return Ok(false);
         };
+        self.check_tally(i)?;
         let fresh = Node::new(
             NodeKey::from_seed(seed),
             self.trusted.clone(),
@@ -1077,6 +1097,9 @@ impl Sim {
         )?;
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = fresh;
+        }
+        if let Some(slot) = self.tallies.get_mut(i) {
+            *slot = Counters::default();
         }
         if let Some(slot) = self.runs.get_mut(i) {
             *slot = run;
@@ -1251,6 +1274,63 @@ impl Sim {
     #[must_use]
     pub fn counters(&self, i: usize) -> Counters {
         self.nodes.get(i).map(Node::counters).unwrap_or_default()
+    }
+
+    /// Every [`Diagnostic`] node `i` emitted, with the simulated time, restarts
+    /// included, in order: which message each count was for, and why
+    /// (docs/adr/0024).
+    ///
+    /// ```
+    /// use messaging_sim::{Config, Diagnostic, Sim};
+    ///
+    /// let mut sim = Sim::new(7, 3, Config::default())?;
+    /// sim.connect(0, 1);
+    /// sim.connect(1, 2);
+    /// sim.run_for(5_000)?;
+    /// sim.request(0, 2, None, b"ping", 10_000)?;
+    /// sim.run_for(100)?;
+    /// let relayed = sim.diagnostics(1).iter().filter(|(_, d)| matches!(d, Diagnostic::Relayed { .. }));
+    /// assert_eq!(relayed.count(), 1);
+    /// assert_eq!(sim.counters(1).frames_unroutable, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn diagnostics(&self, i: usize) -> &[(Time, Diagnostic)] {
+        self.diagnostics.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Checks that every node's diagnostics since it last started are as many of each
+    /// kind as the counter of that kind (docs/adr/0024). [`Diagnostic::Relayed`] has no
+    /// counter. [`Sim::run_for`] and [`Sim::next_delivery`] end with this check
+    /// whenever they advance, and a restart or revive makes it on the node before it
+    /// starts again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Violation`] naming the first node whose counters and diagnostics
+    /// differ.
+    pub fn check_diagnostics(&self) -> Result<(), Violation> {
+        (0..self.nodes.len()).try_for_each(|i| self.check_tally(i))
+    }
+
+    fn check_tally(&self, i: usize) -> Result<(), Violation> {
+        let counted = self.counters(i);
+        let named = self.tallies.get(i).copied().unwrap_or_default();
+        if counted == named {
+            return Ok(());
+        }
+        Err(Violation(format!(
+            "node {i} counted {counted:?} but its diagnostics since it started name {named:?}"
+        )))
+    }
+
+    fn on_diagnostic(&mut self, i: usize, diagnostic: Diagnostic) {
+        if let Some(tally) = self.tallies.get_mut(i) {
+            tally_of(tally, &diagnostic);
+        }
+        if let Some(log) = self.diagnostics.get_mut(i) {
+            log.push((self.now, diagnostic));
+        }
     }
 
     /// How many requests of node `i` have not ended.
@@ -1494,7 +1574,7 @@ impl Sim {
                 break;
             }
         }
-        Ok(())
+        self.check_diagnostics()
     }
 
     /// Checks that within every connected component all nodes hold the same LSDB
@@ -1757,12 +1837,7 @@ impl Sim {
     }
 
     fn drain(&mut self, i: usize) {
-        while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
-            match output {
-                Output::Close { link } => self.close_by_node(link),
-                Output::Event(event) => self.on_event(i, event),
-            }
-        }
+        self.take_outputs(i);
         let links: Vec<LinkId> = self
             .links
             .iter()
@@ -1781,6 +1856,16 @@ impl Sim {
             self.on_discovery_output(i, output);
         }
         self.refresh_timer(i);
+    }
+
+    fn take_outputs(&mut self, i: usize) {
+        while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
+            match output {
+                Output::Close { link } => self.close_by_node(link),
+                Output::Event(event) => self.on_event(i, event),
+                Output::Diagnostic(diagnostic) => self.on_diagnostic(i, diagnostic),
+            }
+        }
     }
 
     fn on_event(&mut self, node: usize, event: Event) {
@@ -1807,11 +1892,12 @@ impl Sim {
             if self.busy_until.get(&(link, i)).is_some_and(|t| *t > now) {
                 return;
             }
-            let Some(bytes) = self
+            let taken = self
                 .nodes
                 .get_mut(i)
-                .and_then(|node| node.poll_transmit(now, link))
-            else {
+                .and_then(|node| node.poll_transmit(now, link));
+            self.take_outputs(i);
+            let Some(bytes) = taken else {
                 return;
             };
             let frame = Frame::decode(&bytes).ok();
@@ -2126,6 +2212,38 @@ fn wall_clock_ms(now: Time) -> u64 {
 
 fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
+}
+
+/// Grows the counter of `tally` that `diagnostic` names, as docs/adr/0024 pairs
+/// them, written apart from the node's own count so that the two can disagree.
+fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
+    match diagnostic {
+        Diagnostic::Malformed { .. } => tally.frames_malformed += 1,
+        Diagnostic::Unroutable { .. } => tally.frames_unroutable += 1,
+        Diagnostic::Untrusted { .. } => tally.messages_untrusted += 1,
+        Diagnostic::Unmatched { .. } => tally.responses_unmatched += 1,
+        Diagnostic::Unopened { .. } => tally.notifications_unopened += 1,
+        Diagnostic::OldRun { .. } => tally.messages_old_run += 1,
+        Diagnostic::StaleResponse { .. } => tally.responses_stale += 1,
+        Diagnostic::StaleNotification { .. } => tally.notifications_stale += 1,
+        Diagnostic::TimedOut { reason, .. } => {
+            tally.requests_timed_out += 1;
+            if *reason == Timeout::MadeRoom {
+                tally.requests_timed_out_early += 1;
+            }
+        }
+        Diagnostic::Retransmitted { .. } => tally.request_retransmissions += 1,
+        Diagnostic::Relayed { .. } => {}
+        Diagnostic::PublishDropped { .. } => tally.publishes_dropped += 1,
+        Diagnostic::LsaReplaced { .. } => tally.lsas_replaced += 1,
+        Diagnostic::LsaExpired { .. } => tally.lsas_expired_unsent += 1,
+        Diagnostic::CopyReplaced { .. } => tally.request_copies_replaced += 1,
+        Diagnostic::ResponseReplaced { .. } => tally.responses_replaced += 1,
+        Diagnostic::CopyExpired { .. } => tally.request_copies_expired += 1,
+        Diagnostic::CopyEnded { .. } => tally.request_copies_ended += 1,
+        Diagnostic::LinkFull { .. } => tally.links_ended_full_queue += 1,
+        Diagnostic::UnsentAtLinkEnd { frames, .. } => tally.frames_unsent_at_link_end += *frames,
+    }
 }
 
 fn segment_of(medium: usize) -> Option<SegmentId> {

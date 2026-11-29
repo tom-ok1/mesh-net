@@ -14,9 +14,11 @@ messaging-wire.workspace = true
 messaging-identity.workspace = true
 getrandom.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

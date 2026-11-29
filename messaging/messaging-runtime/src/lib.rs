@@ -10,6 +10,11 @@
 //! With [`LinkRuntime::with_discovery`] it finds predefined nodes on every interface
 //! through a `messaging_link::Beacon`, up to a neighbour limit, and reports refused
 //! links as [`Notices`] (docs/adr/0004, docs/adr/0007).
+//!
+//! A [`LinkRuntime`] traces itself through `tracing`: a `node` span around all it
+//! does, `dial`, `link` and `request` spans, and events for what it does and drops,
+//! with the field names of docs/adr/0024. It installs no subscriber; without one,
+//! nothing is recorded.
 
 mod runtime;
 mod sys;

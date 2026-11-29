@@ -14,6 +14,17 @@ use crate::{Failure, Outcome};
 pub(crate) struct Config {
     #[serde(rename = "crate")]
     crates: BTreeMap<String, CrateRule>,
+    #[serde(default, rename = "forbid")]
+    forbids: Vec<ForbidRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ForbidRule {
+    rule: String,
+    why: String,
+    crates: Option<BTreeSet<String>>,
+    transitive: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,7 +288,7 @@ impl Graph {
         self.edges.get(id).map_or(&[], Vec::as_slice)
     }
 
-    fn path_to(&self, from: &str, target_name: &str) -> Option<Vec<String>> {
+    fn path_to(&self, from: &str, forbidden: &str) -> Option<Vec<String>> {
         let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
         let mut seen: BTreeSet<&str> = BTreeSet::from([from]);
         let mut queue: VecDeque<&str> = VecDeque::from([from]);
@@ -287,7 +298,7 @@ impl Graph {
                     continue;
                 }
                 parent.insert(dep.as_str(), id);
-                if self.name(dep) == target_name {
+                if names_match(forbidden, &self.name(dep)) {
                     let mut path = vec![self.name(dep)];
                     let mut cursor = dep.as_str();
                     while let Some(&p) = parent.get(cursor) {
@@ -301,6 +312,13 @@ impl Graph {
             }
         }
         None
+    }
+}
+
+fn names_match(forbidden: &str, name: &str) -> bool {
+    match forbidden.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == forbidden,
     }
 }
 
@@ -353,7 +371,42 @@ pub(crate) fn evaluate(config: &Config, graph: &Graph) -> Vec<Violation> {
             }
         }
     }
+    violations.extend(evaluate_forbids(config, graph, &member_names));
     violations.extend(evaluate_layers(graph, &member_names));
+    violations
+}
+
+fn evaluate_forbids(
+    config: &Config,
+    graph: &Graph,
+    member_names: &BTreeMap<String, &str>,
+) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let products: BTreeSet<String> = member_names
+        .keys()
+        .filter(|name| !crate::TOOLING_CRATES.contains(&name.as_str()))
+        .cloned()
+        .collect();
+    for forbid in &config.forbids {
+        for name in forbid.crates.as_ref().unwrap_or(&products) {
+            let Some(&id) = member_names.get(name) else {
+                violations.push(Violation::Unknown {
+                    krate: name.clone(),
+                });
+                continue;
+            };
+            for forbidden in &forbid.transitive {
+                if let Some(path) = graph.path_to(id, forbidden) {
+                    violations.push(Violation::Transitive {
+                        krate: name.clone(),
+                        path,
+                        rule: forbid.rule.clone(),
+                        why: forbid.why.clone(),
+                    });
+                }
+            }
+        }
+    }
     violations
 }
 
@@ -791,5 +844,189 @@ mod tests {
     fn repository_config_parses() {
         let root = crate::workspace_root();
         assert!(load_config(&root.join("harness/arch.toml")).is_ok());
+    }
+
+    const FORBID_RULES: &str = r#"
+        [[forbid]]
+        rule = "R-018"
+        why = "say it as a value"
+        crates = ["proto", "wire"]
+        transitive = ["tracing*", "log"]
+
+        [[forbid]]
+        rule = "R-019"
+        why = "the application installs the subscriber"
+        transitive = ["tracing-subscriber", "opentelemetry*"]
+
+        [crate.xtask]
+        rule = "R-014"
+        why = "tooling"
+    "#;
+
+    fn forbid_config() -> Config {
+        config(&format!("{FORBID_RULES}{PROTO_RULES}"))
+    }
+
+    fn transitive(krate: &str, path: &[&str], rule: &str, why: &str) -> Violation {
+        Violation::Transitive {
+            krate: krate.into(),
+            path: path.iter().map(|p| (*p).to_owned()).collect(),
+            rule: rule.into(),
+            why: why.into(),
+        }
+    }
+
+    #[test]
+    fn pure_crate_reaching_tracing_or_log_is_rejected_under_r018() {
+        let g = graph(
+            &["proto", "wire", "runtime", "xtask"],
+            &[
+                ("proto", "wire"),
+                ("proto", "tracing"),
+                ("wire", "helper"),
+                ("helper", "log"),
+                ("runtime", "tracing"),
+            ],
+        );
+        let violations = evaluate(&forbid_config(), &g);
+        let why = "say it as a value";
+        assert_eq!(
+            violations,
+            vec![
+                transitive("proto", &["proto", "wire", "helper", "log"], "R-018", why),
+                transitive("proto", &["proto", "tracing"], "R-018", why),
+                transitive("wire", &["wire", "helper", "log"], "R-018", why),
+            ]
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.to_string().starts_with("R-018: ") && v.to_string().ends_with(why)),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn product_crate_shipping_a_subscriber_or_an_exporter_is_rejected_under_r019() {
+        let g = graph(
+            &["proto", "wire", "runtime", "xtask"],
+            &[
+                ("runtime", "tracing"),
+                ("runtime", "tracing-subscriber"),
+                ("runtime", "exporter"),
+                ("exporter", "opentelemetry_sdk"),
+                ("xtask", "tracing-subscriber"),
+                ("xtask", "opentelemetry"),
+            ],
+        );
+        let violations = evaluate(&forbid_config(), &g);
+        let why = "the application installs the subscriber";
+        assert_eq!(
+            violations,
+            vec![
+                transitive(
+                    "runtime",
+                    &["runtime", "exporter", "opentelemetry_sdk"],
+                    "R-019",
+                    why
+                ),
+                transitive("runtime", &["runtime", "tracing-subscriber"], "R-019", why),
+            ]
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.to_string().starts_with("R-019: ")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn subscriber_as_a_dev_dependency_passes() {
+        let mut g = graph(
+            &["proto", "wire", "runtime", "xtask"],
+            &[("runtime", "tracing")],
+        );
+        dev_dep(&mut g, "runtime", "tracing-subscriber");
+        dev_dep(&mut g, "proto", "tracing-subscriber");
+        dev_dep(&mut g, "wire", "opentelemetry");
+        assert_eq!(evaluate(&forbid_config(), &g), vec![]);
+    }
+
+    #[test]
+    fn forbid_rule_naming_a_crate_that_is_not_a_member_is_rejected() {
+        let g = graph(&["proto", "wire", "runtime", "xtask"], &[]);
+        let cfg = config(&format!(
+            "{PROTO_RULES}\n[[forbid]]\nrule = \"R-018\"\nwhy = \"\"\ncrates = [\"ghost\"]\ntransitive = [\"log\"]\n[crate.xtask]\nrule = \"R-014\"\nwhy = \"\"\n"
+        ));
+        assert_eq!(
+            evaluate(&cfg, &g),
+            vec![Violation::Unknown {
+                krate: "ghost".into()
+            }]
+        );
+    }
+
+    fn repository_violations(target: &str) -> BTreeSet<(String, String)> {
+        let root = crate::workspace_root();
+        let cfg = load_config(&root.join("harness/arch.toml")).unwrap();
+        let members: Vec<&str> = cfg.crates.keys().map(String::as_str).collect();
+        let edges: Vec<(&str, &str)> = members.iter().map(|m| (*m, target)).collect();
+        let violations = evaluate(&cfg, &graph(&members, &edges));
+        violations
+            .into_iter()
+            .map(|v| match v {
+                Violation::Transitive { krate, rule, .. } => (krate, rule),
+                other => panic!("not a forbidden dependency: {other}"),
+            })
+            .collect()
+    }
+
+    fn pairs(crates: &[&str], rule: &str) -> BTreeSet<(String, String)> {
+        crates
+            .iter()
+            .map(|c| ((*c).to_owned(), rule.to_owned()))
+            .collect()
+    }
+
+    const PURE_AND_LINK_CONTRACT: [&str; 8] = [
+        "model",
+        "messaging-wire",
+        "messaging-identity",
+        "messaging-proto",
+        "messaging-sim",
+        "coordination-proto",
+        "coordination-sim",
+        "messaging-link",
+    ];
+
+    #[test]
+    fn repository_config_keeps_tracing_and_log_out_of_the_pure_crates_and_the_link_contract() {
+        let expected = pairs(&PURE_AND_LINK_CONTRACT, "R-018");
+        assert_eq!(repository_violations("tracing"), expected);
+        assert_eq!(repository_violations("tracing-core"), expected);
+        assert_eq!(repository_violations("log"), expected);
+    }
+
+    #[test]
+    fn repository_config_keeps_subscribers_and_exporters_out_of_every_product_crate() {
+        let root = crate::workspace_root();
+        let cfg = load_config(&root.join("harness/arch.toml")).unwrap();
+        let products: Vec<&str> = cfg
+            .crates
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !crate::TOOLING_CRATES.contains(name))
+            .collect();
+        assert!(products.contains(&"messaging-runtime") && products.contains(&"coordination-node"));
+        let r019 = pairs(&products, "R-019");
+        assert_eq!(repository_violations("opentelemetry"), r019);
+        assert_eq!(repository_violations("opentelemetry-otlp"), r019);
+        let both: BTreeSet<_> = r019
+            .union(&pairs(&PURE_AND_LINK_CONTRACT, "R-018"))
+            .cloned()
+            .collect();
+        assert_eq!(repository_violations("tracing-subscriber"), both);
+        assert_eq!(repository_violations("tracing-opentelemetry"), both);
     }
 }

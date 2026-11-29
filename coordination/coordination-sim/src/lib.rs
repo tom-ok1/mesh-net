@@ -60,9 +60,9 @@ use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    CancelError, CreateError, Engine, EntityId, EntityRecord, Event, NewEntity, NewTask, Output,
-    Pattern, PublishError, RequestTag, SubscribeError, TaskId, TaskState, TaskView, Time,
-    UpdateError,
+    CancelError, Counters, CreateError, Diagnostic, Engine, EntityId, EntityRecord, Event,
+    NewEntity, NewTask, Output, Pattern, PublishError, RequestTag, SubscribeError, TaskId,
+    TaskState, TaskView, Time, UpdateError,
 };
 pub use messaging_sim::{
     Arrival, Config, DataArrival, DataClass, DataFault, Sim, Time as MessagingTime, Violation,
@@ -178,6 +178,8 @@ pub struct CoordinationSim {
     read: Vec<usize>,
     requests: Vec<BTreeMap<RequestId, RequestTag>>,
     events: Vec<Vec<Event>>,
+    diagnostics: Vec<Vec<(MessagingTime, Diagnostic)>>,
+    tallies: Vec<Counters>,
     sent: Vec<Vec<Sent>>,
     results: Vec<Vec<RequestResult>>,
     held: BTreeMap<(MessagingTime, u64), Arrival>,
@@ -220,6 +222,8 @@ impl CoordinationSim {
             read,
             requests: vec![BTreeMap::new(); n],
             events: vec![Vec::new(); n],
+            diagnostics: vec![Vec::new(); n],
+            tallies: vec![Counters::default(); n],
             sent: vec![Vec::new(); n],
             results: vec![Vec::new(); n],
             held: BTreeMap::new(),
@@ -304,6 +308,42 @@ impl CoordinationSim {
     #[must_use]
     pub fn events(&self, i: usize) -> &[Event] {
         self.events.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every [`Diagnostic`] node `i`'s engine emitted, with the simulated time,
+    /// restarts included, in order: which message each count was for, and why
+    /// (docs/adr/0024). What its mesh node emitted is in [`Sim::diagnostics`].
+    #[must_use]
+    pub fn diagnostics(&self, i: usize) -> &[(MessagingTime, Diagnostic)] {
+        self.diagnostics.get(i).map_or(&[], Vec::as_slice)
+    }
+
+    /// Checks that every engine's diagnostics since it last started are as many of
+    /// each kind as the counter of that kind, `bodies_undecodable` aside, which the
+    /// typed entry counts (docs/adr/0024). [`CoordinationSim::run_for`] ends with this
+    /// check and the mesh's, and a restart makes it on the node before it starts
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// A [`Violation`] naming the first node whose counters and diagnostics differ.
+    pub fn check_diagnostics(&self) -> Result<(), Violation> {
+        (0..self.engines.len()).try_for_each(|i| self.check_tally(i))
+    }
+
+    fn check_tally(&self, i: usize) -> Result<(), Violation> {
+        let Some(engine) = self.engines.get(i) else {
+            return Ok(());
+        };
+        let counted = engine.counters();
+        let mut named = self.tallies.get(i).copied().unwrap_or_default();
+        named.bodies_undecodable = counted.bodies_undecodable;
+        if counted == named {
+            return Ok(());
+        }
+        Err(Violation::new(format!(
+            "engine {i} counted {counted:?} but its diagnostics since it started name {named:?}"
+        )))
     }
 
     /// Every request, notification and response node `i`'s engine handed to its mesh
@@ -512,6 +552,7 @@ impl CoordinationSim {
         clock_back_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.catch_up();
+        self.check_tally(i)?;
         if let Some(back) = self.clock_back.get_mut(i) {
             *back = back.saturating_add(clock_back_ms);
         }
@@ -528,6 +569,9 @@ impl CoordinationSim {
             if let Some(slot) = self.engines.get_mut(i) {
                 *slot = fresh;
             }
+            if let Some(slot) = self.tallies.get_mut(i) {
+                *slot = Counters::default();
+            }
         }
         self.catch_up();
         Ok(())
@@ -539,7 +583,8 @@ impl CoordinationSim {
     ///
     /// # Errors
     ///
-    /// The mesh's [`Violation`] if it storms or livelocks.
+    /// The mesh's [`Violation`] if it storms or livelocks, and the one of
+    /// [`CoordinationSim::check_diagnostics`].
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         self.catch_up();
         let target = self.mesh.now().plus_millis(ms);
@@ -556,7 +601,7 @@ impl CoordinationSim {
             let arrived = self.mesh.next_delivery(limit)?.is_some();
             self.catch_up();
             if !arrived && limit >= target && self.next_due().is_none_or(|t| t > target) {
-                return Ok(());
+                return self.check_diagnostics();
             }
         }
     }
@@ -780,6 +825,15 @@ impl CoordinationSim {
                     }
                     self.log_sent(i, dst, Some(channel), SentKind::Notification, &payload);
                 }
+                Output::Diagnostic(diagnostic) => {
+                    if let Some(tally) = self.tallies.get_mut(i) {
+                        tally_of(tally, &diagnostic);
+                    }
+                    let at = self.mesh.now();
+                    if let Some(log) = self.diagnostics.get_mut(i) {
+                        log.push((at, diagnostic));
+                    }
+                }
             }
         }
     }
@@ -861,6 +915,20 @@ impl CoordinationSim {
                 message: Message::decode(payload).ok(),
             });
         }
+    }
+}
+
+/// Grows the counter of `tally` that `diagnostic` names, as docs/adr/0024 pairs
+/// them, written apart from the engine's own count so that the two can disagree.
+fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
+    match diagnostic {
+        Diagnostic::EntityDropped { .. } => tally.entities_dropped += 1,
+        Diagnostic::Unsubscribed { .. } => tally.unsubscribed += 1,
+        Diagnostic::CreateDropped { .. } => tally.creates_dropped += 1,
+        Diagnostic::CancelDropped { .. } => tally.cancels_dropped += 1,
+        Diagnostic::StatusDropped { .. } => tally.statuses_dropped += 1,
+        Diagnostic::AnswerDropped { .. } => tally.answers_dropped += 1,
+        Diagnostic::Undecodable { .. } => tally.undecodable += 1,
     }
 }
 

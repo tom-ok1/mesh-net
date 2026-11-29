@@ -15,12 +15,19 @@
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
+//! Each message it drops, each request that ends unanswered, each copy it sends
+//! again, each Data frame it relays and each frame the schedule of a link replaces,
+//! drops or leaves unsent leaves as an [`Output::Diagnostic`] that names the message
+//! and why; each but the relay grows one of its [`Counters`] (docs/adr/0024,
+//! docs/adr/0026).
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
 //! `publish`, `subscribe`, `unsubscribe`, `handle_timeout`),
 //! then drains [`Node::poll_output`], takes from [`Node::poll_transmit`] the next
-//! frame of each link that can send one, and arms a timer for [`Node::poll_timeout`].
+//! frame of each link that can send one, drains [`Node::poll_output`] again, since
+//! taking a frame can drop what has expired, and arms a timer for
+//! [`Node::poll_timeout`].
 //! A node keeps, for each link, what it means to send by identity and makes the
 //! frame when the link takes it (docs/adr/0026).
 //!
@@ -43,6 +50,7 @@
 //! ```
 
 mod config;
+mod diagnostic;
 mod discovery;
 mod message;
 mod node;
@@ -53,6 +61,7 @@ mod tree;
 mod window;
 
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
+pub use diagnostic::{Diagnostic, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };

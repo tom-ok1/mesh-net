@@ -58,3 +58,5 @@ Judgment rules (the only ones without an enforcer):
 - Never weaken a lint, rule, test or arch entry to get green. If a check looks wrong, stop and say why.
 - Write a failing test before fixing a bug.
 - Design rationale goes in docs/adr/, not in code comments.
+- An accepted ADR is never edited and may be stale; a change to it is a new ADR (docs/adr/README.md).
+  What is true now is docs/architecture.md, docs/rules.md and the code.

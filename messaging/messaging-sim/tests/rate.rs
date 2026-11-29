@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use messaging_sim::{Config, Counters, Event, MessageError, NodeKey, RequestId, Sim, Time};
+use messaging_sim::{
+    Config, Counters, Diagnostic, Event, MessageError, NodeKey, RequestId, Sim, Time,
+};
 use messaging_wire::{Payload, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -170,5 +172,55 @@ fn the_same_seed_gives_the_same_events_on_a_rated_link() -> TestResult {
     for seed in [3, 17, 99] {
         assert_eq!(loaded_line(seed)?, loaded_line(seed)?, "seed {seed}");
     }
+    Ok(())
+}
+
+/// ADR 0024 with ADR 0026: on a loaded line whose first link is cut while frames wait
+/// for it, every node still names as many messages of each kind as it counts; the
+/// publishes replaced on the way are named one by one, and what waited for the cut
+/// link is named once for the link, with every frame it counts.
+#[test]
+fn what_the_schedule_drops_or_leaves_unsent_is_named_as_it_is_counted() -> TestResult {
+    let mut sim = Sim::new(5, 3, Config::default())?;
+    let near = sim.connect(0, 1);
+    let far = sim.connect(1, 2);
+    sim.subscribe(2, "**".parse()?)?;
+    sim.run_for(5_000)?;
+    for link in [near, far] {
+        sim.set_link_rate(link, NonZeroU64::new(RATE));
+    }
+    let start = sim.now();
+    for step in 0..40 {
+        answer_until(&mut sim, start.plus_millis(step * STEP_MS))?;
+        sim.publish(0, topic(step % TOPICS)?, &[0; PUBLISH_PAYLOAD])?;
+        sim.notify(0, 2, None, b"note")?;
+    }
+    sim.disconnect(near);
+    sim.run_for(1_000)?;
+    sim.check_diagnostics()?;
+
+    let dropped = sim
+        .diagnostics(0)
+        .iter()
+        .filter(|(_, d)| matches!(d, Diagnostic::PublishDropped { .. }))
+        .count();
+    assert!(dropped > 0, "no publish was replaced");
+    assert_eq!(u64::try_from(dropped)?, sim.counters(0).publishes_dropped);
+    let unsent: Vec<u64> = sim
+        .diagnostics(0)
+        .iter()
+        .filter_map(|(_, d)| match d {
+            Diagnostic::UnsentAtLinkEnd { frames, .. } => Some(*frames),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        unsent.iter().any(|frames| *frames > 1),
+        "no link ended with more than one frame waiting: {unsent:?}"
+    );
+    assert_eq!(
+        unsent.iter().sum::<u64>(),
+        sim.counters(0).frames_unsent_at_link_end
+    );
     Ok(())
 }

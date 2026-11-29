@@ -4,6 +4,7 @@ use std::time::Duration;
 use messaging_wire::{ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, ResponseToken};
 
 use super::{Node, Output};
+use crate::diagnostic::{self, Diagnostic};
 use crate::message::{MAX_OPEN_CHANNELS, MessageError};
 
 /// What this node knows of one channel it opened: the run of the peer it follows
@@ -19,7 +20,7 @@ pub(super) struct Channel {
 enum Order {
     Unstamped,
     Unopened(ChannelId),
-    Old(ChannelId),
+    Old(ChannelId, u64),
     Stale(ChannelId, u64),
     Fresh(ChannelId, u64),
 }
@@ -28,7 +29,7 @@ impl Order {
     fn channel(&self) -> Option<ChannelId> {
         match self {
             Order::Unstamped => None,
-            Order::Unopened(id) | Order::Old(id) | Order::Stale(id, _) | Order::Fresh(id, _) => {
+            Order::Unopened(id) | Order::Old(id, _) | Order::Stale(id, _) | Order::Fresh(id, _) => {
                 Some(*id)
             }
         }
@@ -174,15 +175,16 @@ impl Node {
 
     /// The receive rules for a Data frame addressed to this node (M10 to M16).
     pub(super) fn deliver_here(&mut self, data: Data) {
-        let src = data.src;
+        let (src, dst) = (data.src, data.dst);
         if src != self.node_id() && !self.trusted.contains(&src) {
-            self.counters.messages_untrusted += 1;
+            let class = diagnostic::MessageClass::of(&data.class);
+            self.diagnose(Diagnostic::Untrusted { src, dst, class });
             return;
         }
         let order = self.order(src, data.channel);
         let payload = data.payload.into_bytes();
         match data.class {
-            Class::Notification => self.take_notification(src, &order, payload),
+            Class::Notification => self.take_notification(src, dst, &order, payload),
             Class::Request { id, remaining_ms } => {
                 if let Order::Stale(channel, number) | Order::Fresh(channel, number) = order {
                     self.raise(src, channel, number);
@@ -198,17 +200,33 @@ impl Node {
             }
             Class::Response(id) => {
                 if !self.requests.matches(id, src) {
-                    self.counters.responses_unmatched += 1;
+                    self.diagnose(Diagnostic::Unmatched {
+                        src,
+                        dst,
+                        request: id,
+                    });
                     return;
                 }
                 let payload = match order {
                     Order::Unstamped | Order::Unopened(_) => Some(payload),
-                    Order::Old(_) => {
-                        self.counters.messages_old_run += 1;
+                    Order::Old(channel, run) => {
+                        self.diagnose(Diagnostic::OldRun {
+                            src,
+                            dst,
+                            class: diagnostic::MessageClass::Response(id),
+                            channel,
+                            run,
+                        });
                         None
                     }
-                    Order::Stale(..) => {
-                        self.counters.responses_stale += 1;
+                    Order::Stale(channel, number) => {
+                        self.diagnose(Diagnostic::StaleResponse {
+                            src,
+                            dst,
+                            request: id,
+                            channel,
+                            number,
+                        });
                         None
                     }
                     Order::Fresh(channel, number) => {
@@ -221,19 +239,30 @@ impl Node {
         }
     }
 
-    fn take_notification(&mut self, src: NodeId, order: &Order, payload: Vec<u8>) {
+    fn take_notification(&mut self, src: NodeId, dst: NodeId, order: &Order, payload: Vec<u8>) {
         match *order {
             Order::Unstamped => {}
-            Order::Unopened(_) => {
-                self.counters.notifications_unopened += 1;
+            Order::Unopened(channel) => {
+                self.diagnose(Diagnostic::Unopened { src, dst, channel });
                 return;
             }
-            Order::Old(_) => {
-                self.counters.messages_old_run += 1;
+            Order::Old(channel, run) => {
+                self.diagnose(Diagnostic::OldRun {
+                    src,
+                    dst,
+                    class: diagnostic::MessageClass::Notification,
+                    channel,
+                    run,
+                });
                 return;
             }
-            Order::Stale(..) => {
-                self.counters.notifications_stale += 1;
+            Order::Stale(channel, number) => {
+                self.diagnose(Diagnostic::StaleNotification {
+                    src,
+                    dst,
+                    channel,
+                    number,
+                });
                 return;
             }
             Order::Fresh(channel, number) => self.raise(src, channel, number),
@@ -254,7 +283,7 @@ impl Node {
             return Order::Unstamped;
         };
         if self.kept_run(src) != Some(stamp.run) {
-            return Order::Old(stamp.id);
+            return Order::Old(stamp.id, stamp.run);
         }
         let Some(channel) = self.channels.get_mut(&(src, stamp.id)) else {
             return Order::Unopened(stamp.id);

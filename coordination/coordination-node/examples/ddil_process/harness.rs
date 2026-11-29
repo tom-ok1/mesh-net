@@ -18,6 +18,7 @@ use futures_util::stream::{LocalBoxStream, SelectAll};
 use messaging_node::node_id;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tracing::level_filters::LevelFilter;
 
 use super::args::{Backend, Options};
 use super::expectations::Expectations;
@@ -167,6 +168,7 @@ pub(crate) fn main(options: &Options) -> Exit {
         names,
         base_port: options.base_port,
         report: options.report.clone(),
+        log: options.log,
     };
     let mut exit = if missing.is_empty() {
         Exit::Ok
@@ -290,6 +292,8 @@ struct Processes {
     names: Names,
     base_port: u16,
     report: PathBuf,
+    /// The level every node process logs from.
+    log: LevelFilter,
 }
 
 impl Player for Processes {
@@ -534,6 +538,8 @@ impl Stage<'_> {
         Ok(())
     }
 
+    /// The file a run of a node writes its stderr to: its log, the lines of the
+    /// subscriber of `trace.rs` and the process's own diagnostics.
     fn log(&self, node: usize, run: u32) -> PathBuf {
         self.logs.join(format!(
             "{}-{}.n{node}-r{run}.log",
@@ -621,6 +627,7 @@ impl Stage<'_> {
             &self.ids,
             seed,
             place,
+            self.player.log,
         );
         let log_path = self.log(node, run);
         let log =
@@ -754,7 +761,106 @@ async fn send(node: usize, proc: &mut Proc, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scenario::{Creation, entity_of};
+    use super::super::trace::CRATES;
+    use super::super::transcript::TaskEvent;
     use super::*;
+
+    /// The node program, which `cargo test` builds beside this test.
+    fn ddil_node() -> PathBuf {
+        let test = std::env::current_exe().unwrap();
+        let node = test.with_file_name(format!("ddil_node{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            node.exists(),
+            "{} is not built: cargo build -p coordination-node --example ddil_node",
+            node.display()
+        );
+        node
+    }
+
+    /// A port free on loopback whose next port is free too, for two nodes.
+    fn two_free_ports() -> u16 {
+        (0..100)
+            .find_map(|_| {
+                let first = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+                let port = first.local_addr().ok()?.port();
+                let next = std::net::UdpSocket::bind(("127.0.0.1", port.checked_add(1)?));
+                next.ok().map(|_| port)
+            })
+            .unwrap()
+    }
+
+    /// Two node processes on loopback, logging from TRACE; n0 creates a task for n1's
+    /// entity. stdout holds only `ready` and records, since the player notes any other
+    /// line. n1's log, its stderr, holds the subscriber's lines: events inside the
+    /// `node` and the `coordination` spans with their fields, inside a `turn` span,
+    /// which is TRACE, nothing of quinn's below WARN, and the offer of the task
+    /// stamped with the time of the run, no later than the record of it. The task is
+    /// created at 6 s: a first dial that meets no listener yet is made again a second
+    /// later, and n1's entity then reaches n0 with the publish of the fourth second.
+    #[tokio::test]
+    async fn a_node_process_logs_its_traces_on_stderr_and_only_records_on_stdout() {
+        let mut scenario = Scenario::nominal("trace", 1, 8_000);
+        scenario.nodes = 2;
+        scenario.links = Scenario::line(2);
+        scenario.plans.truncate(2);
+        scenario.task_load = None;
+        scenario.creations = vec![Creation {
+            at: 6_000,
+            node: 0,
+            assignee: entity_of(1),
+            size: 8,
+            lifetime: 60_000,
+            work: None,
+            cancel_after: None,
+        }];
+        let report = std::env::temp_dir().join(format!("ddil-trace-{}", std::process::id()));
+        let player = Processes {
+            backend: Backend::Local,
+            node_program: ddil_node().display().to_string(),
+            names: Names::of_process(0),
+            base_port: two_free_ports(),
+            report: report.clone(),
+            log: LevelFilter::TRACE,
+        };
+        let transcript = player.play(&scenario, &Profile::clear()).await.unwrap();
+        let notes: Vec<&Record> = transcript
+            .records
+            .iter()
+            .filter(|r| matches!(r.what, What::Note(_)))
+            .collect();
+        assert!(notes.is_empty(), "stdout held more than records: {notes:?}");
+        let offered = transcript
+            .records
+            .iter()
+            .find(|r| r.node == 1 && matches!(r.what, What::Task(TaskEvent::Offered, _)))
+            .unwrap();
+        let log = std::fs::read_to_string(report.join("clear").join("trace-1.n1-r0.log")).unwrap();
+        let n1 = hex(node_id(key_seed(scenario.seed, 1)).as_bytes());
+        let line = |spans: &str, message: &str| {
+            log.lines()
+                .find(|l| l.contains(spans) && l.contains(message))
+                .unwrap_or_else(|| panic!("no `{message}` inside `{spans}` in:\n{log}"))
+        };
+        line(&format!(" node{{node={n1} run="), ": link up");
+        let task = line(
+            &format!(" coordination{{node={n1}}}:task{{task="),
+            ": task offered len=",
+        );
+        line(
+            &format!(" coordination{{node={n1}}}:turn{{input="),
+            ": entity published",
+        );
+        let below_warn = log
+            .lines()
+            .filter(|l| l.contains(" DEBUG ") || l.contains(" TRACE "));
+        for l in below_warn {
+            assert!(CRATES.iter().any(|c| l.contains(&format!(" {c}::"))), "{l}");
+        }
+        let stamp: Millis = task.split(' ').next().unwrap().parse().unwrap();
+        assert!(stamp <= offered.at && offered.at - stamp < 1_000, "{task}");
+        std::fs::remove_dir_all(&report).unwrap();
+    }
 
     #[test]
     fn the_worst_outcome_decides_the_exit_code() {
@@ -772,6 +878,7 @@ mod tests {
             names: Names::of_process(0),
             base_port: 0,
             report: std::env::temp_dir().join(format!("ddil-harness-{}", std::process::id())),
+            log: LevelFilter::INFO,
         };
         let profile = Profile::clear();
         let scenario = Scenario::nominal("clear-control", 1, 60_000);

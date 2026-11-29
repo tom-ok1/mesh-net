@@ -5,8 +5,25 @@
 # - workspace-deps: workspace crates this crate may depend on (normal + build deps).
 # - forbid-transitive: crates that must not appear anywhere in this crate's
 #   shipped dependency tree. Dev-dependencies are exempt.
+# - [[forbid]]: a rule over several crates, reported under its own id. `crates` names
+#   the crates it binds; without it, it binds every product crate (every member but
+#   the tooling crates xtask and harness-canary). `transitive` lists crates that must
+#   not appear in their shipped trees; dev-dependencies are exempt.
+# - In forbid-transitive and transitive, a name ending in `*` stands for every crate
+#   whose name starts with what comes before it.
 #
 # Changing this file changes the architecture: it requires human review (CODEOWNERS).
+
+[[forbid]]
+rule = "R-018"
+why = "Pure crates and the link contract name no tracing or logging crate (docs/adr/0024): `tracing` writes to a dispatcher global to the process. Say what happened as a value in the crate's outputs, or return the error, and let messaging-runtime or coordination-node emit it."
+crates = ["model", "messaging-wire", "messaging-identity", "messaging-proto", "messaging-sim", "coordination-proto", "coordination-sim", "messaging-link"]
+transitive = ["tracing*", "log"]
+
+[[forbid]]
+rule = "R-019"
+why = "No product crate installs a subscriber or an exporter (docs/adr/0024): which backend, sampling and format is the application's choice. Emit through `tracing` only; the application installs the subscriber, and tests may install one through a dev-dependency."
+transitive = ["tracing-subscriber", "tracing-opentelemetry", "opentelemetry*"]
 
 [crate.model]
 rule = "R-010"

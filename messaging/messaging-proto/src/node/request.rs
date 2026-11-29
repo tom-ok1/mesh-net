@@ -5,6 +5,7 @@ use messaging_wire::{
 };
 
 use super::{LinkId, Node};
+use crate::diagnostic::{Diagnostic, Timeout};
 use crate::message::{
     MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, RETRY_FIRST_MS,
     RETRY_MAX_MS, RETRY_PACE_MS,
@@ -55,12 +56,10 @@ impl Requests {
         self.pending.get(&id).is_some_and(|p| p.dst == src)
     }
 
-    fn remove(&mut self, id: RequestId) -> bool {
-        let Some(p) = self.pending.remove(&id) else {
-            return false;
-        };
+    fn remove(&mut self, id: RequestId) -> Option<Pending> {
+        let p = self.pending.remove(&id)?;
         self.bytes = self.bytes.saturating_sub(p.payload.as_bytes().len());
-        true
+        Some(p)
     }
 
     fn insert(&mut self, id: RequestId, pending: Pending) {
@@ -68,8 +67,12 @@ impl Requests {
         self.pending.insert(id, pending);
     }
 
-    fn earliest_deadline(&self) -> Option<(Time, RequestId)> {
-        self.pending.iter().map(|(id, p)| (p.deadline, *id)).min()
+    /// Removes the request with the earliest deadline, ties broken by id, if it
+    /// comes before `bound`.
+    fn pop_earliest_before(&mut self, bound: (Time, RequestId)) -> Option<(RequestId, Pending)> {
+        let earliest = self.pending.iter().map(|(id, p)| (p.deadline, *id)).min();
+        let (_, id) = earliest.filter(|earliest| *earliest < bound)?;
+        self.remove(id).map(|p| (id, p))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -111,7 +114,7 @@ impl Node {
         self.burst = 0;
         let id = self.requests.allocate();
         let deadline = now.plus_millis(deadline_ms);
-        if self.make_room(id, deadline, payload.as_bytes().len()) {
+        if self.make_room(id, dst, deadline, payload.as_bytes().len()) {
             let local = dst == self.node_id();
             let stamp = channel.map(|c| self.next_stamp(c));
             self.requests.insert(
@@ -180,8 +183,8 @@ impl Node {
     /// (M15). A request that has ended, or that this node never sent, is left
     /// alone.
     pub fn abandon(&mut self, request: RequestId) {
-        if self.requests.remove(request) {
-            self.counters.request_copies_ended += self.remove_copies(request);
+        if self.requests.remove(request).is_some() {
+            self.remove_copies(request, false);
         }
     }
 
@@ -193,8 +196,8 @@ impl Node {
 
     /// Ends request `id` with `payload` (M13, M14).
     pub(super) fn answer(&mut self, id: RequestId, payload: Option<Vec<u8>>) {
-        if self.requests.remove(id) {
-            self.counters.request_copies_ended += self.remove_copies(id);
+        if self.requests.remove(id).is_some() {
+            self.remove_copies(id, false);
             self.emit(Event::Answered {
                 request: id,
                 payload,
@@ -202,26 +205,28 @@ impl Node {
         }
     }
 
-    /// Times out pending requests, the earliest deadline first and `id` (deadline
-    /// `deadline`) among them, until one more of `bytes` fits (M5). False when `id`
-    /// itself was timed out.
-    fn make_room(&mut self, id: RequestId, deadline: Time, bytes: usize) -> bool {
+    /// Times out pending requests, the earliest deadline first and `id` (for `dst`,
+    /// deadline `deadline`) among them, until one more of `bytes` fits (M5). False
+    /// when `id` itself was timed out.
+    fn make_room(&mut self, id: RequestId, dst: NodeId, deadline: Time, bytes: usize) -> bool {
         loop {
             let fits = self.requests.len() < MAX_PENDING_REQUESTS
                 && self.requests.bytes.saturating_add(bytes) <= MAX_PENDING_BYTES;
             if fits {
                 return true;
             }
-            let victim = match self.requests.earliest_deadline() {
-                Some(earliest) if earliest < (deadline, id) => earliest.1,
-                _ => id,
+            let (victim, victim_dst) = match self.requests.pop_earliest_before((deadline, id)) {
+                Some((victim, p)) => (victim, p.dst),
+                None => (id, dst),
             };
             if victim != id {
-                self.requests.remove(victim);
-                self.counters.request_copies_ended += self.remove_copies(victim);
+                self.remove_copies(victim, false);
             }
-            self.counters.requests_timed_out += 1;
-            self.counters.requests_timed_out_early += 1;
+            self.diagnose(Diagnostic::TimedOut {
+                request: victim,
+                dst: victim_dst,
+                reason: Timeout::MadeRoom,
+            });
             self.emit(Event::TimedOut { request: victim });
             if victim == id {
                 return false;
@@ -281,14 +286,13 @@ impl Node {
         p.restart_interval = false;
         p.next_attempt = Some(now.plus_millis(p.interval_ms));
         p.sent_via = Some(link);
-        if p.sent {
-            self.counters.request_retransmissions += 1;
-        }
+        let again = p.sent;
         p.sent = true;
         let deadline = p.deadline;
+        let dst = p.dst;
         let data = Data {
             src: me,
-            dst: p.dst,
+            dst,
             ttl: self.config.default_ttl,
             class: Class::Request {
                 id,
@@ -298,35 +302,47 @@ impl Node {
             payload: p.payload.clone(),
         };
         self.queue_message(link, data, Some(deadline));
+        if again {
+            self.diagnose(Diagnostic::Retransmitted {
+                request: id,
+                dst,
+                link,
+            });
+        }
     }
 
     /// Removes every request whose deadline is at or before `now` and reports it
     /// timed out, the earliest deadline first (M18).
     pub(super) fn expire(&mut self, now: Time) {
-        let mut due: Vec<(Time, RequestId)> = self
+        let mut due: Vec<(Time, RequestId, NodeId)> = self
             .requests
             .pending
             .iter()
             .filter(|(_, p)| p.deadline <= now)
-            .map(|(id, p)| (p.deadline, *id))
+            .map(|(id, p)| (p.deadline, *id, p.dst))
             .collect();
         due.sort_unstable();
-        for (_, id) in due {
+        for (_, id, dst) in due {
             self.requests.remove(id);
-            self.counters.request_copies_expired += self.remove_copies(id);
-            self.counters.requests_timed_out += 1;
+            self.remove_copies(id, true);
+            self.diagnose(Diagnostic::TimedOut {
+                request: id,
+                dst,
+                reason: Timeout::Deadline,
+            });
             self.emit(Event::TimedOut { request: id });
         }
     }
 
     /// Removes the copies of request `id` of this node that wait in the schedules of
-    /// its links, and says how many there were.
-    fn remove_copies(&mut self, id: RequestId) -> u64 {
+    /// its links, and records each: as expired if the request reached its deadline,
+    /// else as ended.
+    fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
-        self.links
-            .values_mut()
-            .map(|link| u64::from(link.schedule.remove_copy(me, id)))
-            .sum()
+        let mut report = self.tally.report(&mut self.outputs);
+        for link in self.links.values_mut() {
+            link.schedule.remove_copy(me, id, at_deadline, &mut report);
+        }
     }
 
     /// Sends the copies whose time has come, the earliest first (M18, M20).
