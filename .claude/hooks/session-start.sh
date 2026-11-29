@@ -18,5 +18,4 @@ for tool in cargo-nextest cargo-deny; do
   fi
 done
 
-git config core.hooksPath .githooks
 cargo build --quiet --package xtask

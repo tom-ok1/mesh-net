@@ -101,19 +101,6 @@ pub(crate) fn comments(root: &Path, files: &[&str]) -> Outcome {
     exec(&mut cmd, "ast-grep scan")
 }
 
-pub(crate) fn install_git_hooks(root: &Path) -> Outcome {
-    exec(
-        Command::new("git")
-            .args(["config", "core.hooksPath", ".githooks"])
-            .current_dir(root),
-        "git config core.hooksPath",
-    )?;
-    eprintln!(
-        "git hooks installed: .githooks/pre-commit runs `cargo xtask check` unless only Markdown is staged"
-    );
-    Ok(())
-}
-
 fn tests(root: &Path, which: Tests) -> Outcome {
     if tool_available("cargo", &["nextest", "--version"]) {
         let filter = nextest_filter(which);

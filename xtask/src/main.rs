@@ -1,7 +1,6 @@
 //! Single entry point for every gate. The same commands run locally, in agent
-//! hooks, in the git pre-commit hook and in CI: `lint` when an agent stops,
-//! `check` on a commit that stages anything but Markdown, `ci` in CI
-//! (docs/adr/0020).
+//! hooks and in CI: `lint` when an agent stops, `check` on demand, `ci` in CI on
+//! every pull request and push to main (docs/adr/0020, docs/adr/0028).
 
 mod arch;
 mod ddil;
@@ -18,9 +17,9 @@ cargo xtask <command>
 
 Gates:
   lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
-  check            fast gate: lint + tests but the 100-node simulations, doctests
-                   (git pre-commit hook, unless only Markdown is staged)
+  check            fast gate: lint + tests but the 100-node simulations, doctests (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
+                   (CI, on every pull request and push to main)
 
 DDIL runs (docs/adr/0023):
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
@@ -38,8 +37,6 @@ Individual steps:
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
   hook stop        Claude Code Stop hook (reads hook JSON on stdin)
-  pre-commit       git pre-commit hook: check, skipped when only Markdown is staged
-  install-git-hooks  point git at .githooks/
 ";
 
 fn main() -> ExitCode {
@@ -57,8 +54,6 @@ fn main() -> ExitCode {
         ["comments"] => run::comments(&root, &[]),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),
-        ["pre-commit"] => hooks::pre_commit(&root),
-        ["install-git-hooks"] => run::install_git_hooks(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),
         ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
         _ => {

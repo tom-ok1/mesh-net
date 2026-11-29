@@ -27,13 +27,12 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
 
     npm install -g @ast-grep/cli        # or: cargo install --locked ast-grep
     cargo install --locked cargo-nextest cargo-deny
-    cargo xtask install-git-hooks
 
 ## Gates
 
     cargo xtask lint     # static gate, runs when an agent stops
-    cargo xtask check    # fast gate (lint + tests but the 100-node simulations), runs on pre-commit unless only Markdown is staged
-    cargo xtask ci       # full gate, what CI runs
+    cargo xtask check    # fast gate (lint + tests but the 100-node simulations), run it before you push
+    cargo xtask ci       # full gate, what CI runs on every pull request and push to main
 
 See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer),
 docs/architecture.md (crate boundaries) and docs/adr/.
