@@ -180,7 +180,7 @@ impl EntityKind {
         Self(raw)
     }
 
-    /// The kind of the name `name`, as `<application>/<Type>`.
+    /// The kind of the name `name`, a protobuf full name `<package>.<Message>`.
     #[must_use]
     pub const fn named(name: &str) -> Self {
         Self(fnv1a64(name.as_bytes()))
@@ -217,7 +217,7 @@ impl TaskKind {
         Self(raw)
     }
 
-    /// The kind of the name `name`, as `<application>/<Type>`.
+    /// The kind of the name `name`, a protobuf full name `<package>.<Message>`.
     #[must_use]
     pub const fn named(name: &str) -> Self {
         Self(fnv1a64(name.as_bytes()))

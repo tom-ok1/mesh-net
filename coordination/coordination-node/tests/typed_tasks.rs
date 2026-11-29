@@ -1,5 +1,6 @@
-//! docs/adr/0014: derived types only, an entity served with handlers, a task client,
-//! typed steps, cancel, and a dropped server. The relay test runs three nodes,
+//! docs/adr/0014 and docs/adr/0027: protobuf messages only, an entity served with
+//! handlers, a task client, typed steps, an empty detail read as the default value,
+//! cancel, and a dropped server. The relay test runs three nodes,
 //! A - B - C; the out-of-range test two, A - C, with fast messaging timing (docs/adr/0019,
 //! T7); the others run one node. Every node runs over messaging-link-memory under
 //! paused tokio time (docs/adr/0015).
@@ -12,13 +13,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use coordination_node::{
-    CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityType, Error, Event,
-    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TASK_LOST_GRACE_MS,
-    TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts,
+    CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error,
+    Event, Finished, Handler, NewEntity, NewTask, Outcome, Pattern, Running, StartedOn, Step,
+    TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
 use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
-use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -27,42 +27,47 @@ const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(45);
 const LIFETIME: Duration = Duration::from_mins(1);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct Pump {
+    #[prost(bool, tag = "1")]
     on: bool,
 }
 
 impl EntityType for Pump {
-    const NAME: &'static str = "test/Pump";
+    const NAME: &'static str = "test.Pump";
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct Fill {
-    litres: u8,
+    #[prost(uint32, tag = "1")]
+    litres: u32,
+    #[prost(bool, tag = "2")]
     hold: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct Level {
-    litres: u8,
+    #[prost(uint32, tag = "1")]
+    litres: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, prost::Message)]
 struct Filled {
-    litres: u8,
+    #[prost(uint32, tag = "1")]
+    litres: u32,
 }
 
 impl TaskType for Fill {
-    const NAME: &'static str = "test/Fill";
+    const NAME: &'static str = "test.Fill";
     type Feedback = Level;
     type Result = Filled;
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Drain;
+#[derive(Clone, PartialEq, prost::Message)]
+struct Drain {}
 
 impl TaskType for Drain {
-    const NAME: &'static str = "test/Drain";
+    const NAME: &'static str = "test.Drain";
     type Feedback = ();
     type Result = ();
 }
@@ -117,7 +122,7 @@ async fn until(
 }
 
 fn reported_level(step: &TaskStep<Fill>) -> bool {
-    matches!(step, Step::Running(Some(_)))
+    *step == Step::Running(Level { litres: 1 })
 }
 
 fn done(step: &TaskStep<Fill>) -> bool {
@@ -191,7 +196,7 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
 
             let drain = ma.task_client::<Pump, Drain>(&id).await?;
             assert_eq!(
-                drain.create(LIFETIME, &Drain).await.map(|t| t.id()),
+                drain.create(LIFETIME, &Drain {}).await.map(|t| t.id()),
                 Err(Error::Create(CreateError::KindNotAccepted)),
                 "a declared type with no handler is accepted"
             );
@@ -208,12 +213,12 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
             assert_eq!(task.next().await.ok_or("no first step")??, Step::Pending);
             assert_eq!(
                 until(&mut task, reported_level).await?,
-                Step::Running(Some(Level { litres: 1 }))
+                Step::Running(Level { litres: 1 })
             );
             gate.notify_one();
             assert_eq!(
                 until(&mut task, done).await?,
-                Step::Done(Outcome::Ok, Some(Filled { litres: 5 }))
+                Step::Done(Outcome::Ok, Filled { litres: 5 })
             );
             assert!(task.next().await.is_none(), "steps after DONE");
 
@@ -230,7 +235,7 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
             held.cancel().await?;
             assert_eq!(
                 until(&mut held, done).await?,
-                Step::Done(Outcome::Cancelled, None)
+                Step::Done(Outcome::Cancelled, Filled::default())
             );
             assert_eq!(held.cancel().await, Err(Error::Cancel(CancelError::Ended)));
 
@@ -285,7 +290,7 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
         // `tasks` was moved into the select and dropped with it.
         assert_eq!(
             until(&mut task, done).await?,
-            Step::Done(Outcome::Failed(Cause::Agent), None)
+            Step::Done(Outcome::Failed(Cause::Agent), Filled::default())
         );
         let record = m.entities_raw().await?;
         assert!(
@@ -379,7 +384,7 @@ async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
             task.cancel().await?;
             assert_eq!(
                 until(&mut task, done).await?,
-                Step::Done(Outcome::Cancelled, None)
+                Step::Done(Outcome::Cancelled, Filled::default())
             );
             Ok::<_, Box<dyn std::error::Error>>(())
         };
@@ -387,6 +392,78 @@ async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
             () = tasks => Err("the server stopped".into()),
             r = work => r,
         }
+    })
+    .await
+}
+
+/// docs/adr/0027: a result whose fields are all default is zero bytes, which the
+/// author reads as the default result, the same as an end with none.
+#[tokio::test(start_paused = true)]
+async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -> TestResult {
+    on_one_node(85, |m| async move {
+        let id = EntityId::new("pump")?;
+        let gate = Arc::new(Notify::new());
+        let (pump, tasks) = m
+            .serve::<Pump>(&id)
+            .on::<Fill, _>(filler(Arc::clone(&gate), Arc::new(AtomicUsize::new(0))))
+            .start()
+            .await?;
+        let work = async {
+            let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
+            let fill = Fill {
+                litres: 0,
+                hold: false,
+            };
+            let mut task = m.create_task(&seen, LIFETIME, &fill).await?;
+            until(&mut task, reported_level).await?;
+            gate.notify_one();
+            assert_eq!(
+                until(&mut task, done).await?,
+                Step::Done(Outcome::Ok, Filled { litres: 0 })
+            );
+            assert!(task.view.detail.is_empty(), "{:?}", task.view.detail);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            () = tasks => Err("the server stopped".into()),
+            r = work => r,
+        }
+    })
+    .await
+}
+
+/// docs/adr/0027: a DONE the engine wrote has no detail, which the author reads as
+/// the default result.
+#[tokio::test(start_paused = true)]
+async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult {
+    on_one_node(86, |m| async move {
+        let id = EntityId::new("pump")?;
+        m.publish_entity_raw(NewEntity {
+            id: id.clone(),
+            kind: EntityKind::of::<Pump>(),
+            lifetime: LIFETIME,
+            accepts: vec![TaskKind::of::<Fill>()],
+            live: true,
+            body: encode_body(&Pump { on: true }),
+        })
+        .await?;
+        let seen = m
+            .entities::<Pump>(&Pattern::topic(id.topic()))
+            .await?
+            .into_iter()
+            .find_map(Result::ok)
+            .ok_or("the pump vanished")?;
+        let fill = Fill {
+            litres: 3,
+            hold: false,
+        };
+        let mut task = m.create_task(&seen, Duration::from_secs(2), &fill).await?;
+        assert_eq!(
+            until(&mut task, done).await?,
+            Step::Done(Outcome::Failed(Cause::Expired), Filled::default())
+        );
+        assert!(task.view.detail.is_empty(), "{:?}", task.view.detail);
+        Ok(())
     })
     .await
 }
@@ -489,7 +566,7 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
                 .await?;
             assert_eq!(
                 until(&mut task, reported_level).await?,
-                Step::Running(Some(Level { litres: 1 }))
+                Step::Running(Level { litres: 1 })
             );
 
             air.set_range(a_addr, c_addr, false);
@@ -504,7 +581,7 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
             air.set_range(a_addr, c_addr, true);
             assert_eq!(
                 until(&mut task, done).await?,
-                Step::Done(Outcome::Ok, Some(Filled { litres: 4 }))
+                Step::Done(Outcome::Ok, Filled { litres: 4 })
             );
             assert!(task.next().await.is_none(), "steps after DONE");
             assert_eq!(calls.load(Ordering::SeqCst), 1);

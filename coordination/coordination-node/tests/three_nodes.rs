@@ -17,29 +17,30 @@ use coordination_node::{
 };
 use messaging_link_memory::Air;
 use messaging_node::{LinkConfig, node_id, start_with_static};
-use serde::{Deserialize, Serialize};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(45);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Pump {
+    #[prost(bool, tag = "1")]
     on: bool,
 }
 
 impl EntityType for Pump {
-    const NAME: &'static str = "test/Pump";
+    const NAME: &'static str = "test.Pump";
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Start {
-    litres: u8,
+    #[prost(uint32, tag = "1")]
+    litres: u32,
 }
 
 impl TaskType for Start {
-    const NAME: &'static str = "test/Start";
+    const NAME: &'static str = "test.Start";
     type Feedback = ();
     type Result = ();
 }
@@ -59,7 +60,7 @@ async fn publish_pump(
         lifetime,
         accepts: vec![TaskKind::of::<Start>()],
         live: true,
-        body: encode_body(&Pump { on: true })?,
+        body: encode_body(&Pump { on: true }),
     })
     .await?;
     let pattern = Pattern::topic(id.topic());

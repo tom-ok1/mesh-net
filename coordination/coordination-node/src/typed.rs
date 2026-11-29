@@ -12,86 +12,16 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use coordination_proto::{
-    Accepts, BodyError, Cause, EntityId, EntityKind, EntityType, Event, NewEntity, NewTask,
-    Outcome, Pattern, TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, decode_body,
+    Accepts, BodyError, Cause, EntityId, EntityKind, EntityType, NewEntity, NewTask, Outcome,
+    Pattern, TaskId, TaskKind, TaskState, TaskType, TaskView, UpdateError, decode_body,
     encode_body,
 };
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use crate::{
-    Closed, Command, CoordinationHandle, Error, Filter, Heard, OpenedServer, Seen, ServerId, Watch,
-    seen_published,
-};
-
-/// What the driver hands a server.
-#[derive(Debug)]
-pub(crate) enum ServerEvent {
-    /// A PENDING task for the served entity.
-    Offered(TaskView),
-    /// The author of a RUNNING task asked to cancel it.
-    CancelRequested(TaskId),
-}
-
-/// Releases a served entity when dropped, as [`crate::Subscription`] closes its
-/// pattern: before any later call of the same caller is served.
-#[derive(Debug)]
-pub(crate) struct Release {
-    id: EntityId,
-    closed: mpsc::UnboundedSender<Closed>,
-}
-
-impl Release {
-    pub(crate) fn new(id: EntityId, closed: mpsc::UnboundedSender<Closed>) -> Self {
-        Self { id, closed }
-    }
-}
-
-impl Drop for Release {
-    fn drop(&mut self) {
-        drop(self.closed.send(Closed::Server(self.id.clone())));
-    }
-}
-
-/// A server's way to the node: it does not keep the node running, and the node
-/// refuses its updates once the server is released.
-#[derive(Debug, Clone)]
-struct Link {
-    commands: mpsc::WeakSender<Command>,
-    node_id: crate::NodeId,
-    server: ServerId,
-}
-
-impl Link {
-    fn new(handle: &CoordinationHandle, server: ServerId) -> Self {
-        Self {
-            commands: handle.commands.downgrade(),
-            node_id: handle.node_id,
-            server,
-        }
-    }
-
-    async fn update(&self, id: TaskId, state: TaskState, detail: Vec<u8>) -> Result<(), Error> {
-        let commands = self.commands.upgrade().ok_or(Error::Stopped)?;
-        let handle = CoordinationHandle {
-            commands,
-            node_id: self.node_id,
-        };
-        let server = self.server.clone();
-        handle
-            .ask(|reply| Command::ServerUpdate {
-                server,
-                id,
-                state,
-                detail,
-                reply,
-            })
-            .await?
-            .map(drop)
-            .map_err(Error::Update)
-    }
-}
+use crate::raw::{Link, RawServer, ServerEvent, create_raw, follow, wait_for_record};
+use crate::{Command, CoordinationHandle, Error, Seen, Watch, seen_published};
 
 /// A task a handler is running: its decoded spec, a way to report feedback, and
 /// whether its author asked to cancel it. A handler ends it by consuming it into a
@@ -131,11 +61,13 @@ impl<T: TaskType> Running<T> {
     ///
     /// # Errors
     ///
-    /// [`Error::Body`] if `feedback` cannot be encoded, [`Error::Update`] if it does
-    /// not fit one payload, or [`Error::Stopped`].
+    /// [`Error::Update`] if it does not fit one payload, or [`Error::Stopped`].
     pub async fn feedback(&self, feedback: &T::Feedback) -> Result<(), Error> {
-        let detail = encode_body(feedback).map_err(Error::Body)?;
-        self.link.update(self.id, TaskState::Running, detail).await
+        let detail = encode_body(feedback);
+        self.link
+            .update(self.id, TaskState::Running, detail)
+            .await
+            .map(drop)
     }
 
     /// Whether the author has asked to cancel the task. A cancel is a request: the
@@ -160,13 +92,15 @@ impl<T: TaskType> Running<T> {
         self.end(Outcome::Ok, Some(result))
     }
 
-    /// Ends the task failed, with a result or none.
+    /// Ends the task failed, with a result or none. Its author sees none as the
+    /// default result (docs/adr/0027).
     #[must_use]
     pub fn fail(self, result: Option<&T::Result>) -> Finished<T> {
         self.end(Outcome::Failed(Cause::Agent), result)
     }
 
-    /// Ends the task cancelled, with a result or none. Only after its author asked
+    /// Ends the task cancelled, with a result or none, which its author sees as the
+    /// default result. Only after its author asked
     /// ([`Running::cancel_requested`]); without a request the engine refuses it and
     /// the task ends failed instead.
     #[must_use]
@@ -178,7 +112,7 @@ impl<T: TaskType> Running<T> {
         Finished {
             id: self.id,
             outcome,
-            detail: result.map_or_else(|| Ok(Vec::new()), encode_body),
+            detail: result.map_or_else(Vec::new, encode_body),
             kind: PhantomData,
         }
     }
@@ -188,7 +122,7 @@ impl<T: TaskType> Running<T> {
 pub struct Finished<T> {
     id: TaskId,
     outcome: Outcome,
-    detail: Result<Vec<u8>, BodyError>,
+    detail: Vec<u8>,
     kind: PhantomData<fn() -> T>,
 }
 
@@ -260,12 +194,11 @@ where
             };
             let finished = handler.call(running).await;
             let failed = TaskState::Done(Outcome::Failed(Cause::Agent));
-            let written = match (finished.id == id, finished.detail) {
-                (true, Ok(detail)) => {
-                    let state = TaskState::Done(finished.outcome);
-                    link.update(id, state, detail).await
-                }
-                _ => link.update(id, failed, Vec::new()).await,
+            let written = if finished.id == id {
+                let state = TaskState::Done(finished.outcome);
+                link.update(id, state, finished.detail).await
+            } else {
+                link.update(id, failed, Vec::new()).await
             };
             if let Err(Error::Update(
                 UpdateError::InvalidTransition { .. } | UpdateError::TooLarge,
@@ -320,21 +253,8 @@ impl<E: EntityType> ServeBuilder<E> {
     /// [`Error::Stopped`].
     pub async fn start(self) -> Result<(Served<E>, Tasks), Error> {
         let kinds: Vec<TaskKind> = self.handlers.keys().copied().collect();
-        let id = self.id.clone();
-        let OpenedServer {
-            server,
-            offers,
-            release,
-        } = self
-            .handle
-            .ask(|reply| Command::Serve { id, kinds, reply })
-            .await??;
-        let tasks = Tasks(Box::pin(run_server(
-            Link::new(&self.handle, server),
-            offers,
-            self.handlers,
-            release,
-        )));
+        let raw = self.handle.serve_raw(&self.id, kinds).await?;
+        let tasks = Tasks(Box::pin(run_server(raw, self.handlers)));
         let served = Served {
             handle: self.handle,
             id: self.id,
@@ -344,22 +264,17 @@ impl<E: EntityType> ServeBuilder<E> {
     }
 }
 
-async fn run_server(
-    link: Link,
-    mut offers: mpsc::UnboundedReceiver<ServerEvent>,
-    handlers: BTreeMap<TaskKind, Erased>,
-    release: Release,
-) {
+async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>) {
     let mut running = FuturesUnordered::new();
     let mut cancels: BTreeMap<TaskId, watch::Sender<bool>> = BTreeMap::new();
     loop {
         tokio::select! {
-            event = offers.recv() => match event {
+            event = server.next() => match event {
                 Some(ServerEvent::Offered(view)) => {
                     if let Some(handler) = handlers.get(&view.kind) {
                         let (cancel, asked) = watch::channel(false);
                         cancels.insert(view.id, cancel);
-                        running.push(handler(link.clone(), view, asked));
+                        running.push(handler(server.link().clone(), view, asked));
                     }
                 }
                 Some(ServerEvent::CancelRequested(id)) => {
@@ -374,7 +289,7 @@ async fn run_server(
             }
         }
     }
-    drop(release);
+    drop(server);
 }
 
 /// Runs a served entity's tasks: poll it (or `.await` it) beside the node's runner.
@@ -425,8 +340,7 @@ impl<E: EntityType + Clone> Served<E> {
     ///
     /// # Errors
     ///
-    /// [`Error::Body`] if `value` cannot be encoded, [`Error::Publish`] or
-    /// [`Error::Stopped`].
+    /// [`Error::Publish`] or [`Error::Stopped`].
     pub async fn publish(&self, lifetime: Duration, value: &E) -> Result<Seen<E>, Error> {
         let entity = NewEntity {
             id: self.id.clone(),
@@ -434,7 +348,7 @@ impl<E: EntityType + Clone> Served<E> {
             lifetime,
             accepts: Vec::new(),
             live: true,
-            body: encode_body(value).map_err(Error::Body)?,
+            body: encode_body(value),
         };
         let record = self
             .handle
@@ -477,22 +391,10 @@ impl<E: Accepts<T>, T: TaskType> TaskClient<E, T> {
                 && r.entity.accepts.contains(&TaskKind::of::<T>())
         };
         let pattern = Pattern::topic(self.id.topic());
-        let (records, mut subscription) = self.handle.subscribe(pattern).await?;
-        if records.iter().any(accepts) {
-            return Ok(());
-        }
-        loop {
-            match subscription.changes.next_or_lag().await {
-                Some(Heard::Event(Event::EntityChanged(r))) if accepts(&r) => return Ok(()),
-                Some(Heard::Lagged) => {
-                    if self.handle.entities_raw().await?.iter().any(accepts) {
-                        return Ok(());
-                    }
-                }
-                Some(Heard::Event(_)) => {}
-                None => return Err(Error::Stopped),
-            }
-        }
+        let (_, mut subscription) = self.handle.subscribe(pattern).await?;
+        wait_for_record(&self.handle, &mut subscription.changes, accepts)
+            .await
+            .map(drop)
     }
 
     /// Creates a task for the assignee.
@@ -548,40 +450,38 @@ pub(crate) async fn create<T: TaskType>(
     lifetime: Duration,
     spec: &T,
 ) -> Result<TypedTask<T>, Error> {
-    let spec = encode_body(spec).map_err(Error::Body)?;
-    let events = handle.ask(|reply| Command::Events { reply }).await?;
-    let view = handle
-        .create_task_raw(NewTask {
+    let (view, changes) = create_raw(
+        handle,
+        NewTask {
             assignee: assignee.clone(),
             kind: TaskKind::of::<T>(),
             lifetime,
-            spec,
-        })
-        .await?;
+            spec: encode_body(spec),
+        },
+    )
+    .await?;
     Ok(TypedTask {
         view,
         handle: handle.clone(),
-        changes: Watch {
-            events,
-            filter: Filter::Tasks,
-            skipped: 0,
-        },
+        changes,
         reported: None,
         kind: PhantomData,
     })
 }
 
 /// One step of a task at its author, decoded (docs/adr/0014, A task type is three
-/// types).
+/// types). An empty detail decodes as the default value, as protobuf reads a
+/// message that holds no field (docs/adr/0027).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step<F, R> {
     /// Created; no agent has started it.
     Pending,
-    /// An agent runs it, with its latest feedback if it reported one.
-    Running(Option<F>),
-    /// It ended, with the agent's result if it wrote one. A DONE the engine wrote
-    /// (expired, kind not accepted, cancelled before it ran) has none.
-    Done(Outcome, Option<R>),
+    /// An agent runs it, with its latest feedback: the default until it reports one.
+    Running(F),
+    /// It ended, with the agent's result. A DONE the engine wrote (expired, kind
+    /// not accepted, cancelled before it ran), or one the agent wrote with no
+    /// result, holds the default.
+    Done(Outcome, R),
     /// The author has reason to think the owner does not hold it: the owner stayed
     /// unreachable, restarted, or answered that it does not hold the task
     /// (docs/adr/0019, T7). A later step can follow.
@@ -627,19 +527,7 @@ impl<T: TaskType> TypedTask<T> {
             if self.ended() {
                 return None;
             }
-            match self.changes.next_or_lag().await? {
-                Heard::Event(
-                    Event::TaskChanged(view)
-                    | Event::TaskLost(view)
-                    | Event::TaskCancelRequested(view),
-                ) if view.id == self.view.id => self.view = view,
-                Heard::Event(_) => {}
-                Heard::Lagged => {
-                    let id = self.view.id;
-                    let held = self.handle.ask(|reply| Command::Task { id, reply }).await;
-                    self.view = held.ok().flatten()?;
-                }
-            }
+            follow(&self.handle, &mut self.changes, &mut self.view).await?;
         }
     }
 
@@ -664,19 +552,10 @@ impl<T: TaskType> TypedTask<T> {
         self.reported = Some(now);
         let detail = &self.view.detail;
         Some(match self.view.state {
-            TaskState::Done(outcome) => optional(detail).map(|r| Step::Done(outcome, r)),
+            TaskState::Done(outcome) => decode_body(detail).map(|r| Step::Done(outcome, r)),
             _ if self.view.lost => Ok(Step::Lost),
             TaskState::Pending => Ok(Step::Pending),
-            TaskState::Running => optional(detail).map(Step::Running),
+            TaskState::Running => decode_body(detail).map(Step::Running),
         })
-    }
-}
-
-/// An empty detail means none: a CBOR item is never zero bytes.
-fn optional<V: serde::de::DeserializeOwned>(detail: &[u8]) -> Result<Option<V>, BodyError> {
-    if detail.is_empty() {
-        Ok(None)
-    } else {
-        decode_body(detail).map(Some)
     }
 }

@@ -15,9 +15,9 @@
 //! that is its id, and a node reads the entities its subscriptions cover
 //! (docs/adr/0013). Bodies, specs and details are the application's bytes;
 //! coordination reads the envelope and never decodes them. Applications that embed
-//! coordination in Rust derive serde for their own types and implement
+//! coordination in Rust derive `prost::Message` for their own types and implement
 //! [`EntityType`] and [`TaskType`] by naming them; the typed entry encodes each as
-//! one CBOR item with [`encode_body`] (docs/adr/0014).
+//! one protobuf message with [`encode_body`] (docs/adr/0014, docs/adr/0027).
 //!
 //! ```
 //! use std::time::Duration;

@@ -539,6 +539,15 @@ mod tests {
         rule = "R-012"
         why = "composition"
         workspace-deps = ["model", "coordination-proto", "messaging-node"]
+
+        [crate.api-grpc]
+        rule = "R-014"
+        why = "contract"
+
+        [crate.meshd]
+        rule = "R-014"
+        why = "daemon"
+        workspace-deps = ["api-grpc", "coordination-node"]
     "#;
 
     fn layered(edges: &[(&str, &str)]) -> Graph {
@@ -552,6 +561,8 @@ mod tests {
                 "messaging-link-memory",
                 "coordination-proto",
                 "coordination-node",
+                "api-grpc",
+                "meshd",
             ],
             edges,
         );
@@ -567,6 +578,8 @@ mod tests {
             "coordination-node",
             &["coordination", "coordination-node"],
         );
+        place(&mut g, "api-grpc", &["api", "api-grpc"]);
+        place(&mut g, "meshd", &["api", "meshd"]);
         g
     }
 
@@ -718,6 +731,106 @@ mod tests {
                 dep: "messaging-link-memory".into(),
             }),
             "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn api_crate_depending_on_coordination_node_passes() {
+        let mut g = layered(&[
+            ("coordination-node", "coordination-proto"),
+            ("coordination-node", "messaging-node"),
+            ("meshd", "api-grpc"),
+            ("meshd", "coordination-node"),
+        ]);
+        dev_dep(&mut g, "meshd", "messaging-link-memory");
+        assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+    }
+
+    #[test]
+    fn coordination_crate_depending_on_an_api_crate_is_rejected() {
+        let mut g = layered(&[]);
+        dev_dep(&mut g, "coordination-node", "api-grpc");
+        dev_dep(&mut g, "messaging-proto", "meshd");
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![
+                Violation::UpwardDependency {
+                    krate: "coordination-node".into(),
+                    layer: "coordination".into(),
+                    dep: "api-grpc".into(),
+                    dep_layer: "api".into(),
+                },
+                Violation::UpwardDependency {
+                    krate: "messaging-proto".into(),
+                    layer: "messaging".into(),
+                    dep: "meshd".into(),
+                    dep_layer: "api".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn api_dependency_on_mesh_wire_is_rejected() {
+        let mut g = layered(&[]);
+        dev_dep(&mut g, "meshd", "messaging-wire");
+        dev_dep(&mut g, "api-grpc", "messaging-proto");
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![
+                Violation::BelowContract {
+                    krate: "api-grpc".into(),
+                    layer: "api".into(),
+                    dep: "messaging-proto".into(),
+                },
+                Violation::BelowContract {
+                    krate: "meshd".into(),
+                    layer: "api".into(),
+                    dep: "messaging-wire".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn api_normal_dependency_on_mesh_link_memory_is_rejected() {
+        let g = layered(&[("meshd", "messaging-link-memory")]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert!(
+            violations.contains(&Violation::DevOnlyContract {
+                krate: "meshd".into(),
+                layer: "api".into(),
+                dep: "messaging-link-memory".into(),
+            }),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn api_crate_naming_a_messaging_crate_it_does_not_declare_is_rejected() {
+        let g = layered(&[
+            ("meshd", "messaging-node"),
+            ("api-grpc", "coordination-node"),
+        ]);
+        let violations = evaluate(&config(LAYERED_RULES), &g);
+        assert_eq!(
+            violations,
+            vec![
+                Violation::WorkspaceDep {
+                    krate: "api-grpc".into(),
+                    dep: "coordination-node".into(),
+                    rule: "R-014".into(),
+                    why: "contract".into(),
+                },
+                Violation::WorkspaceDep {
+                    krate: "meshd".into(),
+                    dep: "messaging-node".into(),
+                    rule: "R-014".into(),
+                    why: "daemon".into(),
+                },
+            ]
         );
     }
 

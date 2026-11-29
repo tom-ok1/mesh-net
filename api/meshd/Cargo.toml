@@ -1,0 +1,29 @@
+[package]
+name = "meshd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "meshd"
+path = "src/main.rs"
+
+[dependencies]
+api-grpc.workspace = true
+coordination-node.workspace = true
+tonic = { workspace = true, features = ["server", "router"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = { workspace = true, features = ["net"] }
+async-stream.workspace = true
+
+[dev-dependencies]
+messaging-node.workspace = true
+messaging-link-memory.workspace = true
+prost.workspace = true
+tonic = { workspace = true, features = ["server", "router", "channel"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time", "process", "io-util"] }
+
+[lints]
+workspace = true

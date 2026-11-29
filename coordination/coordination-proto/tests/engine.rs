@@ -1772,22 +1772,22 @@ fn two_seeds_give_different_task_ids() {
     assert_ne!(ids[0], ids[1]);
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Drone;
+#[derive(Clone, PartialEq, prost::Message)]
+struct Drone {}
 impl EntityType for Drone {
-    const NAME: &'static str = "test/Drone";
+    const NAME: &'static str = "test.Drone";
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-struct GoTo;
+#[derive(Clone, PartialEq, prost::Message)]
+struct GoTo {}
 impl TaskType for GoTo {
-    const NAME: &'static str = "test/GoTo";
+    const NAME: &'static str = "test.GoTo";
     type Feedback = ();
     type Result = ();
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Arm;
+#[derive(Clone, PartialEq, prost::Message)]
+struct Arm {}
 impl TaskType for Arm {
-    const NAME: &'static str = "test/Arm";
+    const NAME: &'static str = "test.Arm";
     type Feedback = ();
     type Result = ();
 }
@@ -1799,20 +1799,20 @@ fn kind_if_accepted<E: Accepts<T>, T: TaskType>(_: &E) -> TaskKind {
 
 #[test]
 fn a_kind_is_the_hash_of_its_name() {
-    assert_eq!(EntityKind::of::<Drone>(), EntityKind::named("test/Drone"));
+    assert_eq!(EntityKind::of::<Drone>(), EntityKind::named("test.Drone"));
     assert_eq!(
-        kind_if_accepted::<Drone, GoTo>(&Drone),
-        TaskKind::named("test/GoTo")
+        kind_if_accepted::<Drone, GoTo>(&Drone {}),
+        TaskKind::named("test.GoTo")
     );
     assert_eq!(
-        kind_if_accepted::<Drone, Arm>(&Drone),
-        TaskKind::named("test/Arm")
+        kind_if_accepted::<Drone, Arm>(&Drone {}),
+        TaskKind::named("test.Arm")
     );
     assert_eq!(EntityKind::named("").as_raw(), 0xcbf2_9ce4_8422_2325);
     assert_eq!(TaskKind::named("a").as_raw(), 0xaf63_dc4c_8601_ec8c);
     assert_eq!(
-        EntityKind::named("drone-mesh/Drone").as_raw(),
-        0x89db_1849_0d47_c184
+        EntityKind::named("acme.Drone").as_raw(),
+        0xdb0d_1c1f_6b4a_59cf
     );
     assert_ne!(TaskKind::of::<GoTo>(), TaskKind::of::<Arm>());
 }

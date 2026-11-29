@@ -1,0 +1,416 @@
+// The mesh daemon's interface (docs/adr/0027).
+//
+// One meshd is one node of a mesh. It serves this service over gRPC on a Unix
+// domain socket; whoever may open the socket may use the node. An application in
+// any language generates a client from this file with its own gRPC tools.
+//
+// Entities and tasks
+//
+//   An entity is shared state: an id, a type, and a body that only the node that
+//   publishes it writes. A task is a command for an entity: its author creates it,
+//   and the node that publishes the entity runs it, from PENDING to RUNNING to DONE.
+//
+// Types are names in, kinds and names out
+//
+//   A type is the protobuf full name of a message, "<package>.<Message>" such as
+//   "acme.Drone". A request names a type by that string and meshd hashes it into
+//   the type's kind, a 64-bit number (FNV-1a), so no client implements the hash.
+//   The name never travels between nodes: a record arrives with its kind only.
+//   A call that reads lists the names the client knows in `known_types`, and meshd
+//   fills `type_name` in each record or task whose kind is the kind of one of them;
+//   any other arrives with its kind and an empty `type_name`. The client matches on
+//   the name and decodes the bytes itself.
+//
+// Bodies are bytes
+//
+//   Every body, spec, feedback and result is one protobuf message of the
+//   application, encoded by the client. meshd never decodes one and holds no type.
+//   A message whose fields all hold their defaults is zero bytes, so an empty
+//   detail reads as the default value of its type.
+//
+// Identifiers
+//
+//   A node id is 32 bytes, the node's Ed25519 public key. A task id is 16 bytes.
+//   An entity id is a UTF-8 string of 1 to 64 bytes, such as "drone/7".
+//   A pattern selects entity ids: "drone/7" matches that id only, and a pattern
+//   that ends in "**" matches every id that starts with what comes before it, so
+//   "drone/**" matches every drone and "**" matches every id.
+//
+// Errors
+//
+//   An error is a gRPC status whose code follows the cause, with the node's error
+//   in the message:
+//
+//     INVALID_ARGUMENT     a malformed request: an entity id or pattern out of
+//                          range, an id of the wrong length, a DONE without an
+//                          outcome, a body, spec or detail too large for one
+//                          message of the mesh, or a Serve stream used out of order
+//     NOT_FOUND            a task this node did not author (CancelTask), or one
+//                          of another entity than the Serve stream's (Update)
+//     FAILED_PRECONDITION  the assignee does not accept the task's type, a task
+//                          cannot move to the state asked for, the task has ended,
+//                          or another node owns the entity
+//     ALREADY_EXISTS       this node serves the entity already
+//     RESOURCE_EXHAUSTED   a subscription to a 65th pattern
+//     DEADLINE_EXCEEDED    RunTask waited `wait_ms` without a record of the
+//                          assignee that accepts the task's type
+//     UNAVAILABLE          the node has stopped
+
+syntax = "proto3";
+
+package mesh.v1;
+
+service Mesh {
+  // This node and the nodes it reaches.
+  rpc GetNode(GetNodeRequest) returns (Node);
+
+  // Publishes an entity that accepts no task, or deletes it. An entity that takes
+  // tasks is published through Serve.
+  rpc PublishEntity(PublishEntityRequest) returns (EntityRecord);
+
+  // Every entity this node holds whose id the pattern matches: the ones it
+  // publishes and the ones its open subscriptions cover. It opens no subscription.
+  rpc ListEntities(ListEntitiesRequest) returns (ListEntitiesResponse);
+
+  // Subscribes to the entities whose ids a pattern matches: first the records of
+  // them this node holds, then `synced`, then each change and expiry, for as long
+  // as the stream is open. The subscription is released when the stream ends.
+  rpc Subscribe(SubscribeRequest) returns (stream EntityEvent);
+
+  // Runs a task as one call. meshd subscribes to the assignee, waits until it
+  // holds a record of it that accepts the task's type (and has the entity type, if
+  // the request names one), creates the task, and sends the task at once and at
+  // each change until DONE; then the stream ends. The response, and with it the
+  // first message, arrives only once the task is created: the wait is bounded by
+  // the call's deadline, or by `wait_ms`. Ending the stream does not cancel the
+  // task; CancelTask asks.
+  rpc RunTask(RunTaskRequest) returns (stream Task);
+
+  // Asks the node that runs a task this node authored to stop it. Asking again
+  // sends nothing. The outcome the RunTask stream ends with tells what came of it.
+  rpc CancelTask(CancelTaskRequest) returns (Task);
+
+  // Serves an entity as one stream: see ServeRequest. When the stream ends, for
+  // any reason, the entity is no longer served: the RUNNING tasks the client was
+  // offered end failed, and the entity is published once more accepting nothing.
+  rpc Serve(stream ServeRequest) returns (stream ServeEvent);
+}
+
+message GetNodeRequest {}
+
+message Node {
+  // This node's id, 32 bytes.
+  bytes id = 1;
+  // The nodes with an up, two-way link to this one.
+  repeated bytes adjacent = 2;
+  // The nodes this node has a route to.
+  repeated bytes reachable = 3;
+}
+
+message PublishEntityRequest {
+  // The entity's id.
+  string id = 1;
+  // The full name of the body's protobuf message, such as "acme.Drone".
+  string type = 2;
+  // How long the nodes that receive the record keep it, in milliseconds.
+  uint64 lifetime_ms = 3;
+  // The body: one encoded message of `type`.
+  bytes body = 4;
+  // Publishes a deletion instead: the record's `live` is false.
+  bool delete = 5;
+  // Names that fill `type_name` in the record returned.
+  repeated string known_types = 6;
+}
+
+// An entity as this node holds it.
+message EntityRecord {
+  // The id.
+  string id = 1;
+  // The node that publishes it, 32 bytes, as the mesh verified it.
+  bytes owner = 2;
+  // The kind of its type: the hash of the type's name.
+  fixed64 kind = 3;
+  // The type's name if it is one of `known_types`; empty otherwise.
+  string type_name = 4;
+  // Assigned by the owner; higher is newer.
+  uint64 version = 5;
+  // False for a deletion.
+  bool live = 6;
+  // How long a node that receives it keeps it, in milliseconds.
+  uint64 lifetime_ms = 7;
+  // The task types the owner takes for it. Empty: it takes none.
+  repeated TaskType accepts = 8;
+  // The body, as the owner encoded it.
+  bytes body = 9;
+}
+
+// A task type an entity accepts.
+message TaskType {
+  // The kind: the hash of the type's name.
+  fixed64 kind = 1;
+  // The type's name if it is one of `known_types`; empty otherwise.
+  string type_name = 2;
+}
+
+message ListEntitiesRequest {
+  // Which ids: "drone/7", or "drone/**", or "**" for every entity held.
+  string pattern = 1;
+  // Names that fill `type_name`.
+  repeated string known_types = 2;
+}
+
+message ListEntitiesResponse {
+  repeated EntityRecord records = 1;
+}
+
+message SubscribeRequest {
+  // Which ids: "drone/7", or "drone/**", or "**" for every entity. A node
+  // subscribes to at most 64 patterns at once.
+  string pattern = 1;
+  // Names that fill `type_name`.
+  repeated string known_types = 2;
+}
+
+message EntityEvent {
+  oneof event {
+    // A record held when the subscription opened, or published or changed since.
+    // A record whose `live` is false is a deletion.
+    EntityRecord changed = 1;
+    // A record expired and this node forgot it.
+    Expired expired = 2;
+    // Every record held when the subscription opened has been sent; what follows
+    // is change. Sent once.
+    Synced synced = 3;
+    // This reader fell behind and `count` events were dropped before the next one.
+    // Read the state again with ListEntities if they matter.
+    Skipped skipped = 4;
+  }
+}
+
+message Expired {
+  // The entity.
+  string id = 1;
+  // Its last owner, 32 bytes.
+  bytes owner = 2;
+}
+
+message Synced {}
+
+message Skipped {
+  // The events dropped since the previous Skipped of this stream.
+  uint64 count = 1;
+}
+
+message RunTaskRequest {
+  // The entity the task is for.
+  string assignee = 1;
+  // The full name of the task's protobuf message, such as "acme.GoTo". The record
+  // of the assignee must list it as accepted.
+  string task_type = 2;
+  // If not empty, the full name of the assignee's type: meshd waits for a record of
+  // the assignee of that type.
+  string entity_type = 3;
+  // How long the task may wait for its owner's agent to take it, and how long its
+  // creation is retried, in milliseconds.
+  uint64 lifetime_ms = 4;
+  // The parameters: one encoded message of `task_type`.
+  bytes spec = 5;
+  // How long to wait for a record of the assignee that accepts the task's type,
+  // in milliseconds; 0 waits until the call's deadline, or without end.
+  uint64 wait_ms = 6;
+}
+
+// Where a task is. It only moves forward.
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  // Created; no agent has taken it.
+  TASK_STATE_PENDING = 1;
+  // The owner's agent runs it.
+  TASK_STATE_RUNNING = 2;
+  // Ended; `outcome` says how.
+  TASK_STATE_DONE = 3;
+}
+
+// How a task ended.
+enum Outcome {
+  // The task has not ended.
+  OUTCOME_UNSPECIFIED = 0;
+  // The agent finished it.
+  OUTCOME_OK = 1;
+  // It failed; `cause` says why.
+  OUTCOME_FAILED = 2;
+  // It stopped because its author asked: before an agent took it, or by the
+  // agent after the request.
+  OUTCOME_CANCELLED = 3;
+}
+
+// Why a task failed.
+enum Cause {
+  // The task has not failed.
+  CAUSE_UNSPECIFIED = 0;
+  // The agent said so, or the server that held it went away.
+  CAUSE_AGENT = 1;
+  // It was still PENDING at its deadline, or reached its owner with no lifetime
+  // left.
+  CAUSE_EXPIRED = 2;
+  // The assignee does not accept its type.
+  CAUSE_KIND_NOT_ACCEPTED = 3;
+  // The server could not decode its spec; nothing ran.
+  CAUSE_SPEC_UNDECODABLE = 4;
+}
+
+// A task as this node holds it, as its author or as the owner of its assignee.
+message Task {
+  // The task, 16 bytes.
+  bytes id = 1;
+  // The node that created it, 32 bytes.
+  bytes author = 2;
+  // The node that publishes the assignee and runs the task, 32 bytes.
+  bytes owner = 3;
+  // The entity it is for.
+  string assignee = 4;
+  // The kind of its type.
+  fixed64 kind = 5;
+  // The type's name if this call knows it: the request's own type, or one of
+  // `known_types`; empty otherwise.
+  string type_name = 6;
+  // Where it is, as far as this node knows.
+  TaskState state = 7;
+  // When DONE, how it ended; OUTCOME_UNSPECIFIED before.
+  Outcome outcome = 8;
+  // When it FAILED, why; CAUSE_UNSPECIFIED otherwise.
+  Cause cause = 9;
+  // The parameters, fixed at creation.
+  bytes spec = 10;
+  // The agent's latest detail: while RUNNING a feedback, in a DONE the agent wrote
+  // a result. Empty reads as the default value of its type, and a DONE the node
+  // wrote (expired, cancelled before it ran) is empty.
+  bytes detail = 11;
+  // At the author: it asked to cancel the task. At the owner: the author asked
+  // while the task was RUNNING. Not a state.
+  bool cancel_requested = 12;
+  // At the author only: it has reason to think the owner does not hold the task
+  // (unreachable, restarted, or forgot it). A later change clears it.
+  bool lost = 13;
+}
+
+message CancelTaskRequest {
+  // The task, 16 bytes.
+  bytes task_id = 1;
+  // Names that fill `type_name` in the task returned.
+  repeated string known_types = 2;
+}
+
+// What a Serve client sends. The first message is `open`; after it, any number of
+// `publish` and `update` in any order. A second `open`, or a `publish` or `update`
+// before the first `open`, ends the stream with INVALID_ARGUMENT.
+//
+// meshd answers every `publish` with `published` or `refused`, and every `update`
+// with `updated` or `refused`, in the order they were sent, each with the
+// request's `request_id`. A refusal does not end the stream.
+message ServeRequest {
+  oneof request {
+    Open open = 1;
+    Publish publish = 2;
+    Update update = 3;
+  }
+}
+
+// Serve this entity. Its tasks are offered to this stream and to nothing else
+// while it is open.
+message Open {
+  // The entity's id.
+  string entity_id = 1;
+  // The full name of its body's protobuf message, such as "acme.Drone".
+  string entity_type = 2;
+  // The full names of the task types this client runs for it: the accept list
+  // of every publish through this stream.
+  repeated string task_types = 3;
+}
+
+// Publish the entity, accepting the stream's task types.
+message Publish {
+  // Chosen by the client and returned in the answer.
+  uint64 request_id = 1;
+  // How long the nodes that receive the record keep it, in milliseconds. Publish
+  // again before it runs out to keep the entity alive.
+  uint64 lifetime_ms = 2;
+  // The body: one encoded message of the stream's entity type.
+  bytes body = 3;
+}
+
+// Move a task this stream was offered forward, or change its detail while it is
+// RUNNING. An offered task is moved to RUNNING, then ended with DONE and an
+// outcome. It ends as cancelled only after its author asked (`cancel_requested`).
+message Update {
+  // Chosen by the client and returned in the answer.
+  uint64 request_id = 1;
+  // The task, 16 bytes.
+  bytes task_id = 2;
+  // RUNNING or DONE.
+  TaskState state = 3;
+  // With DONE: how it ended. Required.
+  Outcome outcome = 4;
+  // With DONE and OUTCOME_FAILED: why. CAUSE_UNSPECIFIED is read as CAUSE_AGENT.
+  Cause cause = 5;
+  // While RUNNING a feedback, with DONE a result: one encoded message of the task
+  // type's feedback or result, or empty for the default.
+  bytes detail = 6;
+}
+
+// What meshd sends a Serve client.
+message ServeEvent {
+  oneof event {
+    // The first message: the entity is served.
+    Opened opened = 1;
+    // A PENDING task for the entity: first those this node held when the stream
+    // opened, then each one that arrives. `type_name` is one of `task_types`.
+    Task offered = 2;
+    // The author of a RUNNING task asked to cancel it. The client decides how the
+    // task ends: OUTCOME_CANCELLED is now allowed.
+    CancelRequested cancel_requested = 3;
+    // A publish was applied.
+    Published published = 4;
+    // An update was applied.
+    Updated updated = 5;
+    // A publish or update was refused; the stream goes on.
+    Refused refused = 6;
+  }
+}
+
+message Opened {
+  // The entity's id.
+  string entity_id = 1;
+  // The kind of the entity's type.
+  fixed64 kind = 2;
+  // The task types the stream runs, ascending by kind, without repeats.
+  repeated TaskType accepts = 3;
+}
+
+message CancelRequested {
+  // The task, 16 bytes.
+  bytes task_id = 1;
+}
+
+message Published {
+  // The publish's `request_id`.
+  uint64 request_id = 1;
+  // The record as this node now holds it.
+  EntityRecord record = 2;
+}
+
+message Updated {
+  // The update's `request_id`.
+  uint64 request_id = 1;
+  // The task as this node now holds it.
+  Task task = 2;
+}
+
+message Refused {
+  // The `request_id` of the publish or update refused.
+  uint64 request_id = 1;
+  // The gRPC status code the error would have as a call (see Errors above).
+  int32 code = 2;
+  // The node's error.
+  string message = 3;
+}

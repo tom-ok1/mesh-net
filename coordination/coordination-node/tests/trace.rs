@@ -22,7 +22,6 @@ use coordination_node::{
 use coordination_proto::wire::{Entity, Message, TaskStatus};
 use messaging_link_memory::Air;
 use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::Level;
 
@@ -37,17 +36,18 @@ const SA: [u8; 32] = [71; 32];
 const SB: [u8; 32] = [72; 32];
 const SC: [u8; 32] = [73; 32];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 struct Pump {
+    #[prost(bool, tag = "1")]
     on: bool,
 }
 
 impl EntityType for Pump {
-    const NAME: &'static str = "test/Pump";
+    const NAME: &'static str = "test.Pump";
 }
 
 const PUMP: EntityKind = EntityKind::of::<Pump>();
-const START: TaskKind = TaskKind::named("test/Start");
+const START: TaskKind = TaskKind::named("test.Start");
 
 fn station(seed: [u8; 32]) -> usize {
     usize::from(seed[0])
@@ -366,8 +366,8 @@ async fn follow(capture: &Capture, bytes: &Bytes<'_>) -> TestResult<Followed> {
     .await
 }
 
-fn pump() -> TestResult<Vec<u8>> {
-    Ok(encode_body(&Pump { on: true })?)
+fn pump() -> Vec<u8> {
+    encode_body(&Pump { on: true })
 }
 
 /// The first seed of a station after C's whose node id is above C's, so that the
@@ -405,7 +405,7 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run(), forger(d, ordered)) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump()?, DEADLINE).await?;
+        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
         let mut agent = mc.agent().await?;
         let (_, mut watch) = ma.watch_tasks().await?;
         let task = ma.create_task_raw(new_task(&id, DEADLINE, mark)).await?;
@@ -571,7 +571,7 @@ async fn a_dropped_message_warns_with_its_reason_inside_the_span_of_a_task_held_
 #[tokio::test(start_paused = true)]
 async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner() -> TestResult {
     let (capture, _guard) = Capture::install();
-    let body = pump()?;
+    let body = pump();
     let bytes = Bytes {
         body: &body,
         spec: b"spec",
@@ -667,7 +667,7 @@ async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner()
 async fn the_authors_span_closes_at_the_final_state_and_the_owners_once_its_done_has_ended()
 -> TestResult {
     let (capture, _guard) = Capture::install();
-    let body = pump()?;
+    let body = pump();
     let bytes = Bytes {
         body: &body,
         spec: b"",
@@ -731,7 +731,7 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     let (task, seen) = beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump()?, DEADLINE).await?;
+        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
         let mut agent = mc.agent().await?;
         let (_, mut at_author) = ma.watch_tasks().await?;
         let (_, mut at_owner) = mc.watch_tasks().await?;
@@ -813,7 +813,7 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     let (task, at_lost, at_cancel, seen) = beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump()?, DEADLINE).await?;
+        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
         let (_, mut watch) = ma.watch_tasks().await?;
         air.set_range(station(SA), station(SC), false);
         let task = ma
@@ -901,7 +901,7 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
 async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of_its_node()
 -> TestResult {
     let (capture, _guard) = Capture::install();
-    let body = pump()?;
+    let body = pump();
     let bytes = Bytes {
         body: &body,
         spec: b"",

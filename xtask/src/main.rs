@@ -70,10 +70,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Layer directories, lowest first (docs/adr/0010, docs/adr/0022). A product crate
-/// lives directly under one of them, and its layer is that directory. Any crate may
-/// depend on a crate of the lowest layer, model.
-pub(crate) const LAYERS: [&str; 3] = ["model", "messaging", "coordination"];
+/// Layer directories, lowest first (docs/adr/0010, docs/adr/0022, docs/adr/0027). A
+/// product crate lives directly under one of them, and its layer is that directory.
+/// Any crate may depend on a crate of the lowest layer, model.
+pub(crate) const LAYERS: [&str; 4] = ["model", "messaging", "coordination", "api"];
 
 /// The layer that a crate of a higher layer reaches only through [`CONTRACT_CRATES`]
 /// and [`DEV_CONTRACT_CRATES`] (docs/adr/0010, docs/adr/0022).
