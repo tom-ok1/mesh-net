@@ -32,7 +32,7 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
 ## Gates
 
     cargo xtask lint     # static gate, runs when an agent stops
-    cargo xtask check    # fast gate (lint + tests), runs on pre-commit unless only Markdown is staged
+    cargo xtask check    # fast gate (lint + tests but the 100-node simulations), runs on pre-commit unless only Markdown is staged
     cargo xtask ci       # full gate, what CI runs
 
 See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer),

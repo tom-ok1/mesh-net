@@ -15,13 +15,15 @@ scope for the whole repository; they stay in the application.
 ## Commands (identical locally, in hooks, in pre-commit and in CI)
 
 - `cargo xtask lint`: static gate (fmt, comments, arch-check, ratchet, clippy); runs when an agent stops
-- `cargo xtask check`: fast gate (lint + tests, doctests); runs on every commit that stages anything but Markdown (docs/adr/0020)
-- `cargo xtask ci`: check + lint-selftest + ast-grep rule tests + cargo-deny
+- `cargo xtask check`: fast gate (lint + tests but the 100-node simulations, doctests); runs on every commit that stages anything but Markdown (docs/adr/0020, docs/adr/0025)
+- `cargo xtask ci`: check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
 - `cargo xtask fmt`: format
 - `cargo xtask install-git-hooks`: once per clone
 
 Done means `cargo xtask check` passes **and** you have evidence the behaviour works
 (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
+A change whose behaviour depends on the size of the mesh also needs the 100-node
+simulations, which only `cargo xtask ci` runs (docs/adr/0025).
 
 ## Architecture
 

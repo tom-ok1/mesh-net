@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ed25519_dalek::VerifyingKey;
 use messaging_wire::{
@@ -22,6 +23,36 @@ use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 #[derive(Debug, Clone)]
 pub struct TrustedKeys {
     keys: BTreeMap<NodeId, VerifyingKey>,
+    valid: Option<ValidSignatures>,
+}
+
+const REMEMBERED_SIGNATURES: usize = 4_096;
+
+/// The signatures already found valid, by signature, with the origin and the bytes
+/// each one signs. Shared by every clone.
+#[derive(Debug, Clone, Default)]
+struct ValidSignatures {
+    seen: Arc<Mutex<BTreeMap<[u8; 64], Signed>>>,
+}
+
+type Signed = (NodeId, Vec<u8>);
+
+impl ValidSignatures {
+    fn contains(&self, origin: NodeId, signed: &[u8], signature: &Signature) -> bool {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(signature.as_bytes())
+            .is_some_and(|(by, bytes)| *by == origin && bytes == signed)
+    }
+
+    fn insert(&self, origin: NodeId, signed: &[u8], signature: &Signature) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= REMEMBERED_SIGNATURES {
+            seen.clear();
+        }
+        seen.insert(*signature.as_bytes(), (origin, signed.to_vec()));
+    }
 }
 
 impl TrustedKeys {
@@ -42,7 +73,38 @@ impl TrustedKeys {
                 .ok_or_else(|| InvalidKeyError::new(id))?;
             keys.insert(id, key);
         }
-        Ok(Self { keys })
+        Ok(Self { keys, valid: None })
+    }
+
+    /// The same trust list, remembering the signatures it finds valid. Its clones
+    /// share what they remember, so a signature that one of them checked is not
+    /// computed again by another: a simulation of a hundred nodes holding clones
+    /// checks each LSA once (docs/adr/0025). No answer changes: only a valid
+    /// signature is remembered, with its origin and the bytes it signs, and
+    /// anything else is checked as before.
+    ///
+    /// ```
+    /// use messaging_identity::{NodeKey, TrustedKeys, VerifyErrorKind};
+    /// use messaging_wire::{NeighborList, Subscriptions};
+    ///
+    /// let key = NodeKey::from_seed([1; 32]);
+    /// let trusted = TrustedKeys::new([key.node_id()])?.remembering_valid_signatures();
+    /// let other = trusted.clone();
+    /// let lsa = key
+    ///     .sign_lsa(1, 0, NeighborList::default(), Subscriptions::default(), 1_000)
+    ///     .into_lsa();
+    /// assert!(trusted.verify(lsa.clone()).is_ok());
+    /// assert!(other.verify(lsa.clone()).is_ok());
+    /// let mut forged = lsa;
+    /// forged.body.seq = 2;
+    /// let err = other.verify(forged).unwrap_err();
+    /// assert_eq!(err.kind(), VerifyErrorKind::BadSignature);
+    /// # Ok::<(), messaging_identity::InvalidKeyError>(())
+    /// ```
+    #[must_use]
+    pub fn remembering_valid_signatures(mut self) -> Self {
+        self.valid = Some(ValidSignatures::default());
+        self
     }
 
     /// Whether `id` is in the trust list.
@@ -155,9 +217,22 @@ impl TrustedKeys {
             .keys
             .get(&origin)
             .ok_or_else(|| VerifyError::new(VerifyErrorKind::UntrustedOrigin, origin))?;
-        let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
-        key.verify_strict(signed, &signature)
-            .map_err(|_| VerifyError::new(VerifyErrorKind::BadSignature, origin))
+        if self
+            .valid
+            .as_ref()
+            .is_some_and(|valid| valid.contains(origin, signed, signature))
+        {
+            return Ok(());
+        }
+        key.verify_strict(
+            signed,
+            &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
+        )
+        .map_err(|_| VerifyError::new(VerifyErrorKind::BadSignature, origin))?;
+        if let Some(valid) = &self.valid {
+            valid.insert(origin, signed, signature);
+        }
+        Ok(())
     }
 }
 

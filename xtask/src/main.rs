@@ -18,8 +18,9 @@ cargo xtask <command>
 
 Gates:
   lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
-  check            fast gate: lint + tests, doctests (git pre-commit hook, unless only Markdown is staged)
-  ci               check + lint-selftest + ast-grep rule tests + cargo-deny
+  check            fast gate: lint + tests but the 100-node simulations, doctests
+                   (git pre-commit hook, unless only Markdown is staged)
+  ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
 
 DDIL runs (docs/adr/0023):
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);

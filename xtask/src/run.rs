@@ -5,6 +5,18 @@ use crate::{Failure, Outcome, arch, ratchet, selftest};
 
 const CANARY: &str = "harness-canary";
 
+/// What the name of a test holds when it simulates a mesh of a hundred nodes. Those
+/// tests are most of the time of the whole suite, so `check` leaves them to `ci`
+/// (docs/adr/0025). A test named otherwise runs in `check`: a wrong name costs time,
+/// never a test that no gate runs.
+const HUNDRED_NODE_TESTS: [&str; 2] = ["100_node", "hundred_nodes"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tests {
+    AllButHundredNodes,
+    HundredNodesOnly,
+}
+
 pub(crate) fn lint(root: &Path) -> Outcome {
     static_steps(root)?;
     eprintln!("\nlint: all gates passed");
@@ -13,7 +25,7 @@ pub(crate) fn lint(root: &Path) -> Outcome {
 
 pub(crate) fn check(root: &Path) -> Outcome {
     static_steps(root)?;
-    step("tests", || tests(root))?;
+    step("tests", || tests(root, Tests::AllButHundredNodes))?;
     step("doctests", || {
         cargo(root, &["test", "--doc", "--workspace", "--exclude", CANARY])
     })?;
@@ -50,6 +62,7 @@ fn static_steps(root: &Path) -> Outcome {
 
 pub(crate) fn ci(root: &Path) -> Outcome {
     check(root)?;
+    step("100-node tests", || tests(root, Tests::HundredNodesOnly))?;
     step("ast-grep rule tests", || {
         exec(
             Command::new("ast-grep")
@@ -101,8 +114,9 @@ pub(crate) fn install_git_hooks(root: &Path) -> Outcome {
     Ok(())
 }
 
-fn tests(root: &Path) -> Outcome {
+fn tests(root: &Path, which: Tests) -> Outcome {
     if tool_available("cargo", &["nextest", "--version"]) {
+        let filter = nextest_filter(which);
         return cargo(
             root,
             &[
@@ -112,6 +126,8 @@ fn tests(root: &Path) -> Outcome {
                 "--exclude",
                 CANARY,
                 "--no-tests=pass",
+                "-E",
+                &filter,
             ],
         );
     }
@@ -119,10 +135,30 @@ fn tests(root: &Path) -> Outcome {
         return Err(Failure::Gate("cargo-nextest is required in CI".into()));
     }
     eprintln!("  cargo-nextest not installed; falling back to cargo test");
-    cargo(
-        root,
-        &["test", "--workspace", "--exclude", CANARY, "--all-targets"],
-    )
+    let mut args = vec!["test", "--workspace", "--exclude", CANARY, "--all-targets"];
+    args.extend(libtest_filter(which));
+    cargo(root, &args)
+}
+
+fn nextest_filter(which: Tests) -> String {
+    let hundred_nodes = HUNDRED_NODE_TESTS
+        .map(|name| format!("test(~{name})"))
+        .join(" | ");
+    match which {
+        Tests::AllButHundredNodes => format!("not ({hundred_nodes})"),
+        Tests::HundredNodesOnly => hundred_nodes,
+    }
+}
+
+fn libtest_filter(which: Tests) -> Vec<&'static str> {
+    let mut args = vec!["--"];
+    for name in HUNDRED_NODE_TESTS {
+        if which == Tests::AllButHundredNodes {
+            args.push("--skip");
+        }
+        args.push(name);
+    }
+    args
 }
 
 fn step(name: &str, f: impl FnOnce() -> Outcome) -> Outcome {
@@ -185,5 +221,30 @@ fn with_hint(failure: Failure, hint: &str) -> Failure {
     match failure {
         Failure::Gate(msg) => Failure::Gate(format!("{msg} ({hint})")),
         other @ Failure::Blocking(_) => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Tests, libtest_filter, nextest_filter};
+
+    #[test]
+    fn check_and_ci_split_the_tests_by_the_same_names_and_leave_none_out() {
+        let fast = nextest_filter(Tests::AllButHundredNodes);
+        let large = nextest_filter(Tests::HundredNodesOnly);
+        assert_eq!(large, "test(~100_node) | test(~hundred_nodes)");
+        assert_eq!(fast, format!("not ({large})"));
+    }
+
+    #[test]
+    fn without_nextest_the_same_names_are_skipped_or_selected() {
+        assert_eq!(
+            libtest_filter(Tests::AllButHundredNodes),
+            ["--", "--skip", "100_node", "--skip", "hundred_nodes"]
+        );
+        assert_eq!(
+            libtest_filter(Tests::HundredNodesOnly),
+            ["--", "100_node", "hundred_nodes"]
+        );
     }
 }

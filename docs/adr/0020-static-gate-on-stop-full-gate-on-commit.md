@@ -1,7 +1,8 @@
 # 0020: Static gate when an agent stops, full gate on commit
 
 Status: proposed, implemented. Amends ADR 0001 (one entry point used identically by
-agent hooks, the git pre-push hook and CI).
+agent hooks, the git pre-push hook and CI). Amended by ADR 0025: `check` leaves the
+100-node simulations to `ci`.
 
 ## Context
 

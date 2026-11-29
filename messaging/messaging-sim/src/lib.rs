@@ -309,7 +309,7 @@ impl Sim {
             .iter()
             .map(|s| NodeKey::from_seed(*s).node_id())
             .collect();
-        let trusted = TrustedKeys::new(ids.iter().copied())?;
+        let trusted = TrustedKeys::new(ids.iter().copied())?.remembering_valid_signatures();
         let mut run_rng = SplitMix64::new(seed ^ RUN_STREAM);
         let runs: Vec<Run> = (0..n).map(|_| Run::from_raw(run_rng.next_u64())).collect();
         let nodes = seeds

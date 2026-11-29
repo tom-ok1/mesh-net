@@ -456,3 +456,100 @@ fn lsa_with_changed_subscriptions_is_rejected() -> TestResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_remembered_signature_does_not_vouch_for_other_bytes_another_origin_or_another_kind()
+-> TestResult<()> {
+    let key = NodeKey::from_seed([1; 32]);
+    let other = NodeKey::from_seed([2; 32]);
+    let trusted =
+        TrustedKeys::new([key.node_id(), other.node_id()])?.remembering_valid_signatures();
+    let clone = trusted.clone();
+    let lsa = key
+        .sign_lsa(
+            7,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
+        .into_lsa();
+    assert!(trusted.verify(lsa.clone()).is_ok());
+    assert!(clone.verify(lsa.clone()).is_ok());
+
+    let mut changed = lsa.clone();
+    changed.body.seq = 8;
+    assert_eq!(
+        clone.verify(changed).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    let mut reattributed = lsa.clone();
+    reattributed.body.origin = other.node_id();
+    assert_eq!(
+        clone.verify(reattributed).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    let as_publish = Publish {
+        ttl: 8,
+        body: PublishBody {
+            origin: key.node_id(),
+            seq: 7,
+            topic: Topic::new(b"zero".to_vec())?,
+            payload: Payload::default(),
+        },
+        signature: lsa.signature,
+    };
+    assert_eq!(
+        clone.verify_publish(as_publish).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+    assert!(clone.verify(lsa).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_signature_that_failed_is_not_remembered_as_valid() -> TestResult<()> {
+    let key = NodeKey::from_seed([1; 32]);
+    let trusted = TrustedKeys::new([key.node_id()])?.remembering_valid_signatures();
+    let mut lsa = key
+        .sign_lsa(
+            7,
+            0,
+            NeighborList::default(),
+            Subscriptions::default(),
+            1_000,
+        )
+        .into_lsa();
+    lsa.body.seq = 8;
+    for _ in 0..2 {
+        assert_eq!(
+            trusted.clone().verify(lsa.clone()).unwrap_err().kind(),
+            VerifyErrorKind::BadSignature
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn remembering_never_changes_an_answer(
+        seqs in proptest::collection::vec((0u64..6, 0u64..6, any::<bool>()), 1..40),
+    ) {
+        let key = NodeKey::from_seed([1; 32]);
+        let plain = TrustedKeys::new([key.node_id()]).unwrap();
+        let remembering = plain.clone().remembering_valid_signatures();
+        for (signed_seq, claimed_seq, through_a_clone) in seqs {
+            let mut lsa = key
+                .sign_lsa(signed_seq, 0, NeighborList::default(), Subscriptions::default(), 1_000)
+                .into_lsa();
+            lsa.body.seq = claimed_seq;
+            let expected = plain.verify(lsa.clone()).map_err(|e| e.kind());
+            let got = if through_a_clone {
+                remembering.clone().verify(lsa)
+            } else {
+                remembering.verify(lsa)
+            };
+            prop_assert_eq!(got.map_err(|e| e.kind()), expected);
+        }
+    }
+}
