@@ -12,6 +12,7 @@ messaging-link-tls.workspace = true
 messaging-identity.workspace = true
 messaging-wire.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "net"] }
 futures-util.workspace = true

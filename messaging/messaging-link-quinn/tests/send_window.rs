@@ -1,5 +1,6 @@
-//! What a QUIC link holds unsent while its peer acknowledges nothing (docs/adr/0026,
-//! L17). The accepting endpoint runs on a runtime of its own that is driven only
+//! What a QUIC link holds unacknowledged while its peer acknowledges nothing
+//! (docs/adr/0026, L17): its send window, or less while its congestion window is small
+//! (docs/adr/0039). The accepting endpoint runs on a runtime of its own that is driven only
 //! until the link is up; from then on it reads no datagram and acknowledges nothing,
 //! and its connection stays open.
 
@@ -8,7 +9,9 @@ use std::time::Duration;
 
 use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{LinkSender, Transport};
-use messaging_link_quinn::{DEFAULT_SEND_WINDOW, QuinnConfig, QuinnTransport};
+use messaging_link_quinn::{
+    DEFAULT_SEND_WINDOW, INITIAL_UNACKNOWLEDGED, QuinnConfig, QuinnTransport,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -85,15 +88,19 @@ fn holds_about(send_window: Option<u64>, bound: u64) -> TestResult {
 }
 
 #[test]
-fn a_link_whose_peer_acknowledges_nothing_holds_no_more_than_the_default_send_window() -> TestResult
-{
-    holds_about(None, DEFAULT_SEND_WINDOW)
+fn a_new_link_whose_peer_acknowledges_nothing_holds_its_initial_congestion_window_and_a_datagram()
+-> TestResult {
+    const { assert!(INITIAL_UNACKNOWLEDGED < DEFAULT_SEND_WINDOW) };
+    for send_window in [None, Some(64 * 1024)] {
+        holds_about(send_window, INITIAL_UNACKNOWLEDGED)?;
+    }
+    Ok(())
 }
 
 #[test]
-fn a_link_whose_peer_acknowledges_nothing_holds_no_more_than_its_configured_send_window()
--> TestResult {
-    for bytes in [4 * 1024, 64 * 1024] {
+fn a_link_whose_peer_acknowledges_nothing_holds_no_more_than_a_send_window_below_that() -> TestResult
+{
+    for bytes in [2 * 1024, 4 * 1024] {
         holds_about(Some(bytes), bytes)?;
     }
     Ok(())
