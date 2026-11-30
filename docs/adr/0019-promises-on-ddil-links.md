@@ -110,7 +110,7 @@ Keeps one authenticated, reliable, ordered channel between two neighbours.
 | L14 | Discovery holds one link per peer, whatever the number of shared interfaces, and never dials a peer that has a static link | always | ADR 0007; messaging-proto `Discovery::link_up` | both |
 | L15 | A publish waits at a link no longer than the link takes to send one publish of each origin and topic that crosses it, and the control frames and messages that came meanwhile | bound | ADR 0026 | in-process, through E5 |
 | L16 | A Hello, an LSA, a request, a response or a notification waits behind no publish but the one being sent | always | ADR 0026 | in-process, through T6 |
-| L17 | A link holds no more unacknowledged than its configuration states, and a QUIC link no more than its congestion window and one datagram, which follows the delay of the path | bound | ADR 0026, ADR 0039 | none: the tests of the two links |
+| L17 | A link holds no more unacknowledged than its configuration states, and a QUIC link only what its congestion window, which follows the delay of the path, lets it send at once | bound | ADR 0026, ADR 0039 | none: the tests of the two links |
 | L19 | That a frame which takes longer to send than the dead interval arrives. The peer ends the link; the frame and what waited behind it are counted, and a request of that size times out | not promised | ADR 0026 | none |
 
 Links over two bearers at once, chosen by quality, are not part of this decision:

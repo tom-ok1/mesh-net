@@ -170,10 +170,13 @@ only orders them. An item moves into an ADR when work on it starts.
   measured stay open.
 - ADR 0039 (proposed, implemented): a QUIC link has a congestion controller of its
   own that follows the delay of the path, keeping the queue below it to about two
-  full packets on a slow path without throttling a fast or long one, and holds
-  unacknowledged no more than its congestion window and a datagram, the send window
-  the ceiling. On 9 600 bit/s a frame spends about 4 s in the link instead of 20 to
-  35 s. The netns run on `limited-9k6` has not been played with it.
+  seconds of air on a slow path without throttling a fast or long one, and takes a
+  message only when the window lets quinn send all of it at once, the send window
+  the ceiling: quinn holds its acknowledgements back while stream data waits behind
+  the window, and two loaded ends that both did so stalled until a probe timeout and
+  their link died. Its peer is asked to hold an acknowledgement up to 200 ms so it
+  rides on data. On 9 600 bit/s a frame spends under 3 s in the link instead of 20
+  to 35 s.
 
 ## Future (not scheduled, each needs its own ADR)
 
