@@ -7,7 +7,8 @@
 #   shipped dependency tree. Dev-dependencies are exempt.
 # - [[forbid]]: a rule over several crates, reported under its own id. `crates` names
 #   the crates it binds; without it, it binds every product crate (every member but
-#   the tooling crates xtask and harness-canary). `transitive` lists crates that must
+#   the tooling crates xtask and harness-canary). `except` names crates the rule does
+#   not bind, each an exemption an ADR decided. `transitive` lists crates that must
 #   not appear in their shipped trees; dev-dependencies are exempt.
 # - In forbid-transitive and transitive, a name ending in `*` stands for every crate
 #   whose name starts with what comes before it.
@@ -22,8 +23,14 @@ transitive = ["tracing*", "log"]
 
 [[forbid]]
 rule = "R-019"
-why = "No product crate installs a subscriber or an exporter (docs/adr/0024): which backend, sampling and format is the application's choice. Emit through `tracing` only; the application installs the subscriber, and tests may install one through a dev-dependency."
-transitive = ["tracing-subscriber", "tracing-opentelemetry", "opentelemetry*"]
+why = "No product crate installs an exporter (docs/adr/0024): which backend and sampling is the application's choice. Emit through `tracing` only; the application installs the exporter, and tests may install one through a dev-dependency."
+transitive = ["tracing-opentelemetry", "opentelemetry*"]
+
+[[forbid]]
+rule = "R-019"
+why = "No library installs a subscriber (docs/adr/0024): which format and filter is the application's choice. Emit through `tracing` only; the application installs the subscriber, and tests may install one through a dev-dependency. Only meshd, the binary that is its process's entry point, installs one (docs/adr/0029); another such binary needs its own ADR."
+except = ["meshd"]
+transitive = ["tracing-subscriber"]
 
 [crate.model]
 rule = "R-010"
