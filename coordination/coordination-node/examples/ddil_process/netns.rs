@@ -7,18 +7,122 @@
 //! named `ddil<peer>`. IPv6 is on and duplicate address detection off, so the
 //! link-local address that discovery uses (docs/adr/0007) is there as soon as the
 //! link is up. A direction is shaped by a netem qdisc on the egress of its sender's
-//! end. Deleting a namespace deletes its ends of the links.
+//! end. Beacons are lost by an nftables rule on the input of the receiver's
+//! namespace that drops a share of the UDP datagrams to the beacon port arriving on
+//! the end of that link, chosen at random (`numgen random`): netem on a whole link
+//! cannot tell a beacon from a QUIC packet. Deleting a namespace deletes its ends of
+//! the links and its rules.
 
 use std::fmt;
 use std::process::Command;
 
-use super::scenario::Shape;
+use messaging_node::{DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW};
+
+use super::scenario::{Profile, Shape};
 
 /// The start of every namespace the run makes, so `--cleanup` finds them.
 pub(crate) const PREFIX: &str = "mddil-";
 
 /// The size netem's packet limit is counted in, for a queue given in bytes.
 const PACKET_BYTES: usize = 1_500;
+
+/// The smallest packet QUIC sends with something in it: a short header, one small
+/// frame and the tag of its seal. Counting the send window in packets this small
+/// gives a limit no sender of the run reaches (docs/adr/0031).
+const SMALLEST_PACKET_BYTES: u64 = 64;
+
+/// The netem limit of a direction with a rate, in packets. The radio of the
+/// in-process run never drops what a link carries: a sender whose bytes fill its
+/// buffer waits (docs/adr/0023). netem cannot make a sender wait; it drops what
+/// passes its limit, and QUIC then sends it again and slows down, which the radio
+/// never does. What QUIC may have unacknowledged on a link is its send window
+/// (docs/adr/0026, L17), so a limit that holds the send window in the smallest
+/// packets drops nothing a node sends, and the bytes wait in quinn, as they wait in
+/// the writer above the radio. The radio's own buffer (`queue_bytes`) is a figure of
+/// its model, not of the link, and is kept only as a floor.
+pub(crate) fn limit(queue_bytes: usize) -> u64 {
+    let radio = u64::try_from(queue_bytes.div_ceil(PACKET_BYTES)).unwrap_or(u64::MAX);
+    radio
+        .max(DEFAULT_SEND_WINDOW.div_ceil(SMALLEST_PACKET_BYTES))
+        .max(1)
+}
+
+/// What the profiles of a run need of the system beyond namespaces and veth pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Needs {
+    /// A netem qdisc: a delay, a rate, a loss or a stall.
+    pub(crate) netem: bool,
+    /// nftables: beacons lost.
+    pub(crate) nft: bool,
+}
+
+/// Whether `profile` puts a netem qdisc on some direction: a shape other than lost
+/// beacons, or a stall.
+pub(crate) fn shapes(profile: &Profile) -> bool {
+    [&profile.forward, &profile.back].iter().any(|shape| {
+        let beacons_aside = Shape {
+            beacon_loss_permille: 0,
+            ..(*shape).clone()
+        };
+        netem(&beacons_aside, false).is_some()
+    })
+}
+
+/// Whether `profile` loses beacons on some direction.
+pub(crate) fn loses_beacons(profile: &Profile) -> bool {
+    profile.forward.beacon_loss_permille > 0 || profile.back.beacon_loss_permille > 0
+}
+
+/// The table and the input chain of the beacon rules in `node`'s namespace.
+pub(crate) fn beacon_filter(names: &Names, node: usize) -> Vec<Invocation> {
+    let ns = names.namespace(node);
+    vec![
+        Invocation::ip(&["netns", "exec", &ns, "nft", "add", "table", "inet", "ddil"]),
+        Invocation::ip(&[
+            "netns",
+            "exec",
+            &ns,
+            "nft",
+            "add",
+            "chain",
+            "inet",
+            "ddil",
+            "beacons",
+            "{ type filter hook input priority 0; policy accept; }",
+        ]),
+    ]
+}
+
+/// Drops `permille` of the beacons `from` sends to `to`, at random: a rule in the
+/// chain of [`beacon_filter`] in `to`'s namespace, on the end of their link.
+pub(crate) fn beacon_drop(names: &Names, from: usize, to: usize, permille: u16) -> Invocation {
+    let port = DEFAULT_BEACON_PORT.to_string();
+    let share = permille.to_string();
+    let end = Names::interface(from);
+    Invocation::ip(&[
+        "netns",
+        "exec",
+        &names.namespace(to),
+        "nft",
+        "add",
+        "rule",
+        "inet",
+        "ddil",
+        "beacons",
+        "iifname",
+        &end,
+        "udp",
+        "dport",
+        &port,
+        "numgen",
+        "random",
+        "mod",
+        "1000",
+        "<",
+        &share,
+        "drop",
+    ])
+}
 
 /// One program and its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,10 +257,15 @@ pub(crate) fn link_local(names: &Names, node: usize, peer: usize) -> Invocation 
 
 /// The netem options of a direction with `shape`, stalled or not; `None` when the
 /// direction needs no qdisc. A stall is a loss of every packet for its time, which a
-/// QUIC sender retransmits after it; the rate is netem's own, and the queue its
-/// packet limit.
+/// QUIC sender retransmits after it; the rate is netem's own, its packet limit is
+/// [`limit`], and a loss is netem's random loss of that share of the packets. Lost
+/// beacons are not netem's ([`beacon_drop`]).
 pub(crate) fn netem(shape: &Shape, stalled: bool) -> Option<Vec<String>> {
-    if shape.is_clear() && !stalled {
+    let beacons_aside = Shape {
+        beacon_loss_permille: 0,
+        ..shape.clone()
+    };
+    if beacons_aside.is_clear() && !stalled {
         return None;
     }
     let mut options = Vec::new();
@@ -173,11 +282,18 @@ pub(crate) fn netem(shape: &Shape, stalled: bool) -> Option<Vec<String>> {
     }
     if let Some(bytes) = shape.queue_bytes {
         options.push("limit".to_owned());
-        options.push(bytes.div_ceil(PACKET_BYTES).max(1).to_string());
+        options.push(limit(bytes).to_string());
     }
     if stalled {
         options.push("loss".to_owned());
         options.push("100%".to_owned());
+    } else if shape.loss_permille > 0 {
+        options.push("loss".to_owned());
+        options.push(format!(
+            "{}.{}%",
+            shape.loss_permille / 10,
+            shape.loss_permille % 10
+        ));
     }
     Some(options)
 }
@@ -235,10 +351,12 @@ pub(crate) fn ours(list_output: &str) -> Vec<String> {
         .collect()
 }
 
-/// What the environment check tries, in order, each with what to do when it fails.
-pub(crate) fn probe(names: &Names) -> Vec<(Invocation, &'static str)> {
+/// What the environment check tries, in order, each with what to do when it fails:
+/// the tools, a namespace and a veth pair always, netem and nftables when `needs`
+/// says so.
+pub(crate) fn probe(names: &Names, needs: Needs) -> Vec<(Invocation, &'static str)> {
     let ns = names.probe();
-    vec![
+    let mut steps = vec![
         (
             Invocation::ip(&["-V"]),
             "`ip` is missing: install iproute2 (`sudo apt-get install -y iproute2`)",
@@ -261,7 +379,9 @@ pub(crate) fn probe(names: &Names) -> Vec<(Invocation, &'static str)> {
             "cannot make a veth pair: the kernel lacks the `veth` module \
              (`sudo modprobe veth`)",
         ),
-        (
+    ];
+    if needs.netem {
+        steps.push((
             Invocation::new(
                 "tc",
                 &[
@@ -273,8 +393,17 @@ pub(crate) fn probe(names: &Names) -> Vec<(Invocation, &'static str)> {
              `sudo modprobe sch_netem`; on a GitHub runner or another Ubuntu host it is in \
              the extra modules: `sudo apt-get install -y linux-modules-extra-$(uname -r) \
              && sudo modprobe sch_netem`; in a container, the host's kernel needs it",
-        ),
-    ]
+        ));
+    }
+    if needs.nft {
+        steps.push((
+            Invocation::ip(&["netns", "exec", &ns, "nft", "add", "table", "inet", "ddil"]),
+            "cannot add an nftables table, which loses beacons: install nftables \
+             (`sudo apt-get install -y nftables`) and load `nf_tables` \
+             (`sudo modprobe nf_tables`)",
+        ));
+    }
+    steps
 }
 
 /// Why an invocation failed.
@@ -425,11 +554,31 @@ mod tests {
         assert_eq!(
             netem(&limited, false),
             Some(
-                ["rate", "64000bit", "limit", "11"]
+                ["rate", "64000bit", "limit", "256"]
                     .map(String::from)
                     .to_vec()
             )
         );
+        let lossy = Shape {
+            delay: 100,
+            jitter: 20,
+            loss_permille: 105,
+            beacon_loss_permille: 500,
+            ..Shape::default()
+        };
+        assert_eq!(
+            netem(&lossy, false),
+            Some(
+                ["delay", "100ms", "20ms", "loss", "10.5%"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        let beacons_only = Shape {
+            beacon_loss_permille: 500,
+            ..Shape::default()
+        };
+        assert_eq!(netem(&beacons_only, false), None);
         let delayed = Shape {
             delay: 5,
             ..Shape::default()
@@ -450,6 +599,44 @@ mod tests {
     }
 
     #[test]
+    fn the_limit_holds_the_send_window_in_the_smallest_packets_at_every_rate() {
+        assert_eq!(DEFAULT_SEND_WINDOW, 16 * 1_024);
+        assert_eq!(limit(1_200), 256, "limited-9k6: the radio holds one packet");
+        assert_eq!(limit(8_000), 256, "limited-64k");
+        assert_eq!(
+            limit(1_500 * 1_000),
+            1_000,
+            "a radio that holds more keeps its own"
+        );
+    }
+
+    #[test]
+    fn lost_beacons_are_an_nftables_rule_on_the_input_of_the_receiver() {
+        let names = Names::of_process(7);
+        assert_eq!(
+            lines(&beacon_filter(&names, 1)),
+            [
+                "ip netns exec mddil-7-n1 nft add table inet ddil",
+                "ip netns exec mddil-7-n1 nft add chain inet ddil beacons { type filter hook input priority 0; policy accept; }",
+            ]
+        );
+        assert_eq!(
+            beacon_drop(&names, 0, 1, 500).to_string(),
+            format!(
+                "ip netns exec mddil-7-n1 nft add rule inet ddil beacons iifname ddil0 udp dport {DEFAULT_BEACON_PORT} numgen random mod 1000 < 500 drop"
+            )
+        );
+        let beacons = super::super::profiles::named("beacon-loss-50").unwrap();
+        assert!(loses_beacons(&beacons) && !shapes(&beacons));
+        let lossy = super::super::profiles::named("lossy-100ms").unwrap();
+        assert!(shapes(&lossy) && !loses_beacons(&lossy));
+        let clear = super::super::profiles::named("clear").unwrap();
+        assert!(!shapes(&clear) && !loses_beacons(&clear));
+        let stalled = super::super::profiles::named("disrupted-250ms").unwrap();
+        assert!(shapes(&stalled));
+    }
+
+    #[test]
     fn cleanup_finds_only_its_namespaces_and_kills_what_runs_in_them() {
         assert_eq!(
             ours("mddil-12-n0 (id: 3)\nother\nmddil-12-n1\n\nmddil-9-probe (id: 0)\n"),
@@ -467,7 +654,11 @@ mod tests {
 
     #[test]
     fn the_check_tries_the_tools_a_namespace_a_veth_pair_and_netem_in_that_order() {
-        let steps = probe(&Names::of_process(5));
+        let netem = Needs {
+            netem: true,
+            nft: false,
+        };
+        let steps = probe(&Names::of_process(5), netem);
         let calls: Vec<String> = steps.iter().map(|(c, _)| c.to_string()).collect();
         assert_eq!(
             calls,
@@ -480,6 +671,19 @@ mod tests {
             ]
         );
         assert!(steps.iter().any(|(_, hint)| hint.contains("sch_netem")));
+        let clear = probe(&Names::of_process(5), Needs::default());
+        assert_eq!(clear.len(), 4, "clear links need no netem");
+        let beacons = probe(
+            &Names::of_process(5),
+            Needs {
+                netem: false,
+                nft: true,
+            },
+        );
+        assert_eq!(
+            beacons.last().map(|(c, _)| c.to_string()).as_deref(),
+            Some("ip netns exec mddil-5-probe nft add table inet ddil")
+        );
     }
 
     #[test]

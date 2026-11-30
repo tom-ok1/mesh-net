@@ -18,6 +18,14 @@
 //! `denied-heard`, a pair that hears each other's beacons and cannot open a channel,
 //! is in [`MISSING`]: the radio has no way to give it, and its players link nodes
 //! statically, without beacons.
+//!
+//! Two profiles only the netns run plays ([`NETNS_ONLY`], docs/adr/0031), as the
+//! radio never loses what a link carries and the in-process run sends no beacon:
+//!
+//! - `lossy-100ms`: 100 ms of delay varying by a fifth, and 10% of the packets lost
+//!   each way, whatever they carry (docs/adr/0019, L7).
+//! - `beacon-loss-50`: half the beacons lost each way, and nothing else
+//!   (docs/adr/0019, L8).
 
 use super::scenario::{Contact, FAULT_AT, Profile, Scenario, Shape, Stall};
 use super::transcript::{Mark, Millis, Record, What};
@@ -37,6 +45,10 @@ pub(crate) const PROFILES: [&str; 9] = [
 
 /// The profiles of docs/adr/0023 that no player gives yet.
 pub(crate) const MISSING: [&str; 1] = ["denied-heard"];
+
+/// The profiles only the netns run plays: the loss of L7 and the lost beacons of L8
+/// (docs/adr/0031). The in-process player refuses them.
+pub(crate) const NETNS_ONLY: [&str; 2] = ["lossy-100ms", "beacon-loss-50"];
 
 /// When the stall of a disrupted profile starts: once the links of the line are up
 /// and the first tasks of the load are under way (the first is created at 10.75 s),
@@ -74,6 +86,8 @@ pub(crate) fn named(name: &str) -> Option<Profile> {
         "intermittent-30-300" => intermittent(name, 30_000, 300_000),
         "denied-120s" => denied(name, 120_000),
         "denied-10min" => denied(name, 600_000),
+        "lossy-100ms" => lossy(name, 100, 100),
+        "beacon-loss-50" => beacons_lost(name, 500),
         _ => return None,
     };
     Some(profile)
@@ -104,6 +118,37 @@ pub(crate) fn disrupted(name: &str, delay: Millis, stall: Millis) -> Profile {
             at: STALL_AT,
             length: stall,
         }],
+        ..Shape::default()
+    };
+    Profile {
+        name: name.into(),
+        forward: shape.clone(),
+        back: shape,
+        contact: Contact::Always,
+    }
+}
+
+/// Links late by `delay` each way, varying by a fifth of it, that lose
+/// `loss_permille` of their packets each way.
+pub(crate) fn lossy(name: &str, delay: Millis, loss_permille: u16) -> Profile {
+    let shape = Shape {
+        delay,
+        jitter: delay / 5,
+        loss_permille,
+        ..Shape::default()
+    };
+    Profile {
+        name: name.into(),
+        forward: shape.clone(),
+        back: shape,
+        contact: Contact::Always,
+    }
+}
+
+/// Links that lose `permille` of the beacons each way and nothing else.
+pub(crate) fn beacons_lost(name: &str, permille: u16) -> Profile {
+    let shape = Shape {
+        beacon_loss_permille: permille,
         ..Shape::default()
     };
     Profile {
@@ -237,12 +282,25 @@ pub(crate) fn payload_bps(scenario: &Scenario) -> u64 {
 /// not a measurement; it decides only which loads count as above a link.
 pub(crate) const OVERHEAD: u64 = 2;
 
+/// How often the load of `scenario` publishes an entity: the longest interval of
+/// any of its republished entities, or `None` when none is republished.
+pub(crate) fn publish_every(scenario: &Scenario) -> Option<Millis> {
+    scenario
+        .plans
+        .iter()
+        .flat_map(|plan| plan.publish.iter())
+        .filter_map(|p| p.every.filter(|&e| e > 0))
+        .max()
+}
+
 /// The condition of a run of `scenario` under the load named `load` on `profile`,
 /// as the record a player puts first in the transcript. The load is above what a
 /// link carries when its bodies, times [`OVERHEAD`], exceed the link's rate: so the
 /// nominal load is above 9 600 bit/s and the light one below it (docs/adr/0023).
+/// The delay and the losses are the worse of the two directions.
 pub(crate) fn condition(scenario: &Scenario, profile: &Profile, load: &str) -> Record {
     let rate = rate_bps(profile);
+    let (forward, back) = (&profile.forward, &profile.back);
     Record {
         at: 0,
         node: 0,
@@ -251,6 +309,10 @@ pub(crate) fn condition(scenario: &Scenario, profile: &Profile, load: &str) -> R
             rate_bps: rate,
             load: load.into(),
             over: rate.is_some_and(|r| payload_bps(scenario) * OVERHEAD > r),
+            delay: forward.delay.max(back.delay),
+            every: publish_every(scenario),
+            loss_permille: forward.loss_permille.max(back.loss_permille),
+            beacon_loss_permille: forward.beacon_loss_permille.max(back.beacon_loss_permille),
         }),
     }
 }
@@ -262,6 +324,10 @@ fn every_profile_has_its_figures_and_the_nominal_load_is_above_only_9k6() {
         assert_eq!(profile.as_deref(), Some(name));
     }
     assert!(MISSING.iter().all(|name| named(name).is_none()));
+    for name in NETNS_ONLY {
+        assert!(!PROFILES.contains(&name), "{name}");
+        assert_eq!(named(name).map(|p| p.name).as_deref(), Some(name));
+    }
     let nominal = Scenario::nominal("n", 1, 120_000);
     let light = Scenario::light("l", 1, 120_000);
     assert_eq!(payload_bps(&nominal), 6_400);

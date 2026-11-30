@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::checkers::{MEASURES, ROWS, SHAPED_ROWS, Verdict};
-use super::expectations::{Expectations, Expected, FILE, word};
+use super::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
+use super::expectations::{Expectations, Expected, FILE, NETNS, word};
 use super::player::{InProcess, Player};
 use super::profiles::{MISSING, PROFILES, condition, intermittent, named};
 use super::report::Report;
@@ -55,6 +55,11 @@ pub(crate) const PART: [(&str, &str); 5] = [
 pub(crate) const SWEEP: [Millis; 6] = [2_000, 5_000, 10_000, 15_000, 20_000, 30_000];
 
 pub(crate) const SWEEP_PERIOD: Millis = 60_000;
+
+/// The contact the bound of V1 states on clear links (docs/adr/0031): every seed of
+/// the sweep at this contact carries a task from creation to its first Status, and
+/// misses none.
+pub(crate) const V1_CONTACT: Millis = 5_000;
 
 /// How long a run of the sweep lasts: five periods.
 pub(crate) const SWEEP_DURATION: Millis = 5 * SWEEP_PERIOD;
@@ -305,6 +310,7 @@ pub(crate) fn sweep_carried(
 pub(crate) fn rows() -> Vec<&'static str> {
     ROWS.iter()
         .chain(SHAPED_ROWS.iter())
+        .chain(BOUND_ROWS.iter())
         .map(|&(row, _)| row)
         .collect()
 }
@@ -468,14 +474,50 @@ impl Table {
                 }
             }
         }
+        let sweep = sweep_profile(V1_CONTACT).name;
+        match self.sweep_v1() {
+            None => differences.push(format!("{sweep}: the V1 sweep not played")),
+            Some(verdict) => differences.extend(self.compare(expectations, &sweep, "V1", &verdict)),
+        }
         for (profile, row) in expectations.by.keys() {
-            if !PROFILES.contains(&profile.as_str()) || !rows().contains(&row.as_str()) {
+            let known = (PROFILES.contains(&profile.as_str()) && rows().contains(&row.as_str()))
+                || (*profile == sweep && row == "V1")
+                || profile.starts_with(NETNS);
+            if !known {
                 differences.push(format!(
                     "{profile} {row}: in {FILE}, and no such profile or row"
                 ));
             }
         }
         differences
+    }
+
+    /// Whether the contact of [`V1_CONTACT`] works in the sweep: met when every seed
+    /// carried a task within one contact and missed none, unmet with the counts when
+    /// not; `None` when that contact was not played.
+    pub(crate) fn sweep_v1(&self) -> Option<Verdict> {
+        let column = self.columns.get(&sweep_profile(V1_CONTACT).name)?;
+        let count = |name: &str| column.measures.get(name).cloned().unwrap_or_default();
+        let (carried, missed) = (count("V1-carried"), count("V1-missed"));
+        let runs = column.runs.len();
+        let works = runs > 0
+            && carried.len() == runs
+            && missed.len() == runs
+            && carried.iter().all(|&c| c > 0)
+            && missed.iter().all(|&m| m == 0);
+        Some(if works {
+            Verdict::Met
+        } else {
+            Verdict::Unmet {
+                why: format!(
+                    "a contact of {} s in every {} s carried {} tasks and missed {} over {runs} runs",
+                    V1_CONTACT / 1_000,
+                    SWEEP_PERIOD / 1_000,
+                    carried.iter().sum::<u64>(),
+                    missed.iter().sum::<u64>()
+                ),
+            }
+        })
     }
 
     /// How many seeds the table holds: the most any profile of [`PROFILES`] played.
@@ -546,6 +588,14 @@ impl Table {
                 let _ = writeln!(text, "{line}");
             }
             text.push('\n');
+        }
+        if let Some(verdict) = self.sweep_v1() {
+            let _ = writeln!(
+                text,
+                "{} V1 {}",
+                sweep_profile(V1_CONTACT).name,
+                word(&verdict)
+            );
         }
         text
     }
@@ -619,7 +669,7 @@ impl Table {
         let _ = writeln!(
             text,
             "\n`unmet k/n`: k of the profile's n runs broke the row. `(!)`: differs from `{FILE}`.\n\n\
-             ## Measures, ms: min / median / max (runs with an instance)\n"
+             ## Measures, ms (N6 in KiB): min / median / max (runs with an instance)\n"
         );
         let _ = writeln!(text, "| measure | {} |", played.join(" | "));
         let _ = writeln!(text, "|-----|{}", "------|".repeat(played.len()));

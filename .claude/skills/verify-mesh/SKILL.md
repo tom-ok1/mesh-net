@@ -15,6 +15,7 @@ row of docs/adr/0019.
 | Where | anywhere, paused time, minutes | Linux as root; on a Mac in a privileged container |
 | Repeatable | yes: the same seed gives the same events at the same times | no |
 | Use it | first, and for every question | to confirm on real QUIC, discovery and processes |
+| CI | job `ddil`, on pull requests and pushes to main | job `ddil-netns`, on pull requests |
 
 Start with the in-process run. Go to the netns run when the question is about
 sockets, discovery or separate processes, or when a pull request needs it.
@@ -28,9 +29,10 @@ It exits 0 when every verdict is the one `harness/ddil-expectations.txt` expects
 and prints the table. It clears and writes `target/verify/ddil/`:
 
 - `table.md`: row by profile, the worst verdict over scenarios and seeds, as
-  `unmet k/n` when k of n runs broke the row; the measures (L2, N2, E5, V1) as
-  min / median / max in milliseconds; the V1 sweep of contact lengths; the
-  differences from the expectations.
+  `unmet k/n` when k of n runs broke the row; the measures (L2, N2, E5, V1, and
+  L7, L8, N6 where the netns run gives them) as min / median / max in milliseconds,
+  N6 in KiB; the V1 sweep of contact lengths; the differences from the
+  expectations.
 - `<profile>/<scenario>-<seed>.transcript`: what every node's application saw.
 - `<profile>/<scenario>-<seed>.table`: that one run's verdicts, and why a row is
   unmet.
@@ -62,7 +64,16 @@ wrote it.
   and `entity-changed` (what it was told); `status`, `counters`, `task` and
   `entity` (what it holds, sampled every second); `mark-…` (a fault or a condition
   starting).
-- L2, N2, E5 and V1 are measures, not verdicts: a time, or no instance.
+- L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): each has a verdict,
+  every instance within the bound of the run's condition, and a measure, the worst
+  instance. The bounds, `Bounds` in `checkers.rs`: L2 5 s or six times the one-way
+  delay; N2 5 s or twenty times the delay; E5 one publish interval and 3 s or
+  twenty times the delay, on a link of 9 600 bit/s or slower one publish interval
+  and 20 s; V1 5 s or twenty times the delay, 15 s on such a slow link; on a path
+  that loses packets or beacons N2 and E5 get the bound of L7 or L8 on top. L7 is
+  L2's bound and four announce intervals, L8 eight announce intervals, N6 64 MiB
+  a process. The V1 sweep also has a verdict, the line `intermittent-5-60 V1` of
+  the expectations: a contact of 5 s carries every task on clear links.
 
 ### When the run fails
 
@@ -77,8 +88,9 @@ an id quoted from an old one.
 2. A row expected `unmet` is now `met` over 3 seeds: the code got better. Say so,
    and change that line of `harness/ddil-expectations.txt`; the file is owned
    (CODEOWNERS), so the change is the owner's to accept.
-3. Never change a checker, `SETTLE`, `SLACK` or an expectation to get green
-   (AGENTS.md). If a checker looks wrong, stop and say why.
+3. Never change a checker, `SETTLE`, `SLACK`, a bound or an expectation to get
+   green (AGENTS.md). If a checker looks wrong, stop and say why. A bound that
+   breaks is a regression of time, read as 1.
 
 Five cells (the nominal load with one seed on `clear`, `limited-9k6`,
 `disrupted-1s`, `intermittent-5-30`, `denied-120s`) are ordinary tests and run in
@@ -111,9 +123,22 @@ it does not mix with the Mac's):
 
 Docker needs to run outside the agent's sandbox; ask before starting it.
 
-It makes one namespace per node (`mddil-<pid>-n<i>`), one veth pair per link and a
-`tc netem` qdisc per direction, starts one `ddil_node` process per node and plays
-in wall time: a scenario of 120 s takes 120 s. Reports go to
+It makes one namespace per node (`mddil-<pid>-n<i>`), one veth pair per link, a
+`tc netem` qdisc per shaped direction and, where beacons are lost, an nftables
+rule in the receiver's namespace, starts one `ddil_node` process per node and
+plays in wall time: a scenario of 120 s takes 120 s. A run needs netem only for
+a profile that shapes with it and nftables only for `beacon-loss-50`: `clear` and
+`beacon-loss-50` play where `tc ... netem` does not.
+
+After each scenario it plays the same scenario, profile and seed with the
+in-process player and compares the verdicts (V2): a verdict that differs fails
+the run with exit code 1, the measures may differ. The in-process transcripts go
+to `<report>/in-process/`. A profile the in-process player cannot give
+(`lossy-100ms`, `beacon-loss-50`) is not compared, and `summary.txt` says so.
+
+It compares its verdicts with the same expectations, reading a line
+`netns:<profile> <row> …` in place of `<profile> <row> …`: the rows only it
+exercises (L7, L8, N6) and the profiles only it plays. Reports go to
 `target/verify/ddil-netns/` (`target/linux/verify/ddil-netns/` with the Docker
 command above): `summary.txt`, then the same files as above, and each node's log.
 Under `sudo` they belong to root. Exit codes: 0 as expected, 1 a verdict differs,
@@ -158,10 +183,16 @@ is created with no path to its owner.
 | `intermittent-5-30`, `intermittent-30-300` | in range 5 s in every 30 s, and 30 s in every 300 s |
 | `denied-120s`, `denied-10min` | a partition of 120 s and of 600 s, then contact |
 
+| `lossy-100ms` (netns only) | 100 ms each way varying by a fifth, 10% of the packets lost each way (L7) |
+| `beacon-loss-50` (netns only) | half the beacons lost each way, at random, by nftables (L8) |
+
 Not played: `denied-heard` (the radio cannot give a pair that hears beacons and
 cannot open a channel). The netns run plays `nominal` on `clear`, `limited-64k`,
-`disrupted-250ms`, `intermittent-5-30` and `denied-120s`, `restart` on `clear`, and
-`light` on `limited-64k`.
+`limited-9k6`, `disrupted-250ms`, `intermittent-5-30`, `denied-120s`,
+`lossy-100ms` and `beacon-loss-50`, `restart` on `clear`, and `light` on
+`limited-64k` and `limited-9k6`. L7 and L8 are judged on the links a run starts
+with and every return of contact; N6 on the peak memory (`VmHWM`) each node
+process records with its samples.
 
 Where things are: scenarios, profiles, checkers and the matrix in
 `coordination/coordination-node/tests/ddil/`; the node and the harness in

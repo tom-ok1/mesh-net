@@ -269,6 +269,10 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
     let mut cancels: BTreeMap<TaskId, watch::Sender<bool>> = BTreeMap::new();
     loop {
         tokio::select! {
+            biased;
+            Some(id) = running.next(), if !running.is_empty() => {
+                cancels.remove(&id);
+            }
             event = server.next() => match event {
                 Some(ServerEvent::Offered(view)) => {
                     if let Some(handler) = handlers.get(&view.kind) {
@@ -284,9 +288,6 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                 }
                 None => break,
             },
-            Some(id) = running.next(), if !running.is_empty() => {
-                cancels.remove(&id);
-            }
         }
     }
     drop(server);

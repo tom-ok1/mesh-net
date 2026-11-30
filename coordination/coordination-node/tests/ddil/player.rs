@@ -95,6 +95,10 @@ impl Recorder for Recording {
         let at = self.now();
         self.0.records.borrow_mut().push(Record { at, node, what });
     }
+
+    fn peak_memory_kib(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The key seed of node `node` of a scenario of seed `seed`: the same in every run.
@@ -319,6 +323,12 @@ impl Player for InProcess {
 /// The radio's shape for one direction of a profile's link, or why the radio cannot
 /// give it.
 fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
+    if shape.loss_permille > 0 {
+        return Err("the radio never loses what a link carries (docs/adr/0002)".into());
+    }
+    if shape.beacon_loss_permille > 0 {
+        return Err("the in-process run links its nodes statically and sends no beacon".into());
+    }
     let rate_bps = match shape.rate_bps {
         None => None,
         Some(rate) => Some(NonZeroU64::new(rate).ok_or("a rate of 0 bit/s carries nothing")?),

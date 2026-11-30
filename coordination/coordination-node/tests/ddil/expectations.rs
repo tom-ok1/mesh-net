@@ -13,6 +13,11 @@
 //! over every scenario and seed. One run, or a part of the matrix, only has to give
 //! a verdict the whole could fold into ([`Expectations::differences`]); the matrix
 //! of the test target compares equal to it as well.
+//!
+//! A profile written `netns:<profile>` is the netns run's alone (docs/adr/0031): the
+//! rows only it exercises (L7, L8, N6) and the profiles only it plays. The netns run
+//! reads such a line in place of the in-process one ([`Expectations::netns`]); the
+//! in-process run skips it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +27,9 @@ use super::report::Report;
 
 /// The file, relative to the root of the workspace.
 pub(crate) const FILE: &str = "harness/ddil-expectations.txt";
+
+/// The start of a profile that only the netns run reads.
+pub(crate) const NETNS: &str = "netns:";
 
 /// What one row is expected to give on one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +150,23 @@ impl Expectations {
         self.by.get(&(profile.to_owned(), row.to_owned()))
     }
 
+    /// The expectations of the netns run: every line, a `netns:` one in place of the
+    /// in-process line of its profile and row.
+    pub(crate) fn netns(&self) -> Self {
+        let mut by: BTreeMap<(String, String), Expected> = self
+            .by
+            .iter()
+            .filter(|((profile, _), _)| !profile.starts_with(NETNS))
+            .map(|(key, expected)| (key.clone(), expected.clone()))
+            .collect();
+        for ((profile, row), expected) in &self.by {
+            if let Some(profile) = profile.strip_prefix(NETNS) {
+                by.insert((profile.to_owned(), row.clone()), expected.clone());
+            }
+        }
+        Self { by }
+    }
+
     /// How `verdict`, given by a part of the scenarios and seeds of `profile`,
     /// differs from what the expectation of `row` for all of them admits, or `None`
     /// when the whole could fold into the expectation: a row expected met may be met
@@ -251,5 +276,28 @@ fn expectations_read_their_lines_and_admit_what_the_whole_could_fold_into() -> R
         .describe()
         .contains("0019: s")
     );
+    Ok(())
+}
+
+#[test]
+fn the_netns_run_reads_its_own_lines_in_place_of_the_in_process_ones() -> Result<(), String> {
+    let both = Expectations::parse(
+        "clear N6 not-exercised every node shares one process
+         clear N1 met
+         netns:clear N6 met
+         netns:lossy-100ms L7 met
+",
+    )?;
+    assert_eq!(
+        both.get("clear", "N6"),
+        Some(&Expected::NotExercised),
+        "the in-process run skips the netns lines"
+    );
+    assert_eq!(both.get("lossy-100ms", "L7"), None);
+    let netns = both.netns();
+    assert_eq!(netns.get("clear", "N6"), Some(&Expected::Met));
+    assert_eq!(netns.get("clear", "N1"), Some(&Expected::Met));
+    assert_eq!(netns.get("lossy-100ms", "L7"), Some(&Expected::Met));
+    assert!(netns.by.keys().all(|(p, _)| !p.starts_with(NETNS)));
     Ok(())
 }

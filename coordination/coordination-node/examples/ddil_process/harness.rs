@@ -1,7 +1,10 @@
 //! The harness: plays every scenario of the run with a [`Player`] (the process
 //! player over namespaces or loopback, or the in-process player), judges each
 //! transcript with the checkers, writes the files under `--report`, and exits with
-//! the code of the worst outcome.
+//! the code of the worst outcome. After a run of processes it plays the same
+//! scenario, profile and seed with the in-process player and fails when a verdict
+//! differs between the two (V2, [`super::v2`]); a profile the in-process player
+//! cannot give is not compared, and the summary says so.
 //!
 //! The process player keeps time as the in-process one does (R-001, R-002): a tokio
 //! interval ticks every millisecond, and the time of the run is a tick's instant less
@@ -30,7 +33,7 @@ use super::profiles::{self, condition, named};
 use super::report::{Report, file_name};
 use super::scenario::{Profile, Scenario};
 use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
-use super::{Exit, out, say};
+use super::{Exit, out, say, v2};
 
 /// How long after its end a run may take to finish before it counts as hung.
 const FINISH: Millis = 60_000;
@@ -43,7 +46,8 @@ const ADDRESSES_WITHIN: Duration = Duration::from_secs(10);
 
 pub(crate) fn list() -> Exit {
     let mut lines = vec!["profile              netns run  scenarios".to_owned()];
-    for name in profiles::PROFILES.iter().chain(&profiles::MISSING) {
+    let every = profiles::PROFILES.iter().chain(&profiles::NETNS_ONLY);
+    for name in every.chain(&profiles::MISSING) {
         let scenarios = match named(name) {
             Some(profile) => {
                 let (entries, _) = plan::matrix(1, &[], &[(*name).to_owned()]);
@@ -110,10 +114,15 @@ pub(crate) fn cleanup() -> Exit {
     }
 }
 
-/// Tries what the run needs and says what is missing and how to get it.
-fn check_environment(names: &Names) -> Result<(), String> {
+/// Tries what the run needs and says what is missing and how to get it: netem only
+/// when a profile shapes a link with it, nftables only when one loses beacons.
+fn check_environment(names: &Names, entries: &[Entry]) -> Result<(), String> {
+    let needs = netns::Needs {
+        netem: entries.iter().any(|e| netns::shapes(&e.profile)),
+        nft: entries.iter().any(|e| netns::loses_beacons(&e.profile)),
+    };
     let mut result = Ok(());
-    for (call, hint) in netns::probe(names) {
+    for (call, hint) in netns::probe(names, needs) {
         if let Err(failed) = netns::execute(&call) {
             result = Err(format!("{hint}\n  ({failed})"));
             break;
@@ -145,7 +154,7 @@ pub(crate) fn main(options: &Options) -> Exit {
     };
     let names = Names::of_process(std::process::id());
     if options.backend == Backend::Netns
-        && let Err(why) = check_environment(&names)
+        && let Err(why) = check_environment(&names, &entries)
     {
         say(&format!("this system cannot run the netns run: {why}"));
         return Exit::Environment;
@@ -183,6 +192,11 @@ pub(crate) fn main(options: &Options) -> Exit {
         if outcome.exit == Exit::Interrupted {
             break;
         }
+        if let (Some(judged), true) = (&outcome.judged, options.backend != Backend::InProcess) {
+            let compared = side_by_side(entry, judged, &options.report);
+            summary.push(compared.line);
+            exit = worse(exit, compared.exit);
+        }
     }
     summary.extend(
         missing
@@ -212,6 +226,69 @@ fn worse(a: Exit, b: Exit) -> Exit {
 struct Outcome {
     exit: Exit,
     line: String,
+    /// The verdicts, when the scenario was played to its end.
+    judged: Option<Report>,
+}
+
+/// Plays `entry` with the in-process player on a paused runtime of its own, as the
+/// matrix does, writes its files under `<report>/in-process`, and compares its
+/// verdicts with `judged`, those of the run of processes (V2).
+fn side_by_side(entry: &Entry, judged: &Report, report: &Path) -> Outcome {
+    let name = judged.reproduce();
+    let played = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .map_err(|e| PlayError::Unsupported(format!("no runtime: {e}")))
+        .and_then(|runtime| {
+            runtime.block_on(Box::pin(
+                InProcess::default().play(&entry.scenario, &entry.profile),
+            ))
+        });
+    let mut transcript = match played {
+        Ok(transcript) => transcript,
+        Err(PlayError::Unsupported(why)) => {
+            return Outcome {
+                exit: Exit::Ok,
+                line: format!("V2 not compared: {name}: the in-process player {why}"),
+                judged: None,
+            };
+        }
+        Err(e) => {
+            say(&format!("V2: {name}: the in-process player: {e}"));
+            return Outcome {
+                exit: Exit::Unplayed,
+                line: format!("V2 not played: {name}: {e}"),
+                judged: None,
+            };
+        }
+    };
+    transcript
+        .records
+        .insert(0, condition(&entry.scenario, &entry.profile, entry.load));
+    let in_process = Report::judge(&entry.scenario, &entry.profile, &transcript);
+    if let Err(e) = in_process.write_in(&report.join("in-process"), &transcript) {
+        say(&format!(
+            "V2: {name}: cannot write the in-process report: {e}"
+        ));
+    }
+    let differences = v2::differences(judged, &in_process);
+    for difference in &differences {
+        say(difference);
+    }
+    if differences.is_empty() {
+        Outcome {
+            exit: Exit::Ok,
+            line: format!("V2 the same verdicts in-process: {name}"),
+            judged: None,
+        }
+    } else {
+        Outcome {
+            exit: Exit::Differs,
+            line: format!("V2 {} differ in-process: {name}", differences.len()),
+            judged: None,
+        }
+    }
 }
 
 async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
@@ -233,7 +310,7 @@ async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
         result = Box::pin(player.play(scenario, profile)) => result,
         _ = tokio::signal::ctrl_c() => {
             say("interrupted: the namespaces and processes of this run are removed");
-            return Outcome { exit: Exit::Interrupted, line: format!("interrupted: {name}") };
+            return Outcome { exit: Exit::Interrupted, line: format!("interrupted: {name}"), judged: None };
         }
     };
     let mut transcript = match result {
@@ -243,6 +320,7 @@ async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
             return Outcome {
                 exit: Exit::Unplayed,
                 line: format!("not played: {name}: {e}"),
+                judged: None,
             };
         }
     };
@@ -265,7 +343,10 @@ async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
         ));
     }
     let differences = match Expectations::load() {
-        Ok(expectations) => expectations.differences(&judged),
+        Ok(expectations) if player.backend == Backend::InProcess => {
+            expectations.differences(&judged)
+        }
+        Ok(expectations) => expectations.netns().differences(&judged),
         Err(e) => vec![format!("{name}: no expectations to compare with: {e}")],
     };
     for difference in &differences {
@@ -276,11 +357,13 @@ async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
         Outcome {
             exit: Exit::Ok,
             line: format!("as expected: {name}{table}"),
+            judged: Some(judged),
         }
     } else {
         Outcome {
             exit: Exit::Differs,
             line: format!("{} differ: {name}{table}", differences.len()),
+            judged: Some(judged),
         }
     }
 }
@@ -385,9 +468,19 @@ impl Testbed {
         for call in netns::setup(names, scenario.nodes, &scenario.links) {
             netns::execute(&call).map_err(fail)?;
         }
+        let mut filtered = std::collections::BTreeSet::new();
         for &(a, b) in &scenario.links {
             for (from, to, shape) in [(a, b, &profile.forward), (b, a, &profile.back)] {
                 if let Some(call) = netns::shape(names, from, to, shape, false) {
+                    netns::execute(&call).map_err(fail)?;
+                }
+                if shape.beacon_loss_permille > 0 {
+                    if filtered.insert(to) {
+                        for call in netns::beacon_filter(names, to) {
+                            netns::execute(&call).map_err(fail)?;
+                        }
+                    }
+                    let call = netns::beacon_drop(names, from, to, shape.beacon_loss_permille);
                     netns::execute(&call).map_err(fail)?;
                 }
             }

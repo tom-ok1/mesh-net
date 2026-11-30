@@ -114,6 +114,80 @@ fn the_same_seed_gives_the_same_transcript() -> TestResult {
     same(&scenario, &first, &second)
 }
 
+/// What the driver of a node does when a command of its application, a frame or
+/// timer of the mesh and a timer of the engine are ready at one instant has to be a
+/// function of the state, not of chance (docs/adr/0031, Determinism). The loads keep
+/// their steps off the protocol's 100 ms grid so that this rarely happens; here every
+/// publish and creation is put on it, so the commands land with the mesh's own timers
+/// and with the frames those timers send, and one seed is played four times.
+#[test]
+fn the_same_seed_gives_the_same_transcript_when_commands_meet_the_timers() -> TestResult {
+    use ddil::scenario::{PUBLISH_AT, TASK_AT};
+    let mut scenario = Scenario::nominal("on-the-grid", 8, 40_000);
+    for plan in &mut scenario.plans {
+        for publish in &mut plan.publish {
+            publish.from = 1_000 - PUBLISH_AT;
+            publish.every = Some(500);
+        }
+    }
+    scenario.task_load = None;
+    for at in (5_000..35_000).step_by(1_000) {
+        let node = usize::try_from(at / 1_000 % 5).unwrap_or(0);
+        scenario.creations.push(Creation {
+            at: at - TASK_AT,
+            node,
+            assignee: entity_of((node + 2) % 5),
+            size: 100,
+            lifetime: 60_000,
+            work: None,
+            cancel_after: None,
+        });
+    }
+    scenario.faults.push(Fault {
+        at: 20_000,
+        kind: FaultKind::OutOfRange(1, 2),
+    });
+    scenario.faults.push(Fault {
+        at: 25_000,
+        kind: FaultKind::InRange(1, 2),
+    });
+    let profile = Profile::clear();
+    let (_, first) = play_alone(&scenario, "nominal", &profile)?;
+    for _ in 0..3 {
+        let (_, again) = play_alone(&scenario, "nominal", &profile)?;
+        same(&scenario, &first, &again)?;
+    }
+    Ok(())
+}
+
+/// The rows only the netns run exercises are expected not exercised on every profile
+/// of the in-process run, and the netns run has its own expectation of each, on
+/// the control and on the profiles only it plays (docs/adr/0031).
+#[test]
+fn the_rows_of_the_netns_run_alone_are_expected_there_and_not_here() -> TestResult {
+    use ddil::checkers::NETNS_ROWS;
+    use ddil::expectations::{Expectations, Expected, NETNS};
+    let expectations = Expectations::load()?;
+    for profile in profiles::PROFILES {
+        for row in NETNS_ROWS {
+            assert_eq!(
+                expectations.get(profile, row),
+                Some(&Expected::NotExercised),
+                "{profile} {row}"
+            );
+        }
+    }
+    for profile in ["clear"].iter().chain(&profiles::NETNS_ONLY) {
+        assert!(
+            expectations
+                .get(&format!("{NETNS}{profile}"), "N6")
+                .is_some(),
+            "{NETNS}{profile} N6"
+        );
+    }
+    Ok(())
+}
+
 /// The matrix of docs/adr/0023, one test per profile and scenario.
 mod cells {
     use super::ddil::matrix;
