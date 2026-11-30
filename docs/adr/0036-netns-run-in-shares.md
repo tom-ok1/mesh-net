@@ -49,6 +49,24 @@ assumes one process.
   built in the dev profile from the dependencies those jobs build, and share 1 of
   `ddil-cells` saves that cache on pushes to main, where every pull request finds
   it.
+- The report also holds, always, the link layer of every cell played on
+  namespaces, beside its node logs: per namespace the neighbour table at the start
+  and the end and every change of it between (`ip -ts -6 monitor neigh`), the
+  qdiscs once a second (`tc -s qdisc show`), and the neighbour table's statistics
+  and the ICMPv6, IPv6 and UDPv6 discard and error counters (`nstat`); per cell the
+  wall time at which its clock read 0, and a digest that the failure step prints,
+  changes to INCOMPLETE or FAILED listed before the routine PROBEs of a neighbour
+  only UDP reaches. Why: on `limited-9k6` under the nominal load, links close as
+  `dead` 4 s after the last frame from a peer that kept sending; a packet lost
+  outside netem, perhaps while a neighbour is probed behind seconds of netem
+  queue, is the suspect, nothing in the report could confirm or refute it, and a
+  failed share is diagnosed from its artifact alone. The monitor and the sampler
+  are processes of their own, started before the first node and stopped and
+  reaped after the last one, and the snapshots are taken outside the cell's clock,
+  so the player's thread does nothing for them while a cell plays; sampling from
+  that thread every second was not taken (verdicts sit 0.5 to 0.7 s from their
+  bounds). `date` stamps the wall times: the harness reads no wall clock (R-001).
+  A diagnostic that cannot run is one line on stderr and never fails a cell.
 
 The four shares, in declared seconds:
 
@@ -90,7 +108,9 @@ Not taken:
 - Four runners per pull request instead of one; the minutes grow by three more
   setups and builds.
 - Four artifacts, `ddil-netns-share-1` to `-4`, where there was one, `ddil-netns`.
-  Each holds its share's `summary.txt`, transcripts, tables and node logs.
+  Each holds its share's `summary.txt`, transcripts, tables and node logs, and
+  each cell's link-layer record, some hundreds of KiB a cell, most of it the
+  qdisc samples.
 - Four checks, `ddil-netns (1)` to `ddil-netns (4)`, where there was one,
   `ddil-netns`: a branch rule that requires the check by name must name the four.
 - A cell added to the run lands in some share with no change here. When a share
@@ -107,6 +127,12 @@ Not taken:
   `a_partition_is_k_of_n_from_one`,
   `a_share_is_k_of_n_from_one_and_without_one_every_cell_plays` and
   `a_share_that_holds_no_cell_is_a_usage_error_and_plays_nothing`.
+- The link layer's record: `the_record_runs_these_commands_in_each_namespace`
+  (the command lines), `a_recording_writes_its_files_and_leaves_nothing_running`,
+  `a_diagnostic_that_ignores_sigterm_is_killed` and
+  `a_recording_dropped_mid_cell_kills_what_it_started` (with stand-ins for `ip`,
+  `tc` and `nstat`), and the digest's tests on hand-made output of those tools.
+  Nothing runs the real commands but a share on a runner.
 - xtask unit tests `the_netns_run_takes_a_share_or_nothing`,
   `a_share_of_the_netns_run_reaches_the_harness_as_an_argument_after_sudo`,
   `the_netns_harness_gets_its_node_and_report_and_sudo_when_asked` and

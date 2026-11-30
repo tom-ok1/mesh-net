@@ -1,10 +1,11 @@
 //! The netns run of docs/adr/0023 over processes: the node process (`node`) and the
 //! subscriber it installs (`trace`), the harness that plays a scenario over such
-//! processes (`harness`), the `ip` and `tc` invocations it makes (`netns`), and what
-//! it does when (`plan`). The scenario, the scenarios and profiles by name, the
-//! transcript, the application, the checkers, the report, the expectations and the
-//! in-process player are the in-process run's own modules, included from the tests,
-//! not copied.
+//! processes (`harness`), the `ip` and `tc` invocations it makes (`netns`), what
+//! it does when (`plan`), and the record of the link layer of each cell played on
+//! namespaces (`link_layer`) with its digest (`link_digest`). The scenario, the
+//! scenarios and profiles by name, the transcript, the application, the checkers,
+//! the report, the expectations and the in-process player are the in-process run's
+//! own modules, included from the tests, not copied.
 
 #[path = "../../tests/ddil/app.rs"]
 mod app;
@@ -27,6 +28,8 @@ mod transcript;
 
 mod args;
 mod harness;
+mod link_digest;
+mod link_layer;
 mod netns;
 mod node;
 mod plan;

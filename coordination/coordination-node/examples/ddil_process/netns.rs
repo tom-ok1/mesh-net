@@ -132,7 +132,7 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    fn new(program: &'static str, args: &[&str]) -> Self {
+    pub(crate) fn new(program: &'static str, args: &[&str]) -> Self {
         Self {
             program,
             args: args.iter().map(|&a| a.to_owned()).collect(),

@@ -154,6 +154,14 @@ It compares its verdicts with the same expectations, reading a line
 exercises (L7, L8, N6) and the profiles only it plays. Reports go to
 `target/verify/ddil-netns/` (`target/linux/verify/ddil-netns/` with the Docker
 command above): `summary.txt`, then the same files as above, and each node's log.
+Beside a cell's node logs, its link layer (docs/adr/0036), recorded on namespaces
+only: `<scenario>-<seed>.n<i>.neigh.log` (node i's neighbour table at the start
+and the end, and every change of it between, stamped with the wall time),
+`.n<i>.qdisc.log` (`tc -s qdisc show` once a second: sent, dropped, backlog),
+`.n<i>.counters.log` (`ip -s ntable` and the ICMPv6, IPv6 and UDPv6 drop and
+error counters of `nstat`), `.clock.log` (the wall time at which the cell's clock
+read 0; the node logs and the transcript are on that clock) and `.link-layer.txt`,
+a digest of them on the cell's clock, which CI prints when a share fails.
 Under `sudo` they belong to root. Exit codes: 0 as expected, 1 a verdict differs,
 2 usage, 3 not Linux, 4 the system cannot make namespaces or shape links (the
 message names the missing module), 5 a scenario could not be played, 6 a node
