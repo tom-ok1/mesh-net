@@ -81,6 +81,8 @@ only orders them. An item moves into an ADR when work on it starts.
   over shaped in-memory links and one of processes in network namespaces; their
   design needs its own ADR. ADR 0021 implements the rows of requests, channels and
   tasks; the rows whose bound is open wait for the runs.
+- ADR 0020 (accepted): `cargo xtask lint` runs when an agent stops and `cargo xtask
+  check` ran at commit; ADR 0028 later removed the gate at commit.
 - ADR 0021 (proposed, implemented): the protocol of ADR 0019. A request, a
   notification and a response are a header inside the Data frame; the origin
   retries a request from 1 s up to 30 s until its deadline; a channel message
@@ -102,9 +104,22 @@ only orders them. An item moves into an ADR when work on it starts.
   stall and a seed, and `cargo xtask ddil-netns` plays them as processes in Linux
   network namespaces shaped by `tc netem`, in CI on pull requests.
   `harness/ddil-expectations.txt` holds the verdict expected of each row on each
-  profile; every row is met except T2, T6 and L4 at 9 600 bit/s, which wait for a
-  decision each. The bounds measured for L2, N2, E5 and V1 are proposed there for
-  ADR 0019. The skill verify-mesh tells an agent how to run and read both.
+  profile. T2, T6 and L4 at 9 600 bit/s were unmet until ADR 0026. The bounds
+  measured for L2, N2, E5 and V1 are proposed there for ADR 0019. The skill
+  verify-mesh tells an agent how to run and read both.
+- ADR 0024 (proposed, implemented): each node traces itself through `tracing`:
+  messaging-runtime and coordination-node emit spans and events joined by node,
+  link, request and task ids, and a task is a span. Whatever a node drops it counts
+  and names, which message and why (`Diagnostic`), and a counter cannot grow
+  without one. No product crate installs a subscriber (R-019).
+- ADR 0025 (accepted): `cargo xtask check` leaves the 100-node simulations to
+  `cargo xtask ci`, and a simulation verifies each signature once.
+- ADR 0026 (proposed, implemented but for the lanes): a link decides what to send
+  when it can send (`Node::poll_transmit`). Control frames go first, then messages,
+  then publishes; a newer publish or LSA replaces a waiting one; a request carries
+  the time it has left, and one with none is not sent. The writer queue is gone.
+  T2, T6 and L4 are met at 9 600 bit/s. Lanes of a link, which would let a Hello
+  pass a frame that takes longer than the dead interval, wait (L19).
 - ADR 0027 (proposed, implemented): bodies are protobuf, and a fourth layer, `api/`,
   above coordination. api-grpc holds mesh.proto and the stubs protox and tonic
   generate from it; meshd serves one node over gRPC on a Unix domain socket, so an
@@ -112,6 +127,12 @@ only orders them. An item moves into an ADR when work on it starts.
   repository ships one binary again, `meshd`. coordination-node gains a raw server
   and a raw task client and re-exports `node_id`. drone-mesh moves its bodies from
   CBOR to protobuf next.
+
+- ADR 0028 (proposed, implemented): no git hook runs a gate; CI gates pull requests
+  and pushes to `main`.
+- ADR 0032 (proposed, implemented): CI runs the 100-node simulations in four
+  shares of their own (`cargo xtask simulations --partition K/4`) beside
+  `cargo xtask ci-gate`; one job had passed its 30 minutes since 2026-11-28.
 
 ## Future (not scheduled, each needs its own ADR)
 
