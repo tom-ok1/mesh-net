@@ -71,6 +71,7 @@ struct Flight {
     payload: Vec<u8>,
     tag: RequestTag,
     number: u64,
+    sent_at: u64,
     deadline_at: u64,
     responses: Vec<(Vec<u8>, Option<u64>)>,
     ended: bool,
@@ -118,7 +119,10 @@ impl Side {
 /// ADR 0021: every copy of a request is handed over, a request ends once, with the
 /// answer of one delivered copy or a timeout, and a notification or a response on a
 /// channel is dropped once a newer message of its sender on that channel was handed
-/// over. The owner may publish its entity again with a lifetime short enough to
+/// over. A copy carries the time its request had left when it left the node that
+/// sent it last, so never less than the request has left when the copy is handed
+/// over, and one handed over at or after the deadline carries none (ADR 0026, Time
+/// left). The owner may publish its entity again with a lifetime short enough to
 /// expire, so a Create or a Cancel can reach an owner that holds no live record of
 /// it. The model never replaces the owner's engine: an owner restart is checked by
 /// the engine test
@@ -329,6 +333,7 @@ impl Model {
             payload,
             tag,
             number,
+            sent_at: self.now,
             deadline_at: self.now + millis(deadline),
             responses: Vec::new(),
             ended: false,
@@ -401,13 +406,18 @@ impl Model {
         self.flush(Who::Author, false)
     }
 
-    fn deliver_copy(&mut self, k: usize, remaining_pick: u64) -> Check {
+    fn deliver_copy(&mut self, k: usize, in_links_pick: u64) -> Check {
         let Some(f) = self.flights.get(k).cloned() else {
             return Ok(());
         };
         let to = f.from.other();
         let time_left = f.deadline_at.saturating_sub(self.now);
-        let remaining = remaining_pick % (time_left + 1);
+        let in_links = if time_left == 0 {
+            0
+        } else {
+            in_links_pick % (self.now - f.sent_at + 1)
+        };
+        let remaining = time_left + in_links;
         if let Some(h) = self.side(to).high.get_mut(&f.channel) {
             *h = (*h).max(f.number);
         }
@@ -664,8 +674,7 @@ impl Model {
                 }
                 progressed = true;
                 if f.deadline_at > self.now {
-                    let left = f.deadline_at - self.now;
-                    self.deliver_copy(k, left)?;
+                    self.deliver_copy(k, 0)?;
                     self.answer(k, usize::MAX)?;
                     if let Some(f) = self.flights.get(k) {
                         delivered.push(f.clone());
@@ -753,6 +762,23 @@ impl Model {
         prop_assert!(self.owner.engine.requests().is_empty());
         Ok(())
     }
+}
+
+#[test]
+fn an_owner_holds_a_task_that_ended_while_its_create_can_still_arrive() -> Check {
+    let mut m = Model::new()?;
+    for (op, a, b) in [
+        (0, 18_515, 0),
+        (1, 0, 1),
+        (6, 0, 0),
+        (7, 0, 0),
+        (11, 29_999, 0),
+        (11, 29_999, 0),
+        (11, 2, 0),
+    ] {
+        m.step(op, a, b)?;
+    }
+    m.heal()
 }
 
 fn schedule() -> impl Strategy<Value = Vec<(u8, u16, u16)>> {
