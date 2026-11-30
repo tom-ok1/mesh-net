@@ -126,15 +126,26 @@ jobs:
           echo "a share of the cells did not pass: ddil-cells ${{ needs.ddil-cells.result }}"
           exit 1
 
+  # The netns run in four shares that together are every cell (docs/adr/0036). Each
+  # share judges its cells alone, so its exit code is the whole verdict on them.
   ddil-netns:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      # It builds the examples from the dependencies `ddil-cells` builds, so it
+      # restores the cache share 1 of `ddil-cells` saves, and saves none.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ddil
+          save-if: false
       - name: iproute2, netem and nftables
         run: |
           command -v ip && command -v tc || { sudo apt-get update && sudo apt-get install -y iproute2; }
@@ -148,8 +159,8 @@ jobs:
           uname -r
           nft --version
           lsmod | grep -E '^sch_netem|^veth|^nf_tables' || true
-      - name: cargo xtask ddil-netns
-        run: cargo xtask ddil-netns
+      - name: cargo xtask ddil-netns --partition ${{ matrix.share }}/4
+        run: cargo xtask ddil-netns --partition ${{ matrix.share }}/4
       # The artifact holds every node's log; this puts what a failure is usually about,
       # links, dials, reachability and warnings, in the job's own log.
       - name: Links and warnings of each node, when the run failed
@@ -166,6 +177,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ddil-netns
+          name: ddil-netns-share-${{ matrix.share }}
           path: target/verify/ddil-netns
           if-no-files-found: warn

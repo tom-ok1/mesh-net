@@ -13,6 +13,9 @@
 //!   table in one job (docs/adr/0035).
 //! - `ddil-netns`: builds the examples `ddil_node` and `ddil_netns` and runs the
 //!   harness, under `sudo -E` on Linux when not root.
+//! - `ddil-netns --partition K/N`: the same, the harness playing share K of N of the
+//!   cells of the netns run. Each share is the whole verdict on its cells, so no job
+//!   folds them; CI plays four (docs/adr/0036).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +37,8 @@ const EXPECTATIONS: &str = "harness/ddil-expectations.txt";
 
 const USAGE: &str =
     "usage: cargo xtask ddil [--seeds N] [--partition K/N] | cargo xtask ddil --table";
+
+const NETNS_USAGE: &str = "usage: cargo xtask ddil-netns [--partition K/N]";
 
 /// What one `cargo xtask ddil` plays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -218,8 +223,28 @@ fn is_root() -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
 }
 
-/// The program and arguments that run the netns harness.
-fn netns_command(harness: &Path, node: &Path, report: &Path, sudo: bool) -> Vec<String> {
+/// What `args` asks of `cargo xtask ddil-netns`: every cell of the netns run, or
+/// share K of N of them, `--partition K/N` as [`parse_partition`] reads it.
+fn parse_netns(args: &[&str]) -> Result<Option<Partition>, Failure> {
+    match args {
+        [] => Ok(None),
+        ["--partition", spec] => parse_partition(spec).map(Some),
+        _ => Err(Failure::Gate(format!(
+            "{NETNS_USAGE}: unexpected `{}`",
+            args.join(" ")
+        ))),
+    }
+}
+
+/// The program and arguments that run the netns harness, on `share` of its cells
+/// when given.
+fn netns_command(
+    harness: &Path,
+    node: &Path,
+    report: &Path,
+    sudo: bool,
+    share: Option<Partition>,
+) -> Vec<String> {
     let mut command = Vec::new();
     if sudo {
         command.extend(["sudo".to_owned(), "-E".to_owned()]);
@@ -231,16 +256,14 @@ fn netns_command(harness: &Path, node: &Path, report: &Path, sudo: bool) -> Vec<
         "--report".to_owned(),
         report.display().to_string(),
     ]);
+    if let Some(share) = share {
+        command.extend(["--partition".to_owned(), share.to_string()]);
+    }
     command
 }
 
 pub(crate) fn netns(root: &Path, args: &[&str]) -> Outcome {
-    if !args.is_empty() {
-        return Err(Failure::Gate(format!(
-            "cargo xtask ddil-netns: unexpected `{}`",
-            args.join(" ")
-        )));
-    }
+    let share = parse_netns(args)?;
     eprintln!("==> ddil-netns: build the examples");
     cargo_with(
         root,
@@ -261,6 +284,7 @@ pub(crate) fn netns(root: &Path, args: &[&str]) -> Outcome {
         &examples.join("ddil_node"),
         &target_dir(root).join("verify").join("ddil-netns"),
         cfg!(target_os = "linux") && !is_root(),
+        share,
     );
     let Some((program, rest)) = command.split_first() else {
         return Err(Failure::Gate("no command".into()));
@@ -365,6 +389,7 @@ mod tests {
             Path::new("t/ddil_node"),
             Path::new("t/verify/ddil-netns"),
             true,
+            None,
         );
         assert_eq!(
             command,
@@ -379,8 +404,53 @@ mod tests {
             ]
         );
         assert_eq!(
-            netns_command(Path::new("h"), Path::new("n"), Path::new("r"), false).first(),
+            netns_command(Path::new("h"), Path::new("n"), Path::new("r"), false, None).first(),
             Some(&"h".to_owned())
         );
+    }
+
+    #[test]
+    fn a_share_of_the_netns_run_reaches_the_harness_as_an_argument_after_sudo() {
+        let share = parse_partition("2/4").ok();
+        assert_eq!(
+            netns_command(
+                Path::new("t/ddil_netns"),
+                Path::new("t/ddil_node"),
+                Path::new("t/verify/ddil-netns"),
+                true,
+                share,
+            ),
+            [
+                "sudo",
+                "-E",
+                "t/ddil_netns",
+                "--node",
+                "t/ddil_node",
+                "--report",
+                "t/verify/ddil-netns",
+                "--partition",
+                "2/4"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_netns_run_takes_a_share_or_nothing() {
+        assert_eq!(parse_netns(&[]).ok(), Some(None));
+        assert_eq!(
+            parse_netns(&["--partition", "3/4"]).ok(),
+            Some(parse_partition("3/4").ok())
+        );
+        for bad in [
+            &["--partition", "5/4"][..],
+            &["--partition", "0/4"],
+            &["--partition"],
+            &["--partition", "1/4", "--partition", "2/4"],
+            &["--seeds", "3"],
+            &["--table"],
+            &["2/4"],
+        ] {
+            assert!(parse_netns(bad).is_err(), "{bad:?}");
+        }
     }
 }

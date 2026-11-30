@@ -137,6 +137,32 @@ pub(crate) fn main(options: &Options) -> Exit {
         return not_linux();
     }
     let (entries, missing) = plan::matrix(options.seed, &options.scenarios, &options.profiles);
+    let mut summary = Vec::new();
+    let entries = match options.partition {
+        None => entries,
+        Some(partition) => {
+            let selected = entries.len();
+            match plan::share(entries, partition) {
+                Ok(share) => {
+                    let cells: Vec<String> = share
+                        .iter()
+                        .map(|e| format!("{} on {}", e.scenario.name, e.profile.name))
+                        .collect();
+                    let line = format!(
+                        "share {partition} of the {selected} cells selected: {}",
+                        cells.join(", ")
+                    );
+                    say(&line);
+                    summary.push(line);
+                    share
+                }
+                Err(why) => {
+                    say(&why);
+                    return Exit::Usage;
+                }
+            }
+        }
+    };
     for name in &missing {
         say(&format!(
             "profile `{name}` is not defined by the shared scenario module yet: not played"
@@ -184,7 +210,6 @@ pub(crate) fn main(options: &Options) -> Exit {
     } else {
         Exit::Unplayed
     };
-    let mut summary = Vec::new();
     for entry in &entries {
         let outcome = runtime.block_on(Box::pin(play_one(&player, entry, &options.report)));
         summary.push(outcome.line);
@@ -857,6 +882,7 @@ async fn send(node: usize, proc: &mut Proc, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::Partition;
     use super::super::scenario::{Creation, entity_of};
     use super::super::trace::CRATES;
     use super::super::transcript::TaskEvent;
@@ -956,6 +982,24 @@ mod tests {
         let stamp: Millis = task.split(' ').next().unwrap().parse().unwrap();
         assert!(stamp <= offered.at && offered.at - stamp < 1_000, "{task}");
         std::fs::remove_dir_all(&report).unwrap();
+    }
+
+    #[test]
+    fn a_share_that_holds_no_cell_is_a_usage_error_and_plays_nothing() {
+        let report = std::env::temp_dir().join(format!("ddil-empty-share-{}", std::process::id()));
+        let options = Options {
+            backend: Backend::InProcess,
+            node: None,
+            report: report.clone(),
+            scenarios: Vec::new(),
+            profiles: vec!["clear".into()],
+            partition: Partition::new(3, 4),
+            seed: 1,
+            base_port: 0,
+            log: LevelFilter::INFO,
+        };
+        assert_eq!(main(&options), Exit::Usage);
+        assert!(!report.exists(), "{} was written", report.display());
     }
 
     #[test]

@@ -11,11 +11,11 @@ row of docs/adr/0019.
 
 | | In-process run | Netns run |
 |---|---|---|
-| Command | `cargo xtask ddil [--seeds N]` | `cargo xtask ddil-netns` |
+| Command | `cargo xtask ddil [--seeds N]` | `cargo xtask ddil-netns [--partition K/N]` |
 | Where | anywhere, paused time, minutes | Linux as root; on a Mac in a privileged container |
 | Repeatable | yes: the same seed gives the same events at the same times | no |
 | Use it | first, and for every question | to confirm on real QUIC, discovery and processes |
-| CI | jobs `ddil-cells` (four shares) and `ddil` (the table), on pull requests and pushes to main | job `ddil-netns`, on pull requests |
+| CI | jobs `ddil-cells` (four shares) and `ddil` (the table), on pull requests and pushes to main | job `ddil-netns` (four shares, an artifact `ddil-netns-share-K` each), on pull requests |
 
 Start with the in-process run. Go to the netns run when the question is about
 sockets, discovery or separate processes, or when a pull request needs it.
@@ -115,8 +115,10 @@ On Linux, as root or with `sudo`:
 
     cargo xtask ddil-netns
 
-The command takes no arguments and plays everything. For one scenario or profile,
-start the harness it builds (`--help` lists every option):
+The command plays every cell (a scenario on a profile), or with `--partition K/N`
+share K of N of them, dealt out in turn (docs/adr/0036); CI plays four shares, each
+the whole verdict on its cells. For one scenario or profile, start the harness it
+builds (`--help` lists every option, `--partition` among them):
 
     cargo build -p coordination-node --example ddil_node --example ddil_netns
     target/debug/examples/ddil_netns --list

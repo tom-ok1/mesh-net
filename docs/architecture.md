@@ -211,7 +211,7 @@ with `harness/ddil-expectations.txt`.
 | Run | What plays a node | Where it runs |
 |-----|-------------------|---------------|
 | In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main in four shares (`--partition K/4`, the job `ddil-cells`) and then the table of them all (`--table`, the job `ddil`; docs/adr/0035) |
-| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, links shaped by netem and nftables | `cargo xtask ddil-netns`, CI's job `ddil-netns` on pull requests |
+| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`; docs/adr/0036) |
 
 The netns run plays each of its scenarios with the in-process player too and fails
 when a verdict differs (V2). It alone exercises L7 (a path that loses packets), L8

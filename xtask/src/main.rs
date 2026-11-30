@@ -33,6 +33,9 @@ DDIL runs (docs/adr/0023):
   ddil --table     the table of the cells already in target/verify/ddil (the CI job `ddil`)
   ddil-netns       builds the examples ddil_node and ddil_netns and runs the netns harness
                    (Linux, sudo -E when not root)
+  ddil-netns --partition K/N
+                   the same, playing share K of N of the netns run's cells (the CI jobs
+                   `ddil-netns`)
 
 Individual steps:
   fmt              format the workspace

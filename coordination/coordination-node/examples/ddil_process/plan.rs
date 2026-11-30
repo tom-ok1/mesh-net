@@ -107,6 +107,45 @@ pub(crate) fn matrix(
     (entries, missing)
 }
 
+/// Share `k` of `n` of the cells, `1 <= k <= n` (`--partition K/N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Partition {
+    k: usize,
+    n: usize,
+}
+
+impl Partition {
+    /// Share `k` of `n`, or `None` unless `1 <= k <= n`.
+    pub(crate) fn new(k: usize, n: usize) -> Option<Partition> {
+        (1 <= k && k <= n).then_some(Partition { k, n })
+    }
+}
+
+impl std::fmt::Display for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.k, self.n)
+    }
+}
+
+/// Share `partition` of `cells`, dealt out in turn in their order: cell `i` goes to
+/// share `i mod n + 1`, so the `n` shares together are every cell, each once. A
+/// share that holds no cell is an error.
+pub(crate) fn share<T>(cells: Vec<T>, partition: Partition) -> Result<Vec<T>, String> {
+    let selected = cells.len();
+    let share: Vec<T> = cells
+        .into_iter()
+        .skip(partition.k - 1)
+        .step_by(partition.n)
+        .collect();
+    if share.is_empty() {
+        return Err(format!(
+            "`--partition {partition}`: share {} of {} of the {selected} cells selected holds no cell",
+            partition.k, partition.n
+        ));
+    }
+    Ok(share)
+}
+
 /// What the process player does at one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Act {
@@ -360,6 +399,67 @@ mod tests {
             Some("restart")
         );
         assert_eq!(missing, ["bogus"]);
+    }
+
+    fn cell(entry: &Entry) -> (String, String) {
+        (entry.scenario.name.clone(), entry.profile.name.clone())
+    }
+
+    #[test]
+    fn the_shares_of_the_run_deal_its_cells_out_in_turn_each_once_in_order() {
+        let (cells, _) = matrix(1, &[], &[]);
+        let cells: Vec<(String, String)> = cells.iter().map(cell).collect();
+        assert!(cells.len() > 4);
+        for n in 1..=cells.len() + 2 {
+            let shares: Vec<Vec<(String, String)>> = (1..=n)
+                .map(|k| {
+                    let dealt = share(cells.clone(), Partition::new(k, n).unwrap());
+                    assert_eq!(dealt.is_err(), k > cells.len(), "{k}/{n}");
+                    dealt.unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(shares.iter().map(Vec::len).sum::<usize>(), cells.len());
+            for (i, played) in cells.iter().enumerate() {
+                assert_eq!(shares[i % n].get(i / n), Some(played), "{i} in {n} shares");
+                let holding = shares.iter().filter(|s| s.contains(played)).count();
+                assert_eq!(holding, 1, "{played:?} in {n} shares");
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_of_the_cells_the_filters_select_is_never_empty() {
+        let (clear, _) = matrix(1, &[], &["clear".into()]);
+        let second = share(clear.clone(), Partition::new(2, 2).unwrap()).unwrap();
+        assert_eq!(
+            second.iter().map(cell).collect::<Vec<_>>(),
+            [("restart".to_owned(), "clear".to_owned())]
+        );
+        let empty = share(clear, Partition::new(3, 4).unwrap());
+        assert!(
+            matches!(&empty, Err(why) if why.contains("3/4") && why.contains("2 cells")),
+            "{empty:?}"
+        );
+        let (none, _) = matrix(1, &["restart".into()], &["limited-64k".into()]);
+        assert!(share(none, Partition::new(1, 1).unwrap()).is_err());
+        let (all, _) = matrix(1, &[], &[]);
+        let past = all.len() + 1;
+        assert!(share(all, Partition::new(past, past).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_partition_is_k_of_n_from_one() {
+        assert_eq!(
+            Partition::new(2, 4).map(|p| p.to_string()),
+            Some("2/4".into())
+        );
+        assert_eq!(
+            Partition::new(1, 1).map(|p| p.to_string()),
+            Some("1/1".into())
+        );
+        for (k, n) in [(0, 4), (5, 4), (0, 0), (1, 0)] {
+            assert_eq!(Partition::new(k, n), None, "{k}/{n}");
+        }
     }
 
     #[test]

@@ -118,11 +118,18 @@ fn ci_steps(root: &Path) -> Outcome {
 }
 
 /// Share `k` of `n` of a set of tests, the 100-node simulations or the cells of
-/// `cargo xtask ddil`, `1 <= k <= n`.
+/// `cargo xtask ddil` or `cargo xtask ddil-netns`, `1 <= k <= n`. It is written
+/// `k/n`, as [`parse_partition`] reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Partition {
     k: u32,
     n: u32,
+}
+
+impl std::fmt::Display for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.k, self.n)
+    }
 }
 
 pub(crate) fn parse_partition(spec: &str) -> Result<Partition, Failure> {
@@ -430,5 +437,15 @@ mod tests {
             assert!(parse_partition(bad).is_err(), "{bad}");
         }
         assert_eq!(nextest_partition(Partition { k: 3, n: 4 }), "count:3/4");
+    }
+
+    #[test]
+    fn a_share_is_written_as_it_is_read() {
+        for spec in ["1/1", "2/4", "4/4", "7/12"] {
+            assert_eq!(
+                parse_partition(spec).ok().map(|part| part.to_string()),
+                Some(spec.to_owned())
+            );
+        }
     }
 }

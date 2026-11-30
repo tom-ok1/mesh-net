@@ -157,6 +157,10 @@ only orders them. An item moves into an ADR when work on it starts.
   `cargo xtask ddil` in four shares (`--partition K/4`) and then the table of them
   all (`--table`); the job had taken 30 minutes. A cell whose file is missing is a
   difference of the table.
+- ADR 0036 (proposed, implemented): CI plays the netns run in four shares
+  (`cargo xtask ddil-netns --partition K/4`, the harness's `--partition K/N`), each
+  the whole verdict on its cells, on the cache of the in-process run's jobs; the job
+  had taken 31 to 34 minutes, nine tenths of it waiting for scenario time.
 
 ## Future (not scheduled, each needs its own ADR)
 
