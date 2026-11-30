@@ -44,22 +44,40 @@ struct GateState {
 }
 
 impl Gate {
-    /// Takes `bytes` of stream data if quinn sends them at once, all of them: a
-    /// datagram of room is left in the window after them, which is what quinn asks
-    /// before it sends. With nothing in flight anything is taken. A message it does
-    /// not take counts as held back by the window, which the controller then grows as
-    /// if quinn had been sending all the time.
-    pub(crate) fn take(&self, bytes: u64, mtu: u64) -> bool {
-        let datagrams = bytes.div_ceil(mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1));
-        let cost = bytes.saturating_add(datagrams.saturating_mul(DATAGRAM_OVERHEAD));
+    /// Takes as much of `bytes` of stream data as quinn sends at once, and returns how
+    /// much, or 0: a datagram of room is left in the window after it, which is what
+    /// quinn asks before it sends, with [`DATAGRAM_OVERHEAD`] for each datagram it
+    /// takes. Less than a datagram's worth is taken only as the last piece of what was
+    /// asked; with nothing in flight at least a datagram's worth is taken, so a window
+    /// at its least never starves a message. What it does not take counts as held back
+    /// by the window, which the controller then grows as if quinn had been sending all
+    /// the time.
+    pub(crate) fn take(&self, bytes: u64, mtu: u64) -> u64 {
+        let payload = mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1);
         let mut state = self.state();
         let in_flight = state.in_flight.saturating_add(state.written);
-        let taken =
-            in_flight == 0 || in_flight.saturating_add(cost).saturating_add(mtu) < state.window;
-        if taken {
-            state.written = state.written.saturating_add(cost);
+        let room = state
+            .window
+            .saturating_sub(in_flight)
+            .saturating_sub(mtu)
+            .saturating_sub(DATAGRAM_OVERHEAD + 1);
+        let fits = u64::try_from(u128::from(room) * u128::from(payload) / u128::from(mtu))
+            .unwrap_or(u64::MAX);
+        let taken = if in_flight == 0 {
+            bytes.min(fits.max(payload))
+        } else if fits >= bytes.min(payload) {
+            bytes.min(fits)
         } else {
+            0
+        };
+        if taken == 0 {
             state.held_back = true;
+        } else {
+            let datagrams = taken.div_ceil(payload);
+            state.written = state
+                .written
+                .saturating_add(taken)
+                .saturating_add(datagrams.saturating_mul(DATAGRAM_OVERHEAD));
         }
         taken
     }
