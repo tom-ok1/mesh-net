@@ -177,6 +177,11 @@ only orders them. An item moves into an ADR when work on it starts.
   their link died. Its peer is asked to hold an acknowledgement up to 200 ms so it
   rides on data. On 9 600 bit/s a frame spends under 3 s in the link instead of 20
   to 35 s.
+- ADR 0041 (proposed, implemented): N2 on a link of 9 600 bit/s or slower has a
+  bound of its own, 12 s, in both runs. QUIC's handshake alone is about 3.4 s of air
+  a link at that rate, so the netns run, 7.5 s after ADRs 0038 and 0039, could not
+  meet the 5 s the in-process run had given. A link other than QUIC on slow radios
+  is left open.
 
 ## Future (not scheduled, each needs its own ADR)
 

@@ -77,11 +77,12 @@ ones too: clear `target/verify/ddil/` before playing the shares into it. The
   starting).
 - L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): each has a verdict,
   every instance within the bound of the run's condition, and a measure, the worst
-  instance. The bounds, `Bounds` in `checkers.rs`: L2 5 s or six times the one-way
-  delay; N2 5 s or twenty times the delay; E5 one publish interval and 3 s or
-  twenty times the delay, on a link of 9 600 bit/s or slower one publish interval
-  and 20 s; V1 5 s or twenty times the delay, 15 s on such a slow link; on a path
-  that loses packets or beacons N2 and E5 get the bound of L7 or L8 on top. L7 is
+  instance. The bounds, `Bounds` in `checkers.rs`, are sums: L2 5 s and six times
+  the one-way delay; N2 5 s and twenty times the delay, on a link of 9 600 bit/s or
+  slower 12 s (docs/adr/0041); E5 one publish interval, 3 s and twenty times the
+  delay, on such a slow link one publish interval and 10 s; V1 5 s and twenty times
+  the delay, 12 s on such a slow link; on a path that loses packets or beacons N2
+  and E5 get the bound of L7 or L8 on top. L7 is
   L2's bound and four announce intervals, L8 eight announce intervals, N6 64 MiB
   a process. The V1 sweep also has a verdict, the line `intermittent-5-60 V1` of
   the expectations: a contact of 5 s carries every task on clear links.

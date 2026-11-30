@@ -10,7 +10,8 @@ which it did not choose). States, without changing them, promises of ADRs 0002,
 of the delivery of a publish bind every implementation of model's `Messaging`) and
 by ADR 0026 (L4, L6, N5 and N10 reworded; L15, L16, L17, L19, N19 and D7 new) and
 by ADR 0031 (the limits of L2, L7, L8, N2, N6, E5 and V1, filled in below; V2 a check
-that fails) and by ADR 0039 (L17 reworded).
+that fails) and by ADR 0039 (L17 reworded) and by ADR 0041 (the limit of N2 on a
+slow link).
 
 ## Context
 
@@ -123,7 +124,7 @@ Knows which nodes it can reach and carries requests and notifications to them.
 | ID | Promise | Kind | Source | Checked |
 |----|---------|------|--------|---------|
 | N1 | Nodes joined by links see each other as reachable and route along a shortest path | recovers | ADR 0003 | both |
-| N2 | The time N1 takes after the links settle has a limit: 5 s and twenty times the one-way delay, and on a path that loses packets or announcements the limit of L7 or L8 besides | bound | new; the limit ADR 0031 | both |
+| N2 | The time N1 takes after the links settle has a limit: 5 s and twenty times the one-way delay; on a link of 9 600 bit/s or slower 12 s; on a path that loses packets or announcements the limit of L7 or L8 besides | bound | new; the limit ADR 0031, on a slow link ADR 0041 | both |
 | N3 | While adjacencies flap, a node originates at most one LSA per hold-down (1 s) | bound | ADR 0007 | both |
 | N4 | A node killed and started again rejoins, with its wall clock set back or not | recovers | ADR 0004, ADR 0006 | both |
 | N5 | Whatever a node drops, it counts: what the schedule of a link replaces or drops, what it had not handed to a link when the link ended, coordination messages that fail a check | always | ADR 0005, ADR 0011, ADR 0026 | both |
