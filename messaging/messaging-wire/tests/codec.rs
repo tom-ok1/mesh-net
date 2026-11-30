@@ -132,13 +132,16 @@ fn frame() -> impl Strategy<Value = Frame> {
                 }))
             },
         );
-    let lsa_request = (node_id(), any::<u64>(), any::<u8>()).prop_map(|(origin, held_seq, ttl)| {
-        Frame::LsaRequest(LsaRequest {
-            origin,
-            held_seq,
-            ttl,
-        })
-    });
+    let lsa_request = (node_id(), any::<u64>(), any::<u64>(), any::<u8>()).prop_map(
+        |(origin, held_seq, held_run, ttl)| {
+            Frame::LsaRequest(LsaRequest {
+                origin,
+                held_seq,
+                held_run,
+                ttl,
+            })
+        },
+    );
     prop_oneof![hello, lsa, data, publish, lsa_request]
 }
 
@@ -1106,13 +1109,20 @@ fn golden_lsa_request() -> Frame {
     Frame::LsaRequest(LsaRequest {
         origin: id(0xaa),
         held_seq: 0x0506_0708_090a_0b0c,
+        held_run: 0x1112_1314_1516_1718,
         ttl: 9,
     })
 }
 
 #[test]
 fn an_lsa_request_matches_the_adr_layout() {
-    let golden = cat(&[&[4, 6], &[0xaa; 32], &[5, 6, 7, 8, 9, 10, 11, 12], &[9]]);
+    let golden = cat(&[
+        &[4, 6],
+        &[0xaa; 32],
+        &[5, 6, 7, 8, 9, 10, 11, 12],
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+        &[9],
+    ]);
     assert_eq!(golden_lsa_request().encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), golden_lsa_request());
 }

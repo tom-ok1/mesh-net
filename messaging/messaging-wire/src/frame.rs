@@ -56,15 +56,20 @@ pub enum Frame {
     LsaRequest(LsaRequest),
 }
 
-/// Asks for an LSA of `origin` newer than `held_seq`. The node that receives it
-/// answers with the LSA it holds if that one is newer, and otherwise sends the request
-/// on toward `origin` (docs/adr/0030). Not signed: it carries nothing a node acts on
-/// but the answer, which is.
+/// Asks for an LSA of `origin` newer than `held_seq` and of another run than
+/// `held_run`. The node that receives it answers with the LSA it holds if that one
+/// is, and otherwise sends the request on toward `origin` (docs/adr/0030). Not
+/// signed: it carries nothing a node acts on but the answer, which is.
 ///
 /// ```
 /// use messaging_wire::{Frame, LsaRequest, NodeId};
 ///
-/// let request = Frame::LsaRequest(LsaRequest { origin: NodeId::from_bytes([1; 32]), held_seq: 7, ttl: 64 });
+/// let request = Frame::LsaRequest(LsaRequest {
+///     origin: NodeId::from_bytes([1; 32]),
+///     held_seq: 7,
+///     held_run: 9,
+///     ttl: 64,
+/// });
 /// assert_eq!(Frame::decode(&request.encode())?, request);
 /// # Ok::<(), messaging_wire::DecodeError>(())
 /// ```
@@ -74,6 +79,8 @@ pub struct LsaRequest {
     pub origin: NodeId,
     /// The seq of the LSA of `origin` the asking node holds, 0 if it holds none.
     pub held_seq: u64,
+    /// The run of that LSA, 0 if it holds none. Means nothing when `held_seq` is 0.
+    pub held_run: u64,
     /// Remaining hops before the request is no longer sent on.
     pub ttl: u8,
 }
@@ -526,9 +533,10 @@ impl Frame {
                 out
             }
             Frame::LsaRequest(request) => {
-                let mut out = header(KIND_LSA_REQUEST, FRAME_HEADER_LEN + NodeId::LEN + 8 + 1);
+                let mut out = header(KIND_LSA_REQUEST, FRAME_HEADER_LEN + NodeId::LEN + 8 + 8 + 1);
                 out.extend_from_slice(request.origin.as_bytes());
                 out.extend_from_slice(&request.held_seq.to_be_bytes());
+                out.extend_from_slice(&request.held_run.to_be_bytes());
                 out.push(request.ttl);
                 out
             }
@@ -611,10 +619,12 @@ impl Frame {
             KIND_LSA_REQUEST => {
                 let origin = NodeId::from_bytes(r.array()?);
                 let held_seq = r.u64()?;
+                let held_run = r.u64()?;
                 let ttl = r.u8()?;
                 Frame::LsaRequest(LsaRequest {
                     origin,
                     held_seq,
+                    held_run,
                     ttl,
                 })
             }

@@ -101,7 +101,8 @@ pub enum LsaRequestDrop {
     NoRoute,
     /// Its ttl was spent: it arrived with at most 1.
     NoTtl,
-    /// It asks this node for its own LSA with a seq this node has not passed.
+    /// It asks this node for its own LSA while the asking node holds one of this
+    /// run, or one with a seq this node has not passed.
     NotNewer,
     /// A request for the same LSA waits for the link toward that node, or left on it
     /// less than a Hello interval ago.

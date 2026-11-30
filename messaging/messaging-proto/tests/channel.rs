@@ -873,6 +873,7 @@ fn a_message_of_a_run_other_than_the_lsa_s_asks_its_link_for_the_sender_s_lsa() 
     let wanted = LsaRequest {
         origin: h.id(1),
         held_seq: 1,
+        held_run: PEER_RUN,
         ttl: TTL,
     };
     assert_eq!(lsa_requests(&out), vec![(link(1), wanted)]);
@@ -917,6 +918,7 @@ fn a_message_of_a_sender_no_lsa_was_held_of_asks_with_seq_0() -> TestResult {
             LsaRequest {
                 origin: h.id(3),
                 held_seq: 0,
+                held_run: 0,
                 ttl: TTL,
             }
         )]
@@ -976,6 +978,7 @@ fn a_node_that_holds_a_newer_lsa_answers_on_the_link_the_request_came_on() -> Te
     let request = LsaRequest {
         origin: h.id(1),
         held_seq: 0,
+        held_run: 0,
         ttl: 5,
     };
     let out = ask(&mut h, 2, request);
@@ -1000,6 +1003,7 @@ fn a_node_without_a_newer_lsa_sends_the_request_on_toward_its_origin_once() -> T
     let request = LsaRequest {
         origin: h.id(1),
         held_seq: 1,
+        held_run: PEER_RUN,
         ttl: 5,
     };
     let out = ask(&mut h, 2, request);
@@ -1045,35 +1049,40 @@ fn the_origin_answers_with_its_own_lsa_and_drops_a_request_for_a_seq_it_has_not_
         .find(|body| body.origin == me)
         .map(|body| body.seq)
         .ok_or("no own LSA")?;
+    assert!(own >= 2, "own seq {own}");
     let out = ask(
         &mut h,
         1,
         LsaRequest {
             origin: me,
             held_seq: own - 1,
+            held_run: RUN + 1,
             ttl: 5,
         },
     );
     assert_eq!(lsas(&out), vec![(link(1), me, own)]);
-    let out = ask(
-        &mut h,
-        1,
-        LsaRequest {
-            origin: me,
-            held_seq: own,
-            ttl: 5,
-        },
-    );
-    assert!(frames(&out).is_empty());
-    assert_eq!(
-        diagnostics(&out),
-        vec![Diagnostic::LsaRequestDropped {
-            origin: me,
-            held_seq: own,
-            link: link(1),
-            reason: LsaRequestDrop::NotNewer,
-        }]
-    );
+    for (held_seq, held_run) in [(own, RUN + 1), (own - 1, RUN)] {
+        let out = ask(
+            &mut h,
+            1,
+            LsaRequest {
+                origin: me,
+                held_seq,
+                held_run,
+                ttl: 5,
+            },
+        );
+        assert!(frames(&out).is_empty(), "{held_seq} {held_run}");
+        assert_eq!(
+            diagnostics(&out),
+            vec![Diagnostic::LsaRequestDropped {
+                origin: me,
+                held_seq,
+                link: link(1),
+                reason: LsaRequestDrop::NotNewer,
+            }]
+        );
+    }
     Ok(())
 }
 
@@ -1092,6 +1101,7 @@ fn a_request_for_an_untrusted_or_unknown_node_or_with_no_ttl_left_is_dropped() -
             LsaRequest {
                 origin,
                 held_seq,
+                held_run: 0,
                 ttl,
             },
         );
@@ -1116,6 +1126,7 @@ fn a_malformed_lsa_request_is_counted_as_malformed_and_answered_by_nothing() -> 
     let bytes = Frame::LsaRequest(LsaRequest {
         origin: h.id(1),
         held_seq: 0,
+        held_run: 0,
         ttl: 5,
     })
     .encode();
@@ -1150,5 +1161,58 @@ fn a_request_still_waiting_when_its_link_ends_is_counted_unsent() -> TestResult 
         responses: 0,
         notifications: 0,
     }));
+    Ok(())
+}
+
+/// What the adversarial review of docs/adr/0030 found: a relay that holds a later
+/// LSA of the run the asking node already holds sends the request on instead of
+/// answering with it.
+#[test]
+fn a_node_that_holds_a_newer_lsa_of_the_run_held_sends_the_request_on() -> TestResult {
+    let mut h = with_two_links()?;
+    h.lsa(1, 1, &[0], PEER_RUN, 4_000_000_000);
+    let request = LsaRequest {
+        origin: h.id(1),
+        held_seq: 1,
+        held_run: PEER_RUN,
+        ttl: 5,
+    };
+    let out = ask(&mut h, 2, request);
+    assert!(lsas(&out).is_empty(), "answered with the run it holds");
+    assert_eq!(
+        lsa_requests(&out),
+        vec![(link(1), LsaRequest { ttl: 4, ..request })]
+    );
+    let other_run = LsaRequest {
+        origin: h.id(1),
+        held_seq: 1,
+        held_run: NEW_RUN,
+        ttl: 5,
+    };
+    assert_eq!(
+        lsas(&ask(&mut h, 2, other_run)),
+        vec![(link(2), h.id(1), 2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_node_whose_lsa_of_the_origin_has_no_lifetime_left_sends_the_request_on() -> TestResult {
+    let mut h = with_two_links()?;
+    h.lsa(1, 1, &[0], PEER_RUN, 150);
+    h.advance(60);
+    let request = LsaRequest {
+        origin: h.id(1),
+        held_seq: 0,
+        held_run: 0,
+        ttl: 5,
+    };
+    let out = ask(&mut h, 2, request);
+    assert!(lsas(&out).is_empty(), "answered with an LSA it cannot send");
+    assert_eq!(
+        lsa_requests(&out),
+        vec![(link(1), LsaRequest { ttl: 4, ..request })]
+    );
+    assert_eq!(h.node.counters().lsa_requests_forwarded, 1);
     Ok(())
 }

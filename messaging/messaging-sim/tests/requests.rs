@@ -775,6 +775,81 @@ fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_nod
     Ok(())
 }
 
+/// The case the adversarial review of docs/adr/0030 found. Line 0-1-2-3, R = 3:
+/// node 0 misses a refresh of R's first run, so node 1 holds a later LSA of that
+/// run than node 0. Then R restarts while 0-1 and 1-2 are silent, so only node 2
+/// holds the live LSA. Node 1 must not answer node 0's request with its LSA of the
+/// run node 0 holds already: it sends the request on, and node 2 answers.
+#[test]
+fn a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on() -> TestResult {
+    for seed in 0..10 {
+        let mut sim = Sim::new(seed, 5, Config::default())?;
+        let l01 = sim.connect(0, 1);
+        let l12 = sim.connect(1, 2);
+        sim.connect(2, 3);
+        sim.run_for(10_000)?;
+        let c = ChannelId::from_bytes([3; 16]);
+        sim.open_channel(0, 3, c)?;
+        sim.open_channel(3, 0, c)?;
+        sim.notify(3, 0, Some(c), &u32::MAX.to_be_bytes())?;
+        sim.run_for(1_000)?;
+        sim.silence(l01);
+        sim.connect(3, 4);
+        sim.run_for(1_500)?;
+        sim.unsilence(l01);
+        sim.run_for(200)?;
+        let peer = sim.id(3).ok_or("no R")?;
+        let held = |sim: &Sim, i: usize| -> Option<(u64, u64)> {
+            sim.node(i)?
+                .lsdb()
+                .find(|b| b.origin == peer)
+                .map(|b| (b.seq, b.run))
+        };
+        let (seq0, run0) = held(&sim, 0).ok_or("node 0 holds no LSA of R")?;
+        let (seq1, run1) = held(&sim, 1).ok_or("node 1 holds no LSA of R")?;
+        assert!(
+            seq1 > seq0 && run1 == run0,
+            "seed {seed}: no later LSA at node 1"
+        );
+
+        sim.silence(l01);
+        sim.silence(l12);
+        sim.restart(3)?;
+        sim.run_for(1_500)?;
+        sim.unsilence(l01);
+        sim.unsilence(l12);
+        assert_eq!(held(&sim, 1).map(|(_, run)| run), Some(run1), "seed {seed}");
+        sim.open_channel(3, 0, c)?;
+        let mut first = None;
+        for k in 0u32..250 {
+            match sim.notify(3, 0, Some(c), &k.to_be_bytes()) {
+                Ok(()) => {
+                    first.get_or_insert(sim.now());
+                }
+                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) => return Err(e),
+            }
+            sim.run_for(20)?;
+        }
+        sim.run_for(1_000)?;
+        let first = first.ok_or("nothing sent")?;
+        let restarted = sim
+            .events(0)
+            .iter()
+            .find(|(at, e)| *e == Event::Restarted(peer) && *at >= first)
+            .map(|(at, _)| *at)
+            .ok_or("the restart was never reported")?;
+        let window = restarted.millis_since(first);
+        assert!(window <= 150, "seed {seed}: window {window} ms");
+        assert!(sim.counters(0).messages_old_run <= 2, "seed {seed}");
+        assert_eq!(sim.counters(0).lsa_requests_sent, 1, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_answered, 0, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_forwarded, 1, "seed {seed}");
+        assert_eq!(sim.counters(2).lsa_requests_answered, 1, "seed {seed}");
+    }
+    Ok(())
+}
+
 /// Nodes 0 and 1 hold node 2's LSA when node 2 is cut off and restarts; node 3
 /// meets only the restarted node 2, then the two sides join over 3-0. Node 3 is
 /// handed node 2's LSA of the run before, with a higher seq (docs/adr/0006), and

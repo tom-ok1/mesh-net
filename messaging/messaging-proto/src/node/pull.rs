@@ -13,10 +13,11 @@ impl Node {
         if origin == self.node_id() {
             return;
         }
-        let held_seq = self.held_seq(origin);
+        let (held_seq, held_run) = self.held(origin);
         let request = LsaRequest {
             origin,
             held_seq,
+            held_run,
             ttl: self.config.default_ttl,
         };
         if self.place_lsa_request(link, request) {
@@ -29,11 +30,15 @@ impl Node {
     }
 
     /// A request for the LSA of its origin arrived on `link`: answered with the
-    /// LSA this node holds if it is newer than the one the asking node holds, else
-    /// sent on toward the origin (docs/adr/0030, P3).
+    /// LSA this node holds if it is newer than the one the asking node holds and of
+    /// another run, else sent on toward the origin (docs/adr/0030, P3). An LSA of
+    /// the run the asking node holds would teach it nothing it asked for.
     pub(super) fn on_lsa_request(&mut self, now: Time, link: LinkId, request: LsaRequest) {
         let LsaRequest {
-            origin, held_seq, ..
+            origin,
+            held_seq,
+            held_run,
+            ..
         } = request;
         let dropped = |reason| Diagnostic::LsaRequestDropped {
             origin,
@@ -48,7 +53,10 @@ impl Node {
         }
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let newer = self.lsdb.get(&origin).filter(|entry| {
-            entry.lsa.body().seq > held_seq && aged(entry, now, hop_decrement_ms).is_some()
+            let body = entry.lsa.body();
+            body.seq > held_seq
+                && (held_seq == 0 || body.run != held_run)
+                && aged(entry, now, hop_decrement_ms).is_some()
         });
         if let Some(entry) = newer.cloned() {
             let seq = entry.lsa.body().seq;
@@ -89,11 +97,13 @@ impl Node {
         }
     }
 
-    /// The seq of the LSA of `origin` this node holds, 0 if it holds none.
-    fn held_seq(&self, origin: NodeId) -> u64 {
-        self.lsdb
-            .get(&origin)
-            .map_or(0, |entry| entry.lsa.body().seq)
+    /// The seq and the run of the LSA of `origin` this node holds, both 0 if it
+    /// holds none.
+    fn held(&self, origin: NodeId) -> (u64, u64) {
+        self.lsdb.get(&origin).map_or((0, 0), |entry| {
+            let body = entry.lsa.body();
+            (body.seq, body.run)
+        })
     }
 
     /// Places `request` in the schedule of `link` and returns true, unless a request
