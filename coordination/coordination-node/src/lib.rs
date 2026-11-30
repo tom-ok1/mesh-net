@@ -955,6 +955,16 @@ impl fmt::Debug for Command {
     }
 }
 
+/// What the driver takes in one turn. Of the inputs ready at once it takes a closed
+/// handle first, then the engine's timer, then a command and a mesh event, the one
+/// it did not take last first (docs/adr/0031), so a seed gives one order.
+enum Input {
+    Dropped(Closed),
+    Timer,
+    Command(Option<Command>),
+    Mesh(Result<MessagingEvent, RuntimeError>),
+}
+
 struct Driver {
     engine: Engine,
     clock: Clock,
@@ -973,30 +983,50 @@ impl Driver {
         mut inbox: mpsc::Receiver<Command>,
         mut dropped: mpsc::UnboundedReceiver<Closed>,
     ) -> Result<(), RuntimeError> {
+        let mut commands_first = true;
         loop {
             let deadline = self.engine.poll_timeout();
-            tokio::select! {
-                command = inbox.recv() => match command {
-                    Some(command) => trace_span!("turn", input = "command").in_scope(|| {
+            let input = if commands_first {
+                tokio::select! {
+                    biased;
+                    Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    () = self.clock.sleep_until(deadline) => Input::Timer,
+                    command = inbox.recv() => Input::Command(command),
+                    event = self.messaging.next() => Input::Mesh(event),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    () = self.clock.sleep_until(deadline) => Input::Timer,
+                    event = self.messaging.next() => Input::Mesh(event),
+                    command = inbox.recv() => Input::Command(command),
+                }
+            };
+            match input {
+                Input::Command(Some(command)) => {
+                    commands_first = false;
+                    trace_span!("turn", input = "command").in_scope(|| {
                         self.close_dropped(&mut dropped);
                         self.flush();
                         self.command(command);
                         self.flush();
-                    }),
-                    None => return Ok(()),
-                },
-                Some(closed) = dropped.recv() => trace_span!("turn", input = "dropped").in_scope(|| {
+                    });
+                }
+                Input::Command(None) => return Ok(()),
+                Input::Dropped(closed) => trace_span!("turn", input = "dropped").in_scope(|| {
                     self.close(closed);
                     self.flush();
                 }),
-                event = self.messaging.next() => {
+                Input::Mesh(event) => {
+                    commands_first = true;
                     let event = event?;
                     trace_span!("turn", input = "mesh").in_scope(|| {
                         self.handle(event);
                         self.flush();
                     });
                 }
-                () = self.clock.sleep_until(deadline) => trace_span!("turn", input = "timer").in_scope(|| {
+                Input::Timer => trace_span!("turn", input = "timer").in_scope(|| {
                     self.engine.handle_timeout(self.clock.now());
                     self.flush();
                 }),

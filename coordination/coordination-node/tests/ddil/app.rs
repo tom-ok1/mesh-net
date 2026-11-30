@@ -35,6 +35,9 @@ pub(crate) trait Recorder {
     /// The instant at time `at` of the run, for a timer.
     fn instant(&self, at: Millis) -> Instant;
     fn record(&self, node: usize, what: What);
+    /// The most memory the node's process has held, in KiB, where the node is a
+    /// process of its own (docs/adr/0019, N6); `None` where it shares one.
+    fn peak_memory_kib(&self) -> Option<u64>;
 }
 
 /// How the application ended.
@@ -451,6 +454,9 @@ impl<R: Recorder> App<R> {
             undecodable: counters.undecodable,
             unsubscribed: counters.unsubscribed,
         }));
+        if let Some(peak_kib) = self.recorder.peak_memory_kib() {
+            self.record(What::Memory { peak_kib });
+        }
         let mut tasks: Vec<TaskRec> = tasks.iter().map(|t| self.task(t)).collect();
         tasks.sort_by(|a, b| a.task.cmp(&b.task));
         for task in tasks {

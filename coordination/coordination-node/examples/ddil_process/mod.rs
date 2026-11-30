@@ -31,6 +31,7 @@ mod netns;
 mod node;
 mod plan;
 mod trace;
+mod v2;
 
 use std::io::Write as _;
 use std::process::ExitCode;

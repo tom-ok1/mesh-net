@@ -15,14 +15,18 @@ use super::scenario::{Action, Profile, Scenario};
 use super::scenarios::{self, SCENARIOS};
 use super::transcript::{Command, Millis, hex};
 
-/// The profiles of the netns run (docs/adr/0023, The netns run), in the order it
-/// plays them; each is one of the shared [`profiles::PROFILES`].
-pub(crate) const PROFILES: [&str; 5] = [
+/// The profiles of the netns run (docs/adr/0023, The netns run, and docs/adr/0031),
+/// in the order it plays them; each is one of the shared [`profiles::PROFILES`] or
+/// one of [`profiles::NETNS_ONLY`], which give L7 and L8.
+pub(crate) const PROFILES: [&str; 8] = [
     "clear",
     "limited-64k",
+    "limited-9k6",
     "disrupted-250ms",
     "intermittent-5-30",
     "denied-120s",
+    "lossy-100ms",
+    "beacon-loss-50",
 ];
 
 /// The port every node listens on in its own namespace.
@@ -30,7 +34,8 @@ pub(crate) const NETNS_PORT: u16 = 7_300;
 
 /// Which scenarios of [`SCENARIOS`] the run plays on a profile: the nominal load on
 /// every one, the restart of a node on clear links, and the light load on a limited
-/// link.
+/// link, both of `limited-9k6`'s loads included: the nominal one above what the link
+/// carries and the light one below.
 fn plays(scenario: &str, profile: &Profile) -> bool {
     match scenario {
         "nominal" => true,
@@ -151,15 +156,6 @@ pub(crate) fn plan(
         Backend::Local if !profile.is_unshaped() => {
             return refuse(format!(
                 "`{}` shapes its links, and --local gives clear links only",
-                profile.name
-            ));
-        }
-        Backend::Netns
-            if profile.forward.beacon_loss_permille > 0
-                || profile.back.beacon_loss_permille > 0 =>
-        {
-            return refuse(format!(
-                "`{}` loses beacons only, which netem on a whole link cannot give",
                 profile.name
             ));
         }
@@ -309,7 +305,7 @@ pub(crate) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::super::profiles;
+    use super::super::profiles::{self, NETNS_ONLY};
     use super::super::scenario::{Contact, FAULT_AT, Fault, FaultKind, Shape, Stall};
     use super::*;
 
@@ -350,8 +346,12 @@ mod tests {
             .collect();
         assert_eq!(played.first(), Some(&("nominal".into(), "clear".into())));
         assert_eq!(played.get(1), Some(&("restart".into(), "clear".into())));
-        assert_eq!(played.len() + missing.len(), PROFILES.len() + 2);
+        assert_eq!(played.len() + missing.len(), PROFILES.len() + 3);
         assert!(played.contains(&("light".into(), "limited-64k".into())));
+        assert!(played.contains(&("nominal".into(), "limited-9k6".into())));
+        assert!(played.contains(&("light".into(), "limited-9k6".into())));
+        assert!(played.contains(&("nominal".into(), "lossy-100ms".into())));
+        assert!(played.contains(&("nominal".into(), "beacon-loss-50".into())));
         assert!(entries.iter().all(|e| e.scenario.seed == 3));
         let (only, missing) = matrix(3, &["restart".into()], &["clear".into(), "bogus".into()]);
         assert_eq!(only.len(), 1);
@@ -365,7 +365,10 @@ mod tests {
     #[test]
     fn every_profile_of_the_run_is_a_shared_one_and_lasts_past_its_faults() {
         for name in PROFILES {
-            assert!(profiles::PROFILES.contains(&name), "{name}");
+            assert!(
+                profiles::PROFILES.contains(&name) || NETNS_ONLY.contains(&name),
+                "{name}"
+            );
         }
         let duration = |profile: &Profile| {
             scenario("nominal", profile, 1).map(|entry| entry.scenario.duration)
@@ -440,7 +443,8 @@ mod tests {
         assert!(stalls.contains(&(22_000 + FAULT_AT, 3, 4, false)));
         let mut lossy = Profile::clear();
         lossy.back.beacon_loss_permille = 100;
-        assert!(plan(&scenario, &lossy, Backend::Netns).is_err());
+        assert!(plan(&scenario, &lossy, Backend::Netns).is_ok());
+        assert!(plan(&scenario, &lossy, Backend::Local).is_err());
         let mut extra = scenario.clone();
         extra.faults.push(Fault {
             at: 10_000,
