@@ -29,6 +29,14 @@ jobs:
             args: --profile limited-9k6 --scenario nominal
           - name: 9k6-light
             args: --profile limited-9k6 --scenario light
+          - name: 9k6-nominal-2
+            args: --profile limited-9k6 --scenario nominal
+          - name: intermittent-2
+            args: --profile intermittent-5-30
+          - name: 9k6-nominal-3
+            args: --profile limited-9k6 --scenario nominal
+          - name: intermittent-3
+            args: --profile intermittent-5-30
           - name: share-3
             args: --partition 3/4
           - name: share-4
