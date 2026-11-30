@@ -1,8 +1,9 @@
 //! What a QUIC link holds unacknowledged while its peer acknowledges nothing
 //! (docs/adr/0026, L17): its send window, or less while its congestion window is small
-//! (docs/adr/0039). The accepting endpoint runs on a runtime of its own that is driven only
-//! until the link is up; from then on it reads no datagram and acknowledges nothing,
-//! and its connection stays open.
+//! (docs/adr/0039). The accepting endpoint reads its datagrams on a runtime of its
+//! own that is shut down once the link is up; from then on it reads no datagram and
+//! acknowledges nothing, and its connection stays open. The sending end runs on its
+//! own runtime throughout, since `send` returns once quinn has sent the message.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -42,7 +43,8 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let silent = tokio::runtime::Builder::new_current_thread()
+    let silent = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
     let a = {
@@ -54,7 +56,7 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
         transport(2, None)?
     };
     let b_addr = b.local_addr()?;
-    let (dialed, accepted) = silent.block_on(async {
+    let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
             tokio::time::timeout(PATIENCE, a.connect(&b_addr)),
             tokio::time::timeout(PATIENCE, b.accept())
@@ -62,6 +64,7 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
     });
     let mut at_a = dialed??;
     let at_b = accepted??;
+    silent.shutdown_background();
     let taken = sending.block_on(async {
         let mut taken = 0;
         while taken < CEILING {
@@ -88,7 +91,7 @@ fn holds_about(send_window: Option<u64>, bound: u64) -> TestResult {
 }
 
 #[test]
-fn a_new_link_whose_peer_acknowledges_nothing_holds_its_initial_congestion_window_and_a_datagram()
+fn a_new_link_whose_peer_acknowledges_nothing_holds_its_initial_congestion_window_less_a_datagram()
 -> TestResult {
     const { assert!(INITIAL_UNACKNOWLEDGED < DEFAULT_SEND_WINDOW) };
     for send_window in [None, Some(64 * 1024)] {

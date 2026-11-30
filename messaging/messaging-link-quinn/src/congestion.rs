@@ -3,26 +3,138 @@
 //! is not throttled (docs/adr/0039).
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
+/// How long a link asks its peer to hold an acknowledgement back at most, so that it
+/// rides on the peer's next datagram rather than in one of its own. quinn asks for no
+/// more than the round trip.
+pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(200);
+
 /// The queueing delay a link accepts on any path: above the delay a peer may hold an
-/// acknowledgement back and the jitter of a busy host.
-const LEAST_TARGET: Duration = Duration::from_millis(100);
+/// acknowledgement back, with 100 ms for the jitter of a busy host.
+const LEAST_TARGET: Duration = MAX_ACK_DELAY.saturating_add(Duration::from_millis(100));
 
 /// The datagrams a link may have in flight when it starts.
 pub(crate) const INITIAL_DATAGRAMS: u64 = 4;
 
-/// Builds a [`QueueDelay`] for each connection.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct QueueDelayFactory;
+const LEAST_DATAGRAMS: u64 = 3;
+
+/// What a link's writer reads of its connection's congestion controller, and a
+/// wake-up each time it changes.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    state: Mutex<GateState>,
+    changed: tokio::sync::Notify,
+}
+
+/// The window; the bytes in flight, as quinn counted them when acknowledgements last
+/// came; the bytes the writer wrote since, each message with [`DATAGRAM_OVERHEAD`] for
+/// each datagram it takes; and the bytes of every datagram sent so far.
+#[derive(Debug, Default)]
+struct GateState {
+    window: u64,
+    in_flight: u64,
+    written: u64,
+    sent: u64,
+    held_back: bool,
+}
+
+impl Gate {
+    /// Takes `bytes` of stream data if quinn sends them at once, all of them: a
+    /// datagram of room is left in the window after them, which is what quinn asks
+    /// before it sends. With nothing in flight anything is taken. A message it does
+    /// not take counts as held back by the window, which the controller then grows as
+    /// if quinn had been sending all the time.
+    pub(crate) fn take(&self, bytes: u64, mtu: u64) -> bool {
+        let datagrams = bytes.div_ceil(mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1));
+        let cost = bytes.saturating_add(datagrams.saturating_mul(DATAGRAM_OVERHEAD));
+        let mut state = self.state();
+        let in_flight = state.in_flight.saturating_add(state.written);
+        let taken =
+            in_flight == 0 || in_flight.saturating_add(cost).saturating_add(mtu) < state.window;
+        if taken {
+            state.written = state.written.saturating_add(cost);
+        } else {
+            state.held_back = true;
+        }
+        taken
+    }
+
+    /// The bytes of every datagram the connection sent so far.
+    pub(crate) fn sent(&self) -> u64 {
+        self.state().sent
+    }
+
+    /// A wake-up for the next change, to be enabled before the state is read.
+    pub(crate) fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn held_back(&self) -> bool {
+        self.state().held_back
+    }
+
+    fn acked(&self, window: u64, in_flight: u64) {
+        {
+            let mut state = self.state();
+            state.window = window;
+            state.in_flight = in_flight;
+            state.written = 0;
+            state.held_back = false;
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn changed_to(&self, window: u64, in_flight: u64) {
+        {
+            let mut state = self.state();
+            state.window = window;
+            state.in_flight = in_flight;
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn sent_datagram(&self, bytes: u64) {
+        {
+            let mut state = self.state();
+            state.sent = state.sent.saturating_add(bytes);
+        }
+        self.changed.notify_waiters();
+    }
+}
+
+/// The bytes a datagram carries besides stream data, at most: QUIC's short header,
+/// the stream frame's header and the tag.
+const DATAGRAM_OVERHEAD: u64 = 64;
+
+/// Builds a [`QueueDelay`] for one connection, and every controller quinn builds again
+/// for it, sharing one [`Gate`] with the connection's writer.
+#[derive(Debug, Default)]
+pub(crate) struct QueueDelayFactory {
+    gate: Arc<Gate>,
+}
+
+impl QueueDelayFactory {
+    /// The gate the controllers of this factory keep.
+    pub(crate) fn gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.gate)
+    }
+}
 
 impl ControllerFactory for QueueDelayFactory {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(QueueDelay::new(u64::from(current_mtu)))
+        Box::new(QueueDelay::new(
+            u64::from(current_mtu),
+            Arc::clone(&self.gate),
+        ))
     }
 }
 
@@ -40,6 +152,8 @@ impl ControllerFactory for QueueDelayFactory {
 /// starts over from the least window, doubling.
 #[derive(Debug, Clone)]
 pub(crate) struct QueueDelay {
+    gate: Arc<Gate>,
+    in_flight: u64,
     mtu: u64,
     window: u64,
     least_round_trip: Option<Duration>,
@@ -50,8 +164,11 @@ pub(crate) struct QueueDelay {
 }
 
 impl QueueDelay {
-    fn new(mtu: u64) -> Self {
+    fn new(mtu: u64, gate: Arc<Gate>) -> Self {
+        gate.changed_to(INITIAL_DATAGRAMS * mtu, 0);
         Self {
+            gate,
+            in_flight: 0,
             mtu,
             window: INITIAL_DATAGRAMS * mtu,
             least_round_trip: None,
@@ -63,7 +180,11 @@ impl QueueDelay {
     }
 
     fn least_window(&self) -> u64 {
-        2 * self.mtu + self.mtu / 4
+        LEAST_DATAGRAMS * self.mtu + self.mtu / 4
+    }
+
+    fn tell(&self) {
+        self.gate.changed_to(self.window, self.in_flight);
     }
 
     fn on_sample(&mut self, now: Instant, sent: Instant, acked: u64) {
@@ -95,6 +216,10 @@ impl QueueDelay {
 }
 
 impl Controller for QueueDelay {
+    fn on_sent(&mut self, _now: Instant, bytes: u64, _last_packet_number: u64) {
+        self.gate.sent_datagram(bytes);
+    }
+
     fn on_ack(
         &mut self,
         _now: Instant,
@@ -104,7 +229,7 @@ impl Controller for QueueDelay {
         _rtt: &RttEstimator,
     ) {
         self.latest_sent = Some(self.latest_sent.map_or(sent, |latest| latest.max(sent)));
-        if !app_limited {
+        if !app_limited || self.gate.held_back() {
             self.acked = self.acked.saturating_add(bytes);
         }
     }
@@ -112,14 +237,16 @@ impl Controller for QueueDelay {
     fn on_end_acks(
         &mut self,
         now: Instant,
-        _in_flight: u64,
+        in_flight: u64,
         _app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
+        self.in_flight = in_flight;
         let acked = std::mem::take(&mut self.acked);
         if let Some(sent) = self.latest_sent.take() {
             self.on_sample(now, sent, acked);
         }
+        self.gate.acked(self.window, self.in_flight);
     }
 
     fn on_congestion_event(
@@ -127,18 +254,21 @@ impl Controller for QueueDelay {
         _now: Instant,
         _sent: Instant,
         is_persistent_congestion: bool,
-        _lost_bytes: u64,
+        lost_bytes: u64,
     ) {
+        self.in_flight = self.in_flight.saturating_sub(lost_bytes);
         if is_persistent_congestion {
             self.window = self.least_window();
             self.doubling = true;
             self.last_cut = None;
         }
+        self.tell();
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = u64::from(new_mtu);
         self.window = self.window.max(self.least_window());
+        self.tell();
     }
 
     fn window(&self) -> u64 {
