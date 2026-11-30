@@ -202,6 +202,32 @@ impl Mesh for MeshService {
         Ok(Response::new(Names::new(&request.known_types).task(view)))
     }
 
+    type WatchTaskStream = Answers<pb::Task>;
+
+    async fn watch_task(
+        &self,
+        request: Request<pb::WatchTaskRequest>,
+    ) -> Result<Response<Self::WatchTaskStream>, Status> {
+        let request = request.into_inner();
+        let id = task_id(&request.task_id)?;
+        let mut task = self
+            .node
+            .follow_task_raw(id)
+            .await
+            .map_err(|e| status(&e))?
+            .ok_or_else(|| Status::not_found(format!("this node holds no task {id}")))?;
+        let names = Names::new(&request.known_types);
+        let views = async_stream::stream! {
+            while let Some(view) = task.next().await {
+                yield Ok(names.task(view));
+            }
+            if !task.view().state.is_done() {
+                yield Err(stopped());
+            }
+        };
+        Ok(Response::new(Box::pin(views)))
+    }
+
     type ServeStream = Answers<pb::ServeEvent>;
 
     async fn serve(

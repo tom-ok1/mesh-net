@@ -361,6 +361,31 @@ impl CoordinationHandle {
         })
     }
 
+    /// Follows task `id`, which this node holds as its author or as the owner of its
+    /// assignee: [`RawTask::next`] gives it as it is now, then each change until
+    /// DONE. `None` if this node does not hold the task: it never did, or it has
+    /// forgotten it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub async fn follow_task_raw(&self, id: TaskId) -> Result<Option<RawTask>, Error> {
+        let events = self.ask(|reply| Command::Events { reply }).await?;
+        let Some(view) = self.ask(|reply| Command::Task { id, reply }).await? else {
+            return Ok(None);
+        };
+        Ok(Some(RawTask {
+            view,
+            handle: self.clone(),
+            changes: Watch {
+                events,
+                filter: Filter::Tasks,
+                skipped: 0,
+            },
+            reported: None,
+        }))
+    }
+
     /// Opens a client for tasks on entity `id` over kinds and bytes: the raw form of
     /// [`CoordinationHandle::task_client`]. It subscribes to the entity, so the
     /// record a creation needs arrives without a separate call.
