@@ -179,7 +179,8 @@ only orders them. An item moves into an ADR when work on it starts.
   to 35 s.
 - ADR 0040 (proposed, implemented): a node answers a peer it hears for the first
   time since it forgot it with an early announcement, whatever early announcements
-  it made before. A node notices its interface back up to 2 s after its neighbours,
+  it made before, though no sooner than one startup interval after its last
+  announcement, so newcomers arriving together share one. A node notices its interface back up to 2 s after its neighbours,
   deaf meanwhile, and a neighbour that had spent its one early announcement per
   interval on another newcomer left it unlinked for a whole 5 s contact of
   `intermittent-5-30` (L2 and V1 unmet on the netns run).
