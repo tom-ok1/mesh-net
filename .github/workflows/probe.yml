@@ -1,0 +1,62 @@
+# TEMPORARY, never merged: plays only the limited-9k6 cells of the netns run on a push
+# to the probe branch, so a fix is checked in minutes before the whole of CI runs.
+name: probe
+
+on:
+  push:
+    branches: [claude/upbeat-hypatia-7adch5]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: "true"
+
+jobs:
+  netns-9k6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [nominal, light]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: probe
+          save-if: ${{ matrix.scenario == 'nominal' }}
+      - name: iproute2, netem and nftables
+        run: |
+          command -v nft || { sudo apt-get update && sudo apt-get install -y nftables; }
+          if ! sudo modprobe sch_netem; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          sudo modprobe nf_tables || true
+      - name: build
+        run: cargo build -p coordination-node --example ddil_node --example ddil_netns
+      - name: limited-9k6 ${{ matrix.scenario }}
+        run: |
+          sudo -E target/debug/examples/ddil_netns --node target/debug/examples/ddil_node \
+            --report target/verify/ddil-netns --profile limited-9k6 --scenario ${{ matrix.scenario }}
+      - name: Node logs and link layer
+        if: always()
+        run: |
+          for log in $(sudo find target/verify/ddil-netns -name '*.n[0-9]*-r[0-9]*.log' | sort); do
+            echo "== $log"
+            sudo grep -oE 'link up|link down reason="[a-z-]+"|dial failed reason="[a-z-]+"|node (un)?reachable' "$log" | sort | uniq -c || true
+            sudo grep -E ' (WARN|ERROR) |link up|link down|dial failed|reachable' "$log" | head -n 60 | cut -c1-400 || true
+          done
+          for digest in $(sudo find target/verify/ddil-netns -name '*.link-layer.txt' | sort); do
+            echo "== $digest"
+            sudo head -n 120 "$digest" | cut -c1-300 || true
+          done
