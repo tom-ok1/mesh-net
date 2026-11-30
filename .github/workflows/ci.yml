@@ -97,6 +97,16 @@ jobs:
           lsmod | grep -E '^sch_netem|^veth|^nf_tables' || true
       - name: cargo xtask ddil-netns
         run: cargo xtask ddil-netns
+      # The artifact holds every node's log; this puts what a failure is usually about,
+      # links, dials, reachability and warnings, in the job's own log.
+      - name: Links and warnings of each node, when the run failed
+        if: failure()
+        run: |
+          for log in $(sudo find target/verify/ddil-netns -name '*.n[0-9]*-r[0-9]*.log' | sort); do
+            echo "== $log"
+            sudo grep -oE 'link up|link down reason="[a-z-]+"|dial failed reason="[a-z-]+"|node (un)?reachable' "$log" | sort | uniq -c || true
+            sudo grep -E ' (WARN|ERROR) |link up|link down|dial failed' "$log" | head -n 25 | cut -c1-300 || true
+          done
       - name: Give the report back to the runner's user
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target/verify || true

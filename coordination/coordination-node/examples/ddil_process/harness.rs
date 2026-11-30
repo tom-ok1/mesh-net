@@ -273,6 +273,9 @@ fn side_by_side(entry: &Entry, judged: &Report, report: &Path) -> Outcome {
         ));
     }
     let differences = v2::differences(judged, &in_process);
+    for row in v2::unjudged(judged, &in_process) {
+        say(&format!("V2 not compared: {name}: {row}"));
+    }
     for difference in &differences {
         say(difference);
     }

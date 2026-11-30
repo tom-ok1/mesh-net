@@ -2,7 +2,9 @@
 //! in-process run give the same verdict on the same scenario, profile and seed. The
 //! measures may differ; a verdict that differs is an error in the in-process model
 //! of a link, or a bound too tight for one of the two runs. The rows only the netns
-//! run exercises ([`NETNS_ROWS`]) are not compared.
+//! run exercises ([`NETNS_ROWS`]) are not compared, and neither is a row one of the
+//! two runs had no instance of: not exercised is no verdict ([`unjudged`] names
+//! them).
 
 use super::checkers::{NETNS_ROWS, Verdict};
 use super::expectations::word;
@@ -11,7 +13,7 @@ use super::report::Report;
 /// Every row whose verdict differs between `netns`, a run of processes, and
 /// `in_process`, the in-process run of the same scenario, profile and seed, each
 /// naming the run, the row and both verdicts; empty when they agree. A row one of
-/// the two did not judge differs too.
+/// the two did not list differs too; a row one of the two did not exercise does not.
 pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
     let mut differences = Vec::new();
     if (&netns.scenario, &netns.profile, netns.seed)
@@ -45,6 +47,7 @@ pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
     for row in rows.into_iter().filter(|r| !NETNS_ROWS.contains(r)) {
         let (a, b) = (verdict(netns, row), verdict(in_process, row));
         let same = match (&a, &b) {
+            (Some(Verdict::NotExercised), Some(_)) | (Some(_), Some(Verdict::NotExercised)) => true,
             (Some(x), Some(y)) => word(x) == word(y),
             _ => false,
         };
@@ -58,6 +61,36 @@ pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
         }
     }
     differences
+}
+
+/// Every row that one of the two runs judged and the other did not exercise: no
+/// difference, but what V2 could not compare.
+pub(crate) fn unjudged(netns: &Report, in_process: &Report) -> Vec<String> {
+    let verdict = |report: &Report, row: &str| -> Option<Verdict> {
+        report
+            .rows
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, v)| v.clone())
+    };
+    netns
+        .rows
+        .iter()
+        .map(|(row, _)| *row)
+        .filter(|row| !NETNS_ROWS.contains(row))
+        .filter_map(
+            |row| match (verdict(netns, row), verdict(in_process, row)) {
+                (Some(Verdict::NotExercised), Some(Verdict::NotExercised)) => None,
+                (Some(Verdict::NotExercised), Some(_)) => {
+                    Some(format!("{row} not exercised in the run of processes"))
+                }
+                (Some(_), Some(Verdict::NotExercised)) => {
+                    Some(format!("{row} not exercised in the in-process run"))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]
@@ -107,10 +140,12 @@ mod tests {
             ("E4", Verdict::Met),
         ]);
         let found = differences(&netns, &in_process);
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("N2 is unmet (6000 ms) in the run of processes and met"));
-        assert!(found[1].contains("E4 is not-exercised in the run of processes and met"));
         assert!(found[0].contains("scenario nominal on profile clear with seed 1"));
+        let reversed = differences(&in_process, &netns);
+        assert_eq!(reversed.len(), 1, "{reversed:?}");
+        assert!(reversed[0].contains("N2 is met in the run of processes and unmet (6000 ms)"));
     }
 
     #[test]
@@ -138,5 +173,40 @@ mod tests {
         let mut other = report(vec![("N1", Verdict::Met)]);
         other.seed = 2;
         assert!(differences(&netns, &other)[0].contains("is compared with"));
+    }
+
+    #[test]
+    fn a_row_one_run_did_not_exercise_is_no_difference_and_is_named() {
+        let netns = report(vec![
+            ("N1", Verdict::Met),
+            ("N2", Verdict::NotExercised),
+            ("E4", Verdict::Met),
+            ("E6", Verdict::NotExercised),
+        ]);
+        let in_process = report(vec![
+            ("N1", Verdict::Met),
+            ("N2", Verdict::Met),
+            ("E4", Verdict::NotExercised),
+            ("E6", Verdict::NotExercised),
+        ]);
+        assert_eq!(differences(&netns, &in_process), Vec::<String>::new());
+        assert_eq!(
+            unjudged(&netns, &in_process),
+            [
+                "N2 not exercised in the run of processes",
+                "E4 not exercised in the in-process run"
+            ]
+        );
+        let broken = report(vec![
+            ("N1", unmet("nothing reachable")),
+            ("N2", Verdict::NotExercised),
+            ("E4", Verdict::Met),
+            ("E6", Verdict::NotExercised),
+        ]);
+        assert_eq!(
+            differences(&broken, &in_process).len(),
+            1,
+            "N1 still differs"
+        );
     }
 }

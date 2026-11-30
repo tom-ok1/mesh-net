@@ -117,6 +117,12 @@ row by row, L7, L8 and N6 aside. A verdict that differs either way fails the run
 profile the in-process player cannot give is not compared, and the summary says so.
 The comparison is a pure function with its own tests. `--local` compares too.
 
+A row that one of the two runs did not exercise is no verdict and is not compared;
+the harness names it ("V2 not compared"). The first run in CI counted N2, not
+exercised in the netns run on `intermittent-5-30` and met in-process, as a
+difference: it was an absence of an instance in a run of one seed, not a contrary
+verdict. A run where nothing links still differs, on N1 and the rows it judges.
+
 ### CI (amends ADR 0023)
 
 A job `ddil` runs `cargo xtask ddil`, the whole in-process matrix over three seeds

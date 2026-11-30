@@ -701,7 +701,7 @@ pub(crate) fn l4(transcript: &Transcript) -> Verdict {
         Ok(None)
     } else {
         Err(format!(
-            "under the {} load on {} no node dropped a publish: no writer queue filled",
+            "under the {} load on {} no node dropped a publish: no link held more publishes than its limit",
             condition.load, condition.profile
         ))
     });
