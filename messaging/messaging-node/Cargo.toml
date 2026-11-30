@@ -18,7 +18,7 @@ messaging-wire.workspace = true
 
 [dev-dependencies]
 messaging-link-memory.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "net", "test-util"] }
 
 [lints]
 workspace = true
