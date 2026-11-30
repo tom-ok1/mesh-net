@@ -38,10 +38,12 @@ LSA at once, on the link the message arrived on.
 The frame version becomes 4. A version 3 frame is rejected, Hellos and
 announcements included, so old and new nodes do not link (as in ADR 0021).
 
-    LsaRequest (kind 6) = origin:NodeId(32) held_seq:u64 ttl:u8
+    LsaRequest (kind 6) = origin:NodeId(32) held_seq:u64 held_run:u64 ttl:u8
 
 - `held_seq` is the seq of the LSA of `origin` the asking node holds, 0 if none.
   LSA seqs start at 1.
+- `held_run` is the run of that LSA, 0 if none. It means nothing when `held_seq`
+  is 0.
 - The frame is fixed length; a short one is `Truncated`, a longer one
   `TrailingBytes`. It is not signed: what a node does with it is send an LSA it
   holds, which is signed, or send the request on.
@@ -52,7 +54,7 @@ announcements included, so old and new nodes do not link (as in ADR 0021).
   than the one kept for the sender, or from a sender no LSA was ever stored of,
   makes this node ask for the sender's LSA on the link the frame arrived on,
   whatever the class of the frame. A frame this node sent itself asks for nothing.
-  The request carries `held_seq` and `ttl` = `default_ttl`. The frame is then
+  The request carries `held_seq`, `held_run` and `ttl` = `default_ttl`. The frame is then
   handled as before: P1 changes nothing of M11 to M14.
 - P2. A node places at most one request per origin on a link per
   `hello_interval_ms`, and none while one for that origin still waits for the link.
@@ -60,20 +62,30 @@ announcements included, so old and new nodes do not link (as in ADR 0021).
 - P3. On a request that arrives on link L for the LSA of `origin`:
   - `origin` outside the trust list and not this node: dropped (`Untrusted`).
   - this node holds an LSA of `origin` (its own included) with a seq above
-    `held_seq` and lifetime left: that LSA is placed on L, as an LSA of the LSDB is
+    `held_seq`, of another run than `held_run` (any run if `held_seq` is 0), and
+    with lifetime left: that LSA is placed on L, as an LSA of the LSDB is
     on a new adjacency. The asking node stores it by the ordinary rules of
     `on_lsa`, learns the run, emits `Restarted`, and floods it on.
-  - `origin` is this node, and its seq is not above `held_seq`: dropped
-    (`NotNewer`). The asking node holds a copy from an earlier run with a higher
-    seq; that copy reaches this node by flooding and ADR 0006 makes it jump.
+  - `origin` is this node, and its LSA is not one to answer with: dropped
+    (`NotNewer`). Either the asking node holds an LSA of this run already (the
+    request came from a message delayed past a restart), or it holds a copy from
+    an earlier run with a higher seq; that copy reaches this node by flooding and
+    ADR 0006 makes it jump.
   - otherwise the request is placed, with `ttl - 1`, on the link of this node's
     route toward `origin`, under P2 for that link (`Pending` if P2 refuses it).
     No route: dropped (`NoRoute`); `ttl` of at most 1: dropped (`NoTtl`).
   A relay that sent the request on stores the answer when it comes, since it is
   newer than what it held, and floods it to every other link, the asking one
   included. Nothing is kept of who asked.
+
+  A relay that holds a later LSA of the run the asking node holds sends the request
+  on and does not also place that LSA on L. The asking node would store it and
+  still drop the new run's messages; the answer from further on is newer than it
+  (the restarted node jumped above every copy it learned of, ADR 0006) and reaches
+  the asking node through the relay's flood, so the extra LSA would change nothing
+  the asking node is waiting for. Ordinary flooding is what keeps it current.
 - P4. The request is a control frame (ADR 0026, S1): it waits in one place per
-  origin, after the Hello and before the LSAs of its link. It is 43 bytes, and a
+  origin, after the Hello and before the LSAs of its link. It is 51 bytes, and a
   restarted node's LSA cannot cross before it anyway. A request still waiting
   when its link ends is one of the frames S14 counts.
 - P5. What arrived before the answer is handled as M12 says and is not taken up
@@ -141,9 +153,18 @@ Measured on the line of the Context, seeds 0 to 19, after the change:
 |------|------|------|------|
 | The neighbour holds the LSA | `a_restarted_node_is_heard_on_its_channels_right_after_its_first_message_pulls_its_lsa` | 8 to 31 ms (before: 28 987 to 29 027 ms) | 1 (before: 1 450 or 1 451) |
 | The neighbour missed it too, the next node holds it (line 0-1-2-3) | `a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_node` | 25 to 67 ms | 1 or 2 |
+| The neighbour holds a later LSA of the old run than node 0 (seeds 0 to 9) | `a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on` | 41 to 54 ms (first draft: about 1 041 to 1 054 ms) | 2 (first draft: 52) |
 | 50 notifications every 20 ms | `a_burst_of_messages_of_a_run_not_held_makes_one_request` | 8 to 31 ms | the first 50; one request |
 
 Each makes exactly one request at node 0. The simulated links take 1 to 10 ms.
+
+An adversarial review of the first draft found the fourth row. That draft had no
+`held_run` and answered with any LSA of a higher seq. On a line 0-1-2-3 where
+node 0 had missed one refresh of node 3's first run and node 3 then restarted
+behind node 1, node 1 answered with its later LSA of the old run. Node 0 learned no
+run, P2 held back its next request for a Hello interval, and only that second
+request was sent on to node 2: about one second and 52 notifications lost, with
+two requests. `held_run` makes node 1 send the first request on.
 
 `after_a_partition_merges_every_node_follows_the_live_run` passes unchanged: node 3
 still reports the restart twice. The first report comes from an LSA of the earlier
@@ -181,10 +202,12 @@ jumps (ADR 0006). The double report of ADR 0021's Consequences stays.
   (`a_burst_makes_one_request_per_origin_and_link_per_hello_interval`), P3
   (`a_node_that_holds_a_newer_lsa_answers_on_the_link_the_request_came_on`,
   `a_node_without_a_newer_lsa_sends_the_request_on_toward_its_origin_once`,
+  `a_node_that_holds_a_newer_lsa_of_the_run_held_sends_the_request_on`,
+  `a_node_whose_lsa_of_the_origin_has_no_lifetime_left_sends_the_request_on`,
   `the_origin_answers_with_its_own_lsa_and_drops_a_request_for_a_seq_it_has_not_passed`,
   `a_request_for_an_untrusted_or_unknown_node_or_with_no_ttl_left_is_dropped`,
   `a_malformed_lsa_request_is_counted_as_malformed_and_answered_by_nothing`), P4
   (`a_request_waits_before_the_lsas_of_its_link`,
   `a_request_still_waiting_when_its_link_ends_is_counted_unsent`).
-- messaging-sim: the three tests of Built, and `check_diagnostics`, which every
+- messaging-sim: the four tests of Built, and `check_diagnostics`, which every
   simulated run ends with, for the pairing of counts and diagnostics.
