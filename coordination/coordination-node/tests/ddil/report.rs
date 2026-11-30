@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::checkers::{MEASURES, ROWS, SHAPED_ROWS, Verdict};
+use super::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
 use super::scenario::{Profile, Scenario};
 use super::transcript::{Millis, Transcript};
 
@@ -31,6 +31,7 @@ impl Report {
             rows: ROWS
                 .iter()
                 .chain(SHAPED_ROWS.iter())
+                .chain(BOUND_ROWS.iter())
                 .map(|&(row, check)| (row, check(transcript)))
                 .collect(),
             measures: MEASURES
@@ -60,7 +61,8 @@ impl Report {
             let _ = writeln!(table, "| {row} | {cell} |");
         }
         for (row, measure) in &self.measures {
-            let cell = measure.map_or("no instance".to_owned(), |ms| format!("{ms} ms"));
+            let unit = if *row == "N6" { "KiB" } else { "ms" };
+            let cell = measure.map_or("no instance".to_owned(), |v| format!("{v} {unit}"));
             let _ = writeln!(table, "| {row} | {cell} |");
         }
         table

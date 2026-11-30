@@ -73,7 +73,7 @@ proptest! {
 fn announce_matches_the_adr_layout() {
     let a = announce(vec![vec![0x11, 0x22], vec![]]).unwrap();
     let golden = [
-        &[3u8, 4][..],
+        &[4u8, 4][..],
         &[0xaa; 32],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[2],
@@ -93,6 +93,16 @@ fn a_version_2_announce_is_rejected() {
     assert_eq!(
         Announce::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::UnsupportedVersion(2)
+    );
+}
+
+#[test]
+fn a_version_3_announce_is_rejected() {
+    let mut bytes = announce(vec![vec![0x11]]).unwrap().encode();
+    bytes[0] = 3;
+    assert_eq!(
+        Announce::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(3)
     );
 }
 

@@ -230,6 +230,41 @@ fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
     }));
 }
 
+/// A slow link can hold a Hello behind other frames for longer than the dead
+/// interval; every frame its peer sends shows the peer is there.
+#[test]
+fn a_link_that_hears_only_other_frames_than_hello_is_not_dead_until_they_stop() {
+    let mut h = Harness::new(2).unwrap();
+    h.adjacent(1, 1).unwrap();
+    h.drain();
+    let Config {
+        hello_interval_ms,
+        dead_interval_ms,
+        ..
+    } = Config::default();
+    let link = LinkId::from_raw(1);
+    let mut seq = 50;
+    let mut at = 0;
+    while at < 3 * dead_interval_ms {
+        at += hello_interval_ms;
+        h.now = Time::from_millis(at);
+        h.node.handle_timeout(h.now);
+        let outputs = h.drain();
+        assert!(
+            !outputs.contains(&Output::Close { link }),
+            "closed at {at} ms while its peer sent an LSA every {hello_interval_ms} ms"
+        );
+        h.deliver_lsa(1, 1, seq, &[0], 50_000).unwrap();
+        seq += 1;
+    }
+    assert!(h.node.is_adjacent(link));
+
+    h.now = Time::from_millis(at + dead_interval_ms);
+    h.node.handle_timeout(h.now);
+    assert!(h.drain().contains(&Output::Close { link }));
+    assert!(h.node.adjacent_peers().is_empty());
+}
+
 #[test]
 fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() -> TestResult {
     let mut h = Harness::new(4)?;

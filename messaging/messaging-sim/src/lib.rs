@@ -2243,6 +2243,10 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::CopyEnded { .. } => tally.request_copies_ended += 1,
         Diagnostic::LinkFull { .. } => tally.links_ended_full_queue += 1,
         Diagnostic::UnsentAtLinkEnd { frames, .. } => tally.frames_unsent_at_link_end += *frames,
+        Diagnostic::LsaRequested { .. } => tally.lsa_requests_sent += 1,
+        Diagnostic::LsaRequestAnswered { .. } => tally.lsa_requests_answered += 1,
+        Diagnostic::LsaRequestForwarded { .. } => tally.lsa_requests_forwarded += 1,
+        Diagnostic::LsaRequestDropped { .. } => tally.lsa_requests_dropped += 1,
     }
 }
 

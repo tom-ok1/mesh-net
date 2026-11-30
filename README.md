@@ -40,8 +40,12 @@ the client.
     target/release/meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
         --trust <id of b> [--dial <address of b>] [--no-discover]
 
-`meshd run` refuses a socket path that exists, removes the socket when it is
-interrupted or terminated, and prints nothing but the error it exits with.
+`meshd run` refuses a socket path that exists and removes the socket when it is
+interrupted or terminated. It logs on stderr: its node id, listen address and
+socket once it serves, and why it stops, at `info`; each client stream opened and
+closed at `debug`. `--log-filter` (else `RUST_LOG`, else `info`) chooses what, in
+`RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and `--log-format json`
+writes one JSON object a line.
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
@@ -73,6 +77,7 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
     cargo xtask lint     # static gate, runs when an agent stops
     cargo xtask check    # fast gate (lint + tests but the 100-node simulations), run it before you push
     cargo xtask ci       # full gate, what CI runs on every pull request and push to main
+                         # (there as ci-gate and four shares of `simulations`)
 
 See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer),
 docs/architecture.md (crate boundaries) and docs/adr/.

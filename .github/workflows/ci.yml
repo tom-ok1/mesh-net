@@ -30,36 +30,153 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - name: ast-grep
         run: npm install -g @ast-grep/cli
-      - name: cargo xtask ci
-        run: cargo xtask ci
+      - name: cargo xtask ci-gate
+        run: cargo xtask ci-gate
 
-  ddil-netns:
-    if: github.event_name == 'pull_request'
+  # The 100-node simulations of `cargo xtask ci`, in four shares that together are
+  # every one of them (docs/adr/0032). In the gate they passed its 30 minutes.
+  simulations:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # The shares build the same thing, so they share one cache and one of them saves it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ matrix.share == 1 }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: cargo xtask simulations --partition ${{ matrix.share }}/4
+        run: cargo xtask simulations --partition ${{ matrix.share }}/4
+
+  # The cells of `cargo xtask ddil`, in four shares that together are every cell
+  # (docs/adr/0035). Each uploads the files of its cells; the job `ddil` folds them.
+  ddil-cells:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # The shares and the job `ddil` build the same thing, so they share one cache and
+      # one of them saves it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ddil
+          save-if: ${{ matrix.share == 1 }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: cargo xtask ddil --partition ${{ matrix.share }}/4
+        run: cargo xtask ddil --partition ${{ matrix.share }}/4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ddil-share-${{ matrix.share }}
+          path: target/verify/ddil
+          if-no-files-found: warn
+          retention-days: 1
+
+  # The table of every cell the shares played. It runs when a share failed too, so the
+  # table of what did play is uploaded, and it fails then: a cell whose files did not
+  # arrive is a difference of the table, and a failed share fails this job.
+  ddil:
+    needs: ddil-cells
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: iproute2 and netem
+        with:
+          shared-key: ddil
+          save-if: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ddil-share-*
+          path: target/verify/ddil
+          merge-multiple: true
+      - name: cargo xtask ddil --table
+        run: cargo xtask ddil --table
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ddil
+          path: target/verify/ddil
+          if-no-files-found: warn
+      - name: Every share passed
+        if: ${{ !cancelled() && needs.ddil-cells.result != 'success' }}
+        run: |
+          echo "a share of the cells did not pass: ddil-cells ${{ needs.ddil-cells.result }}"
+          exit 1
+
+  # The netns run in four shares that together are every cell (docs/adr/0036). Each
+  # share judges its cells alone, so its exit code is the whole verdict on them.
+  ddil-netns:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # It builds the examples from the dependencies `ddil-cells` builds, so it
+      # restores the cache share 1 of `ddil-cells` saves, and saves none.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ddil
+          save-if: false
+      - name: iproute2, netem and nftables
         run: |
           command -v ip && command -v tc || { sudo apt-get update && sudo apt-get install -y iproute2; }
+          command -v nft || { sudo apt-get update && sudo apt-get install -y nftables; }
           if ! sudo modprobe sch_netem; then
             sudo apt-get update
             sudo apt-get install -y "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           fi
+          sudo modprobe nf_tables || true
           uname -r
-          lsmod | grep -E '^sch_netem|^veth' || true
-      - name: cargo xtask ddil-netns
-        run: cargo xtask ddil-netns
+          nft --version
+          lsmod | grep -E '^sch_netem|^veth|^nf_tables' || true
+      - name: cargo xtask ddil-netns --partition ${{ matrix.share }}/4
+        run: cargo xtask ddil-netns --partition ${{ matrix.share }}/4
+      # The artifact holds every node's log; this puts what a failure is usually about,
+      # links, dials, reachability and warnings, in the job's own log.
+      - name: Links and warnings of each node, when the run failed
+        if: failure()
+        run: |
+          for log in $(sudo find target/verify/ddil-netns -name '*.n[0-9]*-r[0-9]*.log' | sort); do
+            echo "== $log"
+            sudo grep -oE 'link up|link down reason="[a-z-]+"|dial failed reason="[a-z-]+"|node (un)?reachable' "$log" | sort | uniq -c || true
+            sudo grep -E ' (WARN|ERROR) |link up|link down|dial failed' "$log" | head -n 25 | cut -c1-300 || true
+          done
       - name: Give the report back to the runner's user
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target/verify || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ddil-netns
+          name: ddil-netns-share-${{ matrix.share }}
           path: target/verify/ddil-netns
           if-no-files-found: warn

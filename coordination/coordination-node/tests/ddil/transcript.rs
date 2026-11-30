@@ -98,6 +98,11 @@ pub(crate) enum What {
     SampledTask(TaskRec),
     /// A sample's entity, one line each.
     SampledEntity(Held),
+    /// The most memory the node's process has held so far, in KiB (`VmHWM`), with
+    /// a sample; only a node that is a process of its own records it.
+    Memory {
+        peak_kib: u64,
+    },
     /// Something the player noticed that is not the application's: the rest of the
     /// line, free text.
     Note(String),
@@ -128,12 +133,18 @@ pub(crate) enum Mark {
     /// The condition the run was played under, recorded once at its start: the
     /// profile's name, the rate of its links in bit/s if it limits them, the load's
     /// name, and whether that load is above what such a link carries
-    /// (docs/adr/0023, Conditions and load).
+    /// (docs/adr/0023, Conditions and load); the one-way delay of its links, how
+    /// often the load publishes an entity, and the packets and the beacons the links
+    /// lose, per thousand: what the bounds of docs/adr/0031 are figured from.
     Condition {
         profile: String,
         rate_bps: Option<u64>,
         load: String,
         over: bool,
+        delay: Millis,
+        every: Option<Millis>,
+        loss_permille: u16,
+        beacon_loss_permille: u16,
     },
 }
 
@@ -666,11 +677,17 @@ impl fmt::Display for Record {
                 rate_bps,
                 load,
                 over,
+                delay,
+                every,
+                loss_permille,
+                beacon_loss_permille,
             }) => write!(
                 f,
-                "mark-condition profile={profile} rate={} load={load} over={}",
+                "mark-condition profile={profile} rate={} load={load} over={} delay={delay} \
+                 every={} loss={loss_permille} beacon_loss={beacon_loss_permille}",
                 rate_bps.map_or("-".to_owned(), |r| r.to_string()),
-                flag(*over)
+                flag(*over),
+                every.map_or("-".to_owned(), |e| e.to_string()),
             ),
             What::EntityChanged(held) => write!(f, "entity-changed {held}"),
             What::EntityExpired { id, owner } => {
@@ -682,6 +699,7 @@ impl fmt::Display for Record {
             What::Counters(counters) => write!(f, "counters {counters}"),
             What::SampledTask(task) => write!(f, "task {task}"),
             What::SampledEntity(held) => write!(f, "entity {held}"),
+            What::Memory { peak_kib } => write!(f, "memory peak_kib={peak_kib}"),
             What::Note(text) => write!(f, "note {text}"),
         }
     }
@@ -737,6 +755,13 @@ impl FromStr for Record {
                 },
                 load: fields.string("load")?,
                 over: fields.flag("over")?,
+                delay: fields.maybe_number("delay")?.unwrap_or(0),
+                every: match fields.maybe("every") {
+                    None | Some("-") => None,
+                    Some(_) => Some(fields.number("every")?),
+                },
+                loss_permille: fields.maybe_number("loss")?.unwrap_or(0),
+                beacon_loss_permille: fields.maybe_number("beacon_loss")?.unwrap_or(0),
             }),
             "entity-changed" => What::EntityChanged(Held::parse(&fields)?),
             "entity-expired" => What::EntityExpired {
@@ -752,6 +777,9 @@ impl FromStr for Record {
             "counters" => What::Counters(Counters::parse(&fields)?),
             "task" => What::SampledTask(TaskRec::parse(&fields)?),
             "entity" => What::SampledEntity(Held::parse(&fields)?),
+            "memory" => What::Memory {
+                peak_kib: fields.number("peak_kib")?,
+            },
             other => return Err(bad(format!("`{other}` is not a record"))),
         };
         Ok(Self { at, node, what })
@@ -880,8 +908,8 @@ mod tests {
 
     const LINES: &str = "\
 0 n0 mark-start run=0 id=ab01
-0 n0 mark-condition profile=limited-9k6 rate=9600 load=nominal over=1
-0 n0 mark-condition profile=clear rate=- load=light over=0
+0 n0 mark-condition profile=limited-9k6 rate=9600 load=nominal over=1 delay=0 every=1000 loss=0 beacon_loss=0
+0 n0 mark-condition profile=lossy-100ms rate=- load=light over=0 delay=100 every=- loss=100 beacon_loss=500
 0 n1 mark-out peer=n3
 3 n1 mark-stall peer=n2 length=2000
 5 n1 mark-in peer=n3
@@ -901,6 +929,7 @@ mod tests {
 11 n0 counters entities_dropped=1 creates_dropped=2 cancels_dropped=3 statuses_dropped=4 answers_dropped=5 undecodable=6 unsubscribed=7
 11 n0 task task=00 author=n0 owner=n4 assignee=ddil/e4 state=cancelled lost=0 cancel=1 detail=0a
 11 n0 entity id=ddil/e0 owner=n0 version=17 live=0
+11 n0 memory peak_kib=20480
 12 n3 note the runner stopped: an error with spaces
 ";
 
@@ -916,6 +945,26 @@ mod tests {
         assert_eq!(written, LINES.lines().collect::<Vec<_>>());
         let again = read(&written.join("\n"))?;
         assert_eq!(again, transcript);
+        Ok(())
+    }
+
+    #[test]
+    fn a_condition_written_before_its_figures_reads_as_clear_links() -> Result<(), ParseError> {
+        let record: Record =
+            "0 n0 mark-condition profile=clear rate=- load=light over=0".parse()?;
+        assert_eq!(
+            record.what,
+            What::Mark(Mark::Condition {
+                profile: "clear".into(),
+                rate_bps: None,
+                load: "light".into(),
+                over: false,
+                delay: 0,
+                every: None,
+                loss_permille: 0,
+                beacon_loss_permille: 0,
+            })
+        );
         Ok(())
     }
 

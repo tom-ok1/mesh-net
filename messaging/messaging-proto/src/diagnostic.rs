@@ -86,6 +86,29 @@ pub enum PublishDrop {
     Full,
 }
 
+/// Why a request for an LSA was neither answered nor sent on (docs/adr/0030, P3).
+///
+/// ```
+/// use messaging_proto::LsaRequestDrop;
+///
+/// assert_ne!(LsaRequestDrop::NoRoute, LsaRequestDrop::NoTtl);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LsaRequestDrop {
+    /// The node whose LSA it asks for is outside the trust list.
+    Untrusted,
+    /// No route toward that node is known.
+    NoRoute,
+    /// Its ttl was spent: it arrived with at most 1.
+    NoTtl,
+    /// It asks this node for its own LSA while the asking node holds one of this
+    /// run, or one with a seq this node has not passed.
+    NotNewer,
+    /// A request for the same LSA waits for the link toward that node, or left on it
+    /// less than a Hello interval ago.
+    Pending,
+}
+
 /// What the node dropped, ended or sent again, or a Data frame it relayed, named by
 /// what the protocol read of it (docs/adr/0024). Every variant but
 /// [`Diagnostic::Relayed`] grows one of the node's [`Counters`], and each count grows
@@ -324,6 +347,54 @@ pub enum Diagnostic {
         /// The link ended.
         link: LinkId,
     },
+    /// This node asked on `link` for the LSA of `origin`: a message stamped with a
+    /// run of `origin` other than the one it keeps arrived on it
+    /// (`lsa_requests_sent`, docs/adr/0030).
+    LsaRequested {
+        /// The node whose LSA was asked for.
+        origin: NodeId,
+        /// The seq of the LSA of it this node held, 0 for none.
+        held_seq: u64,
+        /// The link the request was placed on.
+        link: LinkId,
+    },
+    /// A request for the LSA of `origin` arrived on `link`, and this node placed the
+    /// newer LSA it held on that link (`lsa_requests_answered`).
+    LsaRequestAnswered {
+        /// The node whose LSA was asked for.
+        origin: NodeId,
+        /// The seq the asking node held.
+        held_seq: u64,
+        /// The seq of the LSA placed on the link.
+        seq: u64,
+        /// The link the request arrived on.
+        link: LinkId,
+    },
+    /// A request for the LSA of `origin` arrived on `from`, this node held none newer,
+    /// and placed the request on `to`, the link of its route toward `origin`
+    /// (`lsa_requests_forwarded`).
+    LsaRequestForwarded {
+        /// The node whose LSA was asked for.
+        origin: NodeId,
+        /// The seq the asking node held.
+        held_seq: u64,
+        /// The link the request arrived on.
+        from: LinkId,
+        /// The link it was placed on.
+        to: LinkId,
+    },
+    /// A request for the LSA of `origin` that arrived on `link` was neither answered
+    /// nor sent on (`lsa_requests_dropped`).
+    LsaRequestDropped {
+        /// The node whose LSA was asked for.
+        origin: NodeId,
+        /// The seq the asking node held.
+        held_seq: u64,
+        /// The link it arrived on.
+        link: LinkId,
+        /// Why.
+        reason: LsaRequestDrop,
+    },
     /// Frames waited for `link` when it ended, for whatever reason it ended
     /// (`frames_unsent_at_link_end`, grown by `frames`). A Hello the link owed counts
     /// as one frame. Never recorded with no frame.
@@ -381,6 +452,10 @@ impl Tally {
             Diagnostic::UnsentAtLinkEnd { frames, .. } => {
                 counters.frames_unsent_at_link_end += *frames;
             }
+            Diagnostic::LsaRequested { .. } => counters.lsa_requests_sent += 1,
+            Diagnostic::LsaRequestAnswered { .. } => counters.lsa_requests_answered += 1,
+            Diagnostic::LsaRequestForwarded { .. } => counters.lsa_requests_forwarded += 1,
+            Diagnostic::LsaRequestDropped { .. } => counters.lsa_requests_dropped += 1,
         }
         outputs.push_back(Output::Diagnostic(diagnostic));
     }

@@ -252,7 +252,7 @@ impl Node {
             channel: p.stamp,
             payload: p.payload.clone(),
         };
-        self.deliver_here(data);
+        self.deliver_here(data, None);
     }
 
     /// Puts one copy of request `id` in the schedule of its link now if it has a

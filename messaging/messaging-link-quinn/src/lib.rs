@@ -4,6 +4,11 @@
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
 //! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
+//! The dialer opens the stream with a preamble byte. The acceptor, once it has read
+//! and checked it, answers with a confirmation byte and reports the link; the dialer
+//! reports the link only once it has read that byte, because in TLS 1.3 the client
+//! finishes before the server has checked the client's key. A link sends no MTU
+//! probes: it keeps to QUIC's initial 1200-byte datagrams.
 //! A link holds no more unsent than [`QuinnConfig::send_window`] bytes
 //! (docs/adr/0026, L17).
 //!
@@ -39,8 +44,9 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::CertificateDer;
 
 const SERVER_NAME: &str = "mesh";
-const ALPN: &[u8] = b"mesh/1";
+const ALPN: &[u8] = b"mesh/2";
 const STREAM_PREAMBLE: u8 = 0x6d;
+const LINK_CONFIRMATION: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -106,6 +112,9 @@ impl Default for QuinnConfig {
 
 /// A UDP endpoint that accepts and dials authenticated QUIC links.
 ///
+/// A dialer reports its link only after the acceptor confirms it, because in TLS 1.3
+/// the client finishes before the server has checked the client's key.
+///
 /// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
 /// so a peer that stalls its handshake cannot hold up others; quinn's idle timeout
 /// (10 s) bounds how long a stalled one is kept.
@@ -156,6 +165,7 @@ impl QuinnTransport {
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
         transport_config.send_window(config.send_window);
+        transport_config.mtu_discovery_config(None);
         let transport_config = Arc::new(transport_config);
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server).map_err(SetupError::new)?,
@@ -250,10 +260,17 @@ impl Transport for QuinnTransport {
             .await
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(transport_error)?;
         send.write_all(&[STREAM_PREAMBLE])
             .await
             .map_err(transport_error)?;
+        let mut confirmation = [0u8; 1];
+        recv.read_exact(&mut confirmation)
+            .await
+            .map_err(transport_error)?;
+        if confirmation != [LINK_CONFIRMATION] {
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
         Ok(link(peer, connection, send, recv))
     }
 }
@@ -261,7 +278,7 @@ impl Transport for QuinnTransport {
 async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkError> {
     let connection = incoming.await.map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
-    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let (mut send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
     let mut preamble = [0u8; 1];
     recv.read_exact(&mut preamble)
         .await
@@ -269,6 +286,9 @@ async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkE
     if preamble != [STREAM_PREAMBLE] {
         return Err(LinkError::new(LinkErrorKind::Transport));
     }
+    send.write_all(&[LINK_CONFIRMATION])
+        .await
+        .map_err(transport_error)?;
     Ok(link(peer, connection, send, recv))
 }
 

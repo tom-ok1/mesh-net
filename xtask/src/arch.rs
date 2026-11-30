@@ -24,6 +24,8 @@ struct ForbidRule {
     rule: String,
     why: String,
     crates: Option<BTreeSet<String>>,
+    #[serde(default)]
+    except: BTreeSet<String>,
     transitive: BTreeSet<String>,
 }
 
@@ -388,7 +390,15 @@ fn evaluate_forbids(
         .cloned()
         .collect();
     for forbid in &config.forbids {
-        for name in forbid.crates.as_ref().unwrap_or(&products) {
+        for name in &forbid.except {
+            if !member_names.contains_key(name) {
+                violations.push(Violation::Unknown {
+                    krate: name.clone(),
+                });
+            }
+        }
+        let bound = forbid.crates.as_ref().unwrap_or(&products);
+        for name in bound.difference(&forbid.except) {
             let Some(&id) = member_names.get(name) else {
                 violations.push(Violation::Unknown {
                     krate: name.clone(),
@@ -969,12 +979,24 @@ mod tests {
         [[forbid]]
         rule = "R-019"
         why = "the application installs the subscriber"
-        transitive = ["tracing-subscriber", "opentelemetry*"]
+        transitive = ["opentelemetry*"]
+
+        [[forbid]]
+        rule = "R-019"
+        why = "the application installs the subscriber"
+        except = ["daemon"]
+        transitive = ["tracing-subscriber"]
 
         [crate.xtask]
         rule = "R-014"
         why = "tooling"
+
+        [crate.daemon]
+        rule = "R-014"
+        why = "the process's entry point"
     "#;
+
+    const FORBID_MEMBERS: [&str; 5] = ["proto", "wire", "runtime", "daemon", "xtask"];
 
     fn forbid_config() -> Config {
         config(&format!("{FORBID_RULES}{PROTO_RULES}"))
@@ -992,7 +1014,7 @@ mod tests {
     #[test]
     fn pure_crate_reaching_tracing_or_log_is_rejected_under_r018() {
         let g = graph(
-            &["proto", "wire", "runtime", "xtask"],
+            &FORBID_MEMBERS,
             &[
                 ("proto", "wire"),
                 ("proto", "tracing"),
@@ -1022,7 +1044,7 @@ mod tests {
     #[test]
     fn product_crate_shipping_a_subscriber_or_an_exporter_is_rejected_under_r019() {
         let g = graph(
-            &["proto", "wire", "runtime", "xtask"],
+            &FORBID_MEMBERS,
             &[
                 ("runtime", "tracing"),
                 ("runtime", "tracing-subscriber"),
@@ -1056,14 +1078,50 @@ mod tests {
 
     #[test]
     fn subscriber_as_a_dev_dependency_passes() {
-        let mut g = graph(
-            &["proto", "wire", "runtime", "xtask"],
-            &[("runtime", "tracing")],
-        );
+        let mut g = graph(&FORBID_MEMBERS, &[("runtime", "tracing")]);
         dev_dep(&mut g, "runtime", "tracing-subscriber");
         dev_dep(&mut g, "proto", "tracing-subscriber");
         dev_dep(&mut g, "wire", "opentelemetry");
+        dev_dep(&mut g, "daemon", "opentelemetry");
         assert_eq!(evaluate(&forbid_config(), &g), vec![]);
+    }
+
+    #[test]
+    fn entry_point_excepted_from_r019_may_ship_a_subscriber_but_not_an_exporter() {
+        let g = graph(
+            &FORBID_MEMBERS,
+            &[
+                ("daemon", "tracing"),
+                ("daemon", "tracing-subscriber"),
+                ("daemon", "opentelemetry"),
+                ("runtime", "tracing-subscriber"),
+            ],
+        );
+        let violations = evaluate(&forbid_config(), &g);
+        let why = "the application installs the subscriber";
+        assert_eq!(
+            violations,
+            vec![
+                transitive("daemon", &["daemon", "opentelemetry"], "R-019", why),
+                transitive("runtime", &["runtime", "tracing-subscriber"], "R-019", why),
+            ]
+        );
+        let subscriber_only = graph(&FORBID_MEMBERS, &[("daemon", "tracing-subscriber")]);
+        assert_eq!(evaluate(&forbid_config(), &subscriber_only), vec![]);
+    }
+
+    #[test]
+    fn forbid_rule_excepting_a_crate_that_is_not_a_member_is_rejected() {
+        let g = graph(&["proto", "wire", "runtime", "xtask"], &[]);
+        let cfg = config(&format!(
+            "{PROTO_RULES}\n[[forbid]]\nrule = \"R-019\"\nwhy = \"\"\nexcept = [\"ghost\"]\ntransitive = [\"tracing-subscriber\"]\n[crate.xtask]\nrule = \"R-014\"\nwhy = \"\"\n"
+        ));
+        assert_eq!(
+            evaluate(&cfg, &g),
+            vec![Violation::Unknown {
+                krate: "ghost".into()
+            }]
+        );
     }
 
     #[test]
@@ -1122,7 +1180,8 @@ mod tests {
     }
 
     #[test]
-    fn repository_config_keeps_subscribers_and_exporters_out_of_every_product_crate() {
+    fn repository_config_keeps_subscribers_out_of_every_product_crate_but_meshd_and_exporters_out_of_all()
+     {
         let root = crate::workspace_root();
         let cfg = load_config(&root.join("harness/arch.toml")).unwrap();
         let products: Vec<&str> = cfg
@@ -1131,15 +1190,19 @@ mod tests {
             .map(String::as_str)
             .filter(|name| !crate::TOOLING_CRATES.contains(name))
             .collect();
-        assert!(products.contains(&"messaging-runtime") && products.contains(&"coordination-node"));
+        assert!(
+            products.contains(&"messaging-runtime")
+                && products.contains(&"coordination-node")
+                && products.contains(&"meshd")
+        );
         let r019 = pairs(&products, "R-019");
+        let r018 = pairs(&PURE_AND_LINK_CONTRACT, "R-018");
         assert_eq!(repository_violations("opentelemetry"), r019);
         assert_eq!(repository_violations("opentelemetry-otlp"), r019);
-        let both: BTreeSet<_> = r019
-            .union(&pairs(&PURE_AND_LINK_CONTRACT, "R-018"))
-            .cloned()
-            .collect();
-        assert_eq!(repository_violations("tracing-subscriber"), both);
+        let both: BTreeSet<_> = r019.union(&r018).cloned().collect();
         assert_eq!(repository_violations("tracing-opentelemetry"), both);
+        let but_meshd: Vec<&str> = products.iter().copied().filter(|c| *c != "meshd").collect();
+        let subscriber: BTreeSet<_> = pairs(&but_meshd, "R-019").union(&r018).cloned().collect();
+        assert_eq!(repository_violations("tracing-subscriber"), subscriber);
     }
 }

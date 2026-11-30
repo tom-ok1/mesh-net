@@ -15,14 +15,18 @@ use super::scenario::{Action, Profile, Scenario};
 use super::scenarios::{self, SCENARIOS};
 use super::transcript::{Command, Millis, hex};
 
-/// The profiles of the netns run (docs/adr/0023, The netns run), in the order it
-/// plays them; each is one of the shared [`profiles::PROFILES`].
-pub(crate) const PROFILES: [&str; 5] = [
+/// The profiles of the netns run (docs/adr/0023, The netns run, and docs/adr/0031),
+/// in the order it plays them; each is one of the shared [`profiles::PROFILES`] or
+/// one of [`profiles::NETNS_ONLY`], which give L7 and L8.
+pub(crate) const PROFILES: [&str; 8] = [
     "clear",
     "limited-64k",
+    "limited-9k6",
     "disrupted-250ms",
     "intermittent-5-30",
     "denied-120s",
+    "lossy-100ms",
+    "beacon-loss-50",
 ];
 
 /// The port every node listens on in its own namespace.
@@ -30,7 +34,8 @@ pub(crate) const NETNS_PORT: u16 = 7_300;
 
 /// Which scenarios of [`SCENARIOS`] the run plays on a profile: the nominal load on
 /// every one, the restart of a node on clear links, and the light load on a limited
-/// link.
+/// link, both of `limited-9k6`'s loads included: the nominal one above what the link
+/// carries and the light one below.
 fn plays(scenario: &str, profile: &Profile) -> bool {
     match scenario {
         "nominal" => true,
@@ -102,6 +107,45 @@ pub(crate) fn matrix(
     (entries, missing)
 }
 
+/// Share `k` of `n` of the cells, `1 <= k <= n` (`--partition K/N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Partition {
+    k: usize,
+    n: usize,
+}
+
+impl Partition {
+    /// Share `k` of `n`, or `None` unless `1 <= k <= n`.
+    pub(crate) fn new(k: usize, n: usize) -> Option<Partition> {
+        (1 <= k && k <= n).then_some(Partition { k, n })
+    }
+}
+
+impl std::fmt::Display for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.k, self.n)
+    }
+}
+
+/// Share `partition` of `cells`, dealt out in turn in their order: cell `i` goes to
+/// share `i mod n + 1`, so the `n` shares together are every cell, each once. A
+/// share that holds no cell is an error.
+pub(crate) fn share<T>(cells: Vec<T>, partition: Partition) -> Result<Vec<T>, String> {
+    let selected = cells.len();
+    let share: Vec<T> = cells
+        .into_iter()
+        .skip(partition.k - 1)
+        .step_by(partition.n)
+        .collect();
+    if share.is_empty() {
+        return Err(format!(
+            "`--partition {partition}`: share {} of {} of the {selected} cells selected holds no cell",
+            partition.k, partition.n
+        ));
+    }
+    Ok(share)
+}
+
 /// What the process player does at one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Act {
@@ -151,15 +195,6 @@ pub(crate) fn plan(
         Backend::Local if !profile.is_unshaped() => {
             return refuse(format!(
                 "`{}` shapes its links, and --local gives clear links only",
-                profile.name
-            ));
-        }
-        Backend::Netns
-            if profile.forward.beacon_loss_permille > 0
-                || profile.back.beacon_loss_permille > 0 =>
-        {
-            return refuse(format!(
-                "`{}` loses beacons only, which netem on a whole link cannot give",
                 profile.name
             ));
         }
@@ -309,7 +344,7 @@ pub(crate) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::super::profiles;
+    use super::super::profiles::{self, NETNS_ONLY};
     use super::super::scenario::{Contact, FAULT_AT, Fault, FaultKind, Shape, Stall};
     use super::*;
 
@@ -350,8 +385,12 @@ mod tests {
             .collect();
         assert_eq!(played.first(), Some(&("nominal".into(), "clear".into())));
         assert_eq!(played.get(1), Some(&("restart".into(), "clear".into())));
-        assert_eq!(played.len() + missing.len(), PROFILES.len() + 2);
+        assert_eq!(played.len() + missing.len(), PROFILES.len() + 3);
         assert!(played.contains(&("light".into(), "limited-64k".into())));
+        assert!(played.contains(&("nominal".into(), "limited-9k6".into())));
+        assert!(played.contains(&("light".into(), "limited-9k6".into())));
+        assert!(played.contains(&("nominal".into(), "lossy-100ms".into())));
+        assert!(played.contains(&("nominal".into(), "beacon-loss-50".into())));
         assert!(entries.iter().all(|e| e.scenario.seed == 3));
         let (only, missing) = matrix(3, &["restart".into()], &["clear".into(), "bogus".into()]);
         assert_eq!(only.len(), 1);
@@ -362,10 +401,74 @@ mod tests {
         assert_eq!(missing, ["bogus"]);
     }
 
+    fn cell(entry: &Entry) -> (String, String) {
+        (entry.scenario.name.clone(), entry.profile.name.clone())
+    }
+
+    #[test]
+    fn the_shares_of_the_run_deal_its_cells_out_in_turn_each_once_in_order() {
+        let (cells, _) = matrix(1, &[], &[]);
+        let cells: Vec<(String, String)> = cells.iter().map(cell).collect();
+        assert!(cells.len() > 4);
+        for n in 1..=cells.len() + 2 {
+            let shares: Vec<Vec<(String, String)>> = (1..=n)
+                .map(|k| {
+                    let dealt = share(cells.clone(), Partition::new(k, n).unwrap());
+                    assert_eq!(dealt.is_err(), k > cells.len(), "{k}/{n}");
+                    dealt.unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(shares.iter().map(Vec::len).sum::<usize>(), cells.len());
+            for (i, played) in cells.iter().enumerate() {
+                assert_eq!(shares[i % n].get(i / n), Some(played), "{i} in {n} shares");
+                let holding = shares.iter().filter(|s| s.contains(played)).count();
+                assert_eq!(holding, 1, "{played:?} in {n} shares");
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_of_the_cells_the_filters_select_is_never_empty() {
+        let (clear, _) = matrix(1, &[], &["clear".into()]);
+        let second = share(clear.clone(), Partition::new(2, 2).unwrap()).unwrap();
+        assert_eq!(
+            second.iter().map(cell).collect::<Vec<_>>(),
+            [("restart".to_owned(), "clear".to_owned())]
+        );
+        let empty = share(clear, Partition::new(3, 4).unwrap());
+        assert!(
+            matches!(&empty, Err(why) if why.contains("3/4") && why.contains("2 cells")),
+            "{empty:?}"
+        );
+        let (none, _) = matrix(1, &["restart".into()], &["limited-64k".into()]);
+        assert!(share(none, Partition::new(1, 1).unwrap()).is_err());
+        let (all, _) = matrix(1, &[], &[]);
+        let past = all.len() + 1;
+        assert!(share(all, Partition::new(past, past).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_partition_is_k_of_n_from_one() {
+        assert_eq!(
+            Partition::new(2, 4).map(|p| p.to_string()),
+            Some("2/4".into())
+        );
+        assert_eq!(
+            Partition::new(1, 1).map(|p| p.to_string()),
+            Some("1/1".into())
+        );
+        for (k, n) in [(0, 4), (5, 4), (0, 0), (1, 0)] {
+            assert_eq!(Partition::new(k, n), None, "{k}/{n}");
+        }
+    }
+
     #[test]
     fn every_profile_of_the_run_is_a_shared_one_and_lasts_past_its_faults() {
         for name in PROFILES {
-            assert!(profiles::PROFILES.contains(&name), "{name}");
+            assert!(
+                profiles::PROFILES.contains(&name) || NETNS_ONLY.contains(&name),
+                "{name}"
+            );
         }
         let duration = |profile: &Profile| {
             scenario("nominal", profile, 1).map(|entry| entry.scenario.duration)
@@ -440,7 +543,8 @@ mod tests {
         assert!(stalls.contains(&(22_000 + FAULT_AT, 3, 4, false)));
         let mut lossy = Profile::clear();
         lossy.back.beacon_loss_permille = 100;
-        assert!(plan(&scenario, &lossy, Backend::Netns).is_err());
+        assert!(plan(&scenario, &lossy, Backend::Netns).is_ok());
+        assert!(plan(&scenario, &lossy, Backend::Local).is_err());
         let mut extra = scenario.clone();
         extra.faults.push(Fault {
             at: 10_000,

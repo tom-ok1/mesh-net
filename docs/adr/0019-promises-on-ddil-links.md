@@ -8,7 +8,9 @@ Statuses) and ADR 0014 (how a cancel travels, and a request and reply primitive,
 which it did not choose). States, without changing them, promises of ADRs 0002,
 0003, 0005, 0007, 0011, 0013 and 0014. Amended by ADR 0022 (the rows of a node and
 of the delivery of a publish bind every implementation of model's `Messaging`) and
-by ADR 0026 (L4, L6, N5 and N10 reworded; L15, L16, L17, L19, N19 and D7 new).
+by ADR 0026 (L4, L6, N5 and N10 reworded; L15, L16, L17, L19, N19 and D7 new) and
+by ADR 0031 (the limits of L2, L7, L8, N2, N6, E5 and V1, filled in below; V2 a check
+that fails).
 
 ## Context
 
@@ -94,13 +96,13 @@ Keeps one authenticated, reliable, ordered channel between two neighbours.
 | ID | Promise | Kind | Source | Checked |
 |----|---------|------|--------|---------|
 | L1 | Two nodes that come back into range link again | recovers | ADR 0007 | both |
-| L2 | The time L1 takes has a limit | bound | new; announce interval 5 s and backoff up to 30 s are the material | both |
+| L2 | The time L1 takes has a limit: 5 s and six times the one-way delay of the link | bound | new; announce interval 5 s and backoff up to 30 s are the material; the limit ADR 0031 | both |
 | L3 | A link that dies young is re-dialed no faster than the backoff | bound | ADR 0007 | both |
 | L4 | A publish that waits at a link is replaced by a newer one of its origin and topic. When the publishes of a link pass their limit, the one that waited longest is dropped. Both are counted, and the link stays | always | ADR 0026; before it ADR 0005, ADR 0013 | both |
 | L5 | While the application's load is within what the link carries, the adjacency stays up | always | new | both |
 | L6 | A link whose waiting requests, responses and notifications pass their limit in bytes is ended, and made again under L3 | always | ADR 0026; before it ADR 0005 ("ends the link for any other frame") | in-process |
-| L7 | On a path with loss and delay, a link is established within a limit | bound | new | netns |
-| L8 | With announcements lost on a real segment, two nodes link within a number of announce intervals | bound | new | netns |
+| L7 | On a path with loss and delay, a link is established within a limit: the limit of L2 and four announce intervals (25.6 s on 100 ms of delay and 10% of the packets lost) | bound | new; the limit ADR 0031 | netns |
+| L8 | With announcements lost on a real segment, two nodes link within eight announce intervals (40 s, with half the announcements lost) | bound | new; the limit ADR 0031 | netns |
 | L9 | A pair that hears each other one way only stays unlinked | not promised | ADR 0007, Consequences | none |
 | L11 | While a link is up its frames arrive in the order sent, none missing, none twice. A link that went silent has ended and is never resumed; a new one is made | always | ADR 0002; ADR 0007 ("A link ends only when it fails or its Hellos stop") | both |
 | L12 | Any number of links to one peer are one adjacency: nothing is delivered twice because of them | always | ADR 0003, ADR 0005 | in-process |
@@ -121,11 +123,11 @@ Knows which nodes it can reach and carries requests and notifications to them.
 | ID | Promise | Kind | Source | Checked |
 |----|---------|------|--------|---------|
 | N1 | Nodes joined by links see each other as reachable and route along a shortest path | recovers | ADR 0003 | both |
-| N2 | The time N1 takes after the links settle has a limit | bound | new | both |
+| N2 | The time N1 takes after the links settle has a limit: 5 s and twenty times the one-way delay, and on a path that loses packets or announcements the limit of L7 or L8 besides | bound | new; the limit ADR 0031 | both |
 | N3 | While adjacencies flap, a node originates at most one LSA per hold-down (1 s) | bound | ADR 0007 | both |
 | N4 | A node killed and started again rejoins, with its wall clock set back or not | recovers | ADR 0004, ADR 0006 | both |
 | N5 | Whatever a node drops, it counts: what the schedule of a link replaces or drops, what it had not handed to a link when the link ended, coordination messages that fail a check | always | ADR 0005, ADR 0011, ADR 0026 | both |
-| N6 | The memory a node uses has a limit under every condition | bound | new | netns |
+| N6 | The memory a node uses has a limit under every condition: 64 MiB at the peak of the node process of the netns run | bound | new; the limit ADR 0031 | netns |
 | N7 | With more nodes in range than `max_neighbors`, the links can leave a node cut off although radio reaches it | not promised | ADR 0007, Consequences | none |
 | N8 | A request or a notification to a node outside the trust list fails at once: not found | always | new | both |
 | N9 | A request to a trusted node with no route at the time of the call waits for one until its deadline, and is carried if a route appears | recovers | new | both |
@@ -170,7 +172,7 @@ Shared state that only its owner writes and its subscribers hold alike.
 | E2 | A node holds the entities it publishes and the ones its open subscriptions cover, and no other | always | ADR 0013, Coordination | both |
 | E3 | A record expires its lifetime after it arrived, by the receiving node's clock. No rule compares the clocks of two nodes | always | ADR 0011, Entities and Time | in-process |
 | E4 | Entities are eventually consistent: once faults stop, after the owner's next publish every subscriber with a path holds the owner's latest version. Publishes that arrived out of order or not at all change nothing in that result | recovers | ADR 0011, Done when; ADR 0013, Consequences; the wording on order is new | both |
-| E5 | The time E4 takes has a limit | bound | new | in-process |
+| E5 | The time E4 takes has a limit: one publish interval, 3 s and twenty times the one-way delay; on a link of 9 600 bit/s or slower one publish interval and 10 s; on a path that loses packets or announcements the limit of L7 or L8 besides | bound | new; the limit ADR 0031 | both |
 | E6 | When two nodes publish one id, every subscriber settles on the record of the lower `NodeId` | recovers | ADR 0011, Entities | in-process |
 | E7 | An owner that restarts with its clock set back is applied again once the old records have expired: one lifetime and the 60 s window | recovers | ADR 0011, Consequences | in-process |
 | E9 | That one publish of an entity reaches its subscribers. A subscriber that missed it holds the older record until the next publish, and none once the lifetime ran out. Keeping an entity alive is the application's republish | not promised | ADR 0011 ("Nothing is retransmitted. The application republishes at its own rate"), ADR 0005 | none |
@@ -205,8 +207,8 @@ not the task's (N16).
 
 | ID | Promise | Kind | Source | Checked |
 |----|---------|------|--------|---------|
-| V1 | On an intermittent link, a contact of a stated length is enough to establish the link, converge the routes and carry a task's Create and its first Status | bound | new | both |
-| V2 | The in-process run and the netns run give the same verdict on the same scenario. A difference is an error in the in-process link model | always | new | both |
+| V1 | On an intermittent link, a contact of a stated length is enough to establish the link, converge the routes and carry a task's Create and its first Status: 5 s on clear links. From contact to the author's first sight of the task RUNNING or DONE takes no longer than 5 s and twenty times the one-way delay, 12 s on a link of 9 600 bit/s or slower | bound | new; the limits ADR 0031 | both |
+| V2 | The in-process run and the netns run give the same verdict on the same scenario. A difference is an error in the in-process link model | always | new | both: the netns run plays each scenario in process too (ADR 0031) |
 
 ### Requests, notifications and channels (amends ADR 0005 and ADR 0017)
 
@@ -371,9 +373,9 @@ Two runs check the rows, each for its own reason.
   `MessagingNode` alone, and its `Notices` stay with whoever started it.
 - Whether a request or a notification that names no channel stays in the interface.
   Coordination needs none.
-- The numbers: the limits of L2, L7, L8, N2, N6, E5 and V1; the deadlines of a
-  cancel and of the request that carries a DONE; the grace period of T7, where 60 s
-  is today's retention period.
+- The numbers: the deadlines of a cancel and of the request that carries a DONE;
+  the grace period of T7, where 60 s is today's retention period. The limits of L2,
+  L7, L8, N2, N6, E5 and V1 are ADR 0031's, filled in above.
 - The representative load and the link figures of each condition: the nodes, the
   size, republish interval and lifetime of the entities, the rate of tasks, the
   delay and rate of the links. Without them a limited link shows nothing.
@@ -437,7 +439,9 @@ Two runs check the rows, each for its own reason.
 
 In part. The two runs do not exist yet, so no row is checked on a shaped link, and
 the rows whose bound is open (L2, L5, L7, L8, N2, N6, E5, V1, V2) have no checker.
-The ADR that designs the runs names a checker for every row.
+The ADR that designs the runs names a checker for every row. Since ADR 0031 the
+bounds are verdicts of both runs, compared with `harness/ddil-expectations.txt`,
+and V2 fails `cargo xtask ddil-netns`.
 
 - The rows ADR 0021 implements are enforced by the tests of its Done when: hand-fed
   frames, the two simulators, and nodes in one process over the in-memory link.

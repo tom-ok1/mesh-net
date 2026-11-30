@@ -3,11 +3,13 @@
 //! to catch), and one that gives it no chance.
 
 use super::checkers::{
-    GRACE, SETTLE, SLACK, Verdict, d1_e2, e1, e4, e5, e6, l1, l2, l4, l5, l6, n1, n2, n4,
-    n9_to_n11, t1, t2, t4, t6, t7, v1,
+    ANNOUNCE_MS, Bounds, Condition, GRACE, L8_INTERVALS, PEAK_KIB, SETTLE, SLACK, SLOW_E5_MS,
+    SLOW_V1_MS, Verdict, d1_e2, e1, e4, e5, e5_bound, e6, l1, l2, l2_bound, l4, l5, l6, l7,
+    l7_bound, l8, l8_bound, n1, n2, n2_bound, n4, n6, n6_bound, n9_to_n11, t1, t2, t4, t6, t7, v1,
+    v1_bound,
 };
 use super::testing::parse;
-use super::transcript::{Millis, ParseError, Transcript};
+use super::transcript::{Mark, Millis, ParseError, Record, Transcript, What};
 
 type Lines = Vec<String>;
 
@@ -705,5 +707,338 @@ fn n4_wants_no_entity_of_another_node_at_a_node_with_no_path() -> Checked {
     lines.extend(samples(1, 21_000, 20_000 + SETTLE, "-", "-"));
     lines.extend(samples(0, 21_000, 20_000 + SETTLE, "-", "-"));
     assert_eq!(n4(&transcript(lines)?), Verdict::Met);
+    Ok(())
+}
+
+/// A condition line of the nominal load on `profile`, with its figures.
+fn condition(profile: &str, rate: &str, delay: Millis, loss: u16, beacon_loss: u16) -> String {
+    format!(
+        "0 n0 mark-condition profile={profile} rate={rate} load=nominal over=0 delay={delay} every=1000 loss={loss} beacon_loss={beacon_loss}"
+    )
+}
+
+#[test]
+fn the_bounds_follow_the_delay_the_publish_interval_the_rate_and_the_losses() -> Checked {
+    let bounds = |line: String| -> Result<Bounds, ParseError> {
+        let record: Record = line.parse()?;
+        let What::Mark(Mark::Condition {
+            profile,
+            rate_bps,
+            load,
+            over,
+            delay,
+            every,
+            loss_permille,
+            beacon_loss_permille,
+        }) = &record.what
+        else {
+            return Err(ParseError("not a condition".into()));
+        };
+        Ok(Bounds::of(&Condition {
+            profile,
+            rate_bps: *rate_bps,
+            load,
+            over: *over,
+            delay: *delay,
+            every: *every,
+            loss_permille: *loss_permille,
+            beacon_loss_permille: *beacon_loss_permille,
+        }))
+    };
+    let clear = bounds(condition("clear", "-", 0, 0, 0))?;
+    assert_eq!(
+        (clear.l2, clear.n2, clear.e5, clear.v1),
+        (5_000, 5_000, 4_000, 5_000)
+    );
+    let late = bounds(condition("disrupted-1s", "-", 1_000, 0, 0))?;
+    assert_eq!(
+        (late.l2, late.n2, late.e5, late.v1),
+        (11_000, 25_000, 24_000, 25_000)
+    );
+    let slow = bounds(condition("limited-9k6", "9600", 0, 0, 0))?;
+    assert_eq!(
+        (slow.n2, slow.e5, slow.v1),
+        (5_000, 1_000 + SLOW_E5_MS, SLOW_V1_MS)
+    );
+    let fast = bounds(condition("limited-64k", "64000", 0, 0, 0))?;
+    assert_eq!(fast, clear);
+    let lossy = bounds(condition("lossy-100ms", "-", 100, 100, 0))?;
+    assert_eq!(lossy.l7, 5_600 + 4 * ANNOUNCE_MS);
+    assert_eq!(lossy.n2, 7_000 + lossy.l7);
+    let beacons = bounds(condition("beacon-loss-50", "-", 0, 0, 500))?;
+    assert_eq!(beacons.l8, L8_INTERVALS * ANNOUNCE_MS);
+    assert_eq!(beacons.e5, 4_000 + beacons.l8);
+    Ok(())
+}
+
+/// Two nodes out of range from 10 s to 20 s that list each other adjacent again
+/// from `linked` on.
+fn back_in_range(linked: Millis) -> Lines {
+    let mut lines = starts(2);
+    lines.push("10000 n0 mark-out peer=n1".into());
+    lines.push("20000 n0 mark-in peer=n1".into());
+    lines.extend(samples(0, 21_000, linked - 1_000, "-", "-"));
+    lines.extend(samples(1, 21_000, linked - 1_000, "-", "-"));
+    lines.extend(samples(0, linked, 20_000 + SETTLE, "n1", "n1"));
+    lines.extend(samples(1, linked, 20_000 + SETTLE, "n0", "n0"));
+    lines
+}
+
+#[test]
+fn l2_judged_wants_every_return_of_contact_linked_within_its_bound() -> Checked {
+    let mut met = back_in_range(25_000);
+    met.push(condition("clear", "-", 0, 0, 0));
+    assert_eq!(l2_bound(&transcript(met)?), Verdict::Met);
+    let mut late = back_in_range(26_000);
+    late.push(condition("clear", "-", 0, 0, 0));
+    let broken = l2_bound(&transcript(late)?);
+    assert!(unmet(&broken), "{broken:?}");
+    let mut slower = back_in_range(26_000);
+    slower.push(condition("disrupted-1s", "-", 1_000, 0, 0));
+    assert_eq!(l2_bound(&transcript(slower)?), Verdict::Met);
+    assert_eq!(
+        l2_bound(&transcript(back_in_range(26_000))?),
+        Verdict::NotExercised,
+        "no condition, no bound"
+    );
+    Ok(())
+}
+
+/// Two nodes on clear links, out of range from 10 s and in range again from 20 s for
+/// `contact` ms, sampled every second until `end`; they list each other adjacent from
+/// `linked` on, if at all, until the contact ends.
+fn short_contact(contact: Millis, linked: Option<Millis>, end: Millis) -> Lines {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("10000 n0 mark-out peer=n1".into());
+    lines.push("20000 n0 mark-in peer=n1".into());
+    let over = 20_000 + contact;
+    if over <= end {
+        lines.push(format!("{over} n0 mark-out peer=n1"));
+    }
+    for at in (21_000..=end).step_by(1_000) {
+        let adjacent = linked.is_some_and(|from| at >= from && at < over);
+        lines.push(status(at, 0, if adjacent { "n1" } else { "-" }, "-"));
+        lines.push(status(at, 1, if adjacent { "n0" } else { "-" }, "-"));
+    }
+    lines
+}
+
+#[test]
+fn l2_judged_wants_a_contact_that_ends_unlinked_unmet_when_the_bound_fits_in_it() -> Checked {
+    let end = 20_000 + SETTLE;
+    let linked = transcript(short_contact(5_000, Some(24_000), end))?;
+    assert_eq!(l2_bound(&linked), Verdict::Met);
+    assert_eq!(l2(&linked), Some(4_000));
+    let unlinked = transcript(short_contact(5_000, None, end))?;
+    let broken = l2_bound(&unlinked);
+    assert!(
+        matches!(&broken, Verdict::Unmet { why } if why.contains("did not list")),
+        "{broken:?}"
+    );
+    assert_eq!(
+        l2(&unlinked),
+        None,
+        "a contact that never linked measures nothing"
+    );
+    assert_eq!(
+        l1(&unlinked),
+        Verdict::NotExercised,
+        "L1 gives a contact SETTLE"
+    );
+    assert_eq!(
+        l2_bound(&transcript(short_contact(4_000, None, end))?),
+        Verdict::NotExercised,
+        "a contact shorter than the bound"
+    );
+    assert_eq!(
+        l2_bound(&transcript(short_contact(SETTLE, None, 24_000))?),
+        Verdict::NotExercised,
+        "a run that ends within the bound"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_return_of_contact_taken_away_at_the_same_time_is_no_contact() -> Checked {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("10000 n0 mark-out peer=n1".into());
+    lines.push("20000 n0 mark-in peer=n1".into());
+    lines.push("20000 n0 mark-out peer=n1".into());
+    lines.extend(samples(0, 21_000, 20_000 + SETTLE, "-", "-"));
+    lines.extend(samples(1, 21_000, 20_000 + SETTLE, "-", "-"));
+    let phantom = transcript(lines)?;
+    assert_eq!(l1(&phantom), Verdict::NotExercised);
+    assert_eq!(l2_bound(&phantom), Verdict::NotExercised);
+    Ok(())
+}
+
+/// n0 creates a task for n1 at 1 s with no path to it and a lifetime of 60 s, has a
+/// path from `contact` on, sees the task run at `ran`, if at all, and the run ends at
+/// `end`; on clear links.
+fn into_contact(contact: Millis, ran: Option<Millis>, end: Millis) -> Lines {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("0 n0 mark-out peer=n1".into());
+    lines.push(status(500, 0, "-", "-"));
+    lines.push(create(1_000, 0, 1, 60_000));
+    lines.push(format!("{contact} n0 mark-in peer=n1"));
+    lines.extend(ran.map(|at| task(at, 0, "task-changed", (0, 1), "running", false, "00000001")));
+    lines.push(status(end, 0, "n1", "n1"));
+    lines
+}
+
+#[test]
+fn v1_judged_wants_a_task_never_seen_running_unmet_when_the_bound_fits() -> Checked {
+    let ran = transcript(into_contact(30_000, Some(31_000), 71_000))?;
+    assert_eq!(v1_bound(&ran), Verdict::Met);
+    let never = transcript(into_contact(30_000, None, 71_000))?;
+    let broken = v1_bound(&never);
+    assert!(
+        matches!(&broken, Verdict::Unmet { why } if why.contains("never saw it run")),
+        "{broken:?}"
+    );
+    assert_eq!(
+        v1(&never),
+        None,
+        "a task never seen running measures nothing"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(56_000, None, 71_000))?),
+        Verdict::Unmet {
+            why: "n0 created task aa for n1 at 1000 ms with no path, had one at 56000 ms and \
+                  never saw it run or end by 61000 ms: 5000 ms, not less than the bound of \
+                  5000 ms on clear"
+                .into()
+        },
+        "a contact that leaves the bound of the lifetime"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(57_000, None, 71_000))?),
+        Verdict::NotExercised,
+        "a contact that leaves less than the bound of the lifetime"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(30_000, None, 34_000))?),
+        Verdict::NotExercised,
+        "a run that ends within the bound"
+    );
+    let mut stopped = into_contact(30_000, None, 71_000);
+    stopped.push("32000 n1 mark-stop".into());
+    assert_eq!(
+        v1_bound(&transcript(stopped)?),
+        Verdict::NotExercised,
+        "an owner that stops within the bound"
+    );
+    let mut restarted = into_contact(20_000, None, 71_000);
+    restarted.push("500 n1 mark-stop".into());
+    restarted.push(start(1, 1, 30_000));
+    restarted.push(task(30_000, 0, "task-lost", (0, 1), "pending", true, "-"));
+    assert_eq!(
+        v1_bound(&transcript(restarted)?),
+        Verdict::NotExercised,
+        "an owner down when the task was created is T7's: its next run never held it"
+    );
+    Ok(())
+}
+
+#[test]
+fn n2_e5_and_v1_judged_want_every_instance_within_its_bound() -> Checked {
+    let converging = |settled: Millis| {
+        let mut lines = three_in_a_line(1_000, "n1");
+        lines.extend(three_in_a_line(settled, "n0,n1").into_iter().skip(4));
+        lines.push(condition("clear", "-", 0, 0, 0));
+        lines
+    };
+    assert_eq!(n2_bound(&transcript(converging(4_000))?), Verdict::Met);
+    let broken = n2_bound(&transcript(converging(6_000))?);
+    assert!(unmet(&broken), "{broken:?}");
+    let mut spread_out = spread(true, SETTLE);
+    spread_out.push(condition("clear", "-", 0, 0, 0));
+    assert_eq!(e5_bound(&transcript(spread_out)?), Verdict::Met);
+    let held_late = |profile: &str, rate: &str| {
+        let mut lines = spread(false, SETTLE);
+        lines.push(held(5_000, 1, "entity-changed", "ddil/e0", 0, 101));
+        lines.push(condition(profile, rate, 0, 0, 0));
+        lines
+    };
+    let broken = e5_bound(&transcript(held_late("clear", "-"))?);
+    assert!(unmet(&broken), "{broken:?}");
+    assert_eq!(
+        e5_bound(&transcript(held_late("limited-9k6", "9600"))?),
+        Verdict::Met
+    );
+    let contact = |ran: Millis| {
+        let mut lines = created_unreachable(None);
+        lines.push("0 n0 mark-out peer=n1".into());
+        lines.push("30000 n0 mark-in peer=n1".into());
+        lines.push(status(30_500, 0, "n1", "n1"));
+        lines.push(task(
+            ran,
+            0,
+            "task-changed",
+            (0, 1),
+            "running",
+            false,
+            "00000001",
+        ));
+        lines.push(condition("clear", "-", 0, 0, 0));
+        lines
+    };
+    assert_eq!(v1_bound(&transcript(contact(34_000))?), Verdict::Met);
+    let broken = v1_bound(&transcript(contact(36_000))?);
+    assert!(unmet(&broken), "{broken:?}");
+    Ok(())
+}
+
+/// Two nodes started at 0 that list each other adjacent from `linked` on, under a
+/// condition that loses `loss` of the packets and `beacon_loss` of the beacons.
+fn first_link(linked: Millis, loss: u16, beacon_loss: u16) -> Lines {
+    let mut lines = starts(2);
+    lines.push(condition("x", "-", 100, loss, beacon_loss));
+    lines.extend(samples(0, 1_000, linked - 1_000, "-", "-"));
+    lines.extend(samples(1, 1_000, linked - 1_000, "-", "-"));
+    lines.extend(samples(0, linked, 60_000, "n1", "n1"));
+    lines.extend(samples(1, linked, 60_000, "n0", "n0"));
+    lines
+}
+
+#[test]
+fn l7_and_l8_time_the_first_links_on_a_path_that_loses_packets_or_beacons() -> Checked {
+    let lossy = transcript(first_link(3_000, 100, 0))?;
+    assert_eq!(l7(&lossy), Some(3_000));
+    assert_eq!(l7_bound(&lossy), Verdict::Met);
+    assert_eq!(l8_bound(&lossy), Verdict::NotExercised);
+    let slow = l7_bound(&transcript(first_link(30_000, 100, 0))?);
+    assert!(unmet(&slow), "{slow:?}");
+    let beacons = transcript(first_link(30_000, 0, 500))?;
+    assert_eq!(l8(&beacons), Some(30_000));
+    assert_eq!(l8_bound(&beacons), Verdict::Met);
+    assert_eq!(l7_bound(&beacons), Verdict::NotExercised);
+    let never = l8_bound(&transcript(first_link(50_000, 0, 500))?);
+    assert!(unmet(&never), "{never:?}");
+    let mut unlinked = first_link(3_000, 100, 0);
+    unlinked.push("0 n0 mark-out peer=n1".into());
+    assert_eq!(l7_bound(&transcript(unlinked)?), Verdict::NotExercised);
+    Ok(())
+}
+
+#[test]
+fn n6_wants_the_peak_memory_of_every_run_of_every_node_within_its_bound() -> Checked {
+    let mut lines = starts(2);
+    lines.push("1000 n0 memory peak_kib=20000".into());
+    lines.push("2000 n0 memory peak_kib=21000".into());
+    lines.push("1000 n1 memory peak_kib=19000".into());
+    assert_eq!(n6(&transcript(lines.clone())?), Some(21_000));
+    assert_eq!(n6_bound(&transcript(lines.clone())?), Verdict::Met);
+    lines.push(start(1, 1, 3_000));
+    lines.push(format!("4000 n1 memory peak_kib={}", PEAK_KIB + 1));
+    let broken = n6_bound(&transcript(lines)?);
+    assert!(
+        matches!(&broken, Verdict::Unmet { why } if why.contains("run 1 of n1")),
+        "{broken:?}"
+    );
+    assert_eq!(n6_bound(&transcript(starts(2))?), Verdict::NotExercised);
     Ok(())
 }

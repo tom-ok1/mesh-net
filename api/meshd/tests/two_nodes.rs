@@ -561,6 +561,96 @@ async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> T
 }
 
 #[tokio::test]
+async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() -> TestResult {
+    with_two_nodes("watch", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut steps =
+            run_task_while_publishing(&mut b, &mut served, goto_request(GOTO, 0)).await?;
+        let task = next_task(&mut steps).await?;
+        drop(steps);
+        drop(b);
+
+        let offer = served.offered().await?;
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                Progress { percent: 40 }.encode_to_vec(),
+            )
+            .await?;
+        served.updated(asked).await?;
+
+        let mut b = mesh.b().await?;
+        let watch = |known: Vec<String>| pb::WatchTaskRequest {
+            task_id: task.id.clone(),
+            known_types: known,
+        };
+        let mut resumed = b.watch_task(watch(vec![GOTO.into()])).await?.into_inner();
+        let mut now = next_task(&mut resumed).await?;
+        while now.state() == pb::TaskState::Pending {
+            now = next_task(&mut resumed).await?;
+        }
+        assert_eq!(now.id, task.id);
+        assert_eq!(now.state(), pb::TaskState::Running);
+        assert_eq!(now.type_name, GOTO);
+        assert_eq!(Progress::decode(now.detail.as_slice())?.percent, 40);
+
+        let mut at_owner = a.watch_task(watch(Vec::new())).await?.into_inner();
+        let owned = next_task(&mut at_owner).await?;
+        assert_eq!(owned.state(), pb::TaskState::Running);
+        assert!(owned.type_name.is_empty(), "no known_types, no name");
+
+        let asked = served
+            .update(
+                &offer.id,
+                pb::TaskState::Done,
+                pb::Outcome::Ok,
+                Arrived { x: 3, y: -4 }.encode_to_vec(),
+            )
+            .await?;
+        served.updated(asked).await?;
+        let done = last_task(&mut resumed).await?;
+        assert_eq!(done.outcome(), pb::Outcome::Ok);
+        assert_eq!(
+            Arrived::decode(done.detail.as_slice())?,
+            Arrived { x: 3, y: -4 }
+        );
+        assert_eq!(last_task(&mut at_owner).await?.outcome(), pb::Outcome::Ok);
+
+        let after = b.watch_task(watch(Vec::new())).await?.into_inner();
+        let mut after = after;
+        assert_eq!(
+            last_task(&mut after).await?.outcome(),
+            pb::Outcome::Ok,
+            "a DONE task is still held and read once"
+        );
+
+        let unknown = b
+            .watch_task(pb::WatchTaskRequest {
+                task_id: vec![9; 16],
+                known_types: Vec::new(),
+            })
+            .await
+            .err()
+            .ok_or("an unknown task was followed")?;
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let malformed = b
+            .watch_task(pb::WatchTaskRequest {
+                task_id: vec![9; 3],
+                known_types: Vec::new(),
+            })
+            .await
+            .err()
+            .ok_or("a malformed id was followed")?;
+        assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entity() -> TestResult {
     with_two_nodes("drop", |mesh| async move {
         let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);

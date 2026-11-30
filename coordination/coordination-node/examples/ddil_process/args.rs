@@ -6,10 +6,13 @@ use std::path::PathBuf;
 use coordination_node::NodeId;
 use tracing::level_filters::LevelFilter;
 
+use super::plan::Partition;
+
 pub(crate) const USAGE: &str = "\
 usage:
   ddil_netns [--local | --in-process] [--node PATH] [--report DIR] [--log LEVEL]
-             [--scenario NAME]... [--profile NAME]... [--seed N] [--base-port N]
+             [--scenario NAME]... [--profile NAME]... [--partition K/N] [--seed N]
+             [--base-port N]
       Plays the scenarios of the netns run (docs/adr/0023) and judges them.
       default     Linux only, as root or with CAP_NET_ADMIN: one network namespace
                   per node, a veth pair per link, links shaped with tc netem.
@@ -24,6 +27,10 @@ usage:
                   error, warn, info, debug or trace (default info). --in-process
                   writes no log.
       --scenario, --profile  play only these (repeatable); `--list` shows them.
+      --partition  play only share K of N (1 <= K <= N) of the cells selected (a
+                  cell is a scenario on a profile), dealt out in turn in the order
+                  of the run: cell i, from 0, goes to share i mod N + 1. A share
+                  that holds no cell exits with 2.
       --seed      the seed of every scenario (default 1).
       --base-port --local only: node i listens on base+i (default 47300).
   ddil_netns --list       the scenarios and profiles of the run
@@ -66,6 +73,8 @@ pub(crate) struct Options {
     pub(crate) scenarios: Vec<String>,
     /// Only these profiles, when not empty.
     pub(crate) profiles: Vec<String>,
+    /// Only this share of the cells the filters select, when given.
+    pub(crate) partition: Option<Partition>,
     pub(crate) seed: u64,
     pub(crate) base_port: u16,
     /// The level every node process logs this repository's events from.
@@ -110,6 +119,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
         report: PathBuf::from(DEFAULT_REPORT),
         scenarios: Vec::new(),
         profiles: Vec::new(),
+        partition: None,
         seed: 1,
         base_port: DEFAULT_BASE_PORT,
         log: DEFAULT_LOG,
@@ -127,6 +137,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
             "--report" => options.report = PathBuf::from(value()?),
             "--scenario" => options.scenarios.push(value()?),
             "--profile" => options.profiles.push(value()?),
+            "--partition" => options.partition = Some(partition(&value()?)?),
             "--seed" => options.seed = number(&arg, &value()?)?,
             "--base-port" => options.base_port = number(&arg, &value()?)?,
             "--log" => options.log = level(&value()?)?,
@@ -188,6 +199,12 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
 fn number<T: std::str::FromStr>(arg: &str, text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("`{arg} {text}`: not a number in range"))
+}
+
+fn partition(text: &str) -> Result<Partition, String> {
+    text.split_once('/')
+        .and_then(|(k, n)| Partition::new(k.parse().ok()?, n.parse().ok()?))
+        .ok_or_else(|| format!("`--partition {text}`: K/N with 1 <= K <= N"))
 }
 
 fn level(text: &str) -> Result<LevelFilter, String> {
@@ -253,6 +270,27 @@ mod tests {
         assert!(parse(words("--seed x")).is_err());
         assert!(parse(words("--bogus")).is_err());
         assert!(parse(words("--log loud")).is_err());
+    }
+
+    #[test]
+    fn a_share_is_k_of_n_from_one_and_without_one_every_cell_plays() {
+        let Ok(Mode::Play(share)) = parse(words("--local --profile clear --partition 2/4")) else {
+            panic!("not a play");
+        };
+        assert_eq!(share.partition, Partition::new(2, 4));
+        assert_eq!(share.profiles, ["clear"]);
+        let Ok(Mode::Play(whole)) = parse(words("--local")) else {
+            panic!("not a play");
+        };
+        assert_eq!(whole.partition, None);
+        for bad in ["0/4", "5/4", "1/0", "4", "a/b", "1/2/3", "", "-1/4", "1 /4"] {
+            let refused = parse(["--partition".to_owned(), bad.to_owned()]);
+            assert!(
+                matches!(&refused, Err(why) if why.contains("--partition") && why.contains("K/N")),
+                "{bad}: {refused:?}"
+            );
+        }
+        assert!(parse(words("--partition")).is_err());
     }
 
     #[test]

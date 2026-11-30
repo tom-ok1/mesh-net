@@ -57,8 +57,9 @@
 //                          range, an id of the wrong length, a DONE without an
 //                          outcome, a body, spec or detail too large for one
 //                          message of the mesh, or a Serve stream used out of order
-//     NOT_FOUND            a task this node did not author (CancelTask), or one
-//                          of another entity than the Serve stream's (Update)
+//     NOT_FOUND            a task this node did not author (CancelTask), one it
+//                          does not hold (WatchTask), or one of another entity
+//                          than the Serve stream's (Update)
 //     FAILED_PRECONDITION  the assignee does not accept the task's type, a task
 //                          cannot move to the state asked for, the task has ended,
 //                          or another node owns the entity
@@ -101,6 +102,15 @@ service Mesh {
   // Asks the node that runs a task this node authored to stop it. Asking again
   // sends nothing. The outcome the RunTask stream ends with tells what came of it.
   rpc CancelTask(CancelTaskRequest) returns (Task);
+
+  // Follows a task this node holds, as its author or as the owner of its assignee:
+  // the task as it is now, then each change until DONE; then the stream ends. It
+  // takes up a task whose RunTask stream ended, after the client restarted for
+  // instance, by the id the first message of RunTask carried. A DONE task is sent
+  // once and the stream ends. NOT_FOUND if this node does not hold the task: it
+  // never did, or it has forgotten it, a retention period after DONE or after it
+  // was reported lost, or because the node restarted.
+  rpc WatchTask(WatchTaskRequest) returns (stream Task);
 
   // Serves an entity as one stream: see ServeRequest. When the stream ends, for
   // any reason, the entity is no longer served: the RUNNING tasks the client was
@@ -304,6 +314,13 @@ message Task {
   // At the author only: it has reason to think the owner does not hold the task
   // (unreachable, restarted, or forgot it). A later change clears it.
   bool lost = 13;
+}
+
+message WatchTaskRequest {
+  // The task, 16 bytes.
+  bytes task_id = 1;
+  // Names that fill `type_name` in the tasks sent.
+  repeated string known_types = 2;
 }
 
 message CancelTaskRequest {

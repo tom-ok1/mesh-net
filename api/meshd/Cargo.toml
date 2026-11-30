@@ -17,6 +17,8 @@ tonic = { workspace = true, features = ["server", "router"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 async-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "json"] }
 
 [dev-dependencies]
 messaging-node.workspace = true

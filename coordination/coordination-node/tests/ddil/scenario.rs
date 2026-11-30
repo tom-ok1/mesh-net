@@ -122,6 +122,10 @@ pub(crate) struct Shape {
     pub(crate) stalls: Vec<Stall>,
     /// Beacon datagrams lost, per thousand.
     pub(crate) beacon_loss_permille: u16,
+    /// Packets lost, per thousand, whatever they carry: the loss of a real path
+    /// below a link (docs/adr/0019, L7), which only the netns run gives. The radio
+    /// never loses what a link carries (docs/adr/0002).
+    pub(crate) loss_permille: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

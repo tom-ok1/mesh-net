@@ -6,6 +6,12 @@
 # A run of fewer seeds (`--seeds 1`, and the cells of `cargo xtask check`) is compared
 # as a part of this matrix: a row expected met may be met or not exercised, one
 # expected not-exercised only not exercised, one expected unmet anything.
+# L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): met when every instance is
+# within the bound of the run's condition. `intermittent-5-60 V1` is the V1 sweep: a
+# contact of 5 s in every 60 s carries every task on clear links.
+# A profile written `netns:<profile>` is read by the netns run alone, in place of the
+# in-process line of its profile and row: the rows only it exercises (L7, L8, N6) and
+# the profiles only it plays (lossy-100ms, beacon-loss-50).
 
 clear L1 met
 clear N1 met
@@ -23,6 +29,13 @@ clear T7 met
 clear L4 not-exercised no link of this profile has a rate below the load
 clear L5 not-exercised no link of this profile has a rate
 clear L6 met
+clear L2 met
+clear N2 met
+clear E5 met
+clear V1 met
+clear L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+clear L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+clear N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 limited-9k6 L1 met
 limited-9k6 N1 met
@@ -40,6 +53,13 @@ limited-9k6 T7 met
 limited-9k6 L4 met
 limited-9k6 L5 met
 limited-9k6 L6 not-exercised links_ended_full_queue never rose; on a limited link only a rise is judged
+limited-9k6 L2 met
+limited-9k6 N2 met
+limited-9k6 E5 met
+limited-9k6 V1 met
+limited-9k6 L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+limited-9k6 L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+limited-9k6 N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 limited-64k L1 met
 limited-64k N1 met
@@ -57,6 +77,13 @@ limited-64k T7 met
 limited-64k L4 not-exercised no link of this profile has a rate below the load
 limited-64k L5 met
 limited-64k L6 not-exercised links_ended_full_queue never rose; on a limited link only a rise is judged
+limited-64k L2 met
+limited-64k N2 met
+limited-64k E5 met
+limited-64k V1 met
+limited-64k L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+limited-64k L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+limited-64k N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 disrupted-250ms L1 met
 disrupted-250ms N1 met
@@ -74,6 +101,13 @@ disrupted-250ms T7 met
 disrupted-250ms L4 not-exercised no link of this profile has a rate below the load
 disrupted-250ms L5 not-exercised no link of this profile has a rate
 disrupted-250ms L6 met
+disrupted-250ms L2 met
+disrupted-250ms N2 met
+disrupted-250ms E5 met
+disrupted-250ms V1 met
+disrupted-250ms L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+disrupted-250ms L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+disrupted-250ms N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 disrupted-1s L1 met
 disrupted-1s N1 met
@@ -91,6 +125,13 @@ disrupted-1s T7 met
 disrupted-1s L4 not-exercised no link of this profile has a rate below the load
 disrupted-1s L5 not-exercised no link of this profile has a rate
 disrupted-1s L6 met
+disrupted-1s L2 met
+disrupted-1s N2 met
+disrupted-1s E5 met
+disrupted-1s V1 met
+disrupted-1s L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+disrupted-1s L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+disrupted-1s N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 intermittent-5-30 L1 met
 intermittent-5-30 N1 not-exercised no contact lasts the 45 s (SETTLE) the checkers give links to settle
@@ -108,6 +149,13 @@ intermittent-5-30 T7 met
 intermittent-5-30 L4 not-exercised no link of this profile has a rate below the load
 intermittent-5-30 L5 not-exercised no link of this profile has a rate
 intermittent-5-30 L6 met
+intermittent-5-30 L2 met
+intermittent-5-30 N2 met
+intermittent-5-30 E5 not-exercised no contact lasts the 45 s (SETTLE) the checkers give links to settle
+intermittent-5-30 V1 met
+intermittent-5-30 L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+intermittent-5-30 L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+intermittent-5-30 N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 intermittent-30-300 L1 met
 intermittent-30-300 N1 met
@@ -125,6 +173,13 @@ intermittent-30-300 T7 met
 intermittent-30-300 L4 not-exercised no link of this profile has a rate below the load
 intermittent-30-300 L5 not-exercised no link of this profile has a rate
 intermittent-30-300 L6 met
+intermittent-30-300 L2 met
+intermittent-30-300 N2 met
+intermittent-30-300 E5 met
+intermittent-30-300 V1 not-exercised no contact comes back within the 60 s lifetime of a task created out of contact
+intermittent-30-300 L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+intermittent-30-300 L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+intermittent-30-300 N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 denied-120s L1 met
 denied-120s N1 met
@@ -142,6 +197,13 @@ denied-120s T7 met
 denied-120s L4 not-exercised no link of this profile has a rate below the load
 denied-120s L5 not-exercised no link of this profile has a rate
 denied-120s L6 met
+denied-120s L2 met
+denied-120s N2 met
+denied-120s E5 met
+denied-120s V1 met
+denied-120s L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+denied-120s L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+denied-120s N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
 
 denied-10min L1 met
 denied-10min N1 met
@@ -159,3 +221,72 @@ denied-10min T7 met
 denied-10min L4 not-exercised no link of this profile has a rate below the load
 denied-10min L5 not-exercised no link of this profile has a rate
 denied-10min L6 met
+denied-10min L2 met
+denied-10min N2 met
+denied-10min E5 met
+denied-10min V1 met
+denied-10min L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
+denied-10min L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
+denied-10min N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6
+
+intermittent-5-60 V1 met
+
+# The netns run alone (docs/adr/0031). N6 on every profile it plays; L7 and L8 on the
+# profiles that give them. Its other rows are the in-process lines of the profile. The
+# bounds of L7, L8 and N6 and the lines of lossy-100ms and beacon-loss-50 were figured
+# from the protocol's timers and wait for the first run in CI: a row that may be
+# exercised there is expected met, which a run of one seed may also leave not exercised.
+netns:clear N6 met
+netns:limited-64k N6 met
+netns:limited-9k6 N6 met
+netns:disrupted-250ms N6 met
+netns:intermittent-5-30 N6 met
+netns:denied-120s N6 met
+
+netns:lossy-100ms L1 not-exercised no contact returns in the nominal load
+netns:lossy-100ms N1 met
+netns:lossy-100ms N4 not-exercised no node restarts in the nominal load
+netns:lossy-100ms N9-N11 met
+netns:lossy-100ms D1/E2 not-exercised every node subscribes to every entity in the nominal load
+netns:lossy-100ms E1 met
+netns:lossy-100ms E4 met
+netns:lossy-100ms E6 not-exercised no id has two publishers in the nominal load
+netns:lossy-100ms T1 met
+netns:lossy-100ms T2 met
+netns:lossy-100ms T4 met
+netns:lossy-100ms T6 met
+netns:lossy-100ms T7 met
+netns:lossy-100ms L4 not-exercised no link of this profile has a rate
+netns:lossy-100ms L5 not-exercised no link of this profile has a rate
+netns:lossy-100ms L6 met
+netns:lossy-100ms L2 not-exercised no contact returns in the nominal load
+netns:lossy-100ms N2 met
+netns:lossy-100ms E5 met
+netns:lossy-100ms V1 not-exercised no contact returns in the nominal load
+netns:lossy-100ms L7 met
+netns:lossy-100ms L8 not-exercised this profile loses packets, not beacons alone
+netns:lossy-100ms N6 met
+
+netns:beacon-loss-50 L1 not-exercised no contact returns in the nominal load
+netns:beacon-loss-50 N1 met
+netns:beacon-loss-50 N4 not-exercised no node restarts in the nominal load
+netns:beacon-loss-50 N9-N11 met
+netns:beacon-loss-50 D1/E2 not-exercised every node subscribes to every entity in the nominal load
+netns:beacon-loss-50 E1 met
+netns:beacon-loss-50 E4 met
+netns:beacon-loss-50 E6 not-exercised no id has two publishers in the nominal load
+netns:beacon-loss-50 T1 met
+netns:beacon-loss-50 T2 met
+netns:beacon-loss-50 T4 met
+netns:beacon-loss-50 T6 met
+netns:beacon-loss-50 T7 met
+netns:beacon-loss-50 L4 not-exercised no link of this profile has a rate
+netns:beacon-loss-50 L5 not-exercised no link of this profile has a rate
+netns:beacon-loss-50 L6 met
+netns:beacon-loss-50 L2 not-exercised no contact returns in the nominal load
+netns:beacon-loss-50 N2 met
+netns:beacon-loss-50 E5 met
+netns:beacon-loss-50 V1 not-exercised no contact returns in the nominal load
+netns:beacon-loss-50 L7 not-exercised this profile loses beacons, not packets
+netns:beacon-loss-50 L8 met
+netns:beacon-loss-50 N6 met

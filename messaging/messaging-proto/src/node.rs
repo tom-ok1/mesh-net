@@ -1,4 +1,5 @@
 mod channel;
+mod pull;
 mod request;
 mod schedule;
 
@@ -120,6 +121,7 @@ struct LinkState {
     two_way: bool,
     last_heard: Time,
     schedule: Schedule,
+    asked: BTreeMap<NodeId, Time>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +247,7 @@ impl Node {
                 two_way: false,
                 last_heard: now,
                 schedule,
+                asked: BTreeMap::new(),
             },
         );
         self.forget_link(replaced);
@@ -264,17 +267,32 @@ impl Node {
     }
 
     /// One message arrived on `link`. Invalid, unauthenticated or stale frames are dropped.
+    ///
+    /// Every frame of the link's peer that decodes shows the peer is there and keeps
+    /// the link from the dead interval, since on a slow link a Hello can wait behind
+    /// other frames for longer than that; a Hello that names another sender does not.
+    /// Only a Hello says whom the peer hears, so only a Hello makes the adjacency
+    /// two-way.
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.links.contains_key(&link) {
             return;
         }
         self.at(now);
         self.burst = 0;
-        match Frame::decode(bytes) {
+        let frame = Frame::decode(bytes);
+        if frame
+            .as_ref()
+            .is_ok_and(|decoded| !matches!(decoded, Frame::Hello(_)))
+            && let Some(state) = self.links.get_mut(&link)
+        {
+            state.last_heard = now;
+        }
+        match frame {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
-            Ok(Frame::Data(data)) => self.on_data(now, data),
+            Ok(Frame::Data(data)) => self.on_data(now, link, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
+            Ok(Frame::LsaRequest(request)) => self.on_lsa_request(now, link, request),
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
@@ -525,6 +543,41 @@ impl Node {
             .collect()
     }
 
+    /// Whether `link` is up with a two-way adjacency: the last Hello its peer sent on
+    /// it named this node.
+    ///
+    /// ```
+    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_proto::{Config, LinkId, Node, Run, Time};
+    ///
+    /// let (a_key, b_key) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    /// let (a_id, b_id) = (a_key.node_id(), b_key.node_id());
+    /// let trusted = TrustedKeys::new([a_id, b_id])?;
+    /// let config = Config::default();
+    /// let mut a = Node::new(a_key, trusted.clone(), config, 1, Run::from_raw(1), Time::ZERO)?;
+    /// let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
+    /// let link = LinkId::from_raw(0);
+    /// a.link_up(Time::ZERO, link, b_id);
+    /// b.link_up(Time::ZERO, link, a_id);
+    /// assert!(!a.is_adjacent(link));
+    /// for _ in 0..2 {
+    ///     while let Some(frame) = a.poll_transmit(Time::ZERO, link) {
+    ///         b.receive(Time::ZERO, link, &frame);
+    ///     }
+    ///     while let Some(frame) = b.poll_transmit(Time::ZERO, link) {
+    ///         a.receive(Time::ZERO, link, &frame);
+    ///     }
+    /// }
+    /// assert!(a.is_adjacent(link) && b.is_adjacent(link));
+    /// a.link_down(Time::ZERO, link);
+    /// assert!(!a.is_adjacent(link));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn is_adjacent(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(|state| state.two_way)
+    }
+
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
         let me = self.node_id();
         let before = self.two_way_links();
@@ -664,9 +717,9 @@ impl Node {
     /// Reads `data` here or forwards it. A relayed copy of a request takes as its
     /// deadline the time it arrived plus the time left it carried, by this node's
     /// clock (docs/adr/0026, S11).
-    fn on_data(&mut self, now: Time, data: Data) {
+    fn on_data(&mut self, now: Time, arrived: LinkId, data: Data) {
         if data.dst == self.node_id() {
-            self.deliver_here(data);
+            self.deliver_here(data, Some(arrived));
             return;
         }
         let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));

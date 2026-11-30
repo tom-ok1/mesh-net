@@ -96,15 +96,16 @@ impl<R: RawTransport> Transport for Secured<R> {
         let mut pending = self.pending.lock().await;
         loop {
             tokio::select! {
-                raw = self.raw.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
-                    let (tx, rx) = raw?;
-                    let tls = ServerConnection::new(Arc::clone(&self.server)).map_err(untrusted)?;
-                    pending.push(Box::pin(handshake::<R>(Connection::Server(tls), tx, rx)));
-                }
+                biased;
                 Some(finished) = pending.next(), if !pending.is_empty() => {
                     if let Ok(link) = finished {
                         return Ok(link);
                     }
+                }
+                raw = self.raw.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let (tx, rx) = raw?;
+                    let tls = ServerConnection::new(Arc::clone(&self.server)).map_err(untrusted)?;
+                    pending.push(Box::pin(handshake::<R>(Connection::Server(tls), tx, rx)));
                 }
             }
         }

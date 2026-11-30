@@ -3,7 +3,8 @@
 //! The format is specified in docs/adr/0003-mvp-link-state.md (link frames),
 //! docs/adr/0004-predefined-node-autoconnect.md (announcements) and
 //! docs/adr/0013-publish-to-subscribers.md (Publish, topics and subscriptions), with
-//! the Data header and the run of an LSA of docs/adr/0021 (frame version 3). The
+//! the Data header and the run of an LSA of docs/adr/0021 (frame version 3), and the
+//! request for an LSA of docs/adr/0030 (frame version 4). The
 //! plain values a layer above the messaging layer names (`NodeId`, `Topic`, `Pattern`,
 //! `Event` and its parts)
 //! live in model and are re-exported here (docs/adr/0012, docs/adr/0022). Every value that can
@@ -38,8 +39,8 @@ pub use announce::{
 };
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
 pub use frame::{
-    ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, MAX_FRAME_LEN, Publish, PublishBody,
-    VERSION,
+    ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, Publish,
+    PublishBody, VERSION,
 };
 pub use types::{
     ChannelId, Event, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,

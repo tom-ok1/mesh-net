@@ -109,8 +109,11 @@ coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
 `task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
-contract, not the clients. meshd installs no tracing subscriber (R-019), so it
-prints nothing but the error it exits with.
+contract, not the clients. meshd is the one product crate that installs a tracing
+subscriber (R-019, docs/adr/0029): `meshd run` logs on stderr what it and the
+crates below it emit, filtered by `--log-filter`, else `RUST_LOG`, else `info`, as
+text or, with `--log-format json`, one JSON object a line. Its library, the
+service, installs nothing.
 
 ## The messaging contract
 
@@ -164,7 +167,8 @@ messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing
 without its proc macros. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
-one through a dev dependency. The worked example is the node process of docs/adr/0023,
+one through a dev dependency. The one exemption is meshd, an application itself,
+which installs a `fmt` subscriber on stderr (docs/adr/0029). The worked example is the node process of docs/adr/0023,
 `coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
 an event on stderr.
 
@@ -194,3 +198,23 @@ concrete link there.
 
 The contract is decided in docs/adr/0002: a link is one reliable, ordered, message-oriented
 channel to one peer, and exists only once that peer is authenticated and trusted.
+
+## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
+
+docs/adr/0019 lists what each part promises on denied, disrupted, intermittent and
+limited links; docs/adr/0023 designs the two runs that check the rows, and
+docs/adr/0031 gives the rows that are bounds their numbers. Both runs play the same
+scenarios (`coordination/coordination-node/tests/ddil/`) and judge them with the same
+checkers, which read only what an application saw, and both compare their verdicts
+with `harness/ddil-expectations.txt`.
+
+| Run | What plays a node | Where it runs |
+|-----|-------------------|---------------|
+| In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main in four shares (`--partition K/4`, the job `ddil-cells`) and then the table of them all (`--table`, the job `ddil`; docs/adr/0035) |
+| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`; docs/adr/0036) |
+
+The netns run plays each of its scenarios with the in-process player too and fails
+when a verdict differs (V2). It alone exercises L7 (a path that loses packets), L8
+(lost beacons) and N6 (a process's peak memory). coordination-node's driver takes
+the inputs that are ready at once in an order fixed by its state, so a seed of the
+in-process run gives one transcript (docs/adr/0031).

@@ -89,6 +89,22 @@ impl Recorder for Lines {
             say(&format!("n{node}: cannot write a record: {e}"));
         }
     }
+
+    fn peak_memory_kib(&self) -> Option<u64> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(peak_kib)
+    }
+}
+
+/// The peak resident set size, `VmHWM`, of a `/proc/<pid>/status`, in KiB.
+pub(crate) fn peak_kib(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse().ok())
 }
 
 fn seed(source: &Seed) -> Result<[u8; 32], String> {
@@ -246,6 +262,18 @@ mod tests {
         assert_eq!(parse_clock(" clock  7 "), Some(7));
         assert_eq!(parse_clock("subscribe pattern=x"), None);
         assert_eq!(parse_clock("clock x"), None);
+    }
+
+    #[test]
+    fn the_peak_memory_is_read_from_the_status_of_a_process() {
+        let status =
+            "Name:\tddil_node\nVmPeak:\t  812340 kB\nVmHWM:\t   23456 kB\nVmRSS:\t   20000 kB\n";
+        assert_eq!(peak_kib(status), Some(23_456));
+        assert_eq!(peak_kib("Name:\tx\n"), None);
+        if cfg!(target_os = "linux") {
+            let own = std::fs::read_to_string("/proc/self/status").unwrap();
+            assert!(peak_kib(&own).is_some_and(|kib| kib > 0), "{own}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
