@@ -38,6 +38,27 @@ impl MeshService {
     }
 }
 
+/// A client's stream while it is open: logged at DEBUG when it opens and when it
+/// is dropped, however it ends (docs/adr/0029).
+struct OpenStream {
+    call: &'static str,
+    on: String,
+}
+
+impl OpenStream {
+    fn new(call: &'static str, on: impl Into<String>) -> Self {
+        let on = on.into();
+        tracing::debug!(call, on, "stream opened");
+        Self { call, on }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        tracing::debug!(call = self.call, on = self.on, "stream closed");
+    }
+}
+
 fn stopped() -> Status {
     status(&Error::Stopped)
 }
@@ -108,7 +129,9 @@ impl Mesh for MeshService {
         let names = Names::new(&request.known_types);
         let (records, mut subscription) =
             self.node.subscribe(pattern).await.map_err(|e| status(&e))?;
+        let open = OpenStream::new("Subscribe", request.pattern);
         let events = async_stream::stream! {
+            let _open = open;
             for record in records {
                 yield Ok(entity_event(EntityEvent::Changed(names.record(record))));
             }
@@ -177,7 +200,9 @@ impl Mesh for MeshService {
             .await
             .map_err(|e| status(&e))?;
         let names = Names::new([&request.task_type]);
+        let open = OpenStream::new("RunTask", client.assignee().to_string());
         let views = async_stream::stream! {
+            let _open = open;
             let _subscribed = client;
             while let Some(view) = task.next().await {
                 yield Ok(names.task(view));
@@ -234,8 +259,9 @@ impl Mesh for MeshService {
             kind: kind.as_raw(),
             accepts: server.kinds().iter().map(|k| names.task_type(*k)).collect(),
         };
+        let open = OpenStream::new("Serve", id.as_str());
         Ok(Response::new(Box::pin(served(
-            server, kind, names, opened, inbound,
+            server, kind, names, opened, inbound, open,
         ))))
     }
 }
@@ -263,8 +289,10 @@ fn served(
     names: Names,
     opened: pb::Opened,
     mut inbound: Streaming<pb::ServeRequest>,
+    open: OpenStream,
 ) -> impl Stream<Item = Result<pb::ServeEvent, Status>> + Send {
     async_stream::stream! {
+        let _open = open;
         yield Ok(serve_event(ServeEvent::Opened(opened)));
         loop {
             let heard = tokio::select! {

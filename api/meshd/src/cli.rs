@@ -22,6 +22,7 @@ pub const USAGE: &str = "\
 usage:
   meshd run --seed-file <path> --listen <addr> --socket <path>
             [--trust <node id>]... [--dial <addr>]... [--no-discover]
+            [--log-filter <directives>] [--log-format text|json]
   meshd node-id --seed-file <path>
 
   --seed-file    a file holding the node's 32-byte key seed as 64 hex digits
@@ -30,6 +31,9 @@ usage:
   --trust        the hex id of another node of the mesh (`meshd node-id`)
   --dial         an address to keep a link to regardless of discovery
   --no-discover  link only to --dial and to whoever dials this node
+  --log-filter   what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
+                 without it RUST_LOG, and without that info
+  --log-format   text (the default) or json, one object a line
 
 `meshd node-id` prints the hex id of the node whose key has the seed.";
 
@@ -62,6 +66,20 @@ pub struct Run {
     pub dial: Vec<SocketAddr>,
     /// Whether to find neighbours on every non-loopback interface.
     pub discover: bool,
+    /// What to log, in `RUST_LOG`'s syntax; `None` leaves it to `RUST_LOG`.
+    pub log_filter: Option<String>,
+    /// How each line on stderr is written.
+    pub log_format: LogFormat,
+}
+
+/// How `meshd run` writes its log lines on stderr (docs/adr/0029).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogFormat {
+    /// One readable line an event.
+    #[default]
+    Text,
+    /// One JSON object a line.
+    Json,
 }
 
 /// A command line, seed or id `meshd` cannot use. Its `Debug` is its message, so
@@ -116,6 +134,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
     let mut trust = Vec::new();
     let mut dial = Vec::new();
     let mut discover = true;
+    let mut log_filter = None;
+    let mut log_format = None;
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -128,6 +148,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             "--trust" => trust.push(parse_node_id(&value()?)?),
             "--dial" => dial.push(address(&value()?)?),
             "--no-discover" => discover = false,
+            "--log-filter" => log_filter = Some(value()?),
+            "--log-format" => log_format = Some(format(&value()?)?),
             "-h" | "--help" => return Ok(Command::Help),
             other => return Err(usage(&format!("unknown argument {other:?}"))),
         }
@@ -141,8 +163,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             trust,
             dial,
             discover,
+            log_filter,
+            log_format: log_format.unwrap_or_default(),
         })),
-        Some("node-id") if listen.is_none() && socket.is_none() && trust.is_empty() => {
+        Some("node-id")
+            if listen.is_none()
+                && socket.is_none()
+                && trust.is_empty()
+                && log_filter.is_none()
+                && log_format.is_none() =>
+        {
             Ok(Command::NodeId {
                 seed_file: seed_file?,
             })
@@ -156,6 +186,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
 
 fn usage(what: &str) -> Failure {
     Failure::new(format!("{what}\n\n{USAGE}"))
+}
+
+fn format(text: &str) -> Result<LogFormat, Failure> {
+    match text {
+        "text" => Ok(LogFormat::Text),
+        "json" => Ok(LogFormat::Json),
+        other => Err(usage(&format!(
+            "--log-format is text or json, not {other:?}"
+        ))),
+    }
 }
 
 fn address(text: &str) -> Result<SocketAddr, Failure> {
@@ -243,8 +283,20 @@ mod tests {
                     "[::1]:7301".parse().unwrap()
                 ],
                 discover: false,
+                log_filter: None,
+                log_format: LogFormat::Text,
             }))
         );
+    }
+
+    #[test]
+    fn run_takes_a_log_filter_and_a_log_format() {
+        let line = "run --seed-file /s --listen [::]:7300 --socket /m.sock --log-filter meshd=debug,warn --log-format json";
+        let Ok(Command::Run(run)) = parse(args(line)) else {
+            panic!("not a run");
+        };
+        assert_eq!(run.log_filter.as_deref(), Some("meshd=debug,warn"));
+        assert_eq!(run.log_format, LogFormat::Json);
     }
 
     #[test]
@@ -261,6 +313,9 @@ mod tests {
             "run --seed-file",
             "node-id",
             "node-id --seed-file s --listen [::]:1",
+            "node-id --seed-file s --log-format json",
+            "run --seed-file s --listen [::]:1 --socket m --log-format yaml",
+            "run --seed-file s --listen [::]:1 --socket m --log-filter",
         ];
         for line in bad {
             let failure = parse(args(line)).expect_err(line);

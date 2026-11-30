@@ -109,8 +109,11 @@ coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
 `task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
-contract, not the clients. meshd installs no tracing subscriber (R-019), so it
-prints nothing but the error it exits with.
+contract, not the clients. meshd is the one product crate that installs a tracing
+subscriber (R-019, docs/adr/0029): `meshd run` logs on stderr what it and the
+crates below it emit, filtered by `--log-filter`, else `RUST_LOG`, else `info`, as
+text or, with `--log-format json`, one JSON object a line. Its library, the
+service, installs nothing.
 
 ## The messaging contract
 
@@ -164,7 +167,8 @@ messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing
 without its proc macros. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
-one through a dev dependency. The worked example is the node process of docs/adr/0023,
+one through a dev dependency. The one exemption is meshd, an application itself,
+which installs a `fmt` subscriber on stderr (docs/adr/0029). The worked example is the node process of docs/adr/0023,
 `coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
 an event on stderr.
 
