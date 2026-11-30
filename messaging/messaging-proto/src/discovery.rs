@@ -235,6 +235,7 @@ pub struct Discovery {
     next_announce: Time,
     early_allowed_at: Time,
     jump_settles_at: Time,
+    last_announced_at: Option<Time>,
     capacity_announce_allowed_at: Time,
     startup_left: u8,
     rng: u64,
@@ -290,6 +291,7 @@ impl Discovery {
             next_announce: now,
             early_allowed_at: now,
             jump_settles_at: now,
+            last_announced_at: None,
             capacity_announce_allowed_at: now,
             startup_left: 0,
             rng: rng_seed,
@@ -533,7 +535,7 @@ impl Discovery {
                 .insert(key, now.plus_millis(self.config.announce_interval_ms));
         }
         if now >= self.next_announce {
-            self.announce();
+            self.announce(now);
             let interval = if self.startup_left > 0 {
                 self.startup_left -= 1;
                 self.config.startup_interval_ms
@@ -679,9 +681,10 @@ impl Discovery {
             .is_some_and(|heard| heard.values().any(|h| !h.addrs.as_slice().is_empty()))
     }
 
-    /// Brings the next announcement forward to within the startup interval: at most once
-    /// per announce interval, or for a peer heard for the first time since it was last
-    /// forgotten (`new_peer`) once any jump has settled (docs/adr/0040).
+    /// Brings the next announcement forward to within the startup interval, and no
+    /// sooner than one startup interval after the last: at most once per announce
+    /// interval, or for a peer heard for the first time since it was last forgotten
+    /// (`new_peer`) once any jump has settled (docs/adr/0040).
     fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
         let allowed = if new_peer {
             now >= self.jump_settles_at
@@ -691,7 +694,12 @@ impl Discovery {
         if !allowed {
             return;
         }
-        let soon = now.plus_millis(jittered(&mut self.rng, self.config.startup_interval_ms));
+        let jittered_soon =
+            now.plus_millis(jittered(&mut self.rng, self.config.startup_interval_ms));
+        let floor = self
+            .last_announced_at
+            .map_or(now, |at| at.plus_millis(self.config.startup_interval_ms));
+        let soon = jittered_soon.max(floor);
         if soon < self.next_announce {
             self.next_announce = soon;
             self.early_allowed_at = now.plus_millis(self.config.announce_interval_ms);
@@ -752,7 +760,8 @@ impl Discovery {
         }
     }
 
-    fn announce(&mut self) {
+    fn announce(&mut self, now: Time) {
+        self.last_announced_at = Some(now);
         let full = self.is_full();
         let segments: Vec<(SegmentId, AddrList)> =
             self.segments.iter().map(|(s, a)| (*s, a.clone())).collect();
