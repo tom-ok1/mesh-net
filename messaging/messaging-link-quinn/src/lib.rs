@@ -112,12 +112,13 @@ pub struct QuinnConfig {
     /// whether sent or not: while it holds that many, [`LinkSender::send`] waits
     /// (docs/adr/0026, L17). [`DEFAULT_SEND_WINDOW`] by default.
     ///
-    /// Below it a link takes a message only when its congestion window, which follows
-    /// what the path carries, lets quinn send all of it at once (docs/adr/0039): at
-    /// most [`INITIAL_UNACKNOWLEDGED`] when it starts, and the send window once a fast
-    /// path has shown it carries that much. A small value bounds how stale a message
-    /// can get inside the link on any path, and costs throughput on a fast path with a
-    /// long delay, which can carry no more than this many bytes per round trip.
+    /// Below it a link takes a message in pieces, each only when its congestion
+    /// window, which follows what the path carries, lets quinn send all of it at once
+    /// (docs/adr/0039): at most [`INITIAL_UNACKNOWLEDGED`] when it starts, and the send
+    /// window once a fast path has shown it carries that much. A small value bounds how
+    /// stale a message can get inside the link on any path, and costs throughput on a
+    /// fast path with a long delay, which can carry no more than this many bytes per
+    /// round trip.
     pub send_window: u64,
 }
 
@@ -382,9 +383,10 @@ fn link(
 
 /// The sending half of a QUIC link.
 ///
-/// It writes a message only when quinn sends all of it at once, so that the
-/// connection never holds stream data its congestion window keeps back: quinn sends
-/// no acknowledgement while it does (docs/adr/0039).
+/// It writes a message in pieces, each only when quinn sends all of it at once, so
+/// that the connection never holds stream data its congestion window keeps back,
+/// whatever the size of the message: quinn sends no acknowledgement while it does
+/// (docs/adr/0039).
 #[derive(Debug)]
 pub struct QuinnSender {
     stream: SendStream,
@@ -393,13 +395,13 @@ pub struct QuinnSender {
 }
 
 impl QuinnSender {
-    async fn until(&self, ready: impl Fn(&Gate) -> bool) -> Result<(), LinkError> {
+    async fn until<T>(&self, ready: impl Fn(&Gate) -> Option<T>) -> Result<T, LinkError> {
         loop {
             let changed = self.gate.changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if ready(&self.gate) {
-                return Ok(());
+            if let Some(ready) = ready(&self.gate) {
+                return Ok(ready);
             }
             tokio::select! {
                 () = &mut changed => {}
@@ -419,16 +421,24 @@ impl LinkSender for QuinnSender {
         let mut framed = Vec::with_capacity(message.len() + 4);
         framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(&message);
-        let bytes = u64::try_from(framed.len()).unwrap_or(u64::MAX);
         let mtu = u64::from(self.connection.stats().path.current_mtu);
-        self.until(|gate| gate.take(bytes, mtu)).await?;
-        let sent = self.gate.sent();
-        self.stream
-            .write_all(&framed)
-            .await
-            .map_err(transport_error)?;
-        self.until(|gate| gate.sent() >= sent.saturating_add(bytes))
-            .await
+        let mut rest = framed.as_slice();
+        while !rest.is_empty() {
+            let wanted = u64::try_from(rest.len()).unwrap_or(u64::MAX);
+            let taken = self
+                .until(|gate| Some(gate.take(wanted, mtu)).filter(|&taken| taken > 0))
+                .await?;
+            let (piece, after) = rest.split_at(usize::try_from(taken).unwrap_or(rest.len()));
+            let sent = self.gate.sent();
+            self.stream
+                .write_all(piece)
+                .await
+                .map_err(transport_error)?;
+            self.until(|gate| (gate.sent() >= sent.saturating_add(taken)).then_some(()))
+                .await?;
+            rest = after;
+        }
+        Ok(())
     }
 }
 

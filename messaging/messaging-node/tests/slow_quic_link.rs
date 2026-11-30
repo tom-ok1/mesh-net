@@ -11,6 +11,10 @@
 //! to hand over and the Hellos of the link wait behind what the link holds. The runtime
 //! ends a link that decodes no frame from its peer for 4 s; a node that hears no
 //! publish for [`LONGEST_SILENCE`] has come within reach of that.
+//!
+//! The same two nodes also play a path late by 250 ms each way with no limit of rate,
+//! each publishing a body larger than a link's congestion window when it starts, once
+//! a second (docs/adr/0039).
 
 mod common;
 
@@ -27,15 +31,49 @@ use tokio::net::UdpSocket;
 
 const RATE_BPS: u64 = 9_600;
 const OVERHEAD: usize = 62;
-const BODY: usize = 200;
-const TOPICS: usize = 4;
 const STEP: Duration = Duration::from_millis(250);
 const STEPS_PER_SECOND: u64 = 4;
 const PATIENCE: Duration = Duration::from_secs(30);
-const PLAYED: Duration = Duration::from_mins(1);
 const STAMP: usize = 8;
 const LONGEST_SILENCE: Duration = Duration::from_millis(2_500);
 const WORST_PUBLISH: Duration = Duration::from_secs(6);
+const LARGE_SILENCE: Duration = Duration::from_secs(5);
+
+/// The path both directions of the link take, and what each node publishes on it.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    shape: Shape,
+    topics: usize,
+    body: usize,
+    played: Duration,
+}
+
+/// `limited-9k6` under its nominal load.
+fn nominal_at_9k6() -> Load {
+    Load {
+        shape: Shape {
+            rate_bps: NonZeroU64::new(RATE_BPS),
+            ..Shape::default()
+        },
+        topics: 4,
+        body: 200,
+        played: Duration::from_mins(1),
+    }
+}
+
+/// A path late by 250 ms each way with no limit of rate, and one body of `body`
+/// bytes a second from each node.
+fn large_bodies_250_ms_away(body: usize) -> Load {
+    Load {
+        shape: Shape {
+            delay: Duration::from_millis(250),
+            ..Shape::default()
+        },
+        topics: 1,
+        body,
+        played: Duration::from_secs(20),
+    }
+}
 
 fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
@@ -81,10 +119,13 @@ struct Seen {
     longest_silence: Duration,
 }
 
-fn stamped(air: &Air, node: usize, topic: usize) -> Vec<u8> {
+fn stamped(air: &Air, load: Load, node: usize, topic: usize) -> Vec<u8> {
     let millis = u64::try_from(air.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut body = millis.to_be_bytes().to_vec();
-    body.resize(BODY, u8::try_from(node * TOPICS + topic).unwrap_or(0));
+    body.resize(
+        load.body,
+        u8::try_from(node * load.topics + topic).unwrap_or(0),
+    );
     body
 }
 
@@ -105,9 +146,9 @@ fn adjacent(running: &Running, ids: [NodeId; 2], node: usize) -> bool {
         .is_some_and(|n| n.status().adjacent.contains(&peer(ids, node)))
 }
 
-/// Plays two loaded nodes linked over the relay for [`PLAYED`] after their link is
-/// first up.
-async fn play() -> TestResult<Seen> {
+/// Plays two nodes linked over the relay under `load`, for its time after their link
+/// is first up.
+async fn play(load: Load) -> TestResult<Seen> {
     let seeds = [[21u8; 32], [22u8; 32]];
     let ids: [NodeId; 2] = seeds.map(node_id);
     let front = UdpSocket::bind("127.0.0.1:0").await?;
@@ -125,12 +166,8 @@ async fn play() -> TestResult<Seen> {
     let b_addr = Mutex::new(Some(b.local_addr));
     let b_seen = Mutex::new(None);
     let air = Air::new();
-    let limited = Shape {
-        rate_bps: NonZeroU64::new(RATE_BPS),
-        ..Shape::default()
-    };
-    air.set_shape(0, 1, limited);
-    air.set_shape(1, 0, limited);
+    air.set_shape(0, 1, load.shape);
+    air.set_shape(1, 0, load.shape);
     let (at_a, _) = air.radio(0);
     let (at_b, _) = air.radio(1);
     let ((mut up, _), (_, mut up_out)) = tokio::try_join!(at_a.connect(&1), at_b.accept())?;
@@ -139,7 +176,7 @@ async fn play() -> TestResult<Seen> {
     let mut running = Running::default();
     running.start(a.node);
     running.start(b.node);
-    let load = async {
+    let playing = async {
         for node in &mut running.nodes {
             node.subscribe("load/**".parse::<Pattern>()?)?;
         }
@@ -158,11 +195,11 @@ async fn play() -> TestResult<Seen> {
         };
         let mut step = 0u64;
         let mut last_heard = [seen.up_at; 2];
-        while air.elapsed() < seen.up_at + PLAYED {
+        while air.elapsed() < seen.up_at + load.played {
             if step.is_multiple_of(STEPS_PER_SECOND) {
                 for node in 0..2 {
-                    for t in 0..TOPICS {
-                        let body = stamped(&air, node, t);
+                    for t in 0..load.topics {
+                        let body = stamped(&air, load, node, t);
                         if let Some(n) = running.nodes.get_mut(node) {
                             n.publish(topic(node, t)?, body)?;
                         }
@@ -213,7 +250,7 @@ async fn play() -> TestResult<Seen> {
         )
     };
     tokio::select! {
-        seen = load => seen,
+        seen = playing => seen,
         carried = relay => {
             carried?;
             Err("the relay stopped".into())
@@ -224,7 +261,7 @@ async fn play() -> TestResult<Seen> {
 #[tokio::test(flavor = "current_thread")]
 async fn a_quic_link_at_9600_bit_per_s_loaded_both_ways_stays_up_and_keeps_publishes_fresh()
 -> TestResult {
-    let seen = play().await?;
+    let seen = play(nominal_at_9k6()).await?;
     assert!(
         seen.adjacency_lost.is_empty(),
         "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
@@ -233,5 +270,21 @@ async fn a_quic_link_at_9600_bit_per_s_loaded_both_ways_stays_up_and_keeps_publi
     assert!(seen.publishes >= 100, "{seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= WORST_PUBLISH, "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_link_250_ms_away_carrying_bodies_larger_than_its_window_both_ways_stays_up()
+-> TestResult {
+    for body in [16 * 1024, 32 * 1024] {
+        let seen = play(large_bodies_250_ms_away(body)).await?;
+        assert!(
+            seen.adjacency_lost.is_empty(),
+            "{body} B: adjacency lost (node, time after the link was up): {:?}; {seen:?}",
+            seen.adjacency_lost
+        );
+        assert!(seen.publishes >= 25, "{body} B: {seen:?}");
+        assert!(seen.longest_silence <= LARGE_SILENCE, "{body} B: {seen:?}");
+    }
     Ok(())
 }

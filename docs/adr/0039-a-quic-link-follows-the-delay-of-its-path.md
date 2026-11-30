@@ -71,12 +71,29 @@ the probe timeout longer than the runtime's dead interval of 4 s, and the runtim
 ended the link. A link loaded one way, as the first relay was, never meets this: its
 peer has nothing waiting. Neither does Cubic: its window never binds.
 
+### A message larger than the window
+
+The second design took any message when nothing was in flight, so a message larger
+than the window went into quinn whole and waited behind the window, and the
+acknowledgements with it. A review on 2026-11-30 found it on a path with ample rate
+and a long delay: two nodes 250 ms apart each way, each publishing one body a second
+to the other (the test of the first design with the body and path changed). With
+bodies of 16 KiB or 32 KiB both nodes lost the adjacency 4.6 s after the link came
+up, where the version before this ADR kept it; at the link, with both ends
+backlogged with frames of 32 KiB or 64 KiB, a `send` took up to 12 s against 3.5 s
+before. Each end held a message behind its window and owed the other its
+acknowledgements, as in the first design, until a probe timeout; the acknowledgement
+that came then read as a round trip of 1.4 to 1.9 s on a path of 500 ms, which
+`QueueDelay` took for a queue, cutting the window to its least with slow start over,
+so every message after spanned several round trips, each with acknowledgements held
+back.
+
 ## Decision
 
 messaging-link-quinn has a congestion controller of its own, `QueueDelay`, which
 follows the delay of the path and is configured with no rate; a link takes a
-message only when its congestion window lets quinn send all of it at once, so it
-never holds stream data the window keeps back; and a link asks its peer to hold an
+message in pieces, each only when its congestion window lets quinn send all of it
+at once, so it never holds stream data the window keeps back; and a link asks its peer to hold an
 acknowledgement up to 200 ms, so that it rides on the peer's data. The configured
 send window stays the ceiling.
 
@@ -118,12 +135,17 @@ Each connection gets a transport configuration of its own, whose controllers sha
 `Gate` with the link's sender: the window, the bytes in flight as quinn counted them
 when acknowledgements last came, the bytes the sender wrote since, with 64 bytes for
 each datagram a message takes, the bytes of every datagram sent, and a wake-up on
-each change. `send` waits until the message fits in the window on top of what is in
-flight and written, with a datagram of room left, which is what quinn asks before it
-sends; writes it; and waits until quinn has sent as many bytes, so that the next
-message is weighed against a window that holds this one. With nothing in flight any
-message is taken. So the connection never holds stream data behind its window, and
-never owes an acknowledgement it cannot send. `send` still returns when the link has taken the whole message, so the
+each change. `send` writes a message in pieces: it waits until the window, on top
+of what is in flight and written, has room for a piece with a datagram of room left,
+which is what quinn asks before it sends; writes as much of the message as fits; and
+waits until quinn has sent as many bytes, so that the next piece is weighed against
+a window that holds this one. A piece is at least a datagram's worth, but for the
+last of a message, and with nothing in flight a datagram's worth is taken whatever
+the window, so a message is never starved; a message larger than the window takes
+several round trips. So the connection never holds stream data behind its window,
+whatever the size of the message, and never owes an acknowledgement it cannot
+send. The pieces are written one after another on the one stream, so the frame
+arrives whole and in order. `send` still returns when the link has taken the whole message, so the
 runtime still hands a frame over only when the writer is idle; the frames the window
 keeps back wait in the schedule above, where ADR 0026 orders, replaces and drops
 them.
@@ -201,6 +223,41 @@ The test loaded both ways, 60 s after the link came up, the three side by side:
 | first | from 44 s on | 10.1 | | |
 | after, three runs | never | 1.5 | 3.3 to 4.1 | 221 to 224 |
 
+### Measured, with pieces
+
+The review's cases, on its scratch tests, three builds side by side: "base" is the
+version before this ADR (Cubic), "whole" the second design, which took a message
+whole, and "pieces" this one. Two nodes, each publishing one body a second to the
+other for 40 s after the link came up, with no limit of rate:
+
+| One way | Body | | Adjacency lost | Longest silence (s) | Worst publish (s) | Publishes |
+|---------|------|-|----------------|---------------------|-------------------|-----------|
+| 250 ms | 32 KiB | base | never | 3.55 | 2.54 | 64 |
+| | | whole | at 4.6 s | 10.15 | 3.05 | 34 |
+| | | pieces | never | 2.79 | 2.29 | 74 |
+| 250 ms | 16 KiB | base | never | 3.04 | 2.03 | 76 |
+| | | whole | at 4.6 s | 9.38 | 2.28 | 64 |
+| | | pieces | never | 2.28 | 1.27 | 76 |
+| 250 ms | 4 KiB | base | never | 1.27 | 0.51 | 78 |
+| | | whole | never | 4.06 | 4.82 | 64 |
+| | | pieces | never | 1.77 | 0.76 | 78 |
+| 50 ms | 16 KiB | base | never | 1.52 | 0.51 | 78 |
+| | | whole | never | 1.77 | 0.76 | 78 |
+| | | pieces | never | 1.52 | 0.51 | 78 |
+
+The link alone, 250 ms each way with no limit of rate, both ends backlogged for
+20 s, the longest a `send` took, at either end:
+
+| Frame | base | whole | pieces |
+|-------|------|-------|--------|
+| 32 KiB, five runs | 1.90 to 2.09 s | 2.45 to 2.70 s | 1.50 to 1.75 s |
+| 65 000 bytes, six runs | 2.62 to 3.51 s | 3.15 to 11.96 s | 2.50 to 2.87 s |
+
+The six paths of the relay table moved by 3% at most (unshaped 16 245 998 bytes a
+second, 64 kbit/s 6 389, with losses 22 590), and the test loaded both ways at 9 600 bit/s, three runs, kept the
+adjacency, heard a publish at least every 1.52 s, a publish took 3.55 s at worst,
+and 219 to 225 were delivered.
+
 ### Considered and not taken
 
 The first three were measured in the investigation, on the reproduction at 72 s;
@@ -233,6 +290,10 @@ the rest on the fixtures.
   be told from the writer's own, so the count drifted below what quinn held: the test
   loaded both ways lost the adjacency at 53 s, and the relay at 9 600 bit/s timed the
   connection out. Waiting costs a turn of quinn's driver for each message.
+- **Not taking the round trip of an acknowledgement that followed a probe timeout
+  as a sample.** It would have spared the window the cut after a stall, not the
+  stall; with the pieces no acknowledgement is held back, and the samples after a
+  probe timeout are real ones of a path that lost packets.
 - **Acknowledgements held 25 ms or 500 ms.** 25 ms, quinn's default, sends about one
   acknowledgement alone for each datagram of data on 9 600 bit/s; 500 ms delivered
   226 publishes against 218 at 200 ms in the test loaded both ways, and adds to every
@@ -249,10 +310,10 @@ the rest on the fixtures.
   16 KiB, which ADR 0037 named as the product's own exposure.
 - A slow link carries less than the first design did, about 80% of its rate in
   frames of 379 bytes, since each datagram is about one frame.
-- A message larger than the window, which is taken when nothing is in flight, is
-  held behind the window until it is sent, and the acknowledgements wait with it as
-  above. On 9 600 bit/s that is a message above about 2 500 bytes; L19 already does
-  not promise that such a frame arrives in time.
+- A message larger than the window is sent in pieces over several round trips, its
+  acknowledgements flowing meanwhile; on 9 600 bit/s that is a message above about
+  2 500 bytes, and L19 still does not promise that such a frame arrives within the
+  dead interval.
 - A link that starts on a path with ample rate and a long delay carries less in its
   first one or two round trips than before.
 - On a path whose bottleneck queue is shorter in time than the target (a shallow
@@ -260,8 +321,13 @@ the rest on the fixtures.
   does not slow down for the losses: what it sends a round trip stays bounded by the
   send window, as before.
 - The least round trip is that of the whole connection. A path whose delay rises for
-  good, which a link between two neighbours does not have, would read the rise as a
-  queue and keep the window at its least.
+  good, which a link between two neighbours does not have, reads the rise as a queue
+  and keeps the window at its least: on the review's relay, both ends backlogged with
+  frames of 379 bytes, a path that went from 20 ms to 500 ms each way delivered 60
+  frames in 10 s, against 428 on a path at 500 ms from the start and 428 with Cubic.
+  The pieces do not change that. A least round trip that ages would let a lasting
+  queue, which a loaded slow link always has, pass for the path; it is not decided
+  here.
 - quinn may build the controller of a connection again, for a new path; every
   controller of a connection shares its gate, so the sender follows the one in use.
 - `netns.rs`'s netem limit (ADR 0031) counts the send window in packets of 64 bytes:
@@ -303,7 +369,12 @@ Open, and not decided here:
   (for 60 s after the link is up: neither node loses the adjacency, each hears a
   publish at least every 2.5 s, no publish takes more than 6 s, 100 are delivered;
   the first design lost the adjacency at 44 s and heard nothing for 10.1 s, and with
-  Cubic a publish took up to 16.5 s).
+  Cubic a publish took up to 16.5 s), and
+  `a_quic_link_250_ms_away_carrying_bodies_larger_than_its_window_both_ways_stays_up`
+  (a path late by 250 ms each way with no limit of rate, each node publishing one
+  body a second of 16 KiB, then of 32 KiB, for 20 s each: neither node loses the
+  adjacency, each hears a publish at least every 5 s, 25 are delivered; the second
+  design lost the adjacency at 4.6 s with either).
 - `messaging-link-quinn/tests/paced_path.rs`, in real time:
   `on_9600_bit_s_a_backlogged_link_keeps_the_queue_below_it_short_and_frames_whole_and_fresh`
   (from 12 s to 22 s: no datagram waits more than 3 s for the air, no frame is more
