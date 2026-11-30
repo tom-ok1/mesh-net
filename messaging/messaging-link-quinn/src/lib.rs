@@ -49,6 +49,8 @@ const STREAM_PREAMBLE: u8 = 0x6d;
 const LINK_CONFIRMATION: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The round trip a link assumes until it has measured one (docs/adr/0038).
+const INITIAL_RTT: Duration = Duration::from_secs(1);
 
 type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
 type QuinnLink = Link<QuinnSender, QuinnReceiver>;
@@ -166,6 +168,7 @@ impl QuinnTransport {
         transport_config.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(SetupError::new)?));
         transport_config.send_window(config.send_window);
         transport_config.mtu_discovery_config(None);
+        transport_config.initial_rtt(INITIAL_RTT);
         let transport_config = Arc::new(transport_config);
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server).map_err(SetupError::new)?,
