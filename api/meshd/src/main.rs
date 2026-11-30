@@ -10,7 +10,7 @@ use std::io::Write as _;
 use coordination_node::{Config, node_id};
 use meshd::cli::{self, Command, Failure, LogFormat, Run};
 use meshd::{Socket, serve};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "current_thread")]
@@ -21,9 +21,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id = node_id(cli::read_seed(&seed_file)?);
             writeln!(std::io::stdout().lock(), "{id}")?;
         }
-        Command::Run(run) => self::run(run).await?,
+        Command::Run(run) => self::run(run, Stop::catch()?).await?,
     }
     Ok(())
+}
+
+/// SIGINT and SIGTERM, caught from the moment a `Stop` is made: one that arrives
+/// while meshd starts is taken once it serves.
+struct Stop {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Stop {
+    fn catch() -> Result<Self, Failure> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).map_err(|e| failed("SIGINT", &e))?,
+            terminate: signal(SignalKind::terminate()).map_err(|e| failed("SIGTERM", &e))?,
+        })
+    }
+
+    /// The name of the first of the two signals to arrive.
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
+        }
+    }
 }
 
 /// Installs the subscriber that writes on stderr: `--log-filter`, else `RUST_LOG`,
@@ -48,9 +72,9 @@ fn install_logs(run: &Run) -> Result<(), Failure> {
     installed.map_err(|e| failed("cannot install the log subscriber", &e))
 }
 
-/// Starts the node and serves it until SIGINT or SIGTERM. The socket's file is
-/// removed on the way out.
-async fn run(run: Run) -> Result<(), Failure> {
+/// Starts the node and serves it until `stop` takes SIGINT or SIGTERM. The socket's
+/// file is removed on the way out.
+async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     install_logs(&run)?;
     let seed = cli::read_seed(&run.seed_file)?;
     let socket = Socket::bind(&run.socket)
@@ -59,7 +83,6 @@ async fn run(run: Run) -> Result<(), Failure> {
     config.dial = run.dial;
     config.discover = run.discover;
     let node = coordination_node::start(config).map_err(|e| failed("cannot start the node", &e))?;
-    let mut terminate = signal(SignalKind::terminate()).map_err(|e| failed("SIGTERM", &e))?;
     tracing::info!(
         node_id = %node.node_id,
         listen = %node.local_addr,
@@ -74,10 +97,7 @@ async fn run(run: Run) -> Result<(), Failure> {
         served = serve(node.handle, socket, std::future::pending()) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
-        interrupted = tokio::signal::ctrl_c() => interrupted
-            .map_err(|e| failed("SIGINT", &e))
-            .map(|()| "SIGINT"),
-        _ = terminate.recv() => Ok("SIGTERM"),
+        caught = stop.recv() => Ok(caught),
     };
     match &stopped {
         Ok(reason) => tracing::info!(reason, "meshd is stopping"),

@@ -9,13 +9,18 @@ use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStderr, Command};
 use tonic::transport::Endpoint;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// ENXIO (6 on Linux and macOS): a FIFO opened to write, without blocking, that no
+/// process has open to read.
+const NO_READER: i32 = 6;
 
 const SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
@@ -37,13 +42,33 @@ struct Daemon {
     dir: PathBuf,
 }
 
+fn scratch(name: &str) -> TestResult<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("meshd-logs-{}-{name}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 impl Daemon {
     fn start(name: &str, rust_log: Option<&str>, extra: &[&str]) -> TestResult<Self> {
-        let dir = std::env::temp_dir().join(format!("meshd-logs-{}-{name}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
+        let dir = scratch(name)?;
+        std::fs::write(dir.join("seed"), hex(&SEED))?;
+        Self::spawn(dir, rust_log, extra)
+    }
+
+    /// Starts meshd on a seed file that is a FIFO: meshd reads its seed until the
+    /// writer [`Daemon::seed_writer`] returns is dropped.
+    fn start_on_a_fifo(name: &str) -> TestResult<Self> {
+        let dir = scratch(name)?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("seed"))
+            .status()?;
+        assert!(made.success());
+        Self::spawn(dir, None, &[])
+    }
+
+    fn spawn(dir: PathBuf, rust_log: Option<&str>, extra: &[&str]) -> TestResult<Self> {
         let seed = dir.join("seed");
-        std::fs::write(&seed, hex(&SEED))?;
         let socket = dir.join("meshd.sock");
         let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
         command
@@ -104,19 +129,54 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sends SIGTERM and returns what meshd writes on stderr until it exits.
-    async fn terminate(mut self) -> TestResult<String> {
+    /// Opens the seed FIFO of [`Daemon::start_on_a_fifo`] and writes the seed in it.
+    /// The open succeeds only once meshd has the FIFO open to read, and meshd reads
+    /// until the writer is dropped: until then meshd is reading its seed.
+    async fn seed_writer(&self) -> TestResult<pipe::Sender> {
+        let fifo = self.dir.join("seed");
+        let mut probe = tokio::time::interval(Duration::from_millis(20));
+        let mut writer = tokio::time::timeout(DEADLINE, async {
+            loop {
+                match pipe::OpenOptions::new().open_sender(&fifo) {
+                    Err(e) if e.raw_os_error() == Some(NO_READER) => {
+                        probe.tick().await;
+                    }
+                    opened => return opened,
+                }
+            }
+        })
+        .await??;
+        writer.write_all(hex(&SEED).as_bytes()).await?;
+        Ok(writer)
+    }
+
+    /// Sends the signal `name` (`INT`, `TERM`) to meshd.
+    fn kill(&self, name: &str) -> TestResult {
         let pid = self.child.id().ok_or("meshd already exited")?;
         let killed = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+            .args([&format!("-{name}"), &pid.to_string()])
             .status()?;
         assert!(killed.success());
+        Ok(())
+    }
+
+    /// Waits for meshd to exit, asserts that it exited successfully and removed its
+    /// socket, and returns what it wrote on stderr until then.
+    async fn exit(mut self) -> TestResult<String> {
         let status = tokio::time::timeout(DEADLINE, self.child.wait()).await??;
         let mut rest = String::new();
         self.stderr.into_inner().read_to_string(&mut rest).await?;
+        let socket_left = self.socket.exists();
         drop(std::fs::remove_dir_all(&self.dir));
         assert!(status.success(), "{status}: {rest}");
+        assert!(!socket_left, "meshd left its socket: {rest}");
         Ok(rest)
+    }
+
+    /// Sends SIGTERM and returns what meshd writes on stderr until it exits.
+    async fn terminate(self) -> TestResult<String> {
+        self.kill("TERM")?;
+        self.exit().await
     }
 }
 
@@ -142,6 +202,33 @@ async fn run_logs_its_node_id_and_socket_when_it_serves_and_its_signal_when_it_s
             .any(|l| l.contains("INFO") && l.contains("stopping") && l.contains("SIGTERM")),
         "{rest}"
     );
+    Ok(())
+}
+
+/// docs/adr/0027: meshd stops on SIGINT or SIGTERM and removes its socket. A signal
+/// sent while meshd is still reading its seed, before it binds the socket, is taken
+/// once it serves: it starts, then stops with the signal as the reason.
+#[tokio::test]
+async fn sigint_or_sigterm_while_run_reads_its_seed_stops_it_once_it_serves() -> TestResult {
+    for signal in ["INT", "TERM"] {
+        let daemon = Daemon::start_on_a_fifo(&format!("starting-{signal}"))?;
+        let socket = path(&daemon.socket);
+        let seed = daemon.seed_writer().await?;
+        daemon.kill(signal)?;
+        drop(seed);
+        let rest = daemon.exit().await?;
+        let reason = format!("SIG{signal}");
+        assert!(
+            rest.lines()
+                .any(|l| l.contains("INFO") && l.contains("serving") && l.contains(&socket)),
+            "{reason}: {rest}"
+        );
+        assert!(
+            rest.lines()
+                .any(|l| l.contains("INFO") && l.contains("stopping") && l.contains(&reason)),
+            "{reason}: {rest}"
+        );
+    }
     Ok(())
 }
 
