@@ -203,20 +203,23 @@ fn judge_bound(
 /// unit of L8's bound.
 pub(crate) const ANNOUNCE_MS: Millis = 5_000;
 
-/// A link of this rate or slower gets the bounds of `limited-9k6` (docs/adr/0031):
-/// what it shows is a backlog of the load, not a figure of the protocol.
+/// A link of this rate or slower gets the bounds of `limited-9k6` (docs/adr/0031,
+/// docs/adr/0041): what it shows is a backlog of the load and QUIC's handshake,
+/// not a figure of the protocol.
 pub(crate) const SLOW_LINK_BPS: u64 = 9_600;
 
 /// The bounds of docs/adr/0019 that docs/adr/0031 fills in, for one condition. Each
 /// is what three seeds of the in-process run gave, with a margin, and not a model of
 /// the protocol; those of L7, L8 and N6, which only the netns run gives, are figured
-/// from the protocol's timers and wait for their first run in CI.
+/// from the protocol's timers and wait for their first run in CI; that of N2 on a
+/// slow link is what the netns run gave, with a margin (docs/adr/0041).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bounds {
     /// Contact to adjacency: 5 s and six times the one-way delay.
     pub(crate) l2: Millis,
     /// The last fault to every node reachable: 5 s and twenty times the one-way
-    /// delay; on a path that loses packets or beacons, the bound of L7 or L8 on top.
+    /// delay, on a slow link 12 s; on a path that loses packets or beacons, the
+    /// bound of L7 or L8 on top.
     pub(crate) n2: Millis,
     /// The last fault to every subscriber holding the owner's next version: one
     /// publish interval, 3 s and twenty times the one-way delay, and the bound of L7
@@ -235,6 +238,9 @@ pub(crate) struct Bounds {
 
 /// The longest the bounds of a slow link allow E5 past one publish interval.
 pub(crate) const SLOW_E5_MS: Millis = 10_000;
+
+/// The longest the bounds of a slow link allow N2, before the bound of L7 or L8.
+pub(crate) const SLOW_N2_MS: Millis = 12_000;
 
 /// The longest the bounds of a slow link allow V1.
 pub(crate) const SLOW_V1_MS: Millis = 12_000;
@@ -269,7 +275,7 @@ impl Bounds {
         };
         Self {
             l2,
-            n2: 5_000 + 20 * delay + establish,
+            n2: if slow { SLOW_N2_MS } else { 5_000 + 20 * delay } + establish,
             e5: e5 + establish,
             v1: if slow { SLOW_V1_MS } else { 5_000 + 20 * delay },
             l7,
