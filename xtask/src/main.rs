@@ -27,6 +27,10 @@ Gates:
 DDIL runs (docs/adr/0023):
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
                    prints the table, fails where it differs from harness/ddil-expectations.txt
+  ddil [--seeds N] --partition K/N
+                   share K of N of its cells, added to target/verify/ddil; no table
+                   (the CI jobs `ddil-cells`)
+  ddil --table     the table of the cells already in target/verify/ddil (the CI job `ddil`)
   ddil-netns       builds the examples ddil_node and ddil_netns and runs the netns harness
                    (Linux, sudo -E when not root)
 

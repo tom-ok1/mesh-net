@@ -15,7 +15,7 @@ row of docs/adr/0019.
 | Where | anywhere, paused time, minutes | Linux as root; on a Mac in a privileged container |
 | Repeatable | yes: the same seed gives the same events at the same times | no |
 | Use it | first, and for every question | to confirm on real QUIC, discovery and processes |
-| CI | job `ddil`, on pull requests and pushes to main | job `ddil-netns`, on pull requests |
+| CI | jobs `ddil-cells` (four shares) and `ddil` (the table), on pull requests and pushes to main | job `ddil-netns`, on pull requests |
 
 Start with the in-process run. Go to the netns run when the question is about
 sockets, discovery or separate processes, or when a pull request needs it.
@@ -50,6 +50,17 @@ as underscores; needs cargo-nextest):
 
 It rewrites that cell's files and leaves `table.md` as the last `cargo xtask ddil`
 wrote it.
+
+CI splits the run (docs/adr/0035): each of four jobs plays a share of the cells,
+and one job folds the files of all four into the table. The same locally:
+
+    cargo xtask ddil --partition 2/4   # share 2 of 4 of the cells; clears nothing, no table
+    cargo xtask ddil --table           # the table of the cells in target/verify/ddil
+
+A cell whose file is missing is a difference of the table, so the table of a
+share that did not play fails. The table folds whatever cell files are there, old
+ones too: clear `target/verify/ddil/` before playing the shares into it. The
+`ddil` artifact of CI holds the same files as a local run.
 
 ### Reading a verdict
 

@@ -117,14 +117,15 @@ fn ci_steps(root: &Path) -> Outcome {
     })
 }
 
-/// Share `k` of `n` of the 100-node simulations, `1 <= k <= n`.
+/// Share `k` of `n` of a set of tests, the 100-node simulations or the cells of
+/// `cargo xtask ddil`, `1 <= k <= n`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Partition {
+pub(crate) struct Partition {
     k: u32,
     n: u32,
 }
 
-fn parse_partition(spec: &str) -> Result<Partition, Failure> {
+pub(crate) fn parse_partition(spec: &str) -> Result<Partition, Failure> {
     let bad = || {
         Failure::Gate(format!(
             "--partition takes K/N with 1 <= K <= N, not `{spec}`"
@@ -158,8 +159,8 @@ fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
 }
 
 /// nextest's `count` partition deals the tests left by the filter out in turn, so
-/// the shares together are every simulation, each once.
-fn nextest_partition(part: Partition) -> String {
+/// the shares together are every test the filter selects, each once.
+pub(crate) fn nextest_partition(part: Partition) -> String {
     format!("count:{}/{}", part.k, part.n)
 }
 

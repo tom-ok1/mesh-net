@@ -101,3 +101,7 @@ opt-level = 2
 
 [profile.dev.package.coordination-sim]
 opt-level = 2
+
+# Its tests are the in-process DDIL run (docs/adr/0035).
+[profile.dev.package.coordination-node]
+opt-level = 1

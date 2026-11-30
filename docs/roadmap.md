@@ -152,6 +152,11 @@ only orders them. An item moves into an ADR when work on it starts.
   after a second, so every link of `intermittent-5-30` comes up in every contact and
   V1 is met there. `RuntimeConfig::stable_link_ms` is gone. The DDIL checkers count
   a contact or a task that never finished within a bound that fit.
+- ADR 0035 (proposed, implemented): the dev profile builds coordination-node, whose
+  tests are the in-process DDIL run, at opt-level 1, and CI plays the cells of
+  `cargo xtask ddil` in four shares (`--partition K/4`) and then the table of them
+  all (`--table`); the job had taken 30 minutes. A cell whose file is missing is a
+  difference of the table.
 
 ## Future (not scheduled, each needs its own ADR)
 

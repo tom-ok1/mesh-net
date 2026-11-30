@@ -455,7 +455,9 @@ impl Table {
     }
 
     /// Every way the table differs from `expectations`, either way, for every row of
-    /// every profile of [`PROFILES`]; a profile not played differs in every row.
+    /// every profile of [`PROFILES`]; a profile not played differs in every row. A
+    /// cell of the matrix or a contact of the sweep that was not played is a
+    /// difference too, so a cell whose file is missing cannot leave the table green.
     pub(crate) fn differences(&self, expectations: &Expectations) -> Vec<String> {
         let mut differences = Vec::new();
         for profile in PROFILES {
@@ -474,10 +476,15 @@ impl Table {
                 }
             }
         }
+        for up in SWEEP {
+            let profile = sweep_profile(up).name;
+            if !self.columns.contains_key(&profile) {
+                differences.push(format!("{profile}: the V1 sweep not played"));
+            }
+        }
         let sweep = sweep_profile(V1_CONTACT).name;
-        match self.sweep_v1() {
-            None => differences.push(format!("{sweep}: the V1 sweep not played")),
-            Some(verdict) => differences.extend(self.compare(expectations, &sweep, "V1", &verdict)),
+        if let Some(verdict) = self.sweep_v1() {
+            differences.extend(self.compare(expectations, &sweep, "V1", &verdict));
         }
         for (profile, row) in expectations.by.keys() {
             let known = (PROFILES.contains(&profile.as_str()) && rows().contains(&row.as_str()))
@@ -923,6 +930,45 @@ fn a_table_of_fewer_seeds_is_compared_as_a_part_of_the_matrix() -> Result<(), St
             .iter()
             .any(|d| d.starts_with("clear L1: expected met, was not-exercised"))
     );
+    Ok(())
+}
+
+#[test]
+fn a_cell_whose_file_is_missing_is_a_difference_of_the_table() -> Result<(), String> {
+    let expectations = Expectations::parse("")?;
+    let mut cells: Vec<(String, &str)> = PROFILES
+        .iter()
+        .flat_map(|profile| SCENARIOS.iter().map(|&kind| ((*profile).to_owned(), kind)))
+        .collect();
+    cells.extend(SWEEP.iter().map(|&up| (sweep_profile(up).name, "nominal")));
+    let differences_of = |cells: &[&(String, &str)]| -> Result<Vec<String>, String> {
+        let mut table = Table::default();
+        for (profile, kind) in cells {
+            table
+                .columns
+                .entry(profile.clone())
+                .or_default()
+                .fold_line(&format!("{kind} 1 row L1 met"))?;
+        }
+        Ok(table.differences(&expectations))
+    };
+    let whole = differences_of(&cells.iter().collect::<Vec<_>>())?;
+    for (missing, (profile, kind)) in cells.iter().enumerate() {
+        let others: Vec<&(String, &str)> = cells
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != missing)
+            .map(|(_, cell)| cell)
+            .collect();
+        let found: Vec<String> = differences_of(&others)?
+            .into_iter()
+            .filter(|d| !whole.contains(d))
+            .collect();
+        assert!(
+            !found.is_empty() && found.iter().all(|d| d.starts_with(&format!("{profile}:"))),
+            "without {profile} {kind}: {found:?}"
+        );
+    }
     Ok(())
 }
 
