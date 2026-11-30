@@ -641,7 +641,7 @@ impl Stage<'_> {
         let mut tick = tokio::time::interval(Duration::from_millis(1));
         let start = tick.tick().await;
         if let Some(recording) = &mut self.recording {
-            recording.mark(self.now).await;
+            recording.mark(self.now);
         }
         let mut acts = acts.into_iter().peekable();
         loop {

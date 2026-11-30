@@ -65,7 +65,10 @@ assumes one process.
   reaped after the last one, and the snapshots are taken outside the cell's clock,
   so the player's thread does nothing for them while a cell plays; sampling from
   that thread every second was not taken (verdicts sit 0.5 to 0.7 s from their
-  bounds). `date` stamps the wall times: the harness reads no wall clock (R-001).
+  bounds). The wall times are in UTC: `date` and `ip -ts` stamp them with `TZ` set
+  to it, and the harness reads the wall clock when the cell's clock starts and when
+  it stops, for the clock file alone, an exception to R-001 that labels a
+  diagnostic and decides nothing.
   A diagnostic that cannot run is one line on stderr and never fails a cell.
 
 The four shares, in declared seconds:

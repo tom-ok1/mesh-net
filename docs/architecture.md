@@ -85,7 +85,8 @@ turns a seed into the `NodeId` that `Config::trust` takes. An application in ano
 language runs meshd instead (API crates, below).
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
-does in its own; no other coordination file does (R-001, R-002).
+does in its own; no other coordination file does (R-001, R-002), but the netns harness's
+`examples/ddil_process/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
 
 ## API crates (`api/`)
 

@@ -156,7 +156,8 @@ exercises (L7, L8, N6) and the profiles only it plays. Reports go to
 command above): `summary.txt`, then the same files as above, and each node's log.
 Beside a cell's node logs, its link layer (docs/adr/0036), recorded on namespaces
 only: `<scenario>-<seed>.n<i>.neigh.log` (node i's neighbour table at the start
-and the end, and every change of it between, stamped with the wall time),
+and the end, and every change of it between, stamped with the wall time in UTC,
+as every wall time of the link layer is),
 `.n<i>.qdisc.log` (`tc -s qdisc show` once a second: sent, dropped, backlog),
 `.n<i>.counters.log` (`ip -s ntable` and the ICMPv6, IPv6 and UDPv6 drop and
 error counters of `nstat`), `.clock.log` (the wall time at which the cell's clock
