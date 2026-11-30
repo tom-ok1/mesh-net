@@ -161,6 +161,13 @@ only orders them. An item moves into an ADR when work on it starts.
   (`cargo xtask ddil-netns --partition K/4`, the harness's `--partition K/N`), each
   the whole verdict on its cells, on the cache of the in-process run's jobs; the job
   had taken 31 to 34 minutes, nine tenths of it waiting for scenario time.
+- ADR 0037 (proposed, implemented): the links of the netns run have no neighbour
+  discovery. Each end of a veth pair gets a MAC of the harness's own, so its
+  link-local address is known beforehand, and holds a permanent neighbour entry for
+  the other end, made again when the link comes back into range. On `limited-9k6`
+  the kernel's probes had waited behind seconds of netem queue, failed, and taken
+  links down as `dead`. The send window at low rates and from when N2 and E5 are
+  measured stay open.
 
 ## Future (not scheduled, each needs its own ADR)
 
