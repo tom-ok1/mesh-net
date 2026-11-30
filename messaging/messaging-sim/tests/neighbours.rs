@@ -340,3 +340,71 @@ fn nodes_moving_in_and_out_of_radio_range_stay_within_the_storm_budget_then_sett
 -> Result<(), String> {
     churn_on_a_radio_medium(10..20)
 }
+
+/// Out of range for this long, every link has died and every peer is forgotten.
+const OUT_OF_RANGE_MS: u64 = 25_000;
+/// How much later than its neighbours a node notices that its interface is back: the
+/// runtime reads the interfaces every 2 s.
+const NOTICED_LATE_MS: u64 = 2_000;
+
+/// A line `left - middle - right` where `middle` has the highest id, so both others
+/// dial it, each pair on a switched medium of its own.
+fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]), String> {
+    let mut sim = at(
+        seed,
+        Sim::with_discovery(seed, 3, Config::default(), DISCOVERY),
+    )?;
+    let middle = (0..3).max_by_key(|i| sim.id(*i)).unwrap_or(0);
+    let [left, right] = [(middle + 1) % 3, (middle + 2) % 3];
+    let media = [
+        sim.add_medium(MediumKind::Switched),
+        sim.add_medium(MediumKind::Switched),
+    ];
+    Ok((sim, [left, middle, right], media))
+}
+
+#[test]
+fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
+{
+    for seed in 0..20 {
+        let (mut sim, [left, middle, right], [m_left, m_right]) =
+            line_whose_middle_is_dialed(seed)?;
+        let attach_all = |sim: &mut Sim| {
+            sim.attach(left, m_left);
+            sim.attach(middle, m_left);
+            sim.attach(middle, m_right);
+        };
+        attach_all(&mut sim);
+        sim.attach(right, m_right);
+        at(seed, settled(&mut sim, SETTLE_MS))?;
+        for (node, medium) in [
+            (left, m_left),
+            (middle, m_left),
+            (middle, m_right),
+            (right, m_right),
+        ] {
+            sim.detach(node, medium);
+        }
+        at(seed, sim.run_for(OUT_OF_RANGE_MS))?;
+        assert!(
+            sim.up_links().is_empty(),
+            "seed {seed}: a link outlived the range"
+        );
+
+        attach_all(&mut sim);
+        at(seed, sim.run_for(NOTICED_LATE_MS))?;
+        sim.attach(right, m_right);
+        let noticed = sim.now();
+        let bound_ms = DISCOVERY.select_hold_ms + 2 * DISCOVERY.startup_interval_ms;
+        while !sim.linked_peers(right).contains(&middle) {
+            let waited = sim.now().millis_since(noticed);
+            assert!(
+                waited <= bound_ms,
+                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its interface back"
+            );
+            at(seed, sim.run_for(10))?;
+        }
+        assert!(sim.linked_peers(left).contains(&middle), "seed {seed}");
+    }
+    Ok(())
+}

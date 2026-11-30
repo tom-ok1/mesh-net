@@ -21,8 +21,9 @@ usage:
       --in-process  the in-process player of the tests, under a paused clock, to put
                   its verdicts beside the others (V2).
       --node      the ddil_node example (default: this program).
-      --report    where transcripts, tables and node logs go
-                  (default: target/verify/ddil-netns).
+      --report    where transcripts, tables and node logs go, and on namespaces
+                  each cell's link layer: the neighbour tables, qdiscs and counters
+                  of every namespace (default: target/verify/ddil-netns).
       --log       the level of this repository's events in each node's log: off,
                   error, warn, info, debug or trace (default info). --in-process
                   writes no log.

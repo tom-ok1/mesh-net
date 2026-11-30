@@ -4,9 +4,9 @@
 
 use super::checkers::{
     ANNOUNCE_MS, Bounds, Condition, GRACE, L8_INTERVALS, PEAK_KIB, SETTLE, SLACK, SLOW_E5_MS,
-    SLOW_V1_MS, Verdict, d1_e2, e1, e4, e5, e5_bound, e6, l1, l2, l2_bound, l4, l5, l6, l7,
-    l7_bound, l8, l8_bound, n1, n2, n2_bound, n4, n6, n6_bound, n9_to_n11, t1, t2, t4, t6, t7, v1,
-    v1_bound,
+    SLOW_N2_MS, SLOW_V1_MS, Verdict, d1_e2, e1, e4, e5, e5_bound, e6, l1, l2, l2_bound, l4, l5, l6,
+    l7, l7_bound, l8, l8_bound, n1, n2, n2_bound, n4, n6, n6_bound, n9_to_n11, t1, t2, t4, t6, t7,
+    v1, v1_bound,
 };
 use super::testing::parse;
 use super::transcript::{Mark, Millis, ParseError, Record, Transcript, What};
@@ -758,7 +758,7 @@ fn the_bounds_follow_the_delay_the_publish_interval_the_rate_and_the_losses() ->
     let slow = bounds(condition("limited-9k6", "9600", 0, 0, 0))?;
     assert_eq!(
         (slow.n2, slow.e5, slow.v1),
-        (5_000, 1_000 + SLOW_E5_MS, SLOW_V1_MS)
+        (SLOW_N2_MS, 1_000 + SLOW_E5_MS, SLOW_V1_MS)
     );
     let fast = bounds(condition("limited-64k", "64000", 0, 0, 0))?;
     assert_eq!(fast, clear);
@@ -943,16 +943,20 @@ fn v1_judged_wants_a_task_never_seen_running_unmet_when_the_bound_fits() -> Chec
     Ok(())
 }
 
+/// Three nodes in a line on `profile` at `rate`, whose last fault is at 0 and whose
+/// far end lists every node reachable from `settled` on.
+fn converging(settled: Millis, profile: &str, rate: &str) -> Lines {
+    let mut lines = three_in_a_line(1_000, "n1");
+    lines.extend(three_in_a_line(settled, "n0,n1").into_iter().skip(4));
+    lines.push(condition(profile, rate, 0, 0, 0));
+    lines
+}
+
 #[test]
 fn n2_e5_and_v1_judged_want_every_instance_within_its_bound() -> Checked {
-    let converging = |settled: Millis| {
-        let mut lines = three_in_a_line(1_000, "n1");
-        lines.extend(three_in_a_line(settled, "n0,n1").into_iter().skip(4));
-        lines.push(condition("clear", "-", 0, 0, 0));
-        lines
-    };
-    assert_eq!(n2_bound(&transcript(converging(4_000))?), Verdict::Met);
-    let broken = n2_bound(&transcript(converging(6_000))?);
+    let clear = |settled: Millis| converging(settled, "clear", "-");
+    assert_eq!(n2_bound(&transcript(clear(4_000))?), Verdict::Met);
+    let broken = n2_bound(&transcript(clear(6_000))?);
     assert!(unmet(&broken), "{broken:?}");
     let mut spread_out = spread(true, SETTLE);
     spread_out.push(condition("clear", "-", 0, 0, 0));
@@ -989,6 +993,17 @@ fn n2_e5_and_v1_judged_want_every_instance_within_its_bound() -> Checked {
     assert_eq!(v1_bound(&transcript(contact(34_000))?), Verdict::Met);
     let broken = v1_bound(&transcript(contact(36_000))?);
     assert!(unmet(&broken), "{broken:?}");
+    Ok(())
+}
+
+#[test]
+fn n2_judged_on_a_slow_link_wants_every_instance_within_the_slow_bound() -> Checked {
+    let slow = |settled: Millis| converging(settled, "limited-9k6", "9600");
+    assert_eq!(n2_bound(&transcript(slow(7_500))?), Verdict::Met);
+    let above = n2_bound(&transcript(slow(12_001))?);
+    assert!(unmet(&above), "{above:?}");
+    let fast = n2_bound(&transcript(converging(7_500, "limited-64k", "64000"))?);
+    assert!(unmet(&fast), "{fast:?}");
     Ok(())
 }
 

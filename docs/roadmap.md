@@ -161,6 +161,34 @@ only orders them. An item moves into an ADR when work on it starts.
   (`cargo xtask ddil-netns --partition K/4`, the harness's `--partition K/N`), each
   the whole verdict on its cells, on the cache of the in-process run's jobs; the job
   had taken 31 to 34 minutes, nine tenths of it waiting for scenario time.
+- ADR 0037 (proposed, implemented): the links of the netns run have no neighbour
+  discovery. Each end of a veth pair gets a MAC of the harness's own, so its
+  link-local address is known beforehand, and holds a permanent neighbour entry for
+  the other end, made again when the link comes back into range. On `limited-9k6`
+  the kernel's probes had waited behind seconds of netem queue, failed, and taken
+  links down as `dead`. The send window at low rates and from when N2 and E5 are
+  measured stay open.
+- ADR 0039 (proposed, implemented): a QUIC link has a congestion controller of its
+  own that follows the delay of the path, keeping the queue below it to about two
+  seconds of air on a slow path without throttling a fast or long one, and takes a
+  message only when the window lets quinn send all of it at once, the send window
+  the ceiling: quinn holds its acknowledgements back while stream data waits behind
+  the window, and two loaded ends that both did so stalled until a probe timeout and
+  their link died. Its peer is asked to hold an acknowledgement up to 200 ms so it
+  rides on data. On 9 600 bit/s a frame spends under 3 s in the link instead of 20
+  to 35 s.
+- ADR 0040 (proposed, implemented): a node answers a peer it hears for the first
+  time since it forgot it with an early announcement, whatever early announcements
+  it made before, though no sooner than one startup interval after its last
+  announcement, so newcomers arriving together share one. A node notices its interface back up to 2 s after its neighbours,
+  deaf meanwhile, and a neighbour that had spent its one early announcement per
+  interval on another newcomer left it unlinked for a whole 5 s contact of
+  `intermittent-5-30` (L2 and V1 unmet on the netns run).
+- ADR 0041 (proposed, implemented): N2 on a link of 9 600 bit/s or slower has a
+  bound of its own, 12 s, in both runs. QUIC's handshake alone is about 3.4 s of air
+  a link at that rate, so the netns run, 7.5 s after ADRs 0038 and 0039, could not
+  meet the 5 s the in-process run had given. A link other than QUIC on slow radios
+  is left open.
 
 ## Future (not scheduled, each needs its own ADR)
 

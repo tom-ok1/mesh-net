@@ -85,7 +85,8 @@ turns a seed into the `NodeId` that `Config::trust` takes. An application in ano
 language runs meshd instead (API crates, below).
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
-does in its own; no other coordination file does (R-001, R-002).
+does in its own; no other coordination file does (R-001, R-002), but the netns harness's
+`examples/ddil_process/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
 
 ## API crates (`api/`)
 
@@ -211,7 +212,7 @@ with `harness/ddil-expectations.txt`.
 | Run | What plays a node | Where it runs |
 |-----|-------------------|---------------|
 | In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main in four shares (`--partition K/4`, the job `ddil-cells`) and then the table of them all (`--table`, the job `ddil`; docs/adr/0035) |
-| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`; docs/adr/0036) |
+| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery; docs/adr/0037), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`; docs/adr/0036) |
 
 The netns run plays each of its scenarios with the in-process player too and fails
 when a verdict differs (V2). It alone exercises L7 (a path that loses packets), L8

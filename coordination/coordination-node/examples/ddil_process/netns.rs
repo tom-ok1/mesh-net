@@ -4,16 +4,20 @@
 //! Every node gets a namespace `<tag>-n<i>`, where the tag is [`PREFIX`] and the
 //! harness's process id. Every link of the scenario is one veth pair made straight
 //! into the two namespaces, so only linked nodes share a segment, and each end is
-//! named `ddil<peer>`. IPv6 is on and duplicate address detection off, so the
-//! link-local address that discovery uses (docs/adr/0007) is there as soon as the
-//! link is up. A direction is shaped by a netem qdisc on the egress of its sender's
-//! end. Beacons are lost by an nftables rule on the input of the receiver's
-//! namespace that drops a share of the UDP datagrams to the beacon port arriving on
-//! the end of that link, chosen at random (`numgen random`): netem on a whole link
-//! cannot tell a beacon from a QUIC packet. Deleting a namespace deletes its ends of
-//! the links and its rules.
+//! named `ddil<peer>` and has a MAC of the run's own ([`mac`]). IPv6 is on and
+//! duplicate address detection off, so the link-local address that discovery uses
+//! (docs/adr/0007) is there as soon as the link is up; Linux makes it from the MAC,
+//! so the harness knows it beforehand ([`address`]). A link has no neighbour
+//! discovery: each end holds a permanent entry for the other end's address and MAC
+//! ([`neighbour`], docs/adr/0037). A direction is shaped by a netem qdisc on the
+//! egress of its sender's end. Beacons are lost by an nftables rule on the input of
+//! the receiver's namespace that drops a share of the UDP datagrams to the beacon
+//! port arriving on the end of that link, chosen at random (`numgen random`): netem
+//! on a whole link cannot tell a beacon from a QUIC packet. Deleting a namespace
+//! deletes its ends of the links, their entries and its rules.
 
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::process::Command;
 
 use messaging_node::{DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW};
@@ -132,7 +136,7 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    fn new(program: &'static str, args: &[&str]) -> Self {
+    pub(crate) fn new(program: &'static str, args: &[&str]) -> Self {
         Self {
             program,
             args: args.iter().map(|&a| a.to_owned()).collect(),
@@ -185,8 +189,76 @@ impl Names {
     }
 }
 
-/// Makes the namespaces of `nodes` nodes, with IPv6 on and no duplicate address
-/// detection, and one veth pair per link, up.
+/// The MAC address of `node`'s end of its link to `peer`: locally administered and
+/// unicast (`02`), a zero, then the low two bytes of `node` and of `peer`. The ends
+/// of a link differ, and so do the ends of a node, while the run has fewer than
+/// 65 537 nodes; the harness plays five.
+pub(crate) fn mac(node: usize, peer: usize) -> [u8; 6] {
+    let [.., node_high, node_low] = node.to_be_bytes();
+    let [.., peer_high, peer_low] = peer.to_be_bytes();
+    [0x02, 0x00, node_high, node_low, peer_high, peer_low]
+}
+
+/// The link-local address Linux gives an Ethernet interface with `mac` when it makes
+/// the interface identifier from the MAC (`addr_gen_mode` 0, which [`setup`] sets):
+/// `fe80::/64` and the modified EUI-64 of RFC 4291, appendix A, the MAC with `ff:fe`
+/// in its middle and the universal/local bit flipped.
+pub(crate) fn link_local_of(mac: [u8; 6]) -> Ipv6Addr {
+    let [m0, m1, m2, m3, m4, m5] = mac;
+    Ipv6Addr::from([
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        m0 ^ 0x02,
+        m1,
+        m2,
+        0xff,
+        0xfe,
+        m3,
+        m4,
+        m5,
+    ])
+}
+
+/// The link-local address of `node`'s end of its link to `peer`, the one its
+/// beacons announce and its peer dials.
+pub(crate) fn address(node: usize, peer: usize) -> Ipv6Addr {
+    link_local_of(mac(node, peer))
+}
+
+/// `mac` as `ip` reads and writes it.
+fn written(mac: [u8; 6]) -> String {
+    mac.map(|byte| format!("{byte:02x}")).join(":")
+}
+
+/// The permanent neighbour entry, in `at`'s namespace on its end of the link to
+/// `peer`, of the address and MAC of `peer`'s end: the link has no neighbour
+/// discovery (docs/adr/0037).
+pub(crate) fn neighbour(names: &Names, at: usize, peer: usize) -> Invocation {
+    Invocation::ip(&[
+        "-n",
+        &names.namespace(at),
+        "-6",
+        "neigh",
+        "replace",
+        &address(peer, at).to_string(),
+        "lladdr",
+        &written(mac(peer, at)),
+        "dev",
+        &Names::interface(peer),
+        "nud",
+        "permanent",
+    ])
+}
+
+/// Makes the namespaces of `nodes` nodes, with IPv6 on, no duplicate address
+/// detection and interface identifiers made from the MAC, and one veth pair per
+/// link, each end with its [`mac`], up.
 pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Vec<Invocation> {
     let mut calls = Vec::new();
     for node in 0..nodes {
@@ -202,15 +274,17 @@ pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Ve
             "net.ipv6.conf.default.disable_ipv6=0",
             "net.ipv6.conf.all.accept_dad=0",
             "net.ipv6.conf.default.accept_dad=0",
+            "net.ipv6.conf.default.addr_gen_mode=0",
         ]));
         calls.push(Invocation::ip(&["-n", &ns, "link", "set", "lo", "up"]));
     }
     for &(a, b) in links {
         let (ns_a, ns_b) = (names.namespace(a), names.namespace(b));
         let (end_a, end_b) = (Names::interface(b), Names::interface(a));
+        let (mac_a, mac_b) = (written(mac(a, b)), written(mac(b, a)));
         calls.push(Invocation::ip(&[
-            "link", "add", &end_a, "netns", &ns_a, "type", "veth", "peer", "name", &end_b, "netns",
-            &ns_b,
+            "link", "add", &end_a, "address", &mac_a, "netns", &ns_a, "type", "veth", "peer",
+            "name", &end_b, "address", &mac_b, "netns", &ns_b,
         ]));
     }
     for &(a, b) in links {
@@ -220,27 +294,33 @@ pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Ve
 }
 
 /// Sets both ends of the link between `a` and `b` up or down: in and out of range.
+/// An end that goes down loses its neighbour entries, so each gets the
+/// [`neighbour`] entry for the other again before it is up.
 pub(crate) fn link(names: &Names, a: usize, b: usize, up: bool) -> Vec<Invocation> {
     let state = if up { "up" } else { "down" };
-    [(a, b), (b, a)]
+    let ends = [(a, b), (b, a)];
+    let entries = ends
         .iter()
-        .map(|&(at, peer)| {
-            Invocation::ip(&[
-                "-n",
-                &names.namespace(at),
-                "link",
-                "set",
-                "dev",
-                &Names::interface(peer),
-                state,
-            ])
-        })
-        .collect()
+        .filter(|_| up)
+        .map(|&(at, peer)| neighbour(names, at, peer));
+    let states = ends.iter().map(|&(at, peer)| {
+        Invocation::ip(&[
+            "-n",
+            &names.namespace(at),
+            "link",
+            "set",
+            "dev",
+            &Names::interface(peer),
+            state,
+        ])
+    });
+    entries.chain(states).collect()
 }
 
-/// Lists the link-local IPv6 addresses of `node`'s end of its link to `peer`: empty
-/// until the address is there.
+/// Lists the link-local address of `node`'s end of its link to `peer`, the one
+/// [`address`] derives from its MAC: empty until that address is there.
 pub(crate) fn link_local(names: &Names, node: usize, peer: usize) -> Invocation {
+    let derived = format!("{}/128", address(node, peer));
     Invocation::ip(&[
         "-n",
         &names.namespace(node),
@@ -252,6 +332,8 @@ pub(crate) fn link_local(names: &Names, node: usize, peer: usize) -> Invocation 
         &Names::interface(peer),
         "scope",
         "link",
+        "to",
+        &derived,
     ])
 }
 
@@ -480,18 +562,22 @@ mod tests {
             calls,
             [
                 "ip netns add mddil-42-n0",
-                "ip netns exec mddil-42-n0 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0",
+                "ip netns exec mddil-42-n0 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv6.conf.default.addr_gen_mode=0",
                 "ip -n mddil-42-n0 link set lo up",
                 "ip netns add mddil-42-n1",
-                "ip netns exec mddil-42-n1 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0",
+                "ip netns exec mddil-42-n1 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv6.conf.default.addr_gen_mode=0",
                 "ip -n mddil-42-n1 link set lo up",
                 "ip netns add mddil-42-n2",
-                "ip netns exec mddil-42-n2 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0",
+                "ip netns exec mddil-42-n2 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv6.conf.default.addr_gen_mode=0",
                 "ip -n mddil-42-n2 link set lo up",
-                "ip link add ddil1 netns mddil-42-n0 type veth peer name ddil0 netns mddil-42-n1",
-                "ip link add ddil2 netns mddil-42-n1 type veth peer name ddil1 netns mddil-42-n2",
+                "ip link add ddil1 address 02:00:00:00:00:01 netns mddil-42-n0 type veth peer name ddil0 address 02:00:00:01:00:00 netns mddil-42-n1",
+                "ip link add ddil2 address 02:00:00:01:00:02 netns mddil-42-n1 type veth peer name ddil1 address 02:00:00:02:00:01 netns mddil-42-n2",
+                "ip -n mddil-42-n0 -6 neigh replace fe80::ff:fe01:0 lladdr 02:00:00:01:00:00 dev ddil1 nud permanent",
+                "ip -n mddil-42-n1 -6 neigh replace fe80::ff:fe00:1 lladdr 02:00:00:00:00:01 dev ddil0 nud permanent",
                 "ip -n mddil-42-n0 link set dev ddil1 up",
                 "ip -n mddil-42-n1 link set dev ddil0 up",
+                "ip -n mddil-42-n1 -6 neigh replace fe80::ff:fe02:1 lladdr 02:00:00:02:00:01 dev ddil2 nud permanent",
+                "ip -n mddil-42-n2 -6 neigh replace fe80::ff:fe01:2 lladdr 02:00:00:01:00:02 dev ddil1 nud permanent",
                 "ip -n mddil-42-n1 link set dev ddil2 up",
                 "ip -n mddil-42-n2 link set dev ddil1 up",
             ]
@@ -518,8 +604,124 @@ mod tests {
         );
         assert_eq!(
             link_local(&names, 0, 1).to_string(),
-            "ip -n mddil-7-n0 -6 -o addr show dev ddil1 scope link"
+            "ip -n mddil-7-n0 -6 -o addr show dev ddil1 scope link to fe80::ff:fe00:1/128"
         );
+    }
+
+    #[test]
+    fn back_in_range_both_ends_hold_the_entry_for_the_other_again_before_they_are_up() {
+        let names = Names::of_process(7);
+        assert_eq!(
+            lines(&link(&names, 2, 3, true)),
+            [
+                "ip -n mddil-7-n2 -6 neigh replace fe80::ff:fe03:2 lladdr 02:00:00:03:00:02 dev ddil3 nud permanent",
+                "ip -n mddil-7-n3 -6 neigh replace fe80::ff:fe02:3 lladdr 02:00:00:02:00:03 dev ddil2 nud permanent",
+                "ip -n mddil-7-n2 link set dev ddil3 up",
+                "ip -n mddil-7-n3 link set dev ddil2 up",
+            ]
+        );
+    }
+
+    /// The MAC that `ip link add` gives each end, by namespace and interface.
+    fn macs_made(calls: &[String]) -> std::collections::BTreeMap<(String, String), String> {
+        let mut made = std::collections::BTreeMap::new();
+        for call in calls.iter().filter(|c| c.starts_with("ip link add ")) {
+            let words: Vec<&str> = call.split_whitespace().collect();
+            let [
+                "ip",
+                "link",
+                "add",
+                end,
+                "address",
+                end_mac,
+                "netns",
+                end_ns,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                peer,
+                "address",
+                peer_mac,
+                "netns",
+                peer_ns,
+            ] = words.as_slice()
+            else {
+                panic!("a veth pair with no MAC of the run's own: {call}");
+            };
+            for (ns, interface, mac) in [(end_ns, end, end_mac), (peer_ns, peer, peer_mac)] {
+                let before = made.insert(
+                    ((*ns).to_owned(), (*interface).to_owned()),
+                    (*mac).to_owned(),
+                );
+                assert_eq!(before, None, "{call}");
+            }
+        }
+        made
+    }
+
+    #[test]
+    fn both_ends_of_every_link_of_a_line_hold_a_permanent_entry_for_the_other() {
+        let names = Names::of_process(9);
+        let links = super::super::scenario::Scenario::line(5);
+        let calls = lines(&setup(&names, 5, &links));
+        let made = macs_made(&calls);
+        assert_eq!(made.len(), 2 * links.len());
+        let distinct: std::collections::BTreeSet<&String> = made.values().collect();
+        assert_eq!(distinct.len(), made.len(), "every end has a MAC of its own");
+        let position = |line: &str| calls.iter().position(|c| c == line);
+        for &(a, b) in &links {
+            for (at, peer) in [(a, b), (b, a)] {
+                let (ns, end) = (names.namespace(at), Names::interface(peer));
+                let peers_mac = made
+                    .get(&(names.namespace(peer), Names::interface(at)))
+                    .unwrap_or_else(|| panic!("n{peer} has no end to n{at}"));
+                let octets: Vec<u8> = peers_mac
+                    .split(':')
+                    .map(|octet| u8::from_str_radix(octet, 16).unwrap())
+                    .collect();
+                let peers_address = link_local_of(octets.clone().try_into().unwrap());
+                let entry = format!(
+                    "ip -n {ns} -6 neigh replace {peers_address} lladdr {peers_mac} dev {end} nud permanent"
+                );
+                let pinned = position(&entry).unwrap_or_else(|| panic!("missing: {entry}"));
+                let up = position(&format!("ip -n {ns} link set dev {end} up")).unwrap();
+                assert!(pinned < up, "{entry} before the end is up");
+                assert_eq!(
+                    octets.first().map(|first| first & 0b11),
+                    Some(0b10),
+                    "{peers_mac} is locally administered and unicast"
+                );
+            }
+        }
+        let entries = calls.iter().filter(|c| c.contains(" neigh ")).count();
+        assert_eq!(entries, 2 * links.len(), "one entry per end, no other");
+    }
+
+    #[test]
+    fn the_link_local_address_of_a_mac_is_its_modified_eui_64() {
+        assert_eq!(
+            link_local_of([0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde]).to_string(),
+            "fe80::3656:78ff:fe9a:bcde",
+            "RFC 2464, section 4"
+        );
+        assert_eq!(
+            link_local_of([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]).to_string(),
+            "fe80::5054:ff:fe12:3456"
+        );
+        assert_eq!(
+            link_local_of([0x00, 0x1b, 0x21, 0x0a, 0x0b, 0x0c]).to_string(),
+            "fe80::21b:21ff:fe0a:b0c",
+            "a universal MAC gets the bit set"
+        );
+        assert_eq!(mac(0, 1), [0x02, 0, 0, 0, 0, 0x01]);
+        assert_eq!(mac(1, 0), [0x02, 0, 0, 0x01, 0, 0]);
+        assert_eq!(mac(300, 4), [0x02, 0, 0x01, 0x2c, 0, 0x04]);
+        assert_eq!(written(mac(3, 4)), "02:00:00:03:00:04");
+        assert_eq!(address(0, 1).to_string(), "fe80::ff:fe00:1");
+        assert_eq!(address(1, 0).to_string(), "fe80::ff:fe01:0");
+        assert_eq!(address(300, 4).to_string(), "fe80::1ff:fe2c:4");
+        assert!(address(4, 3).is_unicast_link_local());
     }
 
     #[test]

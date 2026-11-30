@@ -822,6 +822,7 @@ dependencies = [
  "messaging-wire",
  "nix",
  "quinn",
+ "quinn-proto",
  "rustls",
  "socket2",
  "tokio",

@@ -77,11 +77,12 @@ ones too: clear `target/verify/ddil/` before playing the shares into it. The
   starting).
 - L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): each has a verdict,
   every instance within the bound of the run's condition, and a measure, the worst
-  instance. The bounds, `Bounds` in `checkers.rs`: L2 5 s or six times the one-way
-  delay; N2 5 s or twenty times the delay; E5 one publish interval and 3 s or
-  twenty times the delay, on a link of 9 600 bit/s or slower one publish interval
-  and 20 s; V1 5 s or twenty times the delay, 15 s on such a slow link; on a path
-  that loses packets or beacons N2 and E5 get the bound of L7 or L8 on top. L7 is
+  instance. The bounds, `Bounds` in `checkers.rs`, are sums: L2 5 s and six times
+  the one-way delay; N2 5 s and twenty times the delay, on a link of 9 600 bit/s or
+  slower 12 s (docs/adr/0041); E5 one publish interval, 3 s and twenty times the
+  delay, on such a slow link one publish interval and 10 s; V1 5 s and twenty times
+  the delay, 12 s on such a slow link; on a path that loses packets or beacons N2
+  and E5 get the bound of L7 or L8 on top. L7 is
   L2's bound and four announce intervals, L8 eight announce intervals, N6 64 MiB
   a process. The V1 sweep also has a verdict, the line `intermittent-5-60 V1` of
   the expectations: a contact of 5 s carries every task on clear links.
@@ -154,6 +155,15 @@ It compares its verdicts with the same expectations, reading a line
 exercises (L7, L8, N6) and the profiles only it plays. Reports go to
 `target/verify/ddil-netns/` (`target/linux/verify/ddil-netns/` with the Docker
 command above): `summary.txt`, then the same files as above, and each node's log.
+Beside a cell's node logs, its link layer (docs/adr/0036), recorded on namespaces
+only: `<scenario>-<seed>.n<i>.neigh.log` (node i's neighbour table at the start
+and the end, and every change of it between, stamped with the wall time in UTC,
+as every wall time of the link layer is),
+`.n<i>.qdisc.log` (`tc -s qdisc show` once a second: sent, dropped, backlog),
+`.n<i>.counters.log` (`ip -s ntable` and the ICMPv6, IPv6 and UDPv6 drop and
+error counters of `nstat`), `.clock.log` (the wall time at which the cell's clock
+read 0; the node logs and the transcript are on that clock) and `.link-layer.txt`,
+a digest of them on the cell's clock, which CI prints when a share fails.
 Under `sudo` they belong to root. Exit codes: 0 as expected, 1 a verdict differs,
 2 usage, 3 not Linux, 4 the system cannot make namespaces or shape links (the
 message names the missing module), 5 a scenario could not be played, 6 a node

@@ -25,6 +25,7 @@ use tracing::level_filters::LevelFilter;
 
 use super::args::{Backend, Options};
 use super::expectations::Expectations;
+use super::link_layer::{self, Files, Recording};
 use super::netns::{self, Names};
 use super::node::{CLOCK, parse_ready};
 use super::plan::{self, Act, Entry, Place, Timed};
@@ -434,10 +435,22 @@ impl Player for Processes {
         let logs = self.report.join(file_name(&profile.name));
         std::fs::create_dir_all(&logs)
             .map_err(|e| PlayError::Unsupported(format!("{}: {e}", logs.display())))?;
+        let recording = match &testbed {
+            Some(_) => Some(
+                Recording::start(
+                    link_layer::commands(&self.names, scenario.nodes),
+                    Files::new(&logs, &stem(scenario)),
+                    format!("{} on {}", scenario.name, profile.name),
+                )
+                .await,
+            ),
+            None => None,
+        };
         let mut stage = Stage {
             player: self,
             scenario,
             profile,
+            recording,
             testbed,
             seeds,
             ids,
@@ -452,8 +465,14 @@ impl Player for Processes {
         };
         let played = stage.run(acts).await;
         let mut records = std::mem::take(&mut stage.records);
-        if let Some(mut testbed) = stage.testbed.take() {
-            drop(stage);
+        let ended = stage.now;
+        let recording = stage.recording.take();
+        let testbed = stage.testbed.take();
+        drop(stage);
+        if let Some(recording) = recording {
+            recording.finish(ended).await;
+        }
+        if let Some(mut testbed) = testbed {
             for failed in testbed.remove() {
                 say(&format!("not removed: {failed}"));
             }
@@ -461,11 +480,10 @@ impl Player for Processes {
         records.sort_by_key(|r| r.at);
         let transcript = Transcript { records };
         if let Err(e) = played {
-            let partial = self.report.join(file_name(&profile.name)).join(format!(
-                "{}-{}.partial.transcript",
-                file_name(&scenario.name),
-                scenario.seed
-            ));
+            let partial = self
+                .report
+                .join(file_name(&profile.name))
+                .join(format!("{}.partial.transcript", stem(scenario)));
             let mut lines = transcript.lines().join("\n");
             lines.push('\n');
             if std::fs::write(&partial, lines).is_ok() {
@@ -475,6 +493,12 @@ impl Player for Processes {
         }
         Ok(transcript)
     }
+}
+
+/// The start of the name of every file of a cell, but its transcript and table:
+/// `<scenario>-<seed>`.
+fn stem(scenario: &Scenario) -> String {
+    format!("{}-{}", file_name(&scenario.name), scenario.seed)
 }
 
 /// The namespaces and links of one scenario; removed when dropped, so also when the
@@ -587,6 +611,9 @@ struct Stage<'a> {
     player: &'a Processes,
     scenario: &'a Scenario,
     profile: &'a Profile,
+    /// The record of the link layer, on namespaces; before the testbed, so that a
+    /// stage dropped mid-cell stops it before the namespaces go.
+    recording: Option<Recording>,
     testbed: Option<Testbed>,
     seeds: Vec<[u8; 32]>,
     ids: Vec<coordination_node::NodeId>,
@@ -613,6 +640,9 @@ impl Stage<'_> {
     async fn run(&mut self, acts: Vec<Timed>) -> Result<(), PlayError> {
         let mut tick = tokio::time::interval(Duration::from_millis(1));
         let start = tick.tick().await;
+        if let Some(recording) = &mut self.recording {
+            recording.mark(self.now);
+        }
         let mut acts = acts.into_iter().peekable();
         loop {
             tokio::select! {
@@ -662,11 +692,8 @@ impl Stage<'_> {
     /// The file a run of a node writes its stderr to: its log, the lines of the
     /// subscriber of `trace.rs` and the process's own diagnostics.
     fn log(&self, node: usize, run: u32) -> PathBuf {
-        self.logs.join(format!(
-            "{}-{}.n{node}-r{run}.log",
-            file_name(&self.scenario.name),
-            self.scenario.seed
-        ))
+        self.logs
+            .join(format!("{}.n{node}-r{run}.log", stem(self.scenario)))
     }
 
     fn testbed(&self, call: Option<netns::Invocation>) -> Result<(), PlayError> {
@@ -981,6 +1008,25 @@ mod tests {
         }
         let stamp: Millis = task.split(' ').next().unwrap().parse().unwrap();
         assert!(stamp <= offered.at && offered.at - stamp < 1_000, "{task}");
+        let link_layer: Vec<String> = std::fs::read_dir(report.join("clear"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                [
+                    ".neigh.log",
+                    ".qdisc.log",
+                    ".counters.log",
+                    ".clock.log",
+                    ".link-layer.txt",
+                ]
+                .iter()
+                .any(|end| name.ends_with(end))
+            })
+            .collect();
+        assert!(
+            link_layer.is_empty(),
+            "loopback has no link layer to record: {link_layer:?}"
+        );
         std::fs::remove_dir_all(&report).unwrap();
     }
 
