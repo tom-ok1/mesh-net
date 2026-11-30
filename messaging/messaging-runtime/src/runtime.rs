@@ -9,8 +9,8 @@ use messaging_link::{
     NoBeacon, Transport,
 };
 use messaging_proto::{
-    Diagnostic, Discovery, DiscoveryOutput, LinkId, LinkKind, MessageClass, MessageError, Node,
-    Output, PublishDrop, SegmentId, Timeout, Unroutable,
+    Diagnostic, Discovery, DiscoveryOutput, LinkId, LinkKind, LsaRequestDrop, MessageClass,
+    MessageError, Node, Output, PublishDrop, SegmentId, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -209,6 +209,16 @@ fn unroutable(reason: Unroutable) -> &'static str {
     match reason {
         Unroutable::NoRoute => "no-route",
         Unroutable::NoTtl => "no-ttl",
+    }
+}
+
+fn lsa_request_drop(reason: LsaRequestDrop) -> &'static str {
+    match reason {
+        LsaRequestDrop::Untrusted => "untrusted",
+        LsaRequestDrop::NoRoute => "no-route",
+        LsaRequestDrop::NoTtl => "no-ttl",
+        LsaRequestDrop::NotNewer => "not-newer",
+        LsaRequestDrop::Pending => "pending",
     }
 }
 
@@ -1108,6 +1118,86 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::CopyEnded { .. }
             | Diagnostic::LinkFull { .. }
             | Diagnostic::UnsentAtLinkEnd { .. } => self.scheduled(diagnostic),
+            Diagnostic::LsaRequested { .. }
+            | Diagnostic::LsaRequestAnswered { .. }
+            | Diagnostic::LsaRequestForwarded { .. }
+            | Diagnostic::LsaRequestDropped { .. } => self.pulled(diagnostic),
+        }
+    }
+
+    /// Emits a DEBUG, in the span of its link, for each request for an LSA this node
+    /// made, answered, sent on or dropped (docs/adr/0030).
+    fn pulled(&self, diagnostic: &Diagnostic) {
+        match *diagnostic {
+            Diagnostic::LsaRequested {
+                origin,
+                held_seq,
+                link,
+            } => {
+                debug!(parent: &self.link_span(link), origin = %origin, held_seq, "lsa requested");
+            }
+            Diagnostic::LsaRequestAnswered {
+                origin,
+                held_seq,
+                seq,
+                link,
+            } => {
+                debug!(
+                    parent: &self.link_span(link),
+                    origin = %origin,
+                    held_seq,
+                    seq,
+                    "lsa request answered"
+                );
+            }
+            Diagnostic::LsaRequestForwarded {
+                origin,
+                held_seq,
+                from,
+                to,
+            } => {
+                debug!(
+                    parent: &self.link_span(from),
+                    origin = %origin,
+                    held_seq,
+                    to = to.as_raw(),
+                    "lsa request forwarded"
+                );
+            }
+            Diagnostic::LsaRequestDropped {
+                origin,
+                held_seq,
+                link,
+                reason,
+            } => {
+                debug!(
+                    parent: &self.link_span(link),
+                    origin = %origin,
+                    held_seq,
+                    reason = lsa_request_drop(reason),
+                    "lsa request dropped"
+                );
+            }
+            Diagnostic::Malformed { .. }
+            | Diagnostic::Relayed { .. }
+            | Diagnostic::Unroutable { .. }
+            | Diagnostic::Untrusted { .. }
+            | Diagnostic::Unmatched { .. }
+            | Diagnostic::Unopened { .. }
+            | Diagnostic::OldRun { .. }
+            | Diagnostic::StaleResponse { .. }
+            | Diagnostic::StaleNotification { .. }
+            | Diagnostic::TimedOut { .. }
+            | Diagnostic::Retransmitted { .. }
+            | Diagnostic::PublishDropped { .. }
+            | Diagnostic::LsaReplaced { .. }
+            | Diagnostic::LsaExpired { .. }
+            | Diagnostic::CopyReplaced { .. }
+            | Diagnostic::ResponseReplaced { .. }
+            | Diagnostic::CopyExpired { .. }
+            | Diagnostic::CopyEnded { .. }
+            | Diagnostic::LinkFull { .. }
+            | Diagnostic::UnsentAtLinkEnd { .. } => {}
         }
     }
 
@@ -1206,7 +1296,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::StaleResponse { .. }
             | Diagnostic::StaleNotification { .. }
             | Diagnostic::TimedOut { .. }
-            | Diagnostic::Retransmitted { .. } => {}
+            | Diagnostic::Retransmitted { .. }
+            | Diagnostic::LsaRequested { .. }
+            | Diagnostic::LsaRequestAnswered { .. }
+            | Diagnostic::LsaRequestForwarded { .. }
+            | Diagnostic::LsaRequestDropped { .. } => {}
         }
     }
 

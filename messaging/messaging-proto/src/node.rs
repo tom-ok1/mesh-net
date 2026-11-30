@@ -1,4 +1,5 @@
 mod channel;
+mod pull;
 mod request;
 mod schedule;
 
@@ -120,6 +121,7 @@ struct LinkState {
     two_way: bool,
     last_heard: Time,
     schedule: Schedule,
+    asked: BTreeMap<NodeId, Time>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +247,7 @@ impl Node {
                 two_way: false,
                 last_heard: now,
                 schedule,
+                asked: BTreeMap::new(),
             },
         );
         self.forget_link(replaced);
@@ -273,8 +276,9 @@ impl Node {
         match Frame::decode(bytes) {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
-            Ok(Frame::Data(data)) => self.on_data(now, data),
+            Ok(Frame::Data(data)) => self.on_data(now, link, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
+            Ok(Frame::LsaRequest(request)) => self.on_lsa_request(now, link, request),
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
@@ -664,9 +668,9 @@ impl Node {
     /// Reads `data` here or forwards it. A relayed copy of a request takes as its
     /// deadline the time it arrived plus the time left it carried, by this node's
     /// clock (docs/adr/0026, S11).
-    fn on_data(&mut self, now: Time, data: Data) {
+    fn on_data(&mut self, now: Time, arrived: LinkId, data: Data) {
         if data.dst == self.node_id() {
-            self.deliver_here(data);
+            self.deliver_here(data, Some(arrived));
             return;
         }
         let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));

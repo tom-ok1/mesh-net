@@ -6,8 +6,8 @@ use crate::types::{
 };
 use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks (docs/adr/0021).
-pub const VERSION: u8 = 3;
+/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030).
+pub const VERSION: u8 = 4;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
@@ -23,6 +23,7 @@ const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_PUBLISH: u8 = 5;
+const KIND_LSA_REQUEST: u8 = 6;
 
 const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
@@ -50,6 +51,31 @@ pub enum Frame {
     Data(Data),
     /// A signed application payload published to the subscribers of its topic.
     Publish(Publish),
+    /// A request for the LSA of `origin`, sent toward it until a node that holds a
+    /// newer one answers (docs/adr/0030).
+    LsaRequest(LsaRequest),
+}
+
+/// Asks for an LSA of `origin` newer than `held_seq`. The node that receives it
+/// answers with the LSA it holds if that one is newer, and otherwise sends the request
+/// on toward `origin` (docs/adr/0030). Not signed: it carries nothing a node acts on
+/// but the answer, which is.
+///
+/// ```
+/// use messaging_wire::{Frame, LsaRequest, NodeId};
+///
+/// let request = Frame::LsaRequest(LsaRequest { origin: NodeId::from_bytes([1; 32]), held_seq: 7, ttl: 64 });
+/// assert_eq!(Frame::decode(&request.encode())?, request);
+/// # Ok::<(), messaging_wire::DecodeError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LsaRequest {
+    /// The node whose LSA is asked for.
+    pub origin: NodeId,
+    /// The seq of the LSA of `origin` the asking node holds, 0 if it holds none.
+    pub held_seq: u64,
+    /// Remaining hops before the request is no longer sent on.
+    pub ttl: u8,
 }
 
 /// Sent periodically on every link to establish and keep a two-way adjacency.
@@ -499,6 +525,13 @@ impl Frame {
                 out.extend_from_slice(data.payload.as_bytes());
                 out
             }
+            Frame::LsaRequest(request) => {
+                let mut out = header(KIND_LSA_REQUEST, FRAME_HEADER_LEN + NodeId::LEN + 8 + 1);
+                out.extend_from_slice(request.origin.as_bytes());
+                out.extend_from_slice(&request.held_seq.to_be_bytes());
+                out.push(request.ttl);
+                out
+            }
             Frame::Publish(publish) => {
                 let topic = publish.body.topic.as_bytes();
                 let payload = publish.body.payload.as_bytes();
@@ -573,6 +606,16 @@ impl Frame {
                         payload,
                     },
                     signature,
+                })
+            }
+            KIND_LSA_REQUEST => {
+                let origin = NodeId::from_bytes(r.array()?);
+                let held_seq = r.u64()?;
+                let ttl = r.u8()?;
+                Frame::LsaRequest(LsaRequest {
+                    origin,
+                    held_seq,
+                    ttl,
                 })
             }
             kind => return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind))),

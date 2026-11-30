@@ -19,7 +19,9 @@
 //! again, each Data frame it relays and each frame the schedule of a link replaces,
 //! drops or leaves unsent leaves as an [`Output::Diagnostic`] that names the message
 //! and why; each but the relay grows one of its [`Counters`] (docs/adr/0024,
-//! docs/adr/0026).
+//! docs/adr/0026). A node that receives a message stamped with a run of its sender
+//! other than the one it keeps asks the link it arrived on for the sender's LSA
+//! (docs/adr/0030).
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
@@ -61,7 +63,7 @@ mod tree;
 mod window;
 
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
-pub use diagnostic::{Diagnostic, MessageClass, PublishDrop, Timeout, Unroutable};
+pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
 };
