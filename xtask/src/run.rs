@@ -11,6 +11,11 @@ const CANARY: &str = "harness-canary";
 /// never a test that no gate runs.
 const HUNDRED_NODE_TESTS: [&str; 2] = ["100_node", "hundred_nodes"];
 
+/// The crates the simulations of a hundred nodes live in. The simulations build
+/// these and no other (docs/adr/0032). A test with such a name in another crate is
+/// no simulation to the gates: it runs in `check`.
+const SIMULATION_CRATES: [&str; 2] = ["coordination-sim", "messaging-sim"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tests {
     AllButHundredNodes,
@@ -145,21 +150,9 @@ fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
             }
             let filter = nextest_filter(Tests::HundredNodesOnly);
             let share = nextest_partition(part);
-            cargo(
-                root,
-                &[
-                    "nextest",
-                    "run",
-                    "--workspace",
-                    "--exclude",
-                    CANARY,
-                    "--no-tests=pass",
-                    "-E",
-                    &filter,
-                    "--partition",
-                    &share,
-                ],
-            )
+            let mut args = nextest_args(Tests::HundredNodesOnly, &filter);
+            args.extend(["--partition", &share]);
+            cargo(root, &args)
         }
     }
 }
@@ -191,48 +184,82 @@ pub(crate) fn comments(root: &Path, files: &[&str]) -> Outcome {
 fn tests(root: &Path, which: Tests) -> Outcome {
     if tool_available("cargo", &["nextest", "--version"]) {
         let filter = nextest_filter(which);
-        return cargo(
-            root,
-            &[
-                "nextest",
-                "run",
-                "--workspace",
-                "--exclude",
-                CANARY,
-                "--no-tests=pass",
-                "-E",
-                &filter,
-            ],
-        );
+        return cargo(root, &nextest_args(which, &filter));
     }
     if in_ci() {
         return Err(Failure::Gate("cargo-nextest is required in CI".into()));
     }
     eprintln!("  cargo-nextest not installed; falling back to cargo test");
-    let mut args = vec!["test", "--workspace", "--exclude", CANARY, "--all-targets"];
-    args.extend(libtest_filter(which));
-    cargo(root, &args)
+    libtest_runs(which)
+        .iter()
+        .try_for_each(|args| cargo(root, args))
+}
+
+/// The packages cargo builds for `which`.
+fn packages(which: Tests) -> Vec<&'static str> {
+    match which {
+        Tests::AllButHundredNodes => vec!["--workspace", "--exclude", CANARY],
+        Tests::HundredNodesOnly => SIMULATION_CRATES
+            .into_iter()
+            .flat_map(|name| ["-p", name])
+            .collect(),
+    }
+}
+
+fn nextest_args(which: Tests, filter: &str) -> Vec<&str> {
+    let mut args = vec!["nextest", "run"];
+    args.extend(packages(which));
+    args.extend(["--no-tests=pass", "-E", filter]);
+    args
 }
 
 fn nextest_filter(which: Tests) -> String {
-    let hundred_nodes = HUNDRED_NODE_TESTS
+    let names = HUNDRED_NODE_TESTS
         .map(|name| format!("test(~{name})"))
         .join(" | ");
+    let crates = SIMULATION_CRATES
+        .map(|name| format!("package(={name})"))
+        .join(" | ");
+    let hundred_nodes = format!("({names}) & ({crates})");
     match which {
         Tests::AllButHundredNodes => format!("not ({hundred_nodes})"),
         Tests::HundredNodesOnly => hundred_nodes,
     }
 }
 
-fn libtest_filter(which: Tests) -> Vec<&'static str> {
-    let mut args = vec!["--"];
-    for name in HUNDRED_NODE_TESTS {
-        if which == Tests::AllButHundredNodes {
-            args.push("--skip");
+/// The `cargo test` runs that stand in for nextest: the same tests, since libtest
+/// filters by name and cargo by package.
+fn libtest_runs(which: Tests) -> Vec<Vec<&'static str>> {
+    let simulation_crates = || {
+        let mut args = vec!["test"];
+        args.extend(packages(Tests::HundredNodesOnly));
+        args.extend(["--all-targets", "--"]);
+        args
+    };
+    match which {
+        Tests::AllButHundredNodes => {
+            let mut others = vec!["test"];
+            others.extend(packages(which));
+            others.extend(
+                SIMULATION_CRATES
+                    .into_iter()
+                    .flat_map(|name| ["--exclude", name]),
+            );
+            others.push("--all-targets");
+            let mut skipping = simulation_crates();
+            skipping.extend(
+                HUNDRED_NODE_TESTS
+                    .into_iter()
+                    .flat_map(|name| ["--skip", name]),
+            );
+            vec![others, skipping]
         }
-        args.push(name);
+        Tests::HundredNodesOnly => {
+            let mut only = simulation_crates();
+            only.extend(HUNDRED_NODE_TESTS);
+            vec![only]
+        }
     }
-    args
 }
 
 fn step(name: &str, f: impl FnOnce() -> Outcome) -> Outcome {
@@ -301,26 +328,97 @@ fn with_hint(failure: Failure, hint: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{
-        Partition, Tests, libtest_filter, nextest_filter, nextest_partition, parse_partition,
+        Partition, Tests, libtest_runs, nextest_args, nextest_filter, nextest_partition,
+        parse_partition,
     };
 
     #[test]
     fn check_and_ci_split_the_tests_by_the_same_names_and_leave_none_out() {
         let fast = nextest_filter(Tests::AllButHundredNodes);
         let large = nextest_filter(Tests::HundredNodesOnly);
-        assert_eq!(large, "test(~100_node) | test(~hundred_nodes)");
+        assert_eq!(
+            large,
+            "(test(~100_node) | test(~hundred_nodes)) \
+             & (package(=coordination-sim) | package(=messaging-sim))"
+        );
         assert_eq!(fast, format!("not ({large})"));
     }
 
     #[test]
-    fn without_nextest_the_same_names_are_skipped_or_selected() {
+    fn the_simulations_build_their_crates_alone_and_check_builds_the_workspace() {
         assert_eq!(
-            libtest_filter(Tests::AllButHundredNodes),
-            ["--", "--skip", "100_node", "--skip", "hundred_nodes"]
+            nextest_args(Tests::HundredNodesOnly, "f"),
+            [
+                "nextest",
+                "run",
+                "-p",
+                "coordination-sim",
+                "-p",
+                "messaging-sim",
+                "--no-tests=pass",
+                "-E",
+                "f"
+            ]
         );
         assert_eq!(
-            libtest_filter(Tests::HundredNodesOnly),
-            ["--", "100_node", "hundred_nodes"]
+            nextest_args(Tests::AllButHundredNodes, "f"),
+            [
+                "nextest",
+                "run",
+                "--workspace",
+                "--exclude",
+                "harness-canary",
+                "--no-tests=pass",
+                "-E",
+                "f"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_nextest_the_same_names_are_skipped_or_selected_in_the_same_crates() {
+        assert_eq!(
+            libtest_runs(Tests::AllButHundredNodes),
+            [
+                vec![
+                    "test",
+                    "--workspace",
+                    "--exclude",
+                    "harness-canary",
+                    "--exclude",
+                    "coordination-sim",
+                    "--exclude",
+                    "messaging-sim",
+                    "--all-targets"
+                ],
+                vec![
+                    "test",
+                    "-p",
+                    "coordination-sim",
+                    "-p",
+                    "messaging-sim",
+                    "--all-targets",
+                    "--",
+                    "--skip",
+                    "100_node",
+                    "--skip",
+                    "hundred_nodes"
+                ],
+            ]
+        );
+        assert_eq!(
+            libtest_runs(Tests::HundredNodesOnly),
+            [vec![
+                "test",
+                "-p",
+                "coordination-sim",
+                "-p",
+                "messaging-sim",
+                "--all-targets",
+                "--",
+                "100_node",
+                "hundred_nodes"
+            ]]
         );
     }
 
