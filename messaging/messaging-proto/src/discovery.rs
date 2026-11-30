@@ -234,6 +234,7 @@ pub struct Discovery {
     in_flight: BTreeSet<NodeId>,
     next_announce: Time,
     early_allowed_at: Time,
+    jump_settles_at: Time,
     capacity_announce_allowed_at: Time,
     startup_left: u8,
     rng: u64,
@@ -288,6 +289,7 @@ impl Discovery {
             in_flight: BTreeSet::new(),
             next_announce: now,
             early_allowed_at: now,
+            jump_settles_at: now,
             capacity_announce_allowed_at: now,
             startup_left: 0,
             rng: rng_seed,
@@ -331,10 +333,12 @@ impl Discovery {
     /// ones are dropped, as are datagrams on a segment that is not up.
     ///
     /// An announcement from a peer this node should be linked to but is not brings this
-    /// node's next announcement forward to within `startup_interval_ms`, at most once per
-    /// `announce_interval_ms`, so a node that just started learns quickly about the
-    /// peers it must dial. A peer that announced no addresses (it was at its limit) and
-    /// now announces some is dialed at once.
+    /// node's next announcement forward to within `startup_interval_ms`, so a node that
+    /// just started, or whose interface just came back, learns quickly about the peers it
+    /// must dial. A peer this node knew already does so at most once per
+    /// `announce_interval_ms`; one heard for the first time since it was last forgotten
+    /// does so whatever the others did (docs/adr/0040). A peer that announced no
+    /// addresses (it was at its limit) and now announces some is dialed at once.
     ///
     /// A stale announcement from a trusted origin makes this node send the newer copy it
     /// holds for that segment back on it, and a copy of this node's own announcement
@@ -393,12 +397,8 @@ impl Discovery {
         if !was_known {
             self.reselect(now);
         }
-        if has_addrs
-            && !self.links.contains_key(&origin)
-            && !self.is_full()
-            && now >= self.early_allowed_at
-        {
-            self.bring_announcement_forward(now);
+        if has_addrs && !self.links.contains_key(&origin) && !self.is_full() {
+            self.bring_announcement_forward(now, !was_known);
         }
         if let Some(target) = self.targets.get_mut(&origin)
             && has_addrs
@@ -662,6 +662,7 @@ impl Discovery {
             let settled = now.plus_millis(self.config.startup_interval_ms);
             self.next_announce = settled;
             self.early_allowed_at = self.early_allowed_at.max(settled);
+            self.jump_settles_at = settled;
         }
     }
 
@@ -678,8 +679,16 @@ impl Discovery {
             .is_some_and(|heard| heard.values().any(|h| !h.addrs.as_slice().is_empty()))
     }
 
-    fn bring_announcement_forward(&mut self, now: Time) {
-        if now < self.early_allowed_at {
+    /// Brings the next announcement forward to within the startup interval: at most once
+    /// per announce interval, or for a peer heard for the first time since it was last
+    /// forgotten (`new_peer`) once any jump has settled (docs/adr/0040).
+    fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
+        let allowed = if new_peer {
+            now >= self.jump_settles_at
+        } else {
+            now >= self.early_allowed_at
+        };
+        if !allowed {
             return;
         }
         let soon = now.plus_millis(jittered(&mut self.rng, self.config.startup_interval_ms));

@@ -392,6 +392,64 @@ fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
 }
 
 #[test]
+fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() -> TestResult {
+    let [low, later_low, high] = seeds_by_id([1, 2, 3]);
+    let mut higher = discovery(high, &[1, 2, 3])?;
+    higher.segment_up(Time::ZERO, SEG2, addrs("high-on-2")?);
+    let start = Time::from_millis(100);
+    higher.handle_timeout(start);
+    drain(&mut higher);
+
+    higher.receive(start, SEG, &announcement(low, 1, "low")?);
+    let first = higher.poll_timeout();
+    assert!(first.millis_since(start) < CONFIG.startup_interval_ms);
+    higher.handle_timeout(first);
+    assert!(!announces(&drain(&mut higher)).is_empty());
+
+    let heard = first.plus_millis(CONFIG.announce_interval_ms / 4);
+    higher.handle_timeout(heard);
+    assert_eq!(drain(&mut higher), vec![]);
+    higher.receive(heard, SEG2, &announcement(later_low, 1, "later-low")?);
+    let answer = higher.poll_timeout();
+    assert!(
+        answer.millis_since(heard) < CONFIG.startup_interval_ms,
+        "a peer whose interface came up after the first answer waited {} ms for one",
+        answer.millis_since(heard)
+    );
+    higher.handle_timeout(answer);
+    let answered = drain(&mut higher);
+    assert!(
+        answered
+            .iter()
+            .any(|o| matches!(o, DiscoveryOutput::Announce { segment, .. } if *segment == SEG2)),
+        "no announcement on the segment the peer was heard on: {answered:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_peer_heard_for_the_first_time_does_not_announce_before_a_jump_settles() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let mut higher = discovery(high, &[1, 2])?;
+    let jumped = Time::from_millis(CONFIG.announce_interval_ms);
+    higher.handle_timeout(jumped);
+    drain(&mut higher);
+    higher.receive(jumped, SEG, &announcement(high, 5_000, "old-run")?);
+    higher.receive(
+        jumped.plus_millis(1),
+        SEG,
+        &announcement(low, 1, "newcomer")?,
+    );
+    let settled = jumped.plus_millis(CONFIG.startup_interval_ms);
+    assert!(higher.poll_timeout() >= settled);
+    assert_eq!(
+        own_seqs(&run(&mut higher, jumped, settled, 1))?,
+        vec![5_001]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_replayed_announcement_never_readmits_a_forgotten_node() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
