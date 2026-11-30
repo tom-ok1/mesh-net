@@ -24,7 +24,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [nominal, light]
+        include:
+          - name: 9k6-nominal
+            args: --profile limited-9k6 --scenario nominal
+          - name: 9k6-light
+            args: --profile limited-9k6 --scenario light
+          - name: share-3
+            args: --partition 3/4
+          - name: share-4
+            args: --partition 4/4
+          - name: clear-denied-lossy
+            args: --profile clear --profile denied-120s --profile lossy-100ms
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (from rust-toolchain.toml)
@@ -32,7 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: probe
-          save-if: ${{ matrix.scenario == 'nominal' }}
+          save-if: ${{ matrix.name == '9k6-nominal' }}
       - name: iproute2, netem and nftables
         run: |
           command -v nft || { sudo apt-get update && sudo apt-get install -y nftables; }
@@ -44,10 +54,10 @@ jobs:
           sudo modprobe nf_tables || true
       - name: build
         run: cargo build -p coordination-node --example ddil_node --example ddil_netns
-      - name: limited-9k6 ${{ matrix.scenario }}
+      - name: ddil_netns ${{ matrix.args }}
         run: |
           sudo -E target/debug/examples/ddil_netns --node target/debug/examples/ddil_node \
-            --report target/verify/ddil-netns --profile limited-9k6 --scenario ${{ matrix.scenario }}
+            --report target/verify/ddil-netns ${{ matrix.args }}
       - name: Node logs and link layer
         if: always()
         run: |
