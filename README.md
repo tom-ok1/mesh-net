@@ -73,6 +73,7 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
     cargo xtask lint     # static gate, runs when an agent stops
     cargo xtask check    # fast gate (lint + tests but the 100-node simulations), run it before you push
     cargo xtask ci       # full gate, what CI runs on every pull request and push to main
+                         # (there as ci-gate and four shares of `simulations`)
 
 See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer),
 docs/architecture.md (crate boundaries) and docs/adr/.

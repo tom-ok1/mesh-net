@@ -17,7 +17,8 @@ scope for the whole repository; they stay in the application.
 
 - `cargo xtask lint`: static gate (fmt, comments, arch-check, ratchet, clippy); runs when an agent stops
 - `cargo xtask check`: fast gate (lint + tests but the 100-node simulations, doctests); run it yourself before you push; no git hook runs it (docs/adr/0025, docs/adr/0028)
-- `cargo xtask ci`: check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny; CI runs it on every pull request and push to main
+- `cargo xtask ci`: check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny; CI runs it on every pull request and push to main,
+  split into `cargo xtask ci-gate` and `cargo xtask simulations --partition K/4` jobs (docs/adr/0032)
 - `cargo xtask fmt`: format
 
 Done means `cargo xtask check` passes **and** you have evidence the behaviour works

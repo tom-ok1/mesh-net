@@ -30,8 +30,28 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - name: ast-grep
         run: npm install -g @ast-grep/cli
-      - name: cargo xtask ci
-        run: cargo xtask ci
+      - name: cargo xtask ci-gate
+        run: cargo xtask ci-gate
+
+  # The 100-node simulations of `cargo xtask ci`, in four shares that together are
+  # every one of them (docs/adr/0032). In the gate they passed its 30 minutes.
+  simulations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: cargo xtask simulations --partition ${{ matrix.share }}/4
+        run: cargo xtask simulations --partition ${{ matrix.share }}/4
 
   ddil-netns:
     if: github.event_name == 'pull_request'

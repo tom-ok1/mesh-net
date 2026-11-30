@@ -61,8 +61,39 @@ fn static_steps(root: &Path) -> Outcome {
 }
 
 pub(crate) fn ci(root: &Path) -> Outcome {
+    ci_steps(root)?;
+    step("100-node tests", || simulations(root, None))?;
+    eprintln!("\nci: all gates passed");
+    Ok(())
+}
+
+/// `ci` but the 100-node simulations, which CI runs in jobs of their own, a share
+/// each (docs/adr/0032).
+pub(crate) fn ci_gate(root: &Path) -> Outcome {
+    ci_steps(root)?;
+    eprintln!("\nci-gate: all gates passed");
+    Ok(())
+}
+
+/// The 100-node simulations, all of them or the share `partition` names
+/// (docs/adr/0032).
+pub(crate) fn simulations_command(root: &Path, args: &[&str]) -> Outcome {
+    let partition = match args {
+        [] => None,
+        ["--partition", spec] => Some(parse_partition(spec)?),
+        _ => {
+            return Err(Failure::Gate(
+                "usage: cargo xtask simulations [--partition K/N]".into(),
+            ));
+        }
+    };
+    step("100-node tests", || simulations(root, partition))?;
+    eprintln!("\nsimulations: all gates passed");
+    Ok(())
+}
+
+fn ci_steps(root: &Path) -> Outcome {
     check(root)?;
-    step("100-node tests", || tests(root, Tests::HundredNodesOnly))?;
     step("ast-grep rule tests", || {
         exec(
             Command::new("ast-grep")
@@ -78,9 +109,65 @@ pub(crate) fn ci(root: &Path) -> Outcome {
             return Ok(());
         }
         cargo(root, &["deny", "--locked", "check"])
-    })?;
-    eprintln!("\nci: all gates passed");
-    Ok(())
+    })
+}
+
+/// Share `k` of `n` of the 100-node simulations, `1 <= k <= n`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Partition {
+    k: u32,
+    n: u32,
+}
+
+fn parse_partition(spec: &str) -> Result<Partition, Failure> {
+    let bad = || {
+        Failure::Gate(format!(
+            "--partition takes K/N with 1 <= K <= N, not `{spec}`"
+        ))
+    };
+    let (k, n) = spec.split_once('/').ok_or_else(bad)?;
+    let k: u32 = k.parse().map_err(|_| bad())?;
+    let n: u32 = n.parse().map_err(|_| bad())?;
+    if k == 0 || n == 0 || k > n {
+        return Err(bad());
+    }
+    Ok(Partition { k, n })
+}
+
+fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
+    match partition {
+        None => tests(root, Tests::HundredNodesOnly),
+        Some(part) => {
+            if !tool_available("cargo", &["nextest", "--version"]) {
+                return Err(Failure::Gate(
+                    "a share of the simulations needs cargo-nextest".into(),
+                ));
+            }
+            let filter = nextest_filter(Tests::HundredNodesOnly);
+            let share = nextest_partition(part);
+            cargo(
+                root,
+                &[
+                    "nextest",
+                    "run",
+                    "--workspace",
+                    "--exclude",
+                    CANARY,
+                    "--no-tests=pass",
+                    "-E",
+                    &filter,
+                    "--partition",
+                    &share,
+                ],
+            )
+        }
+    }
+}
+
+/// nextest's `count` partition deals the tests left by the filter out in turn, so
+/// the shares together are every simulation, each once.
+fn nextest_partition(part: Partition) -> String {
+    format!("count:{}/{}", part.k, part.n)
 }
 
 pub(crate) fn fmt(root: &Path) -> Outcome {
@@ -213,7 +300,9 @@ fn with_hint(failure: Failure, hint: &str) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tests, libtest_filter, nextest_filter};
+    use super::{
+        Partition, Tests, libtest_filter, nextest_filter, nextest_partition, parse_partition,
+    };
 
     #[test]
     fn check_and_ci_split_the_tests_by_the_same_names_and_leave_none_out() {
@@ -233,5 +322,14 @@ mod tests {
             libtest_filter(Tests::HundredNodesOnly),
             ["--", "100_node", "hundred_nodes"]
         );
+    }
+
+    #[test]
+    fn a_share_of_the_simulations_is_k_of_n_and_nothing_else() {
+        assert_eq!(parse_partition("2/4").ok(), Some(Partition { k: 2, n: 4 }));
+        for bad in ["0/4", "5/4", "1/0", "4", "a/b", "1/2/3", ""] {
+            assert!(parse_partition(bad).is_err(), "{bad}");
+        }
+        assert_eq!(nextest_partition(Partition { k: 3, n: 4 }), "count:3/4");
     }
 }

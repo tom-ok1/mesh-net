@@ -20,6 +20,9 @@ Gates:
   check            fast gate: lint + tests but the 100-node simulations, doctests (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
                    (CI, on every pull request and push to main)
+  ci-gate          ci but the 100-node simulations (the CI job `gate`)
+  simulations [--partition K/N]
+                   the 100-node simulations, or share K of N (the CI jobs `simulations`)
 
 DDIL runs (docs/adr/0023):
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
@@ -47,6 +50,8 @@ fn main() -> ExitCode {
         ["lint"] => run::lint(&root),
         ["check"] => run::check(&root),
         ["ci"] => run::ci(&root),
+        ["ci-gate"] => run::ci_gate(&root),
+        ["simulations", rest @ ..] => run::simulations_command(&root, rest),
         ["fmt"] => run::fmt(&root),
         ["arch-check"] => arch::run(&root),
         ["ratchet"] => ratchet::run(&root),
