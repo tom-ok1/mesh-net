@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use messaging_wire::{Class, Data, Frame, NodeId, Publish, RequestId, Topic};
+use messaging_wire::{Class, Data, Frame, LsaRequest, NodeId, Publish, RequestId, Topic};
 
 use super::{Entry, LinkId, aged};
 use crate::diagnostic::{Diagnostic, PublishDrop, Report};
@@ -146,6 +146,7 @@ pub(super) enum Taken {
 pub(super) struct Schedule {
     link: LinkId,
     owes_hello: bool,
+    lsa_requests: Places<NodeId, LsaRequest>,
     lsas: Places<NodeId, Entry>,
     messages: Places<MessageKey, Message>,
     message_bytes: usize,
@@ -159,6 +160,7 @@ impl Schedule {
         Self {
             link,
             owes_hello: false,
+            lsa_requests: Places::new(),
             lsas: Places::new(),
             messages: Places::new(),
             message_bytes: 0,
@@ -180,8 +182,10 @@ impl Schedule {
                 Class::Notification => notifications += 1,
             }
         }
-        let frames = count(self.lsas.len() + self.messages.len() + self.publishes.len())
-            .saturating_add(u64::from(self.owes_hello));
+        let frames = count(
+            self.lsa_requests.len() + self.lsas.len() + self.messages.len() + self.publishes.len(),
+        )
+        .saturating_add(u64::from(self.owes_hello));
         if frames > 0 {
             report.record(Diagnostic::UnsentAtLinkEnd {
                 link: self.link,
@@ -201,6 +205,18 @@ impl Schedule {
     /// S2.
     pub(super) fn owe_hello(&mut self) {
         self.owes_hello = true;
+    }
+
+    /// Whether a request for the LSA of `origin` waits.
+    pub(super) fn has_lsa_request(&self, origin: &NodeId) -> bool {
+        self.lsa_requests.index.contains_key(origin)
+    }
+
+    /// Puts a request for the LSA of its origin in the control class, after the
+    /// Hello and before the LSAs (docs/adr/0030, P4). The caller queues none for an
+    /// origin one waits for.
+    pub(super) fn queue_lsa_request(&mut self, request: LsaRequest) {
+        self.lsa_requests.push(Some(request.origin), request);
     }
 
     /// S3.
@@ -392,6 +408,9 @@ impl Schedule {
     ) -> Option<Taken> {
         if std::mem::take(&mut self.owes_hello) {
             return Some(Taken::Hello);
+        }
+        if let Some(request) = self.lsa_requests.pop_front() {
+            return Some(Taken::Frame(Frame::LsaRequest(request)));
         }
         while let Some(entry) = self.lsas.pop_front() {
             match aged(&entry, now, hop_decrement_ms) {

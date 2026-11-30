@@ -126,6 +126,19 @@ pub struct Counters {
     /// Frames that waited for a link when it ended, for whatever reason it ended: a
     /// Hello it owed counts as one (docs/adr/0026, S14).
     pub frames_unsent_at_link_end: u64,
+    /// Requests for the LSA of a node this node made, each on the link a message
+    /// stamped with a run of that node it does not hold arrived on (docs/adr/0030).
+    pub lsa_requests_sent: u64,
+    /// Requests for an LSA this node answered with the newer one it held
+    /// (docs/adr/0030).
+    pub lsa_requests_answered: u64,
+    /// Requests for an LSA this node held none newer of and sent on toward the node
+    /// whose LSA was asked for (docs/adr/0030).
+    pub lsa_requests_forwarded: u64,
+    /// Requests for an LSA this node neither answered nor sent on: for a node outside
+    /// the trust list, with no route or ttl left toward it, asked of that node with a
+    /// seq it has not passed, or with one already on its way (docs/adr/0030).
+    pub lsa_requests_dropped: u64,
 }
 
 /// Why a call on a [`Messaging`] node was refused. Nothing changed in the node.

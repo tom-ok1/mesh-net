@@ -147,7 +147,7 @@ impl Node {
     pub(super) fn dispatch(&mut self, link: Option<super::LinkId>, data: Data) {
         match link {
             Some(link) => self.queue_message(link, data, None),
-            None => self.deliver_here(data),
+            None => self.deliver_here(data, None),
         }
     }
 
@@ -173,15 +173,16 @@ impl Node {
         }
     }
 
-    /// The receive rules for a Data frame addressed to this node (M10 to M16).
-    pub(super) fn deliver_here(&mut self, data: Data) {
+    /// The receive rules for a Data frame addressed to this node (M10 to M16), which
+    /// arrived on `arrived` or was sent here by this node.
+    pub(super) fn deliver_here(&mut self, data: Data, arrived: Option<super::LinkId>) {
         let (src, dst) = (data.src, data.dst);
         if src != self.node_id() && !self.trusted.contains(&src) {
             let class = diagnostic::MessageClass::of(&data.class);
             self.diagnose(Diagnostic::Untrusted { src, dst, class });
             return;
         }
-        let order = self.order(src, data.channel);
+        let order = self.order(src, data.channel, arrived);
         let payload = data.payload.into_bytes();
         match data.class {
             Class::Notification => self.take_notification(src, dst, &order, payload),
@@ -277,12 +278,21 @@ impl Node {
     /// Says where a stamped message stands: old unless its run is the run kept for
     /// its sender, and on an open channel follows that run (M11, M12, M13, M14).
     /// Emits `ChannelPeerRestarted` when the channel followed another run, before
-    /// the message.
-    fn order(&mut self, src: NodeId, stamp: Option<ChannelStamp>) -> Order {
+    /// the message. A message of another run that arrived on a link asks on that
+    /// link for the sender's LSA (docs/adr/0030, P1).
+    fn order(
+        &mut self,
+        src: NodeId,
+        stamp: Option<ChannelStamp>,
+        arrived: Option<super::LinkId>,
+    ) -> Order {
         let Some(stamp) = stamp else {
             return Order::Unstamped;
         };
         if self.kept_run(src) != Some(stamp.run) {
+            if let Some(link) = arrived {
+                self.pull_lsa(src, link);
+            }
             return Order::Old(stamp.id, stamp.run);
         }
         let Some(channel) = self.channels.get_mut(&(src, stamp.id)) else {

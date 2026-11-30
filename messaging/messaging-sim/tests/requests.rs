@@ -605,96 +605,172 @@ fn a_notification_delayed_past_a_restart_of_both_ends_does_not_make_the_live_run
 /// A notification's number and when it left.
 type Sent = (u32, Time);
 
-/// Node 0's channel follows node 2's first run. Returns the notifications node 2
-/// sent to node 0 on it after node 2 restarted while the flood of its new LSA
-/// toward node 0 was lost, with when each left, and when node 0 reported the
-/// restart.
-fn restarted_behind_a_lost_lsa(seed: u64) -> TestResult<(Sim, Vec<Sent>, Time)> {
-    let mut sim = Sim::new(seed, 3, Config::default())?;
-    let near = sim.connect(0, 1);
-    sim.connect(1, 2);
+/// A line of `relays + 2` nodes; node 0's channel follows the first run of the last
+/// node, R. R restarts while every link but its own is silent, so that node 0 and
+/// every relay but R's neighbour miss the flood of its new LSA. R then sends node 0
+/// `burst` notifications on the channel every 20 ms, `ticks` times. Returns the sim, R,
+/// the notifications, numbered in the order they left, with when each left, and when
+/// node 0 reported the restart.
+fn restarted_behind_a_lost_lsa(
+    seed: u64,
+    relays: usize,
+    burst: u32,
+    ticks: u32,
+) -> TestResult<(Sim, usize, Vec<Sent>, Time)> {
+    let r = relays + 1;
+    let mut sim = Sim::new(seed, r + 1, Config::default())?;
+    let far: Vec<LinkId> = (0..relays).map(|i| sim.connect(i, i + 1)).collect();
+    sim.connect(relays, r);
     sim.run_for(10_000)?;
     let c = ChannelId::from_bytes([3; 16]);
-    sim.open_channel(0, 2, c)?;
-    sim.open_channel(2, 0, c)?;
-    sim.notify(2, 0, Some(c), &u32::MAX.to_be_bytes())?;
+    sim.open_channel(0, r, c)?;
+    sim.open_channel(r, 0, c)?;
+    sim.notify(r, 0, Some(c), &u32::MAX.to_be_bytes())?;
     sim.run_for(1_000)?;
-    sim.silence(near);
-    sim.restart(2)?;
+    for link in &far {
+        sim.silence(*link);
+    }
+    sim.restart(r)?;
     sim.run_for(500)?;
-    sim.unsilence(near);
-    sim.open_channel(2, 0, c)?;
+    for link in &far {
+        sim.unsilence(*link);
+    }
+    sim.open_channel(r, 0, c)?;
     let mut sent = Vec::new();
-    for k in 0u32..2_500 {
-        match sim.notify(2, 0, Some(c), &k.to_be_bytes()) {
-            Ok(()) => sent.push((k, sim.now())),
-            Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
-            Err(e) => return Err(e),
+    let mut k = 0u32;
+    for _ in 0..ticks {
+        for _ in 0..burst {
+            match sim.notify(r, 0, Some(c), &k.to_be_bytes()) {
+                Ok(()) => {
+                    sent.push((k, sim.now()));
+                    k += 1;
+                }
+                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) => return Err(e),
+            }
         }
         sim.run_for(20)?;
     }
     sim.run_for(1_000)?;
-    let peer = sim.id(2).ok_or("no node 2")?;
+    let peer = sim.id(r).ok_or("no node R")?;
     let restarted = sim
         .events(0)
         .iter()
         .find(|(_, e)| *e == Event::Restarted(peer))
         .map(|(at, _)| *at)
         .ok_or("the restart was never reported")?;
-    Ok((sim, sent, restarted))
+    Ok((sim, r, sent, restarted))
 }
 
-#[test]
-fn a_restarted_node_is_heard_on_its_channels_once_its_lsa_has_crossed() -> TestResult {
+/// Checks what node 0 heard from R after R restarted behind a lost flood: one
+/// notification of the old run, then every notification from the `dropped` first
+/// on, each dropped one counted as old, the restart and the channel's restart
+/// reported before the first heard, and the restart learned within `bound_ms` of
+/// the first notification R sent. Returns the time from that first notification
+/// to the restart, and how many were dropped.
+fn heard_again_within(
+    seed: u64,
+    (sim, r, sent, restarted): &(Sim, usize, Vec<Sent>, Time),
+    bound_ms: u64,
+) -> TestResult<(u64, usize)> {
     let c = ChannelId::from_bytes([3; 16]);
+    let peer = sim.id(*r).ok_or("no node R")?;
+    let got = received_on(sim, 0, c);
+    assert_eq!(got.first(), Some(&u32::MAX), "seed {seed}: the old run's");
+    let heard = got.get(1..).unwrap_or_default();
+    let dropped = sent.len() - heard.len();
+    assert_eq!(
+        sim.counters(0).messages_old_run,
+        u64::try_from(dropped)?,
+        "seed {seed}"
+    );
+    let suffix: Vec<u32> = sent.iter().skip(dropped).map(|(k, _)| *k).collect();
+    assert_eq!(heard, suffix.as_slice(), "seed {seed}");
+    let first_sent = sent.first().map(|(_, at)| *at).ok_or("nothing sent")?;
+    let window = restarted.millis_since(first_sent);
+    assert!(
+        window <= bound_ms,
+        "seed {seed}: node 0 learned the new run {window} ms after the first message"
+    );
+    let notices: Vec<&Event> = sim
+        .events(0)
+        .iter()
+        .filter(|(at, _)| at >= restarted)
+        .map(|(_, e)| e)
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Restarted(_)
+                    | Event::ChannelPeerRestarted { .. }
+                    | Event::Notification { .. }
+            )
+        })
+        .take(3)
+        .collect();
+    assert_eq!(
+        notices.get(..2),
+        Some(
+            [
+                &Event::Restarted(peer),
+                &Event::ChannelPeerRestarted { peer, channel: c }
+            ]
+            .as_slice()
+        ),
+        "seed {seed}"
+    );
+    Ok((window, dropped))
+}
+
+/// The pull of docs/adr/0030: the first message of the new run that node 0 drops
+/// as old makes it ask its neighbour, which holds R's new LSA, so node 0 hears R
+/// again after one round trip, not at R's next refresh (29 s in these runs before
+/// the pull). One request, one answer, one message dropped.
+#[test]
+fn a_restarted_node_is_heard_on_its_channels_right_after_its_first_message_pulls_its_lsa()
+-> TestResult {
     for seed in 0..20 {
-        let (sim, sent, restarted) = restarted_behind_a_lost_lsa(seed)?;
-        let peer = sim.id(2).ok_or("no node 2")?;
-        let got = received_on(&sim, 0, c);
-        assert_eq!(got.first(), Some(&u32::MAX), "seed {seed}: the old run's");
-        let heard = got.get(1..).unwrap_or_default();
-        let dropped = sent.len() - heard.len();
-        let sent_after = sent.iter().filter(|(_, at)| *at >= restarted).count();
-        assert!(dropped > 0, "seed {seed}: no window before the LSA");
-        assert!(heard.len() >= sent_after, "seed {seed}");
-        assert_eq!(
-            sim.counters(0).messages_old_run,
-            u64::try_from(dropped)?,
-            "seed {seed}"
-        );
-        let suffix: Vec<u32> = sent.iter().skip(dropped).map(|(k, _)| *k).collect();
-        assert_eq!(heard, suffix.as_slice(), "seed {seed}");
-        let first_heard = sent.get(dropped).map(|(_, at)| *at);
+        let run = restarted_behind_a_lost_lsa(seed, 1, 1, 2_500)?;
+        let (_, dropped) = heard_again_within(seed, &run, 100)?;
+        let sim = &run.0;
+        assert_eq!(dropped, 1, "seed {seed}");
+        assert_eq!(sim.counters(0).lsa_requests_sent, 1, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_answered, 1, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_forwarded, 0, "seed {seed}");
+    }
+    Ok(())
+}
+
+/// A burst of messages of the new run arriving together makes one request
+/// (docs/adr/0030, P2).
+#[test]
+fn a_burst_of_messages_of_a_run_not_held_makes_one_request() -> TestResult {
+    for seed in 0..20 {
+        let run = restarted_behind_a_lost_lsa(seed, 1, 50, 100)?;
+        let (_, dropped) = heard_again_within(seed, &run, 100)?;
+        let sim = &run.0;
         assert!(
-            first_heard.is_some_and(|at| at.plus_millis(100) >= restarted),
-            "seed {seed}: heard a notification sent long before the LSA crossed"
+            dropped <= 50,
+            "seed {seed}: {dropped} dropped, more than the first burst"
         );
-        let notices: Vec<&Event> = sim
-            .events(0)
-            .iter()
-            .filter(|(at, _)| *at >= restarted)
-            .map(|(_, e)| e)
-            .filter(|e| {
-                matches!(
-                    e,
-                    Event::Restarted(_)
-                        | Event::ChannelPeerRestarted { .. }
-                        | Event::Notification { .. }
-                )
-            })
-            .take(3)
-            .collect();
-        assert_eq!(
-            notices.get(..2),
-            Some(
-                [
-                    &Event::Restarted(peer),
-                    &Event::ChannelPeerRestarted { peer, channel: c }
-                ]
-                .as_slice()
-            ),
-            "seed {seed}"
-        );
+        assert_eq!(sim.counters(0).lsa_requests_sent, 1, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_answered, 1, "seed {seed}");
+    }
+    Ok(())
+}
+
+/// A neighbour that missed the flood as well holds no newer LSA and sends the
+/// request on toward R; the next node answers, and the answer floods back to node 0
+/// (docs/adr/0030, P3).
+#[test]
+fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_node() -> TestResult {
+    for seed in 0..20 {
+        let run = restarted_behind_a_lost_lsa(seed, 2, 1, 2_500)?;
+        let (_, dropped) = heard_again_within(seed, &run, 150)?;
+        let sim = &run.0;
+        assert!(dropped <= 2, "seed {seed}: {dropped} dropped");
+        assert_eq!(sim.counters(0).lsa_requests_sent, 1, "seed {seed}");
+        assert_eq!(sim.counters(1).lsa_requests_forwarded, 1, "seed {seed}");
+        assert_eq!(sim.counters(2).lsa_requests_answered, 1, "seed {seed}");
     }
     Ok(())
 }
