@@ -529,6 +529,41 @@ impl Node {
             .collect()
     }
 
+    /// Whether `link` is up with a two-way adjacency: the last Hello its peer sent on
+    /// it named this node.
+    ///
+    /// ```
+    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_proto::{Config, LinkId, Node, Run, Time};
+    ///
+    /// let (a_key, b_key) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    /// let (a_id, b_id) = (a_key.node_id(), b_key.node_id());
+    /// let trusted = TrustedKeys::new([a_id, b_id])?;
+    /// let config = Config::default();
+    /// let mut a = Node::new(a_key, trusted.clone(), config, 1, Run::from_raw(1), Time::ZERO)?;
+    /// let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
+    /// let link = LinkId::from_raw(0);
+    /// a.link_up(Time::ZERO, link, b_id);
+    /// b.link_up(Time::ZERO, link, a_id);
+    /// assert!(!a.is_adjacent(link));
+    /// for _ in 0..2 {
+    ///     while let Some(frame) = a.poll_transmit(Time::ZERO, link) {
+    ///         b.receive(Time::ZERO, link, &frame);
+    ///     }
+    ///     while let Some(frame) = b.poll_transmit(Time::ZERO, link) {
+    ///         a.receive(Time::ZERO, link, &frame);
+    ///     }
+    /// }
+    /// assert!(a.is_adjacent(link) && b.is_adjacent(link));
+    /// a.link_down(Time::ZERO, link);
+    /// assert!(!a.is_adjacent(link));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn is_adjacent(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(|state| state.two_way)
+    }
+
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
         let me = self.node_id();
         let before = self.two_way_links();

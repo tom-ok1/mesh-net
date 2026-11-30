@@ -146,6 +146,12 @@ only orders them. An item moves into an ADR when work on it starts.
   `cargo xtask ci-gate`; one job had passed its 30 minutes since 2026-11-28.
 - ADR 0033 (proposed, implemented): `WatchTask` follows a task the node holds by
   its id, so a client of meshd takes up a task after its `RunTask` stream ended.
+- ADR 0034 (proposed, implemented): the delay before a static address is dialed
+  again grows only after a link that never became adjacent, such as one refused at
+  the neighbour limit; a link lost to range after a short contact is dialed again
+  after a second, so every link of `intermittent-5-30` comes up in every contact and
+  V1 is met there. `RuntimeConfig::stable_link_ms` is gone. The DDIL checkers count
+  a contact or a task that never finished within a bound that fit.
 
 ## Future (not scheduled, each needs its own ADR)
 

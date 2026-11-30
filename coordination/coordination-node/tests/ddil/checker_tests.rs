@@ -804,6 +804,145 @@ fn l2_judged_wants_every_return_of_contact_linked_within_its_bound() -> Checked 
     Ok(())
 }
 
+/// Two nodes on clear links, out of range from 10 s and in range again from 20 s for
+/// `contact` ms, sampled every second until `end`; they list each other adjacent from
+/// `linked` on, if at all, until the contact ends.
+fn short_contact(contact: Millis, linked: Option<Millis>, end: Millis) -> Lines {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("10000 n0 mark-out peer=n1".into());
+    lines.push("20000 n0 mark-in peer=n1".into());
+    let over = 20_000 + contact;
+    if over <= end {
+        lines.push(format!("{over} n0 mark-out peer=n1"));
+    }
+    for at in (21_000..=end).step_by(1_000) {
+        let adjacent = linked.is_some_and(|from| at >= from && at < over);
+        lines.push(status(at, 0, if adjacent { "n1" } else { "-" }, "-"));
+        lines.push(status(at, 1, if adjacent { "n0" } else { "-" }, "-"));
+    }
+    lines
+}
+
+#[test]
+fn l2_judged_wants_a_contact_that_ends_unlinked_unmet_when_the_bound_fits_in_it() -> Checked {
+    let end = 20_000 + SETTLE;
+    let linked = transcript(short_contact(5_000, Some(24_000), end))?;
+    assert_eq!(l2_bound(&linked), Verdict::Met);
+    assert_eq!(l2(&linked), Some(4_000));
+    let unlinked = transcript(short_contact(5_000, None, end))?;
+    let broken = l2_bound(&unlinked);
+    assert!(
+        matches!(&broken, Verdict::Unmet { why } if why.contains("did not list")),
+        "{broken:?}"
+    );
+    assert_eq!(
+        l2(&unlinked),
+        None,
+        "a contact that never linked measures nothing"
+    );
+    assert_eq!(
+        l1(&unlinked),
+        Verdict::NotExercised,
+        "L1 gives a contact SETTLE"
+    );
+    assert_eq!(
+        l2_bound(&transcript(short_contact(4_000, None, end))?),
+        Verdict::NotExercised,
+        "a contact shorter than the bound"
+    );
+    assert_eq!(
+        l2_bound(&transcript(short_contact(SETTLE, None, 24_000))?),
+        Verdict::NotExercised,
+        "a run that ends within the bound"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_return_of_contact_taken_away_at_the_same_time_is_no_contact() -> Checked {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("10000 n0 mark-out peer=n1".into());
+    lines.push("20000 n0 mark-in peer=n1".into());
+    lines.push("20000 n0 mark-out peer=n1".into());
+    lines.extend(samples(0, 21_000, 20_000 + SETTLE, "-", "-"));
+    lines.extend(samples(1, 21_000, 20_000 + SETTLE, "-", "-"));
+    let phantom = transcript(lines)?;
+    assert_eq!(l1(&phantom), Verdict::NotExercised);
+    assert_eq!(l2_bound(&phantom), Verdict::NotExercised);
+    Ok(())
+}
+
+/// n0 creates a task for n1 at 1 s with no path to it and a lifetime of 60 s, has a
+/// path from `contact` on, sees the task run at `ran`, if at all, and the run ends at
+/// `end`; on clear links.
+fn into_contact(contact: Millis, ran: Option<Millis>, end: Millis) -> Lines {
+    let mut lines = starts(2);
+    lines.push(condition("clear", "-", 0, 0, 0));
+    lines.push("0 n0 mark-out peer=n1".into());
+    lines.push(status(500, 0, "-", "-"));
+    lines.push(create(1_000, 0, 1, 60_000));
+    lines.push(format!("{contact} n0 mark-in peer=n1"));
+    lines.extend(ran.map(|at| task(at, 0, "task-changed", (0, 1), "running", false, "00000001")));
+    lines.push(status(end, 0, "n1", "n1"));
+    lines
+}
+
+#[test]
+fn v1_judged_wants_a_task_never_seen_running_unmet_when_the_bound_fits() -> Checked {
+    let ran = transcript(into_contact(30_000, Some(31_000), 71_000))?;
+    assert_eq!(v1_bound(&ran), Verdict::Met);
+    let never = transcript(into_contact(30_000, None, 71_000))?;
+    let broken = v1_bound(&never);
+    assert!(
+        matches!(&broken, Verdict::Unmet { why } if why.contains("never saw it run")),
+        "{broken:?}"
+    );
+    assert_eq!(
+        v1(&never),
+        None,
+        "a task never seen running measures nothing"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(56_000, None, 71_000))?),
+        Verdict::Unmet {
+            why: "n0 created task aa for n1 at 1000 ms with no path, had one at 56000 ms and \
+                  never saw it run or end by 61000 ms: 5000 ms, not less than the bound of \
+                  5000 ms on clear"
+                .into()
+        },
+        "a contact that leaves the bound of the lifetime"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(57_000, None, 71_000))?),
+        Verdict::NotExercised,
+        "a contact that leaves less than the bound of the lifetime"
+    );
+    assert_eq!(
+        v1_bound(&transcript(into_contact(30_000, None, 34_000))?),
+        Verdict::NotExercised,
+        "a run that ends within the bound"
+    );
+    let mut stopped = into_contact(30_000, None, 71_000);
+    stopped.push("32000 n1 mark-stop".into());
+    assert_eq!(
+        v1_bound(&transcript(stopped)?),
+        Verdict::NotExercised,
+        "an owner that stops within the bound"
+    );
+    let mut restarted = into_contact(20_000, None, 71_000);
+    restarted.push("500 n1 mark-stop".into());
+    restarted.push(start(1, 1, 30_000));
+    restarted.push(task(30_000, 0, "task-lost", (0, 1), "pending", true, "-"));
+    assert_eq!(
+        v1_bound(&transcript(restarted)?),
+        Verdict::NotExercised,
+        "an owner down when the task was created is T7's: its next run never held it"
+    );
+    Ok(())
+}
+
 #[test]
 fn n2_e5_and_v1_judged_want_every_instance_within_its_bound() -> Checked {
     let converging = |settled: Millis| {

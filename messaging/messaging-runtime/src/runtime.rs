@@ -31,14 +31,13 @@ const NOTICE_QUEUE: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Delay before re-dialing a static address whose link failed or could not be
-    /// established, and the first delay after a link that did not stay up.
+    /// established, or whose link ended after it was adjacent; the first delay after a
+    /// link that ended before it was.
     pub redial_after_ms: u64,
-    /// The longest delay before re-dialing a static address whose links keep going
-    /// down within `stable_link_ms`, such as a peer refusing at its neighbour limit
-    /// (docs/adr/0007).
+    /// The longest delay before re-dialing a static address whose links keep ending
+    /// before they are adjacent, such as a peer refusing at its neighbour limit
+    /// (docs/adr/0007, docs/adr/0034).
     pub redial_max_ms: u64,
-    /// A static link that stays up this long resets its re-dial delay.
-    pub stable_link_ms: u64,
     /// How often the beacon re-reads this node's interfaces, with discovery on.
     pub interface_poll_ms: u64,
 }
@@ -48,10 +47,20 @@ impl Default for RuntimeConfig {
         Self {
             redial_after_ms: 1_000,
             redial_max_ms: 30_000,
-            stable_link_ms: 10_000,
             interface_poll_ms: 2_000,
         }
     }
+}
+
+/// Whether a link has had a two-way adjacency since it came up, which decides how
+/// soon a static address is dialed again once its link ends (docs/adr/0034).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adjacency {
+    /// Not yet: the peer refused the link, or closed it, before its protocol named
+    /// this node in a Hello.
+    Never,
+    /// The link was adjacent: whatever ended it, the peer had taken it.
+    Reached,
 }
 
 /// Something noteworthy the runtime did on its own, for logging (docs/adr/0007).
@@ -270,7 +279,7 @@ struct Attached {
     writer: AbortHandle,
     peer: NodeId,
     source: Source,
-    up_at: messaging_proto::Time,
+    adjacency: Adjacency,
     span: Span,
 }
 
@@ -810,7 +819,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                             writer,
                             peer,
                             source,
-                            up_at: now,
+                            adjacency: Adjacency::Never,
                             span,
                         },
                     );
@@ -831,6 +840,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     trace!(parent: &attached.span, len = bytes.len(), "frame received");
                 }
                 self.node.receive(now, link, &bytes);
+                if let Some(attached) = self.links.get_mut(&link)
+                    && self.node.is_adjacent(link)
+                {
+                    attached.adjacency = Adjacency::Reached;
+                }
             }
             Input::Sent { link } => {
                 if let Some(attached) = self.links.get_mut(&link) {
@@ -1366,17 +1380,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             d.discovery.link_down(now, attached.peer);
         }
         if let Source::Static(index) = attached.source {
-            let delay = self.static_redial_delay(index, now.millis_since(attached.up_at));
+            let delay = self.static_redial_delay(index, attached.adjacency);
             self.spawn_dialer(index, delay);
         }
     }
 
-    fn static_redial_delay(&mut self, index: usize, lived_ms: u64) -> u64 {
+    /// How long to wait before dialing static address `index` again once a link to it
+    /// ended with `adjacency`. A link that was adjacent starts the delay over at
+    /// `redial_after_ms`; each link that ends and was not doubles it, up to
+    /// `redial_max_ms` (docs/adr/0034).
+    fn static_redial_delay(&mut self, index: usize, adjacency: Adjacency) -> u64 {
         let (min, max) = (self.config.redial_after_ms, self.config.redial_max_ms);
         let Some(delay) = self.static_backoff.get_mut(index) else {
             return min;
         };
-        if lived_ms >= self.config.stable_link_ms {
+        if adjacency == Adjacency::Reached {
             *delay = min;
         }
         let current = (*delay).max(min);

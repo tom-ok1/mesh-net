@@ -153,17 +153,29 @@ fn longest(timed: &[Timed]) -> Option<Millis> {
         .max()
 }
 
+/// An instance of a row with a bound that never finished: how long it was given, up
+/// to the end of what could still finish it, and what it was.
+type Unfinished = (Millis, String);
+
 /// The bound of `bound` judged on every instance that was not broken (a broken one
-/// is its row's to judge): met when each took no longer, unmet naming each that did,
-/// not exercised with none, or when the run recorded no condition to figure the
-/// bound from.
-fn judge_bound(view: &View<'_>, timed: &[Timed], bound: fn(&Bounds) -> Millis) -> Verdict {
+/// is its row's to judge), and on every `unfinished` one: met when each took no
+/// longer, unmet naming each that did and each that did not finish in a time it was
+/// given that held the bound; not exercised with none, or when the run recorded no
+/// condition to figure the bound from. An unfinished instance given less than the
+/// bound is not judged.
+fn judge_bound(
+    view: &View<'_>,
+    timed: &[Timed],
+    unfinished: &[Unfinished],
+    bound: fn(&Bounds) -> Millis,
+) -> Verdict {
     let Some(condition) = view.condition() else {
         return Verdict::NotExercised;
     };
     let bounds = Bounds::of(&condition);
     let limit = bound(&bounds);
-    let instances: Vec<Instance> = timed
+    let profile = condition.profile;
+    let finished = timed
         .iter()
         .filter_map(|t| t.as_ref().ok())
         .map(|(took, what)| {
@@ -171,12 +183,19 @@ fn judge_bound(view: &View<'_>, timed: &[Timed], bound: fn(&Bounds) -> Millis) -
                 Ok(Some(*took))
             } else {
                 Err(format!(
-                    "{what} after {took} ms, above the bound of {limit} ms on {}",
-                    condition.profile
+                    "{what} after {took} ms, above the bound of {limit} ms on {profile}"
                 ))
             }
-        })
-        .collect();
+        });
+    let never = unfinished
+        .iter()
+        .filter(|(given, _)| *given >= limit)
+        .map(|(given, what)| {
+            Err(format!(
+                "{what}: {given} ms, not less than the bound of {limit} ms on {profile}"
+            ))
+        });
+    let instances: Vec<Instance> = finished.chain(never).collect();
     verdict(&instances)
 }
 
@@ -833,11 +852,19 @@ fn nodes_text(nodes: &BTreeSet<usize>) -> String {
         .join(",")
 }
 
-/// How long `a` and `b` took from `from` until each listed the other adjacent, both
-/// running and in range from then until the next mark that takes either away or the
-/// end; broken when they were given [`SETTLE`] and did not; `None` when they were
-/// given less and did not.
-fn link_up(view: &View<'_>, a: usize, b: usize, from: Millis, how: &str) -> Option<Timed> {
+/// What became of two nodes coming into range of each other.
+enum LinkUp {
+    /// Each listed the other adjacent: how long that took, and what it was.
+    Linked(Millis, String),
+    /// One did not list the other adjacent while they were in range: how long they
+    /// were, and what it was.
+    Unlinked(Millis, String),
+}
+
+/// What became of `a` and `b` from `from`, both running and in range from then until
+/// the next mark that takes either away or the end: how long they took until each
+/// listed the other adjacent, or how long they were given and did not.
+fn link_up(view: &View<'_>, a: usize, b: usize, from: Millis, how: &str) -> LinkUp {
     let next_out = view
         .marks()
         .filter(|(m, mark)| {
@@ -860,21 +887,51 @@ fn link_up(view: &View<'_>, a: usize, b: usize, from: Millis, how: &str) -> Opti
             .map(|(at, _, _)| at)
     };
     match (first(a, b), first(b, a)) {
-        (Some(x), Some(y)) => Some(Ok((
+        (Some(x), Some(y)) => LinkUp::Linked(
             x.max(y) - from,
             format!("n{a} and n{b} {how} at {from} ms and linked"),
-        ))),
-        (seen_a, _) if until - from >= SETTLE => Some(Err(format!(
-            "n{a} and n{b} {how} at {from} ms and by {until} ms n{} did not list n{} adjacent",
-            if seen_a.is_none() { a } else { b },
-            if seen_a.is_none() { b } else { a },
-        ))),
-        _ => None,
+        ),
+        (seen_a, _) => LinkUp::Unlinked(
+            until - from,
+            format!(
+                "n{a} and n{b} {how} at {from} ms and by {until} ms n{} did not list n{} adjacent",
+                if seen_a.is_none() { a } else { b },
+                if seen_a.is_none() { b } else { a },
+            ),
+        ),
     }
 }
 
-/// Every return of contact between two running nodes, as [`link_up`] times it.
-fn l1_instances(view: &View<'_>) -> Vec<Timed> {
+/// The links that came up, as L1 judges them: timed, and broken when the two nodes
+/// were given [`SETTLE`] and did not link; a pair given less that did not link is not
+/// judged.
+fn settled(ups: Vec<LinkUp>) -> Vec<Timed> {
+    ups.into_iter()
+        .filter_map(|up| match up {
+            LinkUp::Linked(took, what) => Some(Ok((took, what))),
+            LinkUp::Unlinked(given, why) => (given >= SETTLE).then_some(Err(why)),
+        })
+        .collect()
+}
+
+/// The links that came up, as a bound judges them: those that linked, timed, and
+/// those that did not, with how long they were given.
+fn bounded(ups: Vec<LinkUp>) -> (Vec<Timed>, Vec<Unfinished>) {
+    let mut linked = Vec::new();
+    let mut unlinked = Vec::new();
+    for up in ups {
+        match up {
+            LinkUp::Linked(took, what) => linked.push(Ok((took, what))),
+            LinkUp::Unlinked(given, why) => unlinked.push((given, why)),
+        }
+    }
+    (linked, unlinked)
+}
+
+/// Every return of contact between two running nodes, as [`link_up`] times it: a
+/// pair the marks put in range and still have in range once every mark at that time
+/// is read.
+fn l1_instances(view: &View<'_>) -> Vec<LinkUp> {
     view.marks()
         .filter(|(r, _)| r.at > 0)
         .filter_map(|(r, mark)| match mark {
@@ -882,13 +939,14 @@ fn l1_instances(view: &View<'_>) -> Vec<Timed> {
             _ => None,
         })
         .filter(|&(a, b, from)| view.running(a, from) && view.running(b, from))
-        .filter_map(|(a, b, from)| link_up(view, a, b, from, "came back into range"))
+        .filter(|&(a, b, from)| !view.out_of_range(from).contains(&(a.min(b), a.max(b))))
+        .map(|(a, b, from)| link_up(view, a, b, from, "came back into range"))
         .collect()
 }
 
 /// Every pair of nodes in range when the later of the two first started, as
 /// [`link_up`] times it from then: the links a run starts with.
-fn first_links(view: &View<'_>) -> Vec<Timed> {
+fn first_links(view: &View<'_>) -> Vec<LinkUp> {
     let first_start = |node: usize| view.starts(node).first().map(|&(at, _)| at);
     let mut instances = Vec::new();
     for &a in &view.nodes {
@@ -900,7 +958,7 @@ fn first_links(view: &View<'_>) -> Vec<Timed> {
             if view.out_of_range(from).contains(&(a, b)) {
                 continue;
             }
-            instances.extend(link_up(view, a, b, from, "both started"));
+            instances.push(link_up(view, a, b, from, "both started"));
         }
     }
     instances
@@ -908,57 +966,59 @@ fn first_links(view: &View<'_>) -> Vec<Timed> {
 
 /// L1: after contact returns, each end lists the other adjacent again.
 pub(crate) fn l1(transcript: &Transcript) -> Verdict {
-    verdict(&untimed(&l1_instances(&View::of(transcript))))
+    verdict(&untimed(&settled(l1_instances(&View::of(transcript)))))
 }
 
 /// L2: the time from contact to adjacency at both ends.
 pub(crate) fn l2(transcript: &Transcript) -> Option<Millis> {
-    longest(&l1_instances(&View::of(transcript)))
+    longest(&settled(l1_instances(&View::of(transcript))))
 }
 
-/// L2 judged: every return of contact links within [`Bounds::l2`].
+/// L2 judged: every return of contact links within [`Bounds::l2`]. One that never
+/// linked breaks it when the contact, and the run, lasted the bound.
 pub(crate) fn l2_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(&view, &l1_instances(&view), |b| b.l2)
+    let (linked, unlinked) = bounded(l1_instances(&view));
+    judge_bound(&view, &linked, &unlinked, |b| b.l2)
 }
 
 /// L7: on a path that loses packets, the time from the start of two nodes, or from
 /// contact returning, to adjacency at both ends; measured on a run whose condition
 /// loses packets.
 pub(crate) fn l7(transcript: &Transcript) -> Option<Millis> {
-    longest(&lossy_link_ups(&View::of(transcript), |c| c.loss_permille))
+    longest(&settled(lossy_link_ups(&View::of(transcript), |c| {
+        c.loss_permille
+    })))
 }
 
 /// L7 judged: on a path that loses packets every link comes up within
-/// [`Bounds::l7`].
+/// [`Bounds::l7`], as [`l2_bound`] judges it.
 pub(crate) fn l7_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(&view, &lossy_link_ups(&view, |c| c.loss_permille), |b| b.l7)
+    let (linked, unlinked) = bounded(lossy_link_ups(&view, |c| c.loss_permille));
+    judge_bound(&view, &linked, &unlinked, |b| b.l7)
 }
 
 /// L8: with beacons lost, the time from the start of two nodes, or from contact
 /// returning, to adjacency at both ends; measured on a run whose condition loses
 /// beacons.
 pub(crate) fn l8(transcript: &Transcript) -> Option<Millis> {
-    longest(&lossy_link_ups(&View::of(transcript), |c| {
+    longest(&settled(lossy_link_ups(&View::of(transcript), |c| {
         c.beacon_loss_permille
-    }))
+    })))
 }
 
 /// L8 judged: with beacons lost every link comes up within [`Bounds::l8`], a number
-/// of announce intervals.
+/// of announce intervals, as [`l2_bound`] judges it.
 pub(crate) fn l8_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(
-        &view,
-        &lossy_link_ups(&view, |c| c.beacon_loss_permille),
-        |b| b.l8,
-    )
+    let (linked, unlinked) = bounded(lossy_link_ups(&view, |c| c.beacon_loss_permille));
+    judge_bound(&view, &linked, &unlinked, |b| b.l8)
 }
 
 /// The links a run starts with and every return of contact, when `loss` of its
 /// condition is above 0; none otherwise.
-fn lossy_link_ups(view: &View<'_>, loss: fn(&Condition<'_>) -> u16) -> Vec<Timed> {
+fn lossy_link_ups(view: &View<'_>, loss: fn(&Condition<'_>) -> u16) -> Vec<LinkUp> {
     if view.condition().is_none_or(|c| loss(&c) == 0) {
         return Vec::new();
     }
@@ -1041,7 +1101,7 @@ pub(crate) fn n2(transcript: &Transcript) -> Option<Millis> {
 /// N2 judged: within [`Bounds::n2`].
 pub(crate) fn n2_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(&view, &n2_instance(&view), |b| b.n2)
+    judge_bound(&view, &n2_instance(&view), &[], |b| b.n2)
 }
 
 /// N4: a node stopped and started again is reachable again, and its entities and
@@ -1346,7 +1406,7 @@ pub(crate) fn e5(transcript: &Transcript) -> Option<Millis> {
 /// E5 judged: within [`Bounds::e5`].
 pub(crate) fn e5_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(&view, &e4_instances(&view), |b| b.e5)
+    judge_bound(&view, &e4_instances(&view), &[], |b| b.e5)
 }
 
 /// E6: when two nodes publish one id, every other node that subscribes to it and
@@ -1739,10 +1799,16 @@ pub(crate) fn t7(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// For each task created with no path to its owner whose author later saw it
-/// RUNNING or DONE: the time from the fault that gave the path back to that sight.
-fn v1_instances(view: &View<'_>) -> Vec<Timed> {
+/// For each task created with no path to its owner that had one within its
+/// lifetime: the time from the fault that gave the path back to the author's first
+/// sight of the task RUNNING or DONE; or, for a task the author never saw so, how
+/// long it was given from that fault, to the end of its lifetime, of the run or of the
+/// run of its author or owner, whichever came first. A task never seen so whose owner
+/// was down when it was created is left to T7: the owner's next run never held it,
+/// and its author reports it lost (docs/adr/0021, A10).
+fn v1_instances(view: &View<'_>) -> (Vec<Timed>, Vec<Unfinished>) {
     let mut instances = Vec::new();
+    let mut unfinished = Vec::new();
     for (author, created, _, lifetime, rec) in view.creations() {
         if view.connected(author, created).contains(&rec.owner) {
             continue;
@@ -1755,14 +1821,15 @@ fn v1_instances(view: &View<'_>) -> Vec<Timed> {
         let Some(contact) = contact else {
             continue;
         };
-        let ran = view
-            .task_seen(author, &rec.task)
-            .into_iter()
-            .find(|&(at, s)| {
-                at >= contact && matches!(s, Seen::Event(..)) && s.rec().state.rank() >= 1
-            })
-            .map(|(at, _)| at);
-        if let Some(ran) = ran {
+        let seen = view.task_seen(author, &rec.task);
+        let ran_at = |from: Millis| {
+            seen.iter()
+                .find(|&&(at, s)| {
+                    at >= from && matches!(s, Seen::Event(..)) && s.rec().state.rank() >= 1
+                })
+                .map(|&(at, _)| at)
+        };
+        if let Some(ran) = ran_at(contact) {
             instances.push(Ok((
                 ran - contact,
                 format!(
@@ -1770,22 +1837,41 @@ fn v1_instances(view: &View<'_>) -> Vec<Timed> {
                     rec.task, rec.owner
                 ),
             )));
+        } else if ran_at(created).is_none() && view.running(rec.owner, created) {
+            let stopped = [author, rec.owner]
+                .into_iter()
+                .flat_map(|node| view.stops(node))
+                .filter(|&at| at >= created);
+            let until = stopped
+                .chain([created + lifetime, view.end])
+                .min()
+                .unwrap_or(view.end);
+            unfinished.push((
+                until.saturating_sub(contact),
+                format!(
+                    "n{author} created task {} for n{} at {created} ms with no path, had one at {contact} ms and never saw it run or end by {until} ms",
+                    rec.task, rec.owner
+                ),
+            ));
         }
     }
-    instances
+    (instances, unfinished)
 }
 
 /// V1: for a task created with no path to its owner, from the fault that gives the
 /// path back to the author's first sight of the task RUNNING or DONE: the contact a
 /// task needs from creation to its first Status.
 pub(crate) fn v1(transcript: &Transcript) -> Option<Millis> {
-    longest(&v1_instances(&View::of(transcript)))
+    longest(&v1_instances(&View::of(transcript)).0)
 }
 
-/// V1 judged: within [`Bounds::v1`].
+/// V1 judged: within [`Bounds::v1`]. A task the author never saw RUNNING or DONE
+/// breaks it when the path came back at least the bound before the end of its
+/// lifetime, of the run and of the runs of its author and owner.
 pub(crate) fn v1_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
-    judge_bound(&view, &v1_instances(&view), |b| b.v1)
+    let (seen, never) = v1_instances(&view);
+    judge_bound(&view, &seen, &never, |b| b.v1)
 }
 
 /// The peak memory each run of each node recorded, in KiB, with the node and run.

@@ -152,7 +152,7 @@ intermittent-5-30 L6 met
 intermittent-5-30 L2 met
 intermittent-5-30 N2 met
 intermittent-5-30 E5 not-exercised no contact lasts the 45 s (SETTLE) the checkers give links to settle
-intermittent-5-30 V1 unmet 0019 partition-120s seed 2: n1 created a task for n2 at 160757 ms with no path; the contact of 5 s from 180009 ms did not carry it, and n1 saw it run at 211000 ms, in the next contact, 30991 ms after the first
+intermittent-5-30 V1 met
 intermittent-5-30 L7 not-exercised the radio never loses what a link carries; only the netns run gives L7
 intermittent-5-30 L8 not-exercised the in-process run links its nodes statically and sends no beacon; only the netns run gives L8
 intermittent-5-30 N6 not-exercised every node of the in-process run shares one process; only the netns run gives N6

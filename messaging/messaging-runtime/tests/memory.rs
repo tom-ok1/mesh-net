@@ -81,6 +81,8 @@ struct Net {
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
     mutes: BTreeMap<(usize, usize), Vec<Arc<AtomicBool>>>,
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
+    /// The pairs out of range: a dial between them fails.
+    apart: BTreeSet<(usize, usize)>,
 }
 
 struct MemTransport {
@@ -122,6 +124,10 @@ impl Transport for MemTransport {
             .net
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        let pair = (self.me.min(*addr), self.me.max(*addr));
+        if net.apart.contains(&pair) {
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
         let remote = Link {
             peer: me,
             sender: MemSender {
@@ -140,7 +146,6 @@ impl Transport for MemTransport {
             .ok_or(LinkError::new(LinkErrorKind::Transport))?
             .send(remote)
             .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        let pair = (self.me.min(*addr), self.me.max(*addr));
         net.cuts.entry(pair).or_default().push(cut_tx);
         net.mutes.entry(pair).or_default().push(Arc::clone(&muted));
         net.stalls
@@ -173,6 +178,22 @@ fn mute(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     for flag in net.mutes.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
         flag.store(true, Ordering::SeqCst);
     }
+    Ok(())
+}
+
+/// Takes `a` and `b` out of range of each other, as the radio of docs/adr/0023 does:
+/// their links go silent, so the dead interval ends them, and a dial between them
+/// fails until [`back_in_range`].
+fn out_of_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
+    mute(net, a, b)?;
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    net.apart.insert((a.min(b), a.max(b)));
+    Ok(())
+}
+
+fn back_in_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    net.apart.remove(&(a.min(b), a.max(b)));
     Ok(())
 }
 
@@ -414,6 +435,7 @@ struct Plan {
     keys: Vec<PeerKey>,
     trusted: TrustedKeys,
     config: Config,
+    runtime: RuntimeConfig,
     dials: Vec<(usize, usize)>,
     net: Arc<Mutex<Net>>,
 }
@@ -449,11 +471,7 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        let runtime_config = RuntimeConfig {
-            redial_after_ms: REDIAL_AFTER_MS,
-            ..RuntimeConfig::default()
-        };
-        Ok(LinkRuntime::new(node, transport, dial, runtime_config))
+        Ok(LinkRuntime::new(node, transport, dial, self.runtime))
     }
 }
 
@@ -523,6 +541,19 @@ fn publish_len() -> TestResult<usize> {
 }
 
 fn mesh_of(n: usize, dials: &[(usize, usize)], config: Config) -> TestResult<Mesh> {
+    let runtime = RuntimeConfig {
+        redial_after_ms: REDIAL_AFTER_MS,
+        ..RuntimeConfig::default()
+    };
+    mesh_on(n, dials, config, runtime)
+}
+
+fn mesh_on(
+    n: usize,
+    dials: &[(usize, usize)],
+    config: Config,
+    runtime: RuntimeConfig,
+) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
         .collect();
@@ -541,6 +572,7 @@ fn mesh_of(n: usize, dials: &[(usize, usize)], config: Config) -> TestResult<Mes
         keys,
         trusted,
         config,
+        runtime,
         dials: dials.to_vec(),
         net: Arc::clone(&net),
     };
@@ -699,6 +731,53 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
             .advance_until(0, 3_000, |s| s.adjacent.contains(&peer))
             .await?,
         "silent link was never replaced"
+    );
+    Ok(())
+}
+
+/// How long two nodes are in range at the start of every [`PERIOD_MS`], as on the
+/// profile `intermittent-5-30` of docs/adr/0023.
+const CONTACT_MS: u64 = 5_000;
+
+const PERIOD_MS: u64 = 30_000;
+
+/// docs/adr/0034: a static link that comes up in a contact of 5 s, becomes adjacent
+/// and is then lost to range is made again in every contact, on the default runtime,
+/// however many contacts came before.
+#[tokio::test(start_paused = true)]
+async fn a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each() -> TestResult
+{
+    let config = RuntimeConfig::default();
+    assert!(PERIOD_MS <= config.redial_max_ms);
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_on(2, &[(0, 1)], MESH_PROTO, config).unwrap();
+    let cycles = 10;
+    let mut missed = Vec::new();
+    for cycle in 0..cycles {
+        back_in_range(&net, 0, 1).unwrap();
+        let mut linked = false;
+        for _ in 0..CONTACT_MS / 50 {
+            running.advance(50).await?;
+            linked |= running.nodes[0].status().adjacent.contains(&ids[1])
+                && running.nodes[1].status().adjacent.contains(&ids[0]);
+        }
+        if !linked {
+            missed.push(cycle);
+        }
+        out_of_range(&net, 0, 1).unwrap();
+        running.advance(PERIOD_MS - CONTACT_MS).await?;
+        assert!(
+            !running.nodes[0].status().adjacent.contains(&ids[1]),
+            "the link outlived contact {cycle}"
+        );
+    }
+    assert!(
+        missed.is_empty(),
+        "no link in contacts {missed:?} of {cycles}"
     );
     Ok(())
 }

@@ -166,19 +166,20 @@ four times with commands on the grid and fails without the order.
   finding of V2 for the owner, not a looser number.
 - **No limit on netem.** Its default of 1 000 packets also drops nothing at these
   rates; a stated limit says why it is large enough.
-- **Bounding V1 on a periodic contact by the contact and its period.** It would turn
-  the one task that needed two contacts of `intermittent-5-30` into a pass.
+- **Bounding V1 on a periodic contact by the contact and its period.** It would have
+  turned the one task that needed two contacts of `intermittent-5-30` into a pass,
+  and hidden the fault of the runtime ADR 0034 found behind it.
 
 ## Consequences
 
 - `cargo xtask ddil` fails when a bound breaks, like any other row. A change that
   makes the mesh slower on a profile turns a row from met to unmet there.
-- One row is expected unmet: V1 on `intermittent-5-30`, in `partition-120s` with seed
-  2. A task created out of contact 20 s after the partition healed was not carried
-  in the next contact of 5 s, and was seen running in the one after, 30 991 ms from
-  the first. The sweep, on clear links with a contact every 60 s and no partition,
-  carries every task from a contact of 2 s. Whether a contact after a partition must
-  carry what waited is a decision of its own.
+- Every row of the in-process run is expected met or not exercised. V1 on
+  `intermittent-5-30`, in `partition-120s` with seed 2, was unmet (a task created
+  out of contact was seen running two contacts later, 30 991 ms from the first) until
+  ADR 0034 found the cause in the static redial backoff, not in the contact. The
+  sweep, on clear links with a contact every 60 s and no partition, carries every
+  task from a contact of 2 s.
 - L7, L8 and N6 have checkers and expectations and have not yet run: the first CI
   run of `ddil-netns` confirms their bounds and the lines of `lossy-100ms`,
   `beacon-loss-50` and `limited-9k6`, or shows a finding. A row that differs there is
