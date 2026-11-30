@@ -314,7 +314,7 @@ fn every_node_names_as_many_messages_of_each_kind_as_it_counts_under_random_flap
     let mut counted = Counters::default();
     let mut relayed = 0;
     let mut restarted = 0;
-    for seed in 0..40 {
+    for seed in 0..80 {
         let (sim, _, crashes) = flapping(seed)?;
         sim.check_diagnostics()?;
         restarted += crashes.iter().map(Vec::len).sum::<usize>();

@@ -267,13 +267,27 @@ impl Node {
     }
 
     /// One message arrived on `link`. Invalid, unauthenticated or stale frames are dropped.
+    ///
+    /// Every frame of the link's peer that decodes shows the peer is there and keeps
+    /// the link from the dead interval, since on a slow link a Hello can wait behind
+    /// other frames for longer than that; a Hello that names another sender does not.
+    /// Only a Hello says whom the peer hears, so only a Hello makes the adjacency
+    /// two-way.
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.links.contains_key(&link) {
             return;
         }
         self.at(now);
         self.burst = 0;
-        match Frame::decode(bytes) {
+        let frame = Frame::decode(bytes);
+        if frame
+            .as_ref()
+            .is_ok_and(|decoded| !matches!(decoded, Frame::Hello(_)))
+            && let Some(state) = self.links.get_mut(&link)
+        {
+            state.last_heard = now;
+        }
+        match frame {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(now, link, data),

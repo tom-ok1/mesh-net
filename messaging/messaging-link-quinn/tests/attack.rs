@@ -95,7 +95,7 @@ fn raw_client(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::En
         .with_client_cert_resolver(Arc::new(
             rustls::client::AlwaysResolvesClientRawPublicKeys::new(key),
         ));
-    config.alpn_protocols = vec![b"mesh/1".to_vec()];
+    config.alpn_protocols = vec![b"mesh/2".to_vec()];
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)?,
@@ -103,15 +103,19 @@ fn raw_client(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::En
     Ok(endpoint)
 }
 
+/// A raw link: the connection and both halves of its stream. The receiving half is
+/// kept open, so the acceptor can write its confirmation.
+type RawLink = (quinn::Connection, quinn::SendStream, quinn::RecvStream);
+
 async fn open_link(
     endpoint: &quinn::Endpoint,
     to: SocketAddr,
     preamble: u8,
-) -> TestResult<(quinn::Connection, quinn::SendStream)> {
+) -> TestResult<RawLink> {
     let connection = endpoint.connect(to, "mesh")?.await?;
-    let (mut send, _recv) = connection.open_bi().await?;
+    let (mut send, recv) = connection.open_bi().await?;
     send.write_all(&[preamble]).await?;
-    Ok((connection, send))
+    Ok((connection, send, recv))
 }
 
 #[tokio::test]
@@ -120,7 +124,7 @@ async fn dialer_presenting_a_trusted_key_it_does_not_hold_is_refused() {
     let b_addr = b.local_addr().unwrap();
     let impostor = raw_client(public(2), 9).unwrap();
     let attack = async {
-        if let Ok((connection, _send)) = open_link(&impostor, b_addr, PREAMBLE).await {
+        if let Ok((connection, _send, _recv)) = open_link(&impostor, b_addr, PREAMBLE).await {
             connection.closed().await;
         }
     };
@@ -138,7 +142,7 @@ async fn wrong_stream_preamble_never_yields_a_link() {
     let b_addr = b.local_addr().unwrap();
     let peer = raw_client(public(2), 2).unwrap();
     let attack = async {
-        if let Ok((connection, _send)) = open_link(&peer, b_addr, 0x00).await {
+        if let Ok((connection, _send, _recv)) = open_link(&peer, b_addr, 0x00).await {
             connection.closed().await;
         }
     };
@@ -158,7 +162,7 @@ async fn length_prefix_above_the_limit_is_refused_without_allocating() {
     let b_addr = b.local_addr().unwrap();
     let peer = raw_client(public(2), 2).unwrap();
     let (opened, accepted) = tokio::join!(open_link(&peer, b_addr, PREAMBLE), b.accept());
-    let (_connection, mut send) = opened.unwrap();
+    let (_connection, mut send, _recv) = opened.unwrap();
     let mut link = accepted.unwrap();
     send.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
     let received = timeout(PATIENCE, link.receiver.recv()).await;

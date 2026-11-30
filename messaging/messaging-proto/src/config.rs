@@ -20,7 +20,8 @@ pub const LINK_PUBLISH_BYTES: usize = 1024 * 1024;
 pub struct Config {
     /// How often each link sends a Hello.
     pub hello_interval_ms: u64,
-    /// How long without a Hello before an adjacency is declared down.
+    /// How long a link may go without a frame from its peer, a Hello or any other,
+    /// before it is closed and its adjacency is down.
     pub dead_interval_ms: u64,
     /// How often a node re-originates its LSA even if nothing changed.
     pub lsa_refresh_ms: u64,
