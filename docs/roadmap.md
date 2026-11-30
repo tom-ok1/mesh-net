@@ -168,6 +168,12 @@ only orders them. An item moves into an ADR when work on it starts.
   the kernel's probes had waited behind seconds of netem queue, failed, and taken
   links down as `dead`. The send window at low rates and from when N2 and E5 are
   measured stay open.
+- ADR 0039 (proposed, implemented): a QUIC link has a congestion controller of its
+  own that follows the delay of the path, keeping the queue below it to about two
+  full packets on a slow path without throttling a fast or long one, and holds
+  unacknowledged no more than its congestion window and a datagram, the send window
+  the ceiling. On 9 600 bit/s a frame spends about 4 s in the link instead of 20 to
+  35 s. The netns run on `limited-9k6` has not been played with it.
 
 ## Future (not scheduled, each needs its own ADR)
 

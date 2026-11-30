@@ -99,9 +99,10 @@ pub struct NodeConfig {
     pub protocol: Config,
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
-    /// The bytes each QUIC link may hold unsent, [`DEFAULT_SEND_WINDOW`] by default
-    /// (docs/adr/0026, L17). A small value bounds how stale a message can get inside a
-    /// link, and costs throughput on a fast path with a long delay.
+    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
+    /// by default (docs/adr/0026, L17); below it a link holds what its congestion
+    /// window follows (docs/adr/0039). A small value bounds how stale a message can get
+    /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
 
@@ -252,9 +253,10 @@ pub struct LinkConfig<A> {
     pub protocol: Config,
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
-    /// The bytes each QUIC link may hold unsent, [`DEFAULT_SEND_WINDOW`] by default
-    /// (docs/adr/0026, L17). A small value bounds how stale a message can get inside a
-    /// link, and costs throughput on a fast path with a long delay.
+    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
+    /// by default (docs/adr/0026, L17); below it a link holds what its congestion
+    /// window follows (docs/adr/0039). A small value bounds how stale a message can get
+    /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
 

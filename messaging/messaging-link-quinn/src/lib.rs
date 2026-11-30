@@ -9,14 +9,17 @@
 //! reports the link only once it has read that byte, because in TLS 1.3 the client
 //! finishes before the server has checked the client's key. A link sends no MTU
 //! probes: it keeps to QUIC's initial 1200-byte datagrams.
-//! A link holds no more unsent than [`QuinnConfig::send_window`] bytes
-//! (docs/adr/0026, L17).
+//! A link holds no more unacknowledged than [`QuinnConfig::send_window`] bytes
+//! (docs/adr/0026, L17), and no more than its congestion window and one datagram: its
+//! congestion controller follows the delay of the path, so on a slow path a message
+//! spends seconds in the link, not the send window's worth (docs/adr/0039).
 //!
 //! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
 //! selected interface by multicast so trusted neighbours find each other
 //! (docs/adr/0004, docs/adr/0007).
 
 mod beacon;
+mod congestion;
 mod interfaces;
 
 pub use beacon::{
@@ -42,6 +45,8 @@ use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::CertificateDer;
+
+use congestion::QueueDelayFactory;
 
 const SERVER_NAME: &str = "mesh";
 const ALPN: &[u8] = b"mesh/2";
@@ -77,8 +82,15 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-/// The bytes a QUIC link holds unsent by default: 16 KiB.
+/// The most bytes a QUIC link holds unacknowledged by default: 16 KiB.
 pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
+
+/// The bytes a new link takes before its peer has acknowledged any, when its send
+/// window is larger: its initial congestion window of four datagrams and one datagram
+/// more, of QUIC's initial 1 200 bytes (docs/adr/0039).
+pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS + 1) * QUIC_DATAGRAM;
+
+const QUIC_DATAGRAM: u64 = 1_200;
 
 /// How a [`QuinnTransport`] sets up its links. Build it with
 /// [`QuinnConfig::default`] and adjust the public fields.
@@ -93,14 +105,16 @@ pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuinnConfig {
-    /// The bytes a link may hold that it took and the peer has not acknowledged,
+    /// The most bytes a link may hold that it took and the peer has not acknowledged,
     /// whether sent or not: while it holds that many, [`LinkSender::send`] waits
-    /// (docs/adr/0026, L17). It is quinn's `send_window`; [`DEFAULT_SEND_WINDOW`] by
-    /// default.
+    /// (docs/adr/0026, L17). [`DEFAULT_SEND_WINDOW`] by default.
     ///
-    /// A small value bounds how stale a message can get inside the link, and costs
-    /// throughput on a fast path with a long delay, which can carry no more than this
-    /// many bytes per round trip.
+    /// Below it a link holds no more than its congestion window and one datagram,
+    /// which follows what the path carries (docs/adr/0039): [`INITIAL_UNACKNOWLEDGED`]
+    /// when it starts, and the send window once a fast path has shown it carries
+    /// that much. A small value bounds how stale a message can get inside the link
+    /// on any path, and costs throughput on a fast path with a long delay, which can
+    /// carry no more than this many bytes per round trip.
     pub send_window: u64,
 }
 
@@ -122,6 +136,7 @@ impl Default for QuinnConfig {
 /// (10 s) bounds how long a stalled one is kept.
 pub struct QuinnTransport {
     endpoint: Endpoint,
+    send_window: u64,
     pending: tokio::sync::Mutex<FuturesUnordered<Handshake>>,
 }
 
@@ -169,6 +184,7 @@ impl QuinnTransport {
         transport_config.send_window(config.send_window);
         transport_config.mtu_discovery_config(None);
         transport_config.initial_rtt(INITIAL_RTT);
+        transport_config.congestion_controller_factory(Arc::new(QueueDelayFactory));
         let transport_config = Arc::new(transport_config);
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server).map_err(SetupError::new)?,
@@ -189,6 +205,7 @@ impl QuinnTransport {
         endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
+            send_window: config.send_window,
             pending: tokio::sync::Mutex::new(FuturesUnordered::new()),
         })
     }
@@ -241,7 +258,7 @@ impl Transport for QuinnTransport {
             tokio::select! {
                 incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
                     let incoming = incoming.ok_or_else(|| LinkError::new(LinkErrorKind::Closed))?;
-                    pending.push(Box::pin(inbound_handshake(incoming)));
+                    pending.push(Box::pin(inbound_handshake(incoming, self.send_window)));
                 }
                 Some(finished) = pending.next(), if !pending.is_empty() => {
                     if let Ok(link) = finished {
@@ -274,11 +291,14 @@ impl Transport for QuinnTransport {
         if confirmation != [LINK_CONFIRMATION] {
             return Err(LinkError::new(LinkErrorKind::Transport));
         }
-        Ok(link(peer, connection, send, recv))
+        Ok(link(peer, connection, send, recv, self.send_window))
     }
 }
 
-async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkError> {
+async fn inbound_handshake(
+    incoming: quinn::Incoming,
+    send_window: u64,
+) -> Result<QuinnLink, LinkError> {
     let connection = incoming.await.map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
     let (mut send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
@@ -292,7 +312,7 @@ async fn inbound_handshake(incoming: quinn::Incoming) -> Result<QuinnLink, LinkE
     send.write_all(&[LINK_CONFIRMATION])
         .await
         .map_err(transport_error)?;
-    Ok(link(peer, connection, send, recv))
+    Ok(link(peer, connection, send, recv, send_window))
 }
 
 fn link(
@@ -300,12 +320,14 @@ fn link(
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
+    send_window: u64,
 ) -> Link<QuinnSender, QuinnReceiver> {
     Link {
         peer,
         sender: QuinnSender {
             stream: send,
-            _connection: connection.clone(),
+            connection: connection.clone(),
+            send_window,
         },
         receiver: QuinnReceiver {
             stream: recv,
@@ -318,7 +340,19 @@ fn link(
 #[derive(Debug)]
 pub struct QuinnSender {
     stream: SendStream,
-    _connection: Connection,
+    connection: Connection,
+    send_window: u64,
+}
+
+impl QuinnSender {
+    fn follow_the_path(&self) {
+        let path = self.connection.stats().path;
+        self.connection.set_send_window(
+            path.cwnd
+                .saturating_add(u64::from(path.current_mtu))
+                .min(self.send_window),
+        );
+    }
 }
 
 impl LinkSender for QuinnSender {
@@ -328,14 +362,16 @@ impl LinkSender for QuinnSender {
         }
         let len = u32::try_from(message.len())
             .map_err(|_| LinkError::new(LinkErrorKind::MessageTooLarge))?;
-        self.stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(transport_error)?;
-        self.stream
-            .write_all(&message)
-            .await
-            .map_err(transport_error)
+        let mut framed = Vec::with_capacity(message.len() + 4);
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(&message);
+        let mut rest = framed.as_slice();
+        while !rest.is_empty() {
+            self.follow_the_path();
+            let written = self.stream.write(rest).await.map_err(transport_error)?;
+            rest = rest.get(written..).unwrap_or_default();
+        }
+        Ok(())
     }
 }
 
