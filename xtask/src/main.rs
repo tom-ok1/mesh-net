@@ -4,6 +4,7 @@
 
 mod arch;
 mod ddil;
+mod dist;
 mod hooks;
 mod ratchet;
 mod run;
@@ -37,6 +38,17 @@ DDIL runs (docs/adr/0023):
                    the same, playing share K of N of the netns run's cells (the CI jobs
                    `ddil-netns`)
 
+Releases (docs/adr/0047):
+  dist [--target T] [--tag vX.Y.Z]
+                   meshd in release mode for one target (the host's), packed with
+                   mesh.proto, the systemd files and the sample configuration into
+                   target/dist, with its SHA-256, once the binary built takes that
+                   configuration (the release job `meshd`)
+  client-python [--tag vX.Y.Z]
+                   the Python client's sdist and wheel, built, installed and tested
+                   against a meshd built here, in target/client-python (python3 with
+                   venv, and the network; the CI job `client-python`)
+
 Individual steps:
   fmt              format the workspace
   arch-check       enforce crate dependency rules from harness/arch.toml
@@ -68,6 +80,8 @@ fn main() -> ExitCode {
         ["hook", "stop"] => hooks::stop(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),
         ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
+        ["dist", rest @ ..] => dist::dist(&root, rest),
+        ["client-python", rest @ ..] => dist::client_python(&root, rest),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(64);

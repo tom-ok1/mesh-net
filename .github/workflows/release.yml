@@ -1,0 +1,115 @@
+name: release
+
+# What a tag `vX.Y.Z` publishes (docs/adr/0047). Run by hand (workflow_dispatch) it
+# builds and tests the same files and leaves them as artifacts of the run: nothing
+# is released.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: "true"
+
+jobs:
+  # meshd for one target, built on a runner of that architecture, so nothing is
+  # cross-compiled, and on the oldest Ubuntu the runners offer, whose glibc is the
+  # oldest the binary then asks for.
+  meshd:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      # A pushed tag has to be the version of the workspace; a run by hand names none.
+      - name: cargo xtask dist --target ${{ matrix.target }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --tag "$GITHUB_REF_NAME"; fi
+          cargo xtask dist --target "$TARGET" "$@"
+      - name: The packed binary runs, and its sum holds
+        working-directory: target/dist
+        run: |
+          sha256sum -c ./*.sha256
+          mkdir unpacked
+          tar -xzf ./*.tar.gz -C unpacked --strip-components=1
+          ls -lR unpacked
+          unpacked/meshd --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meshd-${{ matrix.target }}
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.sha256
+          if-no-files-found: error
+
+  # The Python client: its sdist, its wheel built from that sdist, and its tests
+  # against a meshd built here.
+  client-python:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: cargo xtask client-python
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --tag "$GITHUB_REF_NAME"; fi
+          cargo xtask client-python "$@"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-python
+          path: |
+            target/client-python/dist/*.whl
+            target/client-python/dist/*.tar.gz
+            target/client-python/dist/*.sha256
+          if-no-files-found: error
+
+  # The one job that may write: it attaches what the jobs above built to a release
+  # of the tag, and builds nothing itself.
+  release:
+    needs: [meshd, client-python]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: SHA256SUMS of every file
+        working-directory: release
+        run: |
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+      - name: gh release create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes release/*
