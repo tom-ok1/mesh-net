@@ -603,12 +603,6 @@ impl Sim {
         if a == b { one } else { one + other }
     }
 
-    /// How many dials discovery made so far, over all pairs.
-    #[must_use]
-    pub fn dial_attempts_total(&self) -> u64 {
-        self.dial_attempts.values().sum()
-    }
-
     /// How many links an end refused at its neighbour limit so far.
     #[must_use]
     pub fn refusals(&self) -> u64 {

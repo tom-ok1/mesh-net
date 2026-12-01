@@ -434,12 +434,6 @@ impl VerifiedLsa {
         self
     }
 
-    /// The wire form, for sending.
-    #[must_use]
-    pub fn as_lsa(&self) -> &Lsa {
-        &self.lsa
-    }
-
     /// Unwraps the wire form.
     #[must_use]
     pub fn into_lsa(self) -> Lsa {
@@ -509,7 +503,7 @@ impl VerifiedAnnounce {
 /// # let record = issuer.issue(mesh, NodeId::from_raw(1), public_key([1; 32]), 1)?;
 /// # let members = Membership::new(issuer.public_key(), mesh, [record])?;
 /// let publish = NodeKey::new([1; 32], &members)?.sign_publish(1, Topic::new(b"t".to_vec())?, Payload::default(), 8);
-/// assert_eq!(publish.with_ttl(7).ttl(), 7);
+/// assert_eq!(publish.ttl(), 8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,13 +526,6 @@ impl VerifiedPublish {
     #[must_use]
     pub fn ttl(&self) -> u8 {
         self.publish.ttl
-    }
-
-    /// The same Publish with a rewritten ttl; the signature stays valid.
-    #[must_use]
-    pub fn with_ttl(mut self, ttl: u8) -> Self {
-        self.publish.ttl = ttl;
-        self
     }
 
     /// The wire form, for sending.

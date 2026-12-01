@@ -29,7 +29,6 @@ messaging-runtime = { path = "messaging/messaging-runtime" }
 messaging-sim = { path = "messaging/messaging-sim" }
 messaging-node = { path = "messaging/messaging-node" }
 coordination-proto = { path = "coordination/coordination-proto" }
-coordination-sim = { path = "coordination/coordination-sim" }
 coordination-node = { path = "coordination/coordination-node" }
 api-grpc = { path = "api/api-grpc" }
 proptest = "1"

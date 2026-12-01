@@ -591,12 +591,6 @@ impl Discovery {
         self.known.keys()
     }
 
-    /// The peers this node dials when they announce addresses: known and higher than
-    /// this node.
-    pub fn dial_targets(&self) -> impl Iterator<Item = &NodeId> {
-        self.targets.keys()
-    }
-
     /// Whether a signature from `key.0` heard on `key.1` may be checked now: at most
     /// one per origin and segment per half startup interval (ADR 0004). Counts the
     /// check if so.
