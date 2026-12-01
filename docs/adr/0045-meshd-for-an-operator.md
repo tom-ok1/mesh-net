@@ -274,7 +274,7 @@ Rust. An operator still needed Rust, or its source, for three things:
   `check_config_says_what_run_would_start_and_starts_nothing`,
   `check_config_and_run_refuse_the_same_file_with_the_same_reason`,
   `a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts`,
-  `the_files_log_filter_and_format_hold_and_rust_log_is_read_before_the_filter`,
+  `the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_logs_or_the_flags`,
   `two_meshd_started_from_files_alone_link_and_status_prints_the_link`.
 - meshd `tests/two_nodes.rs`:
   `get_status_reports_the_links_the_routes_and_the_counts_of_the_node`.

@@ -402,9 +402,9 @@ mod tests {
         let a = issued(1, 1);
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
-             [discovery]\nenabled = false\nmax_neighbors = 3\ninterface_poll_ms = 500\n\
-             [protocol]\nhello_interval_ms = 200\ndead_interval_ms = 900\n\
-             [link]\nsend_window = 4096\nredial_after_ms = 250\n\
+             [discovery]\nenabled = false\nmax_neighbors = 3\nexpiry_ms = 20000\ninterface_poll_ms = 500\n\
+             [protocol]\nhello_interval_ms = 200\ndead_interval_ms = 900\nlsa_refresh_ms = 20000\n\
+             [link]\nsend_window = 4096\nredial_after_ms = 250\nredial_max_ms = 9000\n\
              [log]\nfilter = \"meshd=debug,warn\"\nformat = \"json\"\n"
         );
         let run = resolved(RunArgs::default(), &text).unwrap();
@@ -428,6 +428,9 @@ mod tests {
         tuning.protocol.dead_interval_ms = 900;
         tuning.link_send_window = 4096;
         tuning.runtime.redial_after_ms = 250;
+        tuning.neighbours.expiry_ms = 20_000;
+        tuning.protocol.lsa_refresh_ms = 20_000;
+        tuning.runtime.redial_max_ms = 9_000;
         assert_eq!(run.tuning, tuning);
     }
 

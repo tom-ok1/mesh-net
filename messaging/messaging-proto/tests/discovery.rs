@@ -1481,3 +1481,72 @@ fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored
     );
     Ok(())
 }
+
+#[test]
+fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
+    let default = DiscoveryConfig::default();
+    assert_eq!(default.validate(), Ok(()));
+    assert_eq!(CONFIG.validate(), Ok(()));
+    for (broken, reason) in [
+        (
+            DiscoveryConfig {
+                announce_interval_ms: 0,
+                ..default
+            },
+            "announce_interval_ms must be positive",
+        ),
+        (
+            DiscoveryConfig {
+                startup_interval_ms: 0,
+                ..default
+            },
+            "startup_interval_ms must be positive",
+        ),
+        (
+            DiscoveryConfig {
+                expiry_ms: 2 * default.announce_interval_ms - 1,
+                ..default
+            },
+            "expiry_ms must be at least two announce intervals",
+        ),
+        (
+            DiscoveryConfig {
+                backoff_min_ms: 0,
+                ..default
+            },
+            "backoff_min_ms must be positive",
+        ),
+        (
+            DiscoveryConfig {
+                backoff_max_ms: default.backoff_min_ms - 1,
+                ..default
+            },
+            "backoff_max_ms must be at least backoff_min_ms",
+        ),
+        (
+            DiscoveryConfig {
+                select_hold_ms: default.expiry_ms,
+                ..default
+            },
+            "select_hold_ms must be shorter than expiry_ms",
+        ),
+        (
+            DiscoveryConfig {
+                max_neighbors: 0,
+                ..default
+            },
+            "max_neighbors must be positive",
+        ),
+    ] {
+        assert_eq!(
+            broken.validate().map_err(|e| e.reason()),
+            Err(reason),
+            "{broken:?}"
+        );
+    }
+    let at_the_limit = DiscoveryConfig {
+        expiry_ms: 2 * default.announce_interval_ms,
+        ..default
+    };
+    assert_eq!(at_the_limit.validate(), Ok(()));
+}

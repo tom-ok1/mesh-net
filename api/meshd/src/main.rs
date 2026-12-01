@@ -162,23 +162,18 @@ fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
 /// file is removed on the way out.
 async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     install_logs(&run)?;
-    let loaded = run.load()?;
-    if let Some(mode) = loaded.seed_exposed {
+    let (seed, exposed) = run.seed()?;
+    if let Some(mode) = exposed {
         tracing::warn!(
             seed_file = %run.seed_file.display(),
             mode = %format_args!("{mode:04o}"),
             "others than its owner can read the node's key"
         );
     }
+    let members = run.members()?;
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
-    let mut config = Config::new(
-        loaded.seed,
-        run.listen,
-        run.mesh,
-        run.issuer,
-        loaded.members,
-    );
+    let mut config = Config::new(seed, run.listen, run.mesh, run.issuer, members);
     config.dial = run.dial;
     config.discover = run.discover;
     config.tuning = run.tuning;

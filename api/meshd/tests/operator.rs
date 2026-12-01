@@ -491,6 +491,29 @@ async fn a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn a_seed_file_others_can_read_is_warned_of_before_a_file_of_records_fails_the_run()
+-> TestResult {
+    let dir = Scratch::new("exposed-then-fails")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    std::fs::set_permissions(dir.path("a.seed"), std::fs::Permissions::from_mode(0o644))?;
+    let run = meshd(&[
+        "run",
+        "--config",
+        &config,
+        "--members-file",
+        &dir.path("no-such-ledger"),
+    ])
+    .await?;
+    assert!(!run.status.success(), "{run:?}");
+    let said = text(&run.stderr);
+    let warned = said.find("can read the node's key");
+    let failed = said.find("no-such-ledger");
+    assert!(warned.is_some() && warned < failed, "{said}");
+    Ok(())
+}
+
 /// A daemon killed outright leaves its socket; the tests that start a second one on
 /// the same path remove it once the first is gone.
 async fn wait_gone(socket: &str) -> TestResult {
@@ -505,8 +528,8 @@ async fn wait_gone(socket: &str) -> TestResult {
 }
 
 #[tokio::test]
-async fn the_files_log_filter_and_format_hold_and_rust_log_is_read_before_the_filter() -> TestResult
-{
+async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_logs_or_the_flags()
+-> TestResult {
     let dir = Scratch::new("log")?;
     dir.admit("a", 1).await?;
     let quiet = format!("{FAST}\n[log]\nfilter = \"error\"\nformat = \"json\"\n");
@@ -529,6 +552,26 @@ async fn the_files_log_filter_and_format_hold_and_rust_log_is_read_before_the_fi
     assert!(
         serving.starts_with('{') && serving.contains("\"level\":\"INFO\""),
         "RUST_LOG wins over the file's filter, and the file's format holds: {serving}"
+    );
+    drop(from_env);
+    wait_gone(&socket).await?;
+    std::fs::remove_file(&socket)?;
+
+    let mut from_flag = Daemon::run(
+        &[
+            "--config",
+            &config,
+            "--log-filter",
+            "info",
+            "--log-format",
+            "text",
+        ],
+        Some("error"),
+    )?;
+    let (serving, _) = from_flag.line_with(&["meshd is serving"]).await?;
+    assert!(
+        serving.contains("INFO") && !serving.starts_with('{'),
+        "the flags are what the subscriber is given: {serving}"
     );
     Ok(())
 }

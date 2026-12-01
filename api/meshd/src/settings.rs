@@ -66,23 +66,42 @@ pub struct Loaded {
 }
 
 impl Run {
-    /// Reads the seed file and the files of member records, in that order.
+    /// Reads the seed file, and says whether others than its owner can read it.
     ///
     /// # Errors
     ///
-    /// A [`Failure`] that names the first file that cannot be read or does not hold
-    /// what it should.
-    pub fn load(&self) -> Result<Loaded, Failure> {
+    /// A [`Failure`] that names the file, if it cannot be read or holds no seed.
+    pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {
         let seed = keys::read_seed(&self.seed_file)?;
-        let seed_exposed = keys::exposed(&self.seed_file);
+        Ok((seed, keys::exposed(&self.seed_file)))
+    }
+
+    /// The member records this run holds, then those of each of its files.
+    ///
+    /// # Errors
+    ///
+    /// A [`Failure`] that names the first file that cannot be read or holds a line
+    /// that is not a record.
+    pub fn members(&self) -> Result<Vec<MemberRecord>, Failure> {
         let mut members = self.members.clone();
         for file in &self.members_files {
             members.extend(members::read_members(file)?);
         }
+        Ok(members)
+    }
+
+    /// [`Run::seed`], then [`Run::members`]. `meshd run` calls the two itself, to
+    /// warn of a seed others can read before a file of records can end it.
+    ///
+    /// # Errors
+    ///
+    /// The [`Failure`] of the first of the two that fails.
+    pub fn load(&self) -> Result<Loaded, Failure> {
+        let (seed, seed_exposed) = self.seed()?;
         Ok(Loaded {
             seed,
             seed_exposed,
-            members,
+            members: self.members()?,
         })
     }
 }
