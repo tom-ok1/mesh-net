@@ -7,7 +7,8 @@
 //! it on a [`Socket`]. It holds no type and decodes no body: a request names a
 //! type, meshd hashes the name into its kind, and the bytes pass through. The
 //! binary `meshd` starts a node from its command line ([`cli`]) and its
-//! configuration file ([`config`]) and serves it; it also makes a node's seed file
+//! configuration file ([`config`]), which become one [`settings::Run`] that says
+//! no more which of the two a value came from, and serves it; it also makes a node's seed file
 //! ([`keys`]) and prints the status of a running meshd ([`status`], docs/adr/0045).
 //!
 //! ```no_run
@@ -31,10 +32,15 @@
 pub mod cli;
 pub mod config;
 mod convert;
+mod failure;
 pub mod keys;
+pub mod members;
 mod service;
+pub mod settings;
 mod socket;
 pub mod status;
+mod text;
 
+pub use crate::failure::Failure;
 pub use crate::service::MeshService;
 pub use crate::socket::{Socket, serve};

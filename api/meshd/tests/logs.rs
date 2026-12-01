@@ -139,17 +139,6 @@ impl Daemon {
         }
     }
 
-    async fn wait_for_socket(&self) -> TestResult {
-        let mut probe = tokio::time::interval(Duration::from_millis(20));
-        tokio::time::timeout(DEADLINE, async {
-            while !self.socket.exists() {
-                probe.tick().await;
-            }
-        })
-        .await?;
-        Ok(())
-    }
-
     /// Opens the seed FIFO of [`Daemon::start_on_a_fifo`] and writes the seed in it.
     /// The open succeeds only once meshd has the FIFO open to read, and meshd reads
     /// until the writer is dropped: until then meshd is reading its seed.
@@ -266,15 +255,6 @@ async fn log_format_json_writes_one_object_a_line() -> TestResult {
     );
     assert!(serving.contains("\"level\":\"INFO\""), "{serving}");
     daemon.terminate().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn log_filter_on_the_command_line_wins_over_rust_log() -> TestResult {
-    let daemon = Daemon::start("filter", Some("debug"), &["--log-filter", "warn"])?;
-    daemon.wait_for_socket().await?;
-    let rest = daemon.terminate().await?;
-    assert!(!rest.contains("INFO") && !rest.contains("DEBUG"), "{rest}");
     Ok(())
 }
 

@@ -9,7 +9,8 @@ use std::path::Path;
 
 use coordination_node::{generate_seed, public_key};
 
-use crate::cli::Failure;
+use crate::Failure;
+use crate::text::bytes32;
 
 const OWNER_ONLY: u32 = 0o600;
 const GROUP_AND_OTHERS: u32 = 0o077;
@@ -73,12 +74,38 @@ pub fn exposed(path: &Path) -> Option<u32> {
     (mode & GROUP_AND_OTHERS != 0).then_some(mode)
 }
 
+/// Reads 32 bytes written as 64 hex digits, with any whitespace around them.
+///
+/// ```
+/// let seed = meshd::keys::parse_seed(&format!("  {}\n", "0a".repeat(32)))?;
+/// assert_eq!(seed, [10; 32]);
+/// # Ok::<(), meshd::Failure>(())
+/// ```
+///
+/// # Errors
+///
+/// A [`Failure`] if the text is not 64 hex digits.
+pub fn parse_seed(text: &str) -> Result<[u8; 32], Failure> {
+    bytes32(text.trim())
+        .ok_or_else(|| Failure::new("a seed is 64 hex digits (32 bytes)".to_owned()))
+}
+
+/// Reads the seed in the file at `path`.
+///
+/// # Errors
+///
+/// A [`Failure`] if the file cannot be read or does not hold a seed.
+pub fn read_seed(path: &Path) -> Result<[u8; 32], Failure> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;
+    parse_seed(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
-    use crate::cli::read_seed;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("meshd-keys-{}-{name}", std::process::id()));
@@ -165,5 +192,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(seen, [Some(0o644), Some(0o640), Some(0o604), None, None]);
+    }
+
+    #[test]
+    fn a_seed_is_sixty_four_hex_digits_with_whitespace_around() {
+        assert_eq!(
+            parse_seed(&format!("\n {}\t\n", "01".repeat(32))),
+            Ok([1; 32])
+        );
+        assert_eq!(parse_seed(&"Ff".repeat(32)), Ok([0xff; 32]));
+        for bad in [
+            "01".repeat(31),
+            "01".repeat(33),
+            format!("+1{}", "01".repeat(31)),
+            format!("0g{}", "01".repeat(31)),
+            format!("01 {}", "01".repeat(31)),
+            String::new(),
+        ] {
+            assert!(parse_seed(&bad).is_err(), "{bad:?}");
+        }
     }
 }
