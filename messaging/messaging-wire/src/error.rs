@@ -28,8 +28,11 @@ pub enum DecodeErrorKind {
     UnsupportedVersion(u8),
     /// The kind byte names no known frame.
     UnknownKind(u8),
-    /// The Hello `heard` flag is neither 0 nor 1.
+    /// The Hello flags byte has a bit set other than heard (1) and holds names (2).
     InvalidHeardFlag(u8),
+    /// The frame writes a node as a name the reader's names do not hold
+    /// (docs/adr/0043).
+    UnknownName(u16),
     /// The Data class byte is above 2 (0 notification, 1 request, 2 response).
     InvalidClass(u8),
     /// The Data channel flag is neither 0 nor 1.
@@ -87,7 +90,8 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::Truncated => f.write_str("frame truncated"),
             DecodeErrorKind::UnsupportedVersion(v) => write!(f, "unsupported frame version {v}"),
             DecodeErrorKind::UnknownKind(k) => write!(f, "unknown frame kind {k}"),
-            DecodeErrorKind::InvalidHeardFlag(b) => write!(f, "invalid Hello heard flag {b}"),
+            DecodeErrorKind::InvalidHeardFlag(b) => write!(f, "invalid Hello flags {b}"),
+            DecodeErrorKind::UnknownName(n) => write!(f, "unknown node name {n}"),
             DecodeErrorKind::InvalidClass(c) => write!(f, "invalid Data class {c}"),
             DecodeErrorKind::InvalidChannelFlag(b) => write!(f, "invalid Data channel flag {b}"),
             DecodeErrorKind::ZeroChannelNumber => f.write_str("Data channel number 0"),

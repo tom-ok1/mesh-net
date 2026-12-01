@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ed25519_dalek::VerifyingKey;
 use messaging_wire::{
-    Announce, AnnounceBody, Lsa, LsaBody, NodeId, Publish, PublishBody, Signature,
+    Announce, AnnounceBody, Lsa, LsaBody, Names, NamesError, NodeId, NodeName, Publish,
+    PublishBody, Signature,
 };
 
 use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
@@ -23,6 +24,7 @@ use crate::error::{InvalidKeyError, VerifyError, VerifyErrorKind};
 #[derive(Debug, Clone)]
 pub struct TrustedKeys {
     keys: BTreeMap<NodeId, VerifyingKey>,
+    names: Names,
     valid: Option<ValidSignatures>,
 }
 
@@ -73,7 +75,11 @@ impl TrustedKeys {
                 .ok_or_else(|| InvalidKeyError::new(id))?;
             keys.insert(id, key);
         }
-        Ok(Self { keys, valid: None })
+        Ok(Self {
+            keys,
+            names: Names::default(),
+            valid: None,
+        })
     }
 
     /// The same trust list, remembering the signatures it finds valid. Its clones
@@ -105,6 +111,39 @@ impl TrustedKeys {
     pub fn remembering_valid_signatures(mut self) -> Self {
         self.valid = Some(ValidSignatures::default());
         self
+    }
+
+    /// The same trust list, with the short names of its nodes: what a frame carries
+    /// in place of a node's 32 bytes on a link whose two ends hold the same names
+    /// (docs/adr/0043). A node with no name is written in full.
+    ///
+    /// ```
+    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_wire::NodeName;
+    ///
+    /// let a = NodeKey::from_seed([1; 32]).node_id();
+    /// let trusted = TrustedKeys::new([a])?.named([(NodeName::from_raw(1), a)])?;
+    /// assert_eq!(trusted.names().name_of(&a), Some(NodeName::from_raw(1)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NamesError`] if a name is given to two nodes or a node has two
+    /// names.
+    pub fn named(
+        mut self,
+        names: impl IntoIterator<Item = (NodeName, NodeId)>,
+    ) -> Result<Self, NamesError> {
+        self.names = Names::new(names)?;
+        Ok(self)
+    }
+
+    /// The short names of the trusted nodes; empty unless [`TrustedKeys::named`]
+    /// gave some.
+    #[must_use]
+    pub fn names(&self) -> &Names {
+        &self.names
     }
 
     /// Whether `id` is in the trust list.

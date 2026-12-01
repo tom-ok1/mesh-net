@@ -111,7 +111,10 @@ impl Harness {
     }
 
     fn hello(&mut self, link: u64) {
-        let hello = Frame::Hello(Hello { heard: true });
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            names: None,
+        });
         self.node
             .receive(self.now, LinkId::from_raw(link), &hello.encode());
     }

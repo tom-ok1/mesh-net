@@ -77,3 +77,41 @@ impl fmt::Debug for NodeId {
         write!(f, "NodeId({self})")
     }
 }
+
+/// The short name of a node: the two bytes a frame carries in place of the node's
+/// 32-byte [`NodeId`] on a link whose two ends hold the same names
+/// (docs/adr/0043). A name is given to a node by configuration and means nothing
+/// without the list that gives it.
+///
+/// ```
+/// use model::NodeName;
+///
+/// let name = NodeName::from_raw(7);
+/// assert_eq!(name.as_raw(), 7);
+/// assert_eq!(name.to_string(), "7");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeName(u16);
+
+impl NodeName {
+    /// The encoded length in bytes.
+    pub const LEN: usize = 2;
+
+    /// Wraps the number of a name.
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// The number of the name.
+    #[must_use]
+    pub const fn as_raw(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for NodeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}

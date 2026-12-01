@@ -7,7 +7,7 @@ use crate::frame::{MAX_DATA_HEADER_LEN, MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
 pub const MAX_NEIGHBORS: usize = 1024;
 
 pub use model::{
-    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern,
+    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, NodeName, Pattern,
     PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
 };
 

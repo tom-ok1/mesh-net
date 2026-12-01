@@ -38,7 +38,13 @@ the client.
     head -c 32 /dev/urandom | xxd -p -c 64 > a.seed     # the node's key seed, 64 hex digits
     target/release/meshd node-id --seed-file a.seed     # its id, for the other nodes' --trust
     target/release/meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
-        --trust <id of b> [--dial <address of b>] [--no-discover]
+        --trust <id of b> [--dial <address of b>] [--no-discover] \
+        [--name 1=<id of a> --name 2=<id of b>]
+
+`--name` gives a node a short name. Two nodes that were given the same list of names
+send two bytes for a node in place of its 32 (docs/adr/0043), so give every node the
+whole list, its own name in it; without names, or where two lists differ, nodes still
+link and send every id in full.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
 interrupted or terminated. It logs on stderr: its node id, listen address and

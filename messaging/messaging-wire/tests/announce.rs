@@ -124,7 +124,10 @@ fn an_announce_is_not_a_link_frame_and_a_frame_is_not_an_announce() {
         Frame::decode(&a.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
-    let hello = Frame::Hello(messaging_wire::Hello { heard: false });
+    let hello = Frame::Hello(messaging_wire::Hello {
+        heard: false,
+        names: None,
+    });
     assert_eq!(
         Announce::decode(&hello.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(1)

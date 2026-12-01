@@ -77,7 +77,7 @@ use coordination_proto::{Engine, Output, RequestTag};
 use messaging_node::{Discovery, NodeConfig};
 pub use messaging_node::{Notice, Notices, StartError as MessagingStartError, node_id};
 use model::{Event as MessagingEvent, RequestId};
-pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
+pub use model::{Messaging, NodeId, NodeName, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
@@ -182,6 +182,10 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The other trusted nodes. This node's own id is always trusted.
     pub trust: Vec<NodeId>,
+    /// The short names of nodes, this node's own among them: what a frame carries in
+    /// place of a node's 32 bytes on a link whose two ends were given the same names
+    /// (docs/adr/0043). Empty by default; a node with no name is written in full.
+    pub names: Vec<(NodeName, NodeId)>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
     /// Whether to find neighbours on every non-loopback interface (docs/adr/0007);
@@ -198,6 +202,7 @@ impl Config {
             seed,
             listen,
             trust,
+            names: Vec::new(),
             dial: Vec::new(),
             discover: true,
         }
@@ -268,6 +273,7 @@ impl Runner {
 /// bound, or [`StartError::Random`] if the OS random source fails.
 pub fn start(config: Config) -> Result<Started, StartError> {
     let mut node = NodeConfig::new(config.seed, config.listen, config.trust);
+    node.names = config.names;
     node.dial = config.dial;
     if !config.discover {
         node.discovery = Discovery::Off;

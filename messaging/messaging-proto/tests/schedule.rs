@@ -100,7 +100,10 @@ impl Harness {
     }
 
     fn hello(&mut self, raw: u64, heard_me: bool) {
-        let hello = Frame::Hello(Hello { heard: heard_me });
+        let hello = Frame::Hello(Hello {
+            heard: heard_me,
+            names: None,
+        });
         self.node.receive(self.now, link(raw), &hello.encode());
     }
 
@@ -239,7 +242,13 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
     h.node.link_up(h.now, link(5), h.id(1));
     h.hello(5, false);
     let frames = h.take_all(5)?;
-    assert_eq!(frames, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        frames,
+        [Frame::Hello(Hello {
+            heard: true,
+            names: None
+        })]
+    );
     Ok(())
 }
 

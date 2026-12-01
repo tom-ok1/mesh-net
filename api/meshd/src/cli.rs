@@ -15,13 +15,14 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use coordination_node::NodeId;
+use coordination_node::{NodeId, NodeName};
 
 /// How to call `meshd`.
 pub const USAGE: &str = "\
 usage:
   meshd run --seed-file <path> --listen <addr> --socket <path>
-            [--trust <node id>]... [--dial <addr>]... [--no-discover]
+            [--trust <node id>]... [--name <number>=<node id>]...
+            [--dial <addr>]... [--no-discover]
             [--log-filter <directives>] [--log-format text|json]
   meshd node-id --seed-file <path>
 
@@ -29,6 +30,9 @@ usage:
   --listen       the QUIC listen address, such as [::]:7300
   --socket       the Unix domain socket to serve gRPC on; it must not exist
   --trust        the hex id of another node of the mesh (`meshd node-id`)
+  --name         a short name, 0 to 65535, for a node of the mesh, this one too;
+                 two nodes that were given the same names send two bytes for a
+                 node in place of its 32, so give every node the whole list
   --dial         an address to keep a link to regardless of discovery
   --no-discover  link only to --dial and to whoever dials this node
   --log-filter   what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
@@ -62,6 +66,8 @@ pub struct Run {
     pub socket: PathBuf,
     /// The other trusted nodes.
     pub trust: Vec<NodeId>,
+    /// The short names of nodes, this node's own among them (docs/adr/0043).
+    pub names: Vec<(NodeName, NodeId)>,
     /// Addresses to keep a link to.
     pub dial: Vec<SocketAddr>,
     /// Whether to find neighbours on every non-loopback interface.
@@ -132,6 +138,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
     let mut listen = None;
     let mut socket = None;
     let mut trust = Vec::new();
+    let mut names = Vec::new();
     let mut dial = Vec::new();
     let mut discover = true;
     let mut log_filter = None;
@@ -146,6 +153,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             "--listen" => listen = Some(address(&value()?)?),
             "--socket" => socket = Some(PathBuf::from(value()?)),
             "--trust" => trust.push(parse_node_id(&value()?)?),
+            "--name" => names.push(parse_name(&value()?)?),
             "--dial" => dial.push(address(&value()?)?),
             "--no-discover" => discover = false,
             "--log-filter" => log_filter = Some(value()?),
@@ -161,6 +169,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             listen: listen.ok_or_else(|| usage("--listen is required"))?,
             socket: socket.ok_or_else(|| usage("--socket is required"))?,
             trust,
+            names,
             dial,
             discover,
             log_filter,
@@ -170,6 +179,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             if listen.is_none()
                 && socket.is_none()
                 && trust.is_empty()
+                && names.is_empty()
                 && log_filter.is_none()
                 && log_format.is_none() =>
         {
@@ -241,6 +251,18 @@ pub fn parse_node_id(text: &str) -> Result<NodeId, Failure> {
         .ok_or_else(|| usage(&format!("{text:?} is not a node id: 64 hex digits")))
 }
 
+/// Reads `<number>=<node id>`, a short name and the node it is for.
+fn parse_name(text: &str) -> Result<(NodeName, NodeId), Failure> {
+    let wrong = || {
+        usage(&format!(
+            "{text:?} is not a name: a number from 0 to 65535, =, and a node id"
+        ))
+    };
+    let (number, id) = text.split_once('=').ok_or_else(wrong)?;
+    let number = number.parse().map_err(|_| wrong())?;
+    Ok((NodeName::from_raw(number), parse_node_id(id)?))
+}
+
 fn bytes32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -278,6 +300,7 @@ mod tests {
                     NodeId::from_bytes([0xab; 32]),
                     NodeId::from_bytes([0xcd; 32])
                 ],
+                names: vec![],
                 dial: vec![
                     "10.0.0.1:7300".parse().unwrap(),
                     "[::1]:7301".parse().unwrap()
@@ -287,6 +310,36 @@ mod tests {
                 log_format: LogFormat::Text,
             }))
         );
+    }
+
+    #[test]
+    fn run_takes_a_name_for_each_node_and_refuses_one_that_is_not_a_number_and_an_id() {
+        let a = "ab".repeat(32);
+        let line = format!(
+            "run --seed-file /s --listen [::]:7300 --socket /m.sock --name 7={a} --name 65535={a}"
+        );
+        let Ok(Command::Run(run)) = parse(args(&line)) else {
+            panic!("not a run");
+        };
+        let id = NodeId::from_bytes([0xab; 32]);
+        assert_eq!(
+            run.names,
+            vec![
+                (NodeName::from_raw(7), id),
+                (NodeName::from_raw(65_535), id)
+            ]
+        );
+        for wrong in [
+            format!("7:{a}"),
+            format!("65536={a}"),
+            format!("x={a}"),
+            "7=ab".into(),
+        ] {
+            let line = format!("run --seed-file /s --listen [::]:1 --socket m --name {wrong}");
+            assert!(parse(args(&line)).is_err(), "{wrong}");
+        }
+        let line = format!("node-id --seed-file /s --name 7={a}");
+        assert!(parse(args(&line)).is_err());
     }
 
     #[test]

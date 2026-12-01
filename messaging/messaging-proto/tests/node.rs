@@ -79,7 +79,10 @@ impl Harness {
         let link = LinkId::from_raw(link);
         let peer_id = self.id(peer)?;
         self.node.link_up(self.now, link, peer_id);
-        let hello = Frame::Hello(Hello { heard: true });
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            names: None,
+        });
         self.node.receive(self.now, link, &hello.encode());
         Ok(())
     }
@@ -165,12 +168,18 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
     h.node.link_up(h.now, LinkId::from_raw(1), first);
     h.node.link_up(h.now, LinkId::from_raw(2), second);
 
-    let not_heard = Frame::Hello(Hello { heard: false });
+    let not_heard = Frame::Hello(Hello {
+        heard: false,
+        names: None,
+    });
     h.node
         .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
     assert!(h.node.adjacent_peers().is_empty());
 
-    let heard = Frame::Hello(Hello { heard: true });
+    let heard = Frame::Hello(Hello {
+        heard: true,
+        names: None,
+    });
     h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
         h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
@@ -187,7 +196,10 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
     assert_eq!(first, [5, 1, 0]);
 
-    let hello = Frame::Hello(Hello { heard: false });
+    let hello = Frame::Hello(Hello {
+        heard: false,
+        names: None,
+    });
     h.node.receive(h.now, link, &hello.encode());
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
     assert_eq!(second, [5, 1, 1]);

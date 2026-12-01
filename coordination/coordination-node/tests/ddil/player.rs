@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{NodeId, StartedOn};
+use coordination_node::{NodeId, NodeName, StartedOn};
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
@@ -194,6 +194,7 @@ impl Stage<'_> {
             .map(|(_, &id)| id)
             .collect();
         let mut config = LinkConfig::new(seed, trust);
+        config.names = names(&self.ids);
         config.dial = self
             .scenario
             .links
@@ -340,4 +341,12 @@ fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
         waiting_bytes: shape.queue_bytes,
         beacon_loss_per_mille: shape.beacon_loss_permille,
     })
+}
+
+/// A name for every node of a run, the same at each of them: its index and one.
+fn names(ids: &[NodeId]) -> Vec<(NodeName, NodeId)> {
+    (1..)
+        .map(NodeName::from_raw)
+        .zip(ids.iter().copied())
+        .collect()
 }

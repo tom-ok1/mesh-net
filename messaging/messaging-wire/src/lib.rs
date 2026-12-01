@@ -31,6 +31,7 @@
 mod announce;
 mod error;
 mod frame;
+mod names;
 mod reader;
 mod types;
 
@@ -42,8 +43,9 @@ pub use frame::{
     ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, Publish,
     PublishBody, VERSION,
 };
+pub use names::{Names, NamesError};
 pub use types::{
     ChannelId, Event, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
-    NeighborList, NodeId, Pattern, PatternKind, Payload, RequestId, ResponseToken, Signature,
-    Subscriptions, Topic,
+    NeighborList, NodeId, NodeName, Pattern, PatternKind, Payload, RequestId, ResponseToken,
+    Signature, Subscriptions, Topic,
 };

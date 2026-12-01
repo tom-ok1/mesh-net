@@ -80,6 +80,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
     let mut config = Config::new(seed, run.listen, run.trust);
+    config.names = run.names;
     config.dial = run.dial;
     config.discover = run.discover;
     let node = coordination_node::start(config).map_err(|e| failed("cannot start the node", &e))?;

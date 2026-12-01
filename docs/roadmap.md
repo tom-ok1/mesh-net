@@ -193,6 +193,11 @@ only orders them. An item moves into an ADR when work on it starts.
   one byte, whether the sender has heard its peer on the link: the link layer has
   already proven who the peer is. 29 bytes on a link where it was 93, each second
   on every link; the frame version is 5.
+- ADR 0043 (proposed, implemented): a frame writes a node as a short name of two
+  bytes in place of its 32, on a link whose two ends were given the same names and
+  said so in their Hellos. A `NodeId` stays the key, in the API and in what is
+  signed; names are configuration (`Config::names`, meshd's `--name`). Without
+  names, or where two lists differ, frames are as before.
 
 ## Future (not scheduled, each needs its own ADR)
 

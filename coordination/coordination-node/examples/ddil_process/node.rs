@@ -19,7 +19,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{Config, NodeId, Started};
+use coordination_node::{Config, NodeId, NodeName, Started};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -145,6 +145,10 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
         .filter(|&id| Some(id) != me)
         .collect();
     let mut config = Config::new(seed, args.listen, trust);
+    config.names = (1..)
+        .map(NodeName::from_raw)
+        .zip(args.nodes.iter().copied())
+        .collect();
     config.dial.clone_from(&args.dial);
     config.discover = args.discover;
     let started = coordination_node::start(config).map_err(|e| format!("did not start: {e}"))?;

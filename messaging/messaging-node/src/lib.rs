@@ -56,8 +56,8 @@ pub use messaging_proto::{
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use model::{
     ChannelId, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
-    NextEvent, NodeId, Pattern, RequestError, RequestId, ResponseToken, RuntimeError, Status,
-    Topic,
+    NextEvent, NodeId, NodeName, Pattern, RequestError, RequestId, ResponseToken, RuntimeError,
+    Status, Topic,
 };
 
 /// How a node finds its neighbours besides the static `dial` list.
@@ -88,6 +88,10 @@ pub struct NodeConfig {
     pub listen: SocketAddr,
     /// The other trusted nodes. This node's own id is always trusted.
     pub trust: Vec<NodeId>,
+    /// The short names of nodes, this node's own among them: what a frame carries in
+    /// place of a node's 32 bytes on a link whose two ends were given the same names
+    /// (docs/adr/0043). Empty by default; a node with no name is written in full.
+    pub names: Vec<(NodeName, NodeId)>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
     /// Neighbour discovery; every non-loopback interface on [`DEFAULT_BEACON_PORT`]
@@ -115,6 +119,7 @@ impl NodeConfig {
             seed,
             listen,
             trust,
+            names: Vec::new(),
             dial: Vec::new(),
             discovery: Discovery::LinkLocal {
                 interfaces: InterfaceSelection::All,
@@ -192,7 +197,7 @@ impl std::error::Error for StartError {
 /// Returns [`StartError`] if a trusted id is not a usable key, the configuration is
 /// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let trusted = trust_list(config.seed, &config.trust)?;
+    let trusted = trust_list(config.seed, &config.trust, &config.names)?;
     let mut link = QuinnConfig::default();
     link.send_window = config.link_send_window;
     let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
@@ -243,6 +248,10 @@ pub struct LinkConfig<A> {
     pub seed: [u8; 32],
     /// The other trusted nodes. This node's own id is always trusted.
     pub trust: Vec<NodeId>,
+    /// The short names of nodes, this node's own among them: what a frame carries in
+    /// place of a node's 32 bytes on a link whose two ends were given the same names
+    /// (docs/adr/0043). Empty by default; a node with no name is written in full.
+    pub names: Vec<(NodeName, NodeId)>,
     /// Addresses of the raw transport's own kind to keep a link to regardless of
     /// discovery.
     pub dial: Vec<A>,
@@ -267,6 +276,7 @@ impl<A> LinkConfig<A> {
         Self {
             seed,
             trust,
+            names: Vec::new(),
             dial: Vec::new(),
             neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
@@ -367,16 +377,23 @@ struct Settings<A> {
     runtime: RuntimeConfig,
 }
 
-fn trust_list(seed: [u8; 32], trust: &[NodeId]) -> Result<TrustedKeys, StartError> {
+fn trust_list(
+    seed: [u8; 32],
+    trust: &[NodeId],
+    names: &[(NodeName, NodeId)],
+) -> Result<TrustedKeys, StartError> {
     let me = NodeKey::from_seed(seed).node_id();
-    TrustedKeys::new(trust.iter().copied().chain([me])).map_err(StartError::new)
+    TrustedKeys::new(trust.iter().copied().chain([me]))
+        .map_err(StartError::new)?
+        .named(names.iter().copied())
+        .map_err(StartError::new)
 }
 
 fn secure<R: RawTransport>(
     config: LinkConfig<R::Addr>,
     raw: R,
 ) -> Result<(Settings<R::Addr>, Secured<R>), StartError> {
-    let trusted = trust_list(config.seed, &config.trust)?;
+    let trusted = trust_list(config.seed, &config.trust, &config.names)?;
     let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
     let settings = Settings {
         seed: config.seed,

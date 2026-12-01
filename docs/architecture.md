@@ -32,13 +32,13 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| model | The plain values of the messaging contract: `NodeId`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken` (ADR 0012, ADR 0013, ADR 0021). The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError` (ADR 0017, ADR 0022). Pure, no encoding, no async runtime | — |
+| model | The plain values of the messaging contract: `NodeId`, `NodeName`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken` (ADR 0012, ADR 0013, ADR 0021). The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError` (ADR 0017, ADR 0022). Pure, no encoding, no async runtime | — |
 
 ## Messaging crates (`messaging/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-wire | Frame encoding/decoding. Pure. | model |
+| messaging-wire | Frame encoding/decoding, and `Names`, the short names a frame can carry in place of node ids (ADR 0043). Pure. | model |
 | messaging-identity | Node keys, signed peer assertions. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
@@ -77,7 +77,7 @@ messaging-link-memory ⇠ coordination-node   (dev dependency only)
 
 An application of the coordination layer depends on coordination-node only and starts
 with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
-told to join a mesh (key, listen address, trusted nodes, static dials, discovery) and
+told to join a mesh (key, listen address, trusted nodes and their short names, static dials, discovery) and
 nothing that tunes one. Whatever else, such as its own link or protocol timing, it
 builds with messaging-node and passes to `start_on`. coordination-node re-exports from
 messaging-node and model only the types its own signatures name, and `node_id`, which

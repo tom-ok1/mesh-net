@@ -119,6 +119,8 @@ struct LinkState {
     peer: NodeId,
     heard: bool,
     two_way: bool,
+    /// The digest of the names the peer said it holds in its last Hello.
+    peer_names: Option<u32>,
     last_heard: Time,
     schedule: Schedule,
     asked: BTreeMap<NodeId, Time>,
@@ -245,6 +247,7 @@ impl Node {
                 peer,
                 heard: false,
                 two_way: false,
+                peer_names: None,
                 last_heard: now,
                 schedule,
                 asked: BTreeMap::new(),
@@ -278,7 +281,11 @@ impl Node {
         }
         self.at(now);
         self.burst = 0;
-        let frame = Frame::decode(bytes);
+        let frame = if self.names_agreed(link) {
+            Frame::decode_named(bytes, self.trusted.names())
+        } else {
+            Frame::decode(bytes)
+        };
         if frame.is_ok()
             && let Some(state) = self.links.get_mut(&link)
         {
@@ -472,13 +479,34 @@ impl Node {
     /// ```
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
+        let names = self.trusted.names();
+        let agreed = self.names_agreed(link);
         let state = self.links.get_mut(&link)?;
         let mut report = self.tally.report(&mut self.outputs);
         let frame = match state.schedule.take(now, hop_decrement_ms, &mut report)? {
-            Taken::Hello => Frame::Hello(Hello { heard: state.heard }),
+            Taken::Hello => Frame::Hello(Hello {
+                heard: state.heard,
+                names: names.digest(),
+            }),
             Taken::Frame(frame) => frame,
         };
-        Some(frame.encode())
+        Some(if agreed {
+            frame.encode_named(names)
+        } else {
+            frame.encode()
+        })
+    }
+
+    /// Whether this node and the peer of `link` hold the same names, by the peer's
+    /// last Hello: only then does a frame on the link write a node as its name
+    /// (docs/adr/0043).
+    fn names_agreed(&self, link: LinkId) -> bool {
+        let mine = self.trusted.names().digest();
+        mine.is_some()
+            && self
+                .links
+                .get(&link)
+                .is_some_and(|state| state.peer_names == mine)
     }
 
     /// What this node dropped, timed out or sent again since it started.
@@ -578,6 +606,7 @@ impl Node {
         };
         let first_contact = !link.heard;
         link.heard = true;
+        link.peer_names = hello.names;
         let was_two_way = link.two_way;
         link.two_way = hello.heard;
         let became_two_way = !was_two_way && link.two_way;
