@@ -19,6 +19,7 @@ const DISCOVERY: DiscoveryConfig = DiscoveryConfig {
     backoff_max_ms: 30_000,
     select_hold_ms: 1_000,
     max_neighbors: 10,
+    max_links_per_peer: 2,
     stable_link_ms: 10_000,
 };
 

@@ -5,16 +5,22 @@
 //! static dials and by discovery through both beacons; and two links to one peer, one
 //! on each bearer, are one adjacency that delivers nothing twice and outlives either
 //! link (docs/adr/0019, L12).
+//!
+//! ADR 0048, stage 2: of the two, the link of least cost carries the traffic; what
+//! waits for the peer outlives the cut of that link and goes on the other, and what
+//! one node sends the other arrives in the order sent across a switch of links.
 
 mod common;
 
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link_memory::Air;
+use std::num::NonZeroU64;
+
+use messaging_link_memory::{Air, Shape};
 use messaging_node::{
-    Builder, Config, Event, LinkConfig, NodeId, RuntimeConfig, RuntimeError, Status, Topic,
-    start_with, start_with_static,
+    Builder, Config, Discovery, Event, LinkConfig, LinkProfile, NodeId, QuicBearer, RuntimeConfig,
+    RuntimeError, Status, Topic, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -236,5 +242,160 @@ async fn two_links_to_one_peer_over_two_bearers_are_one_adjacency_that_delivers_
         None,
         "the peer was unreachable while one of its two links was up"
     );
+    Ok(())
+}
+
+/// The radio of the stage 2 tests: links of cost 64 that wait for a Hello longer
+/// than one of the slow radio's notifications takes to cross.
+const RADIO: LinkProfile = LinkProfile {
+    cost: 64,
+    hello_interval_ms: 500,
+    dead_interval_ms: 4_000,
+};
+
+/// The hub and node 1, each with a wire bearer of cost 1 and a radio bearer of cost
+/// 64, node 1 dialing the hub on both.
+fn wire_and_radio(wire: &Air, radio: &Air) -> TestResult<Running> {
+    let hub = Builder::new(config(0))?
+        .bearer(wire.radio(0).0, Vec::new())?
+        .profile(RADIO)
+        .bearer(radio.radio(HUB_ON_RADIO).0, Vec::new())?
+        .start()?;
+    let one = Builder::new(config(1))?
+        .bearer(wire.radio(1).0, vec![0])?
+        .profile(RADIO)
+        .bearer(radio.radio(ONE_ON_RADIO).0, vec![HUB_ON_RADIO])?
+        .start()?;
+    let mut running = Running::default();
+    running.start(hub.node);
+    running.start(one.node);
+    Ok(running)
+}
+
+/// The first byte of each notification `to` is handed within `within`, in the
+/// order handed.
+async fn numbers_handed(running: &mut Running, to: usize, within: Duration) -> TestResult<Vec<u8>> {
+    let mut numbers = Vec::new();
+    while let Some(got) = running.delivery(to, within).await? {
+        numbers.push(got.payload.first().copied().ok_or("an empty payload")?);
+    }
+    Ok(numbers)
+}
+
+/// L13 reworded, end to end: the wire, the link that carries node 1's traffic,
+/// stops carrying from node 1 to the hub: it takes one notification and holds it, so
+/// the other nine wait at the adjacency. The hub hears nothing on the wire for its
+/// dead interval and ends it; the radio takes over and what still waited arrives
+/// over it, in order, with the peer reachable all along. Only what the wire held is
+/// lost.
+#[tokio::test(start_paused = true)]
+async fn what_waits_for_a_peer_outlives_the_end_of_its_active_bearer() -> TestResult {
+    let (wire, radio) = (Air::new(), Air::new());
+    let mut running = wire_and_radio(&wire, &radio)?;
+    assert!(advance_until(&mut running, 1, 5_000, |s| s.adjacent.contains(&id(0))).await?);
+    running.advance(Duration::from_secs(1)).await?;
+    wire.set_shape(
+        1,
+        0,
+        Shape {
+            delay: Duration::from_hours(1),
+            waiting_bytes: Some(1),
+            ..Shape::default()
+        },
+    );
+    for n in 0..10u8 {
+        running.nodes[1].notify(id(0), None, vec![n; 1_000])?;
+    }
+    let numbers = numbers_handed(&mut running, 0, Duration::from_secs(5)).await?;
+    assert!(
+        numbers.windows(2).all(|w| w[0] < w[1]),
+        "out of order or twice: {numbers:?}"
+    );
+    assert_eq!(
+        numbers,
+        (2..10).collect::<Vec<u8>>(),
+        "what waited at the adjacency was not all sent, or the wire delivered"
+    );
+    let unreachable = |e: &Event| *e == Event::Unreachable(id(0));
+    assert_eq!(running.event(1, Duration::ZERO, unreachable).await?, None);
+    assert_eq!(running.nodes[1].status().adjacent, vec![id(0)]);
+    assert!(
+        running.nodes[1].status().counters.frames_unsent_at_link_end <= 1,
+        "what waited at the adjacency was counted unsent, beyond a Hello the wire owed"
+    );
+    Ok(())
+}
+
+/// Order across a switch, end to end: node 1 sends over the slow radio, the only
+/// link, when the wire comes up and takes over. What the radio still carried is not
+/// overtaken by what goes on the wire: the hub hands over all twelve, in order.
+#[tokio::test(start_paused = true)]
+async fn a_cheaper_bearer_that_comes_up_does_not_overtake_the_slow_one() -> TestResult {
+    let (wire, radio) = (Air::new(), Air::new());
+    wire.set_range(0, 1, false);
+    radio.set_shape(
+        ONE_ON_RADIO,
+        HUB_ON_RADIO,
+        Shape {
+            delay: Duration::from_millis(300),
+            rate_bps: NonZeroU64::new(9_600),
+            waiting_bytes: Some(600),
+            ..Shape::default()
+        },
+    );
+    let mut running = wire_and_radio(&wire, &radio)?;
+    assert!(advance_until(&mut running, 1, 5_000, |s| s.adjacent.contains(&id(0))).await?);
+    running.advance(Duration::from_secs(1)).await?;
+    for n in 0..12u8 {
+        running.nodes[1].notify(id(0), None, vec![n; 500])?;
+    }
+    running.advance(Duration::from_millis(800)).await?;
+    wire.set_range(0, 1, true);
+    let numbers = numbers_handed(&mut running, 0, Duration::from_secs(10)).await?;
+    assert_eq!(numbers, (0..12).collect::<Vec<u8>>());
+    let status = running.nodes[1].status();
+    assert_eq!(status.adjacent, vec![id(0)]);
+    Ok(())
+}
+
+/// A QUIC bearer of loopback with no discovery, dialing `dial`.
+fn loopback(dial: Vec<std::net::SocketAddr>) -> TestResult<QuicBearer> {
+    let mut quic = QuicBearer::new("127.0.0.1:0".parse()?);
+    quic.discovery = Discovery::Off;
+    quic.dial = dial;
+    Ok(quic)
+}
+
+/// A builder takes a QUIC bearer beside another and gives the address it bound:
+/// node 1 dials the hub at it, the two are one adjacency over QUIC and the radio,
+/// and it outlives the radio. The clock is real: QUIC does not follow paused time.
+#[tokio::test(flavor = "current_thread")]
+async fn a_builder_takes_a_quic_bearer_beside_another_and_gives_its_address() -> TestResult {
+    let radio = Air::new();
+    let hub = Builder::new(config(0))?
+        .quic(loopback(Vec::new())?)?
+        .profile(RADIO)
+        .bearer(radio.radio(HUB_ON_RADIO).0, Vec::new())?
+        .start()?;
+    let [hub_addr] = hub.local_addrs[..] else {
+        return Err(format!("not one QUIC address: {:?}", hub.local_addrs).into());
+    };
+    assert_ne!(hub_addr.port(), 0);
+    let one = Builder::new(config(1))?
+        .profile(RADIO)
+        .bearer(radio.radio(ONE_ON_RADIO).0, vec![HUB_ON_RADIO])?
+        .quic(loopback(vec![hub_addr])?)?
+        .start()?;
+    assert_eq!(one.local_addrs.len(), 1);
+    let mut running = Running::default();
+    running.start(hub.node);
+    running.start(one.node);
+    assert!(advance_until(&mut running, 1, 5_000, |s| s.adjacent.contains(&id(0))).await?);
+    running.advance(Duration::from_secs(1)).await?;
+    notified_once(&mut running, 1, 0, b"over QUIC").await?;
+    radio.set_range(HUB_ON_RADIO, ONE_ON_RADIO, false);
+    running.advance(Duration::from_secs(2)).await?;
+    assert_eq!(running.nodes[1].status().adjacent, vec![id(0)]);
+    notified_once(&mut running, 1, 0, b"QUIC alone").await?;
     Ok(())
 }

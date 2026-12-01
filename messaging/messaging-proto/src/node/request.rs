@@ -12,6 +12,14 @@ use crate::message::{
 };
 use crate::time::Time;
 
+/// Where the last copy of a request went: waiting for a peer, or taken by a link
+/// toward it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Waiting(NodeId),
+    Left(LinkId),
+}
+
 /// A request this node sent and that has not ended (docs/adr/0021, M4).
 #[derive(Debug, Clone)]
 struct Pending {
@@ -23,7 +31,7 @@ struct Pending {
     interval_ms: u64,
     restart_interval: bool,
     sent: bool,
-    sent_via: Option<LinkId>,
+    sent_via: Option<Via>,
     local: bool,
 }
 
@@ -77,6 +85,13 @@ impl Requests {
 
     pub(super) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// The copy of request `id` that waited was taken by `link`.
+    pub(super) fn left_on(&mut self, id: RequestId, link: LinkId) {
+        if let Some(p) = self.pending.get_mut(&id) {
+            p.sent_via = Some(Via::Left(link));
+        }
     }
 
     pub(super) fn next_timer(&self) -> Option<Time> {
@@ -154,7 +169,7 @@ impl Node {
     pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
-        let link = if dst == self.node_id() {
+        let peer = if dst == self.node_id() {
             None
         } else {
             Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
@@ -171,7 +186,7 @@ impl Node {
             channel: stamp,
             payload,
         };
-        self.dispatch(link, data);
+        self.dispatch(peer, data);
         self.settle();
         Ok(())
     }
@@ -267,7 +282,7 @@ impl Node {
         if p.local || p.deadline <= now {
             return;
         }
-        let Some(link) = self.routes.get(&p.dst).copied() else {
+        let Some(peer) = self.routes.get(&p.dst).copied() else {
             p.next_attempt = None;
             p.restart_interval = true;
             p.sent_via = None;
@@ -285,7 +300,7 @@ impl Node {
         };
         p.restart_interval = false;
         p.next_attempt = Some(now.plus_millis(p.interval_ms));
-        p.sent_via = Some(link);
+        p.sent_via = Some(Via::Waiting(peer));
         let again = p.sent;
         p.sent = true;
         let deadline = p.deadline;
@@ -301,7 +316,9 @@ impl Node {
             channel: p.stamp,
             payload: p.payload.clone(),
         };
-        self.queue_message(link, data, Some(deadline));
+        let Some(link) = self.queue_message(peer, data, Some(deadline)) else {
+            return;
+        };
         if again {
             self.diagnose(Diagnostic::Retransmitted {
                 request: id,
@@ -335,13 +352,16 @@ impl Node {
     }
 
     /// Removes the copies of request `id` of this node that wait in the schedules of
-    /// its links, and records each: as expired if the request reached its deadline,
-    /// else as ended.
+    /// its adjacencies, and records each: as expired if the request reached its
+    /// deadline, else as ended.
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for link in self.links.values_mut() {
-            link.schedule.remove_copy(me, id, at_deadline, &mut report);
+        for adjacency in self.adjacencies.values_mut() {
+            let link = adjacency.naming();
+            adjacency
+                .schedule
+                .remove_copy(me, id, at_deadline, link, &mut report);
         }
     }
 
@@ -362,7 +382,9 @@ impl Node {
     /// Reports the members that became unreachable, then those that became
     /// reachable, and sends again at once the requests to a node that became
     /// reachable, that wait for a route that now exists, or whose last copy left on
-    /// a link that is gone (M19).
+    /// a link that is gone or waited for a peer no link reaches any more (M19). A
+    /// copy that waits for a peer whose active link ended still waits, for the next
+    /// link (docs/adr/0048).
     pub(super) fn report_reachability(&mut self, now: Time) {
         let me = self.node_id();
         let reachable: BTreeSet<NodeId> = self
@@ -387,7 +409,10 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|l| !self.links.contains_key(&l)))
+                        || p.sent_via.is_some_and(|via| match via {
+                            Via::Waiting(peer) => !self.adjacencies.contains_key(&peer),
+                            Via::Left(link) => !self.peers.contains_key(&link),
+                        }))
             })
             .map(|(id, _)| *id)
             .collect();

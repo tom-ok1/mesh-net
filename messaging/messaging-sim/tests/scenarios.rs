@@ -370,10 +370,16 @@ const NO_REFRESH: Config = Config {
     ..FAST
 };
 
-/// ADR 0019, L13: of two links to one peer, when the one that carries the traffic
-/// ends, the other takes over and neither end originates an LSA.
+/// ADR 0019, L13 as ADR 0048 rewords it: of two links to one peer, when the one
+/// that carries the traffic ends, the other takes over, what waited for the peer is
+/// still sent on it, in order, and neither end originates an LSA. The links are of
+/// one cost, so the lower `LinkId` carried the traffic. The carrying link is slow,
+/// so what node 0 sends waits for it; only the frame it was sending when it ended is
+/// lost.
 #[test]
-fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(), String> {
+fn losing_the_parallel_link_that_carries_traffic_sends_what_waited_and_originates_no_lsa()
+-> Result<(), String> {
+    let slow = std::num::NonZeroU64::new(1_000).ok_or("zero rate")?;
     for seed in SEEDS {
         let mut sim = at(seed, Sim::new(seed, 3, NO_REFRESH))?;
         let first = sim.connect(0, 1);
@@ -385,6 +391,11 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         let originated = |sim: &Sim| [sim.lsa_originations_of(0), sim.lsa_originations_of(1)];
         let before = originated(&sim);
 
+        sim.set_link_rate(first, Some(slow));
+        let sent: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 400]).collect();
+        for payload in &sent {
+            at(seed, sim.notify(0, 2, None, payload))?;
+        }
         sim.disconnect(first);
         at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
         assert_eq!(
@@ -397,6 +408,13 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
             before,
             "seed {seed}: an end of the lost link originated an LSA"
         );
+        let got: Vec<Vec<u8>> = delivered(&sim, 2).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            got,
+            sent.get(1..).unwrap_or_default(),
+            "seed {seed}: what waited for the peer was not all sent, in order"
+        );
+        assert_eq!(sim.counters(0).frames_unsent_at_link_end, 0, "seed {seed}");
     }
     Ok(())
 }

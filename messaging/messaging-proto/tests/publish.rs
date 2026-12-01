@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
-    TooManySubscriptions,
+    Config, Diagnostic, Event, LinkId, LinkProfile, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW,
+    Run, Time, TooManySubscriptions,
 };
 use messaging_wire::{
     Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload, Publish,
@@ -65,6 +65,10 @@ fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
     text.parse()
 }
 
+fn profile() -> LinkProfile {
+    Config::default().link_profile(1).unwrap_or_default()
+}
+
 struct Harness {
     node: Node,
     keys: Vec<NodeKey>,
@@ -110,14 +114,17 @@ impl Harness {
 
     fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
         self.node
-            .link_up(self.now, LinkId::from_raw(link), self.id(peer)?);
+            .link_up(self.now, LinkId::from_raw(link), self.id(peer)?, profile());
         self.hello(link);
         self.adjacencies.push((link, peer));
         Ok(())
     }
 
     fn hello(&mut self, link: u64) {
-        let hello = Frame::Hello(Hello { heard: true });
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        });
         self.node
             .receive(self.now, LinkId::from_raw(link), &hello.encode());
     }

@@ -1,8 +1,9 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
 //!
-//! [`Discovery`] finds members of its mesh on this node's segments and decides whom to dial,
-//! up to a neighbour limit (docs/adr/0004-predefined-node-autoconnect.md,
-//! docs/adr/0007-neighbour-mesh-on-every-interface.md).
+//! [`Discovery`] finds members of its mesh on this node's segments and decides whom to dial
+//! on which segment, up to a neighbour limit and a number of links per peer
+//! (docs/adr/0004-predefined-node-autoconnect.md,
+//! docs/adr/0007-neighbour-mesh-on-every-interface.md, docs/adr/0048).
 //!
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
@@ -16,7 +17,7 @@
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
 //! Each message it drops, each request that ends unanswered, each copy it sends
-//! again, each Data frame it relays and each frame the schedule of a link replaces,
+//! again, each Data frame it relays and each frame the schedule of a peer replaces,
 //! drops or leaves unsent leaves as an [`Output::Diagnostic`] that names the message
 //! and why; each but the relay grows one of its [`Counters`] (docs/adr/0024,
 //! docs/adr/0026). A node that receives a message stamped with a run of its sender
@@ -30,8 +31,12 @@
 //! frame of each link that can send one, drains [`Node::poll_output`] again, since
 //! taking a frame can drop what has expired, and arms a timer for
 //! [`Node::poll_timeout`].
-//! A node keeps, for each link, what it means to send by identity and makes the
-//! frame when the link takes it (docs/adr/0026).
+//! A node keeps, for each peer, what it means to send by identity and makes the
+//! frame when a link takes it (docs/adr/0026). The links to one peer are one
+//! adjacency: the two-way link of least (cost, [`LinkId`]) carries its traffic, each
+//! link keeps the Hello and dead intervals of its own [`LinkProfile`], and what the
+//! node sends a peer is read there in the order sent when that link changes
+//! (docs/adr/0048).
 //!
 //! ```
 //! use messaging_identity::{Issuer, Membership, NodeKey, public_key};
@@ -49,7 +54,7 @@
 //! let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;
 //!
 //! let link = LinkId::from_raw(7);
-//! node.link_up(Time::ZERO, link, peer);
+//! node.link_up(Time::ZERO, link, peer, Config::default().link_profile(1)?);
 //! assert!(node.poll_transmit(Time::ZERO, link).is_some());
 //! assert!(node.poll_transmit(Time::ZERO, LinkId::from_raw(8)).is_none());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -66,10 +71,11 @@ mod time;
 mod tree;
 mod window;
 
-pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
+pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkProfile};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use discovery::{
     Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
+    SegmentKind,
 };
 pub use message::{
     MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,

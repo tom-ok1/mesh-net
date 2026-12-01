@@ -1,10 +1,11 @@
 # 0048: A node has several bearers, a peer is one adjacency, and an LSA carries a cost
 
-Status: proposed; stage 1 is built (see Built), stages 2 and 3 are not. Amends ADR 0002 and ADR 0015 (what a node is
+Status: proposed; stages 1 and 2 are built (see Built), stage 3 is not. Amends ADR 0002 and ADR 0015 (what a node is
 composed of), ADR 0003 and ADR 0005 (which of the links to one peer carries the
 traffic, what an LSA holds and how a route is chosen), ADR 0007 (one link per peer),
 ADR 0013 (what the delivery tree is built by), ADR 0019 (L13 and L14 reworded),
-ADR 0026 (where the schedule lives) and ADR 0044 (the frame version). Three points
+ADR 0026 (where the schedule lives, and which link L6 ends) and ADR 0044 (the frame
+version). Three points
 are the owner's to decide and are written below as recommended, not as decided: one
 cost per adjacency, a cost the bearer declares, and the order of the first two
 stages. They are marked "Recommended".
@@ -81,8 +82,51 @@ Nothing a node does on its links changes in this stage.
 - The LSDB is exchanged and an LSA flooded once per adjacency, on the active link.
   A slow standby radio is not sent a second copy of what the fast link carried.
 - Hello and dead intervals are per link: `link_up(now, link, peer, profile)`.
-- One link at a time carries an adjacency's traffic. Order is still a link's own
-  (L11), so nothing has to be put back in order across links.
+- One link at a time carries an adjacency's traffic, but the one that does can
+  change while the one before it still carries frames: a cheaper link comes up and
+  becomes two-way, or the active one ends with frames in flight that the peer's end of
+  it may still read. Order within a link (L11) is then not enough: what one node
+  sends to one peer is read by that peer in the order sent, across a change of the
+  active link (below, "Order at a switch").
+- **L6**: when the requests, responses and notifications waiting for a peer pass
+  their limit, every link to the peer ends, each counted as a link ended at its
+  limit, and what waited is counted once. Ending only the active link would move the
+  same queue, still past its limit, to a link no faster.
+
+#### Order at a switch
+
+Each direction is kept on its own: `LinkId`s are each end's own, each end has its own
+profiles, and the two ends need not agree on which link is active.
+
+- A link's Hello carries the sender's number for the link (its raw `LinkId`). Every
+  link starts with a Hello, and a link is two-way only after the peer heard one, so a
+  receiver knows the sender's number of every link the sender may carry traffic on.
+- The sender calls the time a link carries its traffic, from the first frame taken
+  from the queue on it until it stops being the active link, a *use* of the link. A
+  use ends with a **Handoff** on that link, if it is still up: the last frame of the
+  use. The Handoffs on a link are counted from 1.
+- The first traffic on the next active link is a **Takeover** naming the use it
+  follows: the sender's number of the link of that use and the number of the Handoff
+  that ends it. The use to follow is remembered for a peer after its last link ended,
+  so a new adjacency to it follows the old one too.
+- The receiver holds every frame but a Hello that arrives on a link after a
+  Takeover, in the order it arrived, while a link of the same peer, other than this
+  one, that the sender numbers as the Takeover names is up and has not been read up
+  to that Handoff. When it has, or it has ended, what was held is handled in order;
+  a held Handoff or Takeover is handled in its turn, so a chain of switches unwinds in
+  the order it was made.
+- The hold is bounded twice. In time, by the dead interval of the link waited for:
+  a link that no longer carries anything ends. In bytes, by
+  `Config::link_message_bytes`: past it, the links waited for are ended and counted
+  as `LinkFull`, and what was held is handled. Nothing held is dropped; frames in
+  flight on a link that ends are lost as before (L11).
+- The sender never waits: the active link carries traffic at once, so a switch to a
+  fast link costs the receiver the delay of the slow one's last frames, not a round
+  trip on it. A node that restarted numbers its links anew; the receiver then waits
+  for every link of the number named, and order across a restart is not kept.
+- The state this takes is, at the sender, the use that carries the traffic and the use
+  the next must follow; at the receiver, per link, the Handoffs read and the use its
+  frames wait for, and the frames held. Which link is active is not stored.
 
 Discovery follows:
 
@@ -90,19 +134,29 @@ Discovery follows:
   (bearer, interface).
 - The neighbour limit still counts peers. A peer has at most a set number of links,
   2 by default: the best, and one on another bearer.
+- The rule as built: `Discovery` dials a peer once on each bearer it heard the peer
+  on, the bearer of the cheapest segment first, up to `max_links_per_peer`; on a
+  bearer it dials the cheapest of the peer's segments whose dial is due, and the next
+  segment of that bearer once that dial failed. So it never dials two links on one
+  segment, nor on one bearer. A peer with a static link, or with a link this node
+  accepted, is not dialed: the end that accepts a link knows the bearer it came in on
+  but not the interface (see Built), so it cannot say which segment it holds, and only
+  counts links per peer up to `max_links_per_peer`.
 
-The wire does not change in this stage. Two promises of ADR 0019 are reworded:
+The wire changes in this stage: frame version 7 (from 6) adds the link number to the
+Hello and the frames Handoff and Takeover. Two promises of ADR 0019 are reworded:
 
 - **L13**: of the links to one peer, the two-way one with the least (cost,
   `LinkId`) carries the traffic. When it ends, the next takes over, what waited for
   the peer is still sent, and no LSA is originated unless the adjacency's cost
-  changed.
+  changed. (As built, what one node sends to one peer is also read in the order
+  sent across the change.)
 - **L14**: discovery holds one link per peer and segment, at most the set number
   per peer, and never dials a peer that has a static link.
 
 ### 3. An LSA carries a cost
 
-- A neighbour in an LSA is `(NodeId, Cost)`. The frame version goes up from 6, and
+- A neighbour in an LSA is `(NodeId, Cost)`. The frame version goes up from 7, and
   so does the version in the tag an LSA signs.
 - An adjacency's cost is the least cost of its links. Of the costs its two ends
   give, the greater is used, so the graph stays undirected.
@@ -136,6 +190,15 @@ needs both to be worth anything and is last.
 - **One sequence space over several links**, as Zenoh has. A frame overtaken on
   another link is dropped there; the report is open (eclipse-zenoh/zenoh issue
   2529).
+- **For order at a switch, the sender waiting for the peer to acknowledge the
+  Handoff** before it uses the new link. It needs no hold at the receiver while the
+  old link lives, but every switch then costs a round trip on the slow link, and when
+  the old link dies before the answer the receiver still needs a rule against what
+  that link delivers late.
+- **Numbering the uses of an adjacency** instead of naming the link of the use
+  followed. A number that starts again when a node restarts or its adjacency ends
+  makes a new adjacency's traffic look older than the last; naming the link and the
+  Handoff on it needs no number that outlives a link.
 - **One keep-alive for all the links of a peer**, as Zenoh has. A link that died
   would not be noticed while another lives.
 - **QUIC multipath in place of the adjacency.** quinn had none when this was
@@ -151,9 +214,10 @@ needs both to be worth anything and is last.
 - How meshd's configuration file names bearers (ADR 0045). meshd keeps its one
   QUIC bearer.
 - A budget for control traffic on a slow bearer (see Consequences).
-- Whether the end that accepts a QUIC link can tell which interface it came in on.
-  Until it can, that end cannot name the segment of a link it accepted, and the
-  limit per (peer, segment) can only be kept by the end that dials.
+- Resolved in stage 2: what the end that accepts a link can know of its segment
+  (see Built). It knows the bearer and not the interface, so the limit per (peer,
+  segment) is kept by the end that dials, and the accepting end keeps the limit per
+  peer.
 
 ## Built
 
@@ -202,14 +266,75 @@ Stage 1 is built. What building it decided where this text left it open, or chan
 - **`LinkConfig`** loses its type parameter and its `dial`, which went to the bearer,
   and `link_send_window`, which only QUIC read and `start_with` never did.
 
+Stage 2 is built. What building it decided where this text left it open, or changed:
+
+- **The adjacency** is messaging-proto's private `Adjacency`, one per peer in
+  `Node`: its links (`BTreeMap<LinkId, Link>`), the `Schedule` of ADR 0026 without
+  the Hello, the requests for LSAs it asked for (P2 of ADR 0030 is now per peer), and
+  the state of "Order at a switch". A `Link` keeps its `LinkProfile`, whether it heard
+  the peer and is two-way, when it last heard and owes its next Hello, the Hello and
+  the Handoff it owes, its Handoffs sent and read, and the peer's number for it.
+  `Node` keeps an index from `LinkId` to peer. `Adjacency::active` derives the active
+  link each time; nothing stores it. A use the sender ends is ended at once, after
+  every change of the links, so a use never outlives its link being active. What
+  the sender's next use follows is kept per peer after its last link ends.
+- **`Node::link_up(now, link, peer, profile)`** takes messaging-proto's own
+  `LinkProfile` (`LinkProfile::new(cost, hello_interval_ms, dead_interval_ms)`, which
+  refuses a Hello interval of zero or a dead interval not longer than it;
+  `Config::link_profile(cost)` gives the configuration's timing). messaging-proto
+  cannot name messaging-link's (R-011), so messaging-runtime converts each bearer's
+  when it is added: `LinkRuntime::add_bearer` returns `Result<BearerId, ConfigError>`.
+  `Config::hello_interval_ms` and `dead_interval_ms` stay, as the timing of
+  `Config::link_profile` and the interval of P2.
+- **`Node::active_link(peer)`** is new. `next_hop(dst)` gives the active link of
+  the first hop; routes are kept by the first hop's `NodeId`, and `spf::first_hops`
+  is generic over what names the first hop. An LSA is originated, and routes
+  recomputed, only when the set of adjacent peers changes.
+- **Diagnostics** that name the link a frame waited for name the active link of the
+  peer, else its lowest link; `UnsentAtLinkEnd` names the last link of the peer.
+- **M19**: a copy of a request that waits for a peer is sent again at once only if
+  the peer has no link left; one that a link took is sent again at once if that link
+  ended, as before.
+- **The wire**, version 7: `Hello { heard, link }`, a 2-byte `Handoff` (kind 7) and
+  `Takeover { link, handoff }` (kind 8, two `u64`s). The announcement shares the
+  version.
+- **Discovery** (`Discovery`): `segment_up(now, segment, SegmentKind { bearer, cost },
+  addrs)`; `LinkKind::Dialed(segment)`; `link_down(now, peer, kind)` and
+  `dial_failed(now, peer, segment)` name what ended; `DiscoveryOutput::Dial { peer,
+  segment, addrs }` dials one segment; `DiscoveryConfig::max_links_per_peer`, 2 by
+  default. A dial that used to carry every segment's addresses at once now tries one
+  segment, and the next segment of the same bearer once that failed.
+- **What the accepting end can know of a link's segment.** The runtime knows the
+  bearer whose `accept` gave the link. It does not know the interface: `Bearer::accept`
+  returns a link and its peer only. Of the existing links, messaging-link-memory has
+  no interface but its one `RADIO` per bearer, so its bearer is its segment; a QUIC
+  connection accepted from a link-local IPv6 address carries the interface as the
+  scope id of its remote address, but one accepted on any other address carries
+  none, and the bearer API does not pass it. So the accepting end enforces only the
+  number of links per peer, and the end that dials keeps one link per bearer; as
+  only the lower `NodeId` dials a discovered peer, the two ends do not race.
+- **The runtime** passes the bearer's profile with every link to `Node::link_up`,
+  the bearer and the cost of each segment to `Discovery`, and remembers how each
+  link came up (accepted, static, or dialed on which segment) for
+  `Discovery::link_down`.
+- **messaging-node's `Builder`** takes a QUIC bearer, `quic(QuicBearer)`, which it
+  binds at once; `StartedWith::local_addrs` gives the address each QUIC bearer is
+  bound to, in the order added. `start` is a `Builder` with one QUIC bearer.
+  `Builder::profile(LinkProfile)` gives the next bearer added its profile; a bearer
+  without one costs 1 and has the protocol's timing.
+
 ## Consequences
 
 - A peer reached by two bearers stays a neighbour while either works, and what was
   waiting for it when the better one ends is sent on the other. What ADR 0026
   counts as unsent when a link ends is then counted when the last link of an
-  adjacency ends, not at each. L6 of ADR 0019 ends a link whose waiting bytes pass
-  their limit; with the queue at the adjacency, which link that ends has to be said
-  in stage 2.
+  adjacency ends, not at each; a link that ends before it counts only the Hello or
+  Handoff it owed. L6 of ADR 0019 ends every link of a peer whose waiting bytes pass
+  their limit (stage 2).
+- After a switch of the active link, the receiver may hold what arrived on the new
+  link for as long as the old one takes to deliver its last frames, at most its dead
+  interval. The bytes held count against `link_message_bytes`.
+- A Hello is 11 bytes, not 3: the link number costs 8 bytes a Hello.
 - A node keeps up to twice as many links as neighbours. A standby link costs its
   Hellos.
 - `tree.rs` is built in tiers of hop distance. Building it by cost is the largest
@@ -247,6 +372,45 @@ Stage 1, by tests:
   publish and a notification once, and the peer stays reachable while either link
   is cut in turn: ADR 0019, L12).
 - messaging-runtime `runtime::tests::two_bearers_that_number_an_interface_alike_have_a_segment_each`.
+
+Stage 2, by tests:
+
+- messaging-proto `tests/adjacency.rs`, real nodes over links whose frames the test
+  carries by hand, each end numbering a link its own way:
+  `the_two_way_link_of_least_cost_carries_the_traffic_and_the_other_only_hellos` and
+  `of_two_links_of_one_cost_the_lower_link_id_carries_the_traffic` (L13: the active
+  link, at both ends; a standby link carries Hellos only);
+  `when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated`
+  (L13 reworded); `what_waited_is_counted_once_when_the_last_link_to_the_peer_ends`
+  (S14 with the queue at the adjacency);
+  `the_lsdb_is_exchanged_and_an_lsa_flooded_once_per_adjacency_of_two_links`;
+  `hello_and_dead_intervals_are_each_links_own`;
+  `a_slow_link_with_frames_in_flight_is_not_overtaken_by_a_fast_link_that_came_up`,
+  `order_across_a_switch_holds_in_both_directions`,
+  `the_old_link_dying_mid_handover_lets_go_of_what_waited_behind_it`,
+  `a_switch_to_the_next_link_after_the_active_one_died_keeps_order` and
+  `frames_held_past_their_limit_end_the_link_they_wait_for` (order at a switch, and
+  the bounds of the hold); `messages_past_their_limit_end_every_link_to_the_peer`
+  (L6); `a_copy_waiting_for_a_peer_is_not_sent_again_when_its_active_link_ends`
+  (M19); `a_hello_gives_the_senders_number_for_its_link`.
+- messaging-proto `tests/discovery.rs` (L14 reworded):
+  `a_peer_heard_on_two_bearers_is_dialed_once_on_each_and_never_twice_on_one_segment`,
+  `the_links_to_a_peer_are_at_most_the_set_number_the_cheapest_first`,
+  `an_accepting_end_counts_the_links_of_a_peer_and_dials_none_beside_them`, and
+  `honest_announcements_on_two_segments_are_both_accepted_even_when_sent_together`,
+  which now shows one dial at a time on the segments of one bearer.
+- messaging-sim `tests/scenarios.rs`:
+  `losing_the_parallel_link_that_carries_traffic_sends_what_waited_and_originates_no_lsa`,
+  the in-process row of L13 (ADR 0019), with the queue of a slow link outliving it.
+- messaging-node `tests/bearers.rs`:
+  `what_waits_for_a_peer_outlives_the_end_of_its_active_bearer` and
+  `a_cheaper_bearer_that_comes_up_does_not_overtake_the_slow_one` (end to end, over
+  two bearers of the memory link, with the runtime);
+  `a_builder_takes_a_quic_bearer_beside_another_and_gives_its_address`.
+- messaging-wire `tests/codec.rs`: `hello_matches_the_adr_layout`,
+  `a_hello_is_eleven_bytes_and_names_no_node`,
+  `handoff_and_takeover_match_the_adr_layout`,
+  `a_version_6_frame_is_rejected_the_hello_that_gave_no_link_number_included`.
 
 What holds today and has to keep holding:
 

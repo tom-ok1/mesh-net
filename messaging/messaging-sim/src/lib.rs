@@ -67,7 +67,9 @@ pub use messaging_proto::{
     LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PublishDrop, RequestId, ResponseToken,
     Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
-use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
+use messaging_proto::{
+    Discovery, DiscoveryOutput, LinkKind, LinkProfile, Node, Output, SegmentId, SegmentKind,
+};
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 use crate::rng::SplitMix64;
@@ -167,7 +169,8 @@ enum Datagram {
         from: usize,
         to: Option<usize>,
         peer: NodeId,
-        addrs: Vec<(SegmentId, AddrList)>,
+        segment: SegmentId,
+        addrs: AddrList,
     },
     Expire {
         link: LinkId,
@@ -286,6 +289,7 @@ impl Arrival {
 pub struct Sim {
     now: Time,
     config: Config,
+    profile: LinkProfile,
     trusted: Membership,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
@@ -367,6 +371,7 @@ impl Sim {
         Ok(Self {
             now: Time::ZERO,
             config,
+            profile: config.link_profile(1)?,
             trusted,
             seeds,
             ids,
@@ -479,7 +484,7 @@ impl Sim {
                 segment_of(medium),
                 node_addrs(node, medium),
             ) {
-                d.segment_up(now, segment, addrs);
+                d.segment_up(now, segment, SEGMENT_KIND, addrs);
             }
             self.drain(node);
         }
@@ -946,16 +951,17 @@ impl Sim {
         }
         l.up = false;
         let (a, b) = (l.a, l.b);
+        let kinds = (kind_at(l, a), kind_at(l, b));
         self.in_flight.retain(|_, f| f.link != link);
         self.busy_until.retain(|(id, _), _| *id != link);
         let now = self.now;
         let ids = (self.id(b), self.id(a));
-        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+        for (end, peer, kind) in [(a, ids.0, kinds.0), (b, ids.1, kinds.1)] {
             if let Some(node) = self.nodes.get_mut(end) {
                 node.link_down(now, link);
             }
             if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
-                d.link_down(now, peer);
+                d.link_down(now, peer, kind);
             }
             self.drain(end);
         }
@@ -1154,9 +1160,10 @@ impl Sim {
             .filter_map(|(id, l)| l.other(i).map(|peer| (*id, self.id(peer))))
             .collect();
         let now = self.now;
+        let profile = self.profile;
         for (link, peer) in attached {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(i), peer) {
-                node.link_up(now, link, peer);
+                node.link_up(now, link, peer, profile);
             }
         }
         self.drain(i);
@@ -1728,9 +1735,10 @@ impl Sim {
             self.next_event += 1;
         }
         let ids = (self.id(b), self.id(a));
+        let profile = self.profile;
         for (end, peer) in [(a, ids.0), (b, ids.1)] {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
-                node.link_up(now, link, peer);
+                node.link_up(now, link, peer, profile);
             }
             if dialer.is_none()
                 && let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer)
@@ -1978,7 +1986,11 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            DiscoveryOutput::Dial { peer, addrs } => {
+            DiscoveryOutput::Dial {
+                peer,
+                segment,
+                addrs,
+            } => {
                 let to = self.index_of.get(&peer).copied();
                 if let Some(to) = to {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
@@ -1990,6 +2002,7 @@ impl Sim {
                         from,
                         to,
                         peer,
+                        segment,
                         addrs,
                     },
                 );
@@ -2017,14 +2030,16 @@ impl Sim {
                 from,
                 to,
                 peer,
+                segment,
                 addrs,
             } => {
-                let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, &addrs)?)));
+                let reached =
+                    to.and_then(|to| Some((to, self.dial_medium(from, to, segment, &addrs)?)));
                 if let Some((to, medium)) = reached {
                     self.admit(from, to, medium);
                 } else {
                     if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                        d.dial_failed(now, peer);
+                        d.dial_failed(now, peer, segment);
                     }
                     self.drain(from);
                 }
@@ -2059,17 +2074,16 @@ impl Sim {
         &self,
         from: usize,
         to: usize,
-        addrs: &[(SegmentId, AddrList)],
+        segment: SegmentId,
+        signed: &AddrList,
     ) -> Option<usize> {
         if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
         {
             return None;
         }
-        addrs.iter().find_map(|(segment, signed)| {
-            let medium = medium_of(*segment)?;
-            (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
-                .then_some(medium)
-        })
+        let medium = medium_of(segment)?;
+        (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
+            .then_some(medium)
     }
 
     fn admit(&mut self, from: usize, to: usize, medium: usize) {
@@ -2077,11 +2091,14 @@ impl Sim {
         let (Some(from_id), Some(to_id)) = (self.id(from), self.id(to)) else {
             return;
         };
+        let Some(segment) = segment_of(medium) else {
+            return;
+        };
         let dialer_admits = self
             .discoveries
             .get_mut(from)
             .and_then(Option::as_mut)
-            .is_none_or(|d| d.link_up(now, to_id, LinkKind::Dialed));
+            .is_none_or(|d| d.link_up(now, to_id, LinkKind::Dialed(segment)));
         if !dialer_admits {
             self.refusals += 1;
             self.drain(from);
@@ -2095,7 +2112,7 @@ impl Sim {
         if !target_admits {
             self.refusals += 1;
             if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                d.link_down(now, to_id);
+                d.link_down(now, to_id, LinkKind::Dialed(segment));
             }
             self.drain(from);
             self.drain(to);
@@ -2124,7 +2141,7 @@ impl Sim {
             if medium.attached.contains(&i)
                 && let (Some(segment), Some(addrs)) = (segment_of(index), node_addrs(i, index))
             {
-                discovery.segment_up(self.now, segment, addrs);
+                discovery.segment_up(self.now, segment, SEGMENT_KIND, addrs);
             }
         }
         if let Some(slot) = self.discoveries.get_mut(i) {
@@ -2272,6 +2289,20 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::LsaRequestAnswered { .. } => tally.lsa_requests_answered += 1,
         Diagnostic::LsaRequestForwarded { .. } => tally.lsa_requests_forwarded += 1,
         Diagnostic::LsaRequestDropped { .. } => tally.lsa_requests_dropped += 1,
+    }
+}
+
+/// What every segment of the simulation is to discovery: an interface of one
+/// bearer, of cost 1, so a node dials a peer on one of the media they share.
+const SEGMENT_KIND: SegmentKind = SegmentKind { bearer: 0, cost: 1 };
+
+/// How the end `end` of `l` reports it to discovery: dialed on the segment of its
+/// medium by the dialer, accepted by the other end, static without a dialer.
+fn kind_at(l: &SimLink, end: usize) -> LinkKind {
+    match (l.dialer, l.medium.and_then(segment_of)) {
+        (Some(dialer), Some(segment)) if dialer == end => LinkKind::Dialed(segment),
+        (Some(_), _) => LinkKind::Accepted,
+        (None, _) => LinkKind::Static,
     }
 }
 

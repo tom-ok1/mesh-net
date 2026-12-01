@@ -4,7 +4,7 @@ use messaging_wire::{
     CapacityError, ChannelId, ChannelStamp, Class, Data, DecodeErrorKind, Frame, Hello, Lsa,
     LsaBody, LsaRequest, MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS,
     MAX_TOPIC_LEN, MeshId, NeighborList, NodeId, Pattern, Payload, Publish, PublishBody, RequestId,
-    Signature, Subscriptions, Topic, VERSION,
+    Signature, Subscriptions, Takeover, Topic, VERSION,
 };
 use proptest::prelude::*;
 
@@ -61,7 +61,11 @@ fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
-    let hello = any::<bool>().prop_map(|heard| Frame::Hello(Hello { heard }));
+    let hello =
+        (any::<bool>(), any::<u64>()).prop_map(|(heard, link)| Frame::Hello(Hello { heard, link }));
+    let handoff = Just(Frame::Handoff);
+    let takeover = (any::<u64>(), any::<u64>())
+        .prop_map(|(link, handoff)| Frame::Takeover(Takeover { link, handoff }));
     let lsa = (
         any::<u32>(),
         node_id(),
@@ -141,7 +145,7 @@ fn frame() -> impl Strategy<Value = Frame> {
             })
         },
     );
-    prop_oneof![hello, lsa, data, publish, lsa_request]
+    prop_oneof![hello, lsa, data, publish, lsa_request, handoff, takeover]
 }
 
 fn class() -> impl Strategy<Value = Class> {
@@ -257,17 +261,47 @@ proptest! {
 
 #[test]
 fn unsupported_version_is_rejected() {
-    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
-    bytes[0] = 7;
+    let mut bytes = Frame::Hello(Hello {
+        heard: false,
+        link: 0,
+    })
+    .encode();
+    bytes[0] = 8;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::UnsupportedVersion(7)
+        DecodeErrorKind::UnsupportedVersion(8)
     );
 }
 
 #[test]
+fn a_version_6_frame_is_rejected_the_hello_that_gave_no_link_number_included() {
+    assert_eq!(VERSION, 7);
+    let hello_v6 = [6, 1, 1];
+    assert_eq!(
+        Frame::decode(&hello_v6).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(6)
+    );
+    for f in [
+        Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        }),
+        golden_lsa().unwrap(),
+        golden_publish().unwrap(),
+        golden_notification().unwrap(),
+        golden_lsa_request(),
+    ] {
+        let mut bytes = f.encode();
+        bytes[0] = 6;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedVersion(6)
+        );
+    }
+}
+
+#[test]
 fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_included() {
-    assert_eq!(VERSION, 6);
     let lsa_v5 = cat(&[
         &[5, 2],
         &[0, 0, 0, 9],
@@ -283,7 +317,10 @@ fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_includ
         DecodeErrorKind::UnsupportedVersion(5)
     );
     for f in [
-        Frame::Hello(Hello { heard: true }),
+        Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -316,7 +353,10 @@ fn a_version_4_frame_is_rejected_the_hello_that_named_its_nodes_included() {
 #[test]
 fn a_version_3_frame_is_rejected_every_kind_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            link: 0,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -335,7 +375,10 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
 #[test]
 fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            link: 0,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -357,7 +400,10 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
 #[test]
 fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            link: 0,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
     ] {
@@ -378,22 +424,26 @@ fn a_version_1_frame_is_rejected_hello_included() {
 #[test]
 fn unknown_kind_is_rejected() {
     assert_eq!(
-        Frame::decode(&[6, 0]).unwrap_err().kind(),
+        Frame::decode(&[7, 0]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(0)
     );
     assert_eq!(
-        Frame::decode(&[6, 4]).unwrap_err().kind(),
+        Frame::decode(&[7, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[6, 7]).unwrap_err().kind(),
-        DecodeErrorKind::UnknownKind(7)
+        Frame::decode(&[7, 9]).unwrap_err().kind(),
+        DecodeErrorKind::UnknownKind(9)
     );
 }
 
 #[test]
 fn invalid_heard_flag_is_rejected() {
-    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
+    let mut bytes = Frame::Hello(Hello {
+        heard: false,
+        link: 0,
+    })
+    .encode();
     bytes[2] = 2;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
@@ -645,30 +695,56 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn hello_matches_the_adr_layout() {
-    let f = Frame::Hello(Hello { heard: true });
-    let golden = [6, 1, 1];
+    let f = Frame::Hello(Hello {
+        heard: true,
+        link: 0x0102_0304_0506_0708,
+    });
+    let golden = [7, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 
-    let f = Frame::Hello(Hello { heard: false });
-    let golden = [6, 1, 0];
+    let f = Frame::Hello(Hello {
+        heard: false,
+        link: 9,
+    });
+    let golden = [7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
 
 #[test]
-fn a_hello_is_three_bytes_and_names_no_node() {
+fn a_hello_is_eleven_bytes_and_names_no_node() {
     for heard in [false, true] {
-        assert_eq!(Frame::Hello(Hello { heard }).encode().len(), 3);
+        assert_eq!(Frame::Hello(Hello { heard, link: 3 }).encode().len(), 11);
     }
-    let with_a_node = cat(&[&[6, 1, 1], &[0xbb; 2]]);
+    let with_a_node = cat(&[&[7, 1, 1], &[0; 8], &[0xbb; 2]]);
     assert!(Frame::decode(&with_a_node).is_err());
+}
+
+#[test]
+fn handoff_and_takeover_match_the_adr_layout() {
+    assert_eq!(Frame::Handoff.encode(), [7, 7]);
+    assert_eq!(Frame::decode(&[7, 7]).unwrap(), Frame::Handoff);
+    assert!(Frame::decode(&[7, 7, 0]).is_err());
+
+    let f = Frame::Takeover(Takeover {
+        link: 0x0102_0304_0506_0708,
+        handoff: 2,
+    });
+    let golden = cat(&[
+        &[7, 8],
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &[0, 0, 0, 0, 0, 0, 0, 2],
+    ]);
+    assert_eq!(f.encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), f);
+    assert!(Frame::decode(&golden[..17]).is_err());
 }
 
 #[test]
 fn lsa_matches_the_adr_layout() {
     let golden = cat(&[
-        &[6, 2],
+        &[7, 2],
         &[1, 2, 3, 4],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
@@ -752,7 +828,7 @@ fn golden_response() -> Result<Frame, Box<dyn std::error::Error>> {
 
 #[test]
 fn a_notification_without_a_channel_matches_the_adr_layout() {
-    let golden = cat(&[&[6, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
+    let golden = cat(&[&[7, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
     assert_eq!(golden_notification().unwrap().encode(), golden);
     assert_eq!(
         Frame::decode(&golden).unwrap(),
@@ -763,7 +839,7 @@ fn a_notification_without_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_request_on_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[6, 3],
+        &[7, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -786,7 +862,7 @@ fn a_request_on_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_response_without_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[6, 3],
+        &[7, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -867,7 +943,7 @@ fn golden_publish() -> Result<Frame, CapacityError> {
 #[test]
 fn publish_matches_the_adr_layout() {
     let golden = cat(&[
-        &[6, 5],
+        &[7, 5],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[9],
@@ -911,7 +987,7 @@ const TOPIC_LEN_AT: usize = 2 + 2 + 8 + 1;
 
 #[test]
 fn publish_with_an_empty_topic_is_rejected() {
-    let bytes = cat(&[&[6, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
+    let bytes = cat(&[&[7, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidTopicLength
@@ -933,7 +1009,7 @@ fn publish_with_a_topic_longer_than_64_bytes_is_rejected() {
 
 fn lsa_with_raw_patterns(count: u8, patterns: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = cat(&[
-        &[6, 2],
+        &[7, 2],
         &[0, 0, 0, 9],
         &[0xaa; 2],
         &[0; 8],
@@ -1095,7 +1171,13 @@ fn limits_match_the_adr() {
 
 #[test]
 fn oversized_non_data_frames_are_rejected_as_too_long() {
-    for f in [Frame::Hello(Hello { heard: false }), golden_lsa().unwrap()] {
+    for f in [
+        Frame::Hello(Hello {
+            heard: false,
+            link: 0,
+        }),
+        golden_lsa().unwrap(),
+    ] {
         let mut bytes = f.encode();
         bytes.resize(MAX_FRAME_LEN + 1, 0);
         assert_eq!(
@@ -1161,7 +1243,7 @@ fn golden_lsa_request() -> Frame {
 #[test]
 fn an_lsa_request_matches_the_adr_layout() {
     let golden = cat(&[
-        &[6, 6],
+        &[7, 6],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],

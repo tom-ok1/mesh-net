@@ -7,13 +7,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod members;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Run, Time};
+use messaging_proto::{Config, DeliveryTree, LinkId, LinkProfile, Node, Output, Run, Time};
 use messaging_wire::{
     Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn profile() -> LinkProfile {
+    FAST.link_profile(1).unwrap_or_default()
+}
 
 const FAST: Config = Config {
     hello_interval_ms: 100,
@@ -75,7 +79,7 @@ impl Net {
             net.ends.insert(link, (a, b));
             for (end, peer) in [(a, b), (b, a)] {
                 let peer_id = net.id(peer)?;
-                net.node(end)?.link_up(Time::ZERO, link, peer_id);
+                net.node(end)?.link_up(Time::ZERO, link, peer_id, profile());
             }
         }
         net.pump()?;

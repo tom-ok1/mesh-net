@@ -87,7 +87,7 @@ impl Node {
         self.check_trusted(dst)?;
         self.check_open(dst, channel)?;
         let me = self.node_id();
-        let link = if dst == me {
+        let peer = if dst == me {
             None
         } else {
             Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
@@ -100,7 +100,7 @@ impl Node {
             channel: channel.map(|id| self.next_stamp(id)),
             payload,
         };
-        self.dispatch(link, data);
+        self.dispatch(peer, data);
         self.settle();
         Ok(())
     }
@@ -142,11 +142,13 @@ impl Node {
         }
     }
 
-    /// Puts `data` in the schedule of `link`, or reads it here when there is no
-    /// link: it is for this node.
-    pub(super) fn dispatch(&mut self, link: Option<super::LinkId>, data: Data) {
-        match link {
-            Some(link) => self.queue_message(link, data, None),
+    /// Puts `data` in the schedule of the adjacency to `peer`, or reads it here when
+    /// there is no peer: it is for this node.
+    pub(super) fn dispatch(&mut self, peer: Option<NodeId>, data: Data) {
+        match peer {
+            Some(peer) => {
+                self.queue_message(peer, data, None);
+            }
             None => self.deliver_here(data, None),
         }
     }

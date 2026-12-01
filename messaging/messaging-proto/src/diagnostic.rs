@@ -130,7 +130,7 @@ pub enum LsaRequestDrop {
 /// let peer = NodeId::from_raw(2);
 /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
 /// let link = LinkId::from_raw(7);
-/// node.link_up(Time::ZERO, link, peer);
+/// node.link_up(Time::ZERO, link, peer, Config::default().link_profile(1)?);
 /// while node.poll_output().is_some() {}
 ///
 /// node.receive(Time::ZERO, link, &[0xff]);
@@ -344,9 +344,11 @@ pub enum Diagnostic {
         /// The link it waited for.
         link: LinkId,
     },
-    /// The requests, responses and notifications waiting for `link` passed
-    /// [`Config::link_message_bytes`](crate::Config::link_message_bytes), and the
-    /// node ended the link (`links_ended_full_queue`).
+    /// The node ended `link` at a limit (`links_ended_full_queue`): the requests,
+    /// responses and notifications waiting for its peer passed
+    /// [`Config::link_message_bytes`](crate::Config::link_message_bytes), and every
+    /// link to the peer ends, each with one; or the frames of its peer held until
+    /// `link` delivers what came before them passed it (docs/adr/0048).
     LinkFull {
         /// The link ended.
         link: LinkId,
@@ -400,8 +402,9 @@ pub enum Diagnostic {
         reason: LsaRequestDrop,
     },
     /// Frames waited for `link` when it ended, for whatever reason it ended
-    /// (`frames_unsent_at_link_end`, grown by `frames`). A Hello the link owed counts
-    /// as one frame. Never recorded with no frame.
+    /// (`frames_unsent_at_link_end`, grown by `frames`): a Hello or a Handoff the link
+    /// owed, one frame each, and, when it was the last link to its peer, what waited
+    /// for the peer (docs/adr/0048). Never recorded with no frame.
     UnsentAtLinkEnd {
         /// The link that ended.
         link: LinkId,

@@ -48,7 +48,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_link::{Beacon, Bearer, LinkProfile, NoBeacon, TransportBearer};
+use messaging_link::{Beacon, Bearer, NoBeacon, TransportBearer};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
@@ -56,8 +56,8 @@ use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
 pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
 pub use messaging_link::{
-    Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
-    LinkSender, MAX_MESSAGE_LEN, RawTransport,
+    Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkProfile,
+    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
@@ -209,44 +209,73 @@ impl std::error::Error for StartError {
 /// no record holds this node's key ([`NotAMemberError`]), the configuration is
 /// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
-    let mut link = QuinnConfig::default();
-    link.send_window = config.link_send_window;
-    let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
-        .map_err(StartError::new)?;
-    let local_addr = transport.local_addr().map_err(StartError::new)?;
-    let profile = profile_of(&config.protocol);
-    let settings = Settings {
-        seed: config.seed,
-        trusted,
-        neighbours: config.neighbours,
-        protocol: config.protocol,
-        runtime: config.runtime,
+    let quic = QuicBearer {
+        listen: config.listen,
+        dial: config.dial,
+        discovery: config.discovery,
+        send_window: config.link_send_window,
     };
-    let (bearer, discovering): (Box<dyn Bearer>, bool) = match config.discovery {
-        Discovery::Off => {
-            let beacon = NoBeacon::default();
-            let bearer = TransportBearer::new(transport, beacon, config.dial, profile);
-            (Box::new(bearer), false)
-        }
-        Discovery::LinkLocal { interfaces, port } => {
-            let beacon = LinkLocalBeacon::bind(BeaconConfig {
-                interfaces,
-                port,
-                quic_port: local_addr.port(),
-            })
-            .map_err(StartError::new)?;
-            let bearer = TransportBearer::new(transport, beacon, config.dial, profile);
-            (Box::new(bearer), true)
-        }
-    };
-    let node = compose(settings, vec![bearer], discovering)?;
+    let mut link = LinkConfig::new(config.seed, config.mesh, config.issuer, config.members);
+    link.neighbours = config.neighbours;
+    link.protocol = config.protocol;
+    link.runtime = config.runtime;
+    let node = Builder::new(link)?.quic(quic)?.start()?;
+    let local_addr = node
+        .local_addrs
+        .first()
+        .copied()
+        .ok_or_else(|| StartError::new("the QUIC bearer reported no address"))?;
     Ok(Started {
         node_id: node.node_id,
         local_addr,
         node: node.node,
         notices: node.notices,
     })
+}
+
+/// A QUIC bearer for a [`Builder`]: a listener on `listen`, links kept to `dial`, and
+/// neighbours found as `discovery` says, over IPv6 link-local announcements
+/// (docs/adr/0007). Build it with [`QuicBearer::new`] and adjust the public fields.
+///
+/// ```
+/// use messaging_node::{Discovery, QuicBearer};
+///
+/// let mut quic = QuicBearer::new("127.0.0.1:0".parse()?);
+/// quic.discovery = Discovery::Off;
+/// assert!(quic.dial.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct QuicBearer {
+    /// The QUIC listen address, normally `[::]:port` (dual-stack). With discovery, its
+    /// port is announced with each interface's link-local address.
+    pub listen: SocketAddr,
+    /// Addresses to keep a link to regardless of discovery.
+    pub dial: Vec<SocketAddr>,
+    /// Neighbour discovery on this bearer; every non-loopback interface on
+    /// [`DEFAULT_BEACON_PORT`] by default.
+    pub discovery: Discovery,
+    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
+    /// by default (docs/adr/0026, L17; docs/adr/0039).
+    pub send_window: u64,
+}
+
+impl QuicBearer {
+    /// A bearer listening on `listen`, discovering on every non-loopback interface,
+    /// with no static dials.
+    #[must_use]
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            dial: Vec::new(),
+            discovery: Discovery::LinkLocal {
+                interfaces: InterfaceSelection::All,
+                port: DEFAULT_BEACON_PORT,
+            },
+            send_window: DEFAULT_SEND_WINDOW,
+        }
+    }
 }
 
 /// Everything a node over raw channels needs besides its bearers: its key, its mesh
@@ -303,12 +332,15 @@ impl LinkConfig {
 }
 
 /// A node started by a [`Builder`], [`start_with`] or [`start_with_static`]: like
-/// [`Started`], without a QUIC address.
+/// [`Started`], with the address of each QUIC bearer it has.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StartedWith {
     /// This node's id.
     pub node_id: NodeId,
+    /// The address each QUIC bearer of [`Builder::quic`] is bound to, in the order
+    /// they were added (useful with port 0); empty for a node without one.
+    pub local_addrs: Vec<SocketAddr>,
     /// The node, whatever its links.
     pub node: Box<dyn Messaging>,
     /// Things the node reports about itself.
@@ -321,10 +353,14 @@ pub struct StartedWith {
 /// beacon of the same kind. Every channel is secured by a TLS 1.3 session with this
 /// node's key before it becomes a link, so the embedder never handles keys.
 ///
+/// A builder also takes QUIC bearers, [`Builder::quic`], which it binds itself.
+///
 /// Links to one peer over several bearers are one adjacency: the peer is a neighbour
 /// while any of them is up, and nothing sent to it arrives twice (docs/adr/0019, L12).
-/// Every bearer's links take their timing from [`LinkConfig::protocol`] and cost the
-/// same, until links of different costs are told apart (docs/adr/0048).
+/// Of its two-way links the one of least cost carries the traffic, and when it ends
+/// the next carries what still waits (docs/adr/0048). A bearer's links cost 1 and take
+/// their timing from [`LinkConfig::protocol`], unless [`Builder::profile`] gave it
+/// another [`LinkProfile`] just before it was added.
 ///
 /// The raw transports must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
 /// order or fail, and must fail rather than wait forever on a silent peer
@@ -354,6 +390,8 @@ pub struct Builder {
     settings: Settings,
     bearers: Vec<Box<dyn Bearer>>,
     discovering: bool,
+    profile: Option<LinkProfile>,
+    local_addrs: Vec<SocketAddr>,
 }
 
 impl fmt::Debug for Builder {
@@ -361,6 +399,8 @@ impl fmt::Debug for Builder {
         f.debug_struct("Builder")
             .field("bearers", &self.bearers.len())
             .field("discovering", &self.discovering)
+            .field("profile", &self.profile)
+            .field("local_addrs", &self.local_addrs)
             .finish_non_exhaustive()
     }
 }
@@ -384,7 +424,71 @@ impl Builder {
             },
             bearers: Vec::new(),
             discovering: false,
+            profile: None,
+            local_addrs: Vec::new(),
         })
+    }
+
+    /// Gives the next bearer added `profile`: the cost of its links and their Hello
+    /// and dead intervals (docs/adr/0048). Only that bearer: the one after it has the
+    /// default again. Checked when the node starts.
+    #[must_use]
+    pub fn profile(mut self, profile: LinkProfile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Adds a QUIC bearer: binds its listener and, with discovery, its announcement
+    /// socket. The address it is bound to is in [`StartedWith::local_addrs`]. Must be
+    /// called inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if a socket cannot be bound.
+    pub fn quic(mut self, bearer: QuicBearer) -> Result<Self, StartError> {
+        let mut link = QuinnConfig::default();
+        link.send_window = bearer.send_window;
+        let transport = QuinnTransport::bind_with(
+            bearer.listen,
+            self.settings.seed,
+            &self.settings.trusted,
+            link,
+        )
+        .map_err(StartError::new)?;
+        let local_addr = transport.local_addr().map_err(StartError::new)?;
+        let profile = self.next_profile();
+        let added: Box<dyn Bearer> = match bearer.discovery {
+            Discovery::Off => Box::new(TransportBearer::new(
+                transport,
+                NoBeacon::default(),
+                bearer.dial,
+                profile,
+            )),
+            Discovery::LinkLocal { interfaces, port } => {
+                let beacon = LinkLocalBeacon::bind(BeaconConfig {
+                    interfaces,
+                    port,
+                    quic_port: local_addr.port(),
+                })
+                .map_err(StartError::new)?;
+                self.discovering = true;
+                Box::new(TransportBearer::new(
+                    transport,
+                    beacon,
+                    bearer.dial,
+                    profile,
+                ))
+            }
+        };
+        self.bearers.push(added);
+        self.local_addrs.push(local_addr);
+        Ok(self)
+    }
+
+    fn next_profile(&mut self) -> LinkProfile {
+        self.profile
+            .take()
+            .unwrap_or_else(|| profile_of(&self.settings.protocol))
     }
 
     /// Adds a bearer over `raw` that keeps a link to each of `dial` and accepts the
@@ -430,7 +534,7 @@ impl Builder {
     {
         let transport = Secured::new(raw, self.settings.seed, &self.settings.trusted)
             .map_err(StartError::new)?;
-        let profile = profile_of(&self.settings.protocol);
+        let profile = self.next_profile();
         let bearer = TransportBearer::new(transport, beacon, dial, profile);
         self.bearers.push(Box::new(bearer));
         self.discovering |= discovers;
@@ -448,7 +552,12 @@ impl Builder {
         if self.bearers.is_empty() {
             return Err(StartError::new("a node needs at least one bearer"));
         }
-        compose(self.settings, self.bearers, self.discovering)
+        compose(
+            self.settings,
+            self.bearers,
+            self.discovering,
+            self.local_addrs,
+        )
     }
 }
 
@@ -539,6 +648,7 @@ fn compose(
     settings: Settings,
     bearers: Vec<Box<dyn Bearer>>,
     discovering: bool,
+    local_addrs: Vec<SocketAddr>,
 ) -> Result<StartedWith, StartError> {
     let key = NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?;
     let me = key.node_id();
@@ -569,13 +679,14 @@ fn compose(
         LinkRuntime::new(node, settings.runtime)
     };
     for bearer in bearers {
-        runtime.add_bearer(bearer);
+        runtime.add_bearer(bearer).map_err(StartError::new)?;
     }
     let notices = runtime
         .take_notices()
         .ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(StartedWith {
         node_id: me,
+        local_addrs,
         node: Box::new(runtime),
         notices,
     })

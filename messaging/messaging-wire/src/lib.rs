@@ -6,7 +6,8 @@
 //! the Data header and the run of an LSA of docs/adr/0021 (frame version 3), the
 //! request for an LSA of docs/adr/0030 (frame version 4), and a node written as its
 //! assigned number, signatures that cover the mesh, and the member record of
-//! docs/adr/0044 (frame version 6). The
+//! docs/adr/0044 (frame version 6), and the number of a link in a Hello, the Handoff and
+//! the Takeover of docs/adr/0048 (frame version 7). The
 //! plain values a layer above the messaging layer names (`NodeId`, `Topic`, `Pattern`,
 //! `Event` and its parts)
 //! live in model and are re-exported here (docs/adr/0012, docs/adr/0022). Every value that can
@@ -43,7 +44,7 @@ pub use announce::{
 pub use error::{CapacityError, DecodeError, DecodeErrorKind};
 pub use frame::{
     ChannelStamp, Class, Data, Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, Publish,
-    PublishBody, VERSION,
+    PublishBody, Takeover, VERSION,
 };
 pub use member::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use types::{

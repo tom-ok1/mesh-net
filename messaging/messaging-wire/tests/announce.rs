@@ -73,7 +73,7 @@ proptest! {
 fn announce_matches_the_adr_layout() {
     let a = announce(vec![vec![0x11, 0x22], vec![]]).unwrap();
     let golden = [
-        &[6u8, 4][..],
+        &[7u8, 4][..],
         &[0xaa; 2],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[2],
@@ -84,6 +84,16 @@ fn announce_matches_the_adr_layout() {
     .concat();
     assert_eq!(a.encode(), golden);
     assert_eq!(Announce::decode(&golden).unwrap(), a);
+}
+
+#[test]
+fn a_version_6_announce_is_rejected() {
+    let mut bytes = announce(vec![vec![0x11]]).unwrap().encode();
+    bytes[0] = 6;
+    assert_eq!(
+        Announce::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(6)
+    );
 }
 
 #[test]
@@ -139,7 +149,10 @@ fn an_announce_is_not_a_link_frame_and_a_frame_is_not_an_announce() {
         Frame::decode(&a.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
-    let hello = Frame::Hello(messaging_wire::Hello { heard: false });
+    let hello = Frame::Hello(messaging_wire::Hello {
+        heard: false,
+        link: 0,
+    });
     assert_eq!(
         Announce::decode(&hello.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(1)

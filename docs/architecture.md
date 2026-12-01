@@ -177,7 +177,7 @@ and leaves as an output:
 - inputs: received frames, link up/down events, timer expiries, the current time, random values
 - outputs: frames to send, timers to arm, payloads to deliver, links to open/close,
   and a diagnostic for each message dropped (docs/adr/0024), including each frame the
-  schedule of a link replaces, drops or leaves unsent (docs/adr/0026)
+  schedule of a peer replaces, drops or leaves unsent (docs/adr/0026)
 
 This is what makes deterministic simulation (messaging-sim) and model checking possible.
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
@@ -213,22 +213,40 @@ without touching messaging-proto or messaging-runtime.
   transport, its beacon, the static addresses it keeps a link to and a `LinkProfile` (a
   cost, a Hello interval, a dead interval); `TransportBearer` makes one of a `Transport`
   and a `Beacon`, and the transport's typed address stays inside it (docs/adr/0048).
-  Links to one peer over several bearers are one adjacency of messaging-proto (L12).
+  The runtime checks each profile when a bearer is added and passes it, as
+  messaging-proto's `LinkProfile`, with every link of the bearer to `Node::link_up`.
+- Links to one peer, over one bearer or several, are one adjacency of messaging-proto
+  (L12, docs/adr/0048). The adjacency holds what waits for the peer (the schedule of
+  docs/adr/0026); a link keeps only whether it is alive, by the Hello and dead intervals
+  of its own profile, and the Hello it owes. Of the two-way links the one with the least
+  (cost, `LinkId`) is the active one, derived each time and never stored: it alone takes
+  from the adjacency's queue in `poll_transmit`, and every other link carries Hellos only.
+  The LSDB is sent and an LSA flooded once per adjacency. When the active link ends,
+  the next takes over the queue and no LSA is originated; when the last link ends, what
+  waited is counted. What a node sends a peer is read there in the order sent across a
+  change of the active link: the sender ends the use of the old link with a Handoff on it
+  and starts the new one with a Takeover that names it, and the receiver holds what
+  follows the Takeover until it has read that Handoff or the old link has ended
+  (docs/adr/0048).
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours (ADR 0004, ADR 0007) follows the same split: messaging-link defines the
   `Beacon` contract (datagrams and interface events per interface), messaging-proto's
-  `Discovery` decides whom to dial and enforces the neighbour limit, messaging-runtime wires
-  them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
-  messaging-link-quinn) is chosen by messaging-node. A segment of `Discovery` is an
-  interface of one bearer: messaging-runtime numbers each (bearer, interface) it hears of
-  in turn and keeps the number, so two bearers that number their interfaces alike never
-  share a segment (docs/adr/0048).
+  `Discovery` decides whom to dial on which segment and enforces the neighbour limit and
+  the links per peer, messaging-runtime wires them and executes refusals, and the concrete
+  beacon (IPv6 link-local multicast in messaging-link-quinn) is chosen by messaging-node.
+  A segment of `Discovery` is an interface of one bearer: messaging-runtime numbers each
+  (bearer, interface) it hears of in turn and keeps the number, so two bearers that number
+  their interfaces alike never share a segment, and tells `Discovery` the bearer and the
+  cost of each. `Discovery` dials a peer once on each bearer it heard it on, the cheapest
+  first, up to `max_links_per_peer` (2 by default), never twice on one segment; the end
+  that accepts a link knows its bearer but not its interface, so it only counts links per
+  peer (docs/adr/0048).
 
 An embedder can also supply its own raw channels and beacon through messaging-node's
 `start_with` and `start_with_static` (docs/adr/0008, docs/adr/0009), the short forms for
-one bearer, or several bearers of raw channels, each with its own static addresses and
-beacon, through its `Builder` (docs/adr/0048). messaging-link-memory
+one bearer, or several bearers, each with its own static addresses, beacon and profile,
+through its `Builder`, which takes raw channels and QUIC bearers alike (docs/adr/0048). messaging-link-memory
 is such a pair, in memory: tests above the link run the real messaging-proto, messaging-runtime
 and TLS over it without binding a socket (docs/adr/0015). The channels
 carry bytes only; messaging-node secures each one with the same TLS 1.3 as QUIC

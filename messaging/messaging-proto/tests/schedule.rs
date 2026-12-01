@@ -6,7 +6,8 @@ mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
+    Config, Counters, Diagnostic, Event, LinkId, LinkProfile, Node, Output, PublishDrop, Run, Time,
+    Timeout,
 };
 use messaging_wire::{
     Class, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload, Publish, Subscriptions,
@@ -53,6 +54,7 @@ struct Harness {
     keys: Vec<NodeKey>,
     lsa_seqs: Vec<u64>,
     now: Time,
+    profile: LinkProfile,
 }
 
 impl Harness {
@@ -78,10 +80,11 @@ impl Harness {
             keys,
             lsa_seqs: vec![0; usize::from(n)],
             now: Time::ZERO,
+            profile: config.link_profile(1)?,
         };
         for peer in 1..usize::from(n) {
             let raw = u64::try_from(peer)?;
-            h.node.link_up(h.now, link(raw), h.id(peer));
+            h.node.link_up(h.now, link(raw), h.id(peer), h.profile);
             h.hello(raw, true);
         }
         for peer in 1..usize::from(n) {
@@ -106,7 +109,10 @@ impl Harness {
     }
 
     fn hello(&mut self, raw: u64, heard_me: bool) {
-        let hello = Frame::Hello(Hello { heard: heard_me });
+        let hello = Frame::Hello(Hello {
+            heard: heard_me,
+            link: 0,
+        });
         self.node.receive(self.now, link(raw), &hello.encode());
     }
 
@@ -231,6 +237,8 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
             Frame::Data(_) => "data",
             Frame::Publish(_) => "publish",
             Frame::LsaRequest(_) => "lsa-request",
+            Frame::Handoff => "handoff",
+            Frame::Takeover(_) => "takeover",
         })
         .collect();
     assert_eq!(kinds, ["hello", "lsa", "publish"]);
@@ -242,10 +250,16 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
 #[test]
 fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
     let mut h = Harness::star(2, config(), &[])?;
-    h.node.link_up(h.now, link(5), h.id(1));
+    h.node.link_up(h.now, link(5), h.id(1), h.profile);
     h.hello(5, false);
     let frames = h.take_all(5)?;
-    assert_eq!(frames, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        frames,
+        [Frame::Hello(Hello {
+            heard: true,
+            link: 5
+        })]
+    );
     Ok(())
 }
 
@@ -679,21 +693,29 @@ fn a_waiting_copy_of_an_answered_request_is_not_sent() -> TestResult {
     Ok(())
 }
 
-/// N5: the copies of a request still waiting in the schedules of two links, after its
-/// route moved, leave both when it is answered.
+/// N5: the copies of a request still waiting in the schedules of two adjacencies,
+/// after its route moved from one peer to the other, leave both when it is
+/// answered. The links to one peer have one schedule (docs/adr/0048), so the route
+/// moves between peers here.
 #[test]
-fn the_waiting_copies_of_an_answered_request_leave_every_link() -> TestResult {
-    let mut h = Harness::star(2, config(), &[])?;
+fn the_waiting_copies_of_an_answered_request_leave_every_adjacency() -> TestResult {
+    let mut h = Harness::star(4, config(), &[])?;
+    h.node.link_down(h.now, link(3));
+    h.lsa(1, 1, &[0, 3], &[], LIFETIME_MS)?;
+    h.lsa(1, 3, &[1], &[], LIFETIME_MS)?;
+    while h.node.poll_output().is_some() {}
+    assert_eq!(h.node.next_hop(&h.id(3)), Some(link(1)));
     let request = h
         .node
-        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
-    h.node.link_up(h.now, link(0), h.id(1));
-    h.hello(0, true);
+        .request(h.now, h.id(3), None, payload(b"ask"), 10_000)?;
+    h.lsa(1, 1, &[0], &[], LIFETIME_MS)?;
+    h.lsa(2, 2, &[0, 3], &[], LIFETIME_MS)?;
+    h.lsa(2, 3, &[2], &[], LIFETIME_MS)?;
+    assert_eq!(h.node.next_hop(&h.id(3)), Some(link(2)));
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
-    assert_eq!(h.node.next_hop(&h.id(1)), Some(link(0)));
     let response = Data {
-        src: h.id(1),
+        src: h.id(3),
         dst: h.me(),
         ttl: 8,
         class: Class::Response(request),
@@ -701,9 +723,17 @@ fn the_waiting_copies_of_an_answered_request_leave_every_link() -> TestResult {
         payload: payload(b"done"),
     };
     h.node
-        .receive(h.now, link(0), &Frame::Data(response).encode());
-    assert_eq!(datas(&h.take_all(0)?), []);
+        .receive(h.now, link(2), &Frame::Data(response).encode());
+    assert!(
+        h.node
+            .poll_output()
+            .into_iter()
+            .chain(std::iter::from_fn(|| h.node.poll_output()))
+            .any(|out| matches!(out, Output::Event(Event::Answered { .. }))),
+        "the request was not answered"
+    );
     assert_eq!(datas(&h.take_all(1)?), []);
+    assert_eq!(datas(&h.take_all(2)?), []);
     assert_eq!(h.counters().request_copies_ended, 2);
     Ok(())
 }

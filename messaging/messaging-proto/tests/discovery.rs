@@ -4,7 +4,9 @@
 mod members;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_proto::{Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, SegmentId, Time};
+use messaging_proto::{
+    Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, SegmentId, SegmentKind, Time,
+};
 use messaging_wire::{AddrList, Announce, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -18,10 +20,15 @@ const CONFIG: DiscoveryConfig = DiscoveryConfig {
     backoff_max_ms: 4_000,
     select_hold_ms: 0,
     max_neighbors: 10,
+    max_links_per_peer: 2,
     stable_link_ms: 10_000,
 };
 
 const SEG: SegmentId = SegmentId::from_raw(1);
+
+/// The kind of every segment of a test that does not say otherwise: two of them
+/// are two interfaces of one bearer.
+const KIND: SegmentKind = SegmentKind { bearer: 0, cost: 1 };
 
 fn key(seed: u8) -> TestResult<NodeKey> {
     Ok(NodeKey::new([seed; 32], &members::members(&[seed])?)?)
@@ -53,7 +60,7 @@ fn started(
     now: Time,
 ) -> TestResult<Discovery> {
     let mut d = Discovery::new(key, trusted, config, start_seq, rng, now)?;
-    d.segment_up(now, SEG, addrs);
+    d.segment_up(now, SEG, KIND, addrs);
     Ok(d)
 }
 
@@ -86,9 +93,21 @@ fn dials(outputs: &[DiscoveryOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            DiscoveryOutput::Dial { peer, addrs } => {
-                addrs.first().map(|(_, list)| (*peer, list.clone()))
-            }
+            DiscoveryOutput::Dial { peer, addrs, .. } => Some((*peer, addrs.clone())),
+            DiscoveryOutput::Announce { .. } => None,
+        })
+        .collect()
+}
+
+fn dials_on(outputs: &[DiscoveryOutput]) -> Vec<(NodeId, SegmentId, AddrList)> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            DiscoveryOutput::Dial {
+                peer,
+                segment,
+                addrs,
+            } => Some((*peer, *segment, addrs.clone())),
             DiscoveryOutput::Announce { .. } => None,
         })
         .collect()
@@ -162,7 +181,7 @@ fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> T
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "first")?);
     assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("first")?)]);
-    d.dial_failed(Time::ZERO, peer);
+    d.dial_failed(Time::ZERO, peer, SEG);
 
     d.receive(
         Time::from_millis(200),
@@ -200,7 +219,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
 
     let mut base = CONFIG.backoff_min_ms;
     for _ in 0..6 {
-        d.dial_failed(now, peer);
+        d.dial_failed(now, peer, SEG);
         let failed_at = now;
         let redialed_at = loop {
             now = d.poll_timeout();
@@ -221,15 +240,15 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         base = (base * 2).min(CONFIG.backoff_max_ms);
     }
 
-    assert!(d.link_up(now, peer, LinkKind::Dialed));
+    assert!(d.link_up(now, peer, LinkKind::Dialed(SEG)));
     now = now.plus_millis(CONFIG.stable_link_ms);
-    d.link_down(now, peer);
+    d.link_down(now, peer, LinkKind::Dialed(SEG));
     assert_eq!(
         dials(&drain(&mut d)).len(),
         1,
         "lost stable link not re-dialed at once"
     );
-    d.dial_failed(now, peer);
+    d.dial_failed(now, peer, SEG);
     assert!(d.poll_timeout().millis_since(now) < CONFIG.backoff_min_ms);
     Ok(())
 }
@@ -242,7 +261,7 @@ fn an_announcement_after_a_failed_dial_retries_once_without_waiting() -> TestRes
     d.receive(Time::ZERO, SEG, &announcement(high, 1, "a")?);
     drain(&mut d);
     for _ in 0..4 {
-        d.dial_failed(Time::ZERO, peer);
+        d.dial_failed(Time::ZERO, peer, SEG);
     }
     d.receive(Time::from_millis(200), SEG, &announcement(high, 2, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
@@ -397,7 +416,7 @@ fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
 fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() -> TestResult {
     let [low, later_low, high] = seeds_by_id([1, 2, 3]);
     let mut higher = discovery(high, &[1, 2, 3])?;
-    higher.segment_up(Time::ZERO, SEG2, addrs("high-on-2")?);
+    higher.segment_up(Time::ZERO, SEG2, KIND, addrs("high-on-2")?);
     let start = Time::from_millis(100);
     higher.handle_timeout(start);
     drain(&mut higher);
@@ -528,14 +547,18 @@ fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "high")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
     assert!(d.link_up(Time::from_millis(1), peer, LinkKind::Accepted));
-    d.link_down(Time::from_millis(2), peer);
+    d.link_down(Time::from_millis(2), peer, LinkKind::Accepted);
     assert_eq!(
         dials(&drain(&mut d)),
         vec![],
         "second dial while the first runs"
     );
-    assert!(d.link_up(Time::from_millis(3), peer, LinkKind::Dialed));
-    d.link_down(Time::from_millis(3 + CONFIG.stable_link_ms), peer);
+    assert!(d.link_up(Time::from_millis(3), peer, LinkKind::Dialed(SEG)));
+    d.link_down(
+        Time::from_millis(3 + CONFIG.stable_link_ms),
+        peer,
+        LinkKind::Dialed(SEG),
+    );
     assert_eq!(
         dials(&drain(&mut d)).len(),
         1,
@@ -599,7 +622,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "high")?);
     drain(&mut d);
-    assert!(d.link_up(Time::ZERO, peer, LinkKind::Dialed));
+    assert!(d.link_up(Time::ZERO, peer, LinkKind::Dialed(SEG)));
     let later = Time::from_millis(3 * CONFIG.expiry_ms);
     d.handle_timeout(later);
     assert_eq!(
@@ -613,7 +636,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
         "a linked peer keeps the timer due"
     );
 
-    d.link_down(later, peer);
+    d.link_down(later, peer, LinkKind::Dialed(SEG));
     d.handle_timeout(later.plus_millis(CONFIG.expiry_ms - 1));
     assert_eq!(
         d.known().count(),
@@ -820,7 +843,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
     let mut peer = discovery(low, &[1, 2])?;
     peer.receive(Time::ZERO, SEG, &announcement(high, 5_000, "before")?);
     drain(&mut peer);
-    peer.dial_failed(Time::ZERO, id(high));
+    peer.dial_failed(Time::ZERO, id(high), SEG);
 
     let mut restarted = started(
         key(high)?,
@@ -839,7 +862,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         }
         let out = drain(&mut peer);
         for (to, at) in dials(&out) {
-            peer.dial_failed(now, to);
+            peer.dial_failed(now, to, SEG);
             dialed.push((to, at));
         }
         for bytes in announces(&out) {
@@ -909,12 +932,17 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
                 for output in drain(node) {
                     match output {
                         DiscoveryOutput::Announce { bytes, .. } => sent.push((i, bytes)),
-                        DiscoveryOutput::Dial { peer, addrs: at } if peer == r_id && i == 1 => {
-                            p2_has_new_addrs |=
-                                at.first().map(|(_, a)| a) == Some(&addrs("after")?);
-                            node.dial_failed(now, peer);
+                        DiscoveryOutput::Dial {
+                            peer,
+                            segment,
+                            addrs: at,
+                        } if peer == r_id && i == 1 => {
+                            p2_has_new_addrs |= at == addrs("after")?;
+                            node.dial_failed(now, peer, segment);
                         }
-                        DiscoveryOutput::Dial { peer, .. } => node.dial_failed(now, peer),
+                        DiscoveryOutput::Dial { peer, segment, .. } => {
+                            node.dial_failed(now, peer, segment);
+                        }
                     }
                 }
             }
@@ -1065,7 +1093,7 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
         "third neighbour admitted"
     );
     assert!(
-        !d.link_up(now, ids[3], LinkKind::Dialed),
+        !d.link_up(now, ids[3], LinkKind::Dialed(SEG)),
         "own dial beyond the limit admitted"
     );
     assert!(
@@ -1077,8 +1105,8 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
         "static link refused"
     );
 
-    d.link_down(now, ids[2]);
-    d.link_down(now, ids[4]);
+    d.link_down(now, ids[2], LinkKind::Accepted);
+    d.link_down(now, ids[4], LinkKind::Static);
     assert!(!d.is_full());
     assert!(
         d.link_up(now, ids[3], LinkKind::Accepted),
@@ -1098,7 +1126,7 @@ fn a_full_node_does_not_dial_and_dials_no_more_than_its_free_slots() -> TestResu
     let first = dials(&drain(&mut d));
     assert_eq!(first.len(), 2, "dialed {first:?} with two free slots");
     for (peer, _) in &first {
-        assert!(d.link_up(Time::ZERO, *peer, LinkKind::Dialed));
+        assert!(d.link_up(Time::ZERO, *peer, LinkKind::Dialed(SEG)));
     }
     let later = Time::from_millis(CONFIG.announce_interval_ms);
     d.handle_timeout(later);
@@ -1131,7 +1159,7 @@ fn a_full_node_announces_no_addresses_and_announces_them_again_soon_after_a_slot
     let down = Time::from_millis(CONFIG.announce_interval_ms + 100);
     d.handle_timeout(down);
     drain(&mut d);
-    d.link_down(down, peer);
+    d.link_down(down, peer, LinkKind::Accepted);
     let free_by = down.plus_millis(CONFIG.startup_interval_ms);
     let out = run(&mut d, down, free_by, 1);
     assert_eq!(
@@ -1149,11 +1177,11 @@ fn a_peer_that_announces_addresses_again_is_dialed_without_waiting_for_the_backo
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
-    assert!(d.link_up(Time::ZERO, peer, LinkKind::Dialed));
-    d.link_down(Time::from_millis(1), peer);
+    assert!(d.link_up(Time::ZERO, peer, LinkKind::Dialed(SEG)));
+    d.link_down(Time::from_millis(1), peer, LinkKind::Dialed(SEG));
     let mut now = Time::from_millis(1);
     for _ in 0..4 {
-        d.dial_failed(now, peer);
+        d.dial_failed(now, peer, SEG);
         now = now.plus_millis(1);
     }
     d.receive(
@@ -1190,9 +1218,9 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
     let mut base = CONFIG.backoff_min_ms;
     let mut seq = 2;
     for round in 0..5u64 {
-        assert!(d.link_up(now, peer, LinkKind::Dialed));
+        assert!(d.link_up(now, peer, LinkKind::Dialed(SEG)));
         now = now.plus_millis(CONFIG.stable_link_ms - 1);
-        d.link_down(now, peer);
+        d.link_down(now, peer, LinkKind::Dialed(SEG));
         assert_eq!(
             dials(&drain(&mut d)),
             vec![],
@@ -1229,7 +1257,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("mine-on-2")?);
     drain(&mut d);
     let t = Time::from_millis(10);
     let checks = d.signature_checks();
@@ -1240,26 +1268,16 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
         2,
         "the second segment's announcement was not checked"
     );
-    for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, dialed);
-    }
-    let later = t.plus_millis(CONFIG.backoff_min_ms);
-    d.handle_timeout(later);
-    let out = drain(&mut d);
-    let Some(DiscoveryOutput::Dial {
-        peer: dialed,
-        addrs: at,
-    }) = out
-        .iter()
-        .find(|o| matches!(o, DiscoveryOutput::Dial { .. }))
-    else {
-        return Err(format!("expected a re-dial, got {out:?}").into());
-    };
-    assert_eq!(*dialed, peer);
     assert_eq!(
-        at,
-        &vec![(SEG, addrs("high-on-1")?), (SEG2, addrs("high-on-2")?)],
-        "both segments' addresses, most recent first then by segment"
+        dials_on(&drain(&mut d)),
+        vec![(peer, SEG, addrs("high-on-1")?)],
+        "one dial on the bearer the two segments share, on the first of equal cost"
+    );
+    d.dial_failed(t, peer, SEG);
+    assert_eq!(
+        dials_on(&drain(&mut d)),
+        vec![(peer, SEG2, addrs("high-on-2")?)],
+        "the other segment of the bearer was not tried once the first failed"
     );
     Ok(())
 }
@@ -1268,7 +1286,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
 fn an_older_announcement_on_another_segment_is_not_stale() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("mine-on-2")?);
     drain(&mut d);
     d.receive(
         Time::from_millis(10),
@@ -1293,7 +1311,7 @@ fn an_older_announcement_on_another_segment_is_not_stale() -> TestResult {
 fn a_copy_is_given_back_on_the_segment_the_stale_one_arrived_on() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("mine-on-2")?);
     drain(&mut d);
     let held = announcement(high, 5_000, "on-2")?;
     d.receive(Time::ZERO, SEG2, &held);
@@ -1319,7 +1337,7 @@ fn a_copy_is_given_back_on_the_segment_the_stale_one_arrived_on() -> TestResult 
 #[test]
 fn each_segment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
     let mut d = discovery(1, &[1])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("on-2")?);
     let out = drain(&mut d);
     let mut seen = Vec::new();
     for o in &out {
@@ -1345,14 +1363,20 @@ fn each_segment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
 fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     let seeds = seeds_ascending(3);
     let mut d = discovery(seeds[0], &seeds)?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("mine-on-2")?);
     drain(&mut d);
     let (both, only2) = (id(seeds[1]), id(seeds[2]));
     d.receive(Time::ZERO, SEG, &announcement(seeds[1], 10, "b1")?);
     d.receive(Time::ZERO, SEG2, &announcement(seeds[1], 11, "b2")?);
     d.receive(Time::ZERO, SEG2, &announcement(seeds[2], 10, "c2")?);
-    for (peer, _) in dials(&drain(&mut d)) {
-        d.dial_failed(Time::ZERO, peer);
+    loop {
+        let out = dials_on(&drain(&mut d));
+        if out.is_empty() {
+            break;
+        }
+        for (peer, segment, _) in out {
+            d.dial_failed(Time::ZERO, peer, segment);
+        }
     }
     d.segment_down(Time::from_millis(5), SEG2);
     assert_eq!(d.known().copied().collect::<Vec<_>>(), vec![both]);
@@ -1425,7 +1449,7 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
         "a target blocked by the limit or without addresses keeps the timer at {:?}",
         d.poll_timeout()
     );
-    d.dial_failed(now.plus_millis(5), dialed[0].0);
+    d.dial_failed(now.plus_millis(5), dialed[0].0, SEG);
     assert_eq!(
         dials(&drain(&mut d)).len(),
         1,
@@ -1442,7 +1466,7 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
     assert!(d.link_up(Time::ZERO, peer, LinkKind::Static));
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)), vec![]);
-    d.link_down(Time::from_millis(20_000), peer);
+    d.link_down(Time::from_millis(20_000), peer, LinkKind::Static);
     let later = Time::from_millis(20_000 + CONFIG.backoff_max_ms);
     let out = run(&mut d, Time::from_millis(20_000), later, 100);
     assert_eq!(
@@ -1456,7 +1480,7 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
 #[test]
 fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored() -> TestResult {
     let mut d = discovery(1, &[1])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("on-2")?);
+    d.segment_up(Time::ZERO, SEG2, KIND, addrs("on-2")?);
     let out = drain(&mut d);
     let on2 = out
         .iter()
@@ -1479,5 +1503,116 @@ fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored
         next,
         "own current announcement moved the schedule"
     );
+    Ok(())
+}
+
+// Links per peer and segment (docs/adr/0048, ADR 0019 L14 reworded).
+
+/// A segment of a second bearer, a radio of higher cost, numbered below `SEG`.
+const RADIO_SEG: SegmentId = SegmentId::from_raw(0);
+const RADIO: SegmentKind = SegmentKind {
+    bearer: 1,
+    cost: 64,
+};
+
+fn on_two_bearers(max_links_per_peer: usize) -> TestResult<(Discovery, NodeId)> {
+    let (low, high) = two_seeds_low_first();
+    let config = DiscoveryConfig {
+        max_links_per_peer,
+        select_hold_ms: 100,
+        ..CONFIG
+    };
+    let mut d = started(
+        key(low)?,
+        trusted(&[1, 2])?,
+        config,
+        addrs("mine-on-wire")?,
+        1_000,
+        u64::from(low),
+        Time::ZERO,
+    )?;
+    d.segment_up(Time::ZERO, RADIO_SEG, RADIO, addrs("mine-on-radio")?);
+    drain(&mut d);
+    d.receive(Time::ZERO, RADIO_SEG, &announcement(high, 20, "radio")?);
+    d.receive(Time::ZERO, SEG, &announcement(high, 21, "wire")?);
+    d.handle_timeout(Time::from_millis(100));
+    Ok((d, id(high)))
+}
+
+/// L14: a peer heard on segments of two bearers is dialed once on each, the cheaper
+/// first; a second link on a segment is refused, and so is a link past the set
+/// number per peer. A lost link is dialed again on its own segment.
+#[test]
+fn a_peer_heard_on_two_bearers_is_dialed_once_on_each_and_never_twice_on_one_segment() -> TestResult
+{
+    let (mut d, peer) = on_two_bearers(2)?;
+    assert_eq!(
+        dials_on(&drain(&mut d)),
+        vec![
+            (peer, SEG, addrs("wire")?),
+            (peer, RADIO_SEG, addrs("radio")?)
+        ]
+    );
+    let now = Time::from_millis(5);
+    assert!(d.link_up(now, peer, LinkKind::Dialed(SEG)));
+    assert!(d.link_up(now, peer, LinkKind::Dialed(RADIO_SEG)));
+    assert!(
+        !d.link_up(now, peer, LinkKind::Dialed(SEG)),
+        "a second link on one segment"
+    );
+    assert!(
+        !d.link_up(now, peer, LinkKind::Accepted),
+        "a link past the set number per peer"
+    );
+    let later = now.plus_millis(CONFIG.stable_link_ms);
+    d.link_down(later, peer, LinkKind::Dialed(SEG));
+    assert_eq!(
+        dials_on(&drain(&mut d)),
+        vec![(peer, SEG, addrs("wire")?)],
+        "the lost link is dialed again on its own segment, and only it"
+    );
+    Ok(())
+}
+
+/// L14: with one link per peer, the peer is dialed on the bearer of its cheapest
+/// segment only, whatever the order of the segments' numbers, once both were heard
+/// within the select hold.
+#[test]
+fn the_links_to_a_peer_are_at_most_the_set_number_the_cheapest_first() -> TestResult {
+    let (mut d, peer) = on_two_bearers(1)?;
+    assert_eq!(dials_on(&drain(&mut d)), vec![(peer, SEG, addrs("wire")?)]);
+    d.dial_failed(Time::from_millis(1), peer, SEG);
+    assert_eq!(
+        dials_on(&drain(&mut d)),
+        vec![],
+        "the radio was dialed although the wire is the one chosen"
+    );
+    Ok(())
+}
+
+/// The end that accepts links cannot tell their segments: it admits links of a peer
+/// up to the set number, refuses the next, and dials no further link to a peer it
+/// accepted one from.
+#[test]
+fn an_accepting_end_counts_the_links_of_a_peer_and_dials_none_beside_them() -> TestResult {
+    let (mut d, peer) = on_two_bearers(2)?;
+    drain(&mut d);
+    let mut d2 = on_two_bearers(2)?.0;
+    let now = Time::from_millis(5);
+    assert!(d2.link_up(now, peer, LinkKind::Accepted));
+    d2.handle_timeout(now.plus_millis(CONFIG.backoff_max_ms));
+    for (_, segment, _) in dials_on(&drain(&mut d2)) {
+        d2.dial_failed(now, peer, segment);
+    }
+    let later = now.plus_millis(2 * CONFIG.backoff_max_ms);
+    d2.handle_timeout(later);
+    assert_eq!(
+        dials_on(&drain(&mut d2)),
+        vec![],
+        "dialed beside an accepted link"
+    );
+    assert!(d.link_up(now, peer, LinkKind::Accepted));
+    assert!(d.link_up(now, peer, LinkKind::Accepted));
+    assert!(!d.link_up(now, peer, LinkKind::Accepted));
     Ok(())
 }

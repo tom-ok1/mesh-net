@@ -966,7 +966,11 @@ fn a_request_waits_before_the_lsas_of_its_link() -> TestResult {
         .map(|(_, frame)| match frame {
             Frame::LsaRequest(_) => "lsa-request",
             Frame::Lsa(_) => "lsa",
-            Frame::Hello(_) | Frame::Data(_) | Frame::Publish(_) => "other",
+            Frame::Hello(_)
+            | Frame::Data(_)
+            | Frame::Publish(_)
+            | Frame::Handoff
+            | Frame::Takeover(_) => "other",
         })
         .collect();
     assert_eq!(kinds, ["lsa-request", "lsa"]);

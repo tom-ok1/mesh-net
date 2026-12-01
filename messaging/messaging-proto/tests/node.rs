@@ -4,7 +4,7 @@
 mod members;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Run, Time};
 use messaging_wire::{
     Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
 };
@@ -47,6 +47,10 @@ fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
     );
 }
 
+fn profile() -> LinkProfile {
+    Config::default().link_profile(1).unwrap_or_default()
+}
+
 struct Harness {
     node: Node,
     keys: Vec<NodeKey>,
@@ -84,8 +88,11 @@ impl Harness {
     fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
         let link = LinkId::from_raw(link);
         let peer_id = self.id(peer)?;
-        self.node.link_up(self.now, link, peer_id);
-        let hello = Frame::Hello(Hello { heard: true });
+        self.node.link_up(self.now, link, peer_id, profile());
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        });
         self.node.receive(self.now, link, &hello.encode());
         Ok(())
     }
@@ -168,15 +175,22 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
     let mut h = Harness::new(3).unwrap();
     let first = h.id(1).unwrap();
     let second = h.id(2).unwrap();
-    h.node.link_up(h.now, LinkId::from_raw(1), first);
-    h.node.link_up(h.now, LinkId::from_raw(2), second);
+    h.node.link_up(h.now, LinkId::from_raw(1), first, profile());
+    h.node
+        .link_up(h.now, LinkId::from_raw(2), second, profile());
 
-    let not_heard = Frame::Hello(Hello { heard: false });
+    let not_heard = Frame::Hello(Hello {
+        heard: false,
+        link: 0,
+    });
     h.node
         .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
     assert!(h.node.adjacent_peers().is_empty());
 
-    let heard = Frame::Hello(Hello { heard: true });
+    let heard = Frame::Hello(Hello {
+        heard: true,
+        link: 0,
+    });
     h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
         h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
@@ -189,14 +203,17 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let mut h = Harness::new(2).unwrap();
     let link = LinkId::from_raw(1);
     let peer = h.id(1).unwrap();
-    h.node.link_up(h.now, link, peer);
+    h.node.link_up(h.now, link, peer, profile());
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(first, [6, 1, 0]);
+    assert_eq!(first, [7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
-    let hello = Frame::Hello(Hello { heard: false });
+    let hello = Frame::Hello(Hello {
+        heard: false,
+        link: 0,
+    });
     h.node.receive(h.now, link, &hello.encode());
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(second, [6, 1, 1]);
+    assert_eq!(second, [7, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
 #[test]
@@ -204,8 +221,9 @@ fn link_to_an_untrusted_or_own_key_is_ignored() {
     let mut h = Harness::new(2).unwrap();
     let stranger = NodeId::from_raw(99);
     let me = h.node.node_id();
-    h.node.link_up(h.now, LinkId::from_raw(1), stranger);
-    h.node.link_up(h.now, LinkId::from_raw(2), me);
+    h.node
+        .link_up(h.now, LinkId::from_raw(1), stranger, profile());
+    h.node.link_up(h.now, LinkId::from_raw(2), me, profile());
     assert!(h.drain().is_empty(), "sent on a link that should not exist");
 }
 
@@ -235,7 +253,7 @@ fn link_silent_for_the_dead_interval_is_closed() {
 fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
     let mut h = Harness::new(2).unwrap();
     let peer = h.id(1).unwrap();
-    h.node.link_up(h.now, LinkId::from_raw(4), peer);
+    h.node.link_up(h.now, LinkId::from_raw(4), peer, profile());
     h.drain();
     h.now = Time::from_millis(Config::default().dead_interval_ms);
     h.node.handle_timeout(h.now);

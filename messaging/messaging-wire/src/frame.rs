@@ -8,8 +8,8 @@ use crate::types::{
 use std::num::NonZeroU64;
 
 /// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030,
-/// docs/adr/0042, docs/adr/0044).
-pub const VERSION: u8 = 6;
+/// docs/adr/0042, docs/adr/0044, docs/adr/0048).
+pub const VERSION: u8 = 7;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
@@ -26,6 +26,8 @@ const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
 const KIND_PUBLISH: u8 = 5;
 const KIND_LSA_REQUEST: u8 = 6;
+const KIND_HANDOFF: u8 = 7;
+const KIND_TAKEOVER: u8 = 8;
 
 const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
@@ -39,7 +41,7 @@ const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 /// ```
 /// use messaging_wire::{Frame, Hello};
 ///
-/// let hello = Frame::Hello(Hello { heard: false });
+/// let hello = Frame::Hello(Hello { heard: false, link: 3 });
 /// assert_eq!(Frame::decode(&hello.encode())?, hello);
 /// # Ok::<(), messaging_wire::DecodeError>(())
 /// ```
@@ -56,6 +58,33 @@ pub enum Frame {
     /// A request for the LSA of `origin`, sent toward it until a node that holds a
     /// newer one answers (docs/adr/0030).
     LsaRequest(LsaRequest),
+    /// The last frame of a use of this link: the sender carries its traffic to the
+    /// peer on another link from here on (docs/adr/0048).
+    Handoff,
+    /// The first frame of a use of this link: the traffic that follows comes after
+    /// what the sender sent on the use it names (docs/adr/0048).
+    Takeover(Takeover),
+}
+
+/// Says that the traffic which follows it on this link was sent after everything
+/// the sender sent on its link `link` up to that link's Handoff number `handoff`.
+/// The receiver handles none of it before it has read that Handoff, or that link
+/// has ended (docs/adr/0048).
+///
+/// ```
+/// use messaging_wire::{Frame, Takeover};
+///
+/// let takeover = Frame::Takeover(Takeover { link: 4, handoff: 2 });
+/// assert_eq!(Frame::decode(&takeover.encode())?, takeover);
+/// # Ok::<(), messaging_wire::DecodeError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takeover {
+    /// The sender's number for the link it carried the traffic on before, as its
+    /// Hellos on that link give it.
+    pub link: u64,
+    /// The number of the Handoff that ends that use, counted from 1 on that link.
+    pub handoff: u64,
 }
 
 /// Asks for an LSA of `origin` newer than `held_seq` and of another run than
@@ -96,6 +125,9 @@ pub struct LsaRequest {
 pub struct Hello {
     /// Whether the sender has heard a Hello of its peer on this link.
     pub heard: bool,
+    /// The sender's number for this link, by which a [`Takeover`] on another link
+    /// names it (docs/adr/0048). Only the sender gives it a meaning.
+    pub link: u64,
 }
 
 /// The signed part of an LSA.
@@ -517,8 +549,16 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
+                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + 8);
                 out.push(u8::from(hello.heard));
+                out.extend_from_slice(&hello.link.to_be_bytes());
+                out
+            }
+            Frame::Handoff => header(KIND_HANDOFF, FRAME_HEADER_LEN),
+            Frame::Takeover(takeover) => {
+                let mut out = header(KIND_TAKEOVER, FRAME_HEADER_LEN + 8 + 8);
+                out.extend_from_slice(&takeover.link.to_be_bytes());
+                out.extend_from_slice(&takeover.handoff.to_be_bytes());
                 out
             }
             Frame::Lsa(lsa) => {
@@ -588,7 +628,14 @@ impl Frame {
                     1 => true,
                     flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
                 };
-                Frame::Hello(Hello { heard })
+                let link = r.u64()?;
+                Frame::Hello(Hello { heard, link })
+            }
+            KIND_HANDOFF => Frame::Handoff,
+            KIND_TAKEOVER => {
+                let link = r.u64()?;
+                let handoff = r.u64()?;
+                Frame::Takeover(Takeover { link, handoff })
             }
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;

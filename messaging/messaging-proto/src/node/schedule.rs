@@ -131,21 +131,14 @@ struct WaitingPublish {
     arrived: u64,
 }
 
-/// What a link takes next: a Hello, made by the node with what it heard by now,
-/// or a frame.
-#[derive(Debug)]
-pub(super) enum Taken {
-    Hello,
-    Frame(Frame),
-}
-
-/// What a node means to send on one link, by identity, in the three classes of
-/// docs/adr/0026 (S1 to S9). Whatever it replaces, drops or leaves unsent is recorded
-/// through the [`Report`] its methods take (docs/adr/0024).
+/// What a node means to send to one peer, by identity, in the three classes of
+/// docs/adr/0026 (S1 to S9), whichever of the links to the peer carries it
+/// (docs/adr/0048). A Hello is a link's own and waits at the link. Whatever it
+/// replaces, drops or leaves unsent is recorded through the [`Report`] its methods
+/// take, naming the `link` they are given: the one that carries the peer's traffic,
+/// or would (docs/adr/0024).
 #[derive(Debug, Clone)]
 pub(super) struct Schedule {
-    link: LinkId,
-    owes_hello: bool,
     lsa_requests: Places<NodeId, LsaRequest>,
     lsas: Places<NodeId, Entry>,
     messages: Places<MessageKey, Message>,
@@ -156,10 +149,8 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
-    pub(super) fn new(link: LinkId) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            link,
-            owes_hello: false,
             lsa_requests: Places::new(),
             lsas: Places::new(),
             messages: Places::new(),
@@ -170,9 +161,10 @@ impl Schedule {
         }
     }
 
-    /// Ends the schedule with its link and records what still waited, a Hello owed
-    /// counting as one frame (docs/adr/0026, S14). Records nothing if nothing waited.
-    pub(super) fn end(self, report: &mut Report<'_>) {
+    /// Ends the schedule with the last link to its peer, `link`, and records what
+    /// still waited, with the `owed` frames of that link itself: a Hello or a Handoff
+    /// it owed (docs/adr/0026, S14). Records nothing if nothing waited.
+    pub(super) fn end(self, link: LinkId, owed: u64, report: &mut Report<'_>) {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (mut requests, mut responses, mut notifications) = (0, 0, 0);
         for (_, message) in self.messages.order.values() {
@@ -185,10 +177,10 @@ impl Schedule {
         let frames = count(
             self.lsa_requests.len() + self.lsas.len() + self.messages.len() + self.publishes.len(),
         )
-        .saturating_add(u64::from(self.owes_hello));
+        .saturating_add(owed);
         if frames > 0 {
             report.record(Diagnostic::UnsentAtLinkEnd {
-                link: self.link,
+                link,
                 frames,
                 requests,
                 responses,
@@ -202,9 +194,12 @@ impl Schedule {
         self.message_bytes
     }
 
-    /// S2.
-    pub(super) fn owe_hello(&mut self) {
-        self.owes_hello = true;
+    /// Whether nothing waits.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lsa_requests.len() == 0
+            && self.lsas.len() == 0
+            && self.messages.len() == 0
+            && self.publishes.len() == 0
     }
 
     /// Whether a request for the LSA of `origin` waits.
@@ -220,7 +215,7 @@ impl Schedule {
     }
 
     /// S3.
-    pub(super) fn queue_lsa(&mut self, entry: Entry, report: &mut Report<'_>) {
+    pub(super) fn queue_lsa(&mut self, entry: Entry, link: LinkId, report: &mut Report<'_>) {
         let origin = entry.lsa.body().origin;
         let seq = entry.lsa.body().seq;
         match self.lsas.get_mut(&origin) {
@@ -236,7 +231,7 @@ impl Schedule {
                 report.record(Diagnostic::LsaReplaced {
                     origin,
                     seq: unsent,
-                    link: self.link,
+                    link,
                 });
             }
             None => self.lsas.push(Some(origin), entry),
@@ -248,6 +243,7 @@ impl Schedule {
         &mut self,
         data: Data,
         deadline: Option<Time>,
+        link: LinkId,
         report: &mut Report<'_>,
     ) {
         let len = data.encoded_len();
@@ -269,7 +265,6 @@ impl Schedule {
                 deadline,
                 len,
             };
-            let link = self.link;
             report.record(match key {
                 MessageKey::Copy { src, id } => Diagnostic::CopyReplaced {
                     src,
@@ -298,13 +293,13 @@ impl Schedule {
     }
 
     /// S5 on what waits: drops the copies of requests with no time left at `now`.
-    pub(super) fn drop_expired_copies(&mut self, now: Time, report: &mut Report<'_>) {
+    pub(super) fn drop_expired_copies(&mut self, now: Time, link: LinkId, report: &mut Report<'_>) {
         let dropped = self
             .messages
             .remove_where(|m| m.deadline.is_some_and(|deadline| deadline <= now));
         for message in dropped {
             self.message_bytes = self.message_bytes.saturating_sub(message.len);
-            if let Some(diagnostic) = message.expired(self.link) {
+            if let Some(diagnostic) = message.expired(link) {
                 report.record(diagnostic);
             }
         }
@@ -318,13 +313,14 @@ impl Schedule {
         me: NodeId,
         id: RequestId,
         at_deadline: bool,
+        link: LinkId,
         report: &mut Report<'_>,
     ) {
         let Some(message) = self.messages.remove(&MessageKey::Copy { src: me, id }) else {
             return;
         };
         self.message_bytes = self.message_bytes.saturating_sub(message.len);
-        let (dst, link) = (message.data.dst, self.link);
+        let dst = message.data.dst;
         report.record(if at_deadline {
             Diagnostic::CopyExpired {
                 src: me,
@@ -347,6 +343,7 @@ impl Schedule {
         &mut self,
         publish: Publish,
         limit: usize,
+        link: LinkId,
         report: &mut Report<'_>,
     ) {
         let len = publish.encoded_len();
@@ -370,7 +367,7 @@ impl Schedule {
             report.record(Diagnostic::PublishDropped {
                 origin,
                 seq,
-                link: self.link,
+                link,
                 reason,
             });
         } else {
@@ -392,33 +389,31 @@ impl Schedule {
             report.record(Diagnostic::PublishDropped {
                 origin: oldest.publish.body.origin,
                 seq: oldest.publish.body.seq,
-                link: self.link,
+                link,
                 reason: PublishDrop::Full,
             });
         }
     }
 
-    /// The next frame of the link at `now` (S1), or `None` if nothing waits that can
-    /// still be sent.
+    /// The next frame for the peer at `now`, taken by `link` (S1), or `None` if
+    /// nothing waits that can still be sent.
     pub(super) fn take(
         &mut self,
         now: Time,
         hop_decrement_ms: u32,
+        link: LinkId,
         report: &mut Report<'_>,
-    ) -> Option<Taken> {
-        if std::mem::take(&mut self.owes_hello) {
-            return Some(Taken::Hello);
-        }
+    ) -> Option<Frame> {
         if let Some(request) = self.lsa_requests.pop_front() {
-            return Some(Taken::Frame(Frame::LsaRequest(request)));
+            return Some(Frame::LsaRequest(request));
         }
         while let Some(entry) = self.lsas.pop_front() {
             match aged(&entry, now, hop_decrement_ms) {
-                Some(lsa) => return Some(Taken::Frame(Frame::Lsa(lsa.into_lsa()))),
+                Some(lsa) => return Some(Frame::Lsa(lsa.into_lsa())),
                 None => report.record(Diagnostic::LsaExpired {
                     origin: entry.lsa.body().origin,
                     seq: entry.lsa.body().seq,
-                    link: self.link,
+                    link,
                 }),
             }
         }
@@ -432,16 +427,16 @@ impl Schedule {
                         src: data.src,
                         dst: data.dst,
                         request: id,
-                        link: self.link,
+                        link,
                     });
                     continue;
                 }
                 data.class = Class::Request { id, remaining_ms };
             }
-            return Some(Taken::Frame(Frame::Data(data)));
+            return Some(Frame::Data(data));
         }
         let waiting = self.publishes.pop_front()?;
         self.publish_bytes = self.publish_bytes.saturating_sub(waiting.len);
-        Some(Taken::Frame(Frame::Publish(waiting.publish)))
+        Some(Frame::Publish(waiting.publish))
     }
 }

@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
@@ -72,6 +72,11 @@ pub(crate) fn config() -> Config {
     }
 }
 
+/// The profile of every link a test brings up: the timing of [`config`], cost 1.
+pub(crate) fn profile() -> LinkProfile {
+    config().link_profile(1).unwrap_or_default()
+}
+
 pub(crate) struct Harness {
     pub(crate) node: Node,
     keys: Vec<NodeKey>,
@@ -123,8 +128,11 @@ impl Harness {
     /// Brings link `link` up to `peer` with a two-way adjacency.
     pub(crate) fn adjacent(&mut self, link: u64, peer: usize) -> Vec<Output> {
         let link = LinkId::from_raw(link);
-        self.node.link_up(self.now, link, self.id(peer));
-        let hello = Frame::Hello(Hello { heard: true });
+        self.node.link_up(self.now, link, self.id(peer), profile());
+        let hello = Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        });
         self.node.receive(self.now, link, &hello.encode());
         self.drain()
     }

@@ -47,15 +47,15 @@ fn plain_runtime(
     dial: Vec<usize>,
     config: &Config,
     runtime: RuntimeConfig,
-) -> LinkRuntime {
+) -> TestResult<LinkRuntime> {
     let mut plain = LinkRuntime::new(node, runtime);
     plain.add_bearer(Box::new(TransportBearer::new(
         transport,
         NoBeacon::default(),
         dial,
         profile(config),
-    )));
-    plain
+    )))?;
+    Ok(plain)
 }
 
 struct MemSender {
@@ -500,13 +500,7 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(plain_runtime(
-            node,
-            transport,
-            dial,
-            &self.config,
-            self.runtime,
-        ))
+        plain_runtime(node, transport, dial, &self.config, self.runtime)
     }
 }
 
@@ -1242,6 +1236,7 @@ const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
     backoff_max_ms: 1_000,
     select_hold_ms: 200,
     max_neighbors: 10,
+    max_links_per_peer: 2,
     stable_link_ms: 1_000,
 };
 
@@ -1384,7 +1379,7 @@ impl Segment {
             beacon,
             spec.dial,
             profile(&FAST_PROTO),
-        )));
+        )))?;
         Ok(runtime)
     }
 
@@ -1393,13 +1388,7 @@ impl Segment {
             redial_after_ms: 200,
             ..RuntimeConfig::default()
         };
-        Ok(plain_runtime(
-            self.node(i)?,
-            self.transport(i)?,
-            dial,
-            &FAST_PROTO,
-            config,
-        ))
+        plain_runtime(self.node(i)?, self.transport(i)?, dial, &FAST_PROTO, config)
     }
 
     fn set_interface(&self, i: usize, interface: u32, up: bool) -> TestResult {

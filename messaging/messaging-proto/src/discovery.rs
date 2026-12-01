@@ -44,6 +44,11 @@ pub struct DiscoveryConfig {
     /// The most distinct peers this node keeps a link to. Links beyond it are
     /// refused, first come first served; static links are counted but never refused.
     pub max_neighbors: usize,
+    /// The most links this node keeps to one peer (docs/adr/0048): one on the bearer
+    /// of its cheapest segment, then one on each next bearer, never two that this
+    /// node dialed on one bearer, so never two on one segment. A link beyond it is
+    /// refused, but for a static one.
+    pub max_links_per_peer: usize,
     /// A link this node dialed that goes down sooner than this after coming up counts
     /// as a failed dial: the backoff grows instead of being reset.
     pub stable_link_ms: u64,
@@ -60,6 +65,7 @@ impl Default for DiscoveryConfig {
             backoff_max_ms: 30_000,
             select_hold_ms: 1_000,
             max_neighbors: 10,
+            max_links_per_peer: 2,
             stable_link_ms: 10_000,
         }
     }
@@ -72,8 +78,8 @@ impl DiscoveryConfig {
     ///
     /// Returns [`DiscoveryConfigError`] naming the first violated constraint: intervals
     /// must be positive, a node must be remembered for at least two announcement
-    /// intervals, the backoff range must not be empty and at least one neighbour must
-    /// be allowed.
+    /// intervals, the backoff range must not be empty and at least one neighbour and
+    /// one link per peer must be allowed.
     pub fn validate(&self) -> Result<(), DiscoveryConfigError> {
         let checks = [
             (
@@ -98,6 +104,10 @@ impl DiscoveryConfig {
                 "select_hold_ms must be shorter than expiry_ms",
             ),
             (self.max_neighbors > 0, "max_neighbors must be positive"),
+            (
+                self.max_links_per_peer > 0,
+                "max_links_per_peer must be positive",
+            ),
         ];
         match checks.into_iter().find(|(ok, _)| !ok) {
             Some((_, reason)) => Err(DiscoveryConfigError { reason }),
@@ -128,8 +138,9 @@ impl fmt::Display for DiscoveryConfigError {
 
 impl std::error::Error for DiscoveryConfigError {}
 
-/// One network interface of this node, as an opaque number the caller chooses (the
-/// OS interface index). Announcements are sent and heard per segment (docs/adr/0007).
+/// One network interface of one bearer of this node, as an opaque number the caller
+/// chooses, unique across bearers (docs/adr/0048). Announcements are sent and heard,
+/// and links dialed, per segment (docs/adr/0007).
 ///
 /// ```
 /// use messaging_proto::SegmentId;
@@ -153,12 +164,32 @@ impl SegmentId {
     }
 }
 
+/// What discovery weighs a segment by when it chooses which to dial a peer on: the
+/// bearer it belongs to, as the caller numbers its bearers, and the cost of a link
+/// on it (docs/adr/0048).
+///
+/// ```
+/// use messaging_proto::SegmentKind;
+///
+/// let radio = SegmentKind { bearer: 1, cost: 64 };
+/// assert_ne!(radio, SegmentKind { bearer: 0, cost: 1 });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentKind {
+    /// The bearer the segment is an interface of.
+    pub bearer: u32,
+    /// What a link on the segment costs; the lower, the better.
+    pub cost: u32,
+}
+
 /// How a link reported to [`Discovery::link_up`] came about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    /// It completes a [`DiscoveryOutput::Dial`] of this node.
-    Dialed,
-    /// The peer dialed this node.
+    /// It completes a [`DiscoveryOutput::Dial`] of this node on this segment.
+    Dialed(SegmentId),
+    /// The peer dialed this node. The end that accepts a link may not know the
+    /// interface it came in on, so it counts the link toward its peer and nothing
+    /// finer (docs/adr/0048).
     Accepted,
     /// Static configuration chose it; it is counted but never refused.
     Static,
@@ -174,14 +205,16 @@ pub enum DiscoveryOutput {
         /// One encoded, signed announcement.
         bytes: Vec<u8>,
     },
-    /// Dial `peer` at one of `addrs`, in order. Report the outcome with
-    /// [`Discovery::link_up`] (as [`LinkKind::Dialed`]) or [`Discovery::dial_failed`].
+    /// Dial `peer` on `segment` at one of `addrs`, in order. Report the outcome
+    /// with [`Discovery::link_up`] (as [`LinkKind::Dialed`] on `segment`) or
+    /// [`Discovery::dial_failed`].
     Dial {
         /// The node to link to.
         peer: NodeId,
-        /// The addresses `peer` signed, each with the segment it was heard on, most
-        /// recently heard first.
-        addrs: Vec<(SegmentId, AddrList)>,
+        /// The segment to dial it on.
+        segment: SegmentId,
+        /// The addresses `peer` signed and announced on `segment`.
+        addrs: AddrList,
     },
 }
 
@@ -206,8 +239,11 @@ struct Target {
 
 type PerSegment = (NodeId, SegmentId);
 
-/// Finds members of its mesh on this node's segments and decides whom to dial, up to the
-/// neighbour limit (docs/adr/0004, docs/adr/0007).
+/// Finds members of its mesh on this node's segments and decides whom to dial on which
+/// segment, up to the neighbour limit and the links per peer (docs/adr/0004,
+/// docs/adr/0007, docs/adr/0048). A peer is dialed on the bearer of its cheapest
+/// segment and on each next bearer it was heard on, one link per bearer, on the
+/// cheapest segment of the bearer whose dial is due.
 ///
 /// Sans-IO like [`crate::Node`]: announcements arrive as bytes with no source
 /// address, so only addresses the origin signed can ever be dialed. Segments come and
@@ -217,7 +253,7 @@ pub struct Discovery {
     key: NodeKey,
     members: Membership,
     config: DiscoveryConfig,
-    segments: BTreeMap<SegmentId, AddrList>,
+    segments: BTreeMap<SegmentId, (SegmentKind, AddrList)>,
     seq: OwnSeq,
     sent: BTreeMap<SegmentId, Vec<u8>>,
     announced_full: bool,
@@ -228,10 +264,12 @@ pub struct Discovery {
     give_back_allowed_at: BTreeMap<PerSegment, Time>,
     last_check: BTreeMap<PerSegment, Time>,
     links: BTreeMap<NodeId, usize>,
-    dialed_up_at: BTreeMap<NodeId, Time>,
+    dialed: BTreeMap<PerSegment, (u32, usize)>,
+    accepted: BTreeMap<NodeId, usize>,
+    dialed_up_at: BTreeMap<PerSegment, Time>,
     static_peers: BTreeSet<NodeId>,
-    targets: BTreeMap<NodeId, Target>,
-    in_flight: BTreeSet<NodeId>,
+    targets: BTreeMap<PerSegment, Target>,
+    in_flight: BTreeMap<PerSegment, u32>,
     next_announce: Time,
     early_allowed_at: Time,
     jump_settles_at: Time,
@@ -284,10 +322,12 @@ impl Discovery {
             give_back_allowed_at: BTreeMap::new(),
             last_check: BTreeMap::new(),
             links: BTreeMap::new(),
+            dialed: BTreeMap::new(),
+            accepted: BTreeMap::new(),
             dialed_up_at: BTreeMap::new(),
             static_peers: BTreeSet::new(),
             targets: BTreeMap::new(),
-            in_flight: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
             next_announce: now,
             early_allowed_at: now,
             jump_settles_at: now,
@@ -300,14 +340,20 @@ impl Discovery {
         })
     }
 
-    /// `segment` is up with this node's dialable `addrs` on it, or its addresses
-    /// changed. A new or changed segment is announced on at once, followed by the
-    /// startup announcements.
-    pub fn segment_up(&mut self, now: Time, segment: SegmentId, addrs: AddrList) {
-        if self.segments.get(&segment) == Some(&addrs) {
+    /// `segment`, of `kind`, is up with this node's dialable `addrs` on it, or its
+    /// addresses changed. A new or changed segment is announced on at once, followed
+    /// by the startup announcements.
+    pub fn segment_up(
+        &mut self,
+        now: Time,
+        segment: SegmentId,
+        kind: SegmentKind,
+        addrs: AddrList,
+    ) {
+        if self.segments.get(&segment) == Some(&(kind, addrs.clone())) {
             return;
         }
-        self.segments.insert(segment, addrs);
+        self.segments.insert(segment, (kind, addrs));
         self.next_announce = now;
         self.startup_left = self.config.startup_announces;
         self.handle_timeout(now);
@@ -387,6 +433,10 @@ impl Discovery {
         );
         self.give_back_due.remove(&(origin, segment));
         let was_known = self.known.contains_key(&origin);
+        let new_segment = self
+            .known
+            .get(&origin)
+            .is_none_or(|heard| !heard.contains_key(&segment));
         let addressed_before = self.has_addrs(origin);
         self.known.entry(origin).or_default().insert(
             segment,
@@ -396,13 +446,13 @@ impl Discovery {
             },
         );
         let has_addrs = self.has_addrs(origin);
-        if !was_known {
+        if new_segment {
             self.reselect(now);
         }
         if has_addrs && !self.links.contains_key(&origin) && !self.is_full() {
             self.bring_announcement_forward(now, !was_known);
         }
-        if let Some(target) = self.targets.get_mut(&origin)
+        if let Some(target) = self.targets.get_mut(&(origin, segment))
             && has_addrs
             && ((was_known && !addressed_before) || target.retry_on_announce)
         {
@@ -412,30 +462,49 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// A link to `peer` came up. Returns whether it is admitted: a link to a peer
-    /// beyond the neighbour limit is refused, and the caller must close it without
-    /// handing it to the protocol. A [`LinkKind::Static`] link is always admitted, and
-    /// its peer is from then on left to the static dialer and never dialed by
-    /// discovery, so a dropped static link does not come back twice. A further link to
-    /// an already linked peer adds no neighbour. While any link to
-    /// `peer` is up, `peer` is not forgotten.
+    /// A link to `peer` came up. Returns whether it is admitted: a link to a new
+    /// peer beyond the neighbour limit, a link beyond the links per peer, and a
+    /// second link dialed on one segment are refused, and the caller must close it
+    /// without handing it to the protocol. A [`LinkKind::Static`] link is always
+    /// admitted, and its peer is from then on left to the static dialer and never
+    /// dialed by discovery, so a dropped static link does not come back twice.
+    /// While any link to `peer` is up, `peer` is not forgotten.
     #[must_use]
     pub fn link_up(&mut self, now: Time, peer: NodeId, kind: LinkKind) -> bool {
-        let dialed = kind == LinkKind::Dialed && self.in_flight.remove(&peer);
-        if !self.links.contains_key(&peer) && kind != LinkKind::Static && self.is_full() {
-            self.dial_due(now);
-            return false;
+        let dialed_on = match kind {
+            LinkKind::Dialed(segment) => Some(segment),
+            LinkKind::Accepted | LinkKind::Static => None,
+        };
+        let completed = dialed_on.and_then(|segment| self.in_flight.remove(&(peer, segment)));
+        if kind != LinkKind::Static {
+            let count = self.links.get(&peer).copied().unwrap_or(0);
+            let refused = (count == 0 && self.is_full())
+                || count >= self.config.max_links_per_peer
+                || dialed_on.is_some_and(|segment| self.dialed.contains_key(&(peer, segment)));
+            if refused {
+                self.dial_due(now);
+                return false;
+            }
         }
         *self.links.entry(peer).or_default() += 1;
         if kind == LinkKind::Static {
             self.static_peers.insert(peer);
         }
-        if dialed {
-            self.dialed_up_at.entry(peer).or_insert(now);
+        if kind == LinkKind::Accepted {
+            *self.accepted.entry(peer).or_default() += 1;
         }
-        if let Some(target) = self.targets.get_mut(&peer) {
-            target.next_attempt = now;
-            target.retry_on_announce = false;
+        if let Some(segment) = dialed_on {
+            let bearer = completed
+                .or_else(|| self.segments.get(&segment).map(|(kind, _)| kind.bearer))
+                .unwrap_or(u32::MAX);
+            self.dialed.entry((peer, segment)).or_insert((bearer, 0)).1 += 1;
+            if completed.is_some() {
+                self.dialed_up_at.entry((peer, segment)).or_insert(now);
+            }
+            if let Some(target) = self.targets.get_mut(&(peer, segment)) {
+                target.next_attempt = now;
+                target.retry_on_announce = false;
+            }
         }
         self.on_capacity_change(now);
         true
@@ -453,35 +522,30 @@ impl Discovery {
         self.links.len() >= self.config.max_neighbors
     }
 
-    /// An admitted link to `peer` went down. If `peer` is one this node dials, it is
-    /// re-dialed: at once if the link this node dialed stayed up for
-    /// `stable_link_ms`, else after a growing backoff.
-    pub fn link_down(&mut self, now: Time, peer: NodeId) {
+    /// An admitted link to `peer`, of `kind`, went down. If this node dialed it, it
+    /// is dialed again on its segment: at once if it stayed up for `stable_link_ms`,
+    /// else after a growing backoff.
+    pub fn link_down(&mut self, now: Time, peer: NodeId, kind: LinkKind) {
+        match kind {
+            LinkKind::Dialed(segment) => self.dialed_down(now, (peer, segment)),
+            LinkKind::Accepted => match self.accepted.get(&peer).copied() {
+                Some(n) if n > 1 => {
+                    self.accepted.insert(peer, n - 1);
+                }
+                Some(_) => {
+                    self.accepted.remove(&peer);
+                }
+                None => {}
+            },
+            LinkKind::Static => {}
+        }
         let remaining = self.links.get(&peer).map_or(0, |n| n.saturating_sub(1));
         if remaining > 0 {
             self.links.insert(peer, remaining);
+            self.dial_due(now);
             return;
         }
         self.links.remove(&peer);
-        let dialed_up_at = self.dialed_up_at.remove(&peer);
-        let (min, max) = (self.config.backoff_min_ms, self.config.backoff_max_ms);
-        let stable = self.config.stable_link_ms;
-        if let (Some(up_at), Some(target)) = (dialed_up_at, self.targets.get_mut(&peer)) {
-            *target = if now.millis_since(up_at) >= stable {
-                Target {
-                    next_attempt: now,
-                    backoff_ms: min,
-                    retry_on_announce: false,
-                }
-            } else {
-                let delay = jittered(&mut self.rng, target.backoff_ms);
-                Target {
-                    next_attempt: now.plus_millis(delay),
-                    backoff_ms: target.backoff_ms.saturating_mul(2).min(max),
-                    retry_on_announce: false,
-                }
-            };
-        }
         match self.known.get_mut(&peer) {
             Some(heard) if heard.is_empty() => {
                 self.known.remove(&peer);
@@ -498,13 +562,45 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// A [`DiscoveryOutput::Dial`] for `peer` failed at every address. It is retried
-    /// after a jittered, doubling backoff, or as soon as `peer`'s next announcement
-    /// arrives, whichever is first. The slot it held may be used for another peer at once.
-    pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
-        self.in_flight.remove(&peer);
+    fn dialed_down(&mut self, now: Time, key: PerSegment) {
+        match self.dialed.get(&key).copied() {
+            Some((bearer, n)) if n > 1 => {
+                self.dialed.insert(key, (bearer, n - 1));
+            }
+            Some(_) => {
+                self.dialed.remove(&key);
+            }
+            None => {}
+        }
+        let dialed_up_at = self.dialed_up_at.remove(&key);
+        let (min, max) = (self.config.backoff_min_ms, self.config.backoff_max_ms);
+        let stable = self.config.stable_link_ms;
+        if let (Some(up_at), Some(target)) = (dialed_up_at, self.targets.get_mut(&key)) {
+            *target = if now.millis_since(up_at) >= stable {
+                Target {
+                    next_attempt: now,
+                    backoff_ms: min,
+                    retry_on_announce: false,
+                }
+            } else {
+                let delay = jittered(&mut self.rng, target.backoff_ms);
+                Target {
+                    next_attempt: now.plus_millis(delay),
+                    backoff_ms: target.backoff_ms.saturating_mul(2).min(max),
+                    retry_on_announce: false,
+                }
+            };
+        }
+    }
+
+    /// A [`DiscoveryOutput::Dial`] for `peer` on `segment` failed at every address.
+    /// It is retried after a jittered, doubling backoff, or as soon as `peer`'s next
+    /// announcement on `segment` arrives, whichever is first. The slot it held may be
+    /// used for another peer at once.
+    pub fn dial_failed(&mut self, now: Time, peer: NodeId, segment: SegmentId) {
+        self.in_flight.remove(&(peer, segment));
         let max = self.config.backoff_max_ms;
-        if let Some(target) = self.targets.get_mut(&peer) {
+        if let Some(target) = self.targets.get_mut(&(peer, segment)) {
             let delay = jittered(&mut self.rng, target.backoff_ms);
             *target = Target {
                 next_attempt: now.plus_millis(delay),
@@ -569,11 +665,10 @@ impl Discovery {
             .filter(|(peer, _)| !self.links.contains_key(peer))
             .flat_map(|(_, heard)| heard.values())
             .map(|h| h.last_heard.plus_millis(self.config.expiry_ms));
-        let room = self.links.len() + self.in_flight.len() < self.config.max_neighbors;
         let redial = self
             .targets
             .iter()
-            .filter(|(peer, _)| room && self.may_dial(**peer))
+            .filter(|(key, _)| self.has_room(key.0) && self.may_dial(**key))
             .map(|(_, target)| target.next_attempt);
         expiry
             .chain(redial)
@@ -659,11 +754,84 @@ impl Discovery {
         }
     }
 
-    fn may_dial(&self, peer: NodeId) -> bool {
-        !self.links.contains_key(&peer)
-            && !self.in_flight.contains(&peer)
+    /// Whether `peer` may be dialed on `segment` now, room for the peer aside: it
+    /// has no static link and no link it accepted, whose segment this node cannot
+    /// know; it was heard on `segment` with addresses; the bearer of `segment` is one
+    /// of those [`Discovery::wanted`] chooses for it and has no link or dial to it
+    /// yet; and its links and dials leave room for one more.
+    fn may_dial(&self, key: PerSegment) -> bool {
+        let (peer, segment) = key;
+        let links = self.links.get(&peer).copied().unwrap_or(0);
+        let Some((kind, _)) = self.segments.get(&segment) else {
+            return false;
+        };
+        let addressed = self
+            .known
+            .get(&peer)
+            .and_then(|heard| heard.get(&segment))
+            .is_some_and(|h| !h.addrs.as_slice().is_empty());
+        addressed
             && !self.static_peers.contains(&peer)
-            && self.has_addrs(peer)
+            && !self.accepted.contains_key(&peer)
+            && !self.on_bearer(peer, kind.bearer)
+            && links + self.dials_of(peer) < self.config.max_links_per_peer
+            && self.wanted(peer).contains(&kind.bearer)
+    }
+
+    /// Whether `peer` has a link this node dialed, or a dial, on a segment of
+    /// `bearer`.
+    fn on_bearer(&self, peer: NodeId, bearer: u32) -> bool {
+        self.dialed
+            .iter()
+            .map(|(key, (b, _))| (key, *b))
+            .chain(self.in_flight.iter().map(|(key, b)| (key, *b)))
+            .any(|((p, _), b)| *p == peer && b == bearer)
+    }
+
+    /// Whether a dial to `peer` fits the neighbour limit: it is linked or dialed
+    /// already, or the peers linked and dialed leave room for one more.
+    fn has_room(&self, peer: NodeId) -> bool {
+        if self.links.contains_key(&peer) || self.dials_of(peer) > 0 {
+            return true;
+        }
+        let dialed_peers: BTreeSet<NodeId> = self
+            .in_flight
+            .keys()
+            .map(|(p, _)| *p)
+            .filter(|p| !self.links.contains_key(p))
+            .collect();
+        self.links.len() + dialed_peers.len() < self.config.max_neighbors
+    }
+
+    fn dials_of(&self, peer: NodeId) -> usize {
+        self.in_flight.keys().filter(|(p, _)| *p == peer).count()
+    }
+
+    /// The bearers to keep a link to `peer` on, at most `max_links_per_peer`, one
+    /// link each: of the bearers of the segments it was heard on with addresses, the
+    /// one with the cheapest segment, then the next cheapest; ties broken by
+    /// [`SegmentId`] (docs/adr/0048).
+    fn wanted(&self, peer: NodeId) -> Vec<u32> {
+        let Some(heard) = self.known.get(&peer) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<(u32, SegmentId, u32)> = heard
+            .iter()
+            .filter(|(_, h)| !h.addrs.as_slice().is_empty())
+            .filter_map(|(segment, _)| {
+                let (kind, _) = self.segments.get(segment)?;
+                Some((kind.cost, *segment, kind.bearer))
+            })
+            .collect();
+        candidates.sort_unstable();
+        let mut chosen: Vec<u32> = Vec::new();
+        for (_, _, bearer) in candidates {
+            if !chosen.contains(&bearer) {
+                chosen.push(bearer);
+            }
+        }
+        chosen.truncate(self.config.max_links_per_peer);
+        chosen
     }
 
     fn has_addrs(&self, peer: NodeId) -> bool {
@@ -711,51 +879,66 @@ impl Discovery {
     fn reselect(&mut self, now: Time) {
         let me = self.key.node_id();
         let known = &self.known;
-        self.targets.retain(|peer, _| known.contains_key(peer));
+        self.targets.retain(|(peer, segment), _| {
+            known
+                .get(peer)
+                .is_some_and(|heard| heard.contains_key(segment))
+        });
         let first_attempt = now.plus_millis(self.config.select_hold_ms);
         let backoff_ms = self.config.backoff_min_ms;
-        for peer in self.known.keys().filter(|peer| me < **peer) {
-            self.targets.entry(*peer).or_insert(Target {
-                next_attempt: first_attempt,
-                backoff_ms,
-                retry_on_announce: false,
-            });
+        for (peer, heard) in self.known.iter().filter(|(peer, _)| me < **peer) {
+            for segment in heard.keys() {
+                self.targets.entry((*peer, *segment)).or_insert(Target {
+                    next_attempt: first_attempt,
+                    backoff_ms,
+                    retry_on_announce: false,
+                });
+            }
         }
     }
 
+    /// Dials what is due, on each bearer its cheapest segment first.
     fn dial_due(&mut self, now: Time) {
-        let due: Vec<NodeId> = self
+        let mut due: Vec<(u32, PerSegment)> = self
             .targets
             .iter()
-            .filter(|(peer, target)| target.next_attempt <= now && self.may_dial(**peer))
-            .map(|(peer, _)| *peer)
+            .filter(|(key, target)| target.next_attempt <= now && self.may_dial(**key))
+            .filter_map(|(key, _)| Some((self.segments.get(&key.1)?.0.cost, *key)))
             .collect();
-        for peer in due {
-            if self.links.len() + self.in_flight.len() >= self.config.max_neighbors {
-                return;
+        due.sort_unstable_by_key(|(cost, (peer, segment))| (*peer, *cost, *segment));
+        for (_, key) in due {
+            let (peer, segment) = key;
+            if !self.has_room(peer) || !self.may_dial(key) {
+                continue;
             }
-            let Some(heard) = self.known.get(&peer) else {
+            let Some(addrs) = self
+                .known
+                .get(&peer)
+                .and_then(|heard| heard.get(&segment))
+                .map(|h| h.addrs.clone())
+            else {
                 continue;
             };
-            let mut addrs: Vec<(Time, SegmentId, AddrList)> = heard
-                .iter()
-                .filter(|(_, h)| !h.addrs.as_slice().is_empty())
-                .map(|(segment, h)| (h.last_heard, *segment, h.addrs.clone()))
-                .collect();
-            addrs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let Some((kind, _)) = self.segments.get(&segment) else {
+                continue;
+            };
+            self.in_flight.insert(key, kind.bearer);
             self.outputs.push_back(DiscoveryOutput::Dial {
                 peer,
-                addrs: addrs.into_iter().map(|(_, s, a)| (s, a)).collect(),
+                segment,
+                addrs,
             });
-            self.in_flight.insert(peer);
         }
     }
 
     fn announce(&mut self, now: Time) {
         self.last_announced_at = Some(now);
         let full = self.is_full();
-        let segments: Vec<(SegmentId, AddrList)> =
-            self.segments.iter().map(|(s, a)| (*s, a.clone())).collect();
+        let segments: Vec<(SegmentId, AddrList)> = self
+            .segments
+            .iter()
+            .map(|(s, (_, a))| (*s, a.clone()))
+            .collect();
         for (segment, addrs) in segments {
             let seq = self.seq.advance();
             let addrs = if full { AddrList::default() } else { addrs };

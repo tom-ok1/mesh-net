@@ -205,6 +205,7 @@ const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
     backoff_max_ms: 1_000,
     select_hold_ms: 200,
     max_neighbors: 10,
+    max_links_per_peer: 2,
     stable_link_ms: 1_000,
 };
 
@@ -297,7 +298,7 @@ impl Plan {
 
     fn plain_with(&self, i: usize, dial: Vec<usize>, config: Config) -> TestResult<LinkRuntime> {
         let mut runtime = LinkRuntime::new(self.node_with(i, config)?, Self::runtime_config());
-        runtime.add_bearer(self.bearer(i, dial, &config)?);
+        runtime.add_bearer(self.bearer(i, dial, &config)?)?;
         Ok(runtime)
     }
 
@@ -318,7 +319,7 @@ impl Plan {
         )?;
         let mut runtime =
             LinkRuntime::with_discovery(self.node(i)?, discovery, Self::runtime_config());
-        runtime.add_bearer(self.bearer(i, Vec::new(), &self.config)?);
+        runtime.add_bearer(self.bearer(i, Vec::new(), &self.config)?)?;
         Ok(runtime)
     }
 }

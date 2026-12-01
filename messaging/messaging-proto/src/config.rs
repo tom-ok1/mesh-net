@@ -18,10 +18,13 @@ pub const LINK_PUBLISH_BYTES: usize = 1024 * 1024;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// How often each link sends a Hello.
+    /// How often a link of [`Config::link_profile`] sends a Hello, and how long a
+    /// request for an LSA keeps another for the same origin from being sent toward
+    /// the same peer (docs/adr/0030, P2). A link keeps the timing of its own
+    /// [`LinkProfile`].
     pub hello_interval_ms: u64,
-    /// How long a link may go without a frame from its peer, a Hello or any other,
-    /// before it is closed and its adjacency is down.
+    /// How long a link of [`Config::link_profile`] may go without a frame from its
+    /// peer, a Hello or any other, before it is closed.
     pub dead_interval_ms: u64,
     /// How often a node re-originates its LSA even if nothing changed.
     pub lsa_refresh_ms: u64,
@@ -36,11 +39,13 @@ pub struct Config {
     /// The ttl of Data frames this node originates. Also the largest network diameter,
     /// in hops, that LSAs are guaranteed to reach before expiring.
     pub default_ttl: u8,
-    /// The most bytes the requests, responses and notifications waiting for one link
-    /// may add up to, as encoded frames. A link they pass it on is ended
-    /// (docs/adr/0026, S7).
+    /// The most bytes the requests, responses and notifications waiting for one peer
+    /// may add up to, as encoded frames. Every link to a peer they pass it on is
+    /// ended (docs/adr/0026, S7; docs/adr/0048). Also the most bytes of frames that
+    /// arrived from one peer and are held until what it sent earlier on another link
+    /// has arrived: past it, the links they wait for are ended.
     pub link_message_bytes: usize,
-    /// The most bytes the publishes waiting for one link may add up to, as encoded
+    /// The most bytes the publishes waiting for one peer may add up to, as encoded
     /// frames. To hold one more, the publish that waited longest is dropped
     /// (docs/adr/0026, S8).
     pub link_publish_bytes: usize,
@@ -63,6 +68,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The profile of a link of `cost` with this configuration's Hello and dead
+    /// intervals, or [`ConfigError`] if they cannot work together.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinkProfile::new`].
+    pub fn link_profile(&self, cost: u32) -> Result<LinkProfile, ConfigError> {
+        LinkProfile::new(cost, self.hello_interval_ms, self.dead_interval_ms)
+    }
+
     /// Checks that the parameters can work together.
     ///
     /// # Errors
@@ -116,6 +131,88 @@ impl Config {
             Some((_, reason)) => Err(ConfigError { reason }),
             None => Ok(()),
         }
+    }
+}
+
+/// What a link declares of itself (docs/adr/0048): its cost, the lower the better,
+/// how often it sends a Hello and how long it may go without a frame from its peer
+/// before it ends. A node takes one with each link in
+/// [`Node::link_up`](crate::Node::link_up); every link keeps its own timing.
+///
+/// ```
+/// use messaging_proto::LinkProfile;
+///
+/// let radio = LinkProfile::new(64, 5_000, 20_000)?;
+/// assert_eq!((radio.cost(), radio.hello_interval_ms(), radio.dead_interval_ms()), (64, 5_000, 20_000));
+/// assert!(LinkProfile::new(1, 1_000, 1_000).is_err());
+/// assert!(LinkProfile::new(1, 0, 1_000).is_err());
+/// # Ok::<(), messaging_proto::ConfigError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkProfile {
+    cost: u32,
+    hello_interval_ms: u64,
+    dead_interval_ms: u64,
+}
+
+impl Default for LinkProfile {
+    /// Cost 1, and the Hello and dead intervals of [`Config::default`].
+    fn default() -> Self {
+        let config = Config::default();
+        Self {
+            cost: 1,
+            hello_interval_ms: config.hello_interval_ms,
+            dead_interval_ms: config.dead_interval_ms,
+        }
+    }
+}
+
+impl LinkProfile {
+    /// A profile of `cost`, a Hello every `hello_interval_ms` and an end after
+    /// `dead_interval_ms` without a frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] if the Hello interval is not positive or the dead interval is
+    /// not longer than it.
+    pub fn new(
+        cost: u32,
+        hello_interval_ms: u64,
+        dead_interval_ms: u64,
+    ) -> Result<Self, ConfigError> {
+        if hello_interval_ms == 0 {
+            return Err(ConfigError {
+                reason: "hello_interval_ms must be positive",
+            });
+        }
+        if dead_interval_ms <= hello_interval_ms {
+            return Err(ConfigError {
+                reason: "dead_interval_ms must exceed hello_interval_ms",
+            });
+        }
+        Ok(Self {
+            cost,
+            hello_interval_ms,
+            dead_interval_ms,
+        })
+    }
+
+    /// What a link of this profile costs.
+    #[must_use]
+    pub const fn cost(self) -> u32 {
+        self.cost
+    }
+
+    /// How often a link of this profile sends a Hello.
+    #[must_use]
+    pub const fn hello_interval_ms(self) -> u64 {
+        self.hello_interval_ms
+    }
+
+    /// How long a link of this profile may go without a frame from its peer.
+    #[must_use]
+    pub const fn dead_interval_ms(self) -> u64 {
+        self.dead_interval_ms
     }
 }
 
