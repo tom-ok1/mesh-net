@@ -139,17 +139,6 @@ impl Daemon {
         }
     }
 
-    async fn wait_for_socket(&self) -> TestResult {
-        let mut probe = tokio::time::interval(Duration::from_millis(20));
-        tokio::time::timeout(DEADLINE, async {
-            while !self.socket.exists() {
-                probe.tick().await;
-            }
-        })
-        .await?;
-        Ok(())
-    }
-
     /// Opens the seed FIFO of [`Daemon::start_on_a_fifo`] and writes the seed in it.
     /// The open succeeds only once meshd has the FIFO open to read, and meshd reads
     /// until the writer is dropped: until then meshd is reading its seed.
