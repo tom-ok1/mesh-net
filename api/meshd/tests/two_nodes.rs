@@ -448,6 +448,73 @@ async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_
     .await
 }
 
+/// docs/adr/0045: `GetStatus` is what the node holds, unchanged: whom it is linked
+/// to and reaches, what it subscribes to, and what it counted.
+#[tokio::test]
+async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() -> TestResult {
+    with_two_nodes("status", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut probe = tokio::time::interval(PROBE);
+        let linked = loop {
+            let status = b.get_status(pb::GetStatusRequest {}).await?.into_inner();
+            if !status.adjacent.is_empty()
+                && !status.reachable.is_empty()
+                && status.known.len() == 2
+            {
+                break status;
+            }
+            probe.tick().await;
+        };
+        assert_eq!(linked.id, 2);
+        assert_eq!(linked.adjacent, [1]);
+        assert_eq!(linked.reachable, [1]);
+        let mut known = linked.known.clone();
+        known.sort_unstable();
+        assert_eq!(known, [1, 2]);
+        assert!(linked.discovered.is_empty(), "no discovery: {linked:?}");
+        assert_eq!(linked.subscriptions, 0);
+        assert_eq!(
+            linked.coordination,
+            Some(pb::CoordinationCounters::default())
+        );
+        let before = linked.messaging.ok_or("no messaging counters")?;
+        assert_eq!(before.publishes_without_subscriber, 0);
+
+        let _events = b
+            .subscribe(pb::SubscribeRequest {
+                pattern: "drone/**".into(),
+                known_types: vec![],
+            })
+            .await?
+            .into_inner();
+        b.publish_entity(pb::PublishEntityRequest {
+            id: "beacon/b".into(),
+            r#type: BEACON.into(),
+            lifetime_ms: LIFETIME_MS,
+            body: Beacon { label: "b".into() }.encode_to_vec(),
+            ..Default::default()
+        })
+        .await?;
+        let after = b.get_status(pb::GetStatusRequest {}).await?.into_inner();
+        assert_eq!(after.subscriptions, 1, "{after:?}");
+        let counted = after.messaging.ok_or("no messaging counters")?;
+        assert_eq!(
+            counted.publishes_without_subscriber, 1,
+            "nobody subscribes to beacon/b: {counted:?}"
+        );
+
+        let node = a.get_node(pb::GetNodeRequest {}).await?.into_inner();
+        let status = a.get_status(pb::GetStatusRequest {}).await?.into_inner();
+        assert_eq!(
+            (status.id, status.adjacent, status.reachable),
+            (node.id, node.adjacent, node.reachable),
+            "GetNode is a part of GetStatus"
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn run_task_started_before_the_assignee_is_published_waits_then_streams_to_done() -> TestResult
 {

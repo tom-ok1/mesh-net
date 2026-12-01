@@ -16,8 +16,8 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::convert::{
-    Names, entity_event, entity_id, millis, node, pattern, refused, requested_state, serve_event,
-    status, task_id, type_name,
+    Names, entity_event, entity_id, millis, node, node_status, pattern, refused, requested_state,
+    serve_event, status, task_id, type_name,
 };
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -75,6 +75,15 @@ impl Mesh for MeshService {
             adjacent: messaging.adjacent.into_iter().map(node).collect(),
             reachable: messaging.reachable.into_iter().map(node).collect(),
         }))
+    }
+
+    async fn get_status(
+        &self,
+        _request: Request<pb::GetStatusRequest>,
+    ) -> Result<Response<pb::NodeStatus>, Status> {
+        let messaging = self.node.messaging_status().await.map_err(|e| status(&e))?;
+        let coordination = self.node.counters().await.map_err(|e| status(&e))?;
+        Ok(Response::new(node_status(messaging, coordination)))
     }
 
     async fn publish_entity(

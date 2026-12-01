@@ -7,10 +7,75 @@ use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CancelError, Cause, CreateError, EntityId, EntityKind, EntityRecord, Error, NodeId, Outcome,
-    Pattern, PublishError, SubscribeError, TaskId, TaskKind, TaskState, TaskView, UpdateError,
+    CancelError, Cause, Counters, CreateError, EntityId, EntityKind, EntityRecord, Error,
+    MessagingStatus, NodeId, Outcome, Pattern, PublishError, SubscribeError, TaskId, TaskKind,
+    TaskState, TaskView, UpdateError,
 };
 use tonic::{Code, Status};
+
+fn count(held: usize) -> u64 {
+    u64::try_from(held).unwrap_or(u64::MAX)
+}
+
+fn nodes(ids: Vec<NodeId>) -> Vec<u32> {
+    ids.into_iter().map(node).collect()
+}
+
+/// The node's status as mesh.proto carries it (docs/adr/0045): every list and
+/// count the messaging node and the engine hold, under the names they have there.
+pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) -> pb::NodeStatus {
+    let counters = messaging.counters;
+    pb::NodeStatus {
+        id: node(messaging.node_id),
+        adjacent: nodes(messaging.adjacent),
+        reachable: nodes(messaging.reachable),
+        known: nodes(messaging.known),
+        discovered: nodes(messaging.discovered),
+        subscriptions: count(messaging.subscriptions),
+        pending_requests: count(messaging.pending_requests),
+        open_channels: count(messaging.open_channels),
+        messaging: Some(pb::MessagingCounters {
+            publishes_without_subscriber: messaging.publishes_without_subscriber,
+            links_refused: messaging.links_refused,
+            notices_dropped: messaging.notices_dropped,
+            announcements_dropped: messaging.announcements_dropped,
+            frames_unsent_at_link_end: messaging.frames_unsent_at_link_end,
+            links_ended_full_queue: counters.links_ended_full_queue,
+            publishes_dropped: counters.publishes_dropped,
+            requests_timed_out: counters.requests_timed_out,
+            requests_timed_out_early: counters.requests_timed_out_early,
+            request_retransmissions: counters.request_retransmissions,
+            responses_unmatched: counters.responses_unmatched,
+            responses_stale: counters.responses_stale,
+            notifications_stale: counters.notifications_stale,
+            notifications_unopened: counters.notifications_unopened,
+            messages_old_run: counters.messages_old_run,
+            messages_untrusted: counters.messages_untrusted,
+            frames_unroutable: counters.frames_unroutable,
+            frames_malformed: counters.frames_malformed,
+            lsas_replaced: counters.lsas_replaced,
+            lsas_expired_unsent: counters.lsas_expired_unsent,
+            request_copies_replaced: counters.request_copies_replaced,
+            responses_replaced: counters.responses_replaced,
+            request_copies_expired: counters.request_copies_expired,
+            request_copies_ended: counters.request_copies_ended,
+            lsa_requests_sent: counters.lsa_requests_sent,
+            lsa_requests_answered: counters.lsa_requests_answered,
+            lsa_requests_forwarded: counters.lsa_requests_forwarded,
+            lsa_requests_dropped: counters.lsa_requests_dropped,
+        }),
+        coordination: Some(pb::CoordinationCounters {
+            entities_dropped: coordination.entities_dropped,
+            creates_dropped: coordination.creates_dropped,
+            cancels_dropped: coordination.cancels_dropped,
+            statuses_dropped: coordination.statuses_dropped,
+            answers_dropped: coordination.answers_dropped,
+            undecodable: coordination.undecodable,
+            unsubscribed: coordination.unsubscribed,
+            bodies_undecodable: coordination.bodies_undecodable,
+        }),
+    }
+}
 
 /// The names a call declared, by the kind each hashes to. A kind is the same hash
 /// of a name for an entity type and a task type, so one table serves both.

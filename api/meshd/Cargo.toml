@@ -13,8 +13,10 @@ path = "src/main.rs"
 [dependencies]
 api-grpc.workspace = true
 coordination-node.workspace = true
-tonic = { workspace = true, features = ["server", "router"] }
+tonic = { workspace = true, features = ["server", "router", "channel"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time"] }
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
 async-stream.workspace = true
 tracing.workspace = true

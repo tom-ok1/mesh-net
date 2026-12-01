@@ -1,0 +1,530 @@
+//! docs/adr/0045: meshd as an operator runs it without writing Rust. `meshd keygen`
+//! makes each node's seed and the issuer's, `meshd issue` admits each node to the
+//! mesh (docs/adr/0044), a TOML file says what `meshd run` is told and how the node
+//! is tuned, `meshd check-config` says whether run would take it, and
+//! `meshd status` prints what a running meshd sees.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, Command};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+const MESH: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
+
+const FAST: &str = "
+[discovery]
+enabled = false
+
+[protocol]
+hello_interval_ms = 100
+dead_interval_ms = 2000
+lsa_holddown_ms = 100
+
+[link]
+redial_after_ms = 100
+redial_max_ms = 200
+";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> TestResult<Self> {
+        let dir = std::env::temp_dir().join(format!("meshd-op-{}-{name}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+
+    fn write(&self, name: &str, text: &str) -> TestResult<String> {
+        std::fs::write(self.0.join(name), text)?;
+        Ok(self.path(name))
+    }
+
+    /// A configuration file `name`.toml for a node whose seed is `name`.seed and
+    /// whose socket is `name`.sock, listening on a port the OS chooses, in the mesh
+    /// whose issuer [`Scratch::admit`] made and whose records are its ledger.
+    fn config(&self, name: &str, node: &str, rest: &str) -> TestResult<String> {
+        let text = format!(
+            "[node]\nseed_file = \"{}\"\nlisten = \"127.0.0.1:0\"\nsocket = \"{}\"\nmesh = \"{MESH}\"\nissuer = \"{}\"\nmembers_files = [\"{}\"]\n{node}\n{rest}",
+            self.path(&format!("{name}.seed")),
+            self.path(&format!("{name}.sock")),
+            std::fs::read_to_string(self.0.join("issuer.pub"))?.trim(),
+            self.path("ledger"),
+        );
+        self.write(&format!("{name}.toml"), &text)
+    }
+
+    /// What an issuer and a node do before the node runs: `keygen` makes the seed
+    /// `name`.seed, and `issue` signs the record that gives its key the number
+    /// `node` and adds it to the ledger. The issuer's seed is made at the first
+    /// call. Returns the node's public key.
+    async fn admit(&self, name: &str, node: u16) -> TestResult<String> {
+        if !self.0.join("issuer.pub").exists() {
+            let issuer = keygen(&self.path("issuer.seed")).await?;
+            self.write("issuer.pub", &issuer)?;
+        }
+        let key = keygen(&self.path(&format!("{name}.seed"))).await?;
+        let issued = meshd(&[
+            "issue",
+            "--issuer-seed-file",
+            &self.path("issuer.seed"),
+            "--mesh",
+            MESH,
+            "--node",
+            &node.to_string(),
+            "--key",
+            &key,
+            "--ledger",
+            &self.path("ledger"),
+        ])
+        .await?;
+        assert!(issued.status.success(), "{issued:?}");
+        Ok(key)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+async fn meshd(args: &[&str]) -> TestResult<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(args)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .output()
+        .await?)
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `meshd keygen --out <path>`: the public key it printed.
+async fn keygen(path: &str) -> TestResult<String> {
+    let made = meshd(&["keygen", "--out", path]).await?;
+    assert!(made.status.success(), "{made:?}");
+    Ok(text(&made.stdout).trim().to_owned())
+}
+
+fn mode(path: &str) -> TestResult<u32> {
+    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+}
+
+/// A `meshd run`, its stderr piped; killed when dropped.
+struct Daemon {
+    child: Child,
+    stderr: Lines<BufReader<ChildStderr>>,
+}
+
+impl Daemon {
+    fn run(args: &[&str], rust_log: Option<&str>) -> TestResult<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
+        command
+            .arg("run")
+            .args(args)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(filter) = rust_log {
+            command.env("RUST_LOG", filter);
+        }
+        let mut child = command.spawn()?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        Ok(Self {
+            child,
+            stderr: BufReader::new(stderr).lines(),
+        })
+    }
+
+    /// Reads stderr until a line holds every one of `needles`, and returns it with
+    /// the lines before it.
+    async fn line_with(&mut self, needles: &[&str]) -> TestResult<(String, String)> {
+        let mut seen = String::new();
+        let found = tokio::time::timeout(DEADLINE, async {
+            while let Some(line) = self.stderr.next_line().await? {
+                if needles.iter().all(|n| line.contains(n)) {
+                    return Ok(Some(line));
+                }
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Ok::<_, std::io::Error>(None)
+        })
+        .await;
+        match found {
+            Ok(Ok(Some(line))) => Ok((line, seen)),
+            Ok(Ok(None)) => Err(format!("stderr ended without {needles:?}:\n{seen}").into()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(format!("no line with {needles:?} in time:\n{seen}").into()),
+        }
+    }
+
+    /// The address the node listens on, from the line that says it serves.
+    async fn listen(&mut self) -> TestResult<String> {
+        let (serving, _) = self.line_with(&["meshd is serving"]).await?;
+        let address = serving
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("listen="))
+            .ok_or_else(|| format!("no listen address in {serving}"))?;
+        Ok(address.to_owned())
+    }
+}
+
+async fn wait_for(path: &str) -> TestResult {
+    let mut probe = tokio::time::interval(Duration::from_millis(20));
+    tokio::time::timeout(DEADLINE, async {
+        while !Path::new(path).exists() {
+            probe.tick().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn keygen_writes_a_seed_only_its_owner_reads_prints_its_public_key_and_overwrites_nothing()
+-> TestResult {
+    let dir = Scratch::new("keygen")?;
+    let seed = dir.path("seed");
+    let id = keygen(&seed).await?;
+    assert_eq!(id.len(), 64, "{id}");
+    assert_eq!(mode(&seed)?, 0o600);
+    let written = std::fs::read_to_string(&seed)?;
+    assert_eq!(written.trim().len(), 64, "{written}");
+
+    let read_back = meshd(&["public-key", "--seed-file", &seed]).await?;
+    assert_eq!(text(&read_back.stdout).trim(), id);
+
+    let again = meshd(&["keygen", "--out", &seed]).await?;
+    assert!(!again.status.success());
+    assert!(again.stdout.is_empty(), "{again:?}");
+    let reason = text(&again.stderr);
+    assert!(
+        reason.contains("cannot create") && reason.contains(&seed),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read_to_string(&seed)?, written);
+
+    let other = keygen(&dir.path("other")).await?;
+    assert_ne!(other, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResult {
+    let dir = Scratch::new("check-ok")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let checked = meshd(&["check-config", "--config", &config]).await?;
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(
+        text(&checked.stdout),
+        format!(
+            "ok: node 7 would listen on 127.0.0.1:0 and serve on {}\n",
+            dir.path("a.sock")
+        )
+    );
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    assert!(!Path::new(&dir.path("a.sock")).exists());
+
+    let with_flag = meshd(&[
+        "check-config",
+        "--config",
+        &config,
+        "--listen",
+        "127.0.0.1:7399",
+    ])
+    .await?;
+    assert!(
+        text(&with_flag.stdout).contains("would listen on 127.0.0.1:7399"),
+        "{with_flag:?}"
+    );
+
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/meshd.toml");
+    let shipped = meshd(&[
+        "check-config",
+        "--config",
+        example,
+        "--seed-file",
+        &dir.path("a.seed"),
+        "--issuer",
+        std::fs::read_to_string(dir.path("issuer.pub"))?.trim(),
+        "--members-file",
+        &dir.path("ledger"),
+    ])
+    .await?;
+    assert!(shipped.status.success(), "{shipped:?}");
+    assert!(
+        text(&shipped.stdout)
+            .contains("node 7 would listen on [::]:7300 and serve on /run/meshd/meshd.sock"),
+        "{shipped:?}"
+    );
+
+    keygen(&dir.path("stranger.seed")).await?;
+    let stranger = dir.config("stranger", "", FAST)?;
+    let checked = meshd(&["check-config", "--config", &stranger]).await?;
+    assert!(!checked.status.success(), "{checked:?}");
+    let reason = text(&checked.stderr);
+    assert!(
+        reason.contains("no member record of the mesh") && reason.contains("meshd issue --key"),
+        "{reason}"
+    );
+    let run = meshd(&["run", "--config", &stranger]).await?;
+    assert!(!run.status.success(), "{run:?}");
+    assert!(
+        text(&run.stderr).contains("cannot start the node"),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> TestResult {
+    let dir = Scratch::new("check-bad")?;
+    dir.admit("a", 1).await?;
+    for (name, node, rest, reasons) in [
+        (
+            "misspelt",
+            "",
+            "[discovery]\nmax_neighbours = 4\n",
+            &["unknown field `max_neighbours`", "line 10"][..],
+        ),
+        (
+            "section",
+            "",
+            "[tuning]\nhello_interval_ms = 4\n",
+            &["unknown field `tuning`"][..],
+        ),
+        (
+            "timing",
+            "",
+            "[protocol]\nhello_interval_ms = 5000\n",
+            &["invalid config: dead_interval_ms must exceed hello_interval_ms"][..],
+        ),
+        (
+            "neighbours",
+            "",
+            "[discovery]\nenabled = false\nmax_neighbors = 0\n",
+            &["invalid discovery config: max_neighbors must be positive"][..],
+        ),
+        ("trust", "trust = []", "", &["unknown field `trust`"][..]),
+        (
+            "member",
+            "members = [\"abcd\"]",
+            "",
+            &["is not a member record"][..],
+        ),
+        (
+            "format",
+            "",
+            "[log]\nformat = \"yaml\"\n",
+            &["unknown variant `yaml`"][..],
+        ),
+    ] {
+        std::fs::copy(dir.path("a.seed"), dir.path(&format!("{name}.seed")))?;
+        let config = dir.config(name, node, rest)?;
+        let checked = meshd(&["check-config", "--config", &config]).await?;
+        let run = meshd(&["run", "--config", &config]).await?;
+        for refused in [&checked, &run] {
+            assert!(!refused.status.success(), "{name}: {refused:?}");
+            assert!(refused.stdout.is_empty(), "{name}: {refused:?}");
+            let reason = text(&refused.stderr);
+            assert!(reason.contains(&config), "{name}: {reason}");
+            for needle in reasons {
+                assert!(reason.contains(needle), "{name}: {reason}");
+            }
+        }
+        assert_eq!(text(&checked.stderr), text(&run.stderr), "{name}");
+        assert!(!Path::new(&dir.path(&format!("{name}.sock"))).exists());
+    }
+
+    let no_seed = dir.config("absent", "", "")?;
+    let checked = meshd(&["check-config", "--config", &no_seed]).await?;
+    assert!(!checked.status.success());
+    assert!(text(&checked.stderr).contains("cannot read"), "{checked:?}");
+
+    let no_listen = dir.write("partial.toml", "[node]\nseed_file = \"s\"\n")?;
+    let checked = meshd(&["check-config", "--config", &no_listen]).await?;
+    assert!(!checked.status.success());
+    assert!(
+        text(&checked.stderr).contains("no listen address: give --listen, or listen under [node]"),
+        "{checked:?}"
+    );
+
+    let missing = meshd(&["run", "--config", &dir.path("nowhere.toml")]).await?;
+    assert!(!missing.status.success());
+    assert!(text(&missing.stderr).contains("cannot read"), "{missing:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts() -> TestResult {
+    let dir = Scratch::new("exposed")?;
+    let seed = dir.path("a.seed");
+    dir.admit("a", 7).await?;
+    let id = "node_id=7";
+    let config = dir.config("a", "", FAST)?;
+
+    let mut kept = Daemon::run(&["--config", &config], None)?;
+    let (_, before) = kept.line_with(&["INFO", "meshd is serving", id]).await?;
+    assert!(!before.contains("WARN"), "{before}");
+    drop(kept);
+    wait_gone(&dir.path("a.sock")).await?;
+
+    std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o644))?;
+    let checked = meshd(&["check-config", "--config", &config]).await?;
+    assert!(checked.status.success(), "{checked:?}");
+    let warning = text(&checked.stderr);
+    assert!(
+        warning.starts_with("warning: ") && warning.contains(&seed) && warning.contains("0644"),
+        "{warning}"
+    );
+
+    std::fs::remove_file(dir.path("a.sock")).or_else(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    })?;
+    let mut exposed = Daemon::run(&["--config", &config], None)?;
+    let (warned, _) = exposed.line_with(&["WARN", &seed, "0644"]).await?;
+    assert!(warned.contains("can read the node's key"), "{warned}");
+    exposed.line_with(&["INFO", "meshd is serving", id]).await?;
+    Ok(())
+}
+
+/// A daemon killed outright leaves its socket; the tests that start a second one on
+/// the same path remove it once the first is gone.
+async fn wait_gone(socket: &str) -> TestResult {
+    let mut probe = tokio::time::interval(Duration::from_millis(20));
+    tokio::time::timeout(DEADLINE, async {
+        while std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            probe.tick().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_files_log_filter_holds_until_rust_log_or_the_flag_says_otherwise() -> TestResult {
+    let dir = Scratch::new("log")?;
+    dir.admit("a", 1).await?;
+    let quiet = format!("{FAST}\n[log]\nfilter = \"error\"\nformat = \"json\"\n");
+    let config = dir.config("a", "", &quiet)?;
+    let socket = dir.path("a.sock");
+
+    let from_file = Daemon::run(&["--config", &config], None)?;
+    wait_for(&socket).await?;
+    let mut from_file = from_file;
+    drop(from_file.child.start_kill());
+    let mut said = String::new();
+    while let Some(line) = from_file.stderr.next_line().await? {
+        said.push_str(&line);
+    }
+    assert_eq!(said, "", "the file says error only");
+    std::fs::remove_file(&socket)?;
+
+    let mut from_env = Daemon::run(&["--config", &config], Some("info"))?;
+    let (serving, _) = from_env.line_with(&["meshd is serving"]).await?;
+    assert!(
+        serving.starts_with('{') && serving.contains("\"level\":\"INFO\""),
+        "RUST_LOG wins over the file's filter, and the file's format holds: {serving}"
+    );
+    drop(from_env);
+    wait_gone(&socket).await?;
+    std::fs::remove_file(&socket)?;
+
+    let mut from_flag = Daemon::run(
+        &[
+            "--config",
+            &config,
+            "--log-filter",
+            "info",
+            "--log-format",
+            "text",
+        ],
+        Some("error"),
+    )?;
+    let (serving, _) = from_flag.line_with(&["meshd is serving"]).await?;
+    assert!(
+        serving.contains("INFO") && !serving.starts_with('{'),
+        "the flags win over RUST_LOG and the file: {serving}"
+    );
+    Ok(())
+}
+
+/// The whole path of an operator: an issuer's seed and two nodes' from `keygen`,
+/// a record for each from `issue`, the ledger named in both files, B's file dialing
+/// A, timing from the files. `meshd status` on B
+/// prints A as adjacent and reachable once the two are linked.
+#[tokio::test]
+async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() -> TestResult {
+    let dir = Scratch::new("pair")?;
+    dir.admit("a", 1).await?;
+    dir.admit("b", 2).await?;
+
+    let a_config = dir.config("a", "", FAST)?;
+    let mut a = Daemon::run(&["--config", &a_config], None)?;
+    let a_listens = a.listen().await?;
+
+    let b_node = format!("dial = [\"{a_listens}\"]");
+    let b_config = dir.config("b", &b_node, FAST)?;
+    let checked = meshd(&["check-config", "--config", &b_config]).await?;
+    assert!(checked.status.success(), "{checked:?}");
+    let mut b = Daemon::run(&["--config", &b_config], None)?;
+    b.listen().await?;
+
+    let linked = "      1  adjacent  reachable\n";
+    let mut probe = tokio::time::interval(Duration::from_millis(50));
+    let printed = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let status = meshd(&["status", "--config", &b_config]).await?;
+            assert!(status.status.success(), "{status:?}");
+            let printed = text(&status.stdout);
+            if printed.contains(linked) {
+                return Ok::<_, Box<dyn std::error::Error>>(printed);
+            }
+            probe.tick().await;
+        }
+    })
+    .await
+    .map_err(|_| "B never printed A as adjacent and reachable")??;
+    assert!(printed.starts_with("node 2\n"), "{printed}");
+    assert!(
+        printed.contains("nodes: 1 adjacent, 1 reachable, 2 known, 0 discovered\n"),
+        "{printed}"
+    );
+
+    let by_socket = meshd(&["status", "--socket", &dir.path("a.sock")]).await?;
+    assert!(by_socket.status.success(), "{by_socket:?}");
+    let a_prints = text(&by_socket.stdout);
+    assert!(a_prints.starts_with("node 1\n"), "{a_prints}");
+    assert!(
+        a_prints.contains("      2  adjacent  reachable\n"),
+        "{a_prints}"
+    );
+
+    let nobody = meshd(&["status", "--socket", &dir.path("nobody.sock")]).await?;
+    assert!(!nobody.status.success());
+    assert!(nobody.stdout.is_empty());
+    assert!(
+        text(&nobody.stderr).contains("no meshd answers on"),
+        "{nobody:?}"
+    );
+    Ok(())
+}
