@@ -198,6 +198,13 @@ only orders them. An item moves into an ADR when work on it starts.
   said so in their Hellos. A `NodeId` stays the key, in the API and in what is
   signed; names are configuration (`Config::names`, meshd's `--name`). Without
   names, or where two lists differ, frames are as before.
+- ADR 0044 (proposed, implemented; supersedes ADR 0043): a `NodeId` is a number, a
+  `u16`, that the mesh's issuer gives a node in a signed member record; the key only
+  proves the node owns it. Every frame writes a node in two bytes again in one form,
+  signatures cover the mesh's id, `Membership` replaces the trust list and the names,
+  and meshd gains `public-key` and `issue`, whose ledger keeps a number from being
+  given twice. Frame version 6, coordination format 4; the gRPC contract's node ids
+  are `uint32`. drone-mesh issues records and passes them to `Config` next.
 
 ## Future (not scheduled, each needs its own ADR)
 
@@ -212,9 +219,10 @@ only orders them. An item moves into an ADR when work on it starts.
 - **Choosing neighbours.** ADR 0007 links first come first served up to a limit, so
   the links can partition although radio connects everyone. Prefer neighbours that
   keep the graph connected or have better links, and hold back unstable ones.
-- **Gossip-based membership.** Replace the static trust list with membership that
-  changes at run time, spread by gossip. This also makes key distribution dynamic
-  (admission, revocation), so it subsumes key revocation from the ADR 0003 exclusions.
+- **Gossip-based membership.** Spread the member records of ADR 0044 at run time,
+  fetch the record of a number a node does not hold, and revoke or expire records,
+  so that admission and key rotation need no new configuration of every node. This
+  subsumes key revocation from the ADR 0003 exclusions.
 - **Publish/subscribe dissemination.** Applications publish to and subscribe to
   topics instead of addressing a node. A publish is sent into the mesh as is; a
   subscribe fetches current data from neighbours. ADR 0005 is the first step

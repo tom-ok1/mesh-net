@@ -32,14 +32,14 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| model | The plain values of the messaging contract: `NodeId`, `NodeName`, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken` (ADR 0012, ADR 0013, ADR 0021). The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError` (ADR 0017, ADR 0022). Pure, no encoding, no async runtime | — |
+| model | The plain values of the messaging contract: `NodeId`, a node's assigned number (ADR 0044), `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken` (ADR 0012, ADR 0013, ADR 0021). The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError` (ADR 0017, ADR 0022). Pure, no encoding, no async runtime | — |
 
 ## Messaging crates (`messaging/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| messaging-wire | Frame encoding/decoding, and `Names`, the short names a frame can carry in place of node ids (ADR 0043). Pure. | model |
-| messaging-identity | Node keys, signed peer assertions. Pure. | messaging-wire |
+| messaging-wire | Frame encoding/decoding, `MeshId` and the encoding of a `MemberRecord` (ADR 0044). Pure. | model |
+| messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs (ADR 0044). Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link (ADR 0009) | messaging-link, messaging-identity |
@@ -77,12 +77,19 @@ messaging-link-memory ⇠ coordination-node   (dev dependency only)
 
 An application of the coordination layer depends on coordination-node only and starts
 with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
-told to join a mesh (key, listen address, trusted nodes and their short names, static dials, discovery) and
-nothing that tunes one. Whatever else, such as its own link or protocol timing, it
-builds with messaging-node and passes to `start_on`. coordination-node re-exports from
-messaging-node and model only the types its own signatures name, and `node_id`, which
-turns a seed into the `NodeId` that `Config::trust` takes. An application in another
+told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
+the member records, static dials, discovery) and nothing that tunes one. Whatever
+else, such as its own link or protocol timing, it builds with messaging-node and
+passes to `start_on`. coordination-node re-exports from messaging-node and model only
+the types its own signatures name, `Issuer`, which signs a record, and `public_key`,
+which turns a seed into the public key a record holds. An application in another
 language runs meshd instead (API crates, below).
+
+A node's `NodeId` is the number the issuer of its mesh gave it in a member record, a
+`u16`, in every layer and on the wire; its Ed25519 key proves only that it owns that
+number (docs/adr/0044). A node holds the records of its mesh in a `Membership`: it
+takes a link, an LSA, a Publish or an announcement only from a key or a node a
+record holds, and every signature it makes or checks covers the mesh's id.
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
 does in its own; no other coordination file does (R-001, R-002), but the netns harness's
@@ -101,8 +108,10 @@ messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
 ```
 
 One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
-told on its command line what `Config` holds and the socket path; `meshd node-id`
-prints the id of a seed. Who may open the socket may use the node; there is no TCP
+told on its command line what `Config` holds and the socket path; `meshd public-key`
+prints the public key of a seed, and `meshd issue` signs a member record and keeps
+it in a ledger, which refuses a number for a second key and a key for a second
+number. Who may open the socket may use the node; there is no TCP
 listener. meshd holds no type: a request names a type by its protobuf full name,
 meshd hashes it into the kind, and a reading call fills in the name of each record
 whose kind is one the client declared. It maps each call to the raw interface of

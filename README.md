@@ -35,16 +35,27 @@ names of your own messages (`acme.Drone`), and bodies are those messages, encode
 the client.
 
     cargo build -p meshd --release
-    head -c 32 /dev/urandom | xxd -p -c 64 > a.seed     # the node's key seed, 64 hex digits
-    target/release/meshd node-id --seed-file a.seed     # its id, for the other nodes' --trust
+    # Once for the mesh: the issuer's key seed, kept away from the nodes, and the mesh id.
+    head -c 32 /dev/urandom | xxd -p -c 64 > issuer.seed
+    head -c 16 /dev/urandom | xxd -p -c 32 > mesh.id
+    target/release/meshd public-key --seed-file issuer.seed > issuer.key
+    # For each node: its key seed, 64 hex digits, and its record, issued once.
+    head -c 32 /dev/urandom | xxd -p -c 64 > a.seed
+    target/release/meshd issue --issuer-seed-file issuer.seed --mesh $(cat mesh.id) \
+        --node 1 --key $(target/release/meshd public-key --seed-file a.seed) \
+        --ledger ledger >> members
+    # ... b as node 2, and so on; then give every node the same members file.
     target/release/meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
-        --trust <id of b> [--dial <address of b>] [--no-discover] \
-        [--name 1=<id of a> --name 2=<id of b>]
+        --mesh $(cat mesh.id) --issuer $(cat issuer.key) --members-file members \
+        [--dial <address of b>] [--no-discover]
 
-`--name` gives a node a short name. Two nodes that were given the same list of names
-send two bytes for a node in place of its 32 (docs/adr/0043), so give every node the
-whole list, its own name in it; without names, or where two lists differ, nodes still
-link and send every id in full.
+A node's id is the number its record gives it (docs/adr/0044). A node joins only
+with a record of the mesh's issuer, its own among the records it is given, and
+links only to nodes whose records it holds. `meshd issue` keeps every record it
+signs in its ledger and refuses to give a number to a second key, or a key a second
+number, unless `--rotate` and a higher `--revision` give a node a new key; keep the
+ledger with the issuer's seed, since nothing else prevents one number being given to
+two nodes.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
 interrupted or terminated. It logs on stderr: its node id, listen address and
