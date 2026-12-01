@@ -53,9 +53,11 @@ usage:
 
 `meshd public-key` prints the hex public key of the seed in the file, a node's or
 an issuer's. `meshd issue` prints the record on stdout and appends it to the
-ledger. It refuses a node the ledger shows with another key unless --rotate is
-given, a --rotate whose revision is not above the ledger's for the node, and a key
-the ledger shows under another node.";
+ledger. For a node the ledger shows, it issues without --rotate only a record the
+ledger holds, and refuses a --rotate whose revision is not above the ledger's for
+the node; it refuses a second key for one revision of a node, a key the ledger
+shows under another node, and the revision 18446744073709551615, after which the
+node could never be rotated.";
 
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,10 +447,12 @@ pub fn public_key_text(seed: [u8; 32]) -> String {
 
 /// The record `issue` asks for, signed by the issuer whose seed is `issuer_seed`,
 /// once the records already issued, `ledger` (one a line, as [`parse_members`]
-/// reads them), allow it: a node the ledger shows with another key needs
-/// `rotate`, a `rotate` needs a revision above the ledger's for the node, and a key
-/// the ledger shows under another node is refused. Only the ledger's records of
-/// `issue.mesh` count.
+/// reads them), allow it: a key the ledger shows under another node is refused, and
+/// so is the highest revision, `u64::MAX`, which no rotation could follow. For a
+/// node the ledger shows, a key other than the one the ledger holds for the node at
+/// that revision is refused; without `rotate` only a record the ledger holds is
+/// issued again, and a `rotate` needs a revision above the ledger's for the node.
+/// Only the ledger's records of `issue.mesh` count.
 ///
 /// # Errors
 ///
@@ -474,21 +478,33 @@ pub fn issue_record(
             other.node
         )));
     }
-    if let Some(last) = issued
-        .iter()
-        .filter(|r| r.node == issue.node)
-        .max_by_key(|r| r.revision)
-    {
-        if !issue.rotate && last.public_key != issue.key {
+    if issue.revision == u64::MAX {
+        return Err(Failure::new(format!(
+            "--revision {} is the highest there is: a node given it could never be rotated",
+            u64::MAX
+        )));
+    }
+    let of_node = || issued.iter().filter(|r| r.node == issue.node);
+    if let Some(last) = of_node().map(|r| r.revision).max() {
+        let rotate_above = format!("give --rotate and a --revision above {last}");
+        if of_node().any(|r| r.revision == issue.revision && r.public_key != issue.key) {
             return Err(Failure::new(format!(
-                "the ledger shows node {} with another key, at revision {}; give --rotate and a higher --revision to give it a new key",
-                issue.node, last.revision
+                "the ledger shows node {} at revision {} with another key; {rotate_above} to give it a new key",
+                issue.node, issue.revision
             )));
         }
-        if issue.rotate && issue.revision <= last.revision {
+        if !issue.rotate
+            && !of_node().any(|r| r.revision == issue.revision && r.public_key == issue.key)
+        {
             return Err(Failure::new(format!(
-                "--rotate needs a revision above {}, node {}'s last in the ledger",
-                last.revision, issue.node
+                "the ledger shows node {} up to revision {last}, and without --rotate only a record it holds is issued again; {rotate_above} to give it a new record",
+                issue.node
+            )));
+        }
+        if issue.rotate && issue.revision <= last {
+            return Err(Failure::new(format!(
+                "--rotate needs a revision above {last}, node {}'s last in the ledger",
+                issue.node
             )));
         }
     }
@@ -733,6 +749,50 @@ mod tests {
         assert_eq!(
             issue_record(&asking(1, 9, 5, true), ISSUER_SEED, &shown),
             Ok(issued(1, 9, 5))
+        );
+    }
+
+    #[test]
+    fn issue_refuses_a_second_key_for_a_revision_of_a_node_the_ledger_holds_even_after_a_rotation()
+    {
+        let shown = ledger(&[issued(1, 1, 1), issued(1, 2, 2)]);
+        for asked in [asking(1, 2, 1, false), asking(1, 3, 1, true)] {
+            let refused = issue_record(&asked, ISSUER_SEED, &shown).unwrap_err();
+            assert!(
+                refused.to_string().contains("revision 1 with another key"),
+                "{asked:?}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_rotate_a_node_the_ledger_shows_is_issued_only_a_record_the_ledger_holds() {
+        let shown = ledger(&[issued(1, 1, 1)]);
+        for asked in [asking(1, 1, 2, false), asking(1, 9, 2, false)] {
+            let refused = issue_record(&asked, ISSUER_SEED, &shown).unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("--rotate and a --revision above 1"),
+                "{asked:?}: {refused}"
+            );
+        }
+        assert_eq!(
+            issue_record(&asking(1, 1, 1, false), ISSUER_SEED, &shown),
+            Ok(issued(1, 1, 1))
+        );
+    }
+
+    #[test]
+    fn issue_refuses_the_highest_revision_as_it_leaves_no_revision_to_rotate_to() {
+        let refused = issue_record(&asking(1, 1, u64::MAX, false), ISSUER_SEED, "").unwrap_err();
+        assert!(
+            refused.to_string().contains("could never be rotated"),
+            "{refused}"
+        );
+        assert_eq!(
+            issue_record(&asking(1, 1, u64::MAX - 1, false), ISSUER_SEED, ""),
+            Ok(issued(1, 1, u64::MAX - 1))
         );
     }
 
