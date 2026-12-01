@@ -79,10 +79,7 @@ impl Harness {
         let link = LinkId::from_raw(link);
         let peer_id = self.id(peer)?;
         self.node.link_up(self.now, link, peer_id);
-        let hello = Frame::Hello(Hello {
-            sender: self.id(peer)?,
-            heard: Some(self.node.node_id()),
-        });
+        let hello = Frame::Hello(Hello { heard: true });
         self.node.receive(self.now, link, &hello.encode());
         Ok(())
     }
@@ -161,28 +158,39 @@ fn edge_listed_by_only_one_end_is_not_routed() {
 }
 
 #[test]
-fn hello_from_someone_other_than_the_authenticated_peer_is_ignored() {
+fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_other() {
     let mut h = Harness::new(3).unwrap();
-    let link = LinkId::from_raw(1);
-    let real = h.id(1).unwrap();
-    let impostor = h.id(2).unwrap();
-    h.node.link_up(h.now, link, real);
-    let forged = Frame::Hello(Hello {
-        sender: impostor,
-        heard: Some(h.node.node_id()),
-    });
-    h.node.receive(h.now, link, &forged.encode());
+    let first = h.id(1).unwrap();
+    let second = h.id(2).unwrap();
+    h.node.link_up(h.now, LinkId::from_raw(1), first);
+    h.node.link_up(h.now, LinkId::from_raw(2), second);
+
+    let not_heard = Frame::Hello(Hello { heard: false });
+    h.node
+        .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
     assert!(h.node.adjacent_peers().is_empty());
 
-    let genuine = Frame::Hello(Hello {
-        sender: real,
-        heard: Some(h.node.node_id()),
-    });
-    h.node.receive(h.now, link, &genuine.encode());
+    let heard = Frame::Hello(Hello { heard: true });
+    h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
         h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
-        vec![real]
+        vec![second]
     );
+}
+
+#[test]
+fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
+    let mut h = Harness::new(2).unwrap();
+    let link = LinkId::from_raw(1);
+    let peer = h.id(1).unwrap();
+    h.node.link_up(h.now, link, peer);
+    let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    assert_eq!(first, [5, 1, 0]);
+
+    let hello = Frame::Hello(Hello { heard: false });
+    h.node.receive(h.now, link, &hello.encode());
+    let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    assert_eq!(second, [5, 1, 1]);
 }
 
 #[test]

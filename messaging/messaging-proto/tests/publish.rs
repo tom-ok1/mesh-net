@@ -105,30 +105,25 @@ impl Harness {
     fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
         self.node
             .link_up(self.now, LinkId::from_raw(link), self.id(peer)?);
-        self.hello(link, peer)?;
+        self.hello(link);
         self.adjacencies.push((link, peer));
         Ok(())
     }
 
-    fn hello(&mut self, link: u64, peer: usize) -> TestResult {
-        let hello = Frame::Hello(Hello {
-            sender: self.id(peer)?,
-            heard: Some(self.node.node_id()),
-        });
+    fn hello(&mut self, link: u64) {
+        let hello = Frame::Hello(Hello { heard: true });
         self.node
             .receive(self.now, LinkId::from_raw(link), &hello.encode());
-        Ok(())
     }
 
     /// Lets the hold-down pass, with the peers' Hellos, so that the node advertises
     /// what changed.
-    fn settle(&mut self) -> TestResult {
+    fn settle(&mut self) {
         self.now = self.now.plus_millis(HOLDDOWN_MS);
-        for (link, peer) in self.adjacencies.clone() {
-            self.hello(link, peer)?;
+        for (link, _) in self.adjacencies.clone() {
+            self.hello(link);
         }
         self.node.handle_timeout(self.now);
-        Ok(())
     }
 
     /// Hands the node, on `link`, a signed LSA of `origin` listing `neighbors` and
@@ -171,7 +166,7 @@ impl Harness {
         for peer in 1..usize::from(n) {
             h.adjacent(u64::try_from(peer)?, peer)?;
         }
-        h.settle()?;
+        h.settle();
         for peer in 1..usize::from(n) {
             let subs = patterns
                 .iter()
@@ -303,7 +298,7 @@ fn publish_goes_once_to_each_subscribing_neighbour_and_is_not_delivered_here() -
     h.adjacent(9, 2)?;
     h.adjacent(3, 3)?;
     h.node.subscribe(h.now, pattern("seven")?)?;
-    h.settle()?;
+    h.settle();
     h.lsa(5, 1, &[0], &["seven"])?;
     h.lsa(9, 2, &[0], &["s**"])?;
     h.lsa(3, 3, &[0], &["other"])?;
@@ -413,7 +408,7 @@ fn a_child_on_parallel_links_gets_one_copy_on_the_lowest() -> TestResult {
     h.adjacent(1, 1)?;
     h.adjacent(7, 2)?;
     h.adjacent(4, 2)?;
-    h.settle()?;
+    h.settle();
     h.lsa(1, 1, &[0], &[])?;
     h.lsa(4, 2, &[0], &["**"])?;
     h.drain();
@@ -562,7 +557,7 @@ fn seq_below_the_window_is_dropped_until_the_origin_is_forgotten() -> TestResult
 #[test]
 fn subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down() -> TestResult {
     let mut h = Harness::star(2, &[])?;
-    h.settle()?;
+    h.settle();
     h.drain();
 
     h.node.subscribe(h.now, pattern("drone-a")?)?;
@@ -583,7 +578,7 @@ fn subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down() ->
         sent_lsas(&h.drain()).is_empty(),
         "the hold-down did not coalesce"
     );
-    h.settle()?;
+    h.settle();
     let coalesced = sent_lsas(&h.drain());
     assert_eq!(coalesced.len(), 1);
     assert_eq!(
@@ -598,7 +593,7 @@ fn subscribing_advertises_the_canonical_held_set_coalesced_by_the_hold_down() ->
         vec![pattern("car")?, pattern("drone**")?, pattern("drone-a")?]
     );
 
-    h.settle()?;
+    h.settle();
     h.drain();
     h.node.subscribe(h.now, pattern("drone-b")?)?;
     h.node.subscribe(h.now, pattern("car")?)?;
@@ -633,7 +628,7 @@ fn the_limit_counts_held_patterns_and_subscribing_twice_holds_one() -> TestResul
         h.node.subscribe(h.now, pattern("one-more")?),
         Err(TooManySubscriptions)
     );
-    h.settle()?;
+    h.settle();
     let advertised = sent_lsas(&h.drain());
     assert_eq!(
         advertised
@@ -642,7 +637,7 @@ fn the_limit_counts_held_patterns_and_subscribing_twice_holds_one() -> TestResul
         Some(vec![pattern("**")?])
     );
     h.node.unsubscribe(h.now, &pattern("**")?);
-    h.settle()?;
+    h.settle();
     let uncovered = sent_lsas(&h.drain());
     assert_eq!(
         uncovered.last().map(|b| b.subscriptions.len()),

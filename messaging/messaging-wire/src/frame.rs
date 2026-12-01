@@ -6,8 +6,9 @@ use crate::types::{
 };
 use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030).
-pub const VERSION: u8 = 4;
+/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030,
+/// docs/adr/0042).
+pub const VERSION: u8 = 5;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
@@ -35,9 +36,9 @@ const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v1";
 /// One message on a link.
 ///
 /// ```
-/// use messaging_wire::{Frame, Hello, NodeId};
+/// use messaging_wire::{Frame, Hello};
 ///
-/// let hello = Frame::Hello(Hello { sender: NodeId::from_bytes([1; 32]), heard: None });
+/// let hello = Frame::Hello(Hello { heard: false });
 /// assert_eq!(Frame::decode(&hello.encode())?, hello);
 /// # Ok::<(), messaging_wire::DecodeError>(())
 /// ```
@@ -86,12 +87,14 @@ pub struct LsaRequest {
 }
 
 /// Sent periodically on every link to establish and keep a two-way adjacency.
+///
+/// It names no node: a link has one authenticated peer at each end, so the sender
+/// is the peer of the link it came on and the node it heard is the one that reads
+/// it (docs/adr/0042).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
-    /// The node sending this Hello.
-    pub sender: NodeId,
-    /// The last node heard on this link, if any.
-    pub heard: Option<NodeId>,
+    /// Whether the sender has heard a Hello of its peer on this link.
+    pub heard: bool,
 }
 
 /// The signed part of an LSA.
@@ -505,15 +508,8 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + 2 * NodeId::LEN);
-                out.extend_from_slice(hello.sender.as_bytes());
-                match hello.heard {
-                    None => out.push(0),
-                    Some(peer) => {
-                        out.push(1);
-                        out.extend_from_slice(peer.as_bytes());
-                    }
-                }
+                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
+                out.push(u8::from(hello.heard));
                 out
             }
             Frame::Lsa(lsa) => {
@@ -578,13 +574,12 @@ impl Frame {
         }
         let frame = match r.u8()? {
             KIND_HELLO => {
-                let sender = NodeId::from_bytes(r.array()?);
                 let heard = match r.u8()? {
-                    0 => None,
-                    1 => Some(NodeId::from_bytes(r.array()?)),
+                    0 => false,
+                    1 => true,
                     flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
                 };
-                Frame::Hello(Hello { sender, heard })
+                Frame::Hello(Hello { heard })
             }
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;

@@ -120,10 +120,7 @@ impl Harness {
     pub(crate) fn adjacent(&mut self, link: u64, peer: usize) -> Vec<Output> {
         let link = LinkId::from_raw(link);
         self.node.link_up(self.now, link, self.id(peer));
-        let hello = Frame::Hello(Hello {
-            sender: self.id(peer),
-            heard: Some(self.me()),
-        });
+        let hello = Frame::Hello(Hello { heard: true });
         self.node.receive(self.now, link, &hello.encode());
         self.drain()
     }

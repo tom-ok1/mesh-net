@@ -189,6 +189,10 @@ only orders them. An item moves into an ADR when work on it starts.
   a link at that rate, so the netns run, 7.5 s after ADRs 0038 and 0039, could not
   meet the 5 s the in-process run had given. A link other than QUIC on slow radios
   is left open.
+- ADR 0042 (proposed, implemented): a Hello names no node. It is its header and
+  one byte, whether the sender has heard its peer on the link: the link layer has
+  already proven who the peer is. 29 bytes on a link where it was 93, each second
+  on every link; the frame version is 5.
 
 ## Future (not scheduled, each needs its own ADR)
 

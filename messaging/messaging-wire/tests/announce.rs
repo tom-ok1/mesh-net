@@ -73,7 +73,7 @@ proptest! {
 fn announce_matches_the_adr_layout() {
     let a = announce(vec![vec![0x11, 0x22], vec![]]).unwrap();
     let golden = [
-        &[4u8, 4][..],
+        &[5u8, 4][..],
         &[0xaa; 32],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[2],
@@ -124,10 +124,7 @@ fn an_announce_is_not_a_link_frame_and_a_frame_is_not_an_announce() {
         Frame::decode(&a.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
-    let hello = Frame::Hello(messaging_wire::Hello {
-        sender: NodeId::from_bytes([1; 32]),
-        heard: None,
-    });
+    let hello = Frame::Hello(messaging_wire::Hello { heard: false });
     assert_eq!(
         Announce::decode(&hello.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(1)

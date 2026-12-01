@@ -270,9 +270,8 @@ impl Node {
     ///
     /// Every frame of the link's peer that decodes shows the peer is there and keeps
     /// the link from the dead interval, since on a slow link a Hello can wait behind
-    /// other frames for longer than that; a Hello that names another sender does not.
-    /// Only a Hello says whom the peer hears, so only a Hello makes the adjacency
-    /// two-way.
+    /// other frames for longer than that. Only a Hello says whether the peer hears
+    /// this node, so only a Hello makes the adjacency two-way.
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.links.contains_key(&link) {
             return;
@@ -280,9 +279,7 @@ impl Node {
         self.at(now);
         self.burst = 0;
         let frame = Frame::decode(bytes);
-        if frame
-            .as_ref()
-            .is_ok_and(|decoded| !matches!(decoded, Frame::Hello(_)))
+        if frame.is_ok()
             && let Some(state) = self.links.get_mut(&link)
         {
             state.last_heard = now;
@@ -474,15 +471,11 @@ impl Node {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
-        let me = self.node_id();
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let state = self.links.get_mut(&link)?;
         let mut report = self.tally.report(&mut self.outputs);
         let frame = match state.schedule.take(now, hop_decrement_ms, &mut report)? {
-            Taken::Hello => Frame::Hello(Hello {
-                sender: me,
-                heard: state.heard.then_some(state.peer),
-            }),
+            Taken::Hello => Frame::Hello(Hello { heard: state.heard }),
             Taken::Frame(frame) => frame,
         };
         Some(frame.encode())
@@ -579,19 +572,14 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
-        let me = self.node_id();
         let before = self.two_way_links();
         let Some(link) = self.links.get_mut(&link_id) else {
             return;
         };
-        if hello.sender != link.peer {
-            return;
-        }
         let first_contact = !link.heard;
         link.heard = true;
-        link.last_heard = now;
         let was_two_way = link.two_way;
-        link.two_way = hello.heard == Some(me);
+        link.two_way = hello.heard;
         let became_two_way = !was_two_way && link.two_way;
 
         if first_contact {
