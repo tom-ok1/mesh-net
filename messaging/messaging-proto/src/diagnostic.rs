@@ -120,7 +120,7 @@ pub enum LsaRequestDrop {
 /// ```
 /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 /// use messaging_proto::{Config, Diagnostic, LinkId, Node, Output, Run, Time};
-/// use messaging_wire::{MeshId, NodeId};
+/// use messaging_wire::{Cost, MeshId, NodeId};
 ///
 /// let issuer = Issuer::from_seed([9; 32]);
 /// let mesh = MeshId::from_bytes([1; 16]);
@@ -130,7 +130,7 @@ pub enum LsaRequestDrop {
 /// let peer = NodeId::from_raw(2);
 /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
 /// let link = LinkId::from_raw(7);
-/// node.link_up(Time::ZERO, link, peer, Config::default().link_profile(1)?);
+/// node.link_up(Time::ZERO, link, peer, Config::default().link_profile(Cost::MIN)?);
 /// while node.poll_output().is_some() {}
 ///
 /// node.receive(Time::ZERO, link, &[0xff]);

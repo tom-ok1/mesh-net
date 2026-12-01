@@ -3,7 +3,7 @@ use messaging_identity::{
     Issuer, Membership, MembershipError, NodeKey, VerifyErrorKind, public_key,
 };
 use messaging_wire::{
-    AddrList, Announce, AnnounceBody, Frame, Lsa, MemberRecord, MeshId, NeighborList, NodeId,
+    AddrList, Announce, AnnounceBody, Cost, Frame, Lsa, MemberRecord, MeshId, NeighborList, NodeId,
     Pattern, Payload, Publish, PublishBody, Signature, Subscriptions, Topic,
 };
 use proptest::prelude::*;
@@ -68,7 +68,7 @@ fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, Memb
         .sign_lsa(
             seq,
             7,
-            NeighborList::new(neighbors.iter().copied())?,
+            NeighborList::new(neighbors.iter().map(|n| (*n, Cost::MIN)))?,
             Subscriptions::default(),
             30_000,
         )
@@ -439,7 +439,19 @@ fn changed_run_is_rejected() {
 fn changed_neighbors_are_rejected() {
     let extra = id(3);
     let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
-    lsa.body.neighbors = NeighborList::new([extra]).unwrap();
+    lsa.body.neighbors = NeighborList::new([(extra, Cost::MIN)]).unwrap();
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}
+
+#[test]
+fn a_changed_cost_of_a_neighbour_is_rejected() {
+    let neighbor = id(3);
+    let (_, trusted, mut lsa) = signed(1, 1, &[neighbor]).unwrap();
+    assert_eq!(lsa.body.neighbors.cost(&neighbor), Some(Cost::MIN));
+    lsa.body.neighbors = NeighborList::new([(neighbor, Cost::MAX)]).unwrap();
     assert_eq!(
         trusted.verify(lsa).unwrap_err().kind(),
         VerifyErrorKind::BadSignature

@@ -90,7 +90,7 @@ impl Node {
         let peer = if dst == me {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.via(dst).ok_or(MessageError::NoRoute(dst))?)
         };
         let data = Data {
             src: me,

@@ -34,7 +34,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// The profile of the one bearer of a test's node: what `config` says of every link.
 fn profile(config: &Config) -> LinkProfile {
     LinkProfile {
-        cost: 1,
+        cost: std::num::NonZeroU16::MIN,
         hello_interval_ms: config.hello_interval_ms,
         dead_interval_ms: config.dead_interval_ms,
     }

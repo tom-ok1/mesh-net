@@ -6,9 +6,15 @@ use crate::frame::{MAX_DATA_HEADER_LEN, MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
 /// The largest number of neighbors one LSA may list.
 pub const MAX_NEIGHBORS: usize = 1024;
 
+/// The number of costs an LSA gives each neighbour (docs/adr/0048). An LSA writes it
+/// before its neighbours, so a second cost, one per kind of traffic, can be added
+/// by a later frame version without changing the layout of the first; this version
+/// decodes no other number.
+pub const COSTS_PER_NEIGHBOR: u8 = 1;
+
 pub use model::{
-    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern,
-    PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
+    ChannelId, Cost, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, PathCost,
+    Pattern, PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
 };
 
 const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
@@ -51,74 +57,119 @@ impl fmt::Debug for Signature {
     }
 }
 
-/// The neighbors listed in an LSA: strictly ascending, at most [`MAX_NEIGHBORS`].
-///
-/// Built from any order; duplicates are removed. This is the only form that encodes,
-/// so two nodes describing the same adjacencies always sign the same bytes.
+/// One neighbour an LSA lists: the node and the cost of the adjacency to it, as the
+/// origin of the LSA declares it (docs/adr/0048).
 ///
 /// ```
-/// use messaging_wire::{NeighborList, NodeId};
+/// use messaging_wire::{Cost, Neighbor, NodeId};
 ///
-/// let a = NodeId::from_raw(1);
-/// let b = NodeId::from_raw(2);
-/// let list = NeighborList::new([b, a, b])?;
-/// assert_eq!(list.as_slice(), &[a, b]);
+/// let radio = Neighbor::from((NodeId::from_raw(2), Cost::of_rate(9_600)));
+/// assert_eq!((radio.id, radio.cost.get()), (NodeId::from_raw(2), 16_384));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Neighbor {
+    /// The node at the other end of the adjacency.
+    pub id: NodeId,
+    /// What the adjacency costs: the least cost of its two-way links.
+    pub cost: Cost,
+}
+
+impl From<(NodeId, Cost)> for Neighbor {
+    fn from((id, cost): (NodeId, Cost)) -> Self {
+        Self { id, cost }
+    }
+}
+
+/// The neighbors listed in an LSA, each with the cost of the adjacency to it:
+/// strictly ascending by [`NodeId`], at most [`MAX_NEIGHBORS`].
+///
+/// Built from any order; of two entries for one node the one of lesser cost is
+/// kept, as an adjacency costs what its cheapest link costs. This is the only form
+/// that encodes, so two nodes describing the same adjacencies always sign the same
+/// bytes.
+///
+/// ```
+/// use messaging_wire::{Cost, NeighborList, NodeId};
+///
+/// let (a, b) = (NodeId::from_raw(1), NodeId::from_raw(2));
+/// let (cheap, dear) = (Cost::MIN, Cost::of_rate(9_600));
+/// let list = NeighborList::new([(b, dear), (a, cheap), (b, cheap)])?;
+/// assert_eq!(list.ids().collect::<Vec<_>>(), [a, b]);
+/// assert_eq!(list.cost(&b), Some(cheap));
 /// assert!(list.contains(&b));
+/// assert_eq!(list.cost(&NodeId::from_raw(3)), None);
 /// # Ok::<(), messaging_wire::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct NeighborList {
-    ids: Vec<NodeId>,
+    entries: Vec<Neighbor>,
     count: u16,
 }
 
 impl NeighborList {
-    /// Sorts and deduplicates `neighbors`.
+    /// Sorts `neighbors` by node and keeps the least cost of each node.
     ///
     /// # Errors
     ///
-    /// Returns [`CapacityError`] if more than [`MAX_NEIGHBORS`] distinct ids remain.
-    pub fn new(neighbors: impl IntoIterator<Item = NodeId>) -> Result<Self, CapacityError> {
-        let mut ids: Vec<NodeId> = neighbors.into_iter().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let count = u16::try_from(ids.len())
+    /// Returns [`CapacityError`] if more than [`MAX_NEIGHBORS`] distinct nodes remain.
+    pub fn new<N: Into<Neighbor>>(
+        neighbors: impl IntoIterator<Item = N>,
+    ) -> Result<Self, CapacityError> {
+        let mut entries: Vec<Neighbor> = neighbors.into_iter().map(Into::into).collect();
+        entries.sort_unstable_by_key(|n| (n.id, n.cost));
+        entries.dedup_by_key(|n| n.id);
+        let count = u16::try_from(entries.len())
             .ok()
             .filter(|count| usize::from(*count) <= MAX_NEIGHBORS)
-            .ok_or_else(|| CapacityError::new("neighbor list", ids.len(), MAX_NEIGHBORS))?;
-        Ok(Self { ids, count })
+            .ok_or_else(|| CapacityError::new("neighbor list", entries.len(), MAX_NEIGHBORS))?;
+        Ok(Self { entries, count })
     }
 
-    pub(crate) fn from_canonical(ids: Vec<NodeId>, count: u16) -> Self {
-        Self { ids, count }
+    pub(crate) fn from_canonical(entries: Vec<Neighbor>, count: u16) -> Self {
+        Self { entries, count }
     }
 
     pub(crate) fn wire_count(&self) -> u16 {
         self.count
     }
 
-    /// The neighbors in ascending order.
+    /// The neighbors in ascending order of [`NodeId`].
     #[must_use]
-    pub fn as_slice(&self) -> &[NodeId] {
-        &self.ids
+    pub fn as_slice(&self) -> &[Neighbor] {
+        &self.entries
+    }
+
+    /// The nodes listed, in ascending order.
+    pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.entries.iter().map(|n| n.id)
+    }
+
+    /// The cost of the adjacency to `id`, if `id` is listed.
+    #[must_use]
+    pub fn cost(&self, id: &NodeId) -> Option<Cost> {
+        self.entries
+            .binary_search_by_key(id, |n| n.id)
+            .ok()
+            .and_then(|at| self.entries.get(at))
+            .map(|n| n.cost)
     }
 
     /// Whether `id` is listed.
     #[must_use]
     pub fn contains(&self, id: &NodeId) -> bool {
-        self.ids.binary_search(id).is_ok()
+        self.cost(id).is_some()
     }
 
     /// The number of neighbors.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.entries.len()
     }
 
     /// Whether no neighbors are listed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.entries.is_empty()
     }
 }
 

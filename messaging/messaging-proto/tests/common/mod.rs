@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Run, Time};
 use messaging_wire::{
-    ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
+    ChannelId, ChannelStamp, Class, Cost, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
 };
 
@@ -74,7 +74,7 @@ pub(crate) fn config() -> Config {
 
 /// The profile of every link a test brings up: the timing of [`config`], cost 1.
 pub(crate) fn profile() -> LinkProfile {
-    config().link_profile(1).unwrap_or_default()
+    config().link_profile(Cost::MIN).unwrap_or_default()
 }
 
 pub(crate) struct Harness {
@@ -179,7 +179,7 @@ impl Harness {
         let lsa = key.sign_lsa(
             seq,
             run,
-            NeighborList::new(ids).unwrap_or_default(),
+            NeighborList::new(ids.into_iter().map(|id| (id, Cost::MIN))).unwrap_or_default(),
             Subscriptions::default(),
             lifetime_ms,
         );

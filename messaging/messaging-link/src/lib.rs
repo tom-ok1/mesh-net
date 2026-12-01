@@ -31,6 +31,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU16;
 use std::pin::Pin;
 
 /// The largest message a link must carry.
@@ -460,15 +461,21 @@ impl<S: LinkSender, R: LinkReceiver> Link<S, R> {
 /// costs, and how often a Hello is sent on it and how long it may stay silent.
 ///
 /// ```
+/// use std::num::NonZeroU16;
 /// use messaging_link::LinkProfile;
 ///
-/// let radio = LinkProfile { cost: 64, hello_interval_ms: 5_000, dead_interval_ms: 20_000 };
-/// assert!(radio.cost > LinkProfile { cost: 1, ..radio }.cost);
+/// let cost = NonZeroU16::new(16_384).ok_or("zero")?;
+/// let radio = LinkProfile { cost, hello_interval_ms: 5_000, dead_interval_ms: 20_000 };
+/// assert!(radio.cost > LinkProfile { cost: NonZeroU16::MIN, ..radio }.cost);
+/// # Ok::<(), &'static str>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkProfile {
-    /// What a link of this bearer costs; the lower, the better.
-    pub cost: u32,
+    /// What a link of this bearer costs, never zero; the lower, the better. Each
+    /// node lists it in its LSA as the cost of the adjacency the link carries, as a
+    /// coarse step by the order of magnitude of the bearer's nominal rate: model's
+    /// `Cost::of_rate` gives it (docs/adr/0048).
+    pub cost: NonZeroU16,
     /// How often each link of this bearer sends a Hello.
     pub hello_interval_ms: u64,
     /// How long a link of this bearer may go without a frame from its peer before it
@@ -531,7 +538,8 @@ pub trait Bearer: Send + Sync + 'static {
 /// use messaging_link::{Bearer, LinkProfile, NoBeacon, Transport, TransportBearer};
 ///
 /// fn bearer<T: Transport>(transport: T, dial: Vec<T::Addr>) -> Box<dyn Bearer> {
-///     let profile = LinkProfile { cost: 1, hello_interval_ms: 1_000, dead_interval_ms: 4_000 };
+///     let cost = std::num::NonZeroU16::MIN;
+///     let profile = LinkProfile { cost, hello_interval_ms: 1_000, dead_interval_ms: 4_000 };
 ///     Box::new(TransportBearer::new(transport, NoBeacon::default(), dial, profile))
 /// }
 /// ```

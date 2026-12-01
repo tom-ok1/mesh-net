@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_wire::{AddrList, Announce, NodeId};
+use messaging_wire::{AddrList, Announce, Cost, NodeId};
 
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
@@ -170,16 +170,17 @@ impl SegmentId {
 ///
 /// ```
 /// use messaging_proto::SegmentKind;
+/// use messaging_wire::Cost;
 ///
-/// let radio = SegmentKind { bearer: 1, cost: 64 };
-/// assert_ne!(radio, SegmentKind { bearer: 0, cost: 1 });
+/// let radio = SegmentKind { bearer: 1, cost: Cost::of_rate(9_600) };
+/// assert_ne!(radio, SegmentKind { bearer: 0, cost: Cost::MIN });
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SegmentKind {
     /// The bearer the segment is an interface of.
     pub bearer: u32,
     /// What a link on the segment costs; the lower, the better.
-    pub cost: u32,
+    pub cost: Cost,
 }
 
 /// How a link reported to [`Discovery::link_up`] came about.
@@ -815,7 +816,7 @@ impl Discovery {
         let Some(heard) = self.known.get(&peer) else {
             return Vec::new();
         };
-        let mut candidates: Vec<(u32, SegmentId, u32)> = heard
+        let mut candidates: Vec<(Cost, SegmentId, u32)> = heard
             .iter()
             .filter(|(_, h)| !h.addrs.as_slice().is_empty())
             .filter_map(|(segment, _)| {
@@ -899,7 +900,7 @@ impl Discovery {
 
     /// Dials what is due, on each bearer its cheapest segment first.
     fn dial_due(&mut self, now: Time) {
-        let mut due: Vec<(u32, PerSegment)> = self
+        let mut due: Vec<(Cost, PerSegment)> = self
             .targets
             .iter()
             .filter(|(key, target)| target.next_attempt <= now && self.may_dial(**key))

@@ -4,7 +4,7 @@
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
 use messaging_sim::{Event, Sim, Violation};
-use messaging_wire::{Frame, NeighborList, NodeId, Subscriptions};
+use messaging_wire::{Cost, Frame, NeighborList, NodeId, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -543,6 +543,36 @@ fn ttl_equal_to_hop_count_delivers_and_one_less_drops() -> Result<(), String> {
                 sim.connect(i - 1, i);
             }
             at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+            at(seed, sim.notify(0, 4, None, b"x"))?;
+            at(seed, sim.run_for(500))?;
+            assert_eq!(delivered(&sim, 4).len(), expected, "seed {seed} ttl {ttl}");
+        }
+    }
+    Ok(())
+}
+
+/// docs/adr/0048: a route is the path of least cost, which may have more hops than
+/// the shortest, and the ttl counts hops. Node 0 reaches node 4 over a dear direct
+/// link (64) or four cheap hops (1 each): the route takes the four hops, so a ttl of
+/// 4 delivers and a ttl of 3 drops what the direct link would have carried in one.
+/// `default_ttl` must cover the hops of the longest least-cost path, not the diameter.
+#[test]
+fn the_ttl_must_cover_the_hops_of_the_least_cost_path_not_the_shortest() -> Result<(), String> {
+    let dear = Cost::new(64).ok_or("zero")?;
+    for seed in SEEDS {
+        for (ttl, expected) in [(4u8, 1usize), (3, 0)] {
+            let config = Config {
+                default_ttl: ttl,
+                ..FAST
+            };
+            let mut sim = at(seed, Sim::new(seed, 5, config))?;
+            for i in 1..5 {
+                sim.connect(i - 1, i);
+            }
+            sim.connect_with_costs(0, 4, dear, dear);
+            at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+            let route = sim.node(0).and_then(|n| n.route(&sim.id(4)?));
+            assert_eq!(route.map(|(_, cost)| cost.get()), Some(4), "seed {seed}");
             at(seed, sim.notify(0, 4, None, b"x"))?;
             at(seed, sim.run_for(500))?;
             assert_eq!(delivered(&sim, 4).len(), expected, "seed {seed} ttl {ttl}");

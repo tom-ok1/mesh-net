@@ -12,8 +12,8 @@ use messaging_proto::{
     Run, Time, TooManySubscriptions,
 };
 use messaging_wire::{
-    Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload, Publish,
-    Signature, Subscriptions, Topic,
+    Cost, Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload,
+    Publish, Signature, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -66,7 +66,9 @@ fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
 }
 
 fn profile() -> LinkProfile {
-    Config::default().link_profile(1).unwrap_or_default()
+    Config::default()
+        .link_profile(Cost::MIN)
+        .unwrap_or_default()
 }
 
 struct Harness {
@@ -160,7 +162,7 @@ impl Harness {
         let lsa = self.key(origin)?.sign_lsa(
             self.lsa_seq,
             1,
-            NeighborList::new(ids)?,
+            NeighborList::new(ids.into_iter().map(|id| (id, Cost::MIN)))?,
             Subscriptions::new(patterns)?,
             60_000,
         );

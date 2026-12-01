@@ -28,7 +28,24 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
     pb::NodeStatus {
         id: node(messaging.node_id),
         adjacent: nodes(messaging.adjacent),
+        adjacencies: messaging
+            .adjacency_costs
+            .into_iter()
+            .map(|(peer, cost)| pb::Adjacency {
+                node: node(peer),
+                cost: u32::from(cost.get()),
+            })
+            .collect(),
         reachable: nodes(messaging.reachable),
+        routes: messaging
+            .routes
+            .into_iter()
+            .map(|route| pb::Route {
+                node: node(route.to),
+                via: node(route.via),
+                cost: route.cost.get(),
+            })
+            .collect(),
         known: nodes(messaging.known),
         discovered: nodes(messaging.discovered),
         subscriptions: count(messaging.subscriptions),
@@ -281,6 +298,8 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 
 #[cfg(test)]
 mod tests {
+    use coordination_node::{Cost, PathCost, Route};
+
     use super::*;
 
     /// A status whose every list has a length of its own and whose every count a
@@ -295,7 +314,20 @@ mod tests {
         let mut messaging = MessagingStatus {
             node_id: NodeId::from_raw(7),
             adjacent: ids(&[11]),
+            adjacency_costs: vec![(NodeId::from_raw(11), Cost::of_rate(9_600))],
             reachable: ids(&[21, 22]),
+            routes: vec![
+                Route {
+                    to: NodeId::from_raw(21),
+                    via: NodeId::from_raw(11),
+                    cost: PathCost::ZERO.then(Cost::of_rate(9_600)),
+                },
+                Route {
+                    to: NodeId::from_raw(22),
+                    via: NodeId::from_raw(11),
+                    cost: PathCost::ZERO.then(Cost::of_rate(9_600)).then(Cost::MIN),
+                },
+            ],
             known: ids(&[31, 32, 33]),
             discovered: ids(&[41, 42, 43, 44]),
             subscriptions: 101,
@@ -358,7 +390,23 @@ mod tests {
             pb::NodeStatus {
                 id: 7,
                 adjacent: vec![11],
+                adjacencies: vec![pb::Adjacency {
+                    node: 11,
+                    cost: 16_384,
+                }],
                 reachable: vec![21, 22],
+                routes: vec![
+                    pb::Route {
+                        node: 21,
+                        via: 11,
+                        cost: 16_384,
+                    },
+                    pb::Route {
+                        node: 22,
+                        via: 11,
+                        cost: 16_385,
+                    },
+                ],
                 known: vec![31, 32, 33],
                 discovered: vec![41, 42, 43, 44],
                 subscriptions: 101,

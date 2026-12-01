@@ -108,15 +108,19 @@ fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
 
 /// The status as `meshd status` prints it: the node, one line for each other
 /// node it knows of with how it stands to it, what it holds open, and the counts
-/// that are not zero.
+/// that are not zero. A reachable node's line ends with the adjacent node its route
+/// goes through and the route's cost, and an adjacent node's with what the adjacency
+/// costs (docs/adr/0048).
 ///
 /// ```
-/// use api_grpc::mesh::v1::{MessagingCounters, NodeStatus};
+/// use api_grpc::mesh::v1::{Adjacency, MessagingCounters, NodeStatus, Route};
 ///
 /// let status = NodeStatus {
 ///     id: 1,
 ///     adjacent: vec![2],
+///     adjacencies: vec![Adjacency { node: 2, cost: 4 }],
 ///     reachable: vec![2, 300],
+///     routes: vec![Route { node: 2, via: 2, cost: 4 }, Route { node: 300, via: 2, cost: 8 }],
 ///     known: vec![1, 2, 300],
 ///     subscriptions: 2,
 ///     messaging: Some(MessagingCounters { links_refused: 3, ..Default::default() }),
@@ -126,8 +130,8 @@ fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
 ///     meshd::status::render(&status),
 ///     "node 1\n\
 ///      nodes: 1 adjacent, 2 reachable, 3 known, 0 discovered\n\
-///      \x20     2  adjacent  reachable\n\
-///      \x20   300  -         reachable\n\
+///      \x20     2  adjacent  reachable  via 2, cost 4, adjacency 4\n\
+///      \x20   300  -         reachable  via 2, cost 8\n\
 ///      subscriptions 2, pending requests 0, open channels 0\n\
 ///      counts since start, but those at zero:\n\
 ///      \x20 messaging.links_refused  3\n"
@@ -167,7 +171,23 @@ pub fn render(status: &pb::NodeStatus) -> String {
         } else {
             "unreachable"
         };
-        let _ = writeln!(text, "  {id:>5}  {adjacent}  {reachable}");
+        let route = status
+            .routes
+            .iter()
+            .find(|route| route.node == id)
+            .map(|route| format!("via {}, cost {}", route.via, route.cost));
+        let adjacency = status
+            .adjacencies
+            .iter()
+            .find(|adjacency| adjacency.node == id)
+            .map(|adjacency| format!("adjacency {}", adjacency.cost));
+        let costs: Vec<String> = route.into_iter().chain(adjacency).collect();
+        let costs = if costs.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", costs.join(", "))
+        };
+        let _ = writeln!(text, "  {id:>5}  {adjacent}  {reachable}{costs}");
     }
     let _ = writeln!(
         text,

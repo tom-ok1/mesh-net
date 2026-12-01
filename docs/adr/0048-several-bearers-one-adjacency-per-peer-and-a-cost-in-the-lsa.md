@@ -1,14 +1,15 @@
 # 0048: A node has several bearers, a peer is one adjacency, and an LSA carries a cost
 
-Status: proposed; stages 1 and 2 are built (see Built), stage 3 is not. Amends ADR 0002 and ADR 0015 (what a node is
+Status: proposed; stages 1, 2 and 3 are built (see Built). Amends ADR 0002 and ADR 0015 (what a node is
 composed of), ADR 0003 and ADR 0005 (which of the links to one peer carries the
 traffic, what an LSA holds and how a route is chosen), ADR 0007 (one link per peer),
 ADR 0013 (what the delivery tree is built by), ADR 0019 (L13 and L14 reworded),
 ADR 0026 (where the schedule lives, and which link L6 ends) and ADR 0044 (the frame
-version). Three points
-are the owner's to decide and are written below as recommended, not as decided: one
-cost per adjacency, a cost the bearer declares, and the order of the first two
-stages. They are marked "Recommended".
+version). Three points were the owner's to decide and were written as recommended:
+one cost per adjacency, a cost the bearer declares, and the order of the first two
+stages. The owner decided the first two as recommended, a cost declared by the bearer
+as a coarse step by the order of magnitude of its nominal rate; the stages were built
+in the order 1, 2, 3. They are marked "Decided".
 
 ## Context
 
@@ -163,10 +164,10 @@ Hello and the frames Handoff and Takeover. Two promises of ADR 0019 are reworded
 - Routes are the least-cost paths (Dijkstra), and the delivery tree is built by
   cost. Every node still computes the same tree from the same LSDB, origin and
   topic (ADR 0013); ties are broken by `NodeId` as today.
-- **Recommended: one cost per adjacency.** Two, one per kind of traffic, would let
+- **Decided: one cost per adjacency.** Two, one per kind of traffic, would let
   a slow radio carry requests and no publishes, at the price of two route
   computations. The encoding leaves room to add a second.
-- **Recommended: the bearer declares its cost**, a coarse step by the order of
+- **Decided: the bearer declares its cost**, a coarse step by the order of
   magnitude of its nominal rate. A cost then changes only when the links of an
   adjacency change, which the existing hold-down of 1 s (`lsa_holddown_ms`) already
   covers. A measured cost (ETX, round-trip time) needs hysteresis against flapping
@@ -177,7 +178,7 @@ decoded.
 
 ### Order
 
-**Recommended: stage 1 first** if QUIC and a radio are to run together soon; stage
+**Decided: stage 1 first** if QUIC and a radio are to run together soon; stage
 2 first if the waste on today's parallel links (the LSDB sent twice, the queue
 dropped at a switch) matters more. The two do not depend on each other. Stage 3
 needs both to be worth anything and is last.
@@ -210,10 +211,16 @@ needs both to be worth anything and is last.
 
 ### Not decided here
 
-- The width of `Cost` on the wire and the scale of its steps.
+- Resolved in stage 3: the width of `Cost` on the wire and the scale of its steps.
+  Two bytes, never zero; 1 at 10 Gbit/s and four times as much for each decade
+  slower (see Built).
 - How meshd's configuration file names bearers (ADR 0045). meshd keeps its one
-  QUIC bearer.
+  QUIC bearer, of cost 1.
 - A budget for control traffic on a slow bearer (see Consequences).
+- A measured cost, with hysteresis, and a second cost per kind of traffic. The
+  encoding leaves room for the second (see Built); neither is built.
+- Keeping a route within `default_ttl` hops. A route is the path of least cost
+  whatever its hops (see Consequences).
 - Resolved in stage 2: what the end that accepts a link can know of its segment
   (see Built). It knows the bearer and not the interface, so the limit per (peer,
   segment) is kept by the end that dials, and the accepting end keeps the limit per
@@ -323,6 +330,112 @@ Stage 2 is built. What building it decided where this text left it open, or chan
   `Builder::profile(LinkProfile)` gives the next bearer added its profile; a bearer
   without one costs 1 and has the protocol's timing.
 
+Stage 3 is built. What building it decided where this text left it open, or changed:
+
+- **`Cost`** is model's, so that every layer names it and `Status` carries it; it
+  is re-exported by messaging-wire, messaging-node and coordination-node. It wraps a
+  `NonZeroU16`: a zero cost cannot be built, decoded or declared, so a path always
+  costs more than any of its parts. `Cost::new(u16) -> Option<Cost>`, `Cost::MIN`
+  (1), `Cost::MAX` (65535), `get()`, and the `const fn of_rate(bits_per_second)`
+  that is the declared scale: 1 at 10 Gbit/s and above, times 4 for each decade
+  below, capped at `Cost::MAX` below 1 kbit/s:
+
+  | Nominal rate | Cost |
+  |---|---|
+  | 10 Gbit/s and above | 1 |
+  | 1 Gbit/s | 4 |
+  | 100 Mbit/s | 16 |
+  | 10 Mbit/s | 64 |
+  | 1 Mbit/s | 256 |
+  | 100 kbit/s | 1024 |
+  | 10 kbit/s | 4096 |
+  | 1 kbit/s (9600 bit/s) | 16384 |
+  | below 1 kbit/s | 65535 |
+
+  Four per decade, not the ten that transmission time would give, keeps nine
+  classes in two bytes; one class slower is still worth four hops of the faster,
+  and a 9600 bit/s radio a thousand hops of 100 Mbit/s, more than any path of a
+  mesh. A path's cost is a `PathCost`, 64 bits, summed by `PathCost::then`, which
+  saturates: no sum of a path a mesh can hold reaches it, so a sum never wraps into
+  a cheap path. The tests and the sims use other costs than the steps where a tie
+  or a near tie is wanted; any non-zero `u16` is a cost.
+- **messaging-link's `LinkProfile::cost`** is a `NonZeroU16`, as messaging-link
+  names no workspace crate (harness/arch.toml); it converts to and from `Cost`
+  without a check. messaging-proto's `LinkProfile::new`, `Config::link_profile`
+  and `SegmentKind::cost` take a `Cost`. messaging-node's `Builder::cost(Cost)`
+  gives the next bearer added links of that cost with the protocol's timing, as
+  `Builder::profile` gives a whole profile; meshd's one QUIC bearer costs 1.
+- **The wire**, frame version 8 (the announcement shares it): an LSA is
+  `lifetime_ms:u32 origin:NodeId seq:u64 run:u64 count:u16 costs:u8
+  (neighbor:NodeId cost:u16*costs)*count subs:u8 pattern*subs signature:[u8;64]`,
+  and the bytes it signs, from `origin` to the patterns, follow the tag
+  `mesh-lsa-v5` and the mesh. `costs` is `COSTS_PER_NEIGHBOR`, 1; decoding rejects
+  another number (`UnsupportedCostCount`) and a cost of 0 (`ZeroCost`), and still a
+  list not strictly ascending by node. The room for a second cost, one per kind of
+  traffic, is `costs`: a later version writes 2 and each neighbour's second cost
+  after its first, which keeps its place. A neighbour costs 2 bytes more, an LSA 1
+  byte more: 21 bytes on an LSA of ten neighbours, and the largest LSA, 1024
+  neighbours and 64 patterns of 64 bytes, is 8412 bytes, not 6363.
+  `NeighborList` holds `Neighbor { id, cost }`; built from `(NodeId, Cost)` in any
+  order, it keeps the least cost of a node listed twice, and gives `ids()`,
+  `cost(&id)` and `contains(&id)`.
+- **The cost of an adjacency** is that of its active link, which is the two-way
+  link of least (cost, `LinkId`), so the least of its two-way links:
+  `Node::adjacency_costs()` gives each adjacent peer with it. After every change of
+  the links, the node compares these costs with what they were; it originates an
+  LSA, within the hold-down as before, when the set of peers or one of their costs
+  changed, and sends the LSDB to a peer that joined. So the active link ending
+  originates an LSA if the next costs more; a dearer link coming up beside the
+  active one, or a link of the same cost taking over, originates none. The LSA lists
+  the cost of each adjacency at the time it is originated: changes inside a
+  hold-down are coalesced and the LSA at its end lists the last cost.
+- **The graph** of routing and of the tree: an edge joins two nodes whose LSAs list
+  each other, and weighs the greater of the two costs they give
+  (`spf::edges`). A node's own edges come from its own LSA in the LSDB, as before,
+  so it weighs them as everyone else does.
+- **Routes** (`spf::first_hops`) are Dijkstra's, with the label (path cost, first
+  hop's `NodeId`) ordered as a pair: of the paths of least cost to a node, the one
+  whose first hop has the lowest `NodeId`, whatever their hops. With every edge of
+  one cost this is exactly the breadth-first search it replaces, whose route is the
+  first hop of lowest `NodeId` on a shortest path. `Node::route(dst)` gives the
+  first hop and the path's cost; `next_hop` is unchanged.
+- **The delivery tree** (`DeliveryTree::compute`) is built on the distances of
+  Dijkstra from the origin. A candidate parent of a node is a neighbour through
+  which a path of least cost reaches it. Tiers are the nodes of one cost from the
+  origin, handled from the dearest to the cheapest; a node of a tier that is needed
+  (a subscriber, or a parent chosen for a dearer node) and has no parent yet takes,
+  first, the candidate of lowest `NodeId` that is needed already; then, until every
+  one of the tier has a parent, the candidate of the most needed nodes without a
+  parent becomes the parent of all of them, the lowest `NodeId` among equals,
+  counting those of the tier and those of cheaper tiers that have no needed
+  candidate. The origin is never needed. ADR 0013's preference for shared links is
+  therefore kept within a tier and extended across tiers: with costs, tiers are
+  mostly of one node, and gathering only within a tier would leave a parent that a
+  cheaper subscriber needs unused. With every edge of one cost, the tiers are the
+  hop levels, no candidate of a level is one of a nearer level, and the tree is the
+  one ADR 0013 builds, link for link.
+- **Where an operator looks.** model's `Status` gains `adjacency_costs`, each
+  adjacent peer with its cost, and `routes`, a `Route { to, via, cost }` for each
+  node routed to; mesh.proto's `NodeStatus` gains `adjacencies` (11) and `routes`
+  (12), and `meshd status` ends a node's line with `via V, cost C` and `adjacency
+  A`. The `link` span already records the cost of each link (stage 1).
+- **messaging-sim** takes a cost at each end of a link, `connect_with_costs`;
+  `check_routes` checks that every route is a path of least cost
+  (`edge_cost`, `least_costs`), which with every link of one cost is the shortest
+  path it checked before, and `lsa_bytes(link)` counts the LSA bytes a link took.
+- **Tests whose expectation changed.** Stage 2's
+  `when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated`
+  had its two links at costs 64 and 1; the cheap one ending now changes the
+  adjacency's cost and originates an LSA, as the reworded L13 says. It is now
+  `..._at_one_cost`, with two links of one cost, and its other half is a test of its
+  own. `what_waited_is_counted_once_when_the_last_link_to_the_peer_ends` ended the
+  cheap link first, which now queues an LSA for the peer that the end of the last
+  link counted as a third unsent frame; its links now cost alike, and it ends the
+  active one first. The golden bytes of every frame give version 8, and
+  `meshd status` prints the costs. No route or tree of a mesh whose links cost alike
+  changed: the 100-node simulations, the tree tests of ADR 0013 and
+  `equal_cost_paths_prefer_the_lowest_next_hop_id` pass unchanged.
+
 ## Consequences
 
 - A peer reached by two bearers stays a neighbour while either works, and what was
@@ -337,20 +450,55 @@ Stage 2 is built. What building it decided where this text left it open, or chan
 - A Hello is 11 bytes, not 3: the link number costs 8 bytes a Hello.
 - A node keeps up to twice as many links as neighbours. A standby link costs its
   Hellos.
-- `tree.rs` is built in tiers of hop distance. Building it by cost is the largest
-  change here, and the properties ADR 0013 tests (the same tree at every node,
-  every leaf a subscriber) have to be shown again.
-- A route may have more hops than the shortest. `default_ttl` and the check that
-  ties `lsa_refresh_ms`, `default_ttl` and `hop_decrement_ms` to `lsa_lifetime_ms`
-  still count hops; a mesh whose cheap paths are long needs them looked at.
+- `tree.rs` is built by cost (stage 3), and the properties ADR 0013 tests are shown
+  again under mixed costs: the same tree at every node, every subscriber with a path
+  in it over a path of least cost, every leaf a subscriber; and with one cost, the
+  tree of ADR 0013 itself.
+- **A route may have more hops than the shortest, and the ttl counts hops.** A Data
+  frame, a Publish and an LSA request leave with `default_ttl` (64) and are dropped
+  where it runs out, so `default_ttl` must cover the hops of the longest
+  least-cost path of the mesh, not its diameter; its documentation says so. Nothing
+  else was changed: a least-cost path has at most as many hops as the mesh has
+  nodes less one, 64 covers every path of a mesh up to 65 nodes and the meshes of
+  the 100-node simulations, and a larger mesh whose cheap paths are long sets a
+  larger ttl (up to 255, which the default timing allows). The check that ties `lsa_refresh_ms`, `default_ttl` and
+  `hop_decrement_ms` to `lsa_lifetime_ms` is about flooding, which crosses every
+  adjacency whatever it costs: the copy of an LSA that arrives first comes the fastest
+  way, which is usually the way costs that follow the rate prefer, so the same
+  `default_ttl` bounds its hops, and the check stands. A copy that comes over more
+  hops than that was possible before costs too, wherever a long fast path beat a
+  short slow one. Choosing among least-cost paths those of at
+  most `default_ttl` hops was not built: it is not Dijkstra, and the tree would have
+  to follow it. No timer of a request or of an LSA depends on hops.
+- **Loop freedom.** A publish is forwarded at most once per origin and seq by each
+  node (ADR 0005, ADR 0013), so it cannot loop whatever trees the nodes compute
+  while their LSDBs differ; that is unchanged. With the same LSDB, Data cannot loop:
+  each hop of a route is on a path of least cost and costs at least 1, so the cost
+  left to the destination falls strictly at every hop (`check_routes` checks it in
+  every simulation). While LSDBs differ, a Data frame can loop as it could by hop
+  count, until its ttl runs out; a change of cost is a new cause of such a window,
+  as a change of neighbours was, at most one LSA per hold-down per node.
+- Changing the active link to one of another cost now costs an LSA flooded through
+  the mesh, where stage 2 originated none. A flapping cheap link beside a standby
+  one originates at most one LSA per hold-down, as a flapping adjacency did.
+- Routes and trees are computed by Dijkstra, with a queue ordered by cost, where a
+  breadth-first search was. On the 100-node simulation of ADR 0013
+  (`hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_0`, all
+  links of one cost) one run took 53 s against 46 s before stage 3, one run each on
+  the same host.
 - Stage 3 changes behaviour that depends on the size of the mesh, so it needs the
   100-node simulations (`cargo xtask ci`, ADR 0025).
 - **A slow bearer that is the only bridge between two parts of a mesh carries
-  every LSA.** An estimate from the figures of earlier ADRs, not a measurement: 100
-  nodes, about 440 bytes per LSA, refreshed every 30 s, is about 12 kbit/s, more
-  than a 9 600 bit/s link has. A cost keeps traffic off the radio while a better
-  path exists; it does nothing when the radio is the only path. That case needs a
-  budget of its own and is not solved here.
+  every LSA.** The estimate this ADR first gave, 12 kbit/s from 440 bytes per LSA,
+  predates the 2-byte `NodeId` of ADR 0044. Measured in messaging-sim
+  (`hundred_nodes_split_by_a_slow_bridge_send_every_lsa_across_it`): two halves of
+  50 nodes, about ten neighbours each, joined by one link of `Cost::of_rate(9_600)`,
+  with the default timing; once settled, the bridge carried 132 080 bytes of LSAs in
+  300 s, exactly ten refreshes of an LSDB of 13 208 bytes (132 bytes an LSA), so
+  each refresh of each node crossed it once: about 3.5 kbit/s, more than a third of
+  a 9 600 bit/s link, before any Hello, request or publish. A cost keeps traffic off
+  the radio while a better path exists; it does nothing when the radio is the only
+  path. That case needs a budget of its own and is not solved here.
 - The cost is a declaration. A bearer that declares itself fast and is not is
   believed, until costs are measured.
 - An embedder that calls `start`, `start_with` or `start_on` changes nothing. One
@@ -380,8 +528,9 @@ Stage 2, by tests:
   `the_two_way_link_of_least_cost_carries_the_traffic_and_the_other_only_hellos` and
   `of_two_links_of_one_cost_the_lower_link_id_carries_the_traffic` (L13: the active
   link, at both ends; a standby link carries Hellos only);
-  `when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated`
-  (L13 reworded); `what_waited_is_counted_once_when_the_last_link_to_the_peer_ends`
+  `when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated_at_one_cost`
+  (L13 reworded; named `..._is_originated` until stage 3, see Built);
+  `what_waited_is_counted_once_when_the_last_link_to_the_peer_ends`
   (S14 with the queue at the adjacency);
   `the_lsdb_is_exchanged_and_an_lsa_flooded_once_per_adjacency_of_two_links`;
   `hello_and_dead_intervals_are_each_links_own`;
@@ -411,6 +560,58 @@ Stage 2, by tests:
   `a_hello_is_eleven_bytes_and_names_no_node`,
   `handoff_and_takeover_match_the_adr_layout`,
   `a_version_6_frame_is_rejected_the_hello_that_gave_no_link_number_included`.
+
+Stage 3, by tests:
+
+- messaging-wire `tests/codec.rs`: `lsa_matches_the_adr_layout` and
+  `lsa_signing_bytes_match_the_adr` (the layout above, a neighbour of cost 1 and one
+  of 0x4000), `a_neighbour_of_cost_zero_is_rejected`,
+  `an_lsa_giving_each_neighbour_another_number_of_costs_is_rejected`,
+  `neighbor_list_is_sorted_and_deduplicated_keeping_the_least_cost`,
+  `largest_lsa_fits_in_a_frame_and_round_trips` (8412 bytes), and
+  `a_version_7_frame_is_rejected_the_lsa_whose_neighbours_had_no_cost_included`.
+  messaging-identity `tests/identity.rs`:
+  `a_changed_cost_of_a_neighbour_is_rejected` (the signature covers costs).
+- model: the examples of `Cost` and `PathCost` (the scale, no zero cost);
+  messaging-proto `tests/routes.rs`: `a_path_cost_sums_without_overflow`.
+- Routes, messaging-proto `tests/routes.rs`:
+  `the_cheaper_longer_path_is_taken_over_the_dearer_shorter_one_and_left_when_it_breaks`,
+  `of_the_two_costs_the_ends_of_an_edge_give_the_greater_is_weighed`,
+  `of_paths_of_equal_cost_the_one_whose_first_hop_has_the_lowest_id_is_taken`
+  (whatever the hops and the order the LSAs came in), and over random graphs
+  `routes_are_paths_of_least_cost_and_ties_go_to_the_lowest_first_hop` (against a
+  search of the test's own) and
+  `with_every_edge_of_one_cost_routes_are_the_breadth_first_ones`.
+- The tree, messaging-proto `tests/tree.rs`:
+  `a_subscriber_behind_a_dear_link_is_reached_over_the_cheaper_longer_path`,
+  `the_tree_weighs_an_edge_by_the_greater_of_its_two_costs`,
+  `a_parent_is_shared_with_a_cheaper_tier_that_needs_it`; over random graphs of
+  mixed costs
+  `the_tree_reaches_every_subscriber_over_a_path_of_least_cost_and_every_leaf_subscribes`
+  and `nodes_forward_a_publish_along_exactly_the_tree_they_all_compute_under_mixed_costs`;
+  and `with_every_edge_of_one_cost_the_tree_is_the_hop_tree_of_adr_0013`, against
+  ADR 0013's algorithm kept in the test. ADR 0013's own tests pass unchanged.
+- Origination, messaging-proto `tests/adjacency.rs`:
+  `when_the_active_link_ends_and_the_next_costs_more_each_end_originates_an_lsa_of_that_cost`
+  (L13 reworded, the other half),
+  `only_a_link_that_changes_the_adjacencys_cost_originates_an_lsa`,
+  `changes_of_cost_within_the_holddown_are_coalesced_into_one_origination`.
+- messaging-sim `tests/costs.rs`, on a ring with chords whose ends draw their costs,
+  before and after the cheapest link is cut, every node routing over a path of
+  least cost, computing the same tree, each tree link on a path of least cost, a
+  publish crossing exactly the tree and delivered once at each subscriber:
+  `on_twelve_nodes_of_mixed_costs_routes_and_trees_follow_the_least_cost` (20 seeds)
+  and `hundred_nodes_of_mixed_costs_route_and_publish_by_least_cost_0` to `_3`
+  (20 seeds); `hundred_nodes_split_by_a_slow_bridge_send_every_lsa_across_it`.
+  `tests/scenarios.rs`:
+  `the_ttl_must_cover_the_hops_of_the_least_cost_path_not_the_shortest`. Every
+  simulation's `check_routes` checks least cost.
+- messaging-node `tests/bearers.rs`, end to end over two bearers of the memory link:
+  `a_triangle_routes_over_the_cheap_two_hop_path_and_takes_the_dear_link_when_it_is_cut`
+  and `a_peer_whose_cheap_link_ends_lists_the_dearer_cost_and_the_others_reroute`
+  (with `Builder::cost`).
+- meshd: `a_status_carries_every_list_and_count_under_its_own_name` and the example
+  of `status::render` (the costs in the status).
 
 What holds today and has to keep holding:
 

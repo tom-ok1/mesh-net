@@ -40,6 +40,11 @@ pub enum DecodeErrorKind {
     TooManyNeighbors,
     /// The LSA neighbor list is not strictly ascending.
     NeighborsNotCanonical,
+    /// The LSA gives each neighbor another number of costs than
+    /// [`crate::COSTS_PER_NEIGHBOR`].
+    UnsupportedCostCount(u8),
+    /// The LSA gives a neighbor the cost 0; a cost is at least 1.
+    ZeroCost,
     /// The LSA lists more than [`crate::MAX_SUBSCRIPTIONS`] patterns.
     TooManyPatterns,
     /// The LSA pattern list is not strictly ascending by bytes and then kind, or
@@ -97,6 +102,10 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::NeighborsNotCanonical => {
                 f.write_str("LSA neighbors are not strictly ascending")
             }
+            DecodeErrorKind::UnsupportedCostCount(n) => {
+                write!(f, "LSA gives each neighbor {n} costs")
+            }
+            DecodeErrorKind::ZeroCost => f.write_str("LSA neighbor of cost 0"),
             DecodeErrorKind::TooManyPatterns => write!(
                 f,
                 "LSA lists more than {} patterns",

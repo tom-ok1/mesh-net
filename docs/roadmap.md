@@ -219,6 +219,17 @@ only orders them. An item moves into an ADR when work on it starts.
   `cargo xtask client-python` builds and tests the Python client `meshd_client`,
   whose stubs are generated when it is built. `release.yml` has not run yet, and the
   unit has not been started under systemd.
+- ADR 0048 (proposed, implemented): a node has several bearers, a peer is one
+  adjacency, and an LSA carries a cost. A node holds any number of bearers (a
+  transport, its beacon and a profile), built with messaging-node's `Builder`; the
+  links to one peer are one adjacency whose two-way link of least cost carries its
+  traffic, with the others on standby, what waits for the peer kept across a switch
+  and read in the order sent; the LSDB is exchanged and an LSA flooded once per
+  adjacency; discovery dials a peer once on each bearer it heard it on, up to
+  `max_links_per_peer`. An LSA lists each neighbour with the cost of the adjacency, a
+  coarse step by the order of magnitude of its bearer's nominal rate (`Cost::of_rate`,
+  `Builder::cost`); routes and delivery trees follow the paths of least cost, and
+  `meshd status` shows the cost of each route and adjacency. Frame version 8.
 
 ## Next
 
@@ -258,5 +269,14 @@ only orders them. An item moves into an ADR when work on it starts.
 - **Media.** A link is one reliable, ordered channel and a payload at most 65 363
   bytes: no object larger than that, and nothing that may be lost, such as video.
 
-Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, flooding
-rate limits, hierarchical areas.
+- **Control traffic on a slow bearer.** Costs keep traffic off a slow bearer while
+  a better path exists (ADR 0048), but every LSA crosses a slow bearer that is the
+  only bridge between two parts of a mesh: about 3.5 kbit/s on 100 nodes of ten
+  neighbours with the default 30 s refresh, measured in messaging-sim. A budget for
+  control traffic per bearer, and a measured cost (ETX, round-trip time) with
+  hysteresis, a second cost per kind of traffic, and naming bearers in meshd's file,
+  are left open there.
+
+Still excluded by ADR 0003 and not planned yet: NAT traversal, sharing load across
+several paths or the links of one peer (ADR 0048 keeps one link per peer active and
+one route per destination), flooding rate limits, hierarchical areas.

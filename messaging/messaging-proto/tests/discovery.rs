@@ -7,7 +7,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, SegmentId, SegmentKind, Time,
 };
-use messaging_wire::{AddrList, Announce, NodeId};
+use messaging_wire::{AddrList, Announce, Cost, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -28,7 +28,10 @@ const SEG: SegmentId = SegmentId::from_raw(1);
 
 /// The kind of every segment of a test that does not say otherwise: two of them
 /// are two interfaces of one bearer.
-const KIND: SegmentKind = SegmentKind { bearer: 0, cost: 1 };
+const KIND: SegmentKind = SegmentKind {
+    bearer: 0,
+    cost: Cost::MIN,
+};
 
 fn key(seed: u8) -> TestResult<NodeKey> {
     Ok(NodeKey::new([seed; 32], &members::members(&[seed])?)?)
@@ -1512,7 +1515,7 @@ fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored
 const RADIO_SEG: SegmentId = SegmentId::from_raw(0);
 const RADIO: SegmentKind = SegmentKind {
     bearer: 1,
-    cost: 64,
+    cost: Cost::of_rate(9_600),
 };
 
 fn on_two_bearers(max_links_per_peer: usize) -> TestResult<(Discovery, NodeId)> {

@@ -172,7 +172,7 @@ impl Node {
         let peer = if dst == self.node_id() {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.via(dst).ok_or(MessageError::NoRoute(dst))?)
         };
         let stamp = token
             .channel()
@@ -282,7 +282,7 @@ impl Node {
         if p.local || p.deadline <= now {
             return;
         }
-        let Some(peer) = self.routes.get(&p.dst).copied() else {
+        let Some(peer) = self.routes.get(&p.dst).map(|route| route.via) else {
             p.next_attempt = None;
             p.restart_interval = true;
             p.sent_via = None;

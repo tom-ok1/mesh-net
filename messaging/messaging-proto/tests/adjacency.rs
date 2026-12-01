@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Output, Run, Time};
-use messaging_wire::{Event, Frame, NodeId, Pattern, Payload};
+use messaging_wire::{Cost, Event, Frame, NodeId, Pattern, Payload};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -95,8 +95,10 @@ impl Net {
 
     /// Brings up link `k` between `a` and `b`, of `cost` at both ends, with the Hello
     /// and dead intervals of the configuration.
-    fn up(&mut self, k: u64, a: usize, b: usize, cost: u32) -> TestResult {
-        let profile = self.config.link_profile(cost)?;
+    fn up(&mut self, k: u64, a: usize, b: usize, cost: u16) -> TestResult {
+        let profile = self
+            .config
+            .link_profile(Cost::new(cost).ok_or("a cost is not 0")?)?;
         self.up_with(k, (a, profile), (b, profile))
     }
 
@@ -262,6 +264,17 @@ impl Net {
             .collect()
     }
 
+    /// The cost the LSA of `origin` that node `i` holds lists `neighbor` at.
+    fn cost_of(&self, i: usize, origin: usize, neighbor: usize) -> Option<Cost> {
+        let (origin, neighbor) = (self.id(origin), self.id(neighbor));
+        self.nodes
+            .get(i)?
+            .lsdb()
+            .find(|body| body.origin == origin)?
+            .neighbors
+            .cost(&neighbor)
+    }
+
     /// The seq of the LSA node `origin` holds of itself, as node `i` holds it.
     fn seq_of(&self, i: usize, origin: usize) -> Option<u64> {
         let origin = self.id(origin);
@@ -346,20 +359,23 @@ fn of_two_links_of_one_cost_the_lower_link_id_carries_the_traffic() -> TestResul
 }
 
 /// L13 reworded: when the link that carries the traffic ends, the next takes over,
-/// what waited for the peer is still sent, in order, and neither end originates an
-/// LSA. Nothing that waited is counted as unsent.
+/// what waited for the peer is still sent, in order, and an LSA is originated only if
+/// the adjacency's cost changed (docs/adr/0048). Here the two links cost alike, so
+/// neither end originates one. Nothing that waited is counted as unsent.
 #[test]
-fn when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated() -> TestResult {
+fn when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated_at_one_cost()
+-> TestResult {
     let mut net = Net::new(2, config())?;
-    net.up(0, 0, 1, 64)?;
+    net.up(0, 0, 1, 1)?;
     net.up(1, 0, 1, 1)?;
     net.settle()?;
+    assert_eq!(net.nodes[0].active_link(&net.id(1)), net.at(0, 0));
     let seqs = [net.seq_of(0, 0), net.seq_of(1, 1)];
     for text in ["w1", "w2", "w3"] {
         net.notify(0, 1, text)?;
     }
-    net.down(1)?;
-    assert_eq!(net.nodes[0].active_link(&net.id(1)), net.at(0, 0));
+    net.down(0)?;
+    assert_eq!(net.nodes[0].active_link(&net.id(1)), net.at(1, 0));
     assert_eq!(net.nodes[0].adjacent_peers().len(), 1);
     net.settle()?;
     assert_eq!(net.handed(1), texts(&["w1", "w2", "w3"]));
@@ -379,19 +395,129 @@ fn when_the_active_link_ends_the_next_sends_what_waited_and_no_lsa_is_originated
     Ok(())
 }
 
+/// L13 reworded, the other half: when the cheap link that carries the traffic ends
+/// and the dear one takes over, what waited is still sent, in order, and each end
+/// originates one LSA that lists the other at the cost of the link left.
+#[test]
+fn when_the_active_link_ends_and_the_next_costs_more_each_end_originates_an_lsa_of_that_cost()
+-> TestResult {
+    let mut net = Net::new(2, config())?;
+    net.up(0, 0, 1, 64)?;
+    net.up(1, 0, 1, 1)?;
+    net.settle()?;
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(1));
+    assert_eq!(net.cost_of(0, 1, 0), Cost::new(1));
+    let seqs = [net.seq_of(0, 0), net.seq_of(1, 1)];
+    for text in ["w1", "w2", "w3"] {
+        net.notify(0, 1, text)?;
+    }
+    net.down(1)?;
+    assert_eq!(net.nodes[0].active_link(&net.id(1)), net.at(0, 0));
+    net.settle()?;
+    assert_eq!(net.handed(1), texts(&["w1", "w2", "w3"]));
+    assert_eq!(
+        [net.seq_of(0, 0), net.seq_of(1, 1)],
+        seqs.map(|seq| seq.map(|s| s + 1)),
+        "each end originates exactly one LSA"
+    );
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(64));
+    assert_eq!(net.cost_of(0, 1, 0), Cost::new(64));
+    assert!(
+        !net.diagnostics.iter().any(|(_, d)| matches!(
+            d,
+            Diagnostic::UnsentAtLinkEnd { notifications, .. } if *notifications > 0
+        )),
+        "what waited was counted unsent: {:?}",
+        net.diagnostics
+    );
+    Ok(())
+}
+
+/// A dearer link that comes up beside the active one changes no adjacency's cost,
+/// so no LSA is originated; a cheaper one does, and its LSA lists the lower cost.
+#[test]
+fn only_a_link_that_changes_the_adjacencys_cost_originates_an_lsa() -> TestResult {
+    let mut net = Net::new(2, config())?;
+    net.up(0, 0, 1, 16)?;
+    net.settle()?;
+    let seq = net.seq_of(1, 0);
+    net.up(1, 0, 1, 64)?;
+    net.settle()?;
+    assert_eq!(net.seq_of(1, 0), seq, "a dearer link originated an LSA");
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(16));
+    net.up(2, 0, 1, 4)?;
+    net.settle()?;
+    assert_eq!(net.seq_of(1, 0), seq.map(|s| s + 1));
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(4));
+    Ok(())
+}
+
+/// A change of cost is held down as a change of the peers is (`lsa_holddown_ms`):
+/// the first after a quiet hold-down is originated at once, and the changes within
+/// the hold-down that follows are coalesced into one LSA at its end, which lists the
+/// cost at that time.
+#[test]
+fn changes_of_cost_within_the_holddown_are_coalesced_into_one_origination() -> TestResult {
+    let config = Config {
+        lsa_holddown_ms: 1_000,
+        ..config()
+    };
+    let mut net = Net::new(2, config)?;
+    net.up(0, 0, 1, 64)?;
+    net.up(1, 0, 1, 1)?;
+    net.settle()?;
+    for _ in 0..2 {
+        net.advance(2_000);
+        net.settle()?;
+    }
+    let seq = net.seq_of(1, 0).ok_or("no LSA of node 0")?;
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(1));
+
+    net.down(1)?;
+    net.settle()?;
+    assert_eq!(
+        net.seq_of(1, 0),
+        Some(seq + 1),
+        "the first change is originated at once"
+    );
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(64));
+
+    net.advance(100);
+    net.up(2, 0, 1, 16)?;
+    net.settle()?;
+    net.advance(100);
+    net.up(3, 0, 1, 4)?;
+    net.settle()?;
+    assert_eq!(
+        net.seq_of(1, 0),
+        Some(seq + 1),
+        "a change inside the hold-down"
+    );
+    assert_eq!(
+        net.nodes[0].adjacency_costs().get(&net.id(1)),
+        Cost::new(4).as_ref()
+    );
+
+    net.advance(900);
+    net.settle()?;
+    assert_eq!(net.seq_of(1, 0), Some(seq + 2));
+    assert_eq!(net.cost_of(1, 0, 1), Cost::new(4));
+    Ok(())
+}
+
 /// ADR 0026, S14 with the queue at the adjacency: only when the last link to a peer
 /// ends is what waited for it dropped and counted, once.
 #[test]
 fn what_waited_is_counted_once_when_the_last_link_to_the_peer_ends() -> TestResult {
     let mut net = Net::new(2, config())?;
-    net.up(0, 0, 1, 64)?;
+    net.up(0, 0, 1, 1)?;
     net.up(1, 0, 1, 1)?;
     net.settle()?;
     net.notify(0, 1, "a")?;
     net.notify(0, 1, "b")?;
     net.diagnostics.clear();
     let now = net.now;
-    net.node(0)?.link_down(now, LinkId::from_raw(1));
+    net.node(0)?.link_down(now, LinkId::from_raw(0));
     net.outputs();
     let unsent = |net: &Net| {
         net.diagnostics
@@ -402,14 +528,14 @@ fn what_waited_is_counted_once_when_the_last_link_to_the_peer_ends() -> TestResu
     };
     assert_eq!(unsent(&net), []);
     let now = net.now;
-    net.node(0)?.link_down(now, LinkId::from_raw(0));
+    net.node(0)?.link_down(now, LinkId::from_raw(1));
     net.outputs();
     assert_eq!(
         unsent(&net),
         [(
             0,
             Diagnostic::UnsentAtLinkEnd {
-                link: LinkId::from_raw(0),
+                link: LinkId::from_raw(1),
                 frames: 2,
                 requests: 0,
                 responses: 0,
@@ -474,8 +600,8 @@ fn the_lsdb_is_exchanged_and_an_lsa_flooded_once_per_adjacency_of_two_links() ->
 #[test]
 fn hello_and_dead_intervals_are_each_links_own() -> TestResult {
     let mut net = Net::new(2, config())?;
-    let fast = LinkProfile::new(1, 100, 400)?;
-    let slow = LinkProfile::new(64, 1_000, 4_000)?;
+    let fast = LinkProfile::new(Cost::MIN, 100, 400)?;
+    let slow = LinkProfile::new(Cost::new(64).ok_or("a cost is not 0")?, 1_000, 4_000)?;
     net.up_with(0, (0, fast), (1, fast))?;
     net.up_with(1, (0, slow), (1, slow))?;
     net.transmit(0, 0)?;

@@ -161,6 +161,26 @@ message NodeStatus {
   MessagingCounters messaging = 9;
   // What the coordination layer dropped.
   CoordinationCounters coordination = 10;
+  // Each node of adjacent with what the adjacency to it costs: the cost this
+  // node's link state lists it at (docs/adr/0048).
+  repeated Adjacency adjacencies = 11;
+  // The route to each node of reachable, in ascending order of the node.
+  repeated Route routes = 12;
+}
+
+// An adjacent node and what the adjacency to it costs: the cost its bearer declares
+// for the link that carries the traffic, at least 1 (docs/adr/0048).
+message Adjacency {
+  uint32 node = 1;
+  uint32 cost = 2;
+}
+
+// How this node reaches another: through which adjacent node, and at what cost, the
+// sum of the costs of the adjacencies of the path of least cost (docs/adr/0048).
+message Route {
+  uint32 node = 1;
+  uint32 via = 2;
+  uint64 cost = 3;
 }
 
 // Counts of the messaging layer: links, routes and the messages between nodes.

@@ -9,8 +9,8 @@ use std::fmt;
 
 use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
-    ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList,
-    NodeId, Pattern, Payload, Publish, Subscriptions, Topic,
+    ChannelId, Class, Cost, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS,
+    NeighborList, NodeId, PathCost, Pattern, Payload, Publish, Subscriptions, Topic,
 };
 use model::Counters;
 
@@ -116,6 +116,14 @@ impl fmt::Display for TooManySubscriptions {
 
 impl std::error::Error for TooManySubscriptions {}
 
+/// How this node reaches another: the adjacent peer the path of least cost goes
+/// through, and the cost of that path (docs/adr/0048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Route {
+    via: NodeId,
+    cost: PathCost,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     lsa: VerifiedLsa,
@@ -146,7 +154,7 @@ pub struct Node {
     follow: BTreeMap<NodeId, Use>,
     lsdb: BTreeMap<NodeId, Entry>,
     seq: OwnSeq,
-    routes: BTreeMap<NodeId, NodeId>,
+    routes: BTreeMap<NodeId, Route>,
     next_refresh: Time,
     last_originated: Time,
     origination_pending: bool,
@@ -251,7 +259,7 @@ impl Node {
         }
         self.at(now);
         self.burst = 0;
-        let before = self.adjacent_peers();
+        let before = self.adjacency_costs();
         if self.peers.contains_key(&link) {
             self.remove_link(now, link);
         }
@@ -272,7 +280,7 @@ impl Node {
     pub fn link_down(&mut self, now: Time, link: LinkId) {
         self.at(now);
         self.burst = 0;
-        let before = self.adjacent_peers();
+        let before = self.adjacency_costs();
         self.remove_link(now, link);
         self.after_adjacency_change(now, &before);
         self.after_input(now);
@@ -378,7 +386,7 @@ impl Node {
     pub fn handle_timeout(&mut self, now: Time) {
         self.at(now);
         self.burst = 0;
-        let before = self.adjacent_peers();
+        let before = self.adjacency_costs();
         let dead: Vec<LinkId> = self
             .adjacencies
             .values()
@@ -454,7 +462,7 @@ impl Node {
             if !self.peers.contains_key(&link) {
                 continue;
             }
-            let before = self.adjacent_peers();
+            let before = self.adjacency_costs();
             self.diagnose(Diagnostic::LinkFull { link });
             self.remove_link(now, link);
             self.outputs.push_back(Output::Close { link });
@@ -520,7 +528,7 @@ impl Node {
     /// ```
     /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     /// use messaging_proto::{Config, LinkId, Node, Run, Time};
-    /// use messaging_wire::{Frame, MeshId, NodeId};
+    /// use messaging_wire::{Cost, Frame, MeshId, NodeId};
     ///
     /// let issuer = Issuer::from_seed([9; 32]);
     /// let mesh = MeshId::from_bytes([1; 16]);
@@ -531,7 +539,7 @@ impl Node {
     /// let config = Config::default();
     /// let mut node = Node::new(key, trusted, config, 1, Run::from_raw(1), Time::ZERO)?;
     /// let link = LinkId::from_raw(7);
-    /// node.link_up(Time::ZERO, link, peer, config.link_profile(1)?);
+    /// node.link_up(Time::ZERO, link, peer, config.link_profile(Cost::MIN)?);
     /// let hello = node.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
     /// assert!(matches!(Frame::decode(&hello)?, Frame::Hello(_)));
     /// assert_eq!(node.poll_transmit(Time::ZERO, link), None);
@@ -613,7 +621,31 @@ impl Node {
     /// its route goes through.
     #[must_use]
     pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
-        self.routes.get(dst).and_then(|peer| self.active_link(peer))
+        self.via(*dst).and_then(|peer| self.active_link(&peer))
+    }
+
+    /// The route to `dst`: the adjacent peer the path of least cost goes through, and
+    /// the cost of that path (docs/adr/0048). Of the paths of least cost, the one
+    /// whose first hop has the lowest `NodeId` is taken. `None` if `dst` is this node
+    /// or has no path from it.
+    #[must_use]
+    pub fn route(&self, dst: &NodeId) -> Option<(NodeId, PathCost)> {
+        self.routes.get(dst).map(|route| (route.via, route.cost))
+    }
+
+    fn via(&self, dst: NodeId) -> Option<NodeId> {
+        self.routes.get(&dst).map(|route| route.via)
+    }
+
+    /// The peers with an up, two-way adjacency, each with the adjacency's cost: the
+    /// cost of its active link, the least of its two-way links (docs/adr/0048). This
+    /// node's LSA lists them, once the hold-down lets it be originated.
+    #[must_use]
+    pub fn adjacency_costs(&self) -> BTreeMap<NodeId, Cost> {
+        self.adjacencies
+            .iter()
+            .filter_map(|(peer, adjacency)| Some((*peer, adjacency.cost()?)))
+            .collect()
     }
 
     /// The link that carries the traffic to `peer`: of the two-way links to it, the
@@ -640,7 +672,7 @@ impl Node {
     /// ```
     /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     /// use messaging_proto::{Config, LinkId, Node, Run, Time};
-    /// use messaging_wire::{MeshId, NodeId};
+    /// use messaging_wire::{Cost, MeshId, NodeId};
     ///
     /// let issuer = Issuer::from_seed([9; 32]);
     /// let mesh = MeshId::from_bytes([1; 16]);
@@ -652,8 +684,8 @@ impl Node {
     /// let mut a = Node::new(a_key, trusted.clone(), config, 1, Run::from_raw(1), Time::ZERO)?;
     /// let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
     /// let link = LinkId::from_raw(0);
-    /// a.link_up(Time::ZERO, link, b_id, config.link_profile(1)?);
-    /// b.link_up(Time::ZERO, link, a_id, config.link_profile(1)?);
+    /// a.link_up(Time::ZERO, link, b_id, config.link_profile(Cost::MIN)?);
+    /// b.link_up(Time::ZERO, link, a_id, config.link_profile(Cost::MIN)?);
     /// assert!(!a.is_adjacent(link));
     /// for _ in 0..2 {
     ///     while let Some(frame) = a.poll_transmit(Time::ZERO, link) {
@@ -678,7 +710,7 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, from: Hop, hello: Hello) {
-        let before = self.adjacent_peers();
+        let before = self.adjacency_costs();
         let Some(link) = self.link_mut(from.link) else {
             return;
         };
@@ -842,7 +874,7 @@ impl Node {
         }
         let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));
         let channel = data.channel.map(|stamp| stamp.id);
-        let route = match self.routes.get(&data.dst).copied() {
+        let route = match self.via(data.dst) {
             None => Err(Unroutable::NoRoute),
             Some(_) if data.ttl <= 1 => Err(Unroutable::NoTtl),
             Some(peer) => Ok(peer),
@@ -886,16 +918,21 @@ impl Node {
     /// What follows a change of the links: each adjacency ends the use of a link
     /// that is no longer its active one; a peer that became adjacent is sent the
     /// LSDB once, on the adjacency's queue; and an LSA is originated, or routes
-    /// recomputed, only if the set of adjacent peers changed (docs/adr/0048).
-    fn after_adjacency_change(&mut self, now: Time, before: &BTreeSet<NodeId>) {
+    /// recomputed, only if the set of adjacent peers or the cost of one of their
+    /// adjacencies changed (docs/adr/0048). Either is coalesced by the hold-down.
+    fn after_adjacency_change(&mut self, now: Time, before: &BTreeMap<NodeId, Cost>) {
         for adjacency in self.adjacencies.values_mut() {
             adjacency.settle();
         }
-        let after = self.adjacent_peers();
+        let after = self.adjacency_costs();
         if after == *before {
             return;
         }
-        let joined: Vec<NodeId> = after.difference(before).copied().collect();
+        let joined: Vec<NodeId> = after
+            .keys()
+            .filter(|peer| !before.contains_key(peer))
+            .copied()
+            .collect();
         if !joined.is_empty() {
             let hop_decrement_ms = self.config.hop_decrement_ms;
             let entries: Vec<Entry> = self
@@ -946,7 +983,7 @@ impl Node {
 
     fn originate(&mut self, now: Time) {
         let seq = self.seq.advance();
-        let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
+        let neighbors = NeighborList::new(self.adjacency_costs()).unwrap_or_default();
         let lsa = self.key.sign_lsa(
             seq,
             self.run.as_raw(),
@@ -1026,7 +1063,10 @@ impl Node {
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
             |id| adjacent.contains(id).then_some(*id),
-        );
+        )
+        .into_iter()
+        .map(|(dst, (via, cost))| (dst, Route { via, cost }))
+        .collect();
     }
 
     /// Counts `diagnostic` and hands it to the caller.

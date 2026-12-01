@@ -9,18 +9,21 @@
 //! ADR 0048, stage 2: of the two, the link of least cost carries the traffic; what
 //! waits for the peer outlives the cut of that link and goes on the other, and what
 //! one node sends the other arrives in the order sent across a switch of links.
+//!
+//! ADR 0048, stage 3: an adjacency costs what its active link's bearer declares,
+//! every LSA lists it, and routes follow the paths of least cost.
 
 mod common;
 
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{
-    Builder, Config, Discovery, Event, LinkConfig, LinkProfile, NodeId, QuicBearer, RuntimeConfig,
-    RuntimeError, Status, Topic, start_with, start_with_static,
+    Builder, Config, Cost, Discovery, Event, LinkConfig, LinkProfile, NodeId, QuicBearer,
+    RuntimeConfig, RuntimeError, Status, Topic, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -248,10 +251,32 @@ async fn two_links_to_one_peer_over_two_bearers_are_one_adjacency_that_delivers_
 /// The radio of the stage 2 tests: links of cost 64 that wait for a Hello longer
 /// than one of the slow radio's notifications takes to cross.
 const RADIO: LinkProfile = LinkProfile {
-    cost: 64,
+    cost: cost(64),
     hello_interval_ms: 500,
     dead_interval_ms: 4_000,
 };
+
+/// The cost of a bearer between the wire and the radio: 100 Mbit/s.
+const MID: Cost = Cost::of_rate(100_000_000);
+
+const fn cost(raw: u16) -> NonZeroU16 {
+    match NonZeroU16::new(raw) {
+        Some(cost) => cost,
+        None => NonZeroU16::MIN,
+    }
+}
+
+/// The route node `i` has to node `to`: the node it goes through and its cost.
+fn route(running: &Running, i: usize, to: usize) -> Option<(NodeId, u64)> {
+    running
+        .nodes
+        .get(i)?
+        .status()
+        .routes
+        .into_iter()
+        .find(|route| route.to == id(to))
+        .map(|route| (route.via, route.cost.get()))
+}
 
 /// The hub and node 1, each with a wire bearer of cost 1 and a radio bearer of cost
 /// 64, node 1 dialing the hub on both.
@@ -397,5 +422,135 @@ async fn a_builder_takes_a_quic_bearer_beside_another_and_gives_its_address() ->
     running.advance(Duration::from_secs(2)).await?;
     assert_eq!(running.nodes[1].status().adjacent, vec![id(0)]);
     notified_once(&mut running, 1, 0, b"QUIC alone").await?;
+    Ok(())
+}
+
+/// Stage 3, end to end: a triangle whose direct link, 1 to the hub over the radio,
+/// is dear (64) and whose two-hop path through node 2, over the wire, is cheap (1
+/// each). Each end routes over the cheap path; when the wire between 1 and 2 is
+/// cut, both take the dear radio, and the notifications arrive both ways.
+#[tokio::test(start_paused = true)]
+async fn a_triangle_routes_over_the_cheap_two_hop_path_and_takes_the_dear_link_when_it_is_cut()
+-> TestResult {
+    let (wire, radio) = (Air::new(), Air::new());
+    let hub = Builder::new(config(0))?
+        .bearer(wire.radio(0).0, Vec::new())?
+        .profile(RADIO)
+        .bearer(radio.radio(HUB_ON_RADIO).0, Vec::new())?
+        .start()?;
+    let one = Builder::new(config(1))?
+        .bearer(wire.radio(1).0, Vec::new())?
+        .profile(RADIO)
+        .bearer(radio.radio(ONE_ON_RADIO).0, vec![HUB_ON_RADIO])?
+        .start()?;
+    let two = start_with_static(config(2), wire.radio(2).0, vec![0, 1])?;
+    let mut running = Running::default();
+    for node in [hub, one, two] {
+        running.start(node.node);
+    }
+    assert!(
+        advance_until(&mut running, 1, 5_000, |s| {
+            s.adjacent == [id(0), id(2)] && s.routes.iter().any(|r| r.to == id(0) && r.via == id(2))
+        })
+        .await?,
+        "1 never routed to the hub through 2: {:?}",
+        running.nodes[1].status().routes
+    );
+    running.advance(Duration::from_secs(1)).await?;
+    assert_eq!(route(&running, 1, 0), Some((id(2), 2)));
+    assert_eq!(route(&running, 0, 1), Some((id(2), 2)));
+    assert_eq!(
+        running.nodes[1].status().adjacency_costs,
+        [(id(0), Cost::new(64).ok_or("zero")?), (id(2), Cost::MIN)]
+    );
+    notified_once(&mut running, 1, 0, b"over the wire through 2").await?;
+    notified_once(&mut running, 0, 1, b"back through 2").await?;
+
+    wire.set_range(1, 2, false);
+    assert!(
+        advance_until(&mut running, 1, 5_000, |s| {
+            s.routes.iter().any(|r| r.to == id(0) && r.via == id(0))
+        })
+        .await?,
+        "1 never took the radio once the cheap path was cut"
+    );
+    running.advance(Duration::from_secs(1)).await?;
+    assert_eq!(route(&running, 1, 0), Some((id(0), 64)));
+    assert_eq!(route(&running, 0, 1), Some((id(1), 64)));
+    assert_eq!(route(&running, 1, 2), Some((id(0), 65)));
+    notified_once(&mut running, 1, 0, b"over the radio").await?;
+    notified_once(&mut running, 0, 1, b"back over the radio").await?;
+    Ok(())
+}
+
+/// Stage 3, end to end: node 1 reaches the hub over the wire (1) and the radio (64),
+/// one adjacency of cost 1, and node 2 over a bearer of 100 Mbit/s, cost 16, which
+/// `Builder::cost` gives. Node 2 routes to 1
+/// through the hub (1 + 1). When 1's wire to the hub ends, the radio takes over, 1
+/// lists the hub at 64, and node 2 reroutes over its own link to 1, now the cheaper.
+#[tokio::test(start_paused = true)]
+async fn a_peer_whose_cheap_link_ends_lists_the_dearer_cost_and_the_others_reroute() -> TestResult {
+    let (wire, radio, mid) = (Air::new(), Air::new(), Air::new());
+    let hub = Builder::new(config(0))?
+        .bearer(wire.radio(0).0, Vec::new())?
+        .profile(RADIO)
+        .bearer(radio.radio(HUB_ON_RADIO).0, Vec::new())?
+        .start()?;
+    let one = Builder::new(config(1))?
+        .bearer(wire.radio(1).0, vec![0])?
+        .profile(RADIO)
+        .bearer(radio.radio(ONE_ON_RADIO).0, vec![HUB_ON_RADIO])?
+        .cost(MID)
+        .bearer(mid.radio(ONE_ON_RADIO).0, Vec::new())?
+        .start()?;
+    let two = Builder::new(config(2))?
+        .bearer(wire.radio(2).0, vec![0])?
+        .cost(MID)
+        .bearer(mid.radio(TWO_ON_RADIO).0, vec![ONE_ON_RADIO])?
+        .start()?;
+    let mut running = Running::default();
+    for node in [hub, one, two] {
+        running.start(node.node);
+    }
+    assert!(
+        advance_until(&mut running, 2, 5_000, |s| {
+            s.routes.iter().any(|r| r.to == id(1) && r.via == id(0))
+        })
+        .await?,
+        "2 never routed to 1 through the hub: {:?}",
+        running.nodes[2].status().routes
+    );
+    running.advance(Duration::from_secs(1)).await?;
+    assert_eq!(route(&running, 2, 1), Some((id(0), 2)));
+    let one_lists = |running: &Running| {
+        running.nodes[1]
+            .status()
+            .adjacency_costs
+            .into_iter()
+            .find(|(peer, _)| *peer == id(0))
+            .map(|(_, cost)| cost.get())
+    };
+    assert_eq!(one_lists(&running), Some(1));
+
+    wire.set_range(0, 1, false);
+    assert!(
+        advance_until(&mut running, 2, 5_000, |s| {
+            s.routes.iter().any(|r| r.to == id(1) && r.via == id(1))
+        })
+        .await?,
+        "2 never rerouted to 1 over its own link: {:?}",
+        running.nodes[2].status().routes
+    );
+    running.advance(Duration::from_secs(1)).await?;
+    assert_eq!(
+        one_lists(&running),
+        Some(64),
+        "1 does not list the radio's cost"
+    );
+    assert_eq!(running.nodes[1].status().adjacent, vec![id(0), id(2)]);
+    assert_eq!(route(&running, 2, 1), Some((id(1), 16)));
+    assert_eq!(route(&running, 1, 0), Some((id(2), 17)));
+    notified_once(&mut running, 2, 1, b"over the middle bearer").await?;
+    notified_once(&mut running, 1, 0, b"through 2, not the radio").await?;
     Ok(())
 }

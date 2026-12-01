@@ -70,7 +70,9 @@ pub use messaging_proto::{
 use messaging_proto::{
     Discovery, DiscoveryOutput, LinkKind, LinkProfile, Node, Output, SegmentId, SegmentKind,
 };
-use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
+use messaging_wire::{
+    AddrList, Class, Cost, Frame, MeshId, NodeId, PathCost, Pattern, Payload, Topic,
+};
 
 use crate::rng::SplitMix64;
 
@@ -140,9 +142,20 @@ struct SimLink {
     medium: Option<usize>,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
+    cost_at_a: Cost,
+    cost_at_b: Cost,
 }
 
 impl SimLink {
+    /// The cost `end` declares for this link.
+    fn cost_at(&self, end: usize) -> Cost {
+        if end == self.a {
+            self.cost_at_a
+        } else {
+            self.cost_at_b
+        }
+    }
+
     fn usable(&self) -> bool {
         self.up && !self.silent
     }
@@ -326,6 +339,7 @@ pub struct Sim {
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
     busy_until: BTreeMap<(LinkId, usize), Time>,
+    lsa_bytes: BTreeMap<LinkId, u64>,
 }
 
 impl Sim {
@@ -371,7 +385,7 @@ impl Sim {
         Ok(Self {
             now: Time::ZERO,
             config,
-            profile: config.link_profile(1)?,
+            profile: config.link_profile(Cost::MIN)?,
             trusted,
             seeds,
             ids,
@@ -408,6 +422,7 @@ impl Sim {
             data_fault: None,
             rates: BTreeMap::new(),
             busy_until: BTreeMap::new(),
+            lsa_bytes: BTreeMap::new(),
         })
     }
 
@@ -897,6 +912,13 @@ impl Sim {
             .collect()
     }
 
+    /// The bytes of the LSA frames `link` took, both ends together, since it was
+    /// created: what flooding and the LSDB exchange cost it (docs/adr/0048).
+    #[must_use]
+    pub fn lsa_bytes(&self, link: LinkId) -> u64 {
+        self.lsa_bytes.get(&link).copied().unwrap_or_default()
+    }
+
     /// How many links have been created so far, including ones since closed. A dial
     /// refused by either end creates none.
     #[must_use]
@@ -907,7 +929,14 @@ impl Sim {
     /// Connects nodes `a` and `b` with a new static link of seeded latency (1..=10 ms),
     /// on no medium. With discovery it is reported as [`LinkKind::Static`].
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        self.new_link(a, b, None, None)
+        self.connect_with_costs(a, b, Cost::MIN, Cost::MIN)
+    }
+
+    /// Connects nodes `a` and `b` as [`Sim::connect`] does, with a link whose cost
+    /// `a` declares as `at_a` and `b` as `at_b` (docs/adr/0048). Every other link
+    /// costs [`Cost::MIN`] at both ends.
+    pub fn connect_with_costs(&mut self, a: usize, b: usize, at_a: Cost, at_b: Cost) -> LinkId {
+        self.new_link(a, b, None, None, (at_a, at_b))
     }
 
     fn new_link(
@@ -916,6 +945,7 @@ impl Sim {
         b: usize,
         dialer: Option<usize>,
         medium: Option<usize>,
+        (cost_at_a, cost_at_b): (Cost, Cost),
     ) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
         self.next_link += 1;
@@ -934,6 +964,8 @@ impl Sim {
                 medium,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
+                cost_at_a,
+                cost_at_b,
             },
         );
         self.set_up(id);
@@ -1153,15 +1185,15 @@ impl Sim {
         if let Some(last) = self.last_own_lsa.get_mut(i) {
             *last = None;
         }
-        let attached: Vec<(LinkId, Option<NodeId>)> = self
+        let attached: Vec<(LinkId, Option<NodeId>, Cost)> = self
             .links
             .iter()
             .filter(|(_, l)| l.up)
-            .filter_map(|(id, l)| l.other(i).map(|peer| (*id, self.id(peer))))
+            .filter_map(|(id, l)| l.other(i).map(|peer| (*id, self.id(peer), l.cost_at(i))))
             .collect();
         let now = self.now;
-        let profile = self.profile;
-        for (link, peer) in attached {
+        for (link, peer, cost) in attached {
+            let profile = self.profile_of(cost);
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(i), peer) {
                 node.link_up(now, link, peer, profile);
             }
@@ -1637,7 +1669,8 @@ impl Sim {
     }
 
     /// Checks that every node routes to every other node of its component along a
-    /// shortest path, and has no route to nodes outside it.
+    /// path of least cost, and has no route to nodes outside it (docs/adr/0048).
+    /// With every link of one cost, that is a shortest path.
     ///
     /// # Errors
     ///
@@ -1645,7 +1678,7 @@ impl Sim {
     pub fn check_routes(&self) -> Result<(), Violation> {
         let n = self.nodes.len();
         for src in (0..n).filter(|i| self.is_running(*i)) {
-            let distances = self.hop_distances(src);
+            let distances = self.least_costs(src);
             for dst in (0..n).filter(|d| *d != src && self.is_running(*d)) {
                 let Some(dst_id) = self.id(dst) else {
                     continue;
@@ -1663,6 +1696,7 @@ impl Sim {
                 };
                 let mut at = src;
                 let mut hops = 0usize;
+                let mut cost = PathCost::ZERO;
                 while at != dst {
                     if hops > n {
                         return Err(Violation(format!("loop routing {src} -> {dst}")));
@@ -1674,17 +1708,22 @@ impl Sim {
                         .ok_or_else(|| {
                             Violation(format!("{at} has no route to {dst} (from {src})"))
                         })?;
-                    at = self
+                    let next = self
                         .links
                         .get(&link)
                         .filter(|l| self.carries(l))
                         .and_then(|l| l.other(at))
                         .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
+                    let edge = self
+                        .edge_cost(at, next)
+                        .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
+                    cost = cost.then(edge);
+                    at = next;
                     hops += 1;
                 }
-                if hops != expected {
+                if cost != expected {
                     return Err(Violation(format!(
-                        "{src} -> {dst} takes {hops} hops, shortest is {expected}"
+                        "{src} -> {dst} costs {cost} over {hops} hops, the least cost is {expected}"
                     )));
                 }
             }
@@ -1726,6 +1765,7 @@ impl Sim {
         l.last_arrival_at_a = self.now;
         l.last_arrival_at_b = self.now;
         let (a, b, dialer, epoch) = (l.a, l.b, l.dialer, l.epoch);
+        let costs = (l.cost_at_b, l.cost_at_a);
         let now = self.now;
         if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
             self.datagrams.insert(
@@ -1735,8 +1775,8 @@ impl Sim {
             self.next_event += 1;
         }
         let ids = (self.id(b), self.id(a));
-        let profile = self.profile;
-        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+        let profiles = (self.profile_of(costs.1), self.profile_of(costs.0));
+        for (end, peer, profile) in [(a, ids.0, profiles.0), (b, ids.1, profiles.1)] {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
                 node.link_up(now, link, peer, profile);
             }
@@ -1923,6 +1963,9 @@ impl Sim {
             let frame = Frame::decode(&bytes).ok();
             if let Some(Frame::Lsa(lsa)) = &frame {
                 self.count_origination(i, lsa.body.origin, lsa.body.seq);
+                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                let sum = self.lsa_bytes.entry(link).or_default();
+                *sum = sum.saturating_add(len);
             }
             let publish = match &frame {
                 Some(Frame::Publish(publish)) => Some((publish.body.origin, publish.body.seq)),
@@ -2118,7 +2161,7 @@ impl Sim {
             self.drain(to);
             return;
         }
-        self.new_link(from, to, Some(from), Some(medium));
+        self.new_link(from, to, Some(from), Some(medium), (Cost::MIN, Cost::MIN));
     }
 
     fn start_discovery(
@@ -2214,6 +2257,52 @@ impl Sim {
         self.next_event += 1;
     }
 
+    /// The profile of a link of `cost`, with the timing of every other link.
+    fn profile_of(&self, cost: Cost) -> LinkProfile {
+        self.config.link_profile(cost).unwrap_or(self.profile)
+    }
+
+    /// The cost of the edge between `a` and `b` as routing weighs it
+    /// (docs/adr/0048): at each end, the least cost that end declares of the links
+    /// between them that carry; of the two, the greater. `None` if no link between
+    /// them carries.
+    #[must_use]
+    pub fn edge_cost(&self, a: usize, b: usize) -> Option<Cost> {
+        let carrying: Vec<&SimLink> = self
+            .links
+            .values()
+            .filter(|l| self.carries(l) && l.other(a) == Some(b))
+            .collect();
+        let at_a = carrying.iter().map(|l| l.cost_at(a)).min()?;
+        let at_b = carrying.iter().map(|l| l.cost_at(b)).min()?;
+        Some(at_a.max(at_b))
+    }
+
+    /// The cost of the least-cost path from `start` to every node it reaches over
+    /// carrying links, by [`Sim::edge_cost`].
+    #[must_use]
+    pub fn least_costs(&self, start: usize) -> BTreeMap<usize, PathCost> {
+        let mut neighbours: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for l in self.links.values().filter(|l| self.carries(l)) {
+            neighbours.entry(l.a).or_default().insert(l.b);
+            neighbours.entry(l.b).or_default().insert(l.a);
+        }
+        let mut done = BTreeMap::new();
+        let mut queue = BTreeSet::from([(PathCost::ZERO, start)]);
+        while let Some((cost, u)) = queue.pop_first() {
+            if done.contains_key(&u) {
+                continue;
+            }
+            done.insert(u, cost);
+            for v in neighbours.get(&u).into_iter().flatten() {
+                if let (false, Some(edge)) = (done.contains_key(v), self.edge_cost(u, *v)) {
+                    queue.insert((cost.then(edge), *v));
+                }
+            }
+        }
+        done
+    }
+
     fn hop_distances(&self, start: usize) -> BTreeMap<usize, usize> {
         let mut dist = BTreeMap::from([(start, 0usize)]);
         let mut queue = VecDeque::from([start]);
@@ -2294,7 +2383,10 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
 
 /// What every segment of the simulation is to discovery: an interface of one
 /// bearer, of cost 1, so a node dials a peer on one of the media they share.
-const SEGMENT_KIND: SegmentKind = SegmentKind { bearer: 0, cost: 1 };
+const SEGMENT_KIND: SegmentKind = SegmentKind {
+    bearer: 0,
+    cost: Cost::MIN,
+};
 
 /// How the end `end` of `l` reports it to discovery: dialed on the segment of its
 /// medium by the dialer, accepted by the other end, static without a dialer.

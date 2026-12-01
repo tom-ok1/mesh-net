@@ -10,8 +10,8 @@ use messaging_proto::{
     Timeout,
 };
 use messaging_wire::{
-    Class, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload, Publish, Subscriptions,
-    Topic,
+    Class, Cost, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload, Publish,
+    Subscriptions, Topic,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -80,7 +80,7 @@ impl Harness {
             keys,
             lsa_seqs: vec![0; usize::from(n)],
             now: Time::ZERO,
-            profile: config.link_profile(1)?,
+            profile: config.link_profile(Cost::MIN)?,
         };
         for peer in 1..usize::from(n) {
             let raw = u64::try_from(peer)?;
@@ -136,7 +136,7 @@ impl Harness {
         let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
             seq,
             PEER_RUN,
-            NeighborList::new(ids)?,
+            NeighborList::new(ids.into_iter().map(|id| (id, Cost::MIN)))?,
             Subscriptions::new(patterns)?,
             lifetime_ms,
         );

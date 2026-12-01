@@ -4,8 +4,22 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
-    ChannelId, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, ResponseToken, Topic,
+    ChannelId, Cost, Event, MAX_SUBSCRIPTIONS, NodeId, PathCost, Pattern, RequestId, ResponseToken,
+    Topic,
 };
+
+/// How a node reaches another: through which adjacent peer, and at what cost
+/// (docs/adr/0048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The node routed to.
+    pub to: NodeId,
+    /// The adjacent peer the route goes through, the first hop of the path of least
+    /// cost.
+    pub via: NodeId,
+    /// The cost of that path: the sum of the costs of its adjacencies.
+    pub cost: PathCost,
+}
 
 /// A snapshot of the node's view of the mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,8 +28,14 @@ pub struct Status {
     pub node_id: NodeId,
     /// Peers with an up, two-way adjacency.
     pub adjacent: Vec<NodeId>,
+    /// Each peer of [`Status::adjacent`] with what the adjacency to it costs: the
+    /// cost of its active link, which this node's LSA lists (docs/adr/0048).
+    pub adjacency_costs: Vec<(NodeId, Cost)>,
     /// Nodes this node currently has a route to.
     pub reachable: Vec<NodeId>,
+    /// The route to each node this node has one to, in ascending order of the node
+    /// (docs/adr/0048).
+    pub routes: Vec<Route>,
     /// Origins of every LSA held, including this node's own.
     pub known: Vec<NodeId>,
     /// Nodes discovery currently knows on some interface, or linked; empty without

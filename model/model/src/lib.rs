@@ -18,14 +18,16 @@
 
 use std::fmt;
 
+mod cost;
 mod error;
 mod message;
 mod messaging;
 mod topic;
 
+pub use cost::{Cost, PathCost};
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
-pub use messaging::{Counters, Messaging, NextEvent, RequestError, RuntimeError, Status};
+pub use messaging::{Counters, Messaging, NextEvent, RequestError, Route, RuntimeError, Status};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 /// The largest application payload, the same for a notification, a request, a

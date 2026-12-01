@@ -280,7 +280,7 @@ impl Plan {
 
     fn bearer(&self, i: usize, dial: Vec<usize>, config: &Config) -> TestResult<Box<dyn Bearer>> {
         let profile = LinkProfile {
-            cost: 1,
+            cost: std::num::NonZeroU16::MIN,
             hello_interval_ms: config.hello_interval_ms,
             dead_interval_ms: config.dead_interval_ms,
         };

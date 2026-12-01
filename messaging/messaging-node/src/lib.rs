@@ -68,9 +68,9 @@ pub use messaging_proto::{
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
-    ChannelId, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
-    NextEvent, NodeId, Pattern, RequestError, RequestId, ResponseToken, RuntimeError, Status,
-    Topic,
+    ChannelId, Cost, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
+    NextEvent, NodeId, PathCost, Pattern, RequestError, RequestId, ResponseToken, RuntimeError,
+    Status, Topic,
 };
 
 /// How a node finds its neighbours besides the static `dial` list.
@@ -358,9 +358,11 @@ pub struct StartedWith {
 /// Links to one peer over several bearers are one adjacency: the peer is a neighbour
 /// while any of them is up, and nothing sent to it arrives twice (docs/adr/0019, L12).
 /// Of its two-way links the one of least cost carries the traffic, and when it ends
-/// the next carries what still waits (docs/adr/0048). A bearer's links cost 1 and take
-/// their timing from [`LinkConfig::protocol`], unless [`Builder::profile`] gave it
-/// another [`LinkProfile`] just before it was added.
+/// the next carries what still waits (docs/adr/0048). A bearer's links cost
+/// [`Cost::MIN`] and take their timing from [`LinkConfig::protocol`], unless
+/// [`Builder::cost`] or [`Builder::profile`] gave it another just before it was
+/// added. An adjacency costs what its active link costs, every node's LSA lists that
+/// cost, and routes and delivery trees follow the paths of least cost.
 ///
 /// The raw transports must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
 /// order or fail, and must fail rather than wait forever on a silent peer
@@ -434,6 +436,37 @@ impl Builder {
     /// default again. Checked when the node starts.
     #[must_use]
     pub fn profile(mut self, profile: LinkProfile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Gives the next bearer added links of `cost`, with the Hello and dead intervals
+    /// of [`LinkConfig::protocol`] (docs/adr/0048): a coarse step by the order of
+    /// magnitude of the bearer's nominal rate, as [`Cost::of_rate`] gives it. Only
+    /// that bearer, as [`Builder::profile`], which it replaces.
+    ///
+    /// ```no_run
+    /// use messaging_node::{Builder, Cost, LinkConfig, RawTransport};
+    ///
+    /// # fn demo<Q: RawTransport, R: RawTransport>(
+    /// #     wired: Q, radio: R, config: LinkConfig, peer: Q::Addr, far: R::Addr,
+    /// # ) -> Result<(), messaging_node::StartError> {
+    /// let started = Builder::new(config)?
+    ///     .cost(Cost::of_rate(1_000_000_000))
+    ///     .bearer(wired, vec![peer])?
+    ///     .cost(Cost::of_rate(9_600))
+    ///     .bearer(radio, vec![far])?
+    ///     .start()?;
+    /// # drop(started);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn cost(mut self, cost: Cost) -> Self {
+        let profile = LinkProfile {
+            cost: cost.into(),
+            ..profile_of(&self.settings.protocol)
+        };
         self.profile = Some(profile);
         self
     }
@@ -627,7 +660,7 @@ struct Settings {
 /// The profile of a bearer whose links follow the node's protocol timing.
 fn profile_of(protocol: &Config) -> LinkProfile {
     LinkProfile {
-        cost: 1,
+        cost: Cost::MIN.into(),
         hello_interval_ms: protocol.hello_interval_ms,
         dead_interval_ms: protocol.dead_interval_ms,
     }

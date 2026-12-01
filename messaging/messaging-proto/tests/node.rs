@@ -6,7 +6,7 @@ mod members;
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Run, Time};
 use messaging_wire::{
-    Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
+    Class, Cost, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -48,7 +48,9 @@ fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
 }
 
 fn profile() -> LinkProfile {
-    Config::default().link_profile(1).unwrap_or_default()
+    Config::default()
+        .link_profile(Cost::MIN)
+        .unwrap_or_default()
 }
 
 struct Harness {
@@ -112,7 +114,7 @@ impl Harness {
         let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
             seq,
             1,
-            NeighborList::new(ids)?,
+            NeighborList::new(ids.into_iter().map(|id| (id, Cost::MIN)))?,
             Subscriptions::default(),
             lifetime_ms,
         );
@@ -205,7 +207,7 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let peer = h.id(1).unwrap();
     h.node.link_up(h.now, link, peer, profile());
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(first, [7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(first, [8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
     let hello = Frame::Hello(Hello {
         heard: false,
@@ -213,7 +215,7 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     });
     h.node.receive(h.now, link, &hello.encode());
     let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
-    assert_eq!(second, [7, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(second, [8, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
 #[test]
@@ -457,7 +459,7 @@ fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult 
     let lsa = stranger.sign_lsa(
         1,
         1,
-        NeighborList::new([h.id(1)?])?,
+        NeighborList::new([(h.id(1)?, Cost::MIN)])?,
         Subscriptions::default(),
         50_000,
     );
@@ -490,7 +492,7 @@ fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_n
     let lsa = h.keys.get(1).ok_or("no such key")?.sign_lsa(
         1,
         1,
-        NeighborList::new([h.node.node_id(), stranger])?,
+        NeighborList::new([(h.node.node_id(), Cost::MIN), (stranger, Cost::MIN)])?,
         Subscriptions::default(),
         50_000,
     );

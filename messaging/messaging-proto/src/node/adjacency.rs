@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use messaging_wire::{Frame, NodeId, Takeover};
+use messaging_wire::{Cost, Frame, NodeId, Takeover};
 
 use super::LinkId;
 use super::schedule::Schedule;
@@ -182,6 +182,13 @@ impl Adjacency {
             .filter(|(_, link)| link.two_way())
             .min_by_key(|(id, link)| (link.profile.cost(), **id))
             .map(|(id, _)| *id)
+    }
+
+    /// What the adjacency costs: the cost of its active link, the least of its
+    /// two-way links, or `None` if no link is two-way (docs/adr/0048).
+    pub(super) fn cost(&self) -> Option<Cost> {
+        let active = self.active()?;
+        self.links.get(&active).map(|link| link.profile.cost())
     }
 
     /// The link a diagnostic of the adjacency's queue names: the active one, else

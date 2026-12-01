@@ -133,7 +133,8 @@ whose kind is one the client declared. It maps each call to the raw interface of
 coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
 `task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. `GetStatus`
 is `messaging_status` and `counters` as they are: the nodes adjacent, reachable,
-known and discovered, and each count of what the two layers dropped, timed out or
+known and discovered, the cost of each adjacency and the route to each reachable
+node with its cost (docs/adr/0048), and each count of what the two layers dropped, timed out or
 sent again since the node started (docs/adr/0045). Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
@@ -149,8 +150,8 @@ service, installs nothing.
 Embedders program against model's port `Messaging`, which messaging-node re-exports
 with the values it names (`Event`, `Topic`, `Pattern`, `Status`): `subscribe` and
 `unsubscribe` to exact or prefix patterns, and `publish` on a topic to the nodes that
-subscribe to it, along a delivery tree every node computes from its LSDB
-(docs/adr/0013). A node also sends requests, which it retries until they are answered,
+subscribe to it, along a delivery tree every node computes from its LSDB, over paths
+of least cost (docs/adr/0013, docs/adr/0048). A node also sends requests, which it retries until they are answered,
 reach their deadline or are given up (`abandon`, docs/adr/0026), notifications and
 responses, and orders what arrives on the channels it opened (`request`, `notify`,
 `respond`, `open_channel`, `close_channel`, docs/adr/0021). They embed messaging-node in their own process. Whoever uses a node
@@ -222,12 +223,23 @@ without touching messaging-proto or messaging-runtime.
   (cost, `LinkId`) is the active one, derived each time and never stored: it alone takes
   from the adjacency's queue in `poll_transmit`, and every other link carries Hellos only.
   The LSDB is sent and an LSA flooded once per adjacency. When the active link ends,
-  the next takes over the queue and no LSA is originated; when the last link ends, what
-  waited is counted. What a node sends a peer is read there in the order sent across a
+  the next takes over the queue, and an LSA is originated only if the adjacency's cost
+  changed; when the last link ends, what waited is counted. What a node sends a peer is read there in the order sent across a
   change of the active link: the sender ends the use of the old link with a Handoff on it
   and starts the new one with a Takeover that names it, and the receiver holds what
   follows the Takeover until it has read that Handoff or the old link has ended
   (docs/adr/0048).
+- An adjacency costs what its active link costs: model's `Cost`, never zero, a coarse
+  step by the order of magnitude of the bearer's nominal rate (`Cost::of_rate`: 1 at
+  10 Gbit/s, four times as much a decade slower). A node's LSA lists each neighbour
+  with that cost (frame version 8), and originates again, within the hold-down, when
+  the set of neighbours or one of their costs changes. Routing weighs an edge, two
+  nodes whose LSAs list each other, at the greater of the two costs; a route is the
+  path of least cost (Dijkstra, summed as a `PathCost` of 64 bits), the first hop of
+  lowest `NodeId` among equals, and the delivery tree of a publish is built over the
+  same costs (docs/adr/0013, docs/adr/0048). With every link of one cost, routes and
+  trees are those of hop count. The ttl counts hops, so `default_ttl` must cover the
+  hops of the longest least-cost path.
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours (ADR 0004, ADR 0007) follows the same split: messaging-link defines the

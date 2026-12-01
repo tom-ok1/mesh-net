@@ -87,7 +87,8 @@ pub use messaging_node::{
 };
 use messaging_node::{Discovery, NodeConfig};
 pub use model::{
-    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
+    Cost, Counters as MessagingCounters, Messaging, NodeId, PathCost, Route, RuntimeError,
+    Status as MessagingStatus,
 };
 use model::{Event as MessagingEvent, RequestId};
 use tokio::sync::{broadcast, mpsc, oneshot};

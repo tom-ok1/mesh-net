@@ -2,14 +2,15 @@ use crate::error::{DecodeError, DecodeErrorKind};
 use crate::member::MeshId;
 use crate::reader::Reader;
 use crate::types::{
-    ChannelId, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern,
-    PatternKind, Payload, RequestId, Signature, Subscriptions, Topic,
+    COSTS_PER_NEIGHBOR, ChannelId, Cost, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Neighbor,
+    NeighborList, NodeId, Pattern, PatternKind, Payload, RequestId, Signature, Subscriptions,
+    Topic,
 };
 use std::num::NonZeroU64;
 
 /// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030,
 /// docs/adr/0042, docs/adr/0044, docs/adr/0048).
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
@@ -33,7 +34,7 @@ const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
 const CLASS_RESPONSE: u8 = 2;
 
-const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v4";
+const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v5";
 const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 
 /// One message on a link.
@@ -142,7 +143,7 @@ pub struct Hello {
 ///     neighbors: NeighborList::default(),
 ///     subscriptions: Subscriptions::default(),
 /// };
-/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-lsa-v4"));
+/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-lsa-v5"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LsaBody {
@@ -153,7 +154,7 @@ pub struct LsaBody {
     /// The run of the origin that signed this LSA: drawn at random once per start
     /// (docs/adr/0021).
     pub run: u64,
-    /// The origin's up adjacencies.
+    /// The origin's up adjacencies, each with its cost.
     pub neighbors: NeighborList,
     /// The patterns the origin subscribes to (docs/adr/0013).
     pub subscriptions: Subscriptions,
@@ -161,7 +162,8 @@ pub struct LsaBody {
 
 impl LsaBody {
     /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq, run, neighbors and subscriptions (docs/adr/0044).
+    /// origin, seq, run, the number of neighbors, the number of costs each has, the
+    /// neighbors with their costs, and subscriptions (docs/adr/0044, docs/adr/0048).
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + MeshId::LEN + self.encoded_len());
@@ -178,7 +180,14 @@ impl LsaBody {
             .iter()
             .map(|p| 2 + p.as_bytes().len())
             .sum();
-        NodeId::LEN + 8 + 8 + 2 + self.neighbors.len() * NodeId::LEN + 1 + patterns
+        NodeId::LEN
+            + 8
+            + 8
+            + 2
+            + 1
+            + self.neighbors.len() * (NodeId::LEN + Cost::LEN)
+            + 1
+            + patterns
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -186,8 +195,10 @@ impl LsaBody {
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.run.to_be_bytes());
         out.extend_from_slice(&self.neighbors.wire_count().to_be_bytes());
-        for id in self.neighbors.as_slice() {
-            out.extend_from_slice(&id.to_be_bytes());
+        out.push(COSTS_PER_NEIGHBOR);
+        for neighbor in self.neighbors.as_slice() {
+            out.extend_from_slice(&neighbor.id.to_be_bytes());
+            out.extend_from_slice(&neighbor.cost.to_be_bytes());
         }
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
@@ -205,20 +216,28 @@ impl LsaBody {
         if usize::from(count) > MAX_NEIGHBORS {
             return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
         }
-        let mut ids = Vec::with_capacity(usize::from(count));
+        let costs = r.u8()?;
+        if costs != COSTS_PER_NEIGHBOR {
+            return Err(DecodeError::new(DecodeErrorKind::UnsupportedCostCount(
+                costs,
+            )));
+        }
+        let mut entries: Vec<Neighbor> = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
             let id = NodeId::from_be_bytes(r.array()?);
-            if ids.last().is_some_and(|prev| *prev >= id) {
+            if entries.last().is_some_and(|prev| prev.id >= id) {
                 return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
             }
-            ids.push(id);
+            let cost = Cost::from_be_bytes(r.array()?)
+                .ok_or_else(|| DecodeError::new(DecodeErrorKind::ZeroCost))?;
+            entries.push(Neighbor { id, cost });
         }
         let subscriptions = decode_subscriptions(r)?;
         Ok(Self {
             origin,
             seq,
             run,
-            neighbors: NeighborList::from_canonical(ids, count),
+            neighbors: NeighborList::from_canonical(entries, count),
             subscriptions,
         })
     }

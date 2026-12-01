@@ -1,10 +1,10 @@
 use std::num::NonZeroU64;
 
 use messaging_wire::{
-    CapacityError, ChannelId, ChannelStamp, Class, Data, DecodeErrorKind, Frame, Hello, Lsa,
-    LsaBody, LsaRequest, MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS,
-    MAX_TOPIC_LEN, MeshId, NeighborList, NodeId, Pattern, Payload, Publish, PublishBody, RequestId,
-    Signature, Subscriptions, Takeover, Topic, VERSION,
+    COSTS_PER_NEIGHBOR, CapacityError, ChannelId, ChannelStamp, Class, Cost, Data, DecodeErrorKind,
+    Frame, Hello, Lsa, LsaBody, LsaRequest, MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN,
+    MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshId, NeighborList, NodeId, Pattern, Payload, Publish,
+    PublishBody, RequestId, Signature, Subscriptions, Takeover, Topic, VERSION,
 };
 use proptest::prelude::*;
 
@@ -14,6 +14,15 @@ fn id(b: u8) -> NodeId {
 
 fn node_id() -> impl Strategy<Value = NodeId> {
     any::<u16>().prop_map(NodeId::from_raw)
+}
+
+fn cost() -> impl Strategy<Value = Cost> {
+    (1..=u16::MAX).prop_filter_map("a cost is not zero", Cost::new)
+}
+
+/// Neighbours of cost 1.
+fn of_cost_one(ids: Vec<NodeId>) -> Vec<(NodeId, Cost)> {
+    ids.into_iter().map(|id| (id, Cost::MIN)).collect()
 }
 
 fn topic_bytes() -> impl Strategy<Value = Vec<u8>> {
@@ -53,7 +62,7 @@ fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
             origin: id(9),
             seq: 3,
             run: 4,
-            neighbors: NeighborList::new(neighbors)?,
+            neighbors: NeighborList::new(of_cost_one(neighbors))?,
             subscriptions: Subscriptions::default(),
         },
         signature: Signature::from_bytes([5; 64]),
@@ -70,7 +79,7 @@ fn frame() -> impl Strategy<Value = Frame> {
         any::<u32>(),
         node_id(),
         (any::<u64>(), any::<u64>()),
-        proptest::collection::vec(node_id(), 0..40),
+        proptest::collection::vec((node_id(), cost()), 0..40),
         subscriptions(),
         any::<[u8; 32]>(),
     )
@@ -250,11 +259,14 @@ proptest! {
     }
 
     #[test]
-    fn neighbor_list_is_sorted_and_deduplicated(ns in proptest::collection::vec(node_id(), 0..64)) {
+    fn neighbor_list_is_sorted_and_deduplicated_keeping_the_least_cost(
+        ns in proptest::collection::vec((node_id(), cost()), 0..64),
+    ) {
         let list = NeighborList::new(ns.clone()).unwrap();
-        prop_assert!(list.as_slice().windows(2).all(|w| w[0] < w[1]));
-        for n in &ns {
-            prop_assert!(list.contains(n));
+        prop_assert!(list.as_slice().windows(2).all(|w| w[0].id < w[1].id));
+        for (n, _) in &ns {
+            let least = ns.iter().filter(|(m, _)| m == n).map(|(_, c)| *c).min();
+            prop_assert_eq!(list.cost(n), least);
         }
     }
 }
@@ -266,16 +278,57 @@ fn unsupported_version_is_rejected() {
         link: 0,
     })
     .encode();
-    bytes[0] = 8;
+    bytes[0] = 9;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
-        DecodeErrorKind::UnsupportedVersion(8)
+        DecodeErrorKind::UnsupportedVersion(9)
     );
 }
 
 #[test]
+fn a_version_7_frame_is_rejected_the_lsa_whose_neighbours_had_no_cost_included() {
+    assert_eq!(VERSION, 8);
+    let lsa_v7 = cat(&[
+        &[7, 2],
+        &[0, 0, 0, 9],
+        &[0xaa; 2],
+        &[0; 8],
+        &[0; 8],
+        &[0, 1],
+        &[0x11; 2],
+        &[0],
+        &[0x5c; 64],
+    ]);
+    assert_eq!(
+        Frame::decode(&lsa_v7).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(7)
+    );
+    for f in [
+        Frame::Hello(Hello {
+            heard: true,
+            link: 0,
+        }),
+        Frame::Handoff,
+        Frame::Takeover(Takeover {
+            link: 1,
+            handoff: 1,
+        }),
+        golden_lsa().unwrap(),
+        golden_publish().unwrap(),
+        golden_notification().unwrap(),
+        golden_lsa_request(),
+    ] {
+        let mut bytes = f.encode();
+        bytes[0] = 7;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedVersion(7)
+        );
+    }
+}
+
+#[test]
 fn a_version_6_frame_is_rejected_the_hello_that_gave_no_link_number_included() {
-    assert_eq!(VERSION, 7);
     let hello_v6 = [6, 1, 1];
     assert_eq!(
         Frame::decode(&hello_v6).unwrap_err().kind(),
@@ -424,15 +477,15 @@ fn a_version_1_frame_is_rejected_hello_included() {
 #[test]
 fn unknown_kind_is_rejected() {
     assert_eq!(
-        Frame::decode(&[7, 0]).unwrap_err().kind(),
+        Frame::decode(&[8, 0]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(0)
     );
     assert_eq!(
-        Frame::decode(&[7, 4]).unwrap_err().kind(),
+        Frame::decode(&[8, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[7, 9]).unwrap_err().kind(),
+        Frame::decode(&[8, 9]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(9)
     );
 }
@@ -451,7 +504,7 @@ fn invalid_heard_flag_is_rejected() {
     );
 }
 
-const NEIGHBORS_AT: usize = 2 + 4 + 2 + 8 + 8 + 2;
+const NEIGHBORS_AT: usize = 2 + 4 + 2 + 8 + 8 + 2 + 1;
 
 #[test]
 fn unsorted_neighbors_are_rejected() {
@@ -466,7 +519,7 @@ fn unsorted_neighbors_are_rejected() {
 #[test]
 fn duplicate_neighbors_are_rejected() {
     let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
-    bytes[NEIGHBORS_AT + 2..NEIGHBORS_AT + 4].copy_from_slice(&[1; 2]);
+    bytes[NEIGHBORS_AT + 4..NEIGHBORS_AT + 6].copy_from_slice(&[1; 2]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::NeighborsNotCanonical
@@ -474,10 +527,34 @@ fn duplicate_neighbors_are_rejected() {
 }
 
 #[test]
+fn a_neighbour_of_cost_zero_is_rejected() {
+    let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
+    bytes[NEIGHBORS_AT + 6..NEIGHBORS_AT + 8].copy_from_slice(&[0; 2]);
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::ZeroCost
+    );
+    assert_eq!(Cost::new(0), None);
+}
+
+#[test]
+fn an_lsa_giving_each_neighbour_another_number_of_costs_is_rejected() {
+    assert_eq!(COSTS_PER_NEIGHBOR, 1);
+    for costs in [0, 2, 255] {
+        let mut bytes = lsa_frame(vec![id(1)]).unwrap().encode();
+        bytes[NEIGHBORS_AT - 1] = costs;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedCostCount(costs)
+        );
+    }
+}
+
+#[test]
 fn neighbor_count_above_limit_is_rejected_before_reading_ids() {
     let mut bytes = lsa_frame(vec![]).unwrap().encode();
     let count = u16::try_from(MAX_NEIGHBORS + 1).unwrap();
-    bytes[NEIGHBORS_AT - 2..NEIGHBORS_AT].copy_from_slice(&count.to_be_bytes());
+    bytes[NEIGHBORS_AT - 3..NEIGHBORS_AT - 1].copy_from_slice(&count.to_be_bytes());
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::TooManyNeighbors
@@ -508,14 +585,14 @@ fn largest_lsa_fits_in_a_frame_and_round_trips() {
     assert_eq!(lsa.body.subscriptions.len(), MAX_SUBSCRIPTIONS);
     let f = Frame::Lsa(lsa);
     let bytes = f.encode();
-    assert_eq!(bytes.len(), 6_363);
+    assert_eq!(bytes.len(), 6_363 + 1 + 2 * MAX_NEIGHBORS);
     assert!(bytes.len() <= MAX_FRAME_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
 
 #[test]
 fn too_many_neighbors_cannot_be_built() {
-    let ns = (0..=MAX_NEIGHBORS).map(|i| NodeId::from_raw(u16::try_from(i).unwrap()));
+    let ns = (0..=MAX_NEIGHBORS).map(|i| (NodeId::from_raw(u16::try_from(i).unwrap()), Cost::MIN));
     assert_eq!(
         NeighborList::new(ns).unwrap_err().rejected_len(),
         MAX_NEIGHBORS + 1
@@ -642,7 +719,7 @@ fn signing_bytes_are_tagged_body_encoding() {
     let Frame::Lsa(lsa) = &f else { unreachable!() };
     let bytes = f.encode();
     let body = &bytes[2 + 4..bytes.len() - 64];
-    let mut expected = b"mesh-lsa-v4".to_vec();
+    let mut expected = b"mesh-lsa-v5".to_vec();
     expected.extend_from_slice(mesh().as_bytes());
     expected.extend_from_slice(body);
     assert_eq!(lsa.body.signing_bytes(&mesh()), expected);
@@ -671,6 +748,11 @@ fn signing_bytes_differ_between_meshes() {
     );
 }
 
+const COST_0X4000: Cost = match Cost::new(0x4000) {
+    Some(cost) => cost,
+    None => Cost::MAX,
+};
+
 fn golden_lsa() -> Result<Frame, CapacityError> {
     Ok(Frame::Lsa(Lsa {
         lifetime_ms: 0x0102_0304,
@@ -678,7 +760,7 @@ fn golden_lsa() -> Result<Frame, CapacityError> {
             origin: id(0xaa),
             seq: 0x0506_0708_090a_0b0c,
             run: 0x1112_1314_1516_1718,
-            neighbors: NeighborList::new([id(0x22), id(0x11)])?,
+            neighbors: NeighborList::new([(id(0x22), COST_0X4000), (id(0x11), Cost::MIN)])?,
             subscriptions: Subscriptions::new([
                 Pattern::prefix(b"dr".to_vec())?,
                 Pattern::exact(b"drone-a".to_vec())?,
@@ -699,7 +781,7 @@ fn hello_matches_the_adr_layout() {
         heard: true,
         link: 0x0102_0304_0506_0708,
     });
-    let golden = [7, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8];
+    let golden = [8, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 
@@ -707,7 +789,7 @@ fn hello_matches_the_adr_layout() {
         heard: false,
         link: 9,
     });
-    let golden = [7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+    let golden = [8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
@@ -717,22 +799,22 @@ fn a_hello_is_eleven_bytes_and_names_no_node() {
     for heard in [false, true] {
         assert_eq!(Frame::Hello(Hello { heard, link: 3 }).encode().len(), 11);
     }
-    let with_a_node = cat(&[&[7, 1, 1], &[0; 8], &[0xbb; 2]]);
+    let with_a_node = cat(&[&[8, 1, 1], &[0; 8], &[0xbb; 2]]);
     assert!(Frame::decode(&with_a_node).is_err());
 }
 
 #[test]
 fn handoff_and_takeover_match_the_adr_layout() {
-    assert_eq!(Frame::Handoff.encode(), [7, 7]);
-    assert_eq!(Frame::decode(&[7, 7]).unwrap(), Frame::Handoff);
-    assert!(Frame::decode(&[7, 7, 0]).is_err());
+    assert_eq!(Frame::Handoff.encode(), [8, 7]);
+    assert_eq!(Frame::decode(&[8, 7]).unwrap(), Frame::Handoff);
+    assert!(Frame::decode(&[8, 7, 0]).is_err());
 
     let f = Frame::Takeover(Takeover {
         link: 0x0102_0304_0506_0708,
         handoff: 2,
     });
     let golden = cat(&[
-        &[7, 8],
+        &[8, 8],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[0, 0, 0, 0, 0, 0, 0, 2],
     ]);
@@ -744,14 +826,17 @@ fn handoff_and_takeover_match_the_adr_layout() {
 #[test]
 fn lsa_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 2],
+        &[8, 2],
         &[1, 2, 3, 4],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
+        &[1],
         &[0x11; 2],
+        &[0, 1],
         &[0x22; 2],
+        &[0x40, 0],
         &[2],
         &[0, 3],
         b"car",
@@ -769,14 +854,17 @@ fn lsa_signing_bytes_match_the_adr() {
         unreachable!()
     };
     let golden = cat(&[
-        b"mesh-lsa-v4",
+        b"mesh-lsa-v5",
         &[0x4d; 16],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
+        &[1],
         &[0x11; 2],
+        &[0, 1],
         &[0x22; 2],
+        &[0x40, 0],
         &[2],
         &[0, 3],
         b"car",
@@ -828,7 +916,7 @@ fn golden_response() -> Result<Frame, Box<dyn std::error::Error>> {
 
 #[test]
 fn a_notification_without_a_channel_matches_the_adr_layout() {
-    let golden = cat(&[&[7, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
+    let golden = cat(&[&[8, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
     assert_eq!(golden_notification().unwrap().encode(), golden);
     assert_eq!(
         Frame::decode(&golden).unwrap(),
@@ -839,7 +927,7 @@ fn a_notification_without_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_request_on_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 3],
+        &[8, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -862,7 +950,7 @@ fn a_request_on_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_response_without_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 3],
+        &[8, 3],
         &[0xaa; 2],
         &[0xbb; 2],
         &[7],
@@ -943,7 +1031,7 @@ fn golden_publish() -> Result<Frame, CapacityError> {
 #[test]
 fn publish_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 5],
+        &[8, 5],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[9],
@@ -987,7 +1075,7 @@ const TOPIC_LEN_AT: usize = 2 + 2 + 8 + 1;
 
 #[test]
 fn publish_with_an_empty_topic_is_rejected() {
-    let bytes = cat(&[&[7, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
+    let bytes = cat(&[&[8, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidTopicLength
@@ -1009,12 +1097,13 @@ fn publish_with_a_topic_longer_than_64_bytes_is_rejected() {
 
 fn lsa_with_raw_patterns(count: u8, patterns: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = cat(&[
-        &[7, 2],
+        &[8, 2],
         &[0, 0, 0, 9],
         &[0xaa; 2],
         &[0; 8],
         &[0; 8],
         &[0, 0],
+        &[1],
         &[count],
     ]);
     for (kind, pattern) in patterns {
@@ -1243,7 +1332,7 @@ fn golden_lsa_request() -> Frame {
 #[test]
 fn an_lsa_request_matches_the_adr_layout() {
     let golden = cat(&[
-        &[7, 6],
+        &[8, 6],
         &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],

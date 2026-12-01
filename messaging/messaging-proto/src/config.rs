@@ -1,5 +1,7 @@
 use std::fmt;
 
+use messaging_wire::Cost;
+
 /// The default of [`Config::link_message_bytes`]: 4 MiB (docs/adr/0026, S7).
 pub const LINK_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The default of [`Config::link_publish_bytes`]: 1 MiB (docs/adr/0026, S8).
@@ -36,8 +38,12 @@ pub struct Config {
     /// Changes inside this window are coalesced into one origination at its end, so
     /// many links coming up together do not flood one LSA each.
     pub lsa_holddown_ms: u64,
-    /// The ttl of Data frames this node originates. Also the largest network diameter,
-    /// in hops, that LSAs are guaranteed to reach before expiring.
+    /// The ttl of the Data, Publish and LSA request frames this node originates: the
+    /// most hops a frame crosses. A route is the path of least cost, which may have
+    /// more hops than the shortest (docs/adr/0048), so this must be at least the hops
+    /// of the longest least-cost path of the mesh, not only its diameter. Also the
+    /// most hops, at [`Config::hop_decrement_ms`] each, an LSA is guaranteed to cross
+    /// before it expires.
     pub default_ttl: u8,
     /// The most bytes the requests, responses and notifications waiting for one peer
     /// may add up to, as encoded frames. Every link to a peer they pass it on is
@@ -74,7 +80,7 @@ impl Config {
     /// # Errors
     ///
     /// As [`LinkProfile::new`].
-    pub fn link_profile(&self, cost: u32) -> Result<LinkProfile, ConfigError> {
+    pub fn link_profile(&self, cost: Cost) -> Result<LinkProfile, ConfigError> {
         LinkProfile::new(cost, self.hello_interval_ms, self.dead_interval_ms)
     }
 
@@ -137,30 +143,35 @@ impl Config {
 /// What a link declares of itself (docs/adr/0048): its cost, the lower the better,
 /// how often it sends a Hello and how long it may go without a frame from its peer
 /// before it ends. A node takes one with each link in
-/// [`Node::link_up`](crate::Node::link_up); every link keeps its own timing.
+/// [`Node::link_up`](crate::Node::link_up); every link keeps its own timing, and an
+/// adjacency costs what its active link costs.
 ///
 /// ```
 /// use messaging_proto::LinkProfile;
+/// use messaging_wire::Cost;
 ///
-/// let radio = LinkProfile::new(64, 5_000, 20_000)?;
-/// assert_eq!((radio.cost(), radio.hello_interval_ms(), radio.dead_interval_ms()), (64, 5_000, 20_000));
-/// assert!(LinkProfile::new(1, 1_000, 1_000).is_err());
-/// assert!(LinkProfile::new(1, 0, 1_000).is_err());
+/// let radio = LinkProfile::new(Cost::of_rate(9_600), 5_000, 20_000)?;
+/// assert_eq!(
+///     (radio.cost().get(), radio.hello_interval_ms(), radio.dead_interval_ms()),
+///     (16_384, 5_000, 20_000)
+/// );
+/// assert!(LinkProfile::new(Cost::MIN, 1_000, 1_000).is_err());
+/// assert!(LinkProfile::new(Cost::MIN, 0, 1_000).is_err());
 /// # Ok::<(), messaging_proto::ConfigError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkProfile {
-    cost: u32,
+    cost: Cost,
     hello_interval_ms: u64,
     dead_interval_ms: u64,
 }
 
 impl Default for LinkProfile {
-    /// Cost 1, and the Hello and dead intervals of [`Config::default`].
+    /// [`Cost::MIN`], and the Hello and dead intervals of [`Config::default`].
     fn default() -> Self {
         let config = Config::default();
         Self {
-            cost: 1,
+            cost: Cost::MIN,
             hello_interval_ms: config.hello_interval_ms,
             dead_interval_ms: config.dead_interval_ms,
         }
@@ -176,7 +187,7 @@ impl LinkProfile {
     /// [`ConfigError`] if the Hello interval is not positive or the dead interval is
     /// not longer than it.
     pub fn new(
-        cost: u32,
+        cost: Cost,
         hello_interval_ms: u64,
         dead_interval_ms: u64,
     ) -> Result<Self, ConfigError> {
@@ -199,7 +210,7 @@ impl LinkProfile {
 
     /// What a link of this profile costs.
     #[must_use]
-    pub const fn cost(self) -> u32 {
+    pub const fn cost(self) -> Cost {
         self.cost
     }
 

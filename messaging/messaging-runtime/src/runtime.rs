@@ -15,7 +15,7 @@ use messaging_proto::{
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::{Messaging, NextEvent, RequestError, RuntimeError, Status};
+use model::{Messaging, NextEvent, RequestError, Route, RuntimeError, Status};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tracing::field::{Empty, display};
@@ -584,6 +584,13 @@ impl Messaging for LinkRuntime {
             .copied()
             .filter(|id| self.node.next_hop(id).is_some())
             .collect();
+        let routes = known
+            .iter()
+            .filter_map(|to| {
+                let (via, cost) = self.node.route(to)?;
+                Some(Route { to: *to, via, cost })
+            })
+            .collect();
         let discovered = self
             .discovering
             .as_ref()
@@ -593,7 +600,9 @@ impl Messaging for LinkRuntime {
         Status {
             node_id: self.node.node_id(),
             adjacent: self.node.adjacent_peers().into_iter().collect(),
+            adjacency_costs: self.node.adjacency_costs().into_iter().collect(),
             reachable,
+            routes,
             known,
             discovered,
             subscriptions: self.node.subscriptions().count(),
@@ -671,7 +680,7 @@ impl LinkRuntime {
     pub fn add_bearer(&mut self, bearer: Box<dyn Bearer>) -> Result<BearerId, ConfigError> {
         let declared = bearer.profile();
         let profile = LinkProfile::new(
-            declared.cost,
+            declared.cost.into(),
             declared.hello_interval_ms,
             declared.dead_interval_ms,
         )?;
@@ -903,7 +912,7 @@ impl LinkRuntime {
                 if self.admit(now, peer, source) {
                     let id = LinkId::from_raw(self.next_link);
                     self.next_link += 1;
-                    let cost = profile.cost();
+                    let cost = profile.cost().get();
                     let span = info_span!(
                         parent: &self.span,
                         "link",

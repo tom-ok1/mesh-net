@@ -7,7 +7,8 @@
 //!
 //! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
-//! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. Each
+//! comes up, least-cost paths over the costs each LSA gives its adjacencies
+//! (docs/adr/0048) and hop-by-hop relaying of Data frames. Each
 //! start of a node is a [`Run`], signed into its LSA (docs/adr/0021); what arrives for
 //! the node leaves as [`Output::Event`]. Over Data frames it sends requests, which it
 //! retries until they are answered or reach their deadline, notifications and
@@ -41,7 +42,7 @@
 //! ```
 //! use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 //! use messaging_proto::{Config, LinkId, Node, Run, Time};
-//! use messaging_wire::{MeshId, NodeId};
+//! use messaging_wire::{Cost, MeshId, NodeId};
 //!
 //! let issuer = Issuer::from_seed([9; 32]);
 //! let mesh = MeshId::from_bytes([1; 16]);
@@ -54,7 +55,7 @@
 //! let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;
 //!
 //! let link = LinkId::from_raw(7);
-//! node.link_up(Time::ZERO, link, peer, Config::default().link_profile(1)?);
+//! node.link_up(Time::ZERO, link, peer, Config::default().link_profile(Cost::MIN)?);
 //! assert!(node.poll_transmit(Time::ZERO, link).is_some());
 //! assert!(node.poll_transmit(Time::ZERO, LinkId::from_raw(8)).is_none());
 //! # Ok::<(), Box<dyn std::error::Error>>(())

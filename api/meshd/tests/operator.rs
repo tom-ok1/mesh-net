@@ -618,7 +618,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     let mut b = Daemon::run(&["--config", &b_config], None)?;
     b.listen().await?;
 
-    let linked = "      1  adjacent  reachable\n";
+    let linked = "      1  adjacent  reachable  via 1, cost 1, adjacency 1\n";
     let mut probe = tokio::time::interval(Duration::from_millis(50));
     let printed = tokio::time::timeout(DEADLINE, async {
         loop {
@@ -644,7 +644,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     let a_prints = text(&by_socket.stdout);
     assert!(a_prints.starts_with("node 1\n"), "{a_prints}");
     assert!(
-        a_prints.contains("      2  adjacent  reachable\n"),
+        a_prints.contains("      2  adjacent  reachable  via 2, cost 1, adjacency 1\n"),
         "{a_prints}"
     );
 

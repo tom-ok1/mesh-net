@@ -77,7 +77,7 @@ impl Node {
             self.diagnose(dropped(LsaRequestDrop::NotNewer));
             return;
         }
-        let Some(to) = self.routes.get(&origin).copied() else {
+        let Some(to) = self.via(origin) else {
             self.diagnose(dropped(LsaRequestDrop::NoRoute));
             return;
         };
