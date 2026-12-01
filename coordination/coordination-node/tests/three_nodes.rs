@@ -8,6 +8,8 @@
 //! wall time (docs/adr/0015). Only the test through `start` runs over QUIC on
 //! loopback: two nodes started from `Config` alone exchange an entity.
 
+mod members;
+
 use std::time::Duration;
 
 use coordination_node::{
@@ -15,8 +17,9 @@ use coordination_node::{
     NewEntity, Outcome, Pattern, Seen, StartedOn, Subscription, TaskKind, TaskState, TaskType,
     accepts, decode_body, encode_body,
 };
+use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{LinkConfig, node_id, start_with_static};
+use messaging_node::{LinkConfig, start_with_static};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -74,7 +77,7 @@ async fn publish_pump(
 }
 
 fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
-    LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect())
+    members::link_config(seed, trust)
 }
 
 /// Starts a node on the station of `air` named by the first byte of its seed, and
@@ -396,10 +399,23 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult {
     let (sa, sb) = ([65; 32], [66; 32]);
-    let mut b_config = Config::new(sb, "127.0.0.1:0".parse()?, vec![node_id(sa)]);
+    let records = members::records(&[sa, sb]);
+    let mut b_config = Config::new(
+        sb,
+        "127.0.0.1:0".parse()?,
+        members::MESH,
+        members::issuer(),
+        records.clone(),
+    );
     b_config.discover = false;
     let b = coordination_node::start(b_config)?;
-    let mut a_config = Config::new(sa, "127.0.0.1:0".parse()?, vec![node_id(sb)]);
+    let mut a_config = Config::new(
+        sa,
+        "127.0.0.1:0".parse()?,
+        members::MESH,
+        members::issuer(),
+        records,
+    );
     a_config.discover = false;
     a_config.dial = vec![b.local_addr];
     let a = coordination_node::start(a_config)?;

@@ -77,7 +77,7 @@ impl RequestId {
 /// ```
 /// use model::{ChannelId, NodeId, RequestId, ResponseToken};
 ///
-/// let a = NodeId::from_bytes([1; 32]);
+/// let a = NodeId::from_raw(1);
 /// let token = ResponseToken::new(a, RequestId::from_raw(3), Some(ChannelId::from_bytes([9; 16])));
 /// assert_eq!(token.claimed(), a);
 /// assert_eq!(token.request(), RequestId::from_raw(3));
@@ -127,7 +127,7 @@ impl ResponseToken {
 /// ```
 /// use model::{Event, NodeId};
 ///
-/// let a = NodeId::from_bytes([1; 32]);
+/// let a = NodeId::from_raw(1);
 /// let event = Event::Notification { claimed: a, channel: None, payload: b"hi".to_vec() };
 /// assert!(matches!(event, Event::Notification { claimed, .. } if claimed == a));
 /// ```

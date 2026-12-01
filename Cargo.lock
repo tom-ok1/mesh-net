@@ -836,6 +836,7 @@ dependencies = [
  "futures-util",
  "messaging-identity",
  "messaging-link",
+ "messaging-wire",
  "rustls",
  "tokio",
 ]

@@ -24,14 +24,14 @@ pub const MAX_OPEN_CHANNELS: usize = 4_096;
 /// use messaging_proto::MessageError;
 /// use messaging_wire::NodeId;
 ///
-/// let dst = NodeId::from_bytes([3; 32]);
+/// let dst = NodeId::from_raw(3);
 /// assert!(MessageError::NoRoute(dst).to_string().contains("no route"));
 /// assert!(MessageError::TooManyChannels.to_string().contains("4096"));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MessageError {
-    /// The node is outside the trust list (M1).
+    /// No member record holds the node (M1).
     NotFound(NodeId),
     /// No route to the node is known now (M2).
     NoRoute(NodeId),
@@ -49,7 +49,7 @@ pub enum MessageError {
 impl fmt::Display for MessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MessageError::NotFound(node) => write!(f, "{node} is not trusted"),
+            MessageError::NotFound(node) => write!(f, "{node} is not a member"),
             MessageError::NoRoute(node) => write!(f, "no route to {node}"),
             MessageError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")

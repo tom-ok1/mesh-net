@@ -12,16 +12,16 @@ fn id(s: &str) -> Result<EntityId, InvalidEntityId> {
 
 fn envelope(bytes: &mut Vec<u8>, task: u8) {
     bytes.extend([task; 16]);
-    bytes.extend([2; 32]);
-    bytes.extend([3; 32]);
+    bytes.extend([2; 2]);
+    bytes.extend([3; 2]);
     bytes.extend([1, b'b']);
     bytes.extend([0, 0, 0, 0, 0, 0, 0, 6]);
 }
 
-const CANCEL_FLAGS_AT: usize = 2 + 16 + 32 + 32 + 2 + 8 + 8;
+const CANCEL_FLAGS_AT: usize = 2 + 16 + 2 + 2 + 2 + 8 + 8;
 
 fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
-    let mut entity = vec![3, 1];
+    let mut entity = vec![4, 1];
     entity.extend([0, 0, 0, 0, 0, 0, 0, 2]);
     entity.extend([0, 0, 0, 0, 0, 0, 0, 3]);
     entity.push(1);
@@ -30,23 +30,23 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
     entity.extend([0, 0, 0, 0, 0, 0, 0, 5]);
     entity.extend([0, 1, b'x']);
 
-    let mut create = vec![3, 2];
+    let mut create = vec![4, 2];
     envelope(&mut create, 1);
     create.extend([0, 2, b'g', b'o']);
 
-    let mut status = vec![3, 4];
+    let mut status = vec![4, 4];
     envelope(&mut status, 9);
     status.extend([6, 0, 2, b'o', b'k']);
 
-    let mut cancel = vec![3, 5];
+    let mut cancel = vec![4, 5];
     envelope(&mut cancel, 5);
     cancel.extend([0, 0, 0, 0, 0, 0, 0, 7]);
     cancel.push(1);
 
-    let mut unknown = vec![3, 6];
+    let mut unknown = vec![4, 6];
     unknown.extend([9; 16]);
 
-    let mut receipt = vec![3, 7];
+    let mut receipt = vec![4, 7];
     receipt.extend([8; 16]);
 
     Ok(vec![
@@ -64,8 +64,8 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
         (
             Message::Create(Create {
                 task: TaskId::from_bytes([1; 16]),
-                author: NodeId::from_bytes([2; 32]),
-                owner: NodeId::from_bytes([3; 32]),
+                author: NodeId::from_be_bytes([2; 2]),
+                owner: NodeId::from_be_bytes([3; 2]),
                 assignee: id("b")?,
                 kind: TaskKind::from_raw(6),
                 spec: b"go".to_vec(),
@@ -75,8 +75,8 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
         (
             Message::Status(TaskStatus {
                 task: TaskId::from_bytes([9; 16]),
-                author: NodeId::from_bytes([2; 32]),
-                owner: NodeId::from_bytes([3; 32]),
+                author: NodeId::from_be_bytes([2; 2]),
+                owner: NodeId::from_be_bytes([3; 2]),
                 assignee: id("b")?,
                 kind: TaskKind::from_raw(6),
                 state: TaskState::Done(Outcome::Cancelled),
@@ -87,8 +87,8 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
         (
             Message::Cancel(Cancel {
                 task: TaskId::from_bytes([5; 16]),
-                author: NodeId::from_bytes([2; 32]),
-                owner: NodeId::from_bytes([3; 32]),
+                author: NodeId::from_be_bytes([2; 2]),
+                owner: NodeId::from_be_bytes([3; 2]),
                 assignee: id("b")?,
                 kind: TaskKind::from_raw(6),
                 remaining_ms: 7,
@@ -134,8 +134,8 @@ fn every_state_round_trips() {
     let message = |state| {
         Message::Status(TaskStatus {
             task: TaskId::from_bytes([0; 16]),
-            author: NodeId::from_bytes([1; 32]),
-            owner: NodeId::from_bytes([1; 32]),
+            author: NodeId::from_raw(1),
+            owner: NodeId::from_raw(1),
             assignee: id("e").unwrap(),
             kind: TaskKind::from_raw(0),
             state,
@@ -178,11 +178,11 @@ fn trailing_bytes_are_rejected() {
 
 #[test]
 fn unknown_version_and_kind_are_rejected() {
-    assert_eq!(FORMAT_VERSION, 3);
+    assert_eq!(FORMAT_VERSION, 4);
     let mut bytes = golden_of(6).unwrap();
+    bytes[0] = 5;
+    assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(5)));
     bytes[0] = 4;
-    assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(4)));
-    bytes[0] = 3;
     for kind in [0, 8, 9, 0xff] {
         bytes[1] = kind;
         assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownKind(kind)));
@@ -191,10 +191,29 @@ fn unknown_version_and_kind_are_rejected() {
 
 #[test]
 fn the_retired_query_kind_is_unknown() {
-    let mut query = vec![3, 3];
+    let mut query = vec![4, 3];
     query.extend([7; 16]);
     query.push(1);
     assert_eq!(Message::decode(&query), Err(DecodeError::UnknownKind(3)));
+}
+
+#[test]
+fn a_version_3_message_that_wrote_its_nodes_in_32_bytes_is_rejected() {
+    let mut v3_create = vec![3, 2];
+    v3_create.extend([1; 16]);
+    v3_create.extend([2; 32]);
+    v3_create.extend([3; 32]);
+    v3_create.extend([1, b'b']);
+    v3_create.extend([0, 0, 0, 0, 0, 0, 0, 6]);
+    v3_create.extend([0, 2, b'g', b'o']);
+    assert_eq!(
+        Message::decode(&v3_create),
+        Err(DecodeError::UnknownVersion(3))
+    );
+    for (_, mut bytes) in golden().unwrap() {
+        bytes[0] = 3;
+        assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(3)));
+    }
 }
 
 #[test]
@@ -270,7 +289,7 @@ fn invalid_fields_are_rejected() {
         Message::decode(&live),
         Err(DecodeError::Invalid("live flag"))
     );
-    let id_at = 2 + 16 + 32 + 32;
+    let id_at = 2 + 16 + 2 + 2;
     for kind in [2, 4, 5] {
         let bytes = golden_of(kind).unwrap();
         let mut empty_id = bytes[..id_at].to_vec();
@@ -377,8 +396,8 @@ mod prop {
         #[test]
         fn task_messages_round_trip(
             task in any::<[u8; 16]>(),
-            author in any::<[u8; 32]>(),
-            owner in any::<[u8; 32]>(),
+            author in any::<u16>(),
+            owner in any::<u16>(),
             assignee in "[a-z0-9/-]{1,64}",
             kind in any::<u64>(),
             remaining_ms in any::<u64>(),
@@ -387,8 +406,8 @@ mod prop {
             bytes in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
             let task = TaskId::from_bytes(task);
-            let author = NodeId::from_bytes(author);
-            let owner = NodeId::from_bytes(owner);
+            let author = NodeId::from_raw(author);
+            let owner = NodeId::from_raw(owner);
             let assignee = id(&assignee).unwrap();
             let kind = TaskKind::from_raw(kind);
             let messages = [

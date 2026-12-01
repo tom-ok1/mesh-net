@@ -17,13 +17,22 @@
 //! moves bytes, and the node authenticates and encrypts every link itself with the
 //! same TLS 1.3 as over QUIC, so the embedder never handles keys.
 //!
+//! A node joins one mesh: it is given the mesh's id, the public key of the mesh's
+//! issuer and the member records the issuer signed, its own among them
+//! (docs/adr/0044). It is the member whose record holds its key.
+//!
 //! ```no_run
-//! use messaging_node::{NodeConfig, Topic, node_id};
+//! use messaging_node::{Issuer, MeshId, NodeConfig, NodeId, Topic, public_key};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let seed = [7; 32];
-//! let peer = node_id([8; 32]);
-//! let config = NodeConfig::new(seed, "[::]:7300".parse()?, vec![peer]);
+//! let issuer = Issuer::from_seed([9; 32]);
+//! let mesh = MeshId::from_bytes([1; 16]);
+//! let (seed, peer) = ([7; 32], [8; 32]);
+//! let members = vec![
+//!     issuer.issue(mesh, NodeId::from_raw(1), public_key(seed), 1)?,
+//!     issuer.issue(mesh, NodeId::from_raw(2), public_key(peer), 1)?,
+//! ];
+//! let config = NodeConfig::new(seed, "[::]:7300".parse()?, mesh, issuer.public_key(), members);
 //! let mut node = messaging_node::start(config)?.node;
 //! node.subscribe("drone**".parse()?)?;
 //! node.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec())?;
@@ -36,13 +45,14 @@
 use std::fmt;
 use std::net::SocketAddr;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Membership, NodeKey};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
+pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
 pub use messaging_link::{
     Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
     LinkSender, MAX_MESSAGE_LEN, RawTransport,
@@ -54,6 +64,7 @@ pub use messaging_proto::{
     Config, DiscoveryConfig, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
 };
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
+pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
     ChannelId, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
     NextEvent, NodeId, Pattern, RequestError, RequestId, ResponseToken, RuntimeError, Status,
@@ -86,8 +97,13 @@ pub struct NodeConfig {
     /// The QUIC listen address, normally `[::]:port` (dual-stack). With discovery, its
     /// port is announced with each interface's link-local address.
     pub listen: SocketAddr,
-    /// The other trusted nodes. This node's own id is always trusted.
-    pub trust: Vec<NodeId>,
+    /// The mesh this node joins (docs/adr/0044).
+    pub mesh: MeshId,
+    /// The public key of the mesh's issuer, which signs every member record.
+    pub issuer: [u8; 32],
+    /// The member records of the mesh, this node's own among them. For one node the
+    /// record of the highest revision counts.
+    pub members: Vec<MemberRecord>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
     /// Neighbour discovery; every non-loopback interface on [`DEFAULT_BEACON_PORT`]
@@ -107,14 +123,23 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    /// A node with the given key, listen address and trusted peers, discovering on
-    /// every non-loopback interface with default timing and no static dials.
+    /// A node with the given key and listen address, a member of `mesh` by the
+    /// records `members` that `issuer` signed, discovering on every non-loopback
+    /// interface with default timing and no static dials.
     #[must_use]
-    pub fn new(seed: [u8; 32], listen: SocketAddr, trust: Vec<NodeId>) -> Self {
+    pub fn new(
+        seed: [u8; 32],
+        listen: SocketAddr,
+        mesh: MeshId,
+        issuer: [u8; 32],
+        members: Vec<MemberRecord>,
+    ) -> Self {
         Self {
             seed,
             listen,
-            trust,
+            mesh,
+            issuer,
+            members,
             dial: Vec::new(),
             discovery: Discovery::LinkLocal {
                 interfaces: InterfaceSelection::All,
@@ -126,17 +151,6 @@ impl NodeConfig {
             link_send_window: DEFAULT_SEND_WINDOW,
         }
     }
-}
-
-/// The id of the node whose key has this seed.
-///
-/// ```
-/// assert_eq!(messaging_node::node_id([1; 32]), messaging_node::node_id([1; 32]));
-/// assert_ne!(messaging_node::node_id([1; 32]), messaging_node::node_id([2; 32]));
-/// ```
-#[must_use]
-pub fn node_id(seed: [u8; 32]) -> NodeId {
-    NodeKey::from_seed(seed).node_id()
 }
 
 /// A started node: own `node`, call it, and await [`Messaging::next`] for as long as
@@ -189,10 +203,11 @@ impl std::error::Error for StartError {
 ///
 /// # Errors
 ///
-/// Returns [`StartError`] if a trusted id is not a usable key, the configuration is
+/// Returns [`StartError`] if a member record cannot be held ([`MembershipError`]),
+/// no record holds this node's key ([`NotAMemberError`]), the configuration is
 /// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let trusted = trust_list(config.seed, &config.trust)?;
+    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
     let mut link = QuinnConfig::default();
     link.send_window = config.link_send_window;
     let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
@@ -230,10 +245,14 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
 /// Build it with [`LinkConfig::new`] and adjust the public fields.
 ///
 /// ```
-/// use messaging_node::{LinkConfig, node_id};
+/// use messaging_node::{Issuer, LinkConfig, MeshId, NodeId, public_key};
 ///
-/// let config = LinkConfig::<u16>::new([7; 32], vec![node_id([8; 32])]);
+/// let issuer = Issuer::from_seed([9; 32]);
+/// let mesh = MeshId::from_bytes([1; 16]);
+/// let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
+/// let config = LinkConfig::<u16>::new([7; 32], mesh, issuer.public_key(), vec![me]);
 /// assert!(config.dial.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -241,8 +260,13 @@ pub struct LinkConfig<A> {
     /// The 32-byte Ed25519 secret seed of this node's key. Only the node uses it; the
     /// raw channels never see it.
     pub seed: [u8; 32],
-    /// The other trusted nodes. This node's own id is always trusted.
-    pub trust: Vec<NodeId>,
+    /// The mesh this node joins (docs/adr/0044).
+    pub mesh: MeshId,
+    /// The public key of the mesh's issuer, which signs every member record.
+    pub issuer: [u8; 32],
+    /// The member records of the mesh, this node's own among them. For one node the
+    /// record of the highest revision counts.
+    pub members: Vec<MemberRecord>,
     /// Addresses of the raw transport's own kind to keep a link to regardless of
     /// discovery.
     pub dial: Vec<A>,
@@ -261,12 +285,15 @@ pub struct LinkConfig<A> {
 }
 
 impl<A> LinkConfig<A> {
-    /// A node with the given key and trusted peers, default timing and no static dials.
+    /// A node with the given key, a member of `mesh` by the records `members` that
+    /// `issuer` signed, with default timing and no static dials.
     #[must_use]
-    pub fn new(seed: [u8; 32], trust: Vec<NodeId>) -> Self {
+    pub fn new(seed: [u8; 32], mesh: MeshId, issuer: [u8; 32], members: Vec<MemberRecord>) -> Self {
         Self {
             seed,
-            trust,
+            mesh,
+            issuer,
+            members,
             dial: Vec::new(),
             neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
@@ -304,14 +331,14 @@ pub struct StartedWith {
 ///
 /// # Errors
 ///
-/// Returns [`StartError`] if a trusted id is not a usable key or the configuration is
-/// invalid.
+/// Returns [`StartError`] if a member record cannot be held, no record holds this
+/// node's key, or the configuration is invalid.
 ///
 /// ```no_run
 /// use messaging_node::{LinkBeacon, LinkConfig, RawTransport, start_with};
 ///
-/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, peer: messaging_node::NodeId) -> Result<(), messaging_node::StartError> {
-/// let mut node = start_with(LinkConfig::new([7; 32], vec![peer]), raw, beacon)?.node;
+/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, config: LinkConfig<R::Addr>) -> Result<(), messaging_node::StartError> {
+/// let mut node = start_with(config, raw, beacon)?.node;
 /// let running = node.next();
 /// # drop(running);
 /// # Ok(())
@@ -336,14 +363,13 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`StartError`] if a trusted id is not a usable key or the configuration is
-/// invalid.
+/// Returns [`StartError`] if a member record cannot be held, no record holds this
+/// node's key, or the configuration is invalid.
 ///
 /// ```no_run
 /// use messaging_node::{LinkConfig, RawTransport, start_with_static};
 ///
-/// # fn demo<R: RawTransport>(raw: R, peer: messaging_node::NodeId, addr: R::Addr) -> Result<(), messaging_node::StartError> {
-/// let mut config = LinkConfig::new([7; 32], vec![peer]);
+/// # fn demo<R: RawTransport>(raw: R, mut config: LinkConfig<R::Addr>, addr: R::Addr) -> Result<(), messaging_node::StartError> {
 /// config.dial.push(addr);
 /// let node = start_with_static(config, raw)?;
 /// # drop(node);
@@ -360,23 +386,29 @@ pub fn start_with_static<R: RawTransport>(
 
 struct Settings<A> {
     seed: [u8; 32],
-    trusted: TrustedKeys,
+    trusted: Membership,
     dial: Vec<A>,
     neighbours: DiscoveryConfig,
     protocol: Config,
     runtime: RuntimeConfig,
 }
 
-fn trust_list(seed: [u8; 32], trust: &[NodeId]) -> Result<TrustedKeys, StartError> {
-    let me = NodeKey::from_seed(seed).node_id();
-    TrustedKeys::new(trust.iter().copied().chain([me])).map_err(StartError::new)
+fn membership(
+    seed: [u8; 32],
+    mesh: MeshId,
+    issuer: [u8; 32],
+    members: Vec<MemberRecord>,
+) -> Result<Membership, StartError> {
+    let members = Membership::new(issuer, mesh, members).map_err(StartError::new)?;
+    NodeKey::new(seed, &members).map_err(StartError::new)?;
+    Ok(members)
 }
 
 fn secure<R: RawTransport>(
     config: LinkConfig<R::Addr>,
     raw: R,
 ) -> Result<(Settings<R::Addr>, Secured<R>), StartError> {
-    let trusted = trust_list(config.seed, &config.trust)?;
+    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
     let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
     let settings = Settings {
         seed: config.seed,
@@ -398,7 +430,7 @@ where
     T: Transport,
     B: Beacon<Addr = T::Addr>,
 {
-    let key = NodeKey::from_seed(settings.seed);
+    let key = NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?;
     let me = key.node_id();
     let started = wall_clock_ms();
     let run = Run::from_raw(random_run().map_err(StartError::new)?);
@@ -417,10 +449,9 @@ where
             (runtime.take_notices(), Box::new(runtime))
         }
         Some(beacon) => {
-            let rng_seed =
-                started ^ u64::from_be_bytes(*me.as_bytes().first_chunk().unwrap_or(&[0; 8]));
+            let rng_seed = started ^ u64::from(me.as_raw());
             let discovery = NeighbourDiscovery::new(
-                NodeKey::from_seed(settings.seed),
+                NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
                 settings.trusted,
                 settings.neighbours,
                 started,

@@ -6,7 +6,7 @@ mod schedule;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use messaging_identity::{NodeKey, TrustedKeys, VerifiedLsa};
+use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
     ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList,
     NodeId, Pattern, Payload, Publish, Subscriptions, Topic,
@@ -136,7 +136,7 @@ struct Entry {
 #[derive(Debug)]
 pub struct Node {
     key: NodeKey,
-    trusted: TrustedKeys,
+    members: Membership,
     config: Config,
     run: Run,
     links: BTreeMap<LinkId, LinkState>,
@@ -175,7 +175,7 @@ impl Node {
     /// Returns [`ConfigError`] if `config` fails [`Config::validate`].
     pub fn new(
         key: NodeKey,
-        trusted: TrustedKeys,
+        members: Membership,
         config: Config,
         started_ms: u64,
         run: Run,
@@ -184,7 +184,7 @@ impl Node {
         config.validate()?;
         let mut node = Self {
             key,
-            trusted,
+            members,
             config,
             run,
             links: BTreeMap::new(),
@@ -225,13 +225,21 @@ impl Node {
         self.run
     }
 
+    /// The members of this node's mesh: whose links, LSAs and publishes it takes
+    /// (docs/adr/0044).
+    #[must_use]
+    pub fn membership(&self) -> &Membership {
+        &self.members
+    }
+
     /// A link to the authenticated `peer` came up. It owes a Hello at once, which
     /// [`Node::poll_transmit`] makes when the link takes it.
     ///
-    /// The link layer has proven `peer` holds that key (ADR 0002). A link to an
-    /// untrusted key or to this node itself is ignored.
+    /// The link layer has proven `peer` holds the key its member record binds it to
+    /// (ADR 0002, ADR 0044). A link to a node that is not a member or to this node
+    /// itself is ignored.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
-        if peer == self.node_id() || !self.trusted.contains(&peer) {
+        if peer == self.node_id() || !self.members.contains(&peer) {
             return;
         }
         self.at(now);
@@ -270,9 +278,8 @@ impl Node {
     ///
     /// Every frame of the link's peer that decodes shows the peer is there and keeps
     /// the link from the dead interval, since on a slow link a Hello can wait behind
-    /// other frames for longer than that; a Hello that names another sender does not.
-    /// Only a Hello says whom the peer hears, so only a Hello makes the adjacency
-    /// two-way.
+    /// other frames for longer than that. Only a Hello says whether the peer hears
+    /// this node, so only a Hello makes the adjacency two-way.
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.links.contains_key(&link) {
             return;
@@ -280,9 +287,7 @@ impl Node {
         self.at(now);
         self.burst = 0;
         let frame = Frame::decode(bytes);
-        if frame
-            .as_ref()
-            .is_ok_and(|decoded| !matches!(decoded, Frame::Hello(_)))
+        if frame.is_ok()
             && let Some(state) = self.links.get_mut(&link)
         {
             state.last_heard = now;
@@ -458,13 +463,16 @@ impl Node {
     /// dropped and leaves as an [`Output::Diagnostic`].
     ///
     /// ```
-    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     /// use messaging_proto::{Config, LinkId, Node, Run, Time};
-    /// use messaging_wire::Frame;
+    /// use messaging_wire::{Frame, MeshId, NodeId};
     ///
-    /// let key = NodeKey::from_seed([1; 32]);
-    /// let peer = NodeKey::from_seed([2; 32]).node_id();
-    /// let trusted = TrustedKeys::new([key.node_id(), peer])?;
+    /// let issuer = Issuer::from_seed([9; 32]);
+    /// let mesh = MeshId::from_bytes([1; 16]);
+    /// let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
+    /// let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
+    /// let key = NodeKey::new([1; 32], &trusted)?;
+    /// let peer = NodeId::from_raw(2);
     /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
     /// let link = LinkId::from_raw(7);
     /// node.link_up(Time::ZERO, link, peer);
@@ -474,15 +482,11 @@ impl Node {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
-        let me = self.node_id();
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let state = self.links.get_mut(&link)?;
         let mut report = self.tally.report(&mut self.outputs);
         let frame = match state.schedule.take(now, hop_decrement_ms, &mut report)? {
-            Taken::Hello => Frame::Hello(Hello {
-                sender: me,
-                heard: state.heard.then_some(state.peer),
-            }),
+            Taken::Hello => Frame::Hello(Hello { heard: state.heard }),
             Taken::Frame(frame) => frame,
         };
         Some(frame.encode())
@@ -547,12 +551,16 @@ impl Node {
     /// it named this node.
     ///
     /// ```
-    /// use messaging_identity::{NodeKey, TrustedKeys};
+    /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     /// use messaging_proto::{Config, LinkId, Node, Run, Time};
+    /// use messaging_wire::{MeshId, NodeId};
     ///
-    /// let (a_key, b_key) = (NodeKey::from_seed([1; 32]), NodeKey::from_seed([2; 32]));
+    /// let issuer = Issuer::from_seed([9; 32]);
+    /// let mesh = MeshId::from_bytes([1; 16]);
+    /// let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
+    /// let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
+    /// let (a_key, b_key) = (NodeKey::new([1; 32], &trusted)?, NodeKey::new([2; 32], &trusted)?);
     /// let (a_id, b_id) = (a_key.node_id(), b_key.node_id());
-    /// let trusted = TrustedKeys::new([a_id, b_id])?;
     /// let config = Config::default();
     /// let mut a = Node::new(a_key, trusted.clone(), config, 1, Run::from_raw(1), Time::ZERO)?;
     /// let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
@@ -579,19 +587,14 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
-        let me = self.node_id();
         let before = self.two_way_links();
         let Some(link) = self.links.get_mut(&link_id) else {
             return;
         };
-        if hello.sender != link.peer {
-            return;
-        }
         let first_contact = !link.heard;
         link.heard = true;
-        link.last_heard = now;
         let was_two_way = link.two_way;
-        link.two_way = hello.heard == Some(me);
+        link.two_way = hello.heard;
         let became_two_way = !was_two_way && link.two_way;
 
         if first_contact {
@@ -633,7 +636,7 @@ impl Node {
         {
             return;
         }
-        let Ok(verified) = self.trusted.verify(lsa) else {
+        let Ok(verified) = self.members.verify(lsa) else {
             return;
         };
         if origin == me {
@@ -656,13 +659,13 @@ impl Node {
     fn on_publish(&mut self, now: Time, from: LinkId, publish: Publish) {
         let origin = publish.body.origin;
         let seq = publish.body.seq;
-        if origin == self.node_id() || !self.trusted.contains(&origin) {
+        if origin == self.node_id() || !self.members.contains(&origin) {
             return;
         }
         if self.seen.get(&origin).is_some_and(|w| !w.is_new(seq)) {
             return;
         }
-        let Ok(verified) = self.trusted.verify_publish(publish) else {
+        let Ok(verified) = self.members.verify_publish(publish) else {
             return;
         };
         self.seen

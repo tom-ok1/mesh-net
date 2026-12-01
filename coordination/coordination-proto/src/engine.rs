@@ -433,7 +433,7 @@ impl Authored {
 /// use model::NodeId;
 /// use coordination_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
 ///
-/// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);
+/// let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
 /// let record = engine.publish_entity(Time::ZERO, NewEntity {
 ///     id: EntityId::new("drone-a")?,
 ///     kind: EntityKind::from_raw(1),

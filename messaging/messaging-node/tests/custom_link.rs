@@ -4,7 +4,7 @@
 //! which frames and beacon datagrams arrive, so taking a node out of range silences
 //! its channels for good (a channel may go silent, never resume after a gap) and the
 //! mesh routes around it, then relinks once the node is back in range.
-//! The node secures every channel itself, so a peer outside the trust list gets no
+//! The node secures every channel itself, so a peer whose key has no record gets no
 //! link even though the radio carries its bytes. A publish crosses a relay that does
 //! not subscribe without the relay's application seeing it (ADR 0013). A request on
 //! a channel is answered between two nodes, and a node started again with the same
@@ -14,11 +14,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Running, Source, TestResult};
+use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link_memory::Air;
 use messaging_node::{
     ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeConfig, RuntimeError,
-    StartError, StartedWith, Status, Topic, node_id, start_with, start_with_static,
+    StartError, StartedWith, Status, Topic, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -28,7 +28,13 @@ fn seed(i: usize) -> [u8; 32] {
 }
 
 fn id(i: usize) -> NodeId {
-    node_id(seed(i))
+    NodeId::from_raw(u16::try_from(i + 1).unwrap_or(u16::MAX))
+}
+
+/// Node `me`, a member with the nodes of `all`.
+fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+    let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
+    LinkConfig::new(seed(me), MESH, issuer(), records(&members))
 }
 
 fn fast(config: &mut LinkConfig<usize>) {
@@ -88,7 +94,7 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() -> TestResul
     let mut nodes = Vec::new();
     for me in all {
         let (transport, _) = air.radio(me);
-        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        let mut config = config(me, &all);
         fast(&mut config);
         config.dial = me.checked_sub(1).into_iter().collect();
         nodes.push(start_with_static(config, transport).unwrap());
@@ -119,7 +125,7 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
     let mut nodes = Vec::new();
     for me in all {
         let (transport, _) = air.radio(me);
-        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        let mut config = config(me, &all);
         fast(&mut config);
         config.dial = me.checked_sub(1).into_iter().collect();
         nodes.push(start_with_static(config, transport).unwrap());
@@ -170,7 +176,7 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() -> Tes
     let mut nodes = Vec::new();
     for me in all {
         let (transport, beacon) = air.radio(me);
-        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        let mut config = config(me, &all);
         fast(&mut config);
         nodes.push(start_with(config, transport, beacon).unwrap());
     }
@@ -196,13 +202,13 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() -> Tes
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_peer_outside_the_trust_list_gets_no_link() -> TestResult {
+async fn a_peer_whose_key_has_no_record_gets_no_link() -> TestResult {
     let air = Air::new();
     let (transport_a, _) = air.radio(0);
     let (transport_b, _) = air.radio(1);
-    let mut config_a = LinkConfig::new(seed(0), vec![]);
+    let mut config_a = config(0, &[0]);
     fast(&mut config_a);
-    let mut config_b = LinkConfig::new(seed(1), vec![id(0)]);
+    let mut config_b = config(1, &[0, 1]);
     fast(&mut config_b);
     config_b.dial = vec![0];
     let a = start_with_static(config_a, transport_a).unwrap();
@@ -210,7 +216,7 @@ async fn a_peer_outside_the_trust_list_gets_no_link() -> TestResult {
     let mut running = running(vec![a, b]);
     assert!(
         !advance_until(&mut running, 1, 3_000, |s| s.adjacent.contains(&id(0))).await?,
-        "b linked to a, which does not trust it"
+        "b linked to a, which holds no record of it"
     );
     Ok(())
 }
@@ -220,7 +226,7 @@ fn static_pair(air: &Air) -> Result<Vec<StartedWith>, StartError> {
     all.iter()
         .map(|me| {
             let (transport, _) = air.radio(*me);
-            let mut config = LinkConfig::new(seed(*me), all.iter().map(|i| id(*i)).collect());
+            let mut config = config(*me, &all);
             fast(&mut config);
             config.dial = me.checked_sub(1).into_iter().collect();
             start_with_static(config, transport)
@@ -303,7 +309,7 @@ async fn each_start_takes_a_new_run() -> TestResult {
     );
     assert_eq!(running.event(0, Duration::ZERO, restarted).await?, None);
     let (transport, _) = air.radio(1);
-    let mut config = LinkConfig::new(seed(1), vec![id(0), id(1)]);
+    let mut config = config(1, &[0, 1]);
     fast(&mut config);
     config.dial = vec![0];
     running.start(start_with_static(config, transport).unwrap().node);

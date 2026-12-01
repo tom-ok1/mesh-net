@@ -2,6 +2,7 @@
 //! feeding one node hand-made frames.
 
 mod common;
+mod members;
 
 use std::time::Duration;
 
@@ -9,7 +10,6 @@ use common::{
     Harness, Output, PEER_RUN, RUN, TestResult, channel, copies, diagnostics, events, payload,
     sent, stamp,
 };
-use messaging_identity::NodeKey;
 use messaging_proto::{
     Diagnostic, LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
     Timeout, Unroutable,
@@ -17,7 +17,7 @@ use messaging_proto::{
 use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
 fn stranger() -> messaging_wire::NodeId {
-    NodeKey::from_seed([99; 32]).node_id()
+    messaging_wire::NodeId::from_raw(99)
 }
 
 /// Runs the node's timers for `ms` and returns, for each request copy it sent, the

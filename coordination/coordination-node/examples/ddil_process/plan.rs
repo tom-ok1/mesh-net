@@ -5,7 +5,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use coordination_node::NodeId;
+use coordination_node::MemberRecord;
 use tracing::level_filters::LevelFilter;
 
 use super::args::Backend;
@@ -280,22 +280,22 @@ pub(crate) fn spawn(
     node_program: &str,
     scenario: &Scenario,
     index: usize,
-    ids: &[NodeId],
+    members: &[MemberRecord],
     seed: [u8; 32],
     place: &Place,
     log: LevelFilter,
 ) -> Spawn {
-    let nodes = ids
+    let members = members
         .iter()
-        .map(|id| hex(id.as_bytes()))
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
     let mut args = vec![
         "node".to_owned(),
         "--index".to_owned(),
         index.to_string(),
-        "--nodes".to_owned(),
-        nodes,
+        "--members".to_owned(),
+        members,
         "--seed".to_owned(),
         hex(&seed),
         "--log".to_owned(),
@@ -556,13 +556,13 @@ mod tests {
     #[test]
     fn a_node_is_started_in_its_namespace_or_on_loopback_dialling_its_links() {
         let scenario = Scenario::nominal("n", 1, 60_000);
-        let ids = [NodeId::from_bytes([1; 32]), NodeId::from_bytes([2; 32])];
+        let members = super::super::player::members(&[[1; 32], [2; 32]]).unwrap();
         let seed = [0xee; 32];
         let netns = spawn(
             "/t/ddil_node",
             &scenario,
             1,
-            &ids,
+            &members,
             seed,
             &Place::Namespace("mddil-1-n1".into()),
             LevelFilter::TRACE,
@@ -571,9 +571,9 @@ mod tests {
         assert_eq!(
             netns.args.join(" "),
             format!(
-                "netns exec mddil-1-n1 /t/ddil_node node --index 1 --nodes {},{} --seed {} --log trace --listen [::]:7300",
-                "01".repeat(32),
-                "02".repeat(32),
+                "netns exec mddil-1-n1 /t/ddil_node node --index 1 --members {},{} --seed {} --log trace --listen [::]:7300",
+                members[0],
+                members[1],
                 "ee".repeat(32)
             )
         );
@@ -582,7 +582,7 @@ mod tests {
             "/t/ddil_node",
             &scenario,
             1,
-            &ids,
+            &members,
             seed,
             &Place::Loopback(addresses),
             LevelFilter::INFO,

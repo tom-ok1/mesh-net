@@ -32,11 +32,17 @@
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use coordination_node::{Config, EntityId, EntityKind, NewEntity, NodeId};
+//! use coordination_node::{Config, EntityId, EntityKind, MemberRecord, MeshId, NewEntity};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let peer = NodeId::from_bytes([0xab; 32]);
-//! let node = coordination_node::start(Config::new([7; 32], "[::]:7300".parse()?, vec![peer]))?;
+//! let mesh: MeshId = "000102030405060708090a0b0c0d0e0f".parse()?;
+//! let issuer = [0x5e; 32];
+//! let records: Vec<MemberRecord> = std::fs::read_to_string("members")?
+//!     .lines()
+//!     .map(str::parse)
+//!     .collect::<Result<_, _>>()?;
+//! let config = Config::new([7; 32], "[::]:7300".parse()?, mesh, issuer, records);
+//! let node = coordination_node::start(config)?;
 //! let coordination = node.handle.clone();
 //! let running = node.runner.run();
 //! coordination
@@ -75,7 +81,10 @@ pub use coordination_proto::{
 };
 use coordination_proto::{Engine, Output, RequestTag};
 use messaging_node::{Discovery, NodeConfig};
-pub use messaging_node::{Notice, Notices, StartError as MessagingStartError, node_id};
+pub use messaging_node::{
+    HexError, Issuer, MemberRecord, MeshId, Notice, Notices, RecordTextError,
+    StartError as MessagingStartError, public_key,
+};
 use model::{Event as MessagingEvent, RequestId};
 pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -133,8 +142,8 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StartError {
-    /// The mesh node could not be built: a trusted id that is not a usable key, or a
-    /// socket that could not be bound.
+    /// The mesh node could not be built: a member record that cannot be held, no
+    /// record that holds this node's key, or a socket that could not be bound.
     Messaging(MessagingStartError),
     /// The OS random source could not seed the task ids.
     Random(getrandom::Error),
@@ -163,11 +172,13 @@ impl std::error::Error for StartError {
 /// anything else, build the mesh node with messaging-node and use [`start_on`].
 ///
 /// ```
-/// use coordination_node::{Config, NodeId};
+/// use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
 ///
-/// # fn main() -> Result<(), std::net::AddrParseError> {
-/// let peer = NodeId::from_bytes([0xab; 32]);
-/// let config = Config::new([7; 32], "[::]:7300".parse()?, vec![peer]);
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let issuer = Issuer::from_seed([9; 32]);
+/// let mesh = MeshId::from_bytes([1; 16]);
+/// let mine = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
+/// let config = Config::new([7; 32], "[::]:7300".parse()?, mesh, issuer.public_key(), vec![mine]);
 /// assert!(config.dial.is_empty());
 /// assert!(config.discover);
 /// # Ok(())
@@ -180,8 +191,13 @@ pub struct Config {
     pub seed: [u8; 32],
     /// The QUIC listen address, normally `[::]:port` (dual-stack).
     pub listen: SocketAddr,
-    /// The other trusted nodes. This node's own id is always trusted.
-    pub trust: Vec<NodeId>,
+    /// The mesh this node joins (docs/adr/0044).
+    pub mesh: MeshId,
+    /// The public key of the mesh's issuer, which signs every member record.
+    pub issuer: [u8; 32],
+    /// The member records of the mesh, this node's own among them. For one node the
+    /// record of the highest revision counts.
+    pub members: Vec<MemberRecord>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
     /// Whether to find neighbours on every non-loopback interface (docs/adr/0007);
@@ -190,14 +206,23 @@ pub struct Config {
 }
 
 impl Config {
-    /// A node with the given key, listen address and trusted peers, discovering on
-    /// every non-loopback interface, with no static dials.
+    /// A node with the given key and listen address, a member of `mesh` by the
+    /// records `members` that `issuer` signed, discovering on every non-loopback
+    /// interface, with no static dials.
     #[must_use]
-    pub fn new(seed: [u8; 32], listen: SocketAddr, trust: Vec<NodeId>) -> Self {
+    pub fn new(
+        seed: [u8; 32],
+        listen: SocketAddr,
+        mesh: MeshId,
+        issuer: [u8; 32],
+        members: Vec<MemberRecord>,
+    ) -> Self {
         Self {
             seed,
             listen,
-            trust,
+            mesh,
+            issuer,
+            members,
             dial: Vec::new(),
             discover: true,
         }
@@ -264,10 +289,17 @@ impl Runner {
 ///
 /// # Errors
 ///
-/// [`StartError::Messaging`] if a trusted id is not a usable key or a socket cannot be
-/// bound, or [`StartError::Random`] if the OS random source fails.
+/// [`StartError::Messaging`] if a member record cannot be held, no record holds this
+/// node's key or a socket cannot be bound, or [`StartError::Random`] if the OS random
+/// source fails.
 pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut node = NodeConfig::new(config.seed, config.listen, config.trust);
+    let mut node = NodeConfig::new(
+        config.seed,
+        config.listen,
+        config.mesh,
+        config.issuer,
+        config.members,
+    );
     node.dial = config.dial;
     if !config.discover {
         node.discovery = Discovery::Off;

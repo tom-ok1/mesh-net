@@ -16,10 +16,10 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use common::{Running, Source, TestResult};
+use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{
-    Event, LinkConfig, NodeId, RuntimeError, StartError, StartedWith, node_id, start_with_static,
+    Event, LinkConfig, NodeId, RuntimeError, StartError, StartedWith, start_with_static,
 };
 
 const RATE_BPS: u64 = 9_600;
@@ -33,7 +33,13 @@ fn seed(i: usize) -> [u8; 32] {
 }
 
 fn id(i: usize) -> NodeId {
-    node_id(seed(i))
+    NodeId::from_raw(u16::try_from(i + 1).unwrap_or(u16::MAX))
+}
+
+/// Node `me`, a member with the nodes of `all`.
+fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+    let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
+    LinkConfig::new(seed(me), MESH, issuer(), records(&members))
 }
 
 fn limited_9k6() -> Shape {
@@ -52,7 +58,7 @@ fn slow_pair(air: &Air) -> Result<Running, StartError> {
     let mut running = Running::default();
     for me in all {
         let (transport, _) = air.radio(me);
-        let mut config = LinkConfig::new(seed(me), all.iter().map(|i| id(*i)).collect());
+        let mut config = config(me, &all);
         config.dial = me.checked_sub(1).into_iter().collect();
         let started: StartedWith = start_with_static(config, transport)?;
         running.start(started.node);

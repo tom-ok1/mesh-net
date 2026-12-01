@@ -43,7 +43,7 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// [`MessageError::NotFound`] if `peer` is outside the trust list and not this
+    /// [`MessageError::NotFound`] if `peer` has no member record and is not this
     /// node, [`MessageError::TooManyChannels`] if
     /// [`MAX_OPEN_CHANNELS`](crate::MAX_OPEN_CHANNELS) are open already.
     pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
@@ -75,7 +75,7 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// [`MessageError::NotFound`] if `dst` is outside the trust list,
+    /// [`MessageError::NotFound`] if `dst` has no member record,
     /// [`MessageError::ChannelNotOpen`] if `channel` is not open toward `dst`,
     /// [`MessageError::NoRoute`] if no route to `dst` is known now.
     pub fn notify(
@@ -106,7 +106,7 @@ impl Node {
     }
 
     pub(super) fn check_trusted(&self, node: NodeId) -> Result<(), MessageError> {
-        if node == self.node_id() || self.trusted.contains(&node) {
+        if node == self.node_id() || self.members.contains(&node) {
             Ok(())
         } else {
             Err(MessageError::NotFound(node))
@@ -177,7 +177,7 @@ impl Node {
     /// arrived on `arrived` or was sent here by this node.
     pub(super) fn deliver_here(&mut self, data: Data, arrived: Option<super::LinkId>) {
         let (src, dst) = (data.src, data.dst);
-        if src != self.node_id() && !self.trusted.contains(&src) {
+        if src != self.node_id() && !self.members.contains(&src) {
             let class = diagnostic::MessageClass::of(&data.class);
             self.diagnose(Diagnostic::Untrusted { src, dst, class });
             return;

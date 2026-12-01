@@ -1,7 +1,9 @@
 //! Discovery rules of docs/adr/0004-predefined-node-autoconnect.md, checked by feeding
 //! one Discovery hand-made announcements and inspecting what it emits.
 
-use messaging_identity::{NodeKey, TrustedKeys};
+mod members;
+
+use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, SegmentId, Time};
 use messaging_wire::{AddrList, Announce, NodeId};
 
@@ -21,29 +23,29 @@ const CONFIG: DiscoveryConfig = DiscoveryConfig {
 
 const SEG: SegmentId = SegmentId::from_raw(1);
 
-fn key(seed: u8) -> NodeKey {
-    NodeKey::from_seed([seed; 32])
+fn key(seed: u8) -> TestResult<NodeKey> {
+    Ok(NodeKey::new([seed; 32], &members::members(&[seed])?)?)
+}
+
+fn id(seed: u8) -> NodeId {
+    NodeId::from_raw(u16::from(seed))
 }
 
 fn addrs(tag: &str) -> TestResult<AddrList> {
     Ok(AddrList::new([tag.as_bytes().to_vec()])?)
 }
 
-fn trusted(seeds: &[u8]) -> TestResult<TrustedKeys> {
-    Ok(TrustedKeys::new(seeds.iter().map(|s| key(*s).node_id()))?)
+fn trusted(seeds: &[u8]) -> TestResult<Membership> {
+    members::members(seeds)
 }
 
 fn two_seeds_low_first() -> (u8, u8) {
-    if key(1).node_id() < key(2).node_id() {
-        (1, 2)
-    } else {
-        (2, 1)
-    }
+    if id(1) < id(2) { (1, 2) } else { (2, 1) }
 }
 
 fn started(
     key: NodeKey,
-    trusted: TrustedKeys,
+    trusted: Membership,
     config: DiscoveryConfig,
     addrs: AddrList,
     start_seq: u64,
@@ -57,7 +59,7 @@ fn started(
 
 fn discovery(seed: u8, trust: &[u8]) -> TestResult<Discovery> {
     let mut d = started(
-        key(seed),
+        key(seed)?,
         trusted(trust)?,
         CONFIG,
         addrs(&format!("addr-{seed}"))?,
@@ -70,7 +72,7 @@ fn discovery(seed: u8, trust: &[u8]) -> TestResult<Discovery> {
 }
 
 fn announcement(seed: u8, seq: u64, tag: &str) -> TestResult<Vec<u8>> {
-    Ok(key(seed)
+    Ok(key(seed)?
         .sign_announce(seq, addrs(tag)?)
         .as_announce()
         .encode())
@@ -95,7 +97,7 @@ fn dials(outputs: &[DiscoveryOutput]) -> Vec<(NodeId, AddrList)> {
 #[test]
 fn first_announcement_is_sent_at_start_and_verifies() -> TestResult {
     let mut d = started(
-        key(1),
+        key(1)?,
         trusted(&[1])?,
         CONFIG,
         addrs("here")?,
@@ -124,7 +126,7 @@ fn lower_id_dials_the_higher_at_its_signed_addresses_and_the_higher_never_dials(
 
     assert_eq!(
         dials(&drain(&mut lower)),
-        vec![(key(high).node_id(), addrs("where-high-is")?)]
+        vec![(id(high), addrs("where-high-is")?)]
     );
     assert_eq!(dials(&drain(&mut higher)), vec![]);
     Ok(())
@@ -156,7 +158,7 @@ fn untrusted_own_and_garbage_announcements_are_ignored() -> TestResult {
 #[test]
 fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "first")?);
     assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("first")?)]);
@@ -190,7 +192,7 @@ fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> T
 #[test]
 fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     let mut now = Time::ZERO;
     d.receive(now, SEG, &announcement(high, 1, "a")?);
@@ -235,7 +237,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
 #[test]
 fn an_announcement_after_a_failed_dial_retries_once_without_waiting() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 1, "a")?);
     drain(&mut d);
@@ -256,7 +258,7 @@ fn an_announcement_after_a_failed_dial_retries_once_without_waiting() -> TestRes
 #[test]
 fn no_dial_while_a_link_to_the_peer_is_up() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     assert!(d.link_up(Time::ZERO, peer, LinkKind::Accepted));
     d.receive(Time::ZERO, SEG, &announcement(high, 1, "a")?);
@@ -267,7 +269,7 @@ fn no_dial_while_a_link_to_the_peer_is_up() -> TestResult {
 #[test]
 fn announcements_repeat_at_the_jittered_interval_with_rising_seq() -> TestResult {
     let mut d = started(
-        key(1),
+        key(1)?,
         trusted(&[1])?,
         CONFIG,
         addrs("x")?,
@@ -304,7 +306,7 @@ const HELD: DiscoveryConfig = DiscoveryConfig {
 
 fn held_discovery(seed: u8, trust: &[u8]) -> TestResult<Discovery> {
     let mut d = started(
-        key(seed),
+        key(seed)?,
         trusted(trust)?,
         HELD,
         addrs(&format!("addr-{seed}"))?,
@@ -357,7 +359,7 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
     let mut linked = discovery(high, &[1, 2])?;
     linked.handle_timeout(t);
     drain(&mut linked);
-    assert!(linked.link_up(t, key(low).node_id(), LinkKind::Accepted));
+    assert!(linked.link_up(t, id(low), LinkKind::Accepted));
     linked.receive(t, SEG, &announcement(low, 1, "low")?);
     assert!(
         linked.poll_timeout().millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100,
@@ -453,10 +455,7 @@ fn a_peer_heard_for_the_first_time_does_not_announce_before_a_jump_settles() -> 
 fn newcomers_heard_in_a_stream_are_answered_within_two_startup_intervals_by_announcements_one_apart()
 -> TestResult {
     let seeds: Vec<u8> = (1..=40).collect();
-    let high = *seeds
-        .iter()
-        .max_by_key(|s| key(**s).node_id())
-        .ok_or("no seed")?;
+    let high = *seeds.iter().max_by_key(|s| id(**s)).ok_or("no seed")?;
     let mut d = discovery(high, &seeds)?;
     let start = Time::from_millis(100);
     d.handle_timeout(start);
@@ -524,7 +523,7 @@ fn a_replayed_announcement_never_readmits_a_forgotten_node() -> TestResult {
 #[test]
 fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "high")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
@@ -574,7 +573,7 @@ fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
 
 #[test]
 fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_dropped() -> TestResult {
-    let refused = Discovery::new(key(1), trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
+    let refused = Discovery::new(key(1)?, trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
     assert!(refused.is_err());
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
@@ -596,7 +595,7 @@ fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_droppe
 #[test]
 fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "high")?);
     drain(&mut d);
@@ -639,7 +638,7 @@ fn announces(outputs: &[DiscoveryOutput]) -> Vec<Vec<u8>> {
 }
 
 fn announces_of(outputs: &[DiscoveryOutput], seed: u8) -> Vec<Vec<u8>> {
-    let origin = key(seed).node_id();
+    let origin = id(seed);
     announces(outputs)
         .into_iter()
         .filter(|bytes| Announce::decode(bytes).is_ok_and(|a| a.body.origin == origin))
@@ -821,10 +820,10 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
     let mut peer = discovery(low, &[1, 2])?;
     peer.receive(Time::ZERO, SEG, &announcement(high, 5_000, "before")?);
     drain(&mut peer);
-    peer.dial_failed(Time::ZERO, key(high).node_id());
+    peer.dial_failed(Time::ZERO, id(high));
 
     let mut restarted = started(
-        key(high),
+        key(high)?,
         trusted(&[1, 2])?,
         CONFIG,
         addrs("after")?,
@@ -851,7 +850,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         now = now.plus_millis(10);
     }
     assert!(
-        dialed.contains(&(key(high).node_id(), addrs("after")?)),
+        dialed.contains(&(id(high), addrs("after")?)),
         "the restarted node was never dialed at its new address: {dialed:?}"
     );
     Ok(())
@@ -859,17 +858,17 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
 
 fn seeds_by_id(seeds: [u8; 3]) -> [u8; 3] {
     let mut sorted = seeds;
-    sorted.sort_by_key(|s| key(*s).node_id());
+    sorted.sort_by_key(|s| id(*s));
     sorted
 }
 
 #[test]
 fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals() -> TestResult {
     let [p2_seed, p1_seed, r_seed] = seeds_by_id([1, 2, 3]);
-    let r_id = key(r_seed).node_id();
+    let r_id = id(r_seed);
     for rng in 0..40 {
         let mut p1 = started(
-            key(p1_seed),
+            key(p1_seed)?,
             trusted(&[1, 2, 3])?,
             CONFIG,
             addrs("p1")?,
@@ -878,7 +877,7 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
             Time::ZERO,
         )?;
         let mut p2 = started(
-            key(p2_seed),
+            key(p2_seed)?,
             trusted(&[1, 2, 3])?,
             CONFIG,
             addrs("p2")?,
@@ -890,7 +889,7 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
         p2.receive(Time::ZERO, SEG, &announcement(r_seed, 5_010, "before")?);
         let start = Time::from_millis(100);
         let r = started(
-            key(r_seed),
+            key(r_seed)?,
             trusted(&[1, 2, 3])?,
             CONFIG,
             addrs("after")?,
@@ -1021,7 +1020,7 @@ const SEG2: SegmentId = SegmentId::from_raw(2);
 
 fn seeds_ascending(n: u8) -> Vec<u8> {
     let mut seeds: Vec<u8> = (1..=n).collect();
-    seeds.sort_by_key(|s| key(*s).node_id());
+    seeds.sort_by_key(|s| id(*s));
     seeds
 }
 
@@ -1031,7 +1030,7 @@ fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<Discovery
         ..CONFIG
     };
     let mut d = started(
-        key(seed),
+        key(seed)?,
         trusted(trust)?,
         config,
         addrs(&format!("addr-{seed}"))?,
@@ -1054,7 +1053,7 @@ fn announced_addrs(outputs: &[DiscoveryOutput]) -> TestResult<Vec<AddrList>> {
 fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_are_not() -> TestResult
 {
     let seeds = seeds_ascending(5);
-    let ids: Vec<NodeId> = seeds.iter().map(|s| key(*s).node_id()).collect();
+    let ids: Vec<NodeId> = seeds.iter().map(|s| id(*s)).collect();
     let mut d = limited(seeds[0], &seeds, 2)?;
     let now = Time::from_millis(10);
     assert!(d.link_up(now, ids[1], LinkKind::Accepted));
@@ -1091,7 +1090,7 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
 #[test]
 fn a_full_node_does_not_dial_and_dials_no_more_than_its_free_slots() -> TestResult {
     let seeds = seeds_ascending(4);
-    let ids: Vec<NodeId> = seeds.iter().map(|s| key(*s).node_id()).collect();
+    let ids: Vec<NodeId> = seeds.iter().map(|s| id(*s)).collect();
     let mut d = limited(seeds[0], &seeds, 2)?;
     for (i, seed) in seeds.iter().enumerate().skip(1) {
         d.receive(Time::ZERO, SEG, &announcement(*seed, 10, &format!("p{i}"))?);
@@ -1117,7 +1116,7 @@ fn a_full_node_does_not_dial_and_dials_no_more_than_its_free_slots() -> TestResu
 fn a_full_node_announces_no_addresses_and_announces_them_again_soon_after_a_slot_frees()
 -> TestResult {
     let seeds = seeds_ascending(2);
-    let peer = key(seeds[1]).node_id();
+    let peer = id(seeds[1]);
     let mut d = limited(seeds[0], &seeds, 1)?;
     let up = Time::from_millis(10);
     assert!(d.link_up(up, peer, LinkKind::Accepted));
@@ -1146,7 +1145,7 @@ fn a_full_node_announces_no_addresses_and_announces_them_again_soon_after_a_slot
 #[test]
 fn a_peer_that_announces_addresses_again_is_dialed_without_waiting_for_the_backoff() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
@@ -1160,7 +1159,7 @@ fn a_peer_that_announces_addresses_again_is_dialed_without_waiting_for_the_backo
     d.receive(
         now,
         SEG,
-        &key(high)
+        &key(high)?
             .sign_announce(11, AddrList::default())
             .as_announce()
             .encode(),
@@ -1183,7 +1182,7 @@ fn a_peer_that_announces_addresses_again_is_dialed_without_waiting_for_the_backo
 #[test]
 fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announcement() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     let mut now = Time::ZERO;
     d.receive(now, SEG, &announcement(high, 1, "a")?);
@@ -1228,7 +1227,7 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
 #[test]
 fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_together() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
@@ -1348,7 +1347,7 @@ fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     let mut d = discovery(seeds[0], &seeds)?;
     d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
-    let (both, only2) = (key(seeds[1]).node_id(), key(seeds[2]).node_id());
+    let (both, only2) = (id(seeds[1]), id(seeds[2]));
     d.receive(Time::ZERO, SEG, &announcement(seeds[1], 10, "b1")?);
     d.receive(Time::ZERO, SEG2, &announcement(seeds[1], 11, "b2")?);
     d.receive(Time::ZERO, SEG2, &announcement(seeds[2], 10, "c2")?);
@@ -1395,7 +1394,7 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
         !announces(&early).is_empty(),
         "hearing peers announced nothing early"
     );
-    assert!(d.link_up(up, key(seeds[0]).node_id(), LinkKind::Accepted));
+    assert!(d.link_up(up, id(seeds[0]), LinkKind::Accepted));
     let full_by = up.plus_millis(CONFIG.startup_interval_ms);
     assert_eq!(
         announced_addrs(&run(&mut d, up, full_by, 1))?,
@@ -1412,7 +1411,7 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
     let now = Time::from_millis(10);
     d.receive(now, SEG, &announcement(seeds[1], 10, "one")?);
     d.receive(now, SEG, &announcement(seeds[2], 10, "two")?);
-    let full = key(seeds[3])
+    let full = key(seeds[3])?
         .sign_announce(10, AddrList::default())
         .as_announce()
         .encode();
@@ -1438,7 +1437,7 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
 #[test]
 fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = key(high).node_id();
+    let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     assert!(d.link_up(Time::ZERO, peer, LinkKind::Static));
     d.receive(Time::ZERO, SEG, &announcement(high, 10, "a")?);

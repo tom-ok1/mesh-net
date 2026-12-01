@@ -95,7 +95,7 @@ pub enum PublishDrop {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LsaRequestDrop {
-    /// The node whose LSA it asks for is outside the trust list.
+    /// The node whose LSA it asks for has no member record.
     Untrusted,
     /// No route toward that node is known.
     NoRoute,
@@ -118,12 +118,16 @@ pub enum LsaRequestDrop {
 /// response, `src` is the responder.
 ///
 /// ```
-/// use messaging_identity::{NodeKey, TrustedKeys};
+/// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 /// use messaging_proto::{Config, Diagnostic, LinkId, Node, Output, Run, Time};
+/// use messaging_wire::{MeshId, NodeId};
 ///
-/// let key = NodeKey::from_seed([1; 32]);
-/// let peer = NodeKey::from_seed([2; 32]).node_id();
-/// let trusted = TrustedKeys::new([key.node_id(), peer])?;
+/// let issuer = Issuer::from_seed([9; 32]);
+/// let mesh = MeshId::from_bytes([1; 16]);
+/// let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
+/// let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
+/// let key = NodeKey::new([1; 32], &trusted)?;
+/// let peer = NodeId::from_raw(2);
 /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
 /// let link = LinkId::from_raw(7);
 /// node.link_up(Time::ZERO, link, peer);
@@ -168,7 +172,7 @@ pub enum Diagnostic {
         /// The link it was placed on.
         link: LinkId,
     },
-    /// A Data frame for this node claims a sender outside the trust list
+    /// A Data frame for this node claims a sender that has no member record
     /// (`messages_untrusted`).
     Untrusted {
         /// The sender it claims.

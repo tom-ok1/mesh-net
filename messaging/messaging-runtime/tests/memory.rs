@@ -2,13 +2,15 @@
 //! deterministic and fast. Each test owns its runtimes and turns them itself
 //! (docs/adr/0017-owned-messaging-node.md).
 
+mod members;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
@@ -433,7 +435,7 @@ struct Mesh {
 struct Plan {
     seeds: Vec<[u8; 32]>,
     keys: Vec<PeerKey>,
-    trusted: TrustedKeys,
+    trusted: Membership,
     config: Config,
     runtime: RuntimeConfig,
     dials: Vec<(usize, usize)>,
@@ -458,7 +460,7 @@ impl Plan {
             net: Arc::clone(&self.net),
         };
         let node = Node::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             self.config,
             1,
@@ -510,8 +512,8 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> T
 /// The length of a Data frame of `class` with `payload` bytes and no channel.
 fn data_len(class: Class, payload: usize) -> usize {
     Data {
-        src: NodeId::from_bytes([0; 32]),
-        dst: NodeId::from_bytes([0; 32]),
+        src: NodeId::from_raw(0),
+        dst: NodeId::from_raw(0),
         ttl: 0,
         class,
         channel: None,
@@ -530,7 +532,7 @@ fn publish_len() -> TestResult<usize> {
     Ok(Publish {
         ttl: 0,
         body: PublishBody {
-            origin: NodeId::from_bytes([0; 32]),
+            origin: NodeId::from_raw(0),
             seq: 0,
             topic: Topic::new(b"one".to_vec())?,
             payload: Payload::new(vec![0]).unwrap_or_default(),
@@ -557,15 +559,12 @@ fn mesh_on(
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
         .collect();
-    let ids: Vec<NodeId> = seeds
+    let ids: Vec<NodeId> = (0..n).map(members::id).collect();
+    let keys: Vec<PeerKey> = seeds
         .iter()
-        .map(|s| NodeKey::from_seed(*s).node_id())
+        .map(|s| PeerKey::from_bytes(public_key(*s)))
         .collect();
-    let keys: Vec<PeerKey> = ids
-        .iter()
-        .map(|id| PeerKey::from_bytes(*id.as_bytes()))
-        .collect();
-    let trusted = TrustedKeys::new(ids.iter().copied())?;
+    let trusted = members::members(&seeds)?;
     let net = Arc::new(Mutex::new(Net::default()));
     let plan = Plan {
         seeds,
@@ -647,6 +646,53 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
     running.nodes[0]
         .notify(peer, None, b"after redial".to_vec())
         .unwrap();
+    Ok(())
+}
+
+/// docs/adr/0044: a link whose peer presents a key no member record holds is closed
+/// at once, as the link layer would have refused it; the dialer keeps dialing.
+#[tokio::test(start_paused = true)]
+async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
+    let seeds = vec![[1; 32], [2; 32]];
+    let trusted = members::members(&seeds)?;
+    let keys = vec![
+        PeerKey::from_bytes(public_key([77; 32])),
+        PeerKey::from_bytes(public_key([2; 32])),
+    ];
+    let plan = Plan {
+        seeds,
+        keys,
+        trusted,
+        config: MESH_PROTO,
+        runtime: RuntimeConfig {
+            redial_after_ms: REDIAL_AFTER_MS,
+            ..RuntimeConfig::default()
+        },
+        dials: vec![(0, 1)],
+        net: Arc::new(Mutex::new(Net::default())),
+    };
+    let mut running = Running::default();
+    for i in 0..2 {
+        running.start(plan.runtime(i, u64::try_from(i)?)?);
+    }
+    let (dialer, acceptor) = (members::id(0), members::id(1));
+    assert!(
+        !running
+            .advance_until(1, 3_000, |s| s.adjacent.contains(&dialer))
+            .await?,
+        "the acceptor took a link from a key without a record"
+    );
+    assert!(!running.nodes[0].status().adjacent.contains(&acceptor));
+    assert!(
+        plan.net
+            .lock()
+            .map_err(|_| "poisoned")?
+            .cuts
+            .get(&(0, 1))
+            .map_or(0, Vec::len)
+            > 1,
+        "the dialer stopped dialing"
+    );
     Ok(())
 }
 
@@ -1204,7 +1250,7 @@ struct Segment {
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     keys: Vec<PeerKey>,
-    trusted: TrustedKeys,
+    trusted: Membership,
     net: Arc<Mutex<Net>>,
     bus: Arc<Mutex<Bus>>,
 }
@@ -1214,15 +1260,12 @@ impl Segment {
         let seeds: Vec<[u8; 32]> = (0..n)
             .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
             .collect();
-        let ids: Vec<NodeId> = seeds
+        let ids: Vec<NodeId> = (0..n).map(members::id).collect();
+        let keys = seeds
             .iter()
-            .map(|s| NodeKey::from_seed(*s).node_id())
+            .map(|s| PeerKey::from_bytes(public_key(*s)))
             .collect();
-        let keys = ids
-            .iter()
-            .map(|id| PeerKey::from_bytes(*id.as_bytes()))
-            .collect();
-        let trusted = TrustedKeys::new(ids.iter().copied())?;
+        let trusted = members::members(&seeds)?;
         Ok(Self {
             seeds,
             ids,
@@ -1251,7 +1294,7 @@ impl Segment {
     fn node(&self, i: usize) -> TestResult<Node> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         Ok(Node::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             FAST_PROTO,
             1,
@@ -1284,7 +1327,7 @@ impl Segment {
             rx: tokio::sync::Mutex::new(rx),
         };
         let discovery = Discovery::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             DiscoveryConfig {
                 max_neighbors: spec.max_neighbors,
@@ -2309,7 +2352,7 @@ async fn status_reports_pending_requests_open_channels_and_counters() -> TestRes
     } = mesh(2, &[]).unwrap();
     let b = ids[1];
     let other = ChannelId::from_bytes([8; 16]);
-    let stranger = NodeKey::from_seed([99; 32]).node_id();
+    let stranger = NodeId::from_raw(99);
     let node = &mut running.nodes[0];
     let status = node.status();
     assert_eq!((status.pending_requests, status.open_channels), (0, 0));

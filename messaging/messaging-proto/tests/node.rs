@@ -1,7 +1,9 @@
 //! Single-node protocol rules that are hard to provoke through messaging-sim, checked by
 //! feeding one Node hand-made frames and inspecting what it emits.
 
-use messaging_identity::{NodeKey, TrustedKeys};
+mod members;
+
+use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
 use messaging_wire::{
     Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
@@ -53,9 +55,13 @@ struct Harness {
 
 impl Harness {
     fn new(n: u8) -> TestResult<Self> {
-        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
-        let me = NodeKey::from_seed([1; 32]);
+        let seeds: Vec<u8> = (1..=n).collect();
+        let trusted = members::members(&seeds)?;
+        let keys: Vec<NodeKey> = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<_, _>>()?;
+        let me = NodeKey::new([1; 32], &trusted)?;
         let node = Node::new(
             me,
             trusted,
@@ -79,10 +85,7 @@ impl Harness {
         let link = LinkId::from_raw(link);
         let peer_id = self.id(peer)?;
         self.node.link_up(self.now, link, peer_id);
-        let hello = Frame::Hello(Hello {
-            sender: self.id(peer)?,
-            heard: Some(self.node.node_id()),
-        });
+        let hello = Frame::Hello(Hello { heard: true });
         self.node.receive(self.now, link, &hello.encode());
         Ok(())
     }
@@ -161,34 +164,45 @@ fn edge_listed_by_only_one_end_is_not_routed() {
 }
 
 #[test]
-fn hello_from_someone_other_than_the_authenticated_peer_is_ignored() {
+fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_other() {
     let mut h = Harness::new(3).unwrap();
-    let link = LinkId::from_raw(1);
-    let real = h.id(1).unwrap();
-    let impostor = h.id(2).unwrap();
-    h.node.link_up(h.now, link, real);
-    let forged = Frame::Hello(Hello {
-        sender: impostor,
-        heard: Some(h.node.node_id()),
-    });
-    h.node.receive(h.now, link, &forged.encode());
+    let first = h.id(1).unwrap();
+    let second = h.id(2).unwrap();
+    h.node.link_up(h.now, LinkId::from_raw(1), first);
+    h.node.link_up(h.now, LinkId::from_raw(2), second);
+
+    let not_heard = Frame::Hello(Hello { heard: false });
+    h.node
+        .receive(h.now, LinkId::from_raw(1), &not_heard.encode());
     assert!(h.node.adjacent_peers().is_empty());
 
-    let genuine = Frame::Hello(Hello {
-        sender: real,
-        heard: Some(h.node.node_id()),
-    });
-    h.node.receive(h.now, link, &genuine.encode());
+    let heard = Frame::Hello(Hello { heard: true });
+    h.node.receive(h.now, LinkId::from_raw(2), &heard.encode());
     assert_eq!(
         h.node.adjacent_peers().into_iter().collect::<Vec<_>>(),
-        vec![real]
+        vec![second]
     );
+}
+
+#[test]
+fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
+    let mut h = Harness::new(2).unwrap();
+    let link = LinkId::from_raw(1);
+    let peer = h.id(1).unwrap();
+    h.node.link_up(h.now, link, peer);
+    let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    assert_eq!(first, [6, 1, 0]);
+
+    let hello = Frame::Hello(Hello { heard: false });
+    h.node.receive(h.now, link, &hello.encode());
+    let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    assert_eq!(second, [6, 1, 1]);
 }
 
 #[test]
 fn link_to_an_untrusted_or_own_key_is_ignored() {
     let mut h = Harness::new(2).unwrap();
-    let stranger = NodeKey::from_seed([99; 32]).node_id();
+    let stranger = NodeId::from_raw(99);
     let me = h.node.node_id();
     h.node.link_up(h.now, LinkId::from_raw(1), stranger);
     h.node.link_up(h.now, LinkId::from_raw(2), me);
@@ -381,5 +395,100 @@ fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
             payload: b"self".to_vec(),
         })]
     );
+    Ok(())
+}
+
+/// ADR 0044: a frame writes a node as its number whether or not the reader holds
+/// its record; what the reader does not hold is untrusted, not malformed.
+#[test]
+fn a_data_frame_from_a_node_without_a_record_decodes_and_is_counted_untrusted() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1)?;
+    h.drain();
+    let stranger = NodeId::from_raw(99);
+    let frame = Frame::Data(Data {
+        src: stranger,
+        dst: h.node.node_id(),
+        ttl: 3,
+        class: Class::Notification,
+        channel: None,
+        payload: Payload::new(b"who".to_vec())?,
+    });
+    h.node.receive(h.now, LinkId::from_raw(1), &frame.encode());
+    let outputs = h.drain();
+    assert!(
+        outputs.iter().any(|out| matches!(
+            out,
+            Output::Diagnostic(Diagnostic::Untrusted { src, .. }) if *src == stranger
+        )),
+        "{outputs:?}"
+    );
+    assert!(!outputs.iter().any(|out| matches!(out, Output::Event(_))));
+    assert_eq!(h.node.counters().frames_malformed, 0);
+    assert_eq!(h.node.counters().messages_untrusted, 1);
+    Ok(())
+}
+
+#[test]
+fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.adjacent(1, 1)?;
+    h.adjacent(2, 2)?;
+    h.drain();
+    let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
+    let lsa = stranger.sign_lsa(
+        1,
+        1,
+        NeighborList::new([h.id(1)?])?,
+        Subscriptions::default(),
+        50_000,
+    );
+    h.node.receive(
+        h.now,
+        LinkId::from_raw(1),
+        &Frame::Lsa(lsa.into_lsa()).encode(),
+    );
+    let flooded = h.drain().into_iter().any(|out| match out {
+        Output::Transmit { bytes, .. } => matches!(
+            Frame::decode(&bytes),
+            Ok(Frame::Lsa(lsa)) if lsa.body.origin == stranger.node_id()
+        ),
+        _ => false,
+    });
+    assert!(!flooded, "the LSA of a node without a record was flooded");
+    assert!(h.node.lsdb().all(|b| b.origin != stranger.node_id()));
+    assert_eq!(h.node.counters().frames_malformed, 0);
+    Ok(())
+}
+
+#[test]
+fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_not_routed()
+-> TestResult {
+    let mut h = Harness::new(2)?;
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
+    h.adjacent(1, 1)?;
+    h.drain();
+    let stranger = NodeId::from_raw(99);
+    let lsa = h.keys.get(1).ok_or("no such key")?.sign_lsa(
+        1,
+        1,
+        NeighborList::new([h.node.node_id(), stranger])?,
+        Subscriptions::default(),
+        50_000,
+    );
+    h.node.receive(
+        h.now,
+        LinkId::from_raw(1),
+        &Frame::Lsa(lsa.into_lsa()).encode(),
+    );
+    h.drain();
+    let peer = h.id(1)?;
+    assert!(
+        h.node
+            .lsdb()
+            .any(|b| b.origin == peer && b.neighbors.contains(&stranger))
+    );
+    assert_eq!(h.node.next_hop(&peer), Some(LinkId::from_raw(1)));
+    assert_eq!(h.node.next_hop(&stranger), None);
     Ok(())
 }

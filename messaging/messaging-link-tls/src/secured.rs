@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use messaging_identity::TrustedKeys;
+use messaging_identity::Membership;
 use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, RawTransport,
     Transport,
@@ -68,15 +68,15 @@ impl<R: RawTransport> fmt::Debug for Secured<R> {
 }
 
 impl<R: RawTransport> Secured<R> {
-    /// Secures `raw` for the node whose key derives from `seed`, accepting only peers in
-    /// `trusted`.
+    /// Secures `raw` for the node whose key derives from `seed`, accepting only peers
+    /// whose keys `members` holds.
     ///
     /// # Errors
     ///
     /// Returns [`SetupError`] if TLS cannot be configured with the key.
-    pub fn new(raw: R, seed: [u8; 32], trusted: &TrustedKeys) -> Result<Self, SetupError> {
+    pub fn new(raw: R, seed: [u8; 32], members: &Membership) -> Result<Self, SetupError> {
         let TlsConfigs { client, mut server } =
-            tls_configs(seed, trusted, ALPN).map_err(SetupError)?;
+            tls_configs(seed, members, ALPN).map_err(SetupError)?;
         server.send_tls13_tickets = 0;
         Ok(Self {
             raw,

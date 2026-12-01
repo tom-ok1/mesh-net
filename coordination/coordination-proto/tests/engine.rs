@@ -89,7 +89,7 @@ use model::{ChannelId, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topi
 const KIND: TaskKind = TaskKind::from_raw(7);
 
 fn node(n: u8) -> NodeId {
-    NodeId::from_bytes([n; 32])
+    NodeId::from_raw(u16::from(n))
 }
 
 fn engine(n: u8) -> Engine {

@@ -1,5 +1,5 @@
-//! The binary format of coordination's messages, version 3 (docs/adr/0021, The
-//! coordination wire format): a format version byte, a message kind byte, then
+//! The binary format of coordination's messages, version 4 (docs/adr/0021, The
+//! coordination wire format; a node is its two-byte number since docs/adr/0044): a format version byte, a message kind byte, then
 //! fields in a fixed order with explicit lengths, all integers big-endian. Kinds
 //! are 64 bits. An entity carries no id: it is published on the topic that is its
 //! id, and a receiver takes the id from there (docs/adr/0013). A task's messages
@@ -13,7 +13,7 @@ use model::{MAX_PAYLOAD_LEN, NodeId};
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 
 /// The format version every message starts with.
-pub const FORMAT_VERSION: u8 = 3;
+pub const FORMAT_VERSION: u8 = 4;
 
 /// The most task kinds one entity may accept.
 pub const MAX_ACCEPTS: usize = 255;
@@ -184,7 +184,7 @@ impl Message {
     ///
     /// let receipt = Message::Receipt(TaskId::from_bytes([7; 16]));
     /// let bytes = receipt.encode()?;
-    /// assert_eq!(bytes[..2], [3, 7]);
+    /// assert_eq!(bytes[..2], [4, 7]);
     /// assert_eq!(Message::decode(&bytes)?, receipt);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -301,16 +301,16 @@ impl Message {
             }
             KIND_CREATE => Message::Create(Create {
                 task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_bytes(r.array()?),
-                owner: NodeId::from_bytes(r.array()?),
+                author: NodeId::from_be_bytes(r.array()?),
+                owner: NodeId::from_be_bytes(r.array()?),
                 assignee: r.entity_id()?,
                 kind: TaskKind::from_raw(r.u64()?),
                 spec: r.bytes()?,
             }),
             KIND_STATUS => Message::Status(TaskStatus {
                 task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_bytes(r.array()?),
-                owner: NodeId::from_bytes(r.array()?),
+                author: NodeId::from_be_bytes(r.array()?),
+                owner: NodeId::from_be_bytes(r.array()?),
                 assignee: r.entity_id()?,
                 kind: TaskKind::from_raw(r.u64()?),
                 state: state_from_code(r.u8()?)?,
@@ -318,8 +318,8 @@ impl Message {
             }),
             KIND_CANCEL => Message::Cancel(Cancel {
                 task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_bytes(r.array()?),
-                owner: NodeId::from_bytes(r.array()?),
+                author: NodeId::from_be_bytes(r.array()?),
+                owner: NodeId::from_be_bytes(r.array()?),
                 assignee: r.entity_id()?,
                 kind: TaskKind::from_raw(r.u64()?),
                 remaining_ms: r.u64()?,
@@ -387,8 +387,8 @@ impl Writer {
         kind: TaskKind,
     ) {
         self.0.extend_from_slice(task.as_bytes());
-        self.0.extend_from_slice(author.as_bytes());
-        self.0.extend_from_slice(owner.as_bytes());
+        self.0.extend_from_slice(&author.to_be_bytes());
+        self.0.extend_from_slice(&owner.to_be_bytes());
         self.entity_id(assignee);
         self.u64(kind.as_raw());
     }

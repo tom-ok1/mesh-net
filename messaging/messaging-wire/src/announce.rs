@@ -1,5 +1,6 @@
 use crate::error::{CapacityError, DecodeError, DecodeErrorKind};
 use crate::frame::VERSION;
+use crate::member::MeshId;
 use crate::reader::Reader;
 use crate::types::{NodeId, Signature};
 
@@ -15,7 +16,7 @@ pub const MAX_ANNOUNCE_LEN: usize =
     2 + NodeId::LEN + 8 + 1 + MAX_ANNOUNCE_ADDRS * (1 + MAX_ADDR_LEN) + Signature::LEN;
 
 const KIND_ANNOUNCE: u8 = 4;
-const ANNOUNCE_SIGNING_TAG: &[u8] = b"mesh-announce-v1";
+const ANNOUNCE_SIGNING_TAG: &[u8] = b"mesh-announce-v2";
 
 /// The addresses a node can be dialed at, in its order of preference.
 ///
@@ -67,10 +68,10 @@ impl AddrList {
 /// The signed part of an announcement.
 ///
 /// ```
-/// use messaging_wire::{AddrList, AnnounceBody, NodeId};
+/// use messaging_wire::{AddrList, AnnounceBody, MeshId, NodeId};
 ///
-/// let body = AnnounceBody { origin: NodeId::from_bytes([1; 32]), seq: 9, addrs: AddrList::default() };
-/// assert!(body.signing_bytes().starts_with(b"mesh-announce-v1"));
+/// let body = AnnounceBody { origin: NodeId::from_raw(1), seq: 9, addrs: AddrList::default() };
+/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-announce-v2"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnnounceBody {
@@ -83,17 +84,20 @@ pub struct AnnounceBody {
 }
 
 impl AnnounceBody {
-    /// The exact bytes the origin signs: a domain tag, then origin, seq and addresses.
+    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
+    /// origin, seq and addresses (docs/adr/0044).
     #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(ANNOUNCE_SIGNING_TAG.len() + MAX_ANNOUNCE_LEN);
+    pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(ANNOUNCE_SIGNING_TAG.len() + MeshId::LEN + MAX_ANNOUNCE_LEN);
         out.extend_from_slice(ANNOUNCE_SIGNING_TAG);
+        out.extend_from_slice(mesh.as_bytes());
         self.encode_into(&mut out);
         out
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.origin.as_bytes());
+        out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.push(u8::try_from(self.addrs.addrs.len()).unwrap_or(u8::MAX));
         for addr in &self.addrs.addrs {
@@ -112,7 +116,7 @@ impl AnnounceBody {
 ///
 /// let announce = Announce {
 ///     body: AnnounceBody {
-///         origin: NodeId::from_bytes([1; 32]),
+///         origin: NodeId::from_raw(1),
 ///         seq: 9,
 ///         addrs: AddrList::new([b"addr".to_vec()])?,
 ///     },
@@ -161,7 +165,7 @@ impl Announce {
         if kind != KIND_ANNOUNCE {
             return Err(DecodeError::new(DecodeErrorKind::UnknownKind(kind)));
         }
-        let origin = NodeId::from_bytes(r.array()?);
+        let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let count = usize::from(r.u8()?);
         if count > MAX_ANNOUNCE_ADDRS {

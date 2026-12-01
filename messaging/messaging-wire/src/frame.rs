@@ -1,4 +1,5 @@
 use crate::error::{DecodeError, DecodeErrorKind};
+use crate::member::MeshId;
 use crate::reader::Reader;
 use crate::types::{
     ChannelId, MAX_NEIGHBORS, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NeighborList, NodeId, Pattern,
@@ -6,8 +7,9 @@ use crate::types::{
 };
 use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030).
-pub const VERSION: u8 = 4;
+/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030,
+/// docs/adr/0042, docs/adr/0044).
+pub const VERSION: u8 = 6;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
@@ -29,15 +31,15 @@ const CLASS_NOTIFICATION: u8 = 0;
 const CLASS_REQUEST: u8 = 1;
 const CLASS_RESPONSE: u8 = 2;
 
-const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v3";
-const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v1";
+const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v4";
+const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 
 /// One message on a link.
 ///
 /// ```
-/// use messaging_wire::{Frame, Hello, NodeId};
+/// use messaging_wire::{Frame, Hello};
 ///
-/// let hello = Frame::Hello(Hello { sender: NodeId::from_bytes([1; 32]), heard: None });
+/// let hello = Frame::Hello(Hello { heard: false });
 /// assert_eq!(Frame::decode(&hello.encode())?, hello);
 /// # Ok::<(), messaging_wire::DecodeError>(())
 /// ```
@@ -65,7 +67,7 @@ pub enum Frame {
 /// use messaging_wire::{Frame, LsaRequest, NodeId};
 ///
 /// let request = Frame::LsaRequest(LsaRequest {
-///     origin: NodeId::from_bytes([1; 32]),
+///     origin: NodeId::from_raw(1),
 ///     held_seq: 7,
 ///     held_run: 9,
 ///     ttl: 64,
@@ -86,27 +88,29 @@ pub struct LsaRequest {
 }
 
 /// Sent periodically on every link to establish and keep a two-way adjacency.
+///
+/// It names no node: a link has one authenticated peer at each end, so the sender
+/// is the peer of the link it came on and the node it heard is the one that reads
+/// it (docs/adr/0042).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
-    /// The node sending this Hello.
-    pub sender: NodeId,
-    /// The last node heard on this link, if any.
-    pub heard: Option<NodeId>,
+    /// Whether the sender has heard a Hello of its peer on this link.
+    pub heard: bool,
 }
 
 /// The signed part of an LSA.
 ///
 /// ```
-/// use messaging_wire::{LsaBody, NeighborList, NodeId, Subscriptions};
+/// use messaging_wire::{LsaBody, MeshId, NeighborList, NodeId, Subscriptions};
 ///
 /// let body = LsaBody {
-///     origin: NodeId::from_bytes([1; 32]),
+///     origin: NodeId::from_raw(1),
 ///     seq: 7,
 ///     run: 42,
 ///     neighbors: NeighborList::default(),
 ///     subscriptions: Subscriptions::default(),
 /// };
-/// assert!(body.signing_bytes().starts_with(b"mesh-lsa-v3"));
+/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-lsa-v4"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LsaBody {
@@ -124,12 +128,13 @@ pub struct LsaBody {
 }
 
 impl LsaBody {
-    /// The exact bytes the origin signs: a domain tag, then origin, seq, run,
-    /// neighbors and subscriptions.
+    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
+    /// origin, seq, run, neighbors and subscriptions (docs/adr/0044).
     #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + self.encoded_len());
+    pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + MeshId::LEN + self.encoded_len());
         out.extend_from_slice(LSA_SIGNING_TAG);
+        out.extend_from_slice(mesh.as_bytes());
         self.encode_into(&mut out);
         out
     }
@@ -145,12 +150,12 @@ impl LsaBody {
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.origin.as_bytes());
+        out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.run.to_be_bytes());
         out.extend_from_slice(&self.neighbors.wire_count().to_be_bytes());
         for id in self.neighbors.as_slice() {
-            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(&id.to_be_bytes());
         }
         out.push(u8::try_from(self.subscriptions.len()).unwrap_or(u8::MAX));
         for pattern in self.subscriptions.as_slice() {
@@ -161,7 +166,7 @@ impl LsaBody {
     }
 
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let origin = NodeId::from_bytes(r.array()?);
+        let origin = NodeId::from_be_bytes(r.array()?);
         let seq = r.u64()?;
         let run = r.u64()?;
         let count = r.u16()?;
@@ -170,7 +175,7 @@ impl LsaBody {
         }
         let mut ids = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
-            let id = NodeId::from_bytes(r.array()?);
+            let id = NodeId::from_be_bytes(r.array()?);
             if ids.last().is_some_and(|prev| *prev >= id) {
                 return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
             }
@@ -321,8 +326,8 @@ impl Data {
     /// use messaging_wire::{Class, Data, Frame, NodeId, Payload};
     ///
     /// let data = Data {
-    ///     src: NodeId::from_bytes([1; 32]),
-    ///     dst: NodeId::from_bytes([2; 32]),
+    ///     src: NodeId::from_raw(1),
+    ///     dst: NodeId::from_raw(2),
     ///     ttl: 8,
     ///     class: Class::Notification,
     ///     channel: None,
@@ -350,8 +355,8 @@ impl Data {
     }
 
     fn encode_header_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.src.as_bytes());
-        out.extend_from_slice(self.dst.as_bytes());
+        out.extend_from_slice(&self.src.to_be_bytes());
+        out.extend_from_slice(&self.dst.to_be_bytes());
         out.push(self.ttl);
         match self.class {
             Class::Notification => out.push(CLASS_NOTIFICATION),
@@ -377,8 +382,8 @@ impl Data {
     }
 
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let src = NodeId::from_bytes(r.array()?);
-        let dst = NodeId::from_bytes(r.array()?);
+        let src = NodeId::from_be_bytes(r.array()?);
+        let dst = NodeId::from_be_bytes(r.array()?);
         let ttl = r.u8()?;
         let class = match r.u8()? {
             CLASS_NOTIFICATION => Class::Notification,
@@ -417,15 +422,15 @@ impl Data {
 /// The signed part of a Publish (docs/adr/0013-publish-to-subscribers.md).
 ///
 /// ```
-/// use messaging_wire::{NodeId, Payload, PublishBody, Topic};
+/// use messaging_wire::{MeshId, NodeId, Payload, PublishBody, Topic};
 ///
 /// let body = PublishBody {
-///     origin: NodeId::from_bytes([1; 32]),
+///     origin: NodeId::from_raw(1),
 ///     seq: 7,
 ///     topic: Topic::new(b"drone-a".to_vec())?,
 ///     payload: Payload::new(b"hi".to_vec())?,
 /// };
-/// assert!(body.signing_bytes().starts_with(b"mesh-publish-v1"));
+/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-publish-v2"));
 /// # Ok::<(), messaging_wire::CapacityError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -441,17 +446,24 @@ pub struct PublishBody {
 }
 
 impl PublishBody {
-    /// The exact bytes the origin signs: a domain tag, then origin, seq, topic length,
-    /// topic and payload.
+    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
+    /// origin, seq, topic length, topic and payload (docs/adr/0044).
     #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
+    pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let topic = self.topic.as_bytes();
         let payload = self.payload.as_bytes();
         let mut out = Vec::with_capacity(
-            PUBLISH_SIGNING_TAG.len() + NodeId::LEN + 8 + 1 + topic.len() + payload.len(),
+            PUBLISH_SIGNING_TAG.len()
+                + MeshId::LEN
+                + NodeId::LEN
+                + 8
+                + 1
+                + topic.len()
+                + payload.len(),
         );
         out.extend_from_slice(PUBLISH_SIGNING_TAG);
-        out.extend_from_slice(self.origin.as_bytes());
+        out.extend_from_slice(mesh.as_bytes());
+        out.extend_from_slice(&self.origin.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.push(topic_len(&self.topic));
         out.extend_from_slice(topic);
@@ -481,7 +493,7 @@ impl Publish {
     /// let publish = Publish {
     ///     ttl: 8,
     ///     body: PublishBody {
-    ///         origin: NodeId::from_bytes([1; 32]),
+    ///         origin: NodeId::from_raw(1),
     ///         seq: 7,
     ///         topic: Topic::new(b"drone-a".to_vec())?,
     ///         payload: Payload::new(b"hi".to_vec())?,
@@ -505,15 +517,8 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello(hello) => {
-                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1 + 2 * NodeId::LEN);
-                out.extend_from_slice(hello.sender.as_bytes());
-                match hello.heard {
-                    None => out.push(0),
-                    Some(peer) => {
-                        out.push(1);
-                        out.extend_from_slice(peer.as_bytes());
-                    }
-                }
+                let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
+                out.push(u8::from(hello.heard));
                 out
             }
             Frame::Lsa(lsa) => {
@@ -534,7 +539,7 @@ impl Frame {
             }
             Frame::LsaRequest(request) => {
                 let mut out = header(KIND_LSA_REQUEST, FRAME_HEADER_LEN + NodeId::LEN + 8 + 8 + 1);
-                out.extend_from_slice(request.origin.as_bytes());
+                out.extend_from_slice(&request.origin.to_be_bytes());
                 out.extend_from_slice(&request.held_seq.to_be_bytes());
                 out.extend_from_slice(&request.held_run.to_be_bytes());
                 out.push(request.ttl);
@@ -547,7 +552,7 @@ impl Frame {
                     KIND_PUBLISH,
                     PUBLISH_HEADER_LEN - MAX_TOPIC_LEN + topic.len() + payload.len(),
                 );
-                out.extend_from_slice(publish.body.origin.as_bytes());
+                out.extend_from_slice(&publish.body.origin.to_be_bytes());
                 out.extend_from_slice(&publish.body.seq.to_be_bytes());
                 out.push(publish.ttl);
                 out.push(topic_len(&publish.body.topic));
@@ -578,13 +583,12 @@ impl Frame {
         }
         let frame = match r.u8()? {
             KIND_HELLO => {
-                let sender = NodeId::from_bytes(r.array()?);
                 let heard = match r.u8()? {
-                    0 => None,
-                    1 => Some(NodeId::from_bytes(r.array()?)),
+                    0 => false,
+                    1 => true,
                     flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
                 };
-                Frame::Hello(Hello { sender, heard })
+                Frame::Hello(Hello { heard })
             }
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;
@@ -598,7 +602,7 @@ impl Frame {
             }
             KIND_DATA => Frame::Data(Data::decode_from(&mut r)?),
             KIND_PUBLISH => {
-                let origin = NodeId::from_bytes(r.array()?);
+                let origin = NodeId::from_be_bytes(r.array()?);
                 let seq = r.u64()?;
                 let ttl = r.u8()?;
                 let topic = decode_topic(&mut r)?;
@@ -617,7 +621,7 @@ impl Frame {
                 })
             }
             KIND_LSA_REQUEST => {
-                let origin = NodeId::from_bytes(r.array()?);
+                let origin = NodeId::from_be_bytes(r.array()?);
                 let held_seq = r.u64()?;
                 let held_run = r.u64()?;
                 let ttl = r.u8()?;

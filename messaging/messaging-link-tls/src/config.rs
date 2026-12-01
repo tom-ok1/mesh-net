@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Membership, public_key};
 use messaging_link::PeerKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -75,7 +75,9 @@ impl TrustListVerifier {
     fn check(&self, end_entity: &CertificateDer<'_>) -> Result<(), Error> {
         match key_of_spki(end_entity.as_ref()) {
             Some(key) if self.trusted.contains(&key) => Ok(()),
-            Some(_) => Err(Error::General("peer key is not in the trust list".into())),
+            Some(_) => Err(Error::General(
+                "no member record holds the peer's key".into(),
+            )),
             None => Err(Error::General(
                 "peer did not present an Ed25519 raw public key".into(),
             )),
@@ -180,8 +182,8 @@ impl ClientCertVerifier for TrustListVerifier {
 }
 
 /// The TLS 1.3 configurations a node uses on its links: both ends present the node's
-/// Ed25519 key as a raw public key (RFC 7250) and accept a peer only if its key is in
-/// the trust list (docs/adr/0002, docs/adr/0009).
+/// Ed25519 key as a raw public key (RFC 7250) and accept a peer only if a member record
+/// holds its key (docs/adr/0002, docs/adr/0009, docs/adr/0044).
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct TlsConfigs {
@@ -192,31 +194,30 @@ pub struct TlsConfigs {
 }
 
 /// Builds the client and server configurations for the node whose key derives from
-/// `seed`, trusting `trusted` and speaking the application protocol `alpn`.
+/// `seed`, accepting the keys of `members` and speaking the application protocol `alpn`.
 ///
 /// # Errors
 ///
 /// Returns [`rustls::Error`] if the key cannot be loaded.
 ///
 /// ```
-/// use messaging_identity::{NodeKey, TrustedKeys};
+/// use messaging_identity::{Issuer, Membership, public_key};
+/// use messaging_wire::{MeshId, NodeId};
 ///
-/// let me = NodeKey::from_seed([1; 32]).node_id();
-/// let trusted = TrustedKeys::new([me])?;
-/// let configs = messaging_link_tls::tls_configs([1; 32], &trusted, b"mesh/1")?;
+/// let issuer = Issuer::from_seed([9; 32]);
+/// let mesh = MeshId::from_bytes([1; 16]);
+/// let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([1; 32]), 1)?;
+/// let members = Membership::new(issuer.public_key(), mesh, [me])?;
+/// let configs = messaging_link_tls::tls_configs([1; 32], &members, b"mesh/1")?;
 /// assert_eq!(configs.client.alpn_protocols, [b"mesh/1".to_vec()]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn tls_configs(
-    seed: [u8; 32],
-    trusted: &TrustedKeys,
-    alpn: &[u8],
-) -> Result<TlsConfigs, Error> {
-    let public = *NodeKey::from_seed(seed).node_id().as_bytes();
+pub fn tls_configs(seed: [u8; 32], members: &Membership, alpn: &[u8]) -> Result<TlsConfigs, Error> {
+    let public = public_key(seed);
     let provider = provider();
     let key = certified_key(&provider, &seed, &public)?;
     let verifier = Arc::new(TrustListVerifier::new(
-        trusted.ids().map(|id| *id.as_bytes()).collect(),
+        members.public_keys().collect(),
         &provider,
     ));
     let mut client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -236,7 +237,7 @@ pub fn tls_configs(
 }
 
 /// The node key a peer presented in its handshake, if it is an Ed25519 raw public key.
-/// The verifiers in [`tls_configs`] have already checked it against the trust list.
+/// The verifiers in [`tls_configs`] have already checked that a member record holds it.
 ///
 /// ```
 /// use rustls::pki_types::CertificateDer;

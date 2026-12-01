@@ -9,7 +9,7 @@
 //! ```
 //! use model::{Event, NodeId, Topic};
 //!
-//! let peer = NodeId::from_bytes([2; 32]);
+//! let peer = NodeId::from_raw(2);
 //! let topic = Topic::new(b"drone-a".to_vec())?;
 //! let published = Event::Published { origin: peer, topic, payload: b"hi".to_vec() };
 //! assert!(matches!(published, Event::Published { origin, .. } if origin == peer));
@@ -32,48 +32,63 @@ pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscrip
 /// response and a publish: what fits in a Publish frame with the longest topic
 /// (ADR 0013). messaging-wire checks at compile time that this is what fits in its
 /// largest header.
-pub const MAX_PAYLOAD_LEN: usize = 65_363;
+pub const MAX_PAYLOAD_LEN: usize = 65_393;
 
-/// A node's identity: the 32 bytes of its Ed25519 public key.
+/// A node's identity in its mesh: a number the mesh's issuer assigned it
+/// (docs/adr/0044).
 ///
-/// Opaque here; messaging-identity gives it meaning. Ordering is bytewise and is the
-/// tie-break order used by routing.
+/// A number means something only inside its mesh, where a member record binds it to
+/// the node's public key; messaging-identity holds the records. Ordering is numeric
+/// and is the tie-break order used by routing.
 ///
 /// ```
 /// use model::NodeId;
 ///
-/// let id = NodeId::from_bytes([0xab; 32]);
-/// assert_eq!(id.as_bytes(), &[0xab; 32]);
-/// assert!(id.to_string().starts_with("abab"));
+/// let id = NodeId::from_raw(258);
+/// assert_eq!(id.as_raw(), 258);
+/// assert_eq!(id.to_string(), "258");
+/// assert!(NodeId::from_raw(2) < NodeId::from_raw(10));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId([u8; 32]);
+pub struct NodeId(u16);
 
 impl NodeId {
     /// The encoded length in bytes.
-    pub const LEN: usize = 32;
+    pub const LEN: usize = 2;
 
-    /// Wraps raw public key bytes.
+    /// Wraps an assigned number.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
     }
 
-    /// The raw public key bytes.
+    /// The assigned number.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    pub const fn as_raw(self) -> u16 {
+        self.0
+    }
+
+    /// The number as it is written in a frame: two bytes, big-endian.
+    #[must_use]
+    pub const fn to_be_bytes(self) -> [u8; 2] {
+        self.0.to_be_bytes()
+    }
+
+    /// The number from two big-endian bytes.
+    #[must_use]
+    pub const fn from_be_bytes(bytes: [u8; 2]) -> Self {
+        Self(u16::from_be_bytes(bytes))
     }
 }
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+        write!(f, "{}", self.0)
     }
 }
 
 impl fmt::Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({self})")
+        write!(f, "NodeId({})", self.0)
     }
 }

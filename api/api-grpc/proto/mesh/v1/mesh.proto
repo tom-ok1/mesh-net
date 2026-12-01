@@ -42,7 +42,9 @@
 //
 // Identifiers
 //
-//   A node id is 32 bytes, the node's Ed25519 public key. A task id is 16 bytes.
+//   A node id is the number the mesh's issuer gave the node, 0 to 65535, in a
+//   uint32 (docs/adr/0044); it means something only inside its mesh. A task id is
+//   16 bytes.
 //   An entity id is a UTF-8 string of 1 to 64 bytes, such as "drone/7".
 //   A pattern selects entity ids: "drone/7" matches that id only, and a pattern
 //   that ends in "**" matches every id that starts with what comes before it, so
@@ -121,12 +123,12 @@ service Mesh {
 message GetNodeRequest {}
 
 message Node {
-  // This node's id, 32 bytes.
-  bytes id = 1;
+  // This node's id.
+  uint32 id = 1;
   // The nodes with an up, two-way link to this one.
-  repeated bytes adjacent = 2;
+  repeated uint32 adjacent = 2;
   // The nodes this node has a route to.
-  repeated bytes reachable = 3;
+  repeated uint32 reachable = 3;
 }
 
 message PublishEntityRequest {
@@ -148,8 +150,8 @@ message PublishEntityRequest {
 message EntityRecord {
   // The id.
   string id = 1;
-  // The node that publishes it, 32 bytes, as the mesh verified it.
-  bytes owner = 2;
+  // The node that publishes it, as the mesh verified it.
+  uint32 owner = 2;
   // The kind of its type: the hash of the type's name.
   fixed64 kind = 3;
   // The type's name if it is one of `known_types`; empty otherwise.
@@ -212,8 +214,8 @@ message EntityEvent {
 message Expired {
   // The entity.
   string id = 1;
-  // Its last owner, 32 bytes.
-  bytes owner = 2;
+  // Its last owner.
+  uint32 owner = 2;
 }
 
 message Synced {}
@@ -285,10 +287,10 @@ enum Cause {
 message Task {
   // The task, 16 bytes.
   bytes id = 1;
-  // The node that created it, 32 bytes.
-  bytes author = 2;
-  // The node that publishes the assignee and runs the task, 32 bytes.
-  bytes owner = 3;
+  // The node that created it.
+  uint32 author = 2;
+  // The node that publishes the assignee and runs the task.
+  uint32 owner = 3;
   // The entity it is for.
   string assignee = 4;
   // The kind of its type.

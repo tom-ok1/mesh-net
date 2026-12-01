@@ -1,8 +1,10 @@
 //! Real QUIC handshakes over 127.0.0.1.
 
+mod common;
+
 use std::net::SocketAddr;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::public_key;
 use messaging_link::{
     LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
@@ -13,16 +15,12 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn key(seed: u8) -> PeerKey {
-    PeerKey::from_bytes(*NodeKey::from_seed([seed; 32]).node_id().as_bytes())
+    PeerKey::from_bytes(public_key([seed; 32]))
 }
 
 fn transport(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let trusted = TrustedKeys::new(
-        trusted
-            .iter()
-            .map(|s| NodeKey::from_seed([*s; 32]).node_id()),
-    )?;
+    let trusted = common::members(trusted)?;
     Ok(QuinnTransport::bind(addr, [seed; 32], &trusted)?)
 }
 
@@ -92,11 +90,7 @@ async fn oversized_message_is_refused_before_sending() {
 }
 
 fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
-    let trusted = TrustedKeys::new(
-        trusted
-            .iter()
-            .map(|s| NodeKey::from_seed([*s; 32]).node_id()),
-    )?;
+    let trusted = common::members(trusted)?;
     Ok(QuinnTransport::bind(addr.parse()?, [seed; 32], &trusted)?)
 }
 

@@ -2,7 +2,9 @@
 //! node hand-made frames and taking the frames of a link only when the test says the
 //! link can send.
 
-use messaging_identity::{NodeKey, TrustedKeys};
+mod members;
+
+use messaging_identity::NodeKey;
 use messaging_proto::{
     Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
 };
@@ -57,10 +59,14 @@ impl Harness {
     /// Node 0 linked two-way to every peer of `1..n`; each peer lists node 0 and
     /// subscribes to the patterns given for it. Everything those links owe is taken.
     fn star(n: u8, config: Config, patterns: &[(usize, &[&str])]) -> TestResult<Self> {
-        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let seeds: Vec<u8> = (1..=n).collect();
+        let trusted = members::members(&seeds)?;
+        let keys: Vec<NodeKey> = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<_, _>>()?;
         let node = Node::new(
-            NodeKey::from_seed([1; 32]),
+            NodeKey::new([1; 32], &trusted)?,
             trusted,
             config,
             1,
@@ -76,7 +82,7 @@ impl Harness {
         for peer in 1..usize::from(n) {
             let raw = u64::try_from(peer)?;
             h.node.link_up(h.now, link(raw), h.id(peer));
-            h.hello(raw, peer, true);
+            h.hello(raw, true);
         }
         for peer in 1..usize::from(n) {
             let subs = patterns
@@ -92,18 +98,15 @@ impl Harness {
     fn id(&self, i: usize) -> NodeId {
         self.keys
             .get(i)
-            .map_or_else(|| NodeKey::from_seed([0; 32]).node_id(), NodeKey::node_id)
+            .map_or_else(|| NodeId::from_raw(0), NodeKey::node_id)
     }
 
     fn me(&self) -> NodeId {
         self.node.node_id()
     }
 
-    fn hello(&mut self, raw: u64, peer: usize, heard_me: bool) {
-        let hello = Frame::Hello(Hello {
-            sender: self.id(peer),
-            heard: heard_me.then(|| self.me()),
-        });
+    fn hello(&mut self, raw: u64, heard_me: bool) {
+        let hello = Frame::Hello(Hello { heard: heard_me });
         self.node.receive(self.now, link(raw), &hello.encode());
     }
 
@@ -240,15 +243,9 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
 fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
     let mut h = Harness::star(2, config(), &[])?;
     h.node.link_up(h.now, link(5), h.id(1));
-    h.hello(5, 1, false);
+    h.hello(5, false);
     let frames = h.take_all(5)?;
-    assert_eq!(
-        frames,
-        [Frame::Hello(Hello {
-            sender: h.me(),
-            heard: Some(h.id(1)),
-        })]
-    );
+    assert_eq!(frames, [Frame::Hello(Hello { heard: true })]);
     Ok(())
 }
 
@@ -303,7 +300,7 @@ fn three_topics_are_served_in_turn() -> TestResult {
 /// waited longest is dropped and counted, even when its place comes first.
 #[test]
 fn the_publish_that_waited_longest_is_dropped_at_the_limit() -> TestResult {
-    let len = NodeKey::from_seed([2; 32])
+    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();
@@ -507,7 +504,7 @@ fn expired_copies_are_dropped_before_the_limit_ends_a_link() -> TestResult {
     let mut h = Harness::star(2, limited, &[])?;
     h.node.request(h.now, h.id(1), None, payload(b"x"), 50)?;
     h.now = h.now.plus_millis(60);
-    h.hello(1, 1, true);
+    h.hello(1, true);
     h.node.notify(h.id(1), None, payload(b"x"))?;
     h.node.notify(h.id(1), None, payload(b"x"))?;
     assert!(
@@ -691,7 +688,7 @@ fn the_waiting_copies_of_an_answered_request_leave_every_link() -> TestResult {
         .node
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
     h.node.link_up(h.now, link(0), h.id(1));
-    h.hello(0, 1, true);
+    h.hello(0, true);
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
     assert_eq!(h.node.next_hop(&h.id(1)), Some(link(0)));
@@ -751,7 +748,7 @@ fn a_replaced_or_older_publish_names_its_origin_its_seq_its_link_and_why() -> Te
 /// link is named, the one that waited longest.
 #[test]
 fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
-    let len = NodeKey::from_seed([2; 32])
+    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();

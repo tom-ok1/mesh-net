@@ -5,10 +5,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use messaging_sim::{
-    Config, Counters, Diagnostic, Event, MessageError, NodeKey, RequestId, Sim, Time,
-};
-use messaging_wire::{Payload, Topic};
+use messaging_sim::{Config, Counters, Diagnostic, Event, MessageError, RequestId, Sim, Time};
+use messaging_wire::{NodeId, Payload, Publish, PublishBody, Signature, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -43,10 +41,17 @@ fn topic(k: u64) -> Result<Topic, messaging_wire::CapacityError> {
 
 /// The time one publish of [`loaded_line`] takes to send at [`RATE`].
 fn publish_ms() -> TestResult<u64> {
-    let len = NodeKey::from_seed([1; 32])
-        .sign_publish(1, topic(0)?, Payload::new(vec![0; PUBLISH_PAYLOAD])?, 8)
-        .into_publish()
-        .encoded_len();
+    let len = Publish {
+        ttl: 8,
+        body: PublishBody {
+            origin: NodeId::from_raw(1),
+            seq: 1,
+            topic: topic(0)?,
+            payload: Payload::new(vec![0; PUBLISH_PAYLOAD])?,
+        },
+        signature: Signature::from_bytes([0; 64]),
+    }
+    .encoded_len();
     Ok(u64::try_from(len)?.saturating_mul(1_000).div_ceil(RATE))
 }
 

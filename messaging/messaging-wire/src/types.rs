@@ -12,7 +12,7 @@ pub use model::{
 };
 
 const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
-const _: () = assert!(MAX_DATA_HEADER_LEN == 117);
+const _: () = assert!(MAX_DATA_HEADER_LEN == 57);
 const _: () = assert!(MAX_DATA_HEADER_LEN + MAX_PAYLOAD_LEN <= MAX_FRAME_LEN);
 
 /// An Ed25519 signature, opaque to messaging-wire.
@@ -59,8 +59,8 @@ impl fmt::Debug for Signature {
 /// ```
 /// use messaging_wire::{NeighborList, NodeId};
 ///
-/// let a = NodeId::from_bytes([1; 32]);
-/// let b = NodeId::from_bytes([2; 32]);
+/// let a = NodeId::from_raw(1);
+/// let b = NodeId::from_raw(2);
 /// let list = NeighborList::new([b, a, b])?;
 /// assert_eq!(list.as_slice(), &[a, b]);
 /// assert!(list.contains(&b));

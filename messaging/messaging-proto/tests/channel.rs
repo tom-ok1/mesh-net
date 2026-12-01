@@ -3,6 +3,7 @@
 //! one node hand-made frames.
 
 mod common;
+mod members;
 
 use std::time::Duration;
 

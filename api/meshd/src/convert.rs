@@ -78,8 +78,8 @@ impl Names {
     }
 }
 
-pub(crate) fn node(id: NodeId) -> Vec<u8> {
-    id.as_bytes().to_vec()
+pub(crate) fn node(id: NodeId) -> u32 {
+    u32::from(id.as_raw())
 }
 
 pub(crate) fn millis(ms: u64) -> Duration {
@@ -293,7 +293,7 @@ mod tests {
             ),
             (Error::Cancel(CancelError::Ended), Code::FailedPrecondition),
             (
-                Error::Publish(PublishError::OwnedElsewhere(NodeId::from_bytes([1; 32]))),
+                Error::Publish(PublishError::OwnedElsewhere(NodeId::from_raw(1))),
                 Code::FailedPrecondition,
             ),
             (

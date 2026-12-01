@@ -3,17 +3,17 @@ use std::num::NonZeroU64;
 use messaging_wire::{
     CapacityError, ChannelId, ChannelStamp, Class, Data, DecodeErrorKind, Frame, Hello, Lsa,
     LsaBody, LsaRequest, MAX_FRAME_LEN, MAX_NEIGHBORS, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS,
-    MAX_TOPIC_LEN, NeighborList, NodeId, Pattern, Payload, Publish, PublishBody, RequestId,
+    MAX_TOPIC_LEN, MeshId, NeighborList, NodeId, Pattern, Payload, Publish, PublishBody, RequestId,
     Signature, Subscriptions, Topic, VERSION,
 };
 use proptest::prelude::*;
 
 fn id(b: u8) -> NodeId {
-    NodeId::from_bytes([b; 32])
+    NodeId::from_be_bytes([b; 2])
 }
 
 fn node_id() -> impl Strategy<Value = NodeId> {
-    any::<[u8; 32]>().prop_map(NodeId::from_bytes)
+    any::<u16>().prop_map(NodeId::from_raw)
 }
 
 fn topic_bytes() -> impl Strategy<Value = Vec<u8>> {
@@ -61,8 +61,7 @@ fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
-    let hello = (node_id(), proptest::option::of(node_id()))
-        .prop_map(|(sender, heard)| Frame::Hello(Hello { sender, heard }));
+    let hello = any::<bool>().prop_map(|heard| Frame::Hello(Hello { heard }));
     let lsa = (
         any::<u32>(),
         node_id(),
@@ -164,7 +163,7 @@ fn stamp() -> impl Strategy<Value = ChannelStamp> {
     })
 }
 
-const DATA_ADDRESS_LEN: usize = 2 + 32 + 32 + 1;
+const DATA_ADDRESS_LEN: usize = 2 + 2 + 2 + 1;
 const LONGEST_DATA_HEADER_LEN: usize = DATA_ADDRESS_LEN + 1 + 8 + 8 + 1 + 16 + 8 + 8;
 
 fn data_header_len(data: &Data) -> usize {
@@ -181,7 +180,7 @@ fn data_header_len(data: &Data) -> usize {
     DATA_ADDRESS_LEN + class + channel
 }
 
-const PUBLISH_HEADER_LEN: usize = 2 + 32 + 8 + 1 + 1 + 64;
+const PUBLISH_HEADER_LEN: usize = 2 + 2 + 8 + 1 + 1 + 64;
 
 fn has_payload(f: &Frame) -> bool {
     matches!(f, Frame::Data(_) | Frame::Publish(_))
@@ -258,26 +257,66 @@ proptest! {
 
 #[test]
 fn unsupported_version_is_rejected() {
-    let mut bytes = Frame::Hello(Hello {
-        sender: id(1),
-        heard: None,
-    })
-    .encode();
-    bytes[0] = 5;
+    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
+    bytes[0] = 7;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(7)
+    );
+}
+
+#[test]
+fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_included() {
+    assert_eq!(VERSION, 6);
+    let lsa_v5 = cat(&[
+        &[5, 2],
+        &[0, 0, 0, 9],
+        &[0xaa; 32],
+        &[0; 8],
+        &[0; 8],
+        &[0, 0],
+        &[0],
+        &[0x5c; 64],
+    ]);
+    assert_eq!(
+        Frame::decode(&lsa_v5).unwrap_err().kind(),
         DecodeErrorKind::UnsupportedVersion(5)
+    );
+    for f in [
+        Frame::Hello(Hello { heard: true }),
+        golden_lsa().unwrap(),
+        golden_publish().unwrap(),
+        golden_notification().unwrap(),
+        golden_lsa_request(),
+    ] {
+        let mut bytes = f.encode();
+        bytes[0] = 5;
+        assert_eq!(
+            Frame::decode(&bytes).unwrap_err().kind(),
+            DecodeErrorKind::UnsupportedVersion(5)
+        );
+    }
+}
+
+#[test]
+fn a_version_4_frame_is_rejected_the_hello_that_named_its_nodes_included() {
+    let hello_v4 = cat(&[&[4, 1], &[0xaa; 32], &[1], &[0xbb; 32]]);
+    assert_eq!(
+        Frame::decode(&hello_v4).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(4)
+    );
+    let mut lsa = golden_lsa().unwrap().encode();
+    lsa[0] = 4;
+    assert_eq!(
+        Frame::decode(&lsa).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(4)
     );
 }
 
 #[test]
 fn a_version_3_frame_is_rejected_every_kind_included() {
-    assert_eq!(VERSION, 4);
     for f in [
-        Frame::Hello(Hello {
-            sender: id(1),
-            heard: None,
-        }),
+        Frame::Hello(Hello { heard: false }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -296,10 +335,7 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
 #[test]
 fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
-        Frame::Hello(Hello {
-            sender: id(1),
-            heard: None,
-        }),
+        Frame::Hello(Hello { heard: false }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -321,10 +357,7 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
 #[test]
 fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
-        Frame::Hello(Hello {
-            sender: id(1),
-            heard: None,
-        }),
+        Frame::Hello(Hello { heard: false }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
     ] {
@@ -345,39 +378,35 @@ fn a_version_1_frame_is_rejected_hello_included() {
 #[test]
 fn unknown_kind_is_rejected() {
     assert_eq!(
-        Frame::decode(&[4, 0]).unwrap_err().kind(),
+        Frame::decode(&[6, 0]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(0)
     );
     assert_eq!(
-        Frame::decode(&[4, 4]).unwrap_err().kind(),
+        Frame::decode(&[6, 4]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[4, 7]).unwrap_err().kind(),
+        Frame::decode(&[6, 7]).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(7)
     );
 }
 
 #[test]
 fn invalid_heard_flag_is_rejected() {
-    let mut bytes = Frame::Hello(Hello {
-        sender: id(1),
-        heard: None,
-    })
-    .encode();
-    bytes[2 + 32] = 2;
+    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
+    bytes[2] = 2;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidHeardFlag(2)
     );
 }
 
-const NEIGHBORS_AT: usize = 2 + 4 + 32 + 8 + 8 + 2;
+const NEIGHBORS_AT: usize = 2 + 4 + 2 + 8 + 8 + 2;
 
 #[test]
 fn unsorted_neighbors_are_rejected() {
     let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
-    bytes[NEIGHBORS_AT..NEIGHBORS_AT + 32].copy_from_slice(&[3; 32]);
+    bytes[NEIGHBORS_AT..NEIGHBORS_AT + 2].copy_from_slice(&[3; 2]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::NeighborsNotCanonical
@@ -387,7 +416,7 @@ fn unsorted_neighbors_are_rejected() {
 #[test]
 fn duplicate_neighbors_are_rejected() {
     let mut bytes = lsa_frame(vec![id(1), id(2)]).unwrap().encode();
-    bytes[NEIGHBORS_AT + 32..NEIGHBORS_AT + 64].copy_from_slice(&[1; 32]);
+    bytes[NEIGHBORS_AT + 2..NEIGHBORS_AT + 4].copy_from_slice(&[1; 2]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::NeighborsNotCanonical
@@ -420,11 +449,7 @@ fn longest_patterns() -> Result<Vec<Pattern>, Box<dyn std::error::Error>> {
 #[test]
 fn largest_lsa_fits_in_a_frame_and_round_trips() {
     let ns: Vec<NodeId> = (0..MAX_NEIGHBORS)
-        .map(|i| {
-            let mut b = [0u8; 32];
-            b[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
-            NodeId::from_bytes(b)
-        })
+        .map(|i| NodeId::from_raw(u16::try_from(i).unwrap()))
         .collect();
     let Frame::Lsa(mut lsa) = lsa_frame(ns).unwrap() else {
         unreachable!()
@@ -433,18 +458,14 @@ fn largest_lsa_fits_in_a_frame_and_round_trips() {
     assert_eq!(lsa.body.subscriptions.len(), MAX_SUBSCRIPTIONS);
     let f = Frame::Lsa(lsa);
     let bytes = f.encode();
-    assert_eq!(bytes.len(), 37_113);
+    assert_eq!(bytes.len(), 6_363);
     assert!(bytes.len() <= MAX_FRAME_LEN);
     assert_eq!(Frame::decode(&bytes).unwrap(), f);
 }
 
 #[test]
 fn too_many_neighbors_cannot_be_built() {
-    let ns = (0..=MAX_NEIGHBORS).map(|i| {
-        let mut b = [0u8; 32];
-        b[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
-        NodeId::from_bytes(b)
-    });
+    let ns = (0..=MAX_NEIGHBORS).map(|i| NodeId::from_raw(u16::try_from(i).unwrap()));
     assert_eq!(
         NeighborList::new(ns).unwrap_err().rejected_len(),
         MAX_NEIGHBORS + 1
@@ -502,7 +523,7 @@ fn largest_payload_round_trips_in_a_data_frame() {
 
 #[test]
 fn largest_payload_fits_a_data_frame_with_the_longest_header() {
-    assert_eq!(LONGEST_DATA_HEADER_LEN, 117);
+    assert_eq!(LONGEST_DATA_HEADER_LEN, 57);
     let f = Frame::Data(Data {
         src: id(1),
         dst: id(2),
@@ -560,9 +581,9 @@ fn signature_does_not_cover_lifetime() {
     let Frame::Lsa(mut lsa) = lsa_frame(vec![id(1)]).unwrap() else {
         unreachable!()
     };
-    let before = lsa.body.signing_bytes();
+    let before = lsa.body.signing_bytes(&mesh());
     lsa.lifetime_ms = 1;
-    assert_eq!(lsa.body.signing_bytes(), before);
+    assert_eq!(lsa.body.signing_bytes(&mesh()), before);
 }
 
 #[test]
@@ -571,9 +592,33 @@ fn signing_bytes_are_tagged_body_encoding() {
     let Frame::Lsa(lsa) = &f else { unreachable!() };
     let bytes = f.encode();
     let body = &bytes[2 + 4..bytes.len() - 64];
-    let mut expected = b"mesh-lsa-v3".to_vec();
+    let mut expected = b"mesh-lsa-v4".to_vec();
+    expected.extend_from_slice(mesh().as_bytes());
     expected.extend_from_slice(body);
-    assert_eq!(lsa.body.signing_bytes(), expected);
+    assert_eq!(lsa.body.signing_bytes(&mesh()), expected);
+}
+
+fn mesh() -> MeshId {
+    MeshId::from_bytes([0x4d; 16])
+}
+
+#[test]
+fn signing_bytes_differ_between_meshes() {
+    let other = MeshId::from_bytes([0x4e; 16]);
+    let Frame::Lsa(lsa) = golden_lsa().unwrap() else {
+        unreachable!()
+    };
+    assert_ne!(
+        lsa.body.signing_bytes(&mesh()),
+        lsa.body.signing_bytes(&other)
+    );
+    let Frame::Publish(publish) = golden_publish().unwrap() else {
+        unreachable!()
+    };
+    assert_ne!(
+        publish.body.signing_bytes(&mesh()),
+        publish.body.signing_bytes(&other)
+    );
 }
 
 fn golden_lsa() -> Result<Frame, CapacityError> {
@@ -600,34 +645,37 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn hello_matches_the_adr_layout() {
-    let f = Frame::Hello(Hello {
-        sender: id(0xaa),
-        heard: Some(id(0xbb)),
-    });
-    let golden = cat(&[&[4, 1], &[0xaa; 32], &[1], &[0xbb; 32]]);
+    let f = Frame::Hello(Hello { heard: true });
+    let golden = [6, 1, 1];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 
-    let f = Frame::Hello(Hello {
-        sender: id(0xaa),
-        heard: None,
-    });
-    let golden = cat(&[&[4, 1], &[0xaa; 32], &[0]]);
+    let f = Frame::Hello(Hello { heard: false });
+    let golden = [6, 1, 0];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
 
 #[test]
+fn a_hello_is_three_bytes_and_names_no_node() {
+    for heard in [false, true] {
+        assert_eq!(Frame::Hello(Hello { heard }).encode().len(), 3);
+    }
+    let with_a_node = cat(&[&[6, 1, 1], &[0xbb; 2]]);
+    assert!(Frame::decode(&with_a_node).is_err());
+}
+
+#[test]
 fn lsa_matches_the_adr_layout() {
     let golden = cat(&[
-        &[4, 2],
+        &[6, 2],
         &[1, 2, 3, 4],
-        &[0xaa; 32],
+        &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
-        &[0x11; 32],
-        &[0x22; 32],
+        &[0x11; 2],
+        &[0x22; 2],
         &[2],
         &[0, 3],
         b"car",
@@ -645,20 +693,21 @@ fn lsa_signing_bytes_match_the_adr() {
         unreachable!()
     };
     let golden = cat(&[
-        b"mesh-lsa-v3",
-        &[0xaa; 32],
+        b"mesh-lsa-v4",
+        &[0x4d; 16],
+        &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[0, 2],
-        &[0x11; 32],
-        &[0x22; 32],
+        &[0x11; 2],
+        &[0x22; 2],
         &[2],
         &[0, 3],
         b"car",
         &[1, 2],
         b"dr",
     ]);
-    assert_eq!(lsa.body.signing_bytes(), golden);
+    assert_eq!(lsa.body.signing_bytes(&mesh()), golden);
 }
 
 fn golden_notification() -> Result<Frame, Box<dyn std::error::Error>> {
@@ -703,7 +752,7 @@ fn golden_response() -> Result<Frame, Box<dyn std::error::Error>> {
 
 #[test]
 fn a_notification_without_a_channel_matches_the_adr_layout() {
-    let golden = cat(&[&[4, 3], &[0xaa; 32], &[0xbb; 32], &[7], &[0], &[0], b"xyz"]);
+    let golden = cat(&[&[6, 3], &[0xaa; 2], &[0xbb; 2], &[7], &[0], &[0], b"xyz"]);
     assert_eq!(golden_notification().unwrap().encode(), golden);
     assert_eq!(
         Frame::decode(&golden).unwrap(),
@@ -714,9 +763,9 @@ fn a_notification_without_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_request_on_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[4, 3],
-        &[0xaa; 32],
-        &[0xbb; 32],
+        &[6, 3],
+        &[0xaa; 2],
+        &[0xbb; 2],
         &[7],
         &[1],
         &[1, 2, 3, 4, 5, 6, 7, 8],
@@ -737,9 +786,9 @@ fn a_request_on_a_channel_matches_the_adr_layout() {
 #[test]
 fn a_response_without_a_channel_matches_the_adr_layout() {
     let golden = cat(&[
-        &[4, 3],
-        &[0xaa; 32],
-        &[0xbb; 32],
+        &[6, 3],
+        &[0xaa; 2],
+        &[0xbb; 2],
         &[7],
         &[2],
         &[1, 2, 3, 4, 5, 6, 7, 8],
@@ -818,8 +867,8 @@ fn golden_publish() -> Result<Frame, CapacityError> {
 #[test]
 fn publish_matches_the_adr_layout() {
     let golden = cat(&[
-        &[4, 5],
-        &[0xaa; 32],
+        &[6, 5],
+        &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[9],
         &[7],
@@ -837,14 +886,15 @@ fn publish_signing_bytes_match_the_adr() {
         unreachable!()
     };
     let golden = cat(&[
-        b"mesh-publish-v1",
-        &[0xaa; 32],
+        b"mesh-publish-v2",
+        &[0x4d; 16],
+        &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[7],
         b"drone-a",
         b"xyz",
     ]);
-    assert_eq!(publish.body.signing_bytes(), golden);
+    assert_eq!(publish.body.signing_bytes(&mesh()), golden);
 }
 
 #[test]
@@ -852,16 +902,16 @@ fn publish_signature_does_not_cover_ttl() {
     let Frame::Publish(mut publish) = golden_publish().unwrap() else {
         unreachable!()
     };
-    let before = publish.body.signing_bytes();
+    let before = publish.body.signing_bytes(&mesh());
     publish.ttl = 0;
-    assert_eq!(publish.body.signing_bytes(), before);
+    assert_eq!(publish.body.signing_bytes(&mesh()), before);
 }
 
-const TOPIC_LEN_AT: usize = 2 + 32 + 8 + 1;
+const TOPIC_LEN_AT: usize = 2 + 2 + 8 + 1;
 
 #[test]
 fn publish_with_an_empty_topic_is_rejected() {
-    let bytes = cat(&[&[4, 5], &[0xaa; 32], &[0; 8], &[9], &[0], &[0x5c; 64]]);
+    let bytes = cat(&[&[6, 5], &[0xaa; 2], &[0; 8], &[9], &[0], &[0x5c; 64]]);
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
         DecodeErrorKind::InvalidTopicLength
@@ -883,9 +933,9 @@ fn publish_with_a_topic_longer_than_64_bytes_is_rejected() {
 
 fn lsa_with_raw_patterns(count: u8, patterns: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = cat(&[
-        &[4, 2],
+        &[6, 2],
         &[0, 0, 0, 9],
-        &[0xaa; 32],
+        &[0xaa; 2],
         &[0; 8],
         &[0; 8],
         &[0, 0],
@@ -1038,20 +1088,14 @@ fn patterns_match_as_the_adr_says() {
 fn limits_match_the_adr() {
     assert_eq!(MAX_FRAME_LEN, 65_535);
     assert_eq!(MAX_NEIGHBORS, 1024);
-    assert_eq!(MAX_PAYLOAD_LEN, 65_363);
+    assert_eq!(MAX_PAYLOAD_LEN, 65_393);
     assert_eq!(MAX_TOPIC_LEN, 64);
     assert_eq!(MAX_SUBSCRIPTIONS, 64);
 }
 
 #[test]
 fn oversized_non_data_frames_are_rejected_as_too_long() {
-    for f in [
-        Frame::Hello(Hello {
-            sender: id(1),
-            heard: None,
-        }),
-        golden_lsa().unwrap(),
-    ] {
+    for f in [Frame::Hello(Hello { heard: false }), golden_lsa().unwrap()] {
         let mut bytes = f.encode();
         bytes.resize(MAX_FRAME_LEN + 1, 0);
         assert_eq!(
@@ -1117,8 +1161,8 @@ fn golden_lsa_request() -> Frame {
 #[test]
 fn an_lsa_request_matches_the_adr_layout() {
     let golden = cat(&[
-        &[4, 6],
-        &[0xaa; 32],
+        &[6, 6],
+        &[0xaa; 2],
         &[5, 6, 7, 8, 9, 10, 11, 12],
         &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
         &[9],

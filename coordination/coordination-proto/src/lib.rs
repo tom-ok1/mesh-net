@@ -27,7 +27,7 @@
 //!     Engine, EntityId, EntityKind, NewEntity, NewTask, Output, TaskKind, TaskState, Time,
 //! };
 //!
-//! let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1, [9; 32]);
+//! let mut engine = Engine::new(NodeId::from_raw(1), 1, [9; 32]);
 //! engine.publish_entity(Time::ZERO, NewEntity {
 //!     id: EntityId::new("pump")?,
 //!     kind: EntityKind::from_raw(4),

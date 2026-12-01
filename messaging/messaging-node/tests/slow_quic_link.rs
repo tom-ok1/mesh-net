@@ -23,10 +23,10 @@ use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{Running, Source, TestResult};
+use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link::{LinkReceiver, LinkSender, RawTransport};
 use messaging_link_memory::{Air, Shape};
-use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic, node_id};
+use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
 use tokio::net::UdpSocket;
 
 const RATE_BPS: u64 = 9_600;
@@ -150,14 +150,21 @@ fn adjacent(running: &Running, ids: [NodeId; 2], node: usize) -> bool {
 /// is first up.
 async fn play(load: Load) -> TestResult<Seen> {
     let seeds = [[21u8; 32], [22u8; 32]];
-    let ids: [NodeId; 2] = seeds.map(node_id);
+    let ids: [NodeId; 2] = [NodeId::from_raw(1), NodeId::from_raw(2)];
+    let members = records(&[(ids[0], seeds[0]), (ids[1], seeds[1])]);
     let front = UdpSocket::bind("127.0.0.1:0").await?;
     let back = UdpSocket::bind("127.0.0.1:0").await?;
 
-    let mut config_b = NodeConfig::new(seeds[1], "127.0.0.1:0".parse()?, vec![ids[0]]);
+    let mut config_b = NodeConfig::new(
+        seeds[1],
+        "127.0.0.1:0".parse()?,
+        MESH,
+        issuer(),
+        members.clone(),
+    );
     config_b.discovery = Discovery::Off;
     let b = messaging_node::start(config_b)?;
-    let mut config_a = NodeConfig::new(seeds[0], "127.0.0.1:0".parse()?, vec![ids[1]]);
+    let mut config_a = NodeConfig::new(seeds[0], "127.0.0.1:0".parse()?, MESH, issuer(), members);
     config_a.discovery = Discovery::Off;
     config_a.dial = vec![front.local_addr()?];
     let a = messaging_node::start(config_a)?;

@@ -58,8 +58,8 @@ impl Who {
 
     fn node(self) -> NodeId {
         match self {
-            Who::Author => NodeId::from_bytes([1; 32]),
-            Who::Owner => NodeId::from_bytes([2; 32]),
+            Who::Author => NodeId::from_raw(1),
+            Who::Owner => NodeId::from_raw(2),
         }
     }
 }
