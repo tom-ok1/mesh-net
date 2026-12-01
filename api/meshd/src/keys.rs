@@ -16,7 +16,8 @@ const GROUP_AND_OTHERS: u32 = 0o077;
 
 /// Writes a fresh seed in a new file at `path`, as 64 hex digits and a newline,
 /// with mode 0600, and returns its public key, which an issuer writes in the
-/// node's member record (docs/adr/0044). A file that exists is left as it is.
+/// node's member record (docs/adr/0044). A file that exists is left as it is, and
+/// a seed that cannot be written leaves no file.
 ///
 /// # Errors
 ///
@@ -28,6 +29,10 @@ pub fn generate(path: &Path) -> Result<[u8; 32], Failure> {
     Ok(public_key(seed))
 }
 
+/// Writes the seed in a file of its own beside `path`, then gives that file the
+/// name `path` with a hard link, which fails when the name is taken: a seed that
+/// could not be written whole leaves nothing at `path`, and a file that is there
+/// is never written to.
 fn write_new(path: &Path, seed: [u8; 32]) -> Result<(), Failure> {
     let cannot = |e: std::io::Error| Failure::new(format!("cannot create {}: {e}", path.display()));
     let mut text = seed.iter().fold(String::new(), |mut text, byte| {
@@ -35,14 +40,24 @@ fn write_new(path: &Path, seed: [u8; 32]) -> Result<(), Failure> {
         text
     });
     text.push('\n');
-    let mut file = OpenOptions::new()
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| cannot(std::io::ErrorKind::InvalidInput.into()))?
+        .to_os_string();
+    name.push(format!(".{}.new", std::process::id()));
+    let written = path.with_file_name(name);
+    let placed = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(OWNER_ONLY)
-        .open(path)
-        .map_err(cannot)?;
-    file.write_all(text.as_bytes()).map_err(cannot)?;
-    file.sync_all().map_err(cannot)
+        .open(&written)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::hard_link(&written, path));
+    drop(std::fs::remove_file(&written));
+    placed.map_err(cannot)
 }
 
 /// The permission bits of the file at `path` if its group or others can read,
@@ -72,6 +87,15 @@ mod tests {
         dir
     }
 
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn a_generated_seed_file_is_its_owners_only_and_holds_the_seed_of_the_key_returned() {
         let dir = scratch("generate");
@@ -96,12 +120,36 @@ mod tests {
         std::fs::write(&file, "kept").unwrap();
         let refused = generate(&file);
         let kept = std::fs::read_to_string(&file).unwrap();
+        let left = entries(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let reason = refused.unwrap_err().to_string();
         assert!(reason.starts_with("cannot create"), "{reason}");
         assert!(reason.contains("exists"), "{reason}");
         assert_eq!(kept, "kept");
+        assert_eq!(left, ["seed"], "nothing beside the file that was there");
+    }
+
+    #[test]
+    fn a_seed_is_the_only_file_its_making_leaves() {
+        let dir = scratch("alone");
+        generate(&dir.join("seed")).unwrap();
+        let left = entries(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(left, ["seed"]);
+    }
+
+    #[test]
+    fn a_dangling_link_is_not_written_through() {
+        let dir = scratch("dangling");
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("seed")).unwrap();
+        let refused = generate(&dir.join("seed"));
+        let left = entries(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(refused.is_err());
+        assert_eq!(left, ["seed"]);
     }
 
     #[test]

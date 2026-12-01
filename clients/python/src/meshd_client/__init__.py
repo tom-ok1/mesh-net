@@ -13,6 +13,7 @@ name meshd is told, and a body is `drone.SerializeToString()`.
 """
 
 import os
+from urllib.parse import quote
 
 import grpc
 from grpc import aio
@@ -30,9 +31,11 @@ def channel(socket_path, *, asyncio=False, options=()):
     It names an authority: without one gRPC sends the socket's path as the
     request's authority, which meshd's HTTP/2 server refuses, and every call ends
     INTERNAL. With `asyncio=True` the channel is a `grpc.aio` one, for
-    `MeshStub(channel)` in a coroutine.
+    `MeshStub(channel)` in a coroutine. gRPC reads its target as a URI, so the
+    path is percent-encoded here: one that holds `?`, `#` or `%41` is the file of
+    that name and no other.
     """
-    target = "unix:" + os.fspath(socket_path)
+    target = "unix:" + quote(os.fspath(socket_path), safe="/")
     options = [_AUTHORITY, *options]
     if asyncio:
         return aio.insecure_channel(target, options=options)

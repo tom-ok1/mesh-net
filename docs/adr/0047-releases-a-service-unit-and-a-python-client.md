@@ -28,7 +28,10 @@ without a musl C compiler (`failed to find tool "x86_64-linux-musl-gcc"`).
   (`[workspace.package] version` in Cargo.toml) is `X.Y.Z`. The Python client's
   version in `clients/python/pyproject.toml` is the same. `cargo xtask dist` and
   `cargo xtask client-python` refuse to run when the two differ, and refuse a
-  `--tag` that is not `v` and that version. A release is made by setting the two
+  `--tag` that is not `v` and that version. The version is three numbers: one
+  with a pre-release or a build part (`0.1.0-rc.1`) is refused, since cargo
+  writes it one way and Python another (`0.1.0rc1`), and the files of a release
+  are found by its version. A release is made by setting the two
   versions, merging, and pushing the tag; nothing else is edited.
 - `.github/workflows/release.yml` runs on a pushed tag `v*`. Three jobs: `meshd`
   for each target, `client-python`, and `release`, which downloads what the other
@@ -93,7 +96,8 @@ package would move it to `/usr/bin`.
   have. Prior art: `docker.sock` and the group `docker`, libvirt's socket.
 - **The seed is `/var/lib/meshd/seed`** (`StateDirectory=meshd`, mode 0700), and
   the unit makes it at the first start: `ExecStartPre` runs `meshd keygen --out`
-  when the file is absent or empty, and never otherwise.
+  when the file is absent or empty, removing the empty one first since `keygen`
+  writes over nothing, and never otherwise.
   `meshd public-key --seed-file` prints the key the mesh's issuer needs. Since
   ADR 0044 a seed alone starts no node: meshd ends until `/etc/meshd/meshd.toml`
   names the mesh and its issuer and `/etc/meshd/members` holds a record of the
@@ -143,7 +147,9 @@ the contract alone did not tell a Python user about the authority.
   copies those two requirements from the grpcio-tools it ran. A wheel built with
   newer tools requires a newer grpcio.
 - **The package is thin.** `connect(socket_path)` returns the generated stub on a
-  channel that names an authority, usable in a `with`; `channel(socket_path,
+  channel that names an authority, usable in a `with`, and percent-encodes the
+  path, which gRPC reads as a URI (a `?`, a `#` or `%41` in it would name another
+  file); `channel(socket_path,
   asyncio=True)` is the same channel for `grpc.aio`; `pb` is `mesh_pb2`;
   `type_name(Message)` is the full name meshd is told. No wrapper over entities or
   tasks: every call is the generated one.

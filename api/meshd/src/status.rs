@@ -4,18 +4,25 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
+use tonic::Code;
 use tonic::transport::Endpoint;
 
 use crate::cli::Failure;
+
+/// How long `meshd status` waits for the socket to take its connection, and then
+/// for the answer: a meshd that is stuck is what it is asked about.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Calls `GetStatus` on the meshd that serves on `socket`.
 ///
 /// # Errors
 ///
-/// A [`Failure`] that names the socket: nothing serves on it, or the call failed.
+/// A [`Failure`] that names the socket: nothing serves on it, the call failed, or
+/// no answer came within 5 s.
 pub async fn fetch(socket: &Path) -> Result<pb::NodeStatus, Failure> {
     let cannot = |what: &str, e: &dyn std::fmt::Display| {
         Failure::new(format!("{what} {}: {e}", socket.display()))
@@ -23,13 +30,21 @@ pub async fn fetch(socket: &Path) -> Result<pb::NodeStatus, Failure> {
     let path = std::path::absolute(socket).map_err(|e| cannot("cannot find", &e))?;
     let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
         .map_err(|e| cannot("cannot name", &e))?
+        .connect_timeout(ANSWERS_WITHIN)
+        .timeout(ANSWERS_WITHIN)
         .connect()
         .await
         .map_err(|e| cannot("no meshd answers on", &e))?;
     let status = MeshClient::new(channel)
         .get_status(pb::GetStatusRequest {})
         .await
-        .map_err(|e| cannot("meshd refused the status on", &e.message()))?;
+        .map_err(|e| match e.code() {
+            Code::Cancelled | Code::DeadlineExceeded => cannot(
+                &format!("no status within {} s from", ANSWERS_WITHIN.as_secs()),
+                &e.message(),
+            ),
+            _ => cannot("meshd refused the status on", &e.message()),
+        })?;
     Ok(status.into_inner())
 }
 

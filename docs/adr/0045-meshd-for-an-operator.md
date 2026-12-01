@@ -54,6 +54,9 @@ Rust. An operator still needed Rust, or its source, for three things:
   the file.
 - `--discover` is new, beside `--no-discover`, so a flag can say either against
   the file; the last of the two on a command line wins.
+- **A flag that takes one value is refused when given twice**, `--config` among
+  them: of two files only the last would be read, and the first never checked.
+  The flags that add to a list, and the two of discovery, may repeat.
 - **A key or section the file may not hold is an error** that names it and its line
   (serde's `deny_unknown_fields`), as an unknown keyword is to `sshd`. A misspelt
   `max_neighbours` is not silently ten.
@@ -74,6 +77,13 @@ Rust. An operator still needed Rust, or its source, for three things:
   the message the part that refuses them gives (`invalid config: dead_interval_ms
   must exceed hello_interval_ms`), after the file's path. Discovery's values are
   checked even with discovery off: a file is not valid only until `enabled` flips.
+  `Tuning::validate` adds three checks of its own: a send window of 0, a
+  `redial_after_ms` of 0, with which a dial that fails at once is made again
+  without a pause, and a `redial_max_ms` below `redial_after_ms`.
+- **`hello_interval_ms` and `dead_interval_ms` have to agree across a mesh**, and
+  nothing checks it: a node cannot see another's file. A link dies at the end that
+  hears Hellos less often than its own dead interval, every time it comes up. The
+  example file says so at the two keys.
 - A path in the file is used as written; a relative one is relative to the
   directory meshd runs in, as a flag's is.
 - **The log filter** is `--log-filter`, else `RUST_LOG`, else `filter` under
@@ -82,7 +92,8 @@ Rust. An operator still needed Rust, or its source, for three things:
 - **`meshd check-config --config <file>`** takes every flag `run` takes, reads what
   `run` would read, the seed file included, binds no socket and starts no node. It
   exits 0 and prints `ok: node <id> would listen on <addr> and serve on <socket>`,
-  or exits with the same reason `run` would. The id is the number of the record of
+  or exits with the same reason `run` would, a log filter that does not parse
+  included: one function reads the filter for both. The id is the number of the record of
   the mesh, at the highest revision, that holds the public key of the seed; when
   none does it says so, with the key the issuer needs. It checks no signature:
   meshd reaches `Membership` only by starting a node, so a record the issuer did
@@ -120,7 +131,10 @@ Rust. An operator still needed Rust, or its source, for three things:
   what the mesh's issuer is given for `meshd issue --key` (ADR 0044), and an
   issuer's own seed is made the same way. A node's id is not printed, since only a
   member record gives it one. It refuses a path
-  that exists: a key is never overwritten. Prior art: `wg genkey`, and `ssh-keygen`,
+  that exists: a key is never overwritten. The seed is written whole in a file
+  beside the path and given the path's name by a hard link, which fails when the
+  name is taken, so a write that fails leaves no file, where an empty one would
+  be refused as existing at the next try. Prior art: `wg genkey`, and `ssh-keygen`,
   which asks before it overwrites; meshd asks nothing, so it refuses.
 - The bytes come from coordination-node's `generate_seed`, which reads the OS
   random source in `src/sys.rs`, the site that already seeds the task ids (R-004;
@@ -151,7 +165,9 @@ Rust. An operator still needed Rust, or its source, for three things:
   the file, calls `GetStatus` and prints it for a person: the node, one line for
   each other node with `adjacent` or `-` and `reachable` or `unreachable`, what is
   held open, and the counts that are not zero. Prior art: `tailscale status`,
-  `wg show`. A program calls `GetStatus` itself.
+  `wg show`. A program calls `GetStatus` itself. It gives the socket 5 s to
+  take the connection and 5 s to answer, and says so when neither happened: it is
+  the command asked about a meshd that is stuck.
 - meshd ships a gRPC client for this: tonic's `channel` feature, which its tests
   already used. api-grpc's stubs still have no transport (ADR 0027).
 - The service still spawns nothing and decodes no body.

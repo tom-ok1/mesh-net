@@ -61,12 +61,13 @@ fn members(run: &Run) -> Result<Vec<MemberRecord>, Failure> {
     Ok(members)
 }
 
-/// `meshd check-config`: reads the seed and the member records `run` would, starts
-/// nothing, and says on stdout what `run` would start. It finds the node's number
+/// `meshd check-config`: reads the log filter, the seed and the member records
+/// `run` would, starts nothing, and says on stdout what `run` would start. It finds the node's number
 /// in the record of the mesh that holds the seed's key, at the highest revision,
 /// and checks no signature: `run` does. A seed file others can read is a warning
 /// on stderr.
 fn check(run: &Run) -> Result<(), Box<dyn Error>> {
+    log_filter(run)?;
     let key = public_key(cli::read_seed(&run.seed_file)?);
     let members = members(run)?;
     let own = members
@@ -122,24 +123,29 @@ impl Stop {
     }
 }
 
-/// Installs the subscriber that writes on stderr: `--log-filter`, else `RUST_LOG`,
-/// else the configuration file's filter, else `info`.
-fn install_logs(run: &Run) -> Result<(), Failure> {
-    let filter = match (&run.log_filter, std::env::var("RUST_LOG")) {
+/// What `run` logs: `--log-filter`, else `RUST_LOG`, else the configuration file's
+/// filter, else `info`. `check-config` reads it too, so that it refuses what `run`
+/// would.
+fn log_filter(run: &Run) -> Result<EnvFilter, Failure> {
+    match (&run.log_filter, std::env::var("RUST_LOG")) {
         (Some(directives), _) => {
-            EnvFilter::try_new(directives).map_err(|e| failed("--log-filter", &e))?
+            EnvFilter::try_new(directives).map_err(|e| failed("--log-filter", &e))
         }
         (None, Ok(directives)) if !directives.trim().is_empty() => {
-            EnvFilter::try_new(directives).map_err(|e| failed("RUST_LOG", &e))?
+            EnvFilter::try_new(directives).map_err(|e| failed("RUST_LOG", &e))
         }
         (None, _) => match &run.file_log_filter {
             Some(directives) => EnvFilter::try_new(directives)
-                .map_err(|e| failed("filter under [log] in the configuration file", &e))?,
-            None => EnvFilter::new("info"),
+                .map_err(|e| failed("filter under [log] in the configuration file", &e)),
+            None => Ok(EnvFilter::new("info")),
         },
-    };
+    }
+}
+
+/// Installs the subscriber that writes on stderr what [`log_filter`] lets through.
+fn install_logs(run: &Run) -> Result<(), Failure> {
     let logs = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(run)?)
         .with_writer(std::io::stderr);
     let installed = match run.log_format {
         LogFormat::Text => logs.try_init(),

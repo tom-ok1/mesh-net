@@ -262,6 +262,17 @@ impl Flags {
     }
 }
 
+/// The flags that may be given more than once: those that add to a list, and
+/// the two of discovery, of which the last one counts.
+const REPEATABLE: [&str; 6] = [
+    "--member",
+    "--members-file",
+    "--dial",
+    "--discover",
+    "--no-discover",
+    "--rotate",
+];
+
 /// Reads the command line, without the program's name. It reads no file: a `run`
 /// is complete only once [`crate::config::load`] has read its configuration file.
 ///
@@ -295,6 +306,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
     let command = args.next();
     let mut flags = Flags::default();
     while let Some(flag) = args.next() {
+        if !REPEATABLE.contains(&flag.as_str()) && flags.given.contains(&flag) {
+            return Err(usage(&format!("{flag} is given twice")));
+        }
         let mut value = || {
             args.next()
                 .ok_or_else(|| usage(&format!("{flag} needs a value")))
@@ -837,6 +851,56 @@ mod tests {
         }
         assert_eq!(parse(args("--help")), Ok(Command::Help));
         assert_eq!(parse(args("run -h")), Ok(Command::Help));
+    }
+
+    #[test]
+    fn a_flag_that_takes_one_value_is_refused_when_given_twice() {
+        let mesh = "4d".repeat(16);
+        let key = "ab".repeat(32);
+        let run =
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer {key}");
+        for (line, flag) in [
+            ("run --config a.toml --config b.toml".to_owned(), "--config"),
+            (
+                "check-config --config a.toml --config b.toml".to_owned(),
+                "--config",
+            ),
+            (format!("{run} --seed-file t"), "--seed-file"),
+            (format!("{run} --listen [::]:2"), "--listen"),
+            (format!("{run} --socket n"), "--socket"),
+            (format!("{run} --mesh {mesh}"), "--mesh"),
+            (format!("{run} --issuer {key}"), "--issuer"),
+            (
+                format!("{run} --log-filter info --log-filter debug"),
+                "--log-filter",
+            ),
+            (
+                format!("{run} --log-format text --log-format json"),
+                "--log-format",
+            ),
+            ("keygen --out a --out b".to_owned(), "--out"),
+            ("status --socket a --socket b".to_owned(), "--socket"),
+            (
+                "public-key --seed-file a --seed-file b".to_owned(),
+                "--seed-file",
+            ),
+        ] {
+            let failure = parse(args(&line)).expect_err(&line).to_string();
+            assert!(
+                failure.starts_with(&format!("{flag} is given twice")),
+                "{line}: {failure}"
+            );
+            assert!(failure.ends_with(USAGE), "{line}: {failure}");
+        }
+        let repeated = format!(
+            "{run} --dial [::]:2 --dial [::]:3 --members-file a --members-file b --no-discover --discover"
+        );
+        let Ok(Command::Run(taken)) = parse(args(&repeated)) else {
+            panic!("{repeated}");
+        };
+        assert_eq!(taken.dial.len(), 2);
+        assert_eq!(taken.members_files.len(), 2);
+        assert_eq!(taken.discover, Some(true));
     }
 
     #[test]

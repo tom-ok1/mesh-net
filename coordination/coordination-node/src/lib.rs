@@ -86,8 +86,10 @@ pub use messaging_node::{
     public_key,
 };
 use messaging_node::{Discovery, NodeConfig};
+pub use model::{
+    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
+};
 use model::{Event as MessagingEvent, RequestId};
-pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
@@ -213,8 +215,9 @@ impl Default for Tuning {
 
 impl Tuning {
     /// Checks, without starting a node, what [`start`] would refuse: the protocol's
-    /// and discovery's own checks, whether or not discovery is on, and a send window
-    /// that lets nothing through.
+    /// and discovery's own checks, whether or not discovery is on, a send window
+    /// that lets nothing through, and a delay before a static address is dialed
+    /// again of nothing, or one that could not grow to its longest.
     ///
     /// # Errors
     ///
@@ -225,6 +228,16 @@ impl Tuning {
         if self.link_send_window == 0 {
             return Err(TuningError::new(
                 "invalid link config: link_send_window must be positive",
+            ));
+        }
+        if self.runtime.redial_after_ms == 0 {
+            return Err(TuningError::new(
+                "invalid runtime config: redial_after_ms must be positive",
+            ));
+        }
+        if self.runtime.redial_max_ms < self.runtime.redial_after_ms {
+            return Err(TuningError::new(
+                "invalid runtime config: redial_max_ms must be at least redial_after_ms",
             ));
         }
         Ok(())

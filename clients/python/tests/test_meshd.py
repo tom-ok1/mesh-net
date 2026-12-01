@@ -43,6 +43,16 @@ def test_connect_takes_the_path_as_text_and_relative(meshd, monkeypatch):
         assert mesh.GetNode(pb.GetNodeRequest(), timeout=WITHIN_S).id == meshd.node_id
 
 
+@pytest.mark.parametrize("odd", ["a?b", "a#b", "a%41b", "a b", "ü"])
+def test_connect_reaches_a_socket_whose_path_a_uri_would_read_otherwise(daemons, tmp_path, odd):
+    directory = tmp_path / odd
+    directory.mkdir()
+    meshd = daemons("odd", directory).start()
+    for path in (meshd.socket, str(meshd.socket)):
+        with connect(path) as mesh:
+            assert mesh.GetNode(pb.GetNodeRequest(), timeout=WITHIN_S).id == meshd.node_id
+
+
 def test_a_channel_without_the_authority_is_refused_which_is_why_connect_names_one(meshd):
     with grpc.insecure_channel(f"unix:{meshd.socket}") as bare:
         with pytest.raises(grpc.RpcError) as refused:

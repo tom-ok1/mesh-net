@@ -548,6 +548,14 @@ mod tests {
                 "[link]\nsend_window = 0\n",
                 "/etc/meshd/meshd.toml: invalid link config: link_send_window must be positive",
             ),
+            (
+                "[link]\nredial_after_ms = 0\nredial_max_ms = 0\n",
+                "/etc/meshd/meshd.toml: invalid runtime config: redial_after_ms must be positive",
+            ),
+            (
+                "[link]\nredial_after_ms = 2000\nredial_max_ms = 1000\n",
+                "/etc/meshd/meshd.toml: invalid runtime config: redial_max_ms must be at least redial_after_ms",
+            ),
         ] {
             let refused = resolved(RunArgs::default(), &format!("{NODE}{text}"));
             assert_eq!(refused.map_err(|e| e.to_string()), Err(reason.to_owned()));

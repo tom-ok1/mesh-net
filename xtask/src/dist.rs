@@ -119,6 +119,18 @@ fn release_version(
         ))
     })?;
     let version = cargo.workspace.package.version;
+    let numbers: Vec<&str> = version.split('.').collect();
+    if numbers.len() != 3
+        || numbers
+            .iter()
+            .any(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(Failure::Gate(format!(
+            "the version {version} is not three numbers: a pre-release or a build part is \
+             written one way by cargo and another by Python, so a release has neither \
+             (docs/adr/0047)"
+        )));
+    }
     if python.project.version != version {
         return Err(Failure::Gate(format!(
             "{CLIENT_PYTHON}/pyproject.toml is version {} and the workspace {version}: \
@@ -405,6 +417,26 @@ mod tests {
         }
         for path in ["\"/var/lib/meshd/seed\"", "\"/run/meshd/meshd.sock\""] {
             assert!(sample.contains(path), "the sample lacks {path}");
+        }
+    }
+
+    #[test]
+    fn a_version_with_a_pre_release_or_a_build_part_is_not_released() {
+        for version in [
+            "1.2.3-rc.1",
+            "1.2.3+build.5",
+            "1.2.3-rc.1+build.5",
+            "1.2",
+            "1.2.3.4",
+        ] {
+            let cargo = format!("[workspace.package]\nversion = \"{version}\"\n");
+            let python = format!("[project]\nname = \"meshd-client\"\nversion = \"{version}\"\n");
+            let refused = release_version(&cargo, &python, Some(&format!("v{version}")));
+            let reason = refused.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(
+                reason.contains(&format!("{version} is not three numbers")),
+                "{version}: {reason:?}"
+            );
         }
     }
 

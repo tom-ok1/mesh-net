@@ -227,6 +227,135 @@ async fn keygen_writes_a_seed_only_its_owner_reads_prints_its_public_key_and_ove
 }
 
 #[tokio::test]
+async fn a_keygen_that_cannot_write_its_file_leaves_none_behind() -> TestResult {
+    let dir = Scratch::new("keygen-full")?;
+    let seed = dir.path("seed");
+    let no_room = "trap '' XFSZ; ulimit -f 0; exec \"$0\" keygen --out \"$1\"";
+    let failed = Command::new("/bin/sh")
+        .args(["-c", no_room, env!("CARGO_BIN_EXE_meshd"), &seed])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(failed.stdout.is_empty(), "{failed:?}");
+    assert!(
+        text(&failed.stderr).contains(&format!("cannot create {seed}")),
+        "{failed:?}"
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir.0)?.collect::<Result<_, _>>()?;
+    assert!(left.is_empty(), "{left:?}");
+
+    let made = keygen(&seed).await?;
+    assert_eq!(made.len(), 64);
+    Ok(())
+}
+
+/// The command of the unit's `ExecStartPre`, with this build's meshd in place of
+/// the installed one.
+fn pre_start() -> TestResult<String> {
+    let unit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd/meshd.service");
+    let unit = std::fs::read_to_string(unit)?;
+    let line = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStartPre=/bin/sh -c '"))
+        .and_then(|rest| rest.strip_suffix('\''))
+        .ok_or("the unit has no ExecStartPre of /bin/sh -c '...'")?;
+    assert!(line.contains("/usr/local/bin/meshd"), "{line}");
+    Ok(line.replace("/usr/local/bin/meshd", env!("CARGO_BIN_EXE_meshd")))
+}
+
+#[tokio::test]
+async fn the_units_pre_start_makes_a_seed_where_none_or_an_empty_one_is_and_keeps_any_other()
+-> TestResult {
+    let dir = Scratch::new("pre-start")?;
+    let seed = dir.path("seed");
+    let pre_start = pre_start()?;
+    let run = || async {
+        let ran = Command::new("/bin/sh")
+            .args(["-c", &pre_start])
+            .env("STATE_DIRECTORY", &dir.0)
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        assert!(ran.status.success(), "{ran:?}");
+        TestResult::Ok(std::fs::read_to_string(&seed)?)
+    };
+
+    let first = run().await?;
+    assert_eq!(first.trim().len(), 64, "a seed where none was");
+    assert_eq!(mode(&seed)?, 0o600);
+    assert_eq!(run().await?, first, "a seed that is there is kept");
+
+    std::fs::write(&seed, "")?;
+    let after_empty = run().await?;
+    assert_eq!(
+        after_empty.trim().len(),
+        64,
+        "a seed where an empty file was"
+    );
+    assert_ne!(after_empty, first);
+    assert_eq!(mode(&seed)?, 0o600);
+    assert_eq!(std::fs::read_dir(&dir.0)?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_config_and_run_refuse_the_same_log_filter() -> TestResult {
+    let dir = Scratch::new("check-filter")?;
+    dir.admit("a", 1).await?;
+    let good = dir.config("a", "", FAST)?;
+    std::fs::copy(dir.path("a.seed"), dir.path("bad.seed"))?;
+    let bad = dir.config("bad", "", "[log]\nfilter = \"meshd=bogus\"\n")?;
+    for (name, args, needle) in [
+        ("file", vec!["--config", bad.as_str()], "filter under [log]"),
+        (
+            "flag",
+            vec!["--config", good.as_str(), "--log-filter", "a=b=c"],
+            "--log-filter",
+        ),
+    ] {
+        let checked = meshd(&[&["check-config"][..], &args].concat()).await?;
+        let run = meshd(&[&["run"][..], &args].concat()).await?;
+        for refused in [&checked, &run] {
+            assert!(!refused.status.success(), "{name}: {refused:?}");
+            assert!(refused.stdout.is_empty(), "{name}: {refused:?}");
+            assert!(
+                text(&refused.stderr).contains(needle),
+                "{name}: {refused:?}"
+            );
+        }
+        assert_eq!(text(&checked.stderr), text(&run.stderr), "{name}");
+    }
+    let rust_log = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["check-config", "--config", &good])
+        .env("RUST_LOG", "a=b=c")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    assert!(!rust_log.status.success(), "{rust_log:?}");
+    assert!(text(&rust_log.stderr).contains("RUST_LOG"), "{rust_log:?}");
+    assert!(!Path::new(&dir.path("a.sock")).exists());
+    assert!(!Path::new(&dir.path("bad.sock")).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_gives_up_on_a_socket_that_takes_the_call_and_never_answers() -> TestResult {
+    let dir = Scratch::new("status-silent")?;
+    let socket = dir.path("silent.sock");
+    let silent = std::os::unix::net::UnixListener::bind(&socket)?;
+    let asked = tokio::time::timeout(DEADLINE, meshd(&["status", "--socket", &socket])).await;
+    drop(silent);
+    let asked = asked.map_err(|_| "meshd status still waits for a socket that never answers")??;
+    assert!(!asked.status.success(), "{asked:?}");
+    assert!(asked.stdout.is_empty(), "{asked:?}");
+    let reason = text(&asked.stderr);
+    assert!(reason.contains(&socket), "{reason}");
+    assert!(reason.contains("within 5 s"), "{reason}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResult {
     let dir = Scratch::new("check-ok")?;
     dir.admit("a", 7).await?;

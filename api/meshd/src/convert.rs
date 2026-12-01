@@ -283,6 +283,131 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 mod tests {
     use super::*;
 
+    /// A status whose every list has a length of its own and whose every count a
+    /// value of its own, so that one taken for another shows.
+    fn messaging_status() -> MessagingStatus {
+        let ids = |raw: &[u16]| {
+            raw.iter()
+                .copied()
+                .map(NodeId::from_raw)
+                .collect::<Vec<_>>()
+        };
+        let mut messaging = MessagingStatus {
+            node_id: NodeId::from_raw(7),
+            adjacent: ids(&[11]),
+            reachable: ids(&[21, 22]),
+            known: ids(&[31, 32, 33]),
+            discovered: ids(&[41, 42, 43, 44]),
+            subscriptions: 101,
+            publishes_without_subscriber: 102,
+            publishes_dropped: 109,
+            links_refused: 103,
+            notices_dropped: 104,
+            announcements_dropped: 105,
+            links_ended_full_queue: 110,
+            frames_unsent_at_link_end: 106,
+            counters: coordination_node::MessagingCounters::default(),
+            pending_requests: 107,
+            open_channels: 108,
+        };
+        let c = &mut messaging.counters;
+        c.links_ended_full_queue = 201;
+        c.publishes_dropped = 202;
+        c.requests_timed_out = 203;
+        c.requests_timed_out_early = 204;
+        c.request_retransmissions = 205;
+        c.responses_unmatched = 206;
+        c.responses_stale = 207;
+        c.notifications_stale = 208;
+        c.notifications_unopened = 209;
+        c.messages_old_run = 210;
+        c.messages_untrusted = 211;
+        c.frames_unroutable = 212;
+        c.frames_malformed = 213;
+        c.lsas_replaced = 214;
+        c.lsas_expired_unsent = 215;
+        c.request_copies_replaced = 216;
+        c.responses_replaced = 217;
+        c.request_copies_expired = 218;
+        c.request_copies_ended = 219;
+        c.lsa_requests_sent = 220;
+        c.lsa_requests_answered = 221;
+        c.lsa_requests_forwarded = 222;
+        c.lsa_requests_dropped = 223;
+        c.frames_unsent_at_link_end = 224;
+        messaging
+    }
+
+    fn coordination_counters() -> Counters {
+        let mut coordination = Counters::default();
+        coordination.entities_dropped = 301;
+        coordination.creates_dropped = 302;
+        coordination.cancels_dropped = 303;
+        coordination.statuses_dropped = 304;
+        coordination.answers_dropped = 305;
+        coordination.undecodable = 306;
+        coordination.unsubscribed = 307;
+        coordination.bodies_undecodable = 308;
+        coordination
+    }
+
+    #[test]
+    fn a_status_carries_every_list_and_count_under_its_own_name() {
+        assert_eq!(
+            node_status(messaging_status(), coordination_counters()),
+            pb::NodeStatus {
+                id: 7,
+                adjacent: vec![11],
+                reachable: vec![21, 22],
+                known: vec![31, 32, 33],
+                discovered: vec![41, 42, 43, 44],
+                subscriptions: 101,
+                pending_requests: 107,
+                open_channels: 108,
+                messaging: Some(pb::MessagingCounters {
+                    publishes_without_subscriber: 102,
+                    links_refused: 103,
+                    notices_dropped: 104,
+                    announcements_dropped: 105,
+                    frames_unsent_at_link_end: 106,
+                    links_ended_full_queue: 201,
+                    publishes_dropped: 202,
+                    requests_timed_out: 203,
+                    requests_timed_out_early: 204,
+                    request_retransmissions: 205,
+                    responses_unmatched: 206,
+                    responses_stale: 207,
+                    notifications_stale: 208,
+                    notifications_unopened: 209,
+                    messages_old_run: 210,
+                    messages_untrusted: 211,
+                    frames_unroutable: 212,
+                    frames_malformed: 213,
+                    lsas_replaced: 214,
+                    lsas_expired_unsent: 215,
+                    request_copies_replaced: 216,
+                    responses_replaced: 217,
+                    request_copies_expired: 218,
+                    request_copies_ended: 219,
+                    lsa_requests_sent: 220,
+                    lsa_requests_answered: 221,
+                    lsa_requests_forwarded: 222,
+                    lsa_requests_dropped: 223,
+                }),
+                coordination: Some(pb::CoordinationCounters {
+                    entities_dropped: 301,
+                    creates_dropped: 302,
+                    cancels_dropped: 303,
+                    statuses_dropped: 304,
+                    answers_dropped: 305,
+                    undecodable: 306,
+                    unsubscribed: 307,
+                    bodies_undecodable: 308,
+                }),
+            }
+        );
+    }
+
     #[test]
     fn every_state_maps_to_one_triple_and_an_update_reads_it_back() {
         let states = [

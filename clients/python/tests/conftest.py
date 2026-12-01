@@ -90,8 +90,8 @@ def daemons(tmp_path):
     binary = meshd_binary()
     made = []
 
-    def make(name):
-        made.append(Daemon(binary, tmp_path, name, len(made) + 1))
+    def make(name, directory=tmp_path):
+        made.append(Daemon(binary, directory, name, len(made) + 1))
         return made[-1]
 
     yield make

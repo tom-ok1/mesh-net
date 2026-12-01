@@ -481,6 +481,18 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         Err("invalid link config: link_send_window must be positive".to_owned())
     );
     config.tuning.link_send_window = 8 * 1024;
+    config.tuning.runtime.redial_after_ms = 0;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid runtime config: redial_after_ms must be positive".to_owned())
+    );
+    config.tuning.runtime.redial_after_ms = 500;
+    config.tuning.runtime.redial_max_ms = 499;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid runtime config: redial_max_ms must be at least redial_after_ms".to_owned())
+    );
+    config.tuning.runtime.redial_max_ms = 500;
     config.tuning.validate()?;
     let started = coordination_node::start(config)?;
     assert_eq!(started.node_id, node_id([67; 32]));
