@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, LinkProfile, Node, Output, Run, Time};
-use messaging_wire::{Cost, Event, Frame, NodeId, Pattern, Payload};
+use messaging_wire::{Class, Cost, Event, Frame, NodeId, Pattern, Payload, Takeover};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -207,9 +207,19 @@ impl Net {
 
     /// Carries every frame on every link until nothing moves.
     fn settle(&mut self) -> TestResult {
+        self.settle_except(None)
+    }
+
+    /// Carries every frame on every link but `skip` until nothing moves; what is in
+    /// flight on `skip` stays in flight.
+    fn settle_except(&mut self, skip: Option<u64>) -> TestResult {
         loop {
-            let links: Vec<(u64, End, End)> =
-                self.links.iter().map(|(k, (a, b))| (*k, *a, *b)).collect();
+            let links: Vec<(u64, End, End)> = self
+                .links
+                .iter()
+                .filter(|(k, _)| Some(**k) != skip)
+                .map(|(k, (a, b))| (*k, *a, *b))
+                .collect();
             for (k, a, b) in &links {
                 self.transmit(a.node, *k)?;
                 self.transmit(b.node, *k)?;
@@ -780,6 +790,161 @@ fn frames_held_past_their_limit_end_the_link_they_wait_for() -> TestResult {
     )));
     assert_eq!(net.nodes[1].counters().links_ended_full_queue, 1);
     assert_eq!(net.handed(1), sent);
+    Ok(())
+}
+
+/// What is held is bounded by what it takes, not by its wire bytes alone: a member
+/// peer that names a use it never ends and then sends Handoffs of 2 bytes on the new
+/// link cannot make the node hold more of them than `link_message_bytes` covers once
+/// each is charged at least the 16 bytes of the slot it takes beside its own. Past
+/// the bound the link waited for ends as `LinkFull`, what was held is handled, and the
+/// new link carries the traffic again (docs/adr/0048).
+#[test]
+fn a_hold_of_tiny_frames_is_bounded_by_what_they_take_not_by_their_wire_bytes() -> TestResult {
+    let limited = Config {
+        link_message_bytes: 65_536,
+        ..config()
+    };
+    let mut net = Net::new(2, limited)?;
+    net.up(0, 0, 1, 64)?;
+    net.up(1, 0, 1, 1)?;
+    net.settle()?;
+    let x = net.at(1, 1).ok_or("no link")?;
+    let waited = net.at(0, 1).ok_or("no link")?;
+    let takeover = Frame::Takeover(Takeover {
+        link: 0,
+        handoff: u64::MAX,
+    })
+    .encode();
+    let now = net.now;
+    net.node(1)?.receive(now, x, &takeover);
+    let handoff = Frame::Handoff.encode();
+    let bound = limited.link_message_bytes / (handoff.len() + 16);
+    let mut held = 0;
+    while held <= bound && !net.closed.contains(&(1, waited)) {
+        net.node(1)?.receive(now, x, &handoff);
+        net.outputs();
+        held += 1;
+    }
+    assert!(
+        net.closed.contains(&(1, waited)),
+        "{held} Handoffs of {} bytes held and the link they wait for is still up",
+        handoff.len()
+    );
+    assert!(
+        net.diagnostics
+            .contains(&(1, Diagnostic::LinkFull { link: waited }))
+    );
+    net.notify(0, 1, "after")?;
+    net.settle()?;
+    assert_eq!(net.handed(1), texts(&["after"]));
+    Ok(())
+}
+
+/// Nodes 0 and 1 with a slow link 0 and a fast link 1, node 1 and 2 with link 2. A
+/// notification is left in flight on link 0 when link 1 comes up; then node 0
+/// originates an LSA and makes a request of node 2 with `deadline_ms`, both sent on
+/// link 1 after its Takeover and held at node 1 for `held_ms`, until the notification
+/// and the Handoff of link 0 arrive. Returns the lifetime the LSA arrived with.
+fn held_behind_a_takeover(net: &mut Net, deadline_ms: u64, held_ms: u64) -> TestResult<u32> {
+    net.up(0, 0, 1, 64)?;
+    net.up(2, 1, 2, 1)?;
+    net.settle()?;
+    net.notify(0, 1, "n1")?;
+    net.transmit(0, 0)?;
+    net.up(1, 0, 1, 1)?;
+    for _ in 0..3 {
+        net.transmit(0, 1)?;
+        net.transmit(1, 1)?;
+        net.deliver(1, 0)?;
+        net.deliver(1, 1)?;
+    }
+    net.settle_except(Some(0))?;
+    let (dst, now) = (net.id(2), net.now);
+    net.node(0)?
+        .subscribe(now, Pattern::exact(b"t".to_vec())?)?;
+    net.node(0)?
+        .request(now, dst, None, Payload::new(b"q".to_vec())?, deadline_ms)?;
+    net.outputs();
+    let since = net.taken.len();
+    net.transmit(0, 1)?;
+    assert_eq!(net.kinds(0, 1, since), ["lsa", "data"]);
+    let lifetime = net
+        .taken
+        .iter()
+        .skip(since)
+        .find_map(|(_, _, frame)| match frame {
+            Frame::Lsa(lsa) => Some(lsa.lifetime_ms),
+            _ => None,
+        })
+        .ok_or("no LSA")?;
+    net.deliver(1, 1)?;
+    let before = net.taken.len();
+    net.transmit(1, 2)?;
+    assert_eq!(
+        net.kinds(1, 2, before),
+        Vec::<&str>::new(),
+        "nothing was held"
+    );
+    net.advance(held_ms);
+    net.transmit(0, 0)?;
+    net.deliver(0, 1)?;
+    assert_eq!(net.handed(1), texts(&["n1"]));
+    Ok(lifetime)
+}
+
+/// ADR 0026, S11 across a hold: the time a frame spent held counts against the
+/// lifetime it carries, as if it had been handled when it arrived. A request held
+/// 900 ms of its 1000 is relayed with 100 left, and an LSA held 900 ms is flooded
+/// with 900 ms less lifetime than if it had been handled at once (docs/adr/0048).
+#[test]
+fn time_spent_held_counts_against_the_lifetime_a_frame_carries() -> TestResult {
+    let mut net = Net::new(3, config())?;
+    let arrived = held_behind_a_takeover(&mut net, 1_000, 900)?;
+    let since = net.taken.len();
+    net.transmit(1, 2)?;
+    let origin = net.id(0);
+    let mut remaining = Vec::new();
+    let mut lifetimes = Vec::new();
+    for (_, _, frame) in net.taken.iter().skip(since) {
+        match frame {
+            Frame::Data(data) => {
+                if let Class::Request { remaining_ms, .. } = data.class {
+                    remaining.push(remaining_ms);
+                }
+            }
+            Frame::Lsa(lsa) if lsa.body.origin == origin => lifetimes.push(lsa.lifetime_ms),
+            _ => {}
+        }
+    }
+    let hop = net.config.hop_decrement_ms;
+    assert_eq!(
+        lifetimes,
+        [arrived - 900 - hop],
+        "the LSA's time held was not counted"
+    );
+    assert_eq!(remaining, [100], "the request's time held was not counted");
+    Ok(())
+}
+
+/// A request whose time ran out while it was held is not relayed after its
+/// requester's deadline: its copy is dropped and counted as expired.
+#[test]
+fn a_request_whose_time_ran_out_while_held_is_not_relayed() -> TestResult {
+    let mut net = Net::new(3, config())?;
+    held_behind_a_takeover(&mut net, 1_000, 900)?;
+    net.advance(600);
+    let since = net.taken.len();
+    net.transmit(1, 2)?;
+    let relayed: Vec<&Frame> = net
+        .taken
+        .iter()
+        .skip(since)
+        .map(|(_, _, frame)| frame)
+        .filter(|frame| matches!(frame, Frame::Data(_)))
+        .collect();
+    assert_eq!(relayed, Vec::<&Frame>::new(), "relayed after its deadline");
+    assert_eq!(net.nodes[1].counters().request_copies_expired, 1);
     Ok(())
 }
 

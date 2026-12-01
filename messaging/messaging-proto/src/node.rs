@@ -14,7 +14,7 @@ use messaging_wire::{
 };
 use model::Counters;
 
-use self::adjacency::{Adjacency, Link, Next, Use};
+use self::adjacency::{Adjacency, Link, Next, Released, Use};
 use self::channel::Channel;
 use self::request::Requests;
 use crate::config::{Config, ConfigError, LinkProfile};
@@ -296,8 +296,8 @@ impl Node {
     /// A frame other than a Hello that arrived after a Takeover is held until the
     /// peer's frames sent before the Takeover, on the link it names, have been read up
     /// to that link's Handoff, or that link has ended: what the peer sends this node
-    /// is handled in the order it was sent, whichever links it crossed
-    /// (docs/adr/0048).
+    /// is handled in the order it was sent, whichever links it crossed, and the time
+    /// a frame was held counts against the lifetime it carries (docs/adr/0048).
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         let Some(peer) = self.peers.get(&link).copied() else {
             return;
@@ -313,7 +313,7 @@ impl Node {
         let from = Hop { link, peer };
         match frame {
             Ok(Frame::Hello(hello)) => self.on_hello(now, from, hello),
-            Ok(frame) => self.arrive(now, from, frame, bytes.len()),
+            Ok(frame) => self.arrive(now, from, frame, bytes),
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
@@ -720,15 +720,16 @@ impl Node {
         self.after_adjacency_change(now, &before);
     }
 
-    /// A frame other than a Hello arrived from `from`: held if a Takeover holds what
-    /// arrives on its link, else handled, and then whatever it let go of.
-    fn arrive(&mut self, now: Time, from: Hop, frame: Frame, len: usize) {
+    /// A frame other than a Hello arrived from `from`: held as the bytes it came in
+    /// if a Takeover holds what arrives on its link, else handled, and then whatever
+    /// it let go of.
+    fn arrive(&mut self, now: Time, from: Hop, frame: Frame, bytes: &[u8]) {
         let limit = self.config.link_message_bytes;
         let Some(adjacency) = self.adjacencies.get_mut(&from.peer) else {
             return;
         };
         if adjacency.holds(from.link) {
-            if adjacency.hold(from.link, frame, len) > limit {
+            if adjacency.hold(from.link, bytes, now) > limit {
                 self.ending.extend(adjacency.waited_for());
             }
             return;
@@ -737,11 +738,23 @@ impl Node {
         self.release(now, from.peer);
     }
 
-    /// Handles the held frames of `peer` that nothing holds any more, in order.
+    /// Handles the held frames of `peer` that nothing holds any more, in order, each
+    /// with the time it spent held taken from the lifetime it carries, as if it had
+    /// been handled when it arrived (docs/adr/0026, S11; docs/adr/0048).
     fn release(&mut self, now: Time, peer: NodeId) {
-        while let Some((link, frame)) = self.adjacencies.get_mut(&peer).and_then(Adjacency::release)
+        while let Some(Released {
+            link,
+            bytes,
+            arrived,
+        }) = self.adjacencies.get_mut(&peer).and_then(Adjacency::release)
         {
-            self.handle(now, Hop { link, peer }, frame);
+            match Frame::decode(&bytes) {
+                Ok(frame) => {
+                    let frame = less_time_held(frame, now.millis_since(arrived));
+                    self.handle(now, Hop { link, peer }, frame);
+                }
+                Err(_) => self.diagnose(Diagnostic::Malformed { link }),
+            }
         }
     }
 
@@ -1072,6 +1085,34 @@ impl Node {
     /// Counts `diagnostic` and hands it to the caller.
     fn diagnose(&mut self, diagnostic: Diagnostic) {
         self.tally.record(&mut self.outputs, diagnostic);
+    }
+}
+
+/// `frame` with `held_ms` taken from the lifetime it carries: the time left of a
+/// request, the lifetime of an LSA. A frame of no lifetime is unchanged.
+fn less_time_held(frame: Frame, held_ms: u64) -> Frame {
+    match frame {
+        Frame::Lsa(lsa) => Frame::Lsa(Lsa {
+            lifetime_ms: lsa
+                .lifetime_ms
+                .saturating_sub(u32::try_from(held_ms).unwrap_or(u32::MAX)),
+            ..lsa
+        }),
+        Frame::Data(data) => match data.class {
+            Class::Request { id, remaining_ms } => Frame::Data(Data {
+                class: Class::Request {
+                    id,
+                    remaining_ms: remaining_ms.saturating_sub(held_ms),
+                },
+                ..data
+            }),
+            Class::Response(_) | Class::Notification => Frame::Data(data),
+        },
+        Frame::Hello(_)
+        | Frame::Publish(_)
+        | Frame::LsaRequest(_)
+        | Frame::Handoff
+        | Frame::Takeover(_) => frame,
     }
 }
 

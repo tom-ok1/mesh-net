@@ -119,15 +119,30 @@ profiles, and the two ends need not agree on which link is active.
 - The hold is bounded twice. In time, by the dead interval of the link waited for:
   a link that no longer carries anything ends. In bytes, by
   `Config::link_message_bytes`: past it, the links waited for are ended and counted
-  as `LinkFull`, and what was held is handled. Nothing held is dropped; frames in
-  flight on a link that ends are lost as before (L11).
+  as `LinkFull`, and what was held is handled. The bytes counted are what the hold
+  takes in memory: a frame is held as the bytes it arrived in, decoded when it is
+  handled, and is charged its length and the slot that keeps its place, its link and
+  the time it arrived, so that a stream of the smallest frames is bounded as a stream
+  of the largest is. Nothing held is dropped; frames in flight on a link that ends
+  are lost as before (L11).
+- A held frame is handled as if it had been handled when it arrived: the time it was
+  held is taken from the lifetime it carries, the time left of a request (ADR 0026,
+  S11) and the lifetime of an LSA. One whose time ran out while held goes the way of
+  one that arrived with none: a copy of a request is dropped when a link would take
+  it and counted as `CopyExpired`, an LSA of no lifetime is ignored. The node's clock
+  does not go back: the frame is handled at the time of its release, less the time
+  held. A Publish, an LSA request and the ttl of a Data frame count hops, not time.
+- The work a frame that releases nothing costs does not grow with what is held: the
+  frames held are kept in a queue per link, and only the first of each link whose
+  wait ended is looked at. Of those, the one that arrived first is handled first.
 - The sender never waits: the active link carries traffic at once, so a switch to a
   fast link costs the receiver the delay of the slow one's last frames, not a round
   trip on it. A node that restarted numbers its links anew; the receiver then waits
   for every link of the number named, and order across a restart is not kept.
 - The state this takes is, at the sender, the use that carries the traffic and the use
   the next must follow; at the receiver, per link, the Handoffs read and the use its
-  frames wait for, and the frames held. Which link is active is not stored.
+  frames wait for, and the frames held, each with the time it arrived and its place
+  among the frames held of the peer. Which link is active is not stored.
 
 Discovery follows:
 
@@ -446,7 +461,8 @@ Stage 3 is built. What building it decided where this text left it open, or chan
   their limit (stage 2).
 - After a switch of the active link, the receiver may hold what arrived on the new
   link for as long as the old one takes to deliver its last frames, at most its dead
-  interval. The bytes held count against `link_message_bytes`.
+  interval. What the frames held take, their bytes and a slot each, counts against
+  `link_message_bytes`, and the time a frame is held counts against its lifetime.
 - A Hello is 11 bytes, not 3: the link number costs 8 bytes a Hello.
 - A node keeps up to twice as many links as neighbours. A standby link costs its
   Hellos.
@@ -539,9 +555,23 @@ Stage 2, by tests:
   `the_old_link_dying_mid_handover_lets_go_of_what_waited_behind_it`,
   `a_switch_to_the_next_link_after_the_active_one_died_keeps_order` and
   `frames_held_past_their_limit_end_the_link_they_wait_for` (order at a switch, and
-  the bounds of the hold); `messages_past_their_limit_end_every_link_to_the_peer`
+  the bounds of the hold);
+  `a_hold_of_tiny_frames_is_bounded_by_what_they_take_not_by_their_wire_bytes`
+  (a peer that names a use it never ends and sends 2-byte Handoffs ends the link
+  waited for before it is held more frames than the bound covers at 16 bytes beside
+  each; what was held is handled and the link carries traffic again);
+  `time_spent_held_counts_against_the_lifetime_a_frame_carries` and
+  `a_request_whose_time_ran_out_while_held_is_not_relayed` (ADR 0026, S11 across a
+  hold, for a request and an LSA); `messages_past_their_limit_end_every_link_to_the_peer`
   (L6); `a_copy_waiting_for_a_peer_is_not_sent_again_when_its_active_link_ends`
   (M19); `a_hello_gives_the_senders_number_for_its_link`.
+- messaging-proto `node::adjacency::tests`, on the adjacency alone:
+  `a_frame_that_releases_nothing_examines_no_held_frame_of_a_link_still_waiting`
+  (100 frames that release nothing with 10 000 held look at no more than one frame
+  per link each, by a count of the frames looked at that only tests build),
+  `frames_held_on_interleaved_links_are_released_in_the_order_they_arrived`,
+  `a_chain_of_switches_unwinds_in_the_order_it_was_made` and
+  `a_link_whose_wait_ended_is_not_held_up_by_one_still_waiting`.
 - messaging-proto `tests/discovery.rs` (L14 reworded):
   `a_peer_heard_on_two_bearers_is_dialed_once_on_each_and_never_twice_on_one_segment`,
   `the_links_to_a_peer_are_at_most_the_set_number_the_cheapest_first`,
