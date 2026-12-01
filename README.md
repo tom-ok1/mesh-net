@@ -1,8 +1,8 @@
 # mesh
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Status: MVP done (Phase 1 and 2); predefined nodes find each other on the segment (ADR 0004).
-See docs/adr/0002 and 0003; what comes next is in docs/roadmap.md.
+Status: entities and tasks over a mesh that is checked on DDIL links (ADR 0019), served by
+the daemon meshd; what is built and what comes next is in docs/roadmap.md.
 
 ## Use it
 
@@ -36,16 +36,14 @@ the client.
 
     cargo build -p meshd --release
     # Once for the mesh: the issuer's key seed, kept away from the nodes, and the mesh id.
-    head -c 32 /dev/urandom | xxd -p -c 64 > issuer.seed
+    meshd keygen --out issuer.seed > issuer.key   # a fresh seed, mode 0600; prints its public key
     head -c 16 /dev/urandom | xxd -p -c 32 > mesh.id
-    target/release/meshd public-key --seed-file issuer.seed > issuer.key
-    # For each node: its key seed, 64 hex digits, and its record, issued once.
-    head -c 32 /dev/urandom | xxd -p -c 64 > a.seed
-    target/release/meshd issue --issuer-seed-file issuer.seed --mesh $(cat mesh.id) \
-        --node 1 --key $(target/release/meshd public-key --seed-file a.seed) \
-        --ledger ledger >> members
+    # For each node: its key seed, and its record, issued once.
+    meshd keygen --out a.seed > a.key
+    meshd issue --issuer-seed-file issuer.seed --mesh $(cat mesh.id) \
+        --node 1 --key $(cat a.key) --ledger ledger >> members
     # ... b as node 2, and so on; then give every node the same members file.
-    target/release/meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
+    meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
         --mesh $(cat mesh.id) --issuer $(cat issuer.key) --members-file members \
         [--dial <address of b>] [--no-discover]
 
@@ -55,14 +53,37 @@ links only to nodes whose records it holds. `meshd issue` keeps every record it
 signs in its ledger and refuses to give a number to a second key, or a key a second
 number, unless `--rotate` and a higher `--revision` give a node a new key; keep the
 ledger with the issuer's seed, since nothing else prevents one number being given to
-two nodes.
+two nodes. `meshd public-key --seed-file <file>` prints the public key of a seed
+again.
+
+(`meshd` is `target/release/meshd`.) A node that stays is run from a file instead:
+
+    cp api/meshd/examples/meshd.toml /etc/meshd/meshd.toml    # every key, at its default
+    meshd keygen --out /var/lib/meshd/seed                     # its public key, for the issuer
+    # write mesh, issuer and members_files in the file, and the records in the file it names
+    meshd check-config --config /etc/meshd/meshd.toml          # would `run` take it?
+    meshd run --config /etc/meshd/meshd.toml
+    meshd status --config /etc/meshd/meshd.toml                # or --socket <path>
+
+The file is TOML (docs/adr/0045). `[node]` holds what the flags say (`seed_file`,
+`listen`, `socket`, `mesh`, `issuer`, `members`, `members_files`, `dial`); `[discovery]`, `[protocol]` and `[link]` tune
+the node (the neighbour limit, the Hello and dead intervals, the send window of a
+link and the rest, each with its default when absent); `[log]` holds the filter and
+the format. A flag wins over the file, and `--member`, `--members-file` and `--dial` add
+to its lists. A key meshd does not know, or timing that cannot work, ends `run` and
+`check-config` with the reason and the line; `check-config` also says which number
+the records give the node, or that none holds its key. `meshd status` prints what the node sees: each other
+node with whether it is adjacent and reachable, and every count of what was
+dropped, timed out or sent again that is not zero; a program reads the same from the
+rpc `GetStatus`.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
-interrupted or terminated. It logs on stderr: its node id, listen address and
+interrupted or terminated. It warns when others than its owner can read the seed
+file. It logs on stderr: its node id, listen address and
 socket once it serves, and why it stops, at `info`; each client stream opened and
-closed at `debug`. `--log-filter` (else `RUST_LOG`, else `info`) chooses what, in
-`RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and `--log-format json`
-writes one JSON object a line.
+closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
+`info`) chooses what, in `RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and
+`--log-format json` writes one JSON object a line.
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
@@ -81,6 +102,64 @@ A client built on gRPC's C core, such as Python's grpcio, sends a socket path th
 holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refuses
 (`INTERNAL`, `RST_STREAM` with error code 1); set the channel option
 `grpc.default_authority` to any plain name, such as `localhost`, as drone.py does.
+
+## Install
+
+A release holds meshd for x86_64 and aarch64 Linux (glibc 2.35 or later), with a
+systemd unit, and a Python client (docs/adr/0047). None is tagged yet; `cargo xtask
+dist` builds the same archive from a checkout, into `target/dist/`.
+
+    V=0.1.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
+    curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/meshd-$V-$T.tar.gz
+    curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/SHA256SUMS
+    sha256sum -c --ignore-missing SHA256SUMS
+    tar -xzf meshd-$V-$T.tar.gz && cd meshd-$V-$T
+
+    sudo install -m 0755 meshd /usr/local/bin/meshd
+    sudo install -D -m 0644 sysusers.d/meshd.conf /etc/sysusers.d/meshd.conf && sudo systemd-sysusers
+    sudo install -D -m 0644 meshd.toml /etc/meshd/meshd.toml
+    sudo install -m 0644 systemd/meshd.service /etc/systemd/system/meshd.service
+
+    # The node's key; its public key goes to the mesh's issuer, who answers with a record.
+    sudo install -d -o meshd -g meshd -m 0700 /var/lib/meshd
+    sudo -u meshd meshd keygen --out /var/lib/meshd/seed
+    # Write `mesh`, `issuer` and `members_files` in /etc/meshd/meshd.toml and the records of
+    # the mesh, this node's among them, one a line in /etc/meshd/members; then:
+    sudo meshd check-config --config /etc/meshd/meshd.toml
+    sudo systemctl daemon-reload && sudo systemctl enable --now meshd
+    sudo meshd status --config /etc/meshd/meshd.toml
+
+The unit runs meshd as the user `meshd`, with the node's seed in
+`/var/lib/meshd/seed` (it makes one at its first start if none is there;
+`sudo meshd public-key --seed-file /var/lib/meshd/seed` prints the key the issuer
+needs), and serves on `/run/meshd/meshd.sock`. meshd does not start until a record
+in `/etc/meshd/members` holds that key (docs/adr/0044). A member of
+the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
+`SupplementaryGroups=meshd` in the application's own unit. `examples/meshd.toml` in
+the archive holds every key of the configuration file at its default.
+
+### From Python
+
+    pip install ./clients/python        # or the wheel of a release
+
+    from google.protobuf.wrappers_pb2 import StringValue
+    from meshd_client import connect, pb, type_name
+
+    with connect("/run/meshd/meshd.sock") as mesh:
+        print("node", mesh.GetNode(pb.GetNodeRequest()).id)
+        mesh.PublishEntity(pb.PublishEntityRequest(
+            id="note/1", type=type_name(StringValue), lifetime_ms=60_000,
+            body=StringValue(value="hello").SerializeToString()))
+        request = pb.SubscribeRequest(pattern="note/**", known_types=[type_name(StringValue)])
+        for event in mesh.Subscribe(request):
+            if event.WhichOneof("event") == "changed":
+                print(event.changed.id, StringValue.FromString(event.changed.body).value)
+
+`connect` returns the generated stub of `mesh.v1.Mesh` on a channel that already
+names an authority, so every call of mesh.proto is a method of it; `pb` holds its
+messages. Your own types are your own protobuf messages.
+`cargo xtask client-python` builds the package and tests it against a meshd built
+from the same checkout.
 
 ## Setup
 

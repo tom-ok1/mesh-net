@@ -14,7 +14,7 @@ only orders them. An item moves into an ADR when work on it starts.
   mesh; three meshd in a line flood through the middle one (ADR 0005; the demo is
   now scripts/publish-demo.sh, see ADR 0013).
 
-## Next
+## Built since, in the order decided
 
 - ADR 0004 (accepted): predefined nodes on the same L2 segment find each other and
   link automatically, and recover after a restart.
@@ -205,6 +205,26 @@ only orders them. An item moves into an ADR when work on it starts.
   and meshd gains `public-key` and `issue`, whose ledger keeps a number from being
   given twice. Frame version 6, coordination format 4; the gRPC contract's node ids
   are `uint32`. drone-mesh issues records and passes them to `Config` next.
+- ADR 0045 (proposed, implemented): meshd for an operator. `meshd run --config` reads
+  a TOML file (flag over file over default, an unknown key refused) that holds the
+  mesh, its issuer and the member records as the flags do, and also what tunes a
+  node, which reaches meshd as coordination-node's `Config::tuning`;
+  `meshd check-config` reads what `run` would, says which number the records give
+  the node and starts nothing, `meshd keygen` makes a seed file only its owner reads
+  and prints its public key, and `GetStatus` with `meshd status` gives a node's
+  links, routes and counts.
+- ADR 0047 (proposed, implemented but for a first run of the workflow): a release
+  is a tag `vX.Y.Z`: `cargo xtask dist` packs meshd for x86_64 and aarch64 Linux with
+  mesh.proto, a systemd unit and its configuration file, and
+  `cargo xtask client-python` builds and tests the Python client `meshd_client`,
+  whose stubs are generated when it is built. `release.yml` has not run yet, and the
+  unit has not been started under systemd.
+
+## Next
+
+- Left by ADR 0045 and ADR 0047: a first run of `release.yml`, which makes a draft
+  release a person publishes, and of the unit under systemd; a container image,
+  reload, status as JSON and per link.
 
 ## Future (not scheduled, each needs its own ADR)
 
@@ -230,5 +250,13 @@ only orders them. An item moves into an ADR when work on it starts.
   fetching on subscribe and recovering a publish lost on the tree remain.
   Payloads stay opaque bytes; topics are a dissemination concept, not an entity model.
 
-Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, QoS,
-flooding rate limits, hierarchical areas.
+- **Priorities an application sets.** A link orders three fixed classes (ADR 0026);
+  nothing lets an application put one topic or task before another, limit a rate or
+  say how long a publish is worth sending (D7). The lanes of ADR 0026 (L19) belong
+  here.
+- **Entities and tasks that outlive a restart.** The stores are in memory (T8).
+- **Media.** A link is one reliable, ordered channel and a payload at most 65 363
+  bytes: no object larger than that, and nothing that may be lost, such as video.
+
+Still excluded by ADR 0003 and not planned yet: NAT traversal, multipath, flooding
+rate limits, hierarchical areas.
