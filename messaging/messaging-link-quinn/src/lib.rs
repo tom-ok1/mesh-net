@@ -44,6 +44,7 @@ use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
+use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::CertificateDer;
@@ -58,6 +59,7 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The round trip a link assumes until it has measured one (docs/adr/0038).
 const INITIAL_RTT: Duration = Duration::from_secs(1);
+const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
 type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
 type QuinnLink = Link<QuinnSender, QuinnReceiver>;
@@ -72,6 +74,16 @@ impl SetupError {
     fn new(detail: impl fmt::Display) -> Self {
         Self {
             detail: detail.to_string(),
+        }
+    }
+
+    fn ipv6_socket(error: &std::io::Error, any_address: bool, remedy: &str) -> Self {
+        let no_family = error.raw_os_error().map(Errno::from_raw) == Some(Errno::EAFNOSUPPORT);
+        let no_address = any_address && error.kind() == std::io::ErrorKind::AddrNotAvailable;
+        if no_family || no_address {
+            Self::new(format_args!("this host has no IPv6 ({error}); {remedy}"))
+        } else {
+            Self::new(error)
         }
     }
 }
@@ -192,7 +204,12 @@ impl QuinnTransport {
             idle_timeout,
             send_window: config.send_window,
         };
-        let socket = dual_stack_socket(addr).map_err(SetupError::new)?;
+        let socket = dual_stack_socket(addr).map_err(|error| match addr {
+            SocketAddr::V6(v6) => {
+                SetupError::ipv6_socket(&error, v6.ip().is_unspecified(), LISTEN_WITHOUT_IPV6)
+            }
+            SocketAddr::V4(_) => SetupError::new(error),
+        })?;
         let endpoint = Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(links.server().1),
@@ -467,5 +484,40 @@ impl LinkReceiver for QuinnReceiver {
             .await
             .map_err(transport_error)?;
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use nix::errno::Errno;
+
+    use super::SetupError;
+
+    #[test]
+    fn a_host_without_the_ipv6_address_family_is_named_with_the_remedy() {
+        let error = SetupError::ipv6_socket(&io::Error::from(Errno::EAFNOSUPPORT), false, "do X");
+        let text = error.to_string();
+        assert!(text.contains("this host has no IPv6"), "{text}");
+        assert!(text.contains("do X"), "{text}");
+    }
+
+    #[test]
+    fn no_address_for_the_ipv6_wildcard_means_the_host_has_no_ipv6() {
+        let error = io::Error::from(Errno::EADDRNOTAVAIL);
+        let text = SetupError::ipv6_socket(&error, true, "do X").to_string();
+        assert!(text.contains("this host has no IPv6"), "{text}");
+    }
+
+    #[test]
+    fn other_socket_failures_are_reported_as_they_are() {
+        let missing = io::Error::from(Errno::EADDRNOTAVAIL);
+        let taken = io::Error::from(Errno::EADDRINUSE);
+        for (error, any_address) in [(&missing, false), (&taken, true), (&taken, false)] {
+            let text = SetupError::ipv6_socket(error, any_address, "do X").to_string();
+            assert!(!text.contains("IPv6"), "{text}");
+            assert!(text.contains(&error.to_string()), "{text}");
+        }
     }
 }

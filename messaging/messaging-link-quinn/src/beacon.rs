@@ -30,6 +30,7 @@ pub const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
 /// ```
 pub const DEFAULT_PORT: u16 = 7_700;
 
+const DISCOVER_WITHOUT_IPV6: &str = "turn discovery off and dial the peers by address";
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
 const RECV_BUFFER: usize = 2_048;
@@ -135,7 +136,8 @@ impl LinkLocalBeacon {
     ///
     /// Returns [`SetupError`] if the socket cannot be set up.
     pub fn bind(config: BeaconConfig) -> Result<Self, SetupError> {
-        let socket = receiver_socket(config.port).map_err(SetupError::new)?;
+        let socket = receiver_socket(config.port)
+            .map_err(|error| SetupError::ipv6_socket(&error, true, DISCOVER_WITHOUT_IPV6))?;
         Ok(Self {
             receiver: UdpSocket::from_std(socket.into()).map_err(SetupError::new)?,
             config,
