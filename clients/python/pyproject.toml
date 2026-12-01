@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77", "grpcio-tools>=1.63"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meshd-client"
+version = "0.0.0"
+description = "A client of meshd, the daemon of a mesh node: the gRPC stubs of mesh.proto and a channel to its Unix domain socket"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT OR Apache-2.0"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["meshd_client"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

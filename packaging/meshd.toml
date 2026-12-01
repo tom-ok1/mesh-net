@@ -1,0 +1,23 @@
+# /etc/meshd/meshd.toml, as packaging/systemd/meshd.service runs meshd.
+# The unit owns the two directories named here: /var/lib/meshd, where it writes the
+# node's seed at its first start, and /run/meshd, which holds the socket while it runs.
+# examples/meshd.toml, beside this file in a release, holds every other key at its default.
+
+[node]
+seed_file = "/var/lib/meshd/seed"
+listen = "[::]:7300"
+socket = "/run/meshd/meshd.sock"
+
+# The mesh this node joins, the public key of its issuer, both from whoever runs the
+# mesh, and a file of the mesh's member records, one a line, this node's own among
+# them. meshd does not start without the three, nor while no record holds this
+# node's key. The issuer makes this node's record from its public key, which
+# `meshd public-key --seed-file /var/lib/meshd/seed` prints:
+#   meshd issue --issuer-seed-file <file> --mesh <mesh> --node <number> --key <key> --ledger <file>
+# and a copy of the issuer's ledger is such a file of records.
+#   mesh = "32 hex digits"
+#   issuer = "64 hex digits"
+#   members_files = ["/etc/meshd/members"]
+
+# Addresses to keep a link to whatever discovery finds, such as "192.0.2.7:7300".
+dial = []

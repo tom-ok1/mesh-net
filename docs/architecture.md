@@ -7,7 +7,8 @@ publishing to subscribers in docs/adr/0013, how coordination starts and the in-m
 link in docs/adr/0015, the messaging layer's name in docs/adr/0016, who owns a
 messaging node in docs/adr/0017, the model layer and its port in docs/adr/0022, and the
 API layer, protobuf bodies and the one binary the repository ships, meshd, in
-docs/adr/0027 (which amends docs/adr/0018). Crate names and boundaries are enforced by `harness/arch.toml`.
+docs/adr/0027 (which amends docs/adr/0018), and meshd's configuration file, key
+generation and status in docs/adr/0045. Crate names and boundaries are enforced by `harness/arch.toml`.
 
 ## Layers
 
@@ -78,12 +79,16 @@ messaging-link-memory ⇠ coordination-node   (dev dependency only)
 An application of the coordination layer depends on coordination-node only and starts
 with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
 told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
-the member records, static dials, discovery) and nothing that tunes one. Whatever
-else, such as its own link or protocol timing, it builds with messaging-node and
-passes to `start_on`. coordination-node re-exports from messaging-node and model only
-the types its own signatures name, `Issuer`, which signs a record, and `public_key`,
-which turns a seed into the public key a record holds. An application in another
-language runs meshd instead (API crates, below).
+the member records, static dials, discovery) and, in one field, `tuning`, what tunes
+one: discovery's timing and the neighbour limit, the protocol's timing and limits,
+when a static address is dialed again, and the send window of a link, each at
+messaging-node's default unless changed (docs/adr/0045). `Tuning::validate` says,
+without starting a node, what `start` would refuse. Its own link an application
+builds with messaging-node and passes to `start_on`. coordination-node re-exports
+from messaging-node and model only the types its own signatures name, those of
+`Tuning` among them, `Issuer`, which signs a record, and `public_key`, which turns a
+seed into the public key a record holds; `generate_seed` gives a fresh seed. An
+application in another language runs meshd instead (API crates, below).
 
 A node's `NodeId` is the number the issuer of its mesh gave it in a member record, a
 `u16`, in every layer and on the wire; its Ed25519 key proves only that it owns that
@@ -92,7 +97,8 @@ takes a link, an LSA, a Publish or an announcement only from a key or a node a
 record holds, and every signature it makes or checks covers the mesh's id.
 
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
-does in its own; no other coordination file does (R-001, R-002), but the netns harness's
+does in its own, for the task ids and for `generate_seed`, which is where meshd's
+`keygen` gets its seed (docs/adr/0045); no other coordination file does (R-001, R-002), but the netns harness's
 `examples/ddil_process/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
 
 ## API crates (`api/`)
@@ -100,7 +106,7 @@ does in its own; no other coordination file does (R-001, R-002), but the netns h
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
 | api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and the tonic client and server stubs generated from it when the crate is built, by protox, a protobuf compiler written in Rust, so no build needs `protoc`. No logic (docs/adr/0027) | — |
-| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` and serves it (docs/adr/0027) | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints the status of a running meshd (docs/adr/0027, docs/adr/0045) | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
 
 ```
 api-grpc ← meshd → coordination-node
@@ -108,21 +114,34 @@ messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
 ```
 
 One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
-told on its command line what `Config` holds and the socket path; `meshd public-key`
-prints the public key of a seed, and `meshd issue` signs a member record and keeps
-it in a ledger, which refuses a number for a second key and a key for a second
-number. Who may open the socket may use the node; there is no TCP
+told what `Config` holds, its tuning included, and the socket path, on its command
+line, in the TOML file `--config` names, or both: a flag wins over the file, the file
+over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
+lists (docs/adr/0045). A key the file may not hold is an error, and
+`api/meshd/examples/meshd.toml` holds every key at its default. `meshd check-config`
+reads what `run` would, says which number the records give the node and whether
+`run` would take the rest, without starting a node and without checking a signature;
+`meshd keygen` writes a fresh seed in a file of mode 0600 that must not exist, and
+prints its public key; `meshd public-key` prints the public key of a seed, and
+`meshd issue` signs a member record and keeps it in a ledger, which refuses a number
+for a second key and a key for a second number (docs/adr/0044); `meshd status`
+calls `GetStatus` on a running meshd's socket and prints the answer. `meshd run`
+warns when others than its owner can read its seed file. Who may open the socket may use the node; there is no TCP
 listener. meshd holds no type: a request names a type by its protobuf full name,
 meshd hashes it into the kind, and a reading call fills in the name of each record
 whose kind is one the client declared. It maps each call to the raw interface of
 coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
-`task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. Its streams
+`task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. `GetStatus`
+is `messaging_status` and `counters` as they are: the nodes adjacent, reachable,
+known and discovered, and each count of what the two layers dropped, timed out or
+sent again since the node started (docs/adr/0045). Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
 contract, not the clients. meshd is the one product crate that installs a tracing
 subscriber (R-019, docs/adr/0029): `meshd run` logs on stderr what it and the
-crates below it emit, filtered by `--log-filter`, else `RUST_LOG`, else `info`, as
-text or, with `--log-format json`, one JSON object a line. Its library, the
+crates below it emit, filtered by `--log-filter`, else `RUST_LOG`, else the file's
+`filter` under `[log]`, else `info`, as text or, with `--log-format json`, one JSON
+object a line. Its library, the
 service, installs nothing.
 
 ## The messaging contract

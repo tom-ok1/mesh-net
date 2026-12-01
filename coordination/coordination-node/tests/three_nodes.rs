@@ -442,3 +442,59 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     .await;
     outcome.map_err(|_| "timed out")?
 }
+
+/// docs/adr/0045: what `Config::tuning` holds reaches the node `start` builds, so
+/// tuning the protocol refuses is refused with the protocol's own message, and
+/// `Tuning::validate` says so before anything is bound.
+#[tokio::test(flavor = "current_thread")]
+async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> TestResult {
+    let mut config = Config::new(
+        [67; 32],
+        "127.0.0.1:0".parse()?,
+        members::MESH,
+        members::issuer(),
+        members::records(&[[67; 32]]),
+    );
+    config.discover = false;
+    config.tuning.protocol.lsa_refresh_ms = 200_000;
+    let reason = "invalid config: lsa_refresh_ms must be shorter than lsa_lifetime_ms";
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err(reason.to_owned())
+    );
+    let refused = coordination_node::start(config.clone())
+        .err()
+        .ok_or("started")?;
+    assert!(refused.to_string().ends_with(reason), "{refused}");
+
+    config.tuning = coordination_node::Tuning::default();
+    config.tuning.protocol.hello_interval_ms = 100;
+    config.tuning.neighbours.max_neighbors = 0;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid discovery config: max_neighbors must be positive".to_owned())
+    );
+    config.tuning.neighbours.max_neighbors = 2;
+    config.tuning.link_send_window = 0;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid link config: link_send_window must be positive".to_owned())
+    );
+    config.tuning.link_send_window = 8 * 1024;
+    config.tuning.runtime.redial_after_ms = 0;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid runtime config: redial_after_ms must be positive".to_owned())
+    );
+    config.tuning.runtime.redial_after_ms = 500;
+    config.tuning.runtime.redial_max_ms = 499;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err("invalid runtime config: redial_max_ms must be at least redial_after_ms".to_owned())
+    );
+    config.tuning.runtime.redial_max_ms = 500;
+    config.tuning.validate()?;
+    let started = coordination_node::start(config)?;
+    assert_eq!(started.node_id, node_id([67; 32]));
+    Ok(())
+}

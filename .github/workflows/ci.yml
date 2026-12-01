@@ -186,3 +186,19 @@ jobs:
           name: ddil-netns-share-${{ matrix.share }}
           path: target/verify/ddil-netns
           if-no-files-found: warn
+
+  # The Python client as a release builds it: the sdist, the wheel from that sdist,
+  # installed and driven against a meshd built here (docs/adr/0047).
+  client-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: cargo xtask client-python
+        run: cargo xtask client-python

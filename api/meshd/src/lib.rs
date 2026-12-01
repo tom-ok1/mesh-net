@@ -6,7 +6,9 @@
 //! api-grpc over a [`coordination_node::CoordinationHandle`], and [`serve`] serves
 //! it on a [`Socket`]. It holds no type and decodes no body: a request names a
 //! type, meshd hashes the name into its kind, and the bytes pass through. The
-//! binary `meshd` starts a node from its command line ([`cli`]) and serves it.
+//! binary `meshd` starts a node from its command line ([`cli`]) and its
+//! configuration file ([`config`]) and serves it; it also makes a node's seed file
+//! ([`keys`]) and prints the status of a running meshd ([`status`], docs/adr/0045).
 //!
 //! ```no_run
 //! use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
@@ -27,9 +29,12 @@
 //! ```
 
 pub mod cli;
+pub mod config;
 mod convert;
+pub mod keys;
 mod service;
 mod socket;
+pub mod status;
 
 pub use crate::service::MeshService;
 pub use crate::socket::{Socket, serve};

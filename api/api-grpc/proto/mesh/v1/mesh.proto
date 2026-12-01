@@ -79,6 +79,11 @@ service Mesh {
   // This node and the nodes it reaches.
   rpc GetNode(GetNodeRequest) returns (Node);
 
+  // What this node sees of the mesh and what it has dropped, timed out or sent
+  // again since it started: what an operator reads to tell whether the node is
+  // linked, and where messages are lost. `meshd status` prints it.
+  rpc GetStatus(GetStatusRequest) returns (NodeStatus);
+
   // Publishes an entity that accepts no task, or deletes it. An entity that takes
   // tasks is published through Serve.
   rpc PublishEntity(PublishEntityRequest) returns (EntityRecord);
@@ -129,6 +134,120 @@ message Node {
   repeated uint32 adjacent = 2;
   // The nodes this node has a route to.
   repeated uint32 reachable = 3;
+}
+
+message GetStatusRequest {}
+
+// A node as it is now. Every count is since the node started, and only grows.
+message NodeStatus {
+  // This node's id.
+  uint32 id = 1;
+  // The nodes with an up, two-way link to this one.
+  repeated uint32 adjacent = 2;
+  // The nodes this node has a route to.
+  repeated uint32 reachable = 3;
+  // The nodes whose link state this node holds, itself among them.
+  repeated uint32 known = 4;
+  // The nodes discovery knows on some interface, or linked; empty with discovery
+  // off.
+  repeated uint32 discovered = 5;
+  // The patterns the node subscribes to on the mesh now.
+  uint64 subscriptions = 6;
+  // The requests of this node that have not ended.
+  uint64 pending_requests = 7;
+  // The channels this node holds open toward other nodes.
+  uint64 open_channels = 8;
+  // What the messaging layer dropped, timed out or sent again.
+  MessagingCounters messaging = 9;
+  // What the coordination layer dropped.
+  CoordinationCounters coordination = 10;
+}
+
+// Counts of the messaging layer: links, routes and the messages between nodes.
+message MessagingCounters {
+  // Publishes of this node that no known node subscribed to, so nothing was sent.
+  uint64 publishes_without_subscriber = 1;
+  // Links closed at once because this node was at its neighbour limit.
+  uint64 links_refused = 2;
+  // Notices of the node that nothing read fast enough.
+  uint64 notices_dropped = 3;
+  // Batches of discovery announcements the beacon could not send fast enough.
+  uint64 announcements_dropped = 4;
+  // Frames this node took for a link and had not handed to it when the link ended.
+  uint64 frames_unsent_at_link_end = 5;
+  // Links ended because the requests, responses and notifications waiting for
+  // them passed their limit in bytes.
+  uint64 links_ended_full_queue = 6;
+  // Publishes that waited at a link and were replaced by a newer one of their
+  // origin and topic, were older than the one waiting, or were dropped to keep
+  // the publishes of a link under their limit.
+  uint64 publishes_dropped = 7;
+  // Requests that ended at their deadline or to make room.
+  uint64 requests_timed_out = 8;
+  // Of those, the ones timed out before their deadline to make room.
+  uint64 requests_timed_out_early = 9;
+  // Copies of requests sent after the first.
+  uint64 request_retransmissions = 10;
+  // Responses that matched no pending request.
+  uint64 responses_unmatched = 11;
+  // Responses at or below the highest number handed over on their channel.
+  uint64 responses_stale = 12;
+  // Notifications at or below the highest number handed over on their channel.
+  uint64 notifications_stale = 13;
+  // Notifications on a channel this node has not opened.
+  uint64 notifications_unopened = 14;
+  // Notifications and responses of an earlier run of their sender.
+  uint64 messages_old_run = 15;
+  // Data frames for this node whose claimed sender is outside the trust list.
+  uint64 messages_untrusted = 16;
+  // Data frames this node dropped as a relay for lack of a route or of ttl.
+  uint64 frames_unroutable = 17;
+  // Frames that did not decode.
+  uint64 frames_malformed = 18;
+  // LSAs that waited at a link and were dropped for a newer one of their origin.
+  uint64 lsas_replaced = 19;
+  // LSAs whose lifetime was gone when their link could take them.
+  uint64 lsas_expired_unsent = 20;
+  // Copies of a request that waited at a link and were replaced by a newer copy.
+  uint64 request_copies_replaced = 21;
+  // Responses that waited at a link and were replaced by a newer response to
+  // the same request.
+  uint64 responses_replaced = 22;
+  // Copies of requests that had no time left when their link could take them.
+  uint64 request_copies_expired = 23;
+  // Copies of this node's requests that waited at a link when their request
+  // ended other than at its deadline.
+  uint64 request_copies_ended = 24;
+  // Requests this node made for the LSA of a node it heard a newer run of.
+  uint64 lsa_requests_sent = 25;
+  // Requests for an LSA this node answered with the newer one it held.
+  uint64 lsa_requests_answered = 26;
+  // Requests for an LSA this node sent on toward the node asked about.
+  uint64 lsa_requests_forwarded = 27;
+  // Requests for an LSA this node neither answered nor sent on.
+  uint64 lsa_requests_dropped = 28;
+}
+
+// Counts of the coordination layer: entities and tasks.
+message CoordinationCounters {
+  // Entities that lost to the record held.
+  uint64 entities_dropped = 1;
+  // Task creates that failed the owner's checks.
+  uint64 creates_dropped = 2;
+  // Task cancels that failed the owner's checks.
+  uint64 cancels_dropped = 3;
+  // Task statuses not applied: from the wrong sender, for an unknown task,
+  // behind, or after DONE.
+  uint64 statuses_dropped = 4;
+  // Answers to a request this node no longer waits for.
+  uint64 answers_dropped = 5;
+  // Messages of the coordination layer that did not decode.
+  uint64 undecodable = 6;
+  // Entities delivered for an id no open subscription covers.
+  uint64 unsubscribed = 7;
+  // Entity bodies a typed reader in this process could not decode. meshd decodes
+  // none, so it counts none.
+  uint64 bodies_undecodable = 8;
 }
 
 message PublishEntityRequest {

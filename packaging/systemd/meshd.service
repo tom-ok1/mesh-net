@@ -1,0 +1,50 @@
+[Unit]
+Description=meshd, one node of a mesh served over gRPC on a Unix domain socket
+Documentation=https://github.com/tom-ok1/mesh-net
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=meshd
+Group=meshd
+ExecStartPre=/bin/sh -c 'test -s "$STATE_DIRECTORY/seed" || { rm -f "$STATE_DIRECTORY/seed" && exec /usr/local/bin/meshd keygen --out "$STATE_DIRECTORY/seed"; }'
+ExecStart=/usr/local/bin/meshd run --config /etc/meshd/meshd.toml
+Restart=on-failure
+RestartSec=2
+
+StateDirectory=meshd
+StateDirectoryMode=0700
+RuntimeDirectory=meshd
+RuntimeDirectoryMode=0750
+ConfigurationDirectory=meshd
+UMask=0007
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

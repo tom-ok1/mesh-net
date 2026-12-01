@@ -51,6 +51,8 @@ tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", default-features = false }
 protox = { version = "0.10.0", default-features = false }
 async-stream = "0.3.6"
+serde = { version = "1", default-features = false, features = ["std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 tokio-stream = { version = "0.1.19", default-features = false }
 
 [workspace.lints.rust]

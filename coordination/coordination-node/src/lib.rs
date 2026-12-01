@@ -80,13 +80,16 @@ pub use coordination_proto::{
     UpdateError, accepts, decode_body, encode_body,
 };
 use coordination_proto::{Engine, Output, RequestTag};
-use messaging_node::{Discovery, NodeConfig};
 pub use messaging_node::{
-    HexError, Issuer, MemberRecord, MeshId, Notice, Notices, RecordTextError,
-    StartError as MessagingStartError, public_key,
+    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, DiscoveryConfig, HexError, Issuer, MemberRecord,
+    MeshId, Notice, Notices, RecordTextError, RuntimeConfig, StartError as MessagingStartError,
+    public_key,
+};
+use messaging_node::{Discovery, NodeConfig};
+pub use model::{
+    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
 };
 use model::{Event as MessagingEvent, RequestId};
-pub use model::{Messaging, NodeId, RuntimeError, Status as MessagingStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
@@ -167,9 +170,140 @@ impl std::error::Error for StartError {
     }
 }
 
-/// What an application must say to join a mesh over QUIC, and nothing that tunes one
-/// (docs/adr/0015). Build it with [`Config::new`] and adjust the public fields; for
-/// anything else, build the mesh node with messaging-node and use [`start_on`].
+/// What tunes a node [`start`] builds, each part with messaging-node's defaults
+/// (docs/adr/0045). Build it with [`Tuning::default`] and adjust the public fields.
+///
+/// ```
+/// use coordination_node::{DEFAULT_SEND_WINDOW, Tuning};
+///
+/// let mut tuning = Tuning::default();
+/// assert_eq!(tuning.neighbours.max_neighbors, 10);
+/// assert_eq!(tuning.link_send_window, DEFAULT_SEND_WINDOW);
+/// assert!(tuning.validate().is_ok());
+///
+/// tuning.protocol.dead_interval_ms = tuning.protocol.hello_interval_ms;
+/// let refused = tuning.validate().map_err(|e| e.to_string());
+/// assert_eq!(
+///     refused,
+///     Err("invalid config: dead_interval_ms must exceed hello_interval_ms".to_owned())
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tuning {
+    /// Discovery timing and the neighbour limit (10 by default).
+    pub neighbours: DiscoveryConfig,
+    /// Protocol timing and the limits of what waits for a link.
+    pub protocol: ProtocolConfig,
+    /// When a static address is dialed again and how often interfaces are read.
+    pub runtime: RuntimeConfig,
+    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
+    /// by default (docs/adr/0026, docs/adr/0039).
+    pub link_send_window: u64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            neighbours: DiscoveryConfig::default(),
+            protocol: ProtocolConfig::default(),
+            runtime: RuntimeConfig::default(),
+            link_send_window: DEFAULT_SEND_WINDOW,
+        }
+    }
+}
+
+impl Tuning {
+    /// Checks, without starting a node, what [`start`] would refuse: the protocol's
+    /// and discovery's own checks, whether or not discovery is on, a send window
+    /// that lets nothing through, and a delay before a static address is dialed
+    /// again of nothing, or one that could not grow to its longest.
+    ///
+    /// # Errors
+    ///
+    /// A [`TuningError`] whose message is the one the part that refused gives.
+    pub fn validate(&self) -> Result<(), TuningError> {
+        self.protocol.validate().map_err(TuningError::new)?;
+        self.neighbours.validate().map_err(TuningError::new)?;
+        if self.link_send_window == 0 {
+            return Err(TuningError::new(
+                "invalid link config: link_send_window must be positive",
+            ));
+        }
+        if self.runtime.redial_after_ms == 0 {
+            return Err(TuningError::new(
+                "invalid runtime config: redial_after_ms must be positive",
+            ));
+        }
+        if self.runtime.redial_max_ms < self.runtime.redial_after_ms {
+            return Err(TuningError::new(
+                "invalid runtime config: redial_max_ms must be at least redial_after_ms",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A [`Tuning`] whose values cannot work together.
+#[derive(Debug)]
+pub struct TuningError {
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl TuningError {
+    fn new(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self {
+            source: source.into(),
+        }
+    }
+}
+
+impl fmt::Display for TuningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for TuningError {}
+
+/// The OS random source could not give a seed.
+#[derive(Debug)]
+pub struct SeedError(getrandom::Error);
+
+impl fmt::Display for SeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "could not read the OS random source: {}", self.0)
+    }
+}
+
+impl std::error::Error for SeedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A fresh key seed for [`Config::seed`], 32 bytes from the OS random source;
+/// [`public_key`] gives the key an issuer writes in the node's member record
+/// (docs/adr/0044, docs/adr/0045).
+///
+/// ```
+/// let (one, other) = (coordination_node::generate_seed()?, coordination_node::generate_seed()?);
+/// assert_ne!(one, other);
+/// # Ok::<(), coordination_node::SeedError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`SeedError`] if the OS random source fails.
+pub fn generate_seed() -> Result<[u8; 32], SeedError> {
+    sys::os_seed().map_err(SeedError)
+}
+
+/// What an application must say to join a mesh over QUIC, and in `tuning` what
+/// tunes it, which [`Config::new`] leaves at its defaults (docs/adr/0015,
+/// docs/adr/0045). Build it with [`Config::new`] and adjust the public fields; for
+/// its own link, an application builds the mesh node with messaging-node and uses
+/// [`start_on`].
 ///
 /// ```
 /// use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
@@ -181,6 +315,7 @@ impl std::error::Error for StartError {
 /// let config = Config::new([7; 32], "[::]:7300".parse()?, mesh, issuer.public_key(), vec![mine]);
 /// assert!(config.dial.is_empty());
 /// assert!(config.discover);
+/// assert_eq!(config.tuning, coordination_node::Tuning::default());
 /// # Ok(())
 /// # }
 /// ```
@@ -203,6 +338,9 @@ pub struct Config {
     /// Whether to find neighbours on every non-loopback interface (docs/adr/0007);
     /// with it off, a node links only to `dial` and to whoever dials it.
     pub discover: bool,
+    /// Timing, limits and the send window of a link; messaging-node's defaults
+    /// unless changed (docs/adr/0045).
+    pub tuning: Tuning,
 }
 
 impl Config {
@@ -225,6 +363,7 @@ impl Config {
             members,
             dial: Vec::new(),
             discover: true,
+            tuning: Tuning::default(),
         }
     }
 }
@@ -283,14 +422,15 @@ impl Runner {
     }
 }
 
-/// Builds a mesh node over QUIC from `config`, with messaging-node's default timing, and
+/// Builds a mesh node over QUIC from `config`, tuned as `config.tuning` says, and
 /// starts coordination on it with [`start_on`]. Must be called inside a tokio
 /// runtime; nothing is sent until [`Runner::run`] is polled.
 ///
 /// # Errors
 ///
 /// [`StartError::Messaging`] if a member record cannot be held, no record holds this
-/// node's key or a socket cannot be bound, or [`StartError::Random`] if the OS random
+/// node's key, the tuning is invalid or a socket cannot be bound, or
+/// [`StartError::Random`] if the OS random
 /// source fails.
 pub fn start(config: Config) -> Result<Started, StartError> {
     let mut node = NodeConfig::new(
@@ -301,6 +441,10 @@ pub fn start(config: Config) -> Result<Started, StartError> {
         config.members,
     );
     node.dial = config.dial;
+    node.neighbours = config.tuning.neighbours;
+    node.protocol = config.tuning.protocol;
+    node.runtime = config.tuning.runtime;
+    node.link_send_window = config.tuning.link_send_window;
     if !config.discover {
         node.discovery = Discovery::Off;
     }

@@ -1,0 +1,110 @@
+# meshd's configuration file (docs/adr/0045): `meshd run --config <this file>`.
+#
+# Every key is optional and is written here at its default, so removing a line
+# changes nothing. The five under [node] that have no default (seed_file,
+# listen, socket, mesh, issuer) must be given here or as a flag, and the two
+# written here for mesh and issuer are examples. A flag wins over this file;
+# --member, --members-file and --dial add to its lists. A key meshd does not know is an error:
+# `meshd check-config --config <this file>` says whether `meshd run` would take it.
+# Times are in milliseconds, sizes in bytes. A relative path is relative to the
+# directory meshd runs in.
+
+[node]
+# The node's key: a file holding 32 bytes as 64 hex digits, which only the user
+# meshd runs as should be able to read. `meshd keygen --out <file>` makes one and
+# prints its public key; `meshd public-key --seed-file <file>` prints it again.
+seed_file = "/var/lib/meshd/seed"
+# The QUIC address other nodes link to. [::] takes IPv4 as well.
+listen = "[::]:7300"
+# The Unix domain socket applications call the node on. It must not exist when
+# meshd starts; whoever may open it may use the node.
+socket = "/run/meshd/meshd.sock"
+# The mesh the node joins, 32 hex digits, the same on every node of it.
+mesh = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
+# The public key of the mesh's issuer, 64 hex digits
+# (`meshd public-key --seed-file <the issuer's seed>`).
+issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+# The member records of the mesh, this node's own among them, in hex as
+# `meshd issue --key <a node's public key>` prints them: here, in files of one
+# record a line such as a copy of the issuer's ledger, or both. A node no record
+# holds is refused, and this node does not start without its own:
+#   members_files = ["/etc/meshd/members"]
+members = []
+members_files = []
+# Addresses to keep a link to whether or not discovery finds them, such as a
+# node across a router:
+#   dial = ["192.0.2.10:7300", "[2001:db8::10]:7300"]
+dial = []
+
+[discovery]
+# Find neighbours on every interface but loopback, by IPv6 link-local multicast.
+# With false the node links only to `dial` and to whoever dials it.
+enabled = true
+# The most nodes this one keeps a link to. Links beyond it are refused, first
+# come first served; the addresses of `dial` are counted and never refused.
+max_neighbors = 10
+# How often the node announces itself on each interface.
+announce_interval_ms = 5000
+# The extra announcements right after an interface comes up, and their spacing.
+startup_announces = 3
+startup_interval_ms = 250
+# How long a neighbour that is not linked is remembered without an announcement;
+# at least two announce intervals.
+expiry_ms = 15000
+# The first and the longest delay before a neighbour whose link failed is dialed
+# again.
+backoff_min_ms = 500
+backoff_max_ms = 30000
+# How long a neighbour heard for the first time must stay known before it is
+# dialed.
+select_hold_ms = 1000
+# A link that goes down sooner than this after it came up counts as a failed
+# dial.
+stable_link_ms = 10000
+# How often the interfaces of the host are read again.
+interface_poll_ms = 2000
+
+[protocol]
+# How often each link says Hello, and how long a link may stay silent before it
+# is closed. Longer intervals cost less on a slow link and notice a lost
+# neighbour later. dead_interval_ms must exceed hello_interval_ms. The two have
+# to be the same on every node of a mesh: a link to a node that says Hello less
+# often than this node's dead interval is closed every time it comes up.
+hello_interval_ms = 1000
+dead_interval_ms = 4000
+# How often the node states its links again when nothing changed, and how long
+# another node keeps that statement. The refresh must be shorter than the
+# lifetime, with room for default_ttl hops of hop_decrement_ms each.
+lsa_refresh_ms = 30000
+lsa_lifetime_ms = 120000
+hop_decrement_ms = 100
+# The shortest time between two statements caused by links that came up or went
+# down; shorter than lsa_refresh_ms.
+lsa_holddown_ms = 1000
+# How many hops a message of this node may take: the largest diameter of the
+# mesh.
+default_ttl = 64
+# The most bytes of requests, responses and notifications that may wait for one
+# link; a link they pass it on is ended.
+link_message_bytes = 4194304
+# The most bytes of publishes that may wait for one link; beyond it the one
+# that waited longest is dropped.
+link_publish_bytes = 1048576
+
+[link]
+# The most bytes a QUIC link holds that its peer has not acknowledged. Small
+# keeps what the link carries fresh on a slow path; large carries more on a fast
+# path with a long delay.
+send_window = 16384
+# The delay before an address of `dial` whose link ended is dialed again, and
+# the longest delay when its links keep ending before they are of use. The first
+# must be positive and the second no shorter.
+redial_after_ms = 1000
+redial_max_ms = 30000
+
+[log]
+# What to log on stderr, as RUST_LOG takes it: "info", "meshd=debug,warn",
+# "messaging_runtime=debug,info". --log-filter and then RUST_LOG win over it.
+filter = "info"
+# "text", or "json" for one object a line.
+format = "text"
