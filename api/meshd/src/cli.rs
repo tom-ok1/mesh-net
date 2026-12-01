@@ -14,11 +14,15 @@
 //! );
 //! ```
 
-use std::fmt;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, Tuning, public_key};
+use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
+
+use crate::Failure;
+use crate::members::{parse_members, record};
+use crate::settings::LogFormat;
+use crate::text::{bytes32, hex};
 
 /// How to call `meshd`.
 pub const USAGE: &str = "\
@@ -134,40 +138,6 @@ pub struct RunArgs {
     pub log_format: Option<LogFormat>,
 }
 
-/// What `meshd run` does: the command line over the configuration file over the
-/// defaults (docs/adr/0045).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Run {
-    /// The file holding the node's key seed.
-    pub seed_file: PathBuf,
-    /// The QUIC listen address.
-    pub listen: SocketAddr,
-    /// The Unix domain socket to serve on.
-    pub socket: PathBuf,
-    /// The mesh the node joins.
-    pub mesh: MeshId,
-    /// The public key of the mesh's issuer.
-    pub issuer: [u8; 32],
-    /// The member records given on the command line.
-    pub members: Vec<MemberRecord>,
-    /// The files of member records, one a line.
-    pub members_files: Vec<PathBuf>,
-    /// Addresses to keep a link to.
-    pub dial: Vec<SocketAddr>,
-    /// Whether to find neighbours on every non-loopback interface.
-    pub discover: bool,
-    /// What `--log-filter` says to log, in `RUST_LOG`'s syntax; `None` leaves it
-    /// to `RUST_LOG`.
-    pub log_filter: Option<String>,
-    /// What the configuration file says to log, which holds when neither
-    /// `--log-filter` nor `RUST_LOG` says.
-    pub file_log_filter: Option<String>,
-    /// How each line on stderr is written.
-    pub log_format: LogFormat,
-    /// Timing, limits and the send window of a link.
-    pub tuning: Tuning,
-}
-
 /// What `meshd issue` is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -186,43 +156,6 @@ pub struct Issue {
     /// Whether the record gives the node a new key.
     pub rotate: bool,
 }
-
-/// How `meshd run` writes its log lines on stderr (docs/adr/0029).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LogFormat {
-    /// One readable line an event.
-    #[default]
-    Text,
-    /// One JSON object a line.
-    Json,
-}
-
-/// A command line, seed, record or ledger `meshd` cannot use. Its `Debug` is its
-/// message, so `main` exits with a readable error.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Failure(String);
-
-impl Failure {
-    /// A failure with this message.
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl fmt::Debug for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Failure {}
 
 /// The flags of a command line, before the command decides which it takes.
 #[derive(Default)]
@@ -323,7 +256,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             "--issuer" => flags.issuer = Some(key(&flag, &value()?)?),
             "--member" => flags
                 .members
-                .push(record(&value()?).map_err(|e| usage(&e.0))?),
+                .push(record(&value()?).map_err(|e| usage(&e.to_string()))?),
             "--members-file" => flags.members_files.push(PathBuf::from(value()?)),
             "--dial" => flags.dial.push(address(&value()?)?),
             "--discover" => flags.discover = Some(true),
@@ -488,75 +421,6 @@ fn revision(text: &str) -> Result<u64, Failure> {
         .map_err(|_| usage(&format!("--revision {text:?} is not a number")))
 }
 
-/// Reads a member record written in hex, as `meshd issue` prints it.
-///
-/// # Errors
-///
-/// A [`Failure`] if the text is not a record.
-pub fn record(text: &str) -> Result<MemberRecord, Failure> {
-    text.parse()
-        .map_err(|e| Failure::new(format!("{text:?}: {e}")))
-}
-
-/// Reads member records, one a line; blank lines are skipped.
-///
-/// ```
-/// let records = meshd::cli::parse_members("\n  \n")?;
-/// assert!(records.is_empty());
-/// # Ok::<(), meshd::cli::Failure>(())
-/// ```
-///
-/// # Errors
-///
-/// A [`Failure`] that names the first line that is not a record.
-pub fn parse_members(text: &str) -> Result<Vec<MemberRecord>, Failure> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(n, line)| {
-            record(line.trim()).map_err(|e| Failure::new(format!("line {}: {e}", n + 1)))
-        })
-        .collect()
-}
-
-/// Reads the member records in the file at `path`.
-///
-/// # Errors
-///
-/// A [`Failure`] if the file cannot be read or a line is not a record.
-pub fn read_members(path: &Path) -> Result<Vec<MemberRecord>, Failure> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;
-    parse_members(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
-}
-
-/// Reads 32 bytes written as 64 hex digits, with any whitespace around them.
-///
-/// ```
-/// let seed = meshd::cli::parse_seed(&format!("  {}\n", "0a".repeat(32)))?;
-/// assert_eq!(seed, [10; 32]);
-/// # Ok::<(), meshd::cli::Failure>(())
-/// ```
-///
-/// # Errors
-///
-/// A [`Failure`] if the text is not 64 hex digits.
-pub fn parse_seed(text: &str) -> Result<[u8; 32], Failure> {
-    bytes32(text.trim())
-        .ok_or_else(|| Failure::new("a seed is 64 hex digits (32 bytes)".to_owned()))
-}
-
-/// Reads the seed in the file at `path`.
-///
-/// # Errors
-///
-/// A [`Failure`] if the file cannot be read or does not hold a seed.
-pub fn read_seed(path: &Path) -> Result<[u8; 32], Failure> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;
-    parse_seed(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
-}
-
 /// The public key of `seed` in hex, as `meshd public-key` prints it.
 ///
 /// ```
@@ -646,29 +510,13 @@ pub fn issue_record(
         .map_err(|e| Failure::new(format!("--key: {e}")))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .flat_map(|b| [b >> 4, b & 0x0f])
-        .filter_map(|digit| char::from_digit(u32::from(digit), 16))
-        .collect()
-}
-
-pub(crate) fn bytes32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        *byte = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use coordination_node::Tuning;
+
     use super::*;
+    use crate::keys::parse_seed;
+    use crate::settings::Run;
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()

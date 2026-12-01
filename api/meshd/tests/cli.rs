@@ -137,7 +137,7 @@ fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_new
     std::fs::remove_dir_all(&dir)?;
 
     assert!(second.status.success(), "{second:?}");
-    let records = meshd::cli::parse_members(&kept)?;
+    let records = meshd::members::parse_members(&kept)?;
     assert_eq!(records.len(), 2, "{kept}");
     assert!(kept.ends_with('\n'), "{kept}");
     Ok(())

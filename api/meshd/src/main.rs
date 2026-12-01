@@ -10,9 +10,10 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Config, MemberRecord, public_key};
-use meshd::cli::{self, Command, Failure, Issue, LogFormat, Run};
-use meshd::{Socket, config, keys, serve, status};
+use coordination_node::Config;
+use meshd::cli::{self, Command, Issue};
+use meshd::settings::{LogFormat, Run};
+use meshd::{Failure, Socket, config, keys, serve, status};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -21,7 +22,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match cli::parse(std::env::args().skip(1))? {
         Command::Help => writeln!(std::io::stdout().lock(), "{}", cli::USAGE)?,
         Command::PublicKey { seed_file } => {
-            let key = cli::public_key_text(cli::read_seed(&seed_file)?);
+            let key = cli::public_key_text(keys::read_seed(&seed_file)?);
             writeln!(std::io::stdout().lock(), "{key}")?;
         }
         Command::Issue(issue) => {
@@ -51,16 +52,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The member records `run` is given, on the command line and in the configuration
-/// file first, then those of each file of records.
-fn members(run: &Run) -> Result<Vec<MemberRecord>, Failure> {
-    let mut members = run.members.clone();
-    for file in &run.members_files {
-        members.extend(cli::read_members(file)?);
-    }
-    Ok(members)
-}
-
 /// `meshd check-config`: reads the log filter, the seed and the member records
 /// `run` would, starts nothing, and says on stdout what `run` would start. It finds the node's number
 /// in the record of the mesh that holds the seed's key, at the highest revision,
@@ -68,21 +59,16 @@ fn members(run: &Run) -> Result<Vec<MemberRecord>, Failure> {
 /// on stderr.
 fn check(run: &Run) -> Result<(), Box<dyn Error>> {
     log_filter(run)?;
-    let key = public_key(cli::read_seed(&run.seed_file)?);
-    let members = members(run)?;
-    let own = members
-        .iter()
-        .filter(|record| record.mesh == run.mesh && record.public_key == key)
-        .max_by_key(|record| record.revision)
-        .ok_or_else(|| {
-            Failure::new(format!(
-                "no member record of the mesh {} holds the key {} of {}: `meshd issue --key` makes one",
-                run.mesh,
-                cli::key_text(&key),
-                run.seed_file.display()
-            ))
-        })?;
-    if let Some(mode) = keys::exposed(&run.seed_file) {
+    let loaded = run.load()?;
+    let own = loaded.own(run).ok_or_else(|| {
+        Failure::new(format!(
+            "no member record of the mesh {} holds the key {} of {}: `meshd issue --key` makes one",
+            run.mesh,
+            cli::key_text(&coordination_node::public_key(loaded.seed)),
+            run.seed_file.display()
+        ))
+    })?;
+    if let Some(mode) = loaded.seed_exposed {
         writeln!(
             std::io::stderr().lock(),
             "warning: {} has mode {mode:04o}: others than its owner can read the node's key",
@@ -158,7 +144,7 @@ fn install_logs(run: &Run) -> Result<(), Failure> {
 /// ledger, which is created only then if absent. The record goes in one write and is
 /// synced before it is returned.
 fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
-    let issuer_seed = cli::read_seed(&issue.issuer_seed_file)?;
+    let issuer_seed = keys::read_seed(&issue.issuer_seed_file)?;
     let at_ledger = |e: std::io::Error| failed(&issue.ledger.display().to_string(), &e);
     let ledger = match std::fs::read_to_string(&issue.ledger) {
         Ok(text) => text,
@@ -186,18 +172,23 @@ fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
 /// file is removed on the way out.
 async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     install_logs(&run)?;
-    let seed = cli::read_seed(&run.seed_file)?;
-    if let Some(mode) = keys::exposed(&run.seed_file) {
+    let loaded = run.load()?;
+    if let Some(mode) = loaded.seed_exposed {
         tracing::warn!(
             seed_file = %run.seed_file.display(),
             mode = %format_args!("{mode:04o}"),
             "others than its owner can read the node's key"
         );
     }
-    let members = members(&run)?;
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
-    let mut config = Config::new(seed, run.listen, run.mesh, run.issuer, members);
+    let mut config = Config::new(
+        loaded.seed,
+        run.listen,
+        run.mesh,
+        run.issuer,
+        loaded.members,
+    );
     config.dial = run.dial;
     config.discover = run.discover;
     config.tuning = run.tuning;

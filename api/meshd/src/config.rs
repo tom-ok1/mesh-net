@@ -40,7 +40,10 @@ use coordination_node::{MemberRecord, MeshId, Tuning};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
-use crate::cli::{Failure, LogFormat, Run, RunArgs, bytes32};
+use crate::Failure;
+use crate::cli::RunArgs;
+use crate::settings::{LogFormat, Run};
+use crate::text::bytes32;
 
 /// A configuration file as it was read: every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
