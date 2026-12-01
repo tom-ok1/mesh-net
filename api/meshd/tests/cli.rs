@@ -4,8 +4,8 @@
 //! cannot use ends it with the reason and a failing exit status.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -102,6 +102,89 @@ fn issue_prints_a_record_appends_it_to_the_ledger_and_refuses_a_second_key_for_a
     let lines: Vec<&str> = kept.lines().collect();
     assert_eq!(lines.len(), 3, "{kept}");
     assert_eq!(lines[0], record.to_string());
+    Ok(())
+}
+
+#[test]
+fn two_issues_at_once_never_give_one_number_two_keys_nor_break_the_ledger() -> TestResult {
+    let dir = scratch("race")?;
+    let issuer_seed = dir.join("issuer");
+    std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
+    let mesh = "4d".repeat(16);
+    let issue = |ledger: &Path, node: &str, seed: [u8; 32]| -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
+        command
+            .args(["issue", "--issuer-seed-file"])
+            .arg(&issuer_seed)
+            .args(["--mesh", &mesh, "--node", node, "--key"])
+            .arg(hex(&coordination_node::public_key(seed)))
+            .arg("--ledger")
+            .arg(ledger)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let mut outcome = Ok(());
+    for run in 0..60 {
+        let ledger = dir.join(format!("ledger-{run}"));
+        let first = issue(&ledger, "1", [1; 32]).spawn()?;
+        let second = issue(&ledger, "1", [2; 32]).spawn()?;
+        let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
+        let kept = std::fs::read_to_string(&ledger)?;
+        let records = meshd::cli::parse_members(&kept);
+        let after = issue(&ledger, "2", [3; 32]).output()?;
+        if first.status.success() && second.status.success() {
+            outcome = Err(format!("run {run}: both issues succeeded; ledger:\n{kept}"));
+        } else if records.as_ref().map_or(true, |r| {
+            r.iter().filter(|r| r.node.as_raw() == 1).count() != 1
+        }) {
+            outcome = Err(format!("run {run}: the ledger is {records:?}:\n{kept}"));
+        } else if !after.status.success() {
+            outcome = Err(format!("run {run}: a later issue failed: {after:?}"));
+        }
+        if outcome.is_err() {
+            break;
+        }
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(outcome?)
+}
+
+#[test]
+fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_newline() -> TestResult
+{
+    let dir = scratch("no-newline")?;
+    let issuer_seed = dir.join("issuer");
+    std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
+    let ledger = dir.join("ledger");
+    let mesh = "4d".repeat(16);
+    let key = |seed: [u8; 32]| hex(&coordination_node::public_key(seed));
+    let issue = |node: &str, seed: [u8; 32]| {
+        meshd(&[
+            "issue",
+            "--issuer-seed-file",
+            &issuer_seed.to_string_lossy(),
+            "--mesh",
+            &mesh,
+            "--node",
+            node,
+            "--key",
+            &key(seed),
+            "--ledger",
+            &ledger.to_string_lossy(),
+        ])
+    };
+    let first = issue("1", [1; 32])?;
+    let written = String::from_utf8(first.stdout)?;
+    std::fs::write(&ledger, written.trim_end())?;
+    let second = issue("2", [2; 32])?;
+    let kept = std::fs::read_to_string(&ledger)?;
+    std::fs::remove_dir_all(&dir)?;
+
+    assert!(second.status.success(), "{second:?}");
+    let records = meshd::cli::parse_members(&kept)?;
+    assert_eq!(records.len(), 2, "{kept}");
+    assert!(kept.ends_with('\n'), "{kept}");
     Ok(())
 }
 
