@@ -126,7 +126,8 @@ key that is not usable. meshd gains two commands and loses one:
   or an issuer's. It replaces `meshd node-id`.
 - `meshd issue --issuer-seed-file <path> --mesh <32 hex digits> --node <0..65535>
   --key <64 hex digits> --ledger <path> [--revision <n>] [--rotate]` prints one
-  record in hex and appends it to the ledger, which it creates if absent. The ledger
+  record in hex and appends it to the ledger, which it creates if absent when it
+  issues a record; a refused issue leaves no ledger behind. The ledger
   is a file of records, one a line, as `--members-file` reads them; only its records
   of the same mesh count, and a line that is not a record stops the command. The
   revision is 1 by default. It refuses, with `--rotate` or without:
@@ -139,12 +140,11 @@ key that is not usable. meshd gains two commands and loses one:
   holds, again; anything else is refused, and the message says to give `--rotate`
   and a revision above the ledger's highest for the node. With `--rotate` the
   revision must be above the ledger's highest for that node, and it is not raised
-  for the caller. The command holds an exclusive lock on the ledger file itself
-  (`std::fs::File::lock`, so no lock file can be left behind) from before it reads
-  the ledger until the record is appended and synced to disk, and it prints the
-  record only then: two commands at once decide one after the other, and a record is
-  never handed out that the ledger does not hold. The record is written as one line
-  in one write, on a line of its own when the ledger's last line has no newline.
+  for the caller. The record is written as one line in one write, on a line of its
+  own when the ledger's last line has no newline, and synced to disk before it is
+  printed, so a record is never handed out that the ledger does not hold. One process
+  issues at a time: the ledger does not guard against two `meshd issue` at once,
+  which can give one number to two keys and mix their lines.
 - `meshd run` takes `--mesh`, `--issuer`, and the records as `--member <record>` and
   `--members-file <path>`, each repeatable; a members file holds one record a line
   and blank lines. `--trust` and `--name` are gone.
@@ -180,6 +180,8 @@ Not taken:
 - **Refusing a link on a differing membership digest.** It cuts existing links
   whenever one node is configured ahead of another, and it is unnecessary once the
   issuer guarantees one key per number.
+- **A lock on the ledger.** Issuing is an operator's act done in one place, so two
+  `meshd issue` on one ledger at once are not a case to guard against.
 
 Left for later: distributing records over the mesh, fetching the record of a number
 a node does not hold, revocation, expiry, more than one issuer, and key rotation
@@ -205,10 +207,9 @@ beyond "a higher revision replaces a lower one when both are configured".
 - A number must never be issued to a second node. Only the ledger of `meshd issue`
   keeps that: an issuer that signs without it, or with a lost or forked ledger, can
   give one number two keys, and nodes given different records then read one number as
-  two nodes. The lock orders only the commands whose locks the ledger's file system
-  honours; on a file system that does not honour them for every writer, two commands
-  at once can still give one number two keys. A record of the same revision with another key is refused where both are
-  configured; nothing else notices.
+  two nodes. So can two `meshd issue` on one ledger at once, which the ledger does
+  not guard against. A record of the same revision with another key is refused where
+  both are configured; nothing else notices.
 - A node that holds an older revision of a member's record drops what that member
   signs with its new key, and refuses its links, until it is given the new record.
 - Sizes, header and fields only (a link adds its length prefix and TLS record):
@@ -286,9 +287,9 @@ beyond "a higher revision replaces a lower one when both are configured".
   `issue_refuses_a_ledger_with_a_line_that_is_not_a_record_and_a_key_that_is_not_usable`,
   `run_takes_every_flag_and_repeats_members_and_dial`, and the binary's
   `issue_prints_a_record_appends_it_to_the_ledger_and_refuses_a_second_key_for_a_node`,
-  `two_issues_at_once_never_give_one_number_two_keys_nor_break_the_ledger`,
-  `issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_newline`
+  `issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_newline`,
+  `an_issue_the_ledger_refuses_creates_no_ledger_that_did_not_exist`
   and `public_key_prints_the_hex_public_key_of_the_seed_in_the_file`.
 - Both DDIL runs and the simulators run every node from issued records.
-- Nothing checks that a deployment's issuer kept one ledger, or that every node was
-  given the latest records.
+- Nothing checks that a deployment's issuer kept one ledger, that one `meshd issue`
+  ran at a time, or that every node was given the latest records.

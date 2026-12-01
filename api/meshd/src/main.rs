@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::fmt::Display;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 
 use coordination_node::Config;
 use meshd::cli::{self, Command, Failure, Issue, LogFormat, Run};
@@ -78,31 +78,30 @@ fn install_logs(run: &Run) -> Result<(), Failure> {
 }
 
 /// Signs the record `issue` asks for if the ledger allows it, and appends it to the
-/// ledger, which is created if absent. The ledger is locked from the moment it is
-/// read until the record is on disk, so two commands at once decide one after the
-/// other, and a record is returned only once the ledger holds it.
+/// ledger, which is created only then if absent. The record goes in one write and is
+/// synced before it is returned.
 fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
     let issuer_seed = cli::read_seed(&issue.issuer_seed_file)?;
     let at_ledger = |e: std::io::Error| failed(&issue.ledger.display().to_string(), &e);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&issue.ledger)
-        .map_err(at_ledger)?;
-    file.lock().map_err(at_ledger)?;
-    let mut ledger = String::new();
-    file.read_to_string(&mut ledger).map_err(at_ledger)?;
+    let ledger = match std::fs::read_to_string(&issue.ledger) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(at_ledger(e)),
+    };
     let record = cli::issue_record(issue, issuer_seed, &ledger)?;
     let separator = if ledger.is_empty() || ledger.ends_with('\n') {
         ""
     } else {
         "\n"
     };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&issue.ledger)
+        .map_err(at_ledger)?;
     file.write_all(format!("{separator}{record}\n").as_bytes())
         .map_err(at_ledger)?;
     file.sync_all().map_err(at_ledger)?;
-    file.unlock().map_err(at_ledger)?;
     Ok(record)
 }
 
