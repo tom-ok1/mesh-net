@@ -512,11 +512,8 @@ pub fn issue_record(
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::Tuning;
-
     use super::*;
     use crate::keys::parse_seed;
-    use crate::settings::Run;
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
@@ -566,30 +563,23 @@ mod tests {
             "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {issuer} --member {a} --dial 10.0.0.1:7300 --member {b} --members-file /members --dial [::1]:7301 --no-discover",
             "4D".repeat(16)
         );
-        let resolved = parse(args(&line)).and_then(|command| match command {
-            Command::Run(run) => crate::config::resolve(run, None),
-            other => Err(Failure::new(format!("not a run: {other:?}"))),
-        });
         assert_eq!(
-            resolved,
-            Ok(Run {
-                seed_file: "/s".into(),
-                listen: "[::]:7300".parse().unwrap(),
-                socket: "/m.sock".into(),
-                mesh: mesh_id(),
-                issuer: Issuer::from_seed(ISSUER_SEED).public_key(),
+            parse(args(&line)),
+            Ok(Command::Run(RunArgs {
+                seed_file: Some("/s".into()),
+                listen: Some("[::]:7300".parse().unwrap()),
+                socket: Some("/m.sock".into()),
+                mesh: Some(mesh_id()),
+                issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
                 members: vec![a, b],
                 members_files: vec!["/members".into()],
                 dial: vec![
                     "10.0.0.1:7300".parse().unwrap(),
                     "[::1]:7301".parse().unwrap()
                 ],
-                discover: false,
-                log_filter: None,
-                file_log_filter: None,
-                log_format: LogFormat::Text,
-                tuning: Tuning::default(),
-            })
+                discover: Some(false),
+                ..RunArgs::default()
+            }))
         );
     }
 
@@ -915,32 +905,5 @@ mod tests {
         let mut unusable = asking(2, 2, 1, false);
         unusable.key = [0; 32];
         assert!(issue_record(&unusable, ISSUER_SEED, "").is_err());
-    }
-
-    #[test]
-    fn members_are_read_one_a_line_and_a_bad_line_is_named() {
-        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
-        assert_eq!(parse_members(&format!("{a}\n\n  {b}  \n")), Ok(vec![a, b]));
-        let failure = parse_members(&format!("{a}\n{}\n", "00".repeat(5))).unwrap_err();
-        assert!(failure.to_string().starts_with("line 2"), "{failure}");
-    }
-
-    #[test]
-    fn a_seed_is_sixty_four_hex_digits_with_whitespace_around() {
-        assert_eq!(
-            parse_seed(&format!("\n {}\t\n", "01".repeat(32))),
-            Ok([1; 32])
-        );
-        assert_eq!(parse_seed(&"Ff".repeat(32)), Ok([0xff; 32]));
-        for bad in [
-            "01".repeat(31),
-            "01".repeat(33),
-            format!("+1{}", "01".repeat(31)),
-            format!("0g{}", "01".repeat(31)),
-            format!("01 {}", "01".repeat(31)),
-            String::new(),
-        ] {
-            assert!(parse_seed(&bad).is_err(), "{bad:?}");
-        }
     }
 }

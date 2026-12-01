@@ -113,19 +113,9 @@ impl Stop {
 /// filter, else `info`. `check-config` reads it too, so that it refuses what `run`
 /// would.
 fn log_filter(run: &Run) -> Result<EnvFilter, Failure> {
-    match (&run.log_filter, std::env::var("RUST_LOG")) {
-        (Some(directives), _) => {
-            EnvFilter::try_new(directives).map_err(|e| failed("--log-filter", &e))
-        }
-        (None, Ok(directives)) if !directives.trim().is_empty() => {
-            EnvFilter::try_new(directives).map_err(|e| failed("RUST_LOG", &e))
-        }
-        (None, _) => match &run.file_log_filter {
-            Some(directives) => EnvFilter::try_new(directives)
-                .map_err(|e| failed("filter under [log] in the configuration file", &e)),
-            None => Ok(EnvFilter::new("info")),
-        },
-    }
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let filter = run.log_filter(rust_log.as_deref());
+    EnvFilter::try_new(filter.directives).map_err(|e| failed(filter.said_by, &e))
 }
 
 /// Installs the subscriber that writes on stderr what [`log_filter`] lets through.

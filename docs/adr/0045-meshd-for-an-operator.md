@@ -249,6 +249,10 @@ Rust. An operator still needed Rust, or its source, for three things:
 - coordination-node: `tests/three_nodes.rs`
   `start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses`, and the
   doctests of `Tuning`, `Config` and `generate_seed`.
+- Each layer's tests are its own: `cli.rs` reads flags into `RunArgs`, `config.rs`
+  puts flags and file together, `settings.rs` says what a `Run` loads and logs,
+  and the tests that start processes show one case a stage, that `check-config`
+  and `run` go the same way.
 - meshd unit tests. `cli.rs`: `run_takes_every_flag_and_repeats_members_and_dial`,
   `run_with_a_config_file_needs_no_other_flag_and_keeps_the_ones_given`,
   `keygen_takes_the_file_to_create_and_status_a_socket_or_a_config_file`,
@@ -259,7 +263,7 @@ Rust. An operator still needed Rust, or its source, for three things:
   `a_key_absent_from_the_file_keeps_its_default`,
   `a_key_or_a_section_the_file_may_not_hold_is_refused_with_its_name`,
   `a_value_of_the_wrong_kind_is_refused_with_its_line`,
-  `tuning_that_cannot_work_is_refused_with_the_message_of_the_part_that_refuses_it`,
+  `tuning_that_cannot_work_is_refused_with_the_file_and_the_message_of_the_part_that_refuses_it`,
   `what_neither_the_flags_nor_the_file_give_is_named_with_both_places`.
   `keys.rs`: `a_generated_seed_file_is_its_owners_only_and_holds_the_seed_of_the_key_returned`,
   `a_file_that_exists_is_not_overwritten`,
@@ -270,7 +274,7 @@ Rust. An operator still needed Rust, or its source, for three things:
   `check_config_says_what_run_would_start_and_starts_nothing`,
   `check_config_and_run_refuse_the_same_file_with_the_same_reason`,
   `a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts`,
-  `the_files_log_filter_holds_until_rust_log_or_the_flag_says_otherwise`,
+  `the_files_log_filter_and_format_hold_and_rust_log_is_read_before_the_filter`,
   `two_meshd_started_from_files_alone_link_and_status_prints_the_link`.
 - meshd `tests/two_nodes.rs`:
   `get_status_reports_the_links_the_routes_and_the_counts_of_the_node`.

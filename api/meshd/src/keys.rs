@@ -193,4 +193,23 @@ mod tests {
 
         assert_eq!(seen, [Some(0o644), Some(0o640), Some(0o604), None, None]);
     }
+
+    #[test]
+    fn a_seed_is_sixty_four_hex_digits_with_whitespace_around() {
+        assert_eq!(
+            parse_seed(&format!("\n {}\t\n", "01".repeat(32))),
+            Ok([1; 32])
+        );
+        assert_eq!(parse_seed(&"Ff".repeat(32)), Ok([0xff; 32]));
+        for bad in [
+            "01".repeat(31),
+            "01".repeat(33),
+            format!("+1{}", "01".repeat(31)),
+            format!("0g{}", "01".repeat(31)),
+            format!("01 {}", "01".repeat(31)),
+            String::new(),
+        ] {
+            assert!(parse_seed(&bad).is_err(), "{bad:?}");
+        }
+    }
 }

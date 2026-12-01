@@ -87,6 +87,34 @@ impl Run {
     }
 }
 
+/// What a run logs, and who said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogFilter<'a> {
+    /// Where the directives come from, as a failure names it.
+    pub said_by: &'static str,
+    /// The directives, in `RUST_LOG`'s syntax.
+    pub directives: &'a str,
+}
+
+impl Run {
+    /// What to log: `--log-filter`, else `rust_log`, the value of `RUST_LOG`, unless
+    /// it is blank, else the configuration file's filter, else `info`
+    /// (docs/adr/0029, docs/adr/0045).
+    #[must_use]
+    pub fn log_filter<'a>(&'a self, rust_log: Option<&'a str>) -> LogFilter<'a> {
+        let from = |said_by, directives| LogFilter {
+            said_by,
+            directives,
+        };
+        match (&self.log_filter, rust_log, &self.file_log_filter) {
+            (Some(flag), _, _) => from("--log-filter", flag),
+            (None, Some(env), _) if !env.trim().is_empty() => from("RUST_LOG", env),
+            (None, _, Some(file)) => from("filter under [log] in the configuration file", file),
+            (None, _, None) => from("the default filter", "info"),
+        }
+    }
+}
+
 impl Loaded {
     /// The record of the highest revision that gives the seed's key a number in
     /// `run`'s mesh: the node `run` would start as.
@@ -161,6 +189,37 @@ mod tests {
 
         run.mesh = MeshId::from_bytes([0x4e; 16]);
         assert_eq!(loaded.own(&run), None);
+    }
+
+    #[test]
+    fn the_flag_says_what_to_log_then_rust_log_then_the_file_then_info() {
+        let issuer = Issuer::from_seed([0xee; 32]);
+        let mut run = run(
+            std::path::Path::new("/"),
+            MeshId::from_bytes([0x4d; 16]),
+            &issuer,
+        );
+        let said = |run: &Run, env| {
+            let filter = run.log_filter(env);
+            (filter.said_by, filter.directives.to_owned())
+        };
+        assert_eq!(said(&run, None).1, "info");
+        assert_eq!(said(&run, Some("  ")).1, "info");
+        run.file_log_filter = Some("warn".to_owned());
+        assert_eq!(
+            said(&run, None),
+            (
+                "filter under [log] in the configuration file",
+                "warn".to_owned()
+            )
+        );
+        assert_eq!(said(&run, Some(" ")).1, "warn");
+        assert_eq!(said(&run, Some("debug")), ("RUST_LOG", "debug".to_owned()));
+        run.log_filter = Some("error".to_owned());
+        assert_eq!(
+            said(&run, Some("debug")),
+            ("--log-filter", "error".to_owned())
+        );
     }
 
     #[test]

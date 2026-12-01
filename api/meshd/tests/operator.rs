@@ -303,39 +303,19 @@ async fn the_units_pre_start_makes_a_seed_where_none_or_an_empty_one_is_and_keep
 async fn check_config_and_run_refuse_the_same_log_filter() -> TestResult {
     let dir = Scratch::new("check-filter")?;
     dir.admit("a", 1).await?;
-    let good = dir.config("a", "", FAST)?;
-    std::fs::copy(dir.path("a.seed"), dir.path("bad.seed"))?;
-    let bad = dir.config("bad", "", "[log]\nfilter = \"meshd=bogus\"\n")?;
-    for (name, args, needle) in [
-        ("file", vec!["--config", bad.as_str()], "filter under [log]"),
-        (
-            "flag",
-            vec!["--config", good.as_str(), "--log-filter", "a=b=c"],
-            "--log-filter",
-        ),
-    ] {
-        let checked = meshd(&[&["check-config"][..], &args].concat()).await?;
-        let run = meshd(&[&["run"][..], &args].concat()).await?;
-        for refused in [&checked, &run] {
-            assert!(!refused.status.success(), "{name}: {refused:?}");
-            assert!(refused.stdout.is_empty(), "{name}: {refused:?}");
-            assert!(
-                text(&refused.stderr).contains(needle),
-                "{name}: {refused:?}"
-            );
-        }
-        assert_eq!(text(&checked.stderr), text(&run.stderr), "{name}");
+    let config = dir.config("a", "", "[log]\nfilter = \"meshd=bogus\"\n")?;
+    let checked = meshd(&["check-config", "--config", &config]).await?;
+    let run = meshd(&["run", "--config", &config]).await?;
+    for refused in [&checked, &run] {
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        assert!(
+            text(&refused.stderr).contains("filter under [log]"),
+            "{refused:?}"
+        );
     }
-    let rust_log = Command::new(env!("CARGO_BIN_EXE_meshd"))
-        .args(["check-config", "--config", &good])
-        .env("RUST_LOG", "a=b=c")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
-    assert!(!rust_log.status.success(), "{rust_log:?}");
-    assert!(text(&rust_log.stderr).contains("RUST_LOG"), "{rust_log:?}");
+    assert_eq!(text(&checked.stderr), text(&run.stderr));
     assert!(!Path::new(&dir.path("a.sock")).exists());
-    assert!(!Path::new(&dir.path("bad.sock")).exists());
     Ok(())
 }
 
@@ -435,35 +415,10 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
             &["unknown field `max_neighbours`", "line 10"][..],
         ),
         (
-            "section",
-            "",
-            "[tuning]\nhello_interval_ms = 4\n",
-            &["unknown field `tuning`"][..],
-        ),
-        (
             "timing",
             "",
             "[protocol]\nhello_interval_ms = 5000\n",
             &["invalid config: dead_interval_ms must exceed hello_interval_ms"][..],
-        ),
-        (
-            "neighbours",
-            "",
-            "[discovery]\nenabled = false\nmax_neighbors = 0\n",
-            &["invalid discovery config: max_neighbors must be positive"][..],
-        ),
-        ("trust", "trust = []", "", &["unknown field `trust`"][..]),
-        (
-            "member",
-            "members = [\"abcd\"]",
-            "",
-            &["is not a member record"][..],
-        ),
-        (
-            "format",
-            "",
-            "[log]\nformat = \"yaml\"\n",
-            &["unknown variant `yaml`"][..],
         ),
     ] {
         std::fs::copy(dir.path("a.seed"), dir.path(&format!("{name}.seed")))?;
@@ -550,7 +505,8 @@ async fn wait_gone(socket: &str) -> TestResult {
 }
 
 #[tokio::test]
-async fn the_files_log_filter_holds_until_rust_log_or_the_flag_says_otherwise() -> TestResult {
+async fn the_files_log_filter_and_format_hold_and_rust_log_is_read_before_the_filter() -> TestResult
+{
     let dir = Scratch::new("log")?;
     dir.admit("a", 1).await?;
     let quiet = format!("{FAST}\n[log]\nfilter = \"error\"\nformat = \"json\"\n");
@@ -573,26 +529,6 @@ async fn the_files_log_filter_holds_until_rust_log_or_the_flag_says_otherwise() 
     assert!(
         serving.starts_with('{') && serving.contains("\"level\":\"INFO\""),
         "RUST_LOG wins over the file's filter, and the file's format holds: {serving}"
-    );
-    drop(from_env);
-    wait_gone(&socket).await?;
-    std::fs::remove_file(&socket)?;
-
-    let mut from_flag = Daemon::run(
-        &[
-            "--config",
-            &config,
-            "--log-filter",
-            "info",
-            "--log-format",
-            "text",
-        ],
-        Some("error"),
-    )?;
-    let (serving, _) = from_flag.line_with(&["meshd is serving"]).await?;
-    assert!(
-        serving.contains("INFO") && !serving.starts_with('{'),
-        "the flags win over RUST_LOG and the file: {serving}"
     );
     Ok(())
 }

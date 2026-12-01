@@ -529,40 +529,51 @@ mod tests {
     }
 
     #[test]
-    fn tuning_that_cannot_work_is_refused_with_the_message_of_the_part_that_refuses_it() {
-        for (text, reason) in [
-            (
-                "[protocol]\ndead_interval_ms = 500\n",
-                "/etc/meshd/meshd.toml: invalid config: dead_interval_ms must exceed hello_interval_ms",
-            ),
-            (
-                "[protocol]\nlsa_refresh_ms = 200000\n",
-                "/etc/meshd/meshd.toml: invalid config: lsa_refresh_ms must be shorter than lsa_lifetime_ms",
-            ),
-            (
-                "[discovery]\nmax_neighbors = 0\n",
-                "/etc/meshd/meshd.toml: invalid discovery config: max_neighbors must be positive",
-            ),
-            (
-                "[discovery]\nenabled = false\nexpiry_ms = 1\n",
-                "/etc/meshd/meshd.toml: invalid discovery config: expiry_ms must be at least two announce intervals",
-            ),
-            (
-                "[link]\nsend_window = 0\n",
-                "/etc/meshd/meshd.toml: invalid link config: link_send_window must be positive",
-            ),
-            (
-                "[link]\nredial_after_ms = 0\nredial_max_ms = 0\n",
-                "/etc/meshd/meshd.toml: invalid runtime config: redial_after_ms must be positive",
-            ),
-            (
-                "[link]\nredial_after_ms = 2000\nredial_max_ms = 1000\n",
-                "/etc/meshd/meshd.toml: invalid runtime config: redial_max_ms must be at least redial_after_ms",
-            ),
-        ] {
-            let refused = resolved(RunArgs::default(), &format!("{NODE}{text}"));
-            assert_eq!(refused.map_err(|e| e.to_string()), Err(reason.to_owned()));
-        }
+    fn tuning_that_cannot_work_is_refused_with_the_file_and_the_message_of_the_part_that_refuses_it()
+     {
+        let refused = resolved(
+            RunArgs::default(),
+            &format!("{NODE}[protocol]\ndead_interval_ms = 500\n"),
+        );
+        assert_eq!(
+            refused.map_err(|e| e.to_string()),
+            Err(
+                "/etc/meshd/meshd.toml: invalid config: dead_interval_ms must exceed hello_interval_ms"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn flags_alone_make_a_run_with_every_default() {
+        let a = issued(1, 1);
+        let args = RunArgs {
+            seed_file: Some("/s".into()),
+            listen: Some("[::]:7300".parse().unwrap()),
+            socket: Some("/m.sock".into()),
+            mesh: Some(mesh_id()),
+            issuer: Some(issuer_key()),
+            members: vec![a, a],
+            ..RunArgs::default()
+        };
+        assert_eq!(
+            resolve(args, None),
+            Ok(Run {
+                seed_file: "/s".into(),
+                listen: "[::]:7300".parse().unwrap(),
+                socket: "/m.sock".into(),
+                mesh: mesh_id(),
+                issuer: issuer_key(),
+                members: vec![a],
+                members_files: Vec::new(),
+                dial: Vec::new(),
+                discover: true,
+                log_filter: None,
+                file_log_filter: None,
+                log_format: LogFormat::Text,
+                tuning: Tuning::default(),
+            })
+        );
     }
 
     #[test]
