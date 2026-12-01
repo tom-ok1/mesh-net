@@ -216,6 +216,94 @@ fn two_records_of_one_node_and_revision_with_different_keys_are_refused() {
 }
 
 #[test]
+fn two_records_of_one_node_and_revision_with_different_keys_are_refused_in_every_order() {
+    let issuer = Issuer::from_seed(ISSUER_SEED);
+    let first = issuer.issue(MESH, id(1), public_key([1; 32]), 1).unwrap();
+    let second = issuer.issue(MESH, id(1), public_key([2; 32]), 1).unwrap();
+    let higher = issuer.issue(MESH, id(1), public_key([3; 32]), 2).unwrap();
+    for records in [
+        [first, second, higher],
+        [first, higher, second],
+        [second, first, higher],
+        [second, higher, first],
+        [higher, first, second],
+        [higher, second, first],
+    ] {
+        let revisions = records.map(|r| r.revision);
+        assert_eq!(
+            Membership::new(issuer.public_key(), MESH, records).unwrap_err(),
+            MembershipError::ConflictingRecords {
+                node: id(1),
+                revision: 1
+            },
+            "revisions in the order {revisions:?}"
+        );
+    }
+}
+
+/// What a membership holds, or the error that refused it.
+fn outcome(records: &[MemberRecord]) -> Result<Vec<MemberRecord>, MembershipError> {
+    let members = Membership::new(
+        Issuer::from_seed(ISSUER_SEED).public_key(),
+        MESH,
+        records.iter().copied(),
+    )?;
+    Ok(members
+        .ids()
+        .filter_map(|&node| members.record(node).copied())
+        .collect())
+}
+
+/// Records of nodes 1 to 6, at revisions 1 to 4, each (node, revision) with a key of
+/// its own, in some order, and the same records in another.
+fn a_valid_record_set_in_two_orders()
+-> impl Strategy<Value = (Vec<MemberRecord>, Vec<MemberRecord>)> {
+    prop::collection::vec((1u8..=6, 1u8..=4), 0..12).prop_flat_map(|picks| {
+        let records: Vec<MemberRecord> = picks
+            .into_iter()
+            .map(|(node, revision)| {
+                signed_record(
+                    id(node),
+                    public_key([node * 10 + revision; 32]),
+                    u64::from(revision),
+                )
+            })
+            .collect();
+        (Just(records.clone()), Just(records).prop_shuffle())
+    })
+}
+
+/// Records of nodes 1 to 4, at revisions 1 to 3, with keys from five seeds, so that
+/// some sets conflict or give one key to two nodes, in some order and in another.
+fn any_record_set_in_two_orders() -> impl Strategy<Value = (Vec<MemberRecord>, Vec<MemberRecord>)> {
+    prop::collection::vec((1u8..=4, 1u64..=3, 1u8..=5), 0..8).prop_flat_map(|picks| {
+        let records: Vec<MemberRecord> = picks
+            .into_iter()
+            .map(|(node, revision, seed)| signed_record(id(node), public_key([seed; 32]), revision))
+            .collect();
+        (Just(records.clone()), Just(records).prop_shuffle())
+    })
+}
+
+proptest! {
+    #[test]
+    fn a_valid_record_set_in_any_order_is_the_same_membership(
+        (records, shuffled) in a_valid_record_set_in_two_orders()
+    ) {
+        let held = outcome(&records);
+        prop_assert!(held.is_ok(), "{held:?}");
+        prop_assert_eq!(held, outcome(&shuffled));
+    }
+
+    #[test]
+    fn the_order_of_the_records_never_changes_the_membership_or_the_error(
+        (records, shuffled) in any_record_set_in_two_orders()
+    ) {
+        prop_assert_eq!(outcome(&records), outcome(&shuffled));
+    }
+}
+
+#[test]
 fn one_key_held_under_two_nodes_is_refused() {
     let issuer = Issuer::from_seed(ISSUER_SEED);
     let twice = issuer.issue(MESH, id(7), public_key([1; 32]), 1).unwrap();

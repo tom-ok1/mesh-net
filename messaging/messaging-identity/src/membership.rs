@@ -76,15 +76,15 @@ impl ValidSignatures {
 impl Membership {
     /// Holds the records of `mesh` that `issuer` signed. For one node, the record of
     /// the highest revision is held; a record a higher one replaces is checked all the
-    /// same.
+    /// same. The order of `records` changes neither what is held nor the error.
     ///
     /// # Errors
     ///
     /// Returns [`MembershipError`] for the issuer's key if it is not usable, and
-    /// otherwise for the first record that names another mesh, is not signed by the
-    /// issuer, holds a key that is not usable (docs/adr/0003), or gives its node
-    /// another key than a record of the same revision does; and if two held records
-    /// hold the same key.
+    /// otherwise for the first record, in the order of node, revision and key, that
+    /// names another mesh, is not signed by the issuer, holds a key that is not usable
+    /// (docs/adr/0003), or gives its node another key than a record of the same
+    /// revision does; and if two held records hold the same key.
     ///
     /// ```
     /// use messaging_identity::{Issuer, Membership, MembershipError, public_key};
@@ -104,6 +104,16 @@ impl Membership {
     ) -> Result<Self, MembershipError> {
         let issuer_key = usable_key(&issuer)
             .ok_or_else(|| MembershipError::InvalidIssuer(InvalidKeyError::new(issuer)))?;
+        let mut records: Vec<MemberRecord> = records.into_iter().collect();
+        records.sort_unstable_by_key(|r| {
+            (
+                r.node,
+                r.revision,
+                r.public_key,
+                r.mesh,
+                *r.signature.as_bytes(),
+            )
+        });
         let mut members: BTreeMap<NodeId, Member> = BTreeMap::new();
         for record in records {
             let (node, revision) = (record.node, record.revision);
@@ -122,19 +132,12 @@ impl Membership {
                 .map_err(|_| MembershipError::BadSignature { node, revision })?;
             let key = usable_key(&record.public_key)
                 .ok_or(MembershipError::InvalidKey { node, revision })?;
-            match members.get(&node) {
-                Some(held) if held.record.revision > revision => {}
-                Some(held)
-                    if held.record.revision == revision
-                        && held.record.public_key != record.public_key =>
-                {
-                    return Err(MembershipError::ConflictingRecords { node, revision });
-                }
-                Some(held) if held.record.revision == revision => {}
-                _ => {
-                    members.insert(node, Member { record, key });
-                }
+            if members.get(&node).is_some_and(|held| {
+                held.record.revision == revision && held.record.public_key != record.public_key
+            }) {
+                return Err(MembershipError::ConflictingRecords { node, revision });
             }
+            members.insert(node, Member { record, key });
         }
         let mut nodes = BTreeMap::new();
         for (node, member) in &members {
