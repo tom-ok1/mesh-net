@@ -222,6 +222,16 @@ only orders them. An item moves into an ADR when work on it starts.
 
 ## Next
 
+- ADR 0046 (proposed, a draft under review, nothing built): a node holds links of
+  several kinds at once (QUIC beside an embedder's radio) and routes by a declared
+  cost a link, carried in the LSA at a new frame version, instead of by hops; of the
+  links to one peer the cheapest carries. Its questions for the owner are in the
+  ADR. Choosing neighbours and a link chosen per class of traffic stay out.
+- **A measured link cost** (open work of ADR 0046, needs its own ADR). The cost of
+  ADR 0046 is declared by whoever configures a link, which the owner took on
+  2026-12-01 as a first step only: a link should learn its cost from the delay and
+  the rate it sees, without flapping (ADR 0046, Not decided here, says what it must
+  keep).
 - Left by ADR 0045 and ADR 0047: a first run of `release.yml`, which makes a draft
   release a person publishes, and of the unit under systemd; a container image,
   reload, status as JSON and per link.
