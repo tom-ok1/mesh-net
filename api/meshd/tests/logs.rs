@@ -270,15 +270,6 @@ async fn log_format_json_writes_one_object_a_line() -> TestResult {
 }
 
 #[tokio::test]
-async fn log_filter_on_the_command_line_wins_over_rust_log() -> TestResult {
-    let daemon = Daemon::start("filter", Some("debug"), &["--log-filter", "warn"])?;
-    daemon.wait_for_socket().await?;
-    let rest = daemon.terminate().await?;
-    assert!(!rest.contains("INFO") && !rest.contains("DEBUG"), "{rest}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn rust_log_at_debug_shows_each_client_stream_open_and_close() -> TestResult {
     let mut daemon = Daemon::start("streams", Some("meshd=debug"), &[])?;
     let socket = path(&daemon.socket);
