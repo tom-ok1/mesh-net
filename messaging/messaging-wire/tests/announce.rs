@@ -1,6 +1,6 @@
 use messaging_wire::{
     AddrList, Announce, AnnounceBody, DecodeErrorKind, Frame, MAX_ADDR_LEN, MAX_ANNOUNCE_ADDRS,
-    MAX_ANNOUNCE_LEN, NodeId, Signature,
+    MAX_ANNOUNCE_LEN, MeshId, NodeId, Signature,
 };
 use proptest::prelude::*;
 
@@ -12,7 +12,7 @@ const _: () = assert!(
 fn announce(addrs: Vec<Vec<u8>>) -> Result<Announce, messaging_wire::CapacityError> {
     Ok(Announce {
         body: AnnounceBody {
-            origin: NodeId::from_bytes([0xaa; 32]),
+            origin: NodeId::from_be_bytes([0xaa; 2]),
             seq: 0x0102_0304_0506_0708,
             addrs: AddrList::new(addrs)?,
         },
@@ -23,14 +23,14 @@ fn announce(addrs: Vec<Vec<u8>>) -> Result<Announce, messaging_wire::CapacityErr
 fn any_announce() -> impl Strategy<Value = Announce> {
     let addr = proptest::collection::vec(any::<u8>(), 0..=MAX_ADDR_LEN);
     (
-        any::<[u8; 32]>(),
+        any::<u16>(),
         any::<u64>(),
         proptest::collection::vec(addr, 0..=MAX_ANNOUNCE_ADDRS),
         any::<[u8; 32]>(),
     )
         .prop_map(|(origin, seq, addrs, sig_half)| Announce {
             body: AnnounceBody {
-                origin: NodeId::from_bytes(origin),
+                origin: NodeId::from_raw(origin),
                 seq,
                 addrs: AddrList::new(addrs).unwrap_or_default(),
             },
@@ -73,8 +73,8 @@ proptest! {
 fn announce_matches_the_adr_layout() {
     let a = announce(vec![vec![0x11, 0x22], vec![]]).unwrap();
     let golden = [
-        &[5u8, 4][..],
-        &[0xaa; 32],
+        &[6u8, 4][..],
+        &[0xaa; 2],
         &[1, 2, 3, 4, 5, 6, 7, 8],
         &[2],
         &[2, 0x11, 0x22],
@@ -84,6 +84,16 @@ fn announce_matches_the_adr_layout() {
     .concat();
     assert_eq!(a.encode(), golden);
     assert_eq!(Announce::decode(&golden).unwrap(), a);
+}
+
+#[test]
+fn a_version_5_announce_is_rejected() {
+    let mut bytes = announce(vec![vec![0x11]]).unwrap().encode();
+    bytes[0] = 5;
+    assert_eq!(
+        Announce::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::UnsupportedVersion(5)
+    );
 }
 
 #[test]
@@ -107,13 +117,18 @@ fn a_version_3_announce_is_rejected() {
 }
 
 #[test]
-fn signing_bytes_are_the_tagged_body() {
+fn signing_bytes_are_the_tag_the_mesh_and_the_body() {
     let a = announce(vec![vec![0x11]]).unwrap();
     let encoded = a.encode();
     let body = &encoded[2..encoded.len() - Signature::LEN];
+    let mesh = MeshId::from_bytes([0x4d; 16]);
     assert_eq!(
-        a.body.signing_bytes(),
-        [b"mesh-announce-v1".as_slice(), body].concat()
+        a.body.signing_bytes(&mesh),
+        [b"mesh-announce-v2".as_slice(), mesh.as_bytes(), body].concat()
+    );
+    assert_ne!(
+        a.body.signing_bytes(&mesh),
+        a.body.signing_bytes(&MeshId::from_bytes([0x4e; 16]))
     );
 }
 
@@ -124,10 +139,7 @@ fn an_announce_is_not_a_link_frame_and_a_frame_is_not_an_announce() {
         Frame::decode(&a.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(4)
     );
-    let hello = Frame::Hello(messaging_wire::Hello {
-        heard: false,
-        names: None,
-    });
+    let hello = Frame::Hello(messaging_wire::Hello { heard: false });
     assert_eq!(
         Announce::decode(&hello.encode()).unwrap_err().kind(),
         DecodeErrorKind::UnknownKind(1)
@@ -144,14 +156,14 @@ fn too_many_or_too_long_addresses_cannot_be_built() {
 #[test]
 fn too_many_or_too_long_addresses_are_rejected_on_decode() {
     let mut count = announce(vec![]).unwrap().encode();
-    count[2 + 32 + 8] = u8::try_from(MAX_ANNOUNCE_ADDRS + 1).unwrap();
+    count[2 + 2 + 8] = u8::try_from(MAX_ANNOUNCE_ADDRS + 1).unwrap();
     assert_eq!(
         Announce::decode(&count).unwrap_err().kind(),
         DecodeErrorKind::TooManyAddrs
     );
 
     let mut long = announce(vec![vec![]]).unwrap().encode();
-    long[2 + 32 + 8 + 1] = u8::try_from(MAX_ADDR_LEN + 1).unwrap();
+    long[2 + 2 + 8 + 1] = u8::try_from(MAX_ADDR_LEN + 1).unwrap();
     assert_eq!(
         Announce::decode(&long).unwrap_err().kind(),
         DecodeErrorKind::AddrTooLong

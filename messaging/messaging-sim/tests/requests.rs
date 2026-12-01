@@ -8,9 +8,9 @@ use std::rc::Rc;
 use messaging_proto::RETRY_BURST;
 use messaging_sim::{
     ChannelId, Config, Counters, DataClass, DataFault, Diagnostic, Event, LinkId, MessageClass,
-    MessageError, NodeKey, RequestId, ResponseToken, Sim, Time, Timeout, Unroutable,
+    MessageError, RequestId, ResponseToken, Sim, Time, Timeout, Unroutable,
 };
-use messaging_wire::{Class, Data, Frame, Payload};
+use messaging_wire::{Class, Data, Frame, NodeId, Payload};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -383,7 +383,7 @@ fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() ->
 
     let stray = Frame::Data(Data {
         src: zero,
-        dst: NodeKey::from_seed([77; 32]).node_id(),
+        dst: NodeId::from_raw(77),
         ttl: 4,
         class: Class::Notification,
         channel: None,
@@ -399,7 +399,7 @@ fn a_relay_names_what_it_relays_and_what_it_cannot_route_at_the_time_it_did() ->
                 injected,
                 Diagnostic::Unroutable {
                     src: zero,
-                    dst: NodeKey::from_seed([77; 32]).node_id(),
+                    dst: NodeId::from_raw(77),
                     class: MessageClass::Notification,
                     channel: None,
                     reason: Unroutable::NoRoute,
@@ -1001,7 +1001,7 @@ fn notifications_on_a_channel_never_go_back_under_a_delaying_fault() -> TestResu
 #[test]
 fn a_response_to_an_untrusted_node_fails_at_once() -> TestResult {
     let (mut sim, _) = line(61, 2)?;
-    let stranger = NodeKey::from_seed([0xab; 32]).node_id();
+    let stranger = NodeId::from_raw(0xab);
     let token = ResponseToken::new(stranger, RequestId::from_raw(1), None);
     let err = sim.respond(0, token, b"x").err().ok_or("accepted")?;
     assert_eq!(

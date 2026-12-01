@@ -14,12 +14,12 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{NodeId, NodeName, StartedOn};
+use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, StartedOn, public_key};
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
 use messaging_link_memory::{Air, Shape as RadioShape};
-use messaging_node::{LinkConfig, node_id, start_with_static};
+use messaging_node::{LinkConfig, start_with_static};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -101,6 +101,34 @@ impl Recorder for Recording {
     }
 }
 
+/// The mesh the nodes of every scenario are members of (docs/adr/0044).
+pub(crate) const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
+
+fn scenario_issuer() -> Issuer {
+    Issuer::from_seed([0x1d; 32])
+}
+
+/// The public key of the issuer of [`MESH`].
+pub(crate) fn issuer() -> [u8; 32] {
+    scenario_issuer().public_key()
+}
+
+/// The member records of a scenario's nodes: node `n` holds the key of `seeds[n]`
+/// and is numbered `n + 1`.
+pub(crate) fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
+    let issuer = scenario_issuer();
+    seeds
+        .iter()
+        .enumerate()
+        .map(|(n, seed)| {
+            let id = u16::try_from(n + 1).map_err(|_| format!("node {n} has no number"))?;
+            issuer
+                .issue(MESH, NodeId::from_raw(id), public_key(*seed), 1)
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
 /// The key seed of node `node` of a scenario of seed `seed`: the same in every run.
 pub(crate) fn key_seed(seed: u64, node: usize) -> [u8; 32] {
     let mut draw = Draw::new(
@@ -127,6 +155,7 @@ struct Stage<'a> {
     air: Air,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
+    members: Vec<MemberRecord>,
     recording: Recording,
     senders: Vec<Option<mpsc::UnboundedSender<Command>>>,
     runs: Vec<u32>,
@@ -186,15 +215,7 @@ impl Stage<'_> {
             .seeds
             .get(node)
             .ok_or_else(|| failed("no such node".into()))?;
-        let trust = self
-            .ids
-            .iter()
-            .enumerate()
-            .filter(|&(n, _)| n != node)
-            .map(|(_, &id)| id)
-            .collect();
-        let mut config = LinkConfig::new(seed, trust);
-        config.names = names(&self.ids);
+        let mut config = LinkConfig::new(seed, MESH, issuer(), self.members.clone());
         config.dial = self
             .scenario
             .links
@@ -214,7 +235,7 @@ impl Stage<'_> {
             node,
             Mark::Start {
                 run,
-                id: hex(handle.node_id().as_bytes()),
+                id: hex(&handle.node_id().to_be_bytes()),
             },
         );
         let (sender, commands) = mpsc::unbounded_channel();
@@ -266,10 +287,12 @@ impl Player for InProcess {
         let seeds: Vec<[u8; 32]> = (0..scenario.nodes)
             .map(|n| key_seed(scenario.seed, n))
             .collect();
+        let members = members(&seeds).map_err(|why| PlayError::Start { node: 0, why })?;
         let mut stage = Stage {
             scenario,
             air: Air::with_seed(scenario.seed),
-            ids: seeds.iter().map(|&s| node_id(s)).collect(),
+            ids: members.iter().map(|r| r.node).collect(),
+            members,
             seeds,
             recording: recording.clone(),
             senders: vec![None; scenario.nodes],
@@ -341,12 +364,4 @@ fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
         waiting_bytes: shape.queue_bytes,
         beacon_loss_per_mille: shape.beacon_loss_permille,
     })
-}
-
-/// A name for every node of a run, the same at each of them: its index and one.
-fn names(ids: &[NodeId]) -> Vec<(NodeName, NodeId)> {
-    (1..)
-        .map(NodeName::from_raw)
-        .zip(ids.iter().copied())
-        .collect()
 }

@@ -21,8 +21,8 @@ fn below(state: &mut u64, n: usize) -> Result<usize, Box<dyn std::error::Error>>
 #[test]
 fn random_and_mutated_frames_roundtrip_or_fail() -> TestResult {
     let base = Frame::Data(Data {
-        src: NodeId::from_bytes([1; 32]),
-        dst: NodeId::from_bytes([2; 32]),
+        src: NodeId::from_raw(1),
+        dst: NodeId::from_raw(2),
         ttl: 9,
         class: Class::Request {
             id: RequestId::from_raw(u64::MAX),

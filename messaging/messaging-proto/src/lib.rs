@@ -1,6 +1,6 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
 //!
-//! [`Discovery`] finds trusted nodes on this node's segments and decides whom to dial,
+//! [`Discovery`] finds members of its mesh on this node's segments and decides whom to dial,
 //! up to a neighbour limit (docs/adr/0004-predefined-node-autoconnect.md,
 //! docs/adr/0007-neighbour-mesh-on-every-interface.md).
 //!
@@ -11,7 +11,7 @@
 //! the node leaves as [`Output::Event`]. Over Data frames it sends requests, which it
 //! retries until they are answered or reach their deadline, notifications and
 //! responses, orders what arrives on the channels it opened, and reports which
-//! trusted nodes are reachable and which restarted (docs/adr/0021). It also
+//! members are reachable and which restarted (docs/adr/0021). It also
 //! sends signed publishes to the nodes that subscribe to their topic, along a
 //! [`DeliveryTree`] every node computes from its LSDB
 //! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
@@ -34,12 +34,16 @@
 //! frame when the link takes it (docs/adr/0026).
 //!
 //! ```
-//! use messaging_identity::{NodeKey, TrustedKeys};
+//! use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 //! use messaging_proto::{Config, LinkId, Node, Run, Time};
+//! use messaging_wire::{MeshId, NodeId};
 //!
-//! let key = NodeKey::from_seed([1; 32]);
-//! let peer = NodeKey::from_seed([2; 32]).node_id();
-//! let trusted = TrustedKeys::new([key.node_id(), peer])?;
+//! let issuer = Issuer::from_seed([9; 32]);
+//! let mesh = MeshId::from_bytes([1; 16]);
+//! let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
+//! let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
+//! let key = NodeKey::new([1; 32], &trusted)?;
+//! let peer = NodeId::from_raw(2);
 //! let started_ms = 1_795_000_000_000;
 //! let run = Run::from_raw(0x5eed);
 //! let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;

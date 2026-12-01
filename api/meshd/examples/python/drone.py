@@ -50,7 +50,7 @@ def connect(socket):
 
 def serve(socket, entity_id):
     mesh = connect(socket)
-    print(f"serve: node {mesh.GetNode(pb.GetNodeRequest()).id.hex()}", flush=True)
+    print(f"serve: node {mesh.GetNode(pb.GetNodeRequest()).id}", flush=True)
 
     # Serve is a two-way stream: what we put on this queue is sent, in order.
     requests = queue.Queue()
@@ -95,7 +95,7 @@ def serve(socket, entity_id):
 
 def run(socket, entity_id, x, y):
     mesh = connect(socket)
-    print(f"run: node {mesh.GetNode(pb.GetNodeRequest()).id.hex()}", flush=True)
+    print(f"run: node {mesh.GetNode(pb.GetNodeRequest()).id}", flush=True)
 
     # known_types: meshd fills type_name in each record whose kind is one of these.
     for event in mesh.Subscribe(pb.SubscribeRequest(pattern=entity_id, known_types=[DRONE, GOTO])):
@@ -105,7 +105,7 @@ def run(socket, entity_id, x, y):
     else:
         sys.exit("the subscription ended")
     accepts = [t.type_name for t in record.accepts]
-    print(f"run: {record.id} is {record.type_name} from {record.owner.hex()}, version {record.version}, "
+    print(f"run: {record.id} is {record.type_name} from {record.owner}, version {record.version}, "
           f"accepting {accepts}: {show(Drone.FromString(record.body))}", flush=True)
 
     steps = mesh.RunTask(pb.RunTaskRequest(

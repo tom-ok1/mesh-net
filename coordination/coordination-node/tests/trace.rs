@@ -9,6 +9,8 @@
 #[path = "../../../messaging/messaging-runtime/tests/capture/mod.rs"]
 mod capture;
 
+mod members;
+
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::future::Future;
@@ -20,8 +22,9 @@ use coordination_node::{
     Watch, encode_body,
 };
 use coordination_proto::wire::{Entity, Message, TaskStatus};
+use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
+use messaging_node::{Config, RuntimeConfig, start_with_static};
 use tokio::sync::mpsc;
 use tracing::Level;
 
@@ -73,7 +76,7 @@ fn mesh_node(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect());
+    let mut config = members::link_config(seed, trust);
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,

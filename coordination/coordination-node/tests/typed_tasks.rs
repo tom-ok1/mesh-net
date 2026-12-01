@@ -5,6 +5,8 @@
 //! T7); the others run one node. Every node runs over messaging-link-memory under
 //! paused tokio time (docs/adr/0015).
 
+mod members;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use coordination_node::{
     TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
-use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
+use messaging_node::{Config, LinkConfig, RuntimeConfig, start_with_static};
 use tokio::sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -96,7 +98,7 @@ fn filler(gate: Arc<Notify>, calls: Arc<AtomicUsize>) -> impl Handler<Fill> {
 }
 
 fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
-    LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect())
+    members::link_config(seed, trust)
 }
 
 /// Starts a node on the station of `air` named by the first byte of its seed, and

@@ -88,7 +88,7 @@ pub struct Counters {
     pub notifications_unopened: u64,
     /// Notifications and responses of an earlier run of their sender (M12).
     pub messages_old_run: u64,
-    /// Data frames for this node whose claimed sender is outside the trust list (M10).
+    /// Data frames for this node whose claimed sender has no member record (M10).
     pub messages_untrusted: u64,
     /// Data frames a relay dropped for lack of a route or of ttl (M17).
     pub frames_unroutable: u64,
@@ -135,8 +135,8 @@ pub struct Counters {
     /// Requests for an LSA this node held none newer of and sent on toward the node
     /// whose LSA was asked for (docs/adr/0030).
     pub lsa_requests_forwarded: u64,
-    /// Requests for an LSA this node neither answered nor sent on: for a node outside
-    /// the trust list, with no route or ttl left toward it, asked of that node with a
+    /// Requests for an LSA this node neither answered nor sent on: for a node that has
+    /// no member record, with no route or ttl left toward it, asked of that node with a
     /// seq it has not passed, or with one already on its way (docs/adr/0030).
     pub lsa_requests_dropped: u64,
 }
@@ -146,7 +146,7 @@ pub struct Counters {
 /// ```
 /// use model::{ChannelId, NodeId, RequestError};
 ///
-/// let peer = NodeId::from_bytes([3; 32]);
+/// let peer = NodeId::from_raw(3);
 /// let channel = ChannelId::from_bytes([1; 16]);
 /// assert!(RequestError::NotFound(peer).to_string().contains("not trusted"));
 /// assert!(RequestError::ChannelNotOpen { peer, channel }.to_string().contains("not open"));
@@ -157,7 +157,7 @@ pub enum RequestError {
     /// No route to the destination is known now. A request never fails with it: it
     /// waits for a route until its deadline (docs/adr/0021, M2).
     NoRoute(NodeId),
-    /// The node is outside the trust list (docs/adr/0021, M1).
+    /// The node has no member record (docs/adr/0021, M1).
     NotFound(NodeId),
     /// This node has not opened the channel toward the node (docs/adr/0021, M3).
     ChannelNotOpen {
@@ -251,7 +251,7 @@ pub trait Messaging: Send {
     ///
     /// # Errors
     ///
-    /// [`RequestError::NotFound`] if `dst` is outside the trust list,
+    /// [`RequestError::NotFound`] if `dst` has no member record,
     /// [`RequestError::ChannelNotOpen`] if `channel` is not open toward `dst`, or
     /// [`RequestError::PayloadTooLarge`]. Never [`RequestError::NoRoute`].
     fn request(

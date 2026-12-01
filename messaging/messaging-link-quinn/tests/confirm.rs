@@ -3,10 +3,12 @@
 //! holds its confirmation until told; the dialer has no link before it, and the
 //! link carries a message each way after it.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::Membership;
 use messaging_link::{LinkErrorKind, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::QuinnTransport;
 use messaging_link_tls::{TlsConfigs, tls_configs};
@@ -21,10 +23,8 @@ const CONFIRMATION: u8 = 0x6d;
 const STALL: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(3);
 
-fn trusted() -> TestResult<TrustedKeys> {
-    Ok(TrustedKeys::new(
-        [1u8, 2].map(|s| NodeKey::from_seed([s; 32]).node_id()),
-    )?)
+fn trusted() -> TestResult<Membership> {
+    Ok(common::members(&[1, 2])?)
 }
 
 fn raw_acceptor(seed: u8) -> TestResult<quinn::Endpoint> {

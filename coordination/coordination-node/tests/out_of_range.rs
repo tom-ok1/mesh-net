@@ -5,6 +5,8 @@
 //! timing, so a minute of grace costs no wall time. Taking two stations out of range
 //! silences their link for good; the static dial links them anew once in range.
 
+mod members;
+
 use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
@@ -14,10 +16,10 @@ use coordination_node::{
     Pattern, Seen, StartedOn, Subscription, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState,
     TaskType, TaskView, Watch, accepts, encode_body,
 };
+use members::id as node_id;
 use messaging_link_memory::Air;
 use messaging_node::{
-    Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, RuntimeConfig, node_id,
-    start_with_static,
+    Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, RuntimeConfig, start_with_static,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -81,7 +83,7 @@ fn messaging(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = LinkConfig::new(seed, trust.iter().map(|s| node_id(*s)).collect());
+    let mut config = members::link_config(seed, trust);
     fast(&mut config);
     config.dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));

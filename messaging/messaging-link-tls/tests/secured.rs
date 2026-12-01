@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Issuer, Membership, public_key};
 use messaging_link::{
     LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, RawTransport,
     Transport,
 };
 use messaging_link_tls::Secured;
+use messaging_wire::{MeshId, NodeId};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,17 +138,24 @@ impl RawTransport for Raw {
     }
 }
 
-fn key(n: u8) -> NodeKey {
-    NodeKey::from_seed([n; 32])
+/// The records of the nodes `[t; 32]` for each `t` of `holds`, node `t` each.
+fn members(holds: &[u8]) -> Option<Membership> {
+    let issuer = Issuer::from_seed([0xee; 32]);
+    let mesh = MeshId::from_bytes([0x4d; 16]);
+    let records = holds
+        .iter()
+        .map(|&t| issuer.issue(mesh, NodeId::from_raw(u16::from(t)), public_key([t; 32]), 1))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Membership::new(issuer.public_key(), mesh, records).ok()
 }
 
-fn node(net: &Arc<Net>, n: u8, trusts: &[u8]) -> Option<Secured<Raw>> {
-    let trusted = TrustedKeys::new(trusts.iter().map(|t| key(*t).node_id())).ok()?;
-    Secured::new(Raw::listen(net, u16::from(n))?, [n; 32], &trusted).ok()
+fn node(net: &Arc<Net>, n: u8, holds: &[u8]) -> Option<Secured<Raw>> {
+    Secured::new(Raw::listen(net, u16::from(n))?, [n; 32], &members(holds)?).ok()
 }
 
 fn peer(n: u8) -> PeerKey {
-    PeerKey::from_bytes(*key(n).node_id().as_bytes())
+    PeerKey::from_bytes(public_key([n; 32]))
 }
 
 type SecuredLink = messaging_link::Link<
@@ -178,7 +186,7 @@ async fn both_ends_authenticate_and_messages_of_every_size_cross() {
 }
 
 #[tokio::test]
-async fn a_dialer_outside_the_acceptors_trust_list_gets_no_link_on_either_side() {
+async fn a_dialer_whose_key_the_acceptor_holds_no_record_of_gets_no_link_on_either_side() {
     let net = Arc::new(Net::default());
     let a = node(&net, 1, &[1, 2]).unwrap();
     let c = node(&net, 3, &[1, 3]).unwrap();
@@ -191,7 +199,7 @@ async fn a_dialer_outside_the_acceptors_trust_list_gets_no_link_on_either_side()
 }
 
 #[tokio::test]
-async fn an_acceptor_outside_the_dialers_trust_list_is_untrusted() {
+async fn an_acceptor_whose_key_the_dialer_holds_no_record_of_is_untrusted() {
     let net = Arc::new(Net::default());
     let a = node(&net, 1, &[1, 2]).unwrap();
     let c = node(&net, 3, &[1, 3]).unwrap();

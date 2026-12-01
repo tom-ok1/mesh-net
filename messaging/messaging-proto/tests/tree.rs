@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use messaging_identity::{NodeKey, TrustedKeys};
+mod members;
+
+use messaging_identity::NodeKey;
 use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Run, Time};
 use messaging_wire::{
     Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
@@ -46,9 +48,14 @@ struct Net {
 }
 
 impl Net {
-    /// `keys` must be trusted by all; `edges` are pairs of indices into `keys`.
-    fn new(keys: Vec<NodeKey>, edges: &[(usize, usize)]) -> TestResult<Self> {
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+    /// Node `i` holds the key of `seeds[i]`, a member to all; `edges` are pairs of
+    /// indices into `seeds`.
+    fn new(seeds: &[u8], edges: &[(usize, usize)]) -> TestResult<Self> {
+        let trusted = members::members(seeds)?;
+        let keys = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<Vec<_>, _>>()?;
         let index = keys.iter().map(NodeKey::node_id).zip(0..).collect();
         let nodes = keys
             .into_iter()
@@ -202,8 +209,7 @@ impl Net {
 /// The ADR's example: S with neighbours A and B (A below B), C adjacent to both, D
 /// adjacent to B, E adjacent to C. Returns the network and the index of each role.
 fn example() -> TestResult<(Net, BTreeMap<char, usize>)> {
-    let mut keys: Vec<NodeKey> = (1..=6).map(|s| NodeKey::from_seed([s; 32])).collect();
-    keys.sort_by_key(NodeKey::node_id);
+    let seeds: Vec<u8> = (1..=6).collect();
     let roles: BTreeMap<char, usize> = ['A', 'B', 'S', 'C', 'D', 'E']
         .into_iter()
         .zip(0..)
@@ -217,7 +223,7 @@ fn example() -> TestResult<(Net, BTreeMap<char, usize>)> {
         (r('B')?, r('D')?),
         (r('C')?, r('E')?),
     ];
-    let mut net = Net::new(keys, &edges)?;
+    let mut net = Net::new(&seeds, &edges)?;
     net.run_for(2_000)?;
     Ok((net, roles))
 }
@@ -324,12 +330,7 @@ fn subscription(choice: u8) -> Result<Vec<Pattern>, messaging_wire::CapacityErro
 
 fn ids(n: usize) -> Vec<NodeId> {
     (0..n)
-        .map(|i| {
-            let mut bytes = [0u8; 32];
-            bytes[..8].copy_from_slice(&u64::try_from(i).unwrap_or(u64::MAX).to_be_bytes());
-            bytes[8] = u8::try_from((i * 37) % 251).unwrap_or(0);
-            NodeId::from_bytes(bytes)
-        })
+        .map(|i| NodeId::from_raw(u16::try_from(i).unwrap_or(u16::MAX)))
         .collect()
 }
 
@@ -435,10 +436,8 @@ proptest! {
         choices in proptest::collection::vec(any::<u8>(), 9),
         origin_choice in any::<usize>(),
     ) {
-        let keys: Vec<NodeKey> = (0..n)
-            .map(|i| NodeKey::from_seed([u8::try_from(i + 1).unwrap(); 32]))
-            .collect();
-        let mut net = Net::new(keys, &edges).unwrap();
+        let seeds: Vec<u8> = (0..n).map(|i| u8::try_from(i + 1).unwrap()).collect();
+        let mut net = Net::new(&seeds, &edges).unwrap();
         net.run_for(1_500).unwrap();
         let topic = topic().unwrap();
         let mut subscribers = BTreeSet::new();

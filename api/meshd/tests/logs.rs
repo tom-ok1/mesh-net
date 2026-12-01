@@ -27,6 +27,26 @@ const SEED: [u8; 32] = [
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
 ];
 
+/// The arguments that make the node of [`SEED`] node 7 of a mesh of its own.
+fn membership() -> TestResult<Vec<String>> {
+    let issuer = coordination_node::Issuer::from_seed([0xee; 32]);
+    let mesh = coordination_node::MeshId::from_bytes([0x4d; 16]);
+    let record = issuer.issue(
+        mesh,
+        coordination_node::NodeId::from_raw(7),
+        coordination_node::public_key(SEED),
+        1,
+    )?;
+    Ok(vec![
+        "--mesh".to_owned(),
+        mesh.to_string(),
+        "--issuer".to_owned(),
+        hex(&issuer.public_key()),
+        "--member".to_owned(),
+        record.to_string(),
+    ])
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, b| {
         let _ = write!(text, "{b:02x}");
@@ -77,6 +97,7 @@ impl Daemon {
             .args(["--listen", "127.0.0.1:0", "--socket"])
             .arg(&socket)
             .arg("--no-discover")
+            .args(membership()?)
             .args(extra)
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
@@ -181,7 +202,7 @@ impl Daemon {
 }
 
 fn node_id() -> String {
-    coordination_node::node_id(SEED).to_string()
+    7.to_string()
 }
 
 fn path(path: &Path) -> String {

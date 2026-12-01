@@ -4,6 +4,7 @@
 //! an in-memory transport with tokio's clock paused.
 
 mod capture;
+mod members;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
 };
@@ -211,7 +212,7 @@ struct Plan {
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     keys: Vec<PeerKey>,
-    trusted: TrustedKeys,
+    trusted: Membership,
     net: Arc<Mutex<Net>>,
     config: Config,
 }
@@ -221,15 +222,12 @@ impl Plan {
         let seeds: Vec<[u8; 32]> = (0..n)
             .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
             .collect();
-        let ids: Vec<NodeId> = seeds
+        let ids: Vec<NodeId> = (0..n).map(members::id).collect();
+        let keys = seeds
             .iter()
-            .map(|s| NodeKey::from_seed(*s).node_id())
+            .map(|s| PeerKey::from_bytes(public_key(*s)))
             .collect();
-        let keys = ids
-            .iter()
-            .map(|id| PeerKey::from_bytes(*id.as_bytes()))
-            .collect();
-        let trusted = TrustedKeys::new(ids.iter().copied())?;
+        let trusted = members::members(&seeds)?;
         Ok(Self {
             seeds,
             ids,
@@ -262,7 +260,7 @@ impl Plan {
     fn node_with(&self, i: usize, config: Config) -> TestResult<Node> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         Ok(Node::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             config,
             1,
@@ -305,7 +303,7 @@ impl Plan {
     ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let discovery = Discovery::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             DiscoveryConfig {
                 max_neighbors,
@@ -875,8 +873,8 @@ async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResu
 /// The length of a Data frame of `class` with `payload` bytes and no channel.
 fn data_len(class: Class, payload: usize) -> usize {
     Data {
-        src: NodeId::from_bytes([0; 32]),
-        dst: NodeId::from_bytes([0; 32]),
+        src: NodeId::from_raw(0),
+        dst: NodeId::from_raw(0),
         ttl: 0,
         class,
         channel: None,
@@ -890,7 +888,7 @@ fn publish_len(topic: &[u8]) -> TestResult<usize> {
     Ok(Publish {
         ttl: 0,
         body: PublishBody {
-            origin: NodeId::from_bytes([0; 32]),
+            origin: NodeId::from_raw(0),
             seq: 0,
             topic: Topic::new(topic.to_vec())?,
             payload: Payload::new(vec![0]).unwrap_or_default(),

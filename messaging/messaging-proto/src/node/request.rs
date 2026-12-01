@@ -98,7 +98,7 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// [`MessageError::NotFound`] if `dst` is outside the trust list,
+    /// [`MessageError::NotFound`] if `dst` has no member record,
     /// [`MessageError::ChannelNotOpen`] if `channel` is not open toward `dst`.
     pub fn request(
         &mut self,
@@ -149,7 +149,7 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// [`MessageError::NotFound`] if the sender is outside the trust list,
+    /// [`MessageError::NotFound`] if the sender has no member record,
     /// [`MessageError::NoRoute`] if no route to it is known now.
     pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
@@ -359,7 +359,7 @@ impl Node {
         }
     }
 
-    /// Reports the trusted nodes that became unreachable, then those that became
+    /// Reports the members that became unreachable, then those that became
     /// reachable, and sends again at once the requests to a node that became
     /// reachable, that wait for a route that now exists, or whose last copy left on
     /// a link that is gone (M19).
@@ -368,7 +368,7 @@ impl Node {
         let reachable: BTreeSet<NodeId> = self
             .routes
             .keys()
-            .filter(|n| **n != me && self.trusted.contains(n))
+            .filter(|n| **n != me && self.members.contains(n))
             .copied()
             .collect();
         let left: Vec<NodeId> = self.reported.difference(&reachable).copied().collect();

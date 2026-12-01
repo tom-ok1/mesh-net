@@ -5,10 +5,11 @@
 //! acknowledges nothing, and its connection stays open. The sending end runs on its
 //! own runtime throughout, since `send` returns once quinn has sent the message.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{LinkSender, Transport};
 use messaging_link_quinn::{
     DEFAULT_SEND_WINDOW, INITIAL_UNACKNOWLEDGED, QuinnConfig, QuinnTransport,
@@ -24,7 +25,7 @@ const CEILING: usize = 4 * 1024 * 1024;
 
 fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let trusted = TrustedKeys::new([1u8, 2].map(|s| NodeKey::from_seed([s; 32]).node_id()))?;
+    let trusted = common::members(&[1, 2])?;
     Ok(match send_window {
         None => QuinnTransport::bind(addr, [seed; 32], &trusted)?,
         Some(bytes) => {

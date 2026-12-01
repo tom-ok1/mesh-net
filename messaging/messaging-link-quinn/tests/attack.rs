@@ -1,10 +1,12 @@
 //! Hostile peers built from raw quinn/rustls, aimed at a real `QuinnTransport`.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::public_key;
 use messaging_link::{LinkErrorKind, LinkReceiver, Transport};
 use messaging_link_quinn::QuinnTransport;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -64,15 +66,11 @@ impl ServerCertVerifier for TrustAnyServer {
 }
 
 fn public(seed: u8) -> [u8; 32] {
-    *NodeKey::from_seed([seed; 32]).node_id().as_bytes()
+    public_key([seed; 32])
 }
 
 fn server(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
-    let trusted = TrustedKeys::new(
-        trusted
-            .iter()
-            .map(|s| NodeKey::from_seed([*s; 32]).node_id()),
-    )?;
+    let trusted = common::members(trusted)?;
     Ok(QuinnTransport::bind(
         "127.0.0.1:0".parse()?,
         [seed; 32],

@@ -19,7 +19,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{Config, NodeId, NodeName, Started};
+use coordination_node::{Config, NodeId, Started};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use super::Exit;
 use super::app::{App, Ended, Recorder};
 use super::args::{NodeArgs, Seed, bytes32};
+use super::player::{MESH, issuer};
 use super::trace::{self, TimeOfRun};
 use super::transcript::{Command, Millis, Record, What, hex};
 use super::{out, say};
@@ -38,7 +39,7 @@ pub(crate) const READY: &str = "ready";
 
 /// The `ready` line of a node.
 pub(crate) fn ready_line(id: NodeId, listen: std::net::SocketAddr) -> String {
-    format!("{READY} id={} listen={listen}", hex(id.as_bytes()))
+    format!("{READY} id={} listen={listen}", hex(&id.to_be_bytes()))
 }
 
 /// The node id of a `ready` line.
@@ -134,27 +135,18 @@ pub(crate) fn main(args: &NodeArgs) -> Exit {
     exit
 }
 
-/// Starts the node `args` describe, and checks that its seed gives its id.
+/// Starts the node `args` describe, and checks that its seed is the key of its
+/// record.
 fn start(args: &NodeArgs) -> Result<Started, String> {
     let seed = seed(&args.seed)?;
-    let me = args.nodes.get(args.index).copied();
-    let trust = args
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&id| Some(id) != me)
-        .collect();
-    let mut config = Config::new(seed, args.listen, trust);
-    config.names = (1..)
-        .map(NodeName::from_raw)
-        .zip(args.nodes.iter().copied())
-        .collect();
+    let me = args.members.get(args.index).map(|record| record.node);
+    let mut config = Config::new(seed, args.listen, MESH, issuer(), args.members.clone());
     config.dial.clone_from(&args.dial);
     config.discover = args.discover;
     let started = coordination_node::start(config).map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {
         return Err(format!(
-            "the seed gives {}, and `--nodes` says n{} is {me:?}",
+            "the seed is the key of {}, and `--members` says n{} is {me:?}",
             started.node_id, args.index
         ));
     }
@@ -199,7 +191,8 @@ async fn run(args: &NodeArgs, time: TimeOfRun) -> Exit {
         offset,
     }));
     let (commands, inbox) = mpsc::unbounded_channel();
-    let app = Box::pin(App::new(n, handle, args.nodes.clone(), clock.clone()).run(inbox));
+    let ids = args.members.iter().map(|record| record.node).collect();
+    let app = Box::pin(App::new(n, handle, ids, clock.clone()).run(inbox));
     let ticking = async {
         loop {
             let at = tick.tick().await;
@@ -254,13 +247,10 @@ mod tests {
 
     #[test]
     fn the_ready_and_clock_lines_read_back() {
-        let id = NodeId::from_bytes([0xa5; 32]);
+        let id = NodeId::from_raw(0xa5b6);
         let line = ready_line(id, "[::]:7300".parse().unwrap());
-        assert_eq!(
-            line,
-            format!("ready id={} listen=[::]:7300", "a5".repeat(32))
-        );
-        assert_eq!(parse_ready(&line), Some("a5".repeat(32)));
+        assert_eq!(line, "ready id=a5b6 listen=[::]:7300");
+        assert_eq!(parse_ready(&line), Some("a5b6".to_owned()));
         assert_eq!(parse_ready("12 n0 note ready"), None);
         assert_eq!(parse_clock("clock 1234"), Some(1234));
         assert_eq!(parse_clock(" clock  7 "), Some(7));

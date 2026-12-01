@@ -208,8 +208,8 @@ impl Schedule {
     }
 
     /// Whether a request for the LSA of `origin` waits.
-    pub(super) fn has_lsa_request(&self, origin: &NodeId) -> bool {
-        self.lsa_requests.index.contains_key(origin)
+    pub(super) fn has_lsa_request(&self, origin: NodeId) -> bool {
+        self.lsa_requests.index.contains_key(&origin)
     }
 
     /// Puts a request for the LSA of its origin in the control class, after the

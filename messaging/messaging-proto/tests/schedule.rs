@@ -2,7 +2,9 @@
 //! node hand-made frames and taking the frames of a link only when the test says the
 //! link can send.
 
-use messaging_identity::{NodeKey, TrustedKeys};
+mod members;
+
+use messaging_identity::NodeKey;
 use messaging_proto::{
     Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
 };
@@ -57,10 +59,14 @@ impl Harness {
     /// Node 0 linked two-way to every peer of `1..n`; each peer lists node 0 and
     /// subscribes to the patterns given for it. Everything those links owe is taken.
     fn star(n: u8, config: Config, patterns: &[(usize, &[&str])]) -> TestResult<Self> {
-        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let seeds: Vec<u8> = (1..=n).collect();
+        let trusted = members::members(&seeds)?;
+        let keys: Vec<NodeKey> = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<_, _>>()?;
         let node = Node::new(
-            NodeKey::from_seed([1; 32]),
+            NodeKey::new([1; 32], &trusted)?,
             trusted,
             config,
             1,
@@ -92,7 +98,7 @@ impl Harness {
     fn id(&self, i: usize) -> NodeId {
         self.keys
             .get(i)
-            .map_or_else(|| NodeKey::from_seed([0; 32]).node_id(), NodeKey::node_id)
+            .map_or_else(|| NodeId::from_raw(0), NodeKey::node_id)
     }
 
     fn me(&self) -> NodeId {
@@ -100,10 +106,7 @@ impl Harness {
     }
 
     fn hello(&mut self, raw: u64, heard_me: bool) {
-        let hello = Frame::Hello(Hello {
-            heard: heard_me,
-            names: None,
-        });
+        let hello = Frame::Hello(Hello { heard: heard_me });
         self.node.receive(self.now, link(raw), &hello.encode());
     }
 
@@ -242,13 +245,7 @@ fn a_hello_says_what_was_heard_when_it_was_taken() -> TestResult {
     h.node.link_up(h.now, link(5), h.id(1));
     h.hello(5, false);
     let frames = h.take_all(5)?;
-    assert_eq!(
-        frames,
-        [Frame::Hello(Hello {
-            heard: true,
-            names: None
-        })]
-    );
+    assert_eq!(frames, [Frame::Hello(Hello { heard: true })]);
     Ok(())
 }
 
@@ -303,7 +300,7 @@ fn three_topics_are_served_in_turn() -> TestResult {
 /// waited longest is dropped and counted, even when its place comes first.
 #[test]
 fn the_publish_that_waited_longest_is_dropped_at_the_limit() -> TestResult {
-    let len = NodeKey::from_seed([2; 32])
+    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();
@@ -751,7 +748,7 @@ fn a_replaced_or_older_publish_names_its_origin_its_seq_its_link_and_why() -> Te
 /// link is named, the one that waited longest.
 #[test]
 fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
-    let len = NodeKey::from_seed([2; 32])
+    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();

@@ -784,7 +784,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let now = self.clock.now();
         match event {
             Input::Up { link, source } => {
-                let peer = NodeId::from_bytes(*link.peer.as_bytes());
+                let Some(peer) = self.node.membership().node_of(link.peer.as_bytes()) else {
+                    drop(link);
+                    self.refused_without_record(source);
+                    return;
+                };
                 if self.admit(now, peer, source) {
                     let id = LinkId::from_raw(self.next_link);
                     self.next_link += 1;
@@ -867,6 +871,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Source::Discovered => LinkKind::Dialed,
         };
         d.discovery.link_up(now, peer, kind)
+    }
+
+    /// A link came up from a key no member record holds: the link layer of this
+    /// node let it through, so it is closed here, as the link layer would have
+    /// refused it (docs/adr/0044).
+    fn refused_without_record(&mut self, source: Source) {
+        warn!(
+            source = source.as_str(),
+            reason = Reason::Link(LinkErrorKind::Untrusted).as_str(),
+            "link refused"
+        );
+        if let Source::Static(index) = source {
+            let delay = self.static_redial_delay(index, Adjacency::Never);
+            self.spawn_dialer(index, delay);
+        }
     }
 
     fn refused(&mut self, peer: NodeId, source: Source) {
@@ -955,9 +974,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                                 .filter_map(move |bytes| beacon.decode_addr(interface, bytes))
                         })
                         .collect();
+                    let expected = self.node.membership().key_of(peer);
                     self.tasks.spawn(discovered_dial(
                         Arc::clone(&self.transport),
-                        peer,
+                        (peer, expected),
                         addrs,
                         self.events.clone(),
                     ));
@@ -1410,6 +1430,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let events = self.events.clone();
         let clock = self.clock;
         let retry_ms = self.config.redial_after_ms;
+        let members = self.node.membership().clone();
         self.tasks.spawn(async move {
             if delay_ms > 0 {
                 clock.sleep_for(delay_ms).await;
@@ -1418,7 +1439,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 let dial = info_span!("dial", peer = Empty, source = "static");
                 match transport.connect(&addr).instrument(dial.clone()).await {
                     Ok(link) => {
-                        dial.record("peer", display(NodeId::from_bytes(*link.peer.as_bytes())));
+                        if let Some(peer) = members.node_of(link.peer.as_bytes()) {
+                            dial.record("peer", display(peer));
+                        }
                         drop(dial);
                         drop(
                             events
@@ -1519,7 +1542,7 @@ async fn write_loop<S: LinkSender, R>(
 
 async fn discovered_dial<T: Transport>(
     transport: Arc<T>,
-    peer: NodeId,
+    (peer, expected): (NodeId, Option<[u8; 32]>),
     addrs: Vec<T::Addr>,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
@@ -1527,7 +1550,7 @@ async fn discovered_dial<T: Transport>(
     let mut failure = (Reason::NoAddress, None);
     for addr in &addrs {
         match transport.connect(addr).instrument(dial.clone()).await {
-            Ok(link) if link.peer.as_bytes() == peer.as_bytes() => {
+            Ok(link) if Some(*link.peer.as_bytes()) == expected => {
                 drop(dial);
                 let up = Input::Up {
                     link,
@@ -1599,10 +1622,10 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
 
 #[cfg(test)]
 mod tests {
-    use messaging_identity::{NodeKey, TrustedKeys};
+    use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     use messaging_link::{Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport};
     use messaging_proto::{Config, Node, Run, Time};
-    use messaging_wire::{Event, Pattern, Topic};
+    use messaging_wire::{Event, MeshId, NodeId, Pattern, Topic};
 
     use model::Messaging;
 
@@ -1640,10 +1663,16 @@ mod tests {
 
     #[test]
     fn a_publish_queued_behind_an_event_is_not_returned_after_unsubscribe() {
-        let key = NodeKey::from_seed([1; 32]);
-        let me = key.node_id();
-        let peer = NodeKey::from_seed([2; 32]).node_id();
-        let trusted = TrustedKeys::new([me, peer]).unwrap();
+        let issuer = Issuer::from_seed([9; 32]);
+        let mesh = MeshId::from_bytes([1; 16]);
+        let records = [1u8, 2].map(|s| {
+            issuer
+                .issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1)
+                .unwrap()
+        });
+        let trusted = Membership::new(issuer.public_key(), mesh, records).unwrap();
+        let key = NodeKey::new([1; 32], &trusted).unwrap();
+        let peer = NodeId::from_raw(2);
         let node = Node::new(
             key,
             trusted,

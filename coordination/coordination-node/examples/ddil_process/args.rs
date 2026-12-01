@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use coordination_node::NodeId;
+use coordination_node::MemberRecord;
 use tracing::level_filters::LevelFilter;
 
 use super::plan::Partition;
@@ -36,7 +36,7 @@ usage:
       --base-port --local only: node i listens on base+i (default 47300).
   ddil_netns --list       the scenarios and profiles of the run
   ddil_netns --cleanup    removes the namespaces and processes a crashed run left
-  ddil_netns node --index I --nodes ID,ID,... (--seed HEX | --seed-file PATH)
+  ddil_netns node --index I --members RECORD,RECORD,... (--seed HEX | --seed-file PATH)
              --listen ADDR [--dial ADDR,...] [--no-discover] [--log LEVEL]
       One node: prints `ready id=… listen=…`, then reads `clock MS` and one
       command a line on stdin, and writes one record a line on stdout. Its log
@@ -93,8 +93,8 @@ pub(crate) enum Seed {
 pub(crate) struct NodeArgs {
     /// The node's index in the scenario.
     pub(crate) index: usize,
-    /// Every node's id, by index: the trust list and the names of the records.
-    pub(crate) nodes: Vec<NodeId>,
+    /// Every node's member record, by index, in hex (docs/adr/0044).
+    pub(crate) members: Vec<MemberRecord>,
     pub(crate) seed: Seed,
     pub(crate) listen: SocketAddr,
     pub(crate) dial: Vec<SocketAddr>,
@@ -149,17 +149,17 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Mode, Stri
 }
 
 fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
-    let (mut index, mut nodes, mut seed, mut listen) = (None, None, None, None);
+    let (mut index, mut members, mut seed, mut listen) = (None, None, None, None);
     let (mut dial, mut discover, mut log) = (Vec::new(), true, DEFAULT_LOG);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
         match arg.as_str() {
             "--index" => index = Some(number(&arg, &value()?)?),
-            "--nodes" => {
-                nodes = Some(
+            "--members" => {
+                members = Some(
                     value()?
                         .split(',')
-                        .map(node_id)
+                        .map(record)
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
@@ -179,16 +179,16 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
         }
     }
     let index: usize = index.ok_or("a node needs `--index`")?;
-    let nodes: Vec<NodeId> = nodes.ok_or("a node needs `--nodes`")?;
-    if index >= nodes.len() {
+    let members: Vec<MemberRecord> = members.ok_or("a node needs `--members`")?;
+    if index >= members.len() {
         return Err(format!(
             "`--index {index}` is not one of the {} nodes",
-            nodes.len()
+            members.len()
         ));
     }
     Ok(NodeArgs {
         index,
-        nodes,
+        members,
         seed: seed.ok_or("a node needs `--seed` or `--seed-file`")?,
         listen: listen.ok_or("a node needs `--listen`")?,
         dial,
@@ -233,8 +233,9 @@ pub(crate) fn bytes32(text: &str) -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
-fn node_id(text: &str) -> Result<NodeId, String> {
-    bytes32(text).map(NodeId::from_bytes)
+fn record(text: &str) -> Result<MemberRecord, String> {
+    text.parse()
+        .map_err(|e| format!("`{text}` is not a member record: {e}"))
 }
 
 #[cfg(test)]
@@ -295,30 +296,24 @@ mod tests {
     }
 
     #[test]
-    fn a_node_needs_its_index_among_the_nodes_a_seed_and_an_address() {
-        let a = "ab".repeat(32);
-        let b = "0c".repeat(32);
+    fn a_node_needs_its_index_among_the_members_a_seed_and_an_address() {
+        let records = super::super::player::members(&[[0xab; 32], [0x0c; 32]]).unwrap();
+        let (a, b) = (records[0].to_string(), records[1].to_string());
         let line = format!(
-            "node --index 1 --nodes {a},{b} --seed {a} --listen [::]:7300 --dial 127.0.0.1:1,127.0.0.1:2 --no-discover --log debug"
+            "node --index 1 --members {a},{b} --seed {a} --listen [::]:7300 --dial 127.0.0.1:1,127.0.0.1:2 --no-discover --log debug"
         );
         let Ok(Mode::Node(node)) = parse(words(&line)) else {
             panic!("not a node");
         };
         assert_eq!(node.index, 1);
-        assert_eq!(
-            node.nodes,
-            [
-                NodeId::from_bytes([0xab; 32]),
-                NodeId::from_bytes([0x0c; 32])
-            ]
-        );
+        assert_eq!(node.members, records);
         assert_eq!(node.seed, Seed::Hex(a.clone()));
         assert_eq!(node.listen, "[::]:7300".parse().unwrap());
         assert_eq!(node.dial.len(), 2);
         assert!(!node.discover);
         assert_eq!(node.log, LevelFilter::DEBUG);
         let file = parse(words(&format!(
-            "node --index 0 --nodes {a} --seed-file k --listen 127.0.0.1:0"
+            "node --index 0 --members {a} --seed-file k --listen 127.0.0.1:0"
         )));
         assert!(matches!(
             file,
@@ -331,17 +326,28 @@ mod tests {
         ));
         assert!(
             parse(words(&format!(
-                "node --index 2 --nodes {a},{b} --seed {a} --listen [::]:1"
+                "node --index 2 --members {a},{b} --seed {a} --listen [::]:1"
             )))
             .is_err()
         );
         assert!(
             parse(words(&format!(
-                "node --index 0 --nodes {a} --listen [::]:1"
+                "node --index 0 --members {a} --listen [::]:1"
             )))
             .is_err()
         );
-        assert!(parse(words("node --index 0 --nodes abc --seed x --listen [::]:1")).is_err());
+        assert!(
+            parse(words(
+                "node --index 0 --members abc --seed x --listen [::]:1"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(words(&format!(
+                "node --index 0 --nodes {a} --seed {a} --listen [::]:1"
+            )))
+            .is_err()
+        );
     }
 
     #[test]

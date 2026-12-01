@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU64;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
@@ -87,10 +87,14 @@ impl Harness {
 
     /// Like [`Harness::new`], with the node under test started in `run`.
     pub(crate) fn with_run(n: u8, run: u64) -> TestResult<Self> {
-        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
+        let seeds: Vec<u8> = (1..=n).collect();
+        let trusted = crate::members::members(&seeds)?;
+        let keys: Vec<NodeKey> = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<_, _>>()?;
         let node = Node::new(
-            NodeKey::from_seed([1; 32]),
+            NodeKey::new([1; 32], &trusted)?,
             trusted,
             config(),
             1,
@@ -105,11 +109,11 @@ impl Harness {
         })
     }
 
-    /// The id of node `i`, or of a node outside the trust list if there is none.
+    /// The id of node `i`, or of a node without a member record if there is none.
     pub(crate) fn id(&self, i: usize) -> NodeId {
         self.keys
             .get(i)
-            .map_or_else(|| NodeKey::from_seed([0; 32]).node_id(), NodeKey::node_id)
+            .map_or_else(|| NodeId::from_raw(0), NodeKey::node_id)
     }
 
     pub(crate) fn me(&self) -> NodeId {
@@ -120,10 +124,7 @@ impl Harness {
     pub(crate) fn adjacent(&mut self, link: u64, peer: usize) -> Vec<Output> {
         let link = LinkId::from_raw(link);
         self.node.link_up(self.now, link, self.id(peer));
-        let hello = Frame::Hello(Hello {
-            heard: true,
-            names: None,
-        });
+        let hello = Frame::Hello(Hello { heard: true });
         self.node.receive(self.now, link, &hello.encode());
         self.drain()
     }

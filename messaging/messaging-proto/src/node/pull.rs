@@ -47,7 +47,7 @@ impl Node {
             reason,
         };
         let me = self.node_id();
-        if origin != me && !self.trusted.contains(&origin) {
+        if origin != me && !self.members.contains(&origin) {
             self.diagnose(dropped(LsaRequestDrop::Untrusted));
             return;
         }
@@ -119,7 +119,7 @@ impl Node {
             .asked
             .retain(|_, at| now.millis_since(*at) < interval_ms);
         if state.asked.contains_key(&request.origin)
-            || state.schedule.has_lsa_request(&request.origin)
+            || state.schedule.has_lsa_request(request.origin)
         {
             return false;
         }

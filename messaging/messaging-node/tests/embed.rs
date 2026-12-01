@@ -6,8 +6,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Delivery, Running, Source, TestResult};
-use messaging_node::{Discovery, NodeConfig, Pattern, Topic, node_id};
+use common::{Delivery, MESH, Running, Source, TestResult, issuer, records};
+use messaging_node::{Discovery, Issuer, NodeConfig, NodeId, Pattern, Topic};
 
 const PROBE: Duration = Duration::from_millis(200);
 const WAIT: Duration = Duration::from_secs(10);
@@ -33,13 +33,20 @@ async fn after_probes(running: &mut Running, i: usize, probe: &Topic) -> TestRes
 #[tokio::test(flavor = "current_thread")]
 async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     let (seed_a, seed_b) = ([11; 32], [12; 32]);
-    let (id_a, id_b) = (node_id(seed_a), node_id(seed_b));
+    let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
 
-    let mut config_b = NodeConfig::new(seed_b, "127.0.0.1:0".parse()?, vec![id_a]);
+    let mut config_b = NodeConfig::new(
+        seed_b,
+        "127.0.0.1:0".parse()?,
+        MESH,
+        issuer(),
+        members.clone(),
+    );
     config_b.discovery = Discovery::Off;
     let b = messaging_node::start(config_b)?;
 
-    let mut config_a = NodeConfig::new(seed_a, "127.0.0.1:0".parse()?, vec![id_b]);
+    let mut config_a = NodeConfig::new(seed_a, "127.0.0.1:0".parse()?, MESH, issuer(), members);
     config_a.discovery = Discovery::Off;
     config_a.dial = vec![b.local_addr];
     let a = messaging_node::start(config_a)?;
@@ -92,23 +99,52 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn bad_trust_list_is_refused_before_anything_is_bound() {
+async fn a_node_whose_key_no_record_holds_is_not_started() {
+    let others = records(&[(NodeId::from_raw(2), [2; 32])]);
     let config = NodeConfig::new(
         [1; 32],
         "127.0.0.1:0".parse().unwrap(),
-        vec![messaging_node::NodeId::from_bytes([0; 32])],
+        MESH,
+        issuer(),
+        others,
     );
     let err = messaging_node::start(config).unwrap_err();
     assert!(err.to_string().contains("could not start"), "{err}");
+    assert!(err.to_string().contains("no member record"), "{err}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_record_another_issuer_signed_is_refused_and_named() {
+    let mut members = records(&[(NodeId::from_raw(1), [1; 32])]);
+    let stranger = Issuer::from_seed([0xdd; 32]);
+    members.push(
+        stranger
+            .issue(
+                MESH,
+                NodeId::from_raw(2),
+                messaging_node::public_key([2; 32]),
+                1,
+            )
+            .unwrap(),
+    );
+    let config = NodeConfig::new(
+        [1; 32],
+        "127.0.0.1:0".parse().unwrap(),
+        MESH,
+        issuer(),
+        members,
+    );
+    let err = messaging_node::start(config).unwrap_err();
+    assert!(err.to_string().contains("node 2 revision 1"), "{err}");
 }
 
 #[cfg(target_os = "macos")]
 fn on_lo0(
     seed: [u8; 32],
-    trust: Vec<messaging_node::NodeId>,
+    members: Vec<messaging_node::MemberRecord>,
     beacon_port: u16,
 ) -> Result<NodeConfig, std::net::AddrParseError> {
-    let mut config = NodeConfig::new(seed, "[::]:0".parse()?, trust);
+    let mut config = NodeConfig::new(seed, "[::]:0".parse()?, MESH, issuer(), members);
     config.discovery = Discovery::LinkLocal {
         interfaces: messaging_node::InterfaceSelection::Named(vec!["lo0".to_owned()]),
         port: beacon_port,
@@ -122,18 +158,18 @@ async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and
 -> TestResult {
     let beacon_port = 7_731;
     let seeds = [[21; 32], [22; 32], [23; 32]];
-    let ids: Vec<_> = seeds.iter().map(|s| node_id(*s)).collect();
-    let others = |i: usize| {
-        ids.iter()
+    let ids: Vec<NodeId> = (1..=3).map(NodeId::from_raw).collect();
+    let members = records(
+        &ids.iter()
             .copied()
-            .filter(|id| *id != ids[i])
-            .collect::<Vec<_>>()
-    };
-    let mut full = on_lo0(seeds[0], others(0), beacon_port)?;
+            .zip(seeds)
+            .collect::<Vec<(NodeId, [u8; 32])>>(),
+    );
+    let mut full = on_lo0(seeds[0], members.clone(), beacon_port)?;
     full.neighbours.max_neighbors = 1;
     let full = messaging_node::start(full)?;
-    let first = messaging_node::start(on_lo0(seeds[1], others(1), beacon_port)?)?;
-    let mut late = on_lo0(seeds[2], others(2), beacon_port)?;
+    let first = messaging_node::start(on_lo0(seeds[1], members.clone(), beacon_port)?)?;
+    let mut late = on_lo0(seeds[2], members, beacon_port)?;
     late.dial = vec![std::net::SocketAddr::from((
         [127, 0, 0, 1],
         full.local_addr.port(),

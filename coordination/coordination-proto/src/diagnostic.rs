@@ -118,8 +118,8 @@ pub enum AnswerDrop {
 /// use model::{NodeId, Topic};
 /// use coordination_proto::{Delivery, Diagnostic, Engine, Output, Time};
 ///
-/// let mut engine = Engine::new(NodeId::from_bytes([1; 32]), 1_000, [7; 32]);
-/// let sender = NodeId::from_bytes([2; 32]);
+/// let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
+/// let sender = NodeId::from_raw(2);
 /// engine.handle_notification(Time::ZERO, sender, None, b"not a message");
 /// assert_eq!(
 ///     engine.poll_output(),

@@ -16,7 +16,9 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, LinkConfig, RuntimeConfig, node_id, start_with_static};
+use messaging_node::{
+    Config, Issuer, LinkConfig, MeshId, NodeId, RuntimeConfig, public_key, start_with_static,
+};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -135,9 +137,15 @@ where
 {
     let (sa, sb) = ([1; 32], [2; 32]);
     let air = Air::new();
-    let mut a_config = LinkConfig::new(sa, vec![node_id(sb)]);
+    let issuer = Issuer::from_seed([0xee; 32]);
+    let mesh = MeshId::from_bytes([0x4d; 16]);
+    let members = vec![
+        issuer.issue(mesh, NodeId::from_raw(1), public_key(sa), 1)?,
+        issuer.issue(mesh, NodeId::from_raw(2), public_key(sb), 1)?,
+    ];
+    let mut a_config = LinkConfig::new(sa, mesh, issuer.public_key(), members.clone());
     fast(&mut a_config);
-    let mut b_config = LinkConfig::new(sb, vec![node_id(sa)]);
+    let mut b_config = LinkConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     b_config.dial = vec![1];
     let a = coordination_node::start_on(start_with_static(a_config, air.radio(1).0)?.node)?;
@@ -398,7 +406,7 @@ async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_
         assert_eq!(drone_seen.type_name, DRONE);
         assert_eq!(drone_seen.kind, EntityKind::named(DRONE).as_raw());
         assert_eq!(Drone::decode(drone_seen.body.as_slice())?, drone());
-        assert_eq!(drone_seen.owner.len(), 32);
+        assert_eq!(drone_seen.owner, 1);
         assert!(drone_seen.live);
         let accepts: Vec<(&str, u64)> = drone_seen
             .accepts
@@ -433,7 +441,7 @@ async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_
             .collect();
         assert_eq!(ids, [("drone/a", DRONE)]);
         let node = b.get_node(pb::GetNodeRequest {}).await?.into_inner();
-        assert_eq!(node.id, node_id([2; 32]).as_bytes());
+        assert_eq!(node.id, 2);
         assert!(node.reachable.contains(&drone_seen.owner), "{node:?}");
         Ok(())
     })

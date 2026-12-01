@@ -2,7 +2,7 @@
 //!
 //! Each link is one QUIC connection authenticated with TLS 1.3 raw public keys
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
-//! it is in the static trust list (docs/adr/0002-swappable-links.md). Messages travel
+//! a member record holds its key (docs/adr/0002-swappable-links.md, docs/adr/0044). Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
 //! The dialer opens the stream with a preamble byte. The acceptor, once it has read
 //! and checked it, answers with a confirmation byte and reports the link; the dialer
@@ -39,7 +39,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
-use messaging_identity::TrustedKeys;
+use messaging_identity::Membership;
 use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
@@ -154,7 +154,8 @@ impl fmt::Debug for QuinnTransport {
 
 impl QuinnTransport {
     /// Binds a UDP socket at `addr` and prepares TLS with the node key derived from
-    /// `seed`, accepting only peers in `trusted`. Must be called inside a tokio runtime.
+    /// `seed`, accepting only peers whose keys `members` holds. Must be called inside a
+    /// tokio runtime.
     ///
     /// An IPv6 `addr` is dual-stack: bound to `[::]`, the transport accepts and dials
     /// IPv4 as well as IPv6, including link-local addresses with a scope.
@@ -165,9 +166,9 @@ impl QuinnTransport {
     pub fn bind(
         addr: SocketAddr,
         seed: [u8; 32],
-        trusted: &TrustedKeys,
+        members: &Membership,
     ) -> Result<Self, SetupError> {
-        Self::bind_with(addr, seed, trusted, QuinnConfig::default())
+        Self::bind_with(addr, seed, members, QuinnConfig::default())
     }
 
     /// Binds as [`QuinnTransport::bind`] does, with the links set up by `config`.
@@ -178,11 +179,11 @@ impl QuinnTransport {
     pub fn bind_with(
         addr: SocketAddr,
         seed: [u8; 32],
-        trusted: &TrustedKeys,
+        members: &Membership,
         config: QuinnConfig,
     ) -> Result<Self, SetupError> {
         let TlsConfigs { client, server, .. } =
-            tls_configs(seed, trusted, ALPN).map_err(SetupError::new)?;
+            tls_configs(seed, members, ALPN).map_err(SetupError::new)?;
         let idle_timeout = IDLE_TIMEOUT.try_into().map_err(SetupError::new)?;
         let server_crypto = Arc::new(QuicServerConfig::try_from(server).map_err(SetupError::new)?);
         let client_crypto = Arc::new(QuicClientConfig::try_from(client).map_err(SetupError::new)?);

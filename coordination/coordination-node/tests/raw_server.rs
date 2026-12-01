@@ -4,6 +4,8 @@
 //! test runs one node over messaging-link-memory under paused tokio time
 //! (docs/adr/0015).
 
+mod members;
+
 use std::future::Future;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ use coordination_node::{
     ServerEvent, TaskKind, TaskState, TaskView, UpdateError,
 };
 use messaging_link_memory::Air;
-use messaging_node::{LinkConfig, start_with_static};
+use messaging_node::start_with_static;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -30,8 +32,9 @@ where
 {
     let air = Air::new();
     let (transport, _) = air.radio(usize::from(seed));
-    let config = LinkConfig::new([seed; 32], Vec::new());
+    let config = members::link_config([seed; 32], &[]);
     let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
+    assert_eq!(node.node_id, members::id([seed; 32]));
     let handle = node.handle.clone();
     let runner = node.runner.run();
     let outcome = tokio::time::timeout(DEADLINE, async {

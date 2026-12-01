@@ -1,13 +1,15 @@
 //! The command line of the binary `meshd` (docs/adr/0027): what a node must be told
-//! to join a mesh, and the socket it serves on.
+//! to join a mesh, the socket it serves on, and the two commands of whoever runs the
+//! mesh: the public key of a seed and the member record an issuer signs
+//! (docs/adr/0044).
 //!
 //! ```
 //! use meshd::cli::{Command, parse};
 //!
-//! let args = ["node-id", "--seed-file", "/etc/meshd/seed"].map(String::from);
+//! let args = ["public-key", "--seed-file", "/etc/meshd/seed"].map(String::from);
 //! assert_eq!(
 //!     parse(args),
-//!     Ok(Command::NodeId { seed_file: "/etc/meshd/seed".into() })
+//!     Ok(Command::PublicKey { seed_file: "/etc/meshd/seed".into() })
 //! );
 //! ```
 
@@ -15,42 +17,58 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use coordination_node::{NodeId, NodeName};
+use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
 
 /// How to call `meshd`.
 pub const USAGE: &str = "\
 usage:
   meshd run --seed-file <path> --listen <addr> --socket <path>
-            [--trust <node id>]... [--name <number>=<node id>]...
+            --mesh <mesh id> --issuer <public key>
+            [--member <record>]... [--members-file <path>]...
             [--dial <addr>]... [--no-discover]
             [--log-filter <directives>] [--log-format text|json]
-  meshd node-id --seed-file <path>
+  meshd public-key --seed-file <path>
+  meshd issue --issuer-seed-file <path> --mesh <mesh id> --node <number>
+              --key <public key> --ledger <path> [--revision <n>] [--rotate]
 
-  --seed-file    a file holding the node's 32-byte key seed as 64 hex digits
-  --listen       the QUIC listen address, such as [::]:7300
-  --socket       the Unix domain socket to serve gRPC on; it must not exist
-  --trust        the hex id of another node of the mesh (`meshd node-id`)
-  --name         a short name, 0 to 65535, for a node of the mesh, this one too;
-                 two nodes that were given the same names send two bytes for a
-                 node in place of its 32, so give every node the whole list
-  --dial         an address to keep a link to regardless of discovery
-  --no-discover  link only to --dial and to whoever dials this node
-  --log-filter   what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
-                 without it RUST_LOG, and without that info
-  --log-format   text (the default) or json, one object a line
+  --seed-file         a file holding a 32-byte key seed as 64 hex digits
+  --listen            the QUIC listen address, such as [::]:7300
+  --socket            the Unix domain socket to serve gRPC on; it must not exist
+  --mesh              the mesh's id, 32 hex digits
+  --issuer            the issuer's public key, 64 hex digits (`meshd public-key`)
+  --member           a member record in hex (`meshd issue`), this node's own or
+                      another's; the record of the highest revision of a node counts
+  --members-file      a file of member records, one a line
+  --dial              an address to keep a link to regardless of discovery
+  --no-discover       link only to --dial and to whoever dials this node
+  --log-filter        what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
+                      without it RUST_LOG, and without that info
+  --log-format        text (the default) or json, one object a line
+  --issuer-seed-file  a file holding the issuer's key seed as 64 hex digits
+  --node              the number the record gives the node, 0 to 65535
+  --key               the node's public key, 64 hex digits (`meshd public-key`)
+  --ledger            the file of every record issued, one a line; created if absent
+  --revision          the record's revision, 1 by default
+  --rotate            give the node a new key, at a revision above its last
 
-`meshd node-id` prints the hex id of the node whose key has the seed.";
+`meshd public-key` prints the hex public key of the seed in the file, a node's or
+an issuer's. `meshd issue` prints the record on stdout and appends it to the
+ledger. It refuses a node the ledger shows with another key unless --rotate is
+given, a --rotate whose revision is not above the ledger's for the node, and a key
+the ledger shows under another node.";
 
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Start a node and serve it on a socket.
     Run(Run),
-    /// Print the id of the node whose key has the seed in this file.
-    NodeId {
+    /// Print the public key of the seed in this file.
+    PublicKey {
         /// The seed file.
         seed_file: PathBuf,
     },
+    /// Sign a member record and add it to the ledger.
+    Issue(Issue),
     /// Print [`USAGE`].
     Help,
 }
@@ -64,10 +82,14 @@ pub struct Run {
     pub listen: SocketAddr,
     /// The Unix domain socket to serve on.
     pub socket: PathBuf,
-    /// The other trusted nodes.
-    pub trust: Vec<NodeId>,
-    /// The short names of nodes, this node's own among them (docs/adr/0043).
-    pub names: Vec<(NodeName, NodeId)>,
+    /// The mesh the node joins.
+    pub mesh: MeshId,
+    /// The public key of the mesh's issuer.
+    pub issuer: [u8; 32],
+    /// The member records given on the command line.
+    pub members: Vec<MemberRecord>,
+    /// The files of member records, one a line.
+    pub members_files: Vec<PathBuf>,
     /// Addresses to keep a link to.
     pub dial: Vec<SocketAddr>,
     /// Whether to find neighbours on every non-loopback interface.
@@ -76,6 +98,25 @@ pub struct Run {
     pub log_filter: Option<String>,
     /// How each line on stderr is written.
     pub log_format: LogFormat,
+}
+
+/// What `meshd issue` is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    /// The file holding the issuer's key seed.
+    pub issuer_seed_file: PathBuf,
+    /// The mesh the record admits the node to.
+    pub mesh: MeshId,
+    /// The number the record gives the node.
+    pub node: NodeId,
+    /// The node's public key.
+    pub key: [u8; 32],
+    /// The file of every record issued.
+    pub ledger: PathBuf,
+    /// The record's revision.
+    pub revision: u64,
+    /// Whether the record gives the node a new key.
+    pub rotate: bool,
 }
 
 /// How `meshd run` writes its log lines on stderr (docs/adr/0029).
@@ -88,8 +129,8 @@ pub enum LogFormat {
     Json,
 }
 
-/// A command line, seed or id `meshd` cannot use. Its `Debug` is its message, so
-/// `main` exits with a readable error.
+/// A command line, seed, record or ledger `meshd` cannot use. Its `Debug` is its
+/// message, so `main` exits with a readable error.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Failure(String);
 
@@ -115,17 +156,57 @@ impl fmt::Debug for Failure {
 
 impl std::error::Error for Failure {}
 
+/// The flags of a command line, before the command decides which it takes.
+#[derive(Default)]
+struct Flags {
+    seed_file: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    socket: Option<PathBuf>,
+    mesh: Option<MeshId>,
+    issuer: Option<[u8; 32]>,
+    members: Vec<MemberRecord>,
+    members_files: Vec<PathBuf>,
+    dial: Vec<SocketAddr>,
+    discover: bool,
+    log_filter: Option<String>,
+    log_format: Option<LogFormat>,
+    issuer_seed_file: Option<PathBuf>,
+    node: Option<NodeId>,
+    key: Option<[u8; 32]>,
+    ledger: Option<PathBuf>,
+    revision: Option<u64>,
+    rotate: bool,
+    given: Vec<String>,
+}
+
+impl Flags {
+    fn only(&self, command: &str, allowed: &[&str]) -> Result<(), Failure> {
+        match self
+            .given
+            .iter()
+            .find(|flag| !allowed.contains(&flag.as_str()))
+        {
+            Some(flag) => Err(usage(&format!("{command} does not take {flag}"))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Reads the command line, without the program's name.
 ///
 /// ```
 /// use meshd::cli::{Command, parse};
 ///
-/// let args = "run --seed-file s --listen 127.0.0.1:7300 --socket m.sock --no-discover";
+/// let mesh = "4d".repeat(16);
+/// let issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+/// let args = format!(
+///     "run --seed-file s --listen 127.0.0.1:7300 --socket m.sock --mesh {mesh} --issuer {issuer} --no-discover"
+/// );
 /// let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
 ///     panic!("not a run");
 /// };
 /// assert!(!run.discover);
-/// assert!(run.trust.is_empty());
+/// assert!(run.members.is_empty());
 /// ```
 ///
 /// # Errors
@@ -134,64 +215,113 @@ impl std::error::Error for Failure {}
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> {
     let mut args = args.into_iter();
     let command = args.next();
-    let mut seed_file = None;
-    let mut listen = None;
-    let mut socket = None;
-    let mut trust = Vec::new();
-    let mut names = Vec::new();
-    let mut dial = Vec::new();
-    let mut discover = true;
-    let mut log_filter = None;
-    let mut log_format = None;
+    let mut flags = Flags {
+        discover: true,
+        ..Flags::default()
+    };
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
                 .ok_or_else(|| usage(&format!("{flag} needs a value")))
         };
         match flag.as_str() {
-            "--seed-file" => seed_file = Some(PathBuf::from(value()?)),
-            "--listen" => listen = Some(address(&value()?)?),
-            "--socket" => socket = Some(PathBuf::from(value()?)),
-            "--trust" => trust.push(parse_node_id(&value()?)?),
-            "--name" => names.push(parse_name(&value()?)?),
-            "--dial" => dial.push(address(&value()?)?),
-            "--no-discover" => discover = false,
-            "--log-filter" => log_filter = Some(value()?),
-            "--log-format" => log_format = Some(format(&value()?)?),
+            "--seed-file" => flags.seed_file = Some(PathBuf::from(value()?)),
+            "--listen" => flags.listen = Some(address(&value()?)?),
+            "--socket" => flags.socket = Some(PathBuf::from(value()?)),
+            "--mesh" => flags.mesh = Some(mesh(&value()?)?),
+            "--issuer" => flags.issuer = Some(key(&flag, &value()?)?),
+            "--member" => flags
+                .members
+                .push(record(&value()?).map_err(|e| usage(&e.0))?),
+            "--members-file" => flags.members_files.push(PathBuf::from(value()?)),
+            "--dial" => flags.dial.push(address(&value()?)?),
+            "--no-discover" => flags.discover = false,
+            "--log-filter" => flags.log_filter = Some(value()?),
+            "--log-format" => flags.log_format = Some(format(&value()?)?),
+            "--issuer-seed-file" => flags.issuer_seed_file = Some(PathBuf::from(value()?)),
+            "--node" => flags.node = Some(node(&value()?)?),
+            "--key" => flags.key = Some(key(&flag, &value()?)?),
+            "--ledger" => flags.ledger = Some(PathBuf::from(value()?)),
+            "--revision" => flags.revision = Some(revision(&value()?)?),
+            "--rotate" => flags.rotate = true,
             "-h" | "--help" => return Ok(Command::Help),
             other => return Err(usage(&format!("unknown argument {other:?}"))),
         }
+        flags.given.push(flag);
     }
-    let seed_file = seed_file.ok_or_else(|| usage("--seed-file is required"));
     match command.as_deref() {
-        Some("run") => Ok(Command::Run(Run {
-            seed_file: seed_file?,
-            listen: listen.ok_or_else(|| usage("--listen is required"))?,
-            socket: socket.ok_or_else(|| usage("--socket is required"))?,
-            trust,
-            names,
-            dial,
-            discover,
-            log_filter,
-            log_format: log_format.unwrap_or_default(),
-        })),
-        Some("node-id")
-            if listen.is_none()
-                && socket.is_none()
-                && trust.is_empty()
-                && names.is_empty()
-                && log_filter.is_none()
-                && log_format.is_none() =>
-        {
-            Ok(Command::NodeId {
-                seed_file: seed_file?,
+        Some("run") => run(flags),
+        Some("public-key") => {
+            flags.only("public-key", &["--seed-file"])?;
+            Ok(Command::PublicKey {
+                seed_file: required(flags.seed_file, "--seed-file")?,
             })
         }
-        Some("node-id") => Err(usage("node-id takes --seed-file only")),
+        Some("issue") => issue(flags),
         Some("-h" | "--help" | "help") => Ok(Command::Help),
         Some(other) => Err(usage(&format!("unknown command {other:?}"))),
         None => Err(usage("no command")),
     }
+}
+
+fn run(flags: Flags) -> Result<Command, Failure> {
+    flags.only(
+        "run",
+        &[
+            "--seed-file",
+            "--listen",
+            "--socket",
+            "--mesh",
+            "--issuer",
+            "--member",
+            "--members-file",
+            "--dial",
+            "--no-discover",
+            "--log-filter",
+            "--log-format",
+        ],
+    )?;
+    Ok(Command::Run(Run {
+        seed_file: required(flags.seed_file, "--seed-file")?,
+        listen: required(flags.listen, "--listen")?,
+        socket: required(flags.socket, "--socket")?,
+        mesh: required(flags.mesh, "--mesh")?,
+        issuer: required(flags.issuer, "--issuer")?,
+        members: flags.members,
+        members_files: flags.members_files,
+        dial: flags.dial,
+        discover: flags.discover,
+        log_filter: flags.log_filter,
+        log_format: flags.log_format.unwrap_or_default(),
+    }))
+}
+
+fn issue(flags: Flags) -> Result<Command, Failure> {
+    flags.only(
+        "issue",
+        &[
+            "--issuer-seed-file",
+            "--mesh",
+            "--node",
+            "--key",
+            "--ledger",
+            "--revision",
+            "--rotate",
+        ],
+    )?;
+    Ok(Command::Issue(Issue {
+        issuer_seed_file: required(flags.issuer_seed_file, "--issuer-seed-file")?,
+        mesh: required(flags.mesh, "--mesh")?,
+        node: required(flags.node, "--node")?,
+        key: required(flags.key, "--key")?,
+        ledger: required(flags.ledger, "--ledger")?,
+        revision: flags.revision.unwrap_or(1),
+        rotate: flags.rotate,
+    }))
+}
+
+fn required<T>(value: Option<T>, flag: &str) -> Result<T, Failure> {
+    value.ok_or_else(|| usage(&format!("{flag} is required")))
 }
 
 fn usage(what: &str) -> Failure {
@@ -211,6 +341,68 @@ fn format(text: &str) -> Result<LogFormat, Failure> {
 fn address(text: &str) -> Result<SocketAddr, Failure> {
     text.parse()
         .map_err(|e| usage(&format!("{text:?} is not a socket address: {e}")))
+}
+
+fn mesh(text: &str) -> Result<MeshId, Failure> {
+    text.parse()
+        .map_err(|e| usage(&format!("{text:?} is not a mesh id: {e}")))
+}
+
+fn key(flag: &str, text: &str) -> Result<[u8; 32], Failure> {
+    bytes32(text).ok_or_else(|| usage(&format!("{flag} {text:?} is not 64 hex digits")))
+}
+
+fn node(text: &str) -> Result<NodeId, Failure> {
+    text.parse::<u16>()
+        .map(NodeId::from_raw)
+        .map_err(|_| usage(&format!("--node {text:?} is not a number from 0 to 65535")))
+}
+
+fn revision(text: &str) -> Result<u64, Failure> {
+    text.parse()
+        .map_err(|_| usage(&format!("--revision {text:?} is not a number")))
+}
+
+/// Reads a member record written in hex, as `meshd issue` prints it.
+///
+/// # Errors
+///
+/// A [`Failure`] if the text is not a record.
+pub fn record(text: &str) -> Result<MemberRecord, Failure> {
+    text.parse()
+        .map_err(|e| Failure::new(format!("{text:?}: {e}")))
+}
+
+/// Reads member records, one a line; blank lines are skipped.
+///
+/// ```
+/// let records = meshd::cli::parse_members("\n  \n")?;
+/// assert!(records.is_empty());
+/// # Ok::<(), meshd::cli::Failure>(())
+/// ```
+///
+/// # Errors
+///
+/// A [`Failure`] that names the first line that is not a record.
+pub fn parse_members(text: &str) -> Result<Vec<MemberRecord>, Failure> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(n, line)| {
+            record(line.trim()).map_err(|e| Failure::new(format!("line {}: {e}", n + 1)))
+        })
+        .collect()
+}
+
+/// Reads the member records in the file at `path`.
+///
+/// # Errors
+///
+/// A [`Failure`] if the file cannot be read or a line is not a record.
+pub fn read_members(path: &Path) -> Result<Vec<MemberRecord>, Failure> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;
+    parse_members(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
 }
 
 /// Reads 32 bytes written as 64 hex digits, with any whitespace around them.
@@ -240,27 +432,77 @@ pub fn read_seed(path: &Path) -> Result<[u8; 32], Failure> {
     parse_seed(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
 }
 
-/// Reads a node id written as 64 hex digits, as `meshd node-id` prints it.
+/// The public key of `seed` in hex, as `meshd public-key` prints it.
+///
+/// ```
+/// let key = meshd::cli::public_key_text([0; 32]);
+/// assert_eq!(key.len(), 64);
+/// ```
+#[must_use]
+pub fn public_key_text(seed: [u8; 32]) -> String {
+    hex(&public_key(seed))
+}
+
+/// The record `issue` asks for, signed by the issuer whose seed is `issuer_seed`,
+/// once the records already issued, `ledger` (one a line, as [`parse_members`]
+/// reads them), allow it: a node the ledger shows with another key needs
+/// `rotate`, a `rotate` needs a revision above the ledger's for the node, and a key
+/// the ledger shows under another node is refused. Only the ledger's records of
+/// `issue.mesh` count.
 ///
 /// # Errors
 ///
-/// A [`Failure`] if the text is not 64 hex digits.
-pub fn parse_node_id(text: &str) -> Result<NodeId, Failure> {
-    bytes32(text)
-        .map(NodeId::from_bytes)
-        .ok_or_else(|| usage(&format!("{text:?} is not a node id: 64 hex digits")))
+/// A [`Failure`] that says which rule refused the record, if the ledger holds a line
+/// that is not a record, or if the key is not usable.
+pub fn issue_record(
+    issue: &Issue,
+    issuer_seed: [u8; 32],
+    ledger: &str,
+) -> Result<MemberRecord, Failure> {
+    let issued: Vec<MemberRecord> = parse_members(ledger)
+        .map_err(|e| Failure::new(format!("the ledger: {e}")))?
+        .into_iter()
+        .filter(|r| r.mesh == issue.mesh)
+        .collect();
+    if let Some(other) = issued
+        .iter()
+        .find(|r| r.public_key == issue.key && r.node != issue.node)
+    {
+        return Err(Failure::new(format!(
+            "the ledger shows the key {} under node {}",
+            hex(&issue.key),
+            other.node
+        )));
+    }
+    if let Some(last) = issued
+        .iter()
+        .filter(|r| r.node == issue.node)
+        .max_by_key(|r| r.revision)
+    {
+        if !issue.rotate && last.public_key != issue.key {
+            return Err(Failure::new(format!(
+                "the ledger shows node {} with another key, at revision {}; give --rotate and a higher --revision to give it a new key",
+                issue.node, last.revision
+            )));
+        }
+        if issue.rotate && issue.revision <= last.revision {
+            return Err(Failure::new(format!(
+                "--rotate needs a revision above {}, node {}'s last in the ledger",
+                last.revision, issue.node
+            )));
+        }
+    }
+    Issuer::from_seed(issuer_seed)
+        .issue(issue.mesh, issue.node, issue.key, issue.revision)
+        .map_err(|e| Failure::new(format!("--key: {e}")))
 }
 
-/// Reads `<number>=<node id>`, a short name and the node it is for.
-fn parse_name(text: &str) -> Result<(NodeName, NodeId), Failure> {
-    let wrong = || {
-        usage(&format!(
-            "{text:?} is not a name: a number from 0 to 65535, =, and a node id"
-        ))
-    };
-    let (number, id) = text.split_once('=').ok_or_else(wrong)?;
-    let number = number.parse().map_err(|_| wrong())?;
-    Ok((NodeName::from_raw(number), parse_node_id(id)?))
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .filter_map(|digit| char::from_digit(u32::from(digit), 16))
+        .collect()
 }
 
 fn bytes32(text: &str) -> Option<[u8; 32]> {
@@ -283,12 +525,49 @@ mod tests {
         line.split_whitespace().map(String::from).collect()
     }
 
+    const ISSUER_SEED: [u8; 32] = [0xee; 32];
+
+    fn mesh_id() -> MeshId {
+        MeshId::from_bytes([0x4d; 16])
+    }
+
+    fn issued(node: u16, seed: u8, revision: u64) -> MemberRecord {
+        Issuer::from_seed(ISSUER_SEED)
+            .issue(
+                mesh_id(),
+                NodeId::from_raw(node),
+                public_key([seed; 32]),
+                revision,
+            )
+            .unwrap()
+    }
+
+    fn asking(node: u16, seed: u8, revision: u64, rotate: bool) -> Issue {
+        Issue {
+            issuer_seed_file: "/i".into(),
+            mesh: mesh_id(),
+            node: NodeId::from_raw(node),
+            key: public_key([seed; 32]),
+            ledger: "/l".into(),
+            revision,
+            rotate,
+        }
+    }
+
+    fn ledger(records: &[MemberRecord]) -> String {
+        records
+            .iter()
+            .flat_map(|r| [r.to_string(), "\n".to_owned()])
+            .collect()
+    }
+
     #[test]
-    fn run_takes_every_flag_and_repeats_trust_and_dial() {
-        let a = "ab".repeat(32);
-        let b = "CD".repeat(32);
+    fn run_takes_every_flag_and_repeats_members_and_dial() {
+        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
+        let issuer = hex(&Issuer::from_seed(ISSUER_SEED).public_key());
         let line = format!(
-            "run --seed-file /s --listen [::]:7300 --socket /m.sock --trust {a} --dial 10.0.0.1:7300 --trust {b} --dial [::1]:7301 --no-discover"
+            "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {issuer} --member {a} --dial 10.0.0.1:7300 --member {b} --members-file /members --dial [::1]:7301 --no-discover",
+            "4D".repeat(16)
         );
         assert_eq!(
             parse(args(&line)),
@@ -296,11 +575,10 @@ mod tests {
                 seed_file: "/s".into(),
                 listen: "[::]:7300".parse().unwrap(),
                 socket: "/m.sock".into(),
-                trust: vec![
-                    NodeId::from_bytes([0xab; 32]),
-                    NodeId::from_bytes([0xcd; 32])
-                ],
-                names: vec![],
+                mesh: mesh_id(),
+                issuer: Issuer::from_seed(ISSUER_SEED).public_key(),
+                members: vec![a, b],
+                members_files: vec!["/members".into()],
                 dial: vec![
                     "10.0.0.1:7300".parse().unwrap(),
                     "[::1]:7301".parse().unwrap()
@@ -313,39 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn run_takes_a_name_for_each_node_and_refuses_one_that_is_not_a_number_and_an_id() {
-        let a = "ab".repeat(32);
+    fn run_takes_a_log_filter_and_a_log_format() {
         let line = format!(
-            "run --seed-file /s --listen [::]:7300 --socket /m.sock --name 7={a} --name 65535={a}"
+            "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {} --log-filter meshd=debug,warn --log-format json",
+            "4d".repeat(16),
+            "ab".repeat(32)
         );
         let Ok(Command::Run(run)) = parse(args(&line)) else {
-            panic!("not a run");
-        };
-        let id = NodeId::from_bytes([0xab; 32]);
-        assert_eq!(
-            run.names,
-            vec![
-                (NodeName::from_raw(7), id),
-                (NodeName::from_raw(65_535), id)
-            ]
-        );
-        for wrong in [
-            format!("7:{a}"),
-            format!("65536={a}"),
-            format!("x={a}"),
-            "7=ab".into(),
-        ] {
-            let line = format!("run --seed-file /s --listen [::]:1 --socket m --name {wrong}");
-            assert!(parse(args(&line)).is_err(), "{wrong}");
-        }
-        let line = format!("node-id --seed-file /s --name 7={a}");
-        assert!(parse(args(&line)).is_err());
-    }
-
-    #[test]
-    fn run_takes_a_log_filter_and_a_log_format() {
-        let line = "run --seed-file /s --listen [::]:7300 --socket /m.sock --log-filter meshd=debug,warn --log-format json";
-        let Ok(Command::Run(run)) = parse(args(line)) else {
             panic!("not a run");
         };
         assert_eq!(run.log_filter.as_deref(), Some("meshd=debug,warn"));
@@ -354,28 +606,170 @@ mod tests {
 
     #[test]
     fn a_missing_or_malformed_argument_is_a_failure_that_shows_the_usage() {
+        let mesh = "4d".repeat(16);
+        let key = "ab".repeat(32);
+        let run =
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer {key}");
         let bad = [
-            "",
-            "start --seed-file s",
-            "run --listen [::]:1 --socket m",
-            "run --seed-file s --socket m",
-            "run --seed-file s --listen [::]:1",
-            "run --seed-file s --listen nowhere --socket m",
-            "run --seed-file s --listen [::]:1 --socket m --trust abcd",
-            "run --seed-file s --listen [::]:1 --socket m --colour",
-            "run --seed-file",
-            "node-id",
-            "node-id --seed-file s --listen [::]:1",
-            "node-id --seed-file s --log-format json",
-            "run --seed-file s --listen [::]:1 --socket m --log-format yaml",
-            "run --seed-file s --listen [::]:1 --socket m --log-filter",
+            String::new(),
+            "start --seed-file s".to_owned(),
+            "run --listen [::]:1 --socket m".to_owned(),
+            format!("run --seed-file s --socket m --mesh {mesh} --issuer {key}"),
+            format!("run --seed-file s --listen [::]:1 --mesh {mesh} --issuer {key}"),
+            format!("run --seed-file s --listen [::]:1 --socket m --issuer {key}"),
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh}"),
+            format!("run --seed-file s --listen nowhere --socket m --mesh {mesh} --issuer {key}"),
+            format!("{run} --member abcd"),
+            format!("{run} --trust {key}"),
+            format!("{run} --name 1={key}"),
+            format!("{run} --colour"),
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh 4d4d --issuer {key}"),
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer abcd"),
+            "run --seed-file".to_owned(),
+            "public-key".to_owned(),
+            "node-id --seed-file s".to_owned(),
+            "public-key --seed-file s --listen [::]:1".to_owned(),
+            "public-key --seed-file s --log-format json".to_owned(),
+            format!("{run} --log-format yaml"),
+            format!("{run} --log-filter"),
+            format!("{run} --rotate"),
         ];
         for line in bad {
-            let failure = parse(args(line)).expect_err(line);
+            let failure = parse(args(&line)).expect_err(&line);
             assert!(failure.to_string().ends_with(USAGE), "{line}: {failure}");
         }
         assert_eq!(parse(args("--help")), Ok(Command::Help));
         assert_eq!(parse(args("run -h")), Ok(Command::Help));
+    }
+
+    #[test]
+    fn public_key_takes_a_seed_file_and_prints_the_key_of_rfc_8032s_first_secret() {
+        assert_eq!(
+            parse(args("public-key --seed-file /k")),
+            Ok(Command::PublicKey {
+                seed_file: "/k".into()
+            })
+        );
+        let seed =
+            parse_seed("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+        assert_eq!(
+            public_key_text(seed),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+    }
+
+    #[test]
+    fn issue_takes_its_flags_with_revision_1_by_default() {
+        let key = hex(&public_key([1; 32]));
+        let line = format!(
+            "issue --issuer-seed-file /i --mesh {} --node 65535 --key {key} --ledger /l",
+            "4d".repeat(16)
+        );
+        assert_eq!(
+            parse(args(&line)),
+            Ok(Command::Issue(Issue {
+                issuer_seed_file: "/i".into(),
+                mesh: mesh_id(),
+                node: NodeId::from_raw(65_535),
+                key: public_key([1; 32]),
+                ledger: "/l".into(),
+                revision: 1,
+                rotate: false,
+            }))
+        );
+        let Ok(Command::Issue(rotated)) = parse(args(&format!("{line} --revision 7 --rotate")))
+        else {
+            panic!("not an issue");
+        };
+        assert_eq!((rotated.revision, rotated.rotate), (7, true));
+        for bad in [
+            format!("{line} --node 65536"),
+            format!("{line} --node -1"),
+            format!("{line} --revision x"),
+            format!("{line} --listen [::]:1"),
+            line.replace("--ledger /l", ""),
+            line.replace("--issuer-seed-file /i", ""),
+        ] {
+            let failure = parse(args(&bad)).expect_err(&bad);
+            assert!(failure.to_string().ends_with(USAGE), "{bad}: {failure}");
+        }
+    }
+
+    #[test]
+    fn issue_signs_the_record_of_a_node_the_ledger_does_not_show() {
+        let record = issue_record(&asking(3, 3, 1, false), ISSUER_SEED, "").unwrap();
+        assert_eq!(record, issued(3, 3, 1));
+        let with_others = ledger(&[issued(1, 1, 1), issued(2, 2, 1)]);
+        assert_eq!(
+            issue_record(&asking(3, 3, 1, false), ISSUER_SEED, &with_others),
+            Ok(record)
+        );
+    }
+
+    #[test]
+    fn issue_refuses_a_node_the_ledger_shows_with_another_key_unless_rotating() {
+        let shown = ledger(&[issued(1, 1, 1)]);
+        let refused = issue_record(&asking(1, 9, 2, false), ISSUER_SEED, &shown).unwrap_err();
+        assert!(refused.to_string().contains("--rotate"), "{refused}");
+        assert_eq!(
+            issue_record(&asking(1, 9, 2, true), ISSUER_SEED, &shown),
+            Ok(issued(1, 9, 2))
+        );
+        assert_eq!(
+            issue_record(&asking(1, 1, 1, false), ISSUER_SEED, &shown),
+            Ok(issued(1, 1, 1)),
+            "the same record issued again"
+        );
+    }
+
+    #[test]
+    fn a_rotation_needs_a_revision_above_the_ledgers_for_the_node() {
+        let shown = ledger(&[issued(1, 1, 1), issued(1, 2, 4)]);
+        for revision in [1, 4] {
+            let refused =
+                issue_record(&asking(1, 9, revision, true), ISSUER_SEED, &shown).unwrap_err();
+            assert!(refused.to_string().contains("above 4"), "{refused}");
+        }
+        assert_eq!(
+            issue_record(&asking(1, 9, 5, true), ISSUER_SEED, &shown),
+            Ok(issued(1, 9, 5))
+        );
+    }
+
+    #[test]
+    fn issue_refuses_a_key_the_ledger_shows_under_another_node_even_when_rotating() {
+        let shown = ledger(&[issued(1, 1, 1), issued(2, 2, 1)]);
+        for rotate in [false, true] {
+            let refused = issue_record(&asking(2, 1, 2, rotate), ISSUER_SEED, &shown).unwrap_err();
+            assert!(refused.to_string().contains("under node 1"), "{refused}");
+        }
+        let elsewhere = MemberRecord {
+            mesh: MeshId::from_bytes([0x4e; 16]),
+            ..issued(1, 1, 1)
+        };
+        assert_eq!(
+            issue_record(&asking(2, 1, 1, false), ISSUER_SEED, &ledger(&[elsewhere])),
+            Ok(issued(2, 1, 1)),
+            "a record of another mesh does not count"
+        );
+    }
+
+    #[test]
+    fn issue_refuses_a_ledger_with_a_line_that_is_not_a_record_and_a_key_that_is_not_usable() {
+        let broken = format!("{}\nnot a record\n", issued(1, 1, 1));
+        let refused = issue_record(&asking(2, 2, 1, false), ISSUER_SEED, &broken).unwrap_err();
+        assert!(refused.to_string().contains("line 2"), "{refused}");
+        let mut unusable = asking(2, 2, 1, false);
+        unusable.key = [0; 32];
+        assert!(issue_record(&unusable, ISSUER_SEED, "").is_err());
+    }
+
+    #[test]
+    fn members_are_read_one_a_line_and_a_bad_line_is_named() {
+        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
+        assert_eq!(parse_members(&format!("{a}\n\n  {b}  \n")), Ok(vec![a, b]));
+        let failure = parse_members(&format!("{a}\n{}\n", "00".repeat(5))).unwrap_err();
+        assert!(failure.to_string().starts_with("line 2"), "{failure}");
     }
 
     #[test]

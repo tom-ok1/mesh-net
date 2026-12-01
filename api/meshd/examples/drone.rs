@@ -100,7 +100,7 @@ fn request(request: ServeRequest) -> pb::ServeRequest {
 async fn serve(socket: &str, id: &str) -> Result {
     let mut mesh = connect(socket).await?;
     let node = mesh.get_node(pb::GetNodeRequest {}).await?.into_inner();
-    say(&format!("serve: node {}", hex(&node.id)))?;
+    say(&format!("serve: node {}", node.id))?;
     let (requests, outbound) = mpsc::channel(64);
     requests
         .send(request(ServeRequest::Open(pb::Open {
@@ -180,7 +180,7 @@ async fn serve(socket: &str, id: &str) -> Result {
 async fn run(socket: &str, id: &str, x: i32, y: i32) -> Result {
     let mut mesh = connect(socket).await?;
     let node = mesh.get_node(pb::GetNodeRequest {}).await?.into_inner();
-    say(&format!("run: node {}", hex(&node.id)))?;
+    say(&format!("run: node {}", node.id))?;
     let mut records = mesh
         .subscribe(pb::SubscribeRequest {
             pattern: id.to_owned(),
@@ -199,7 +199,7 @@ async fn run(socket: &str, id: &str, x: i32, y: i32) -> Result {
         "run: {} is {} from {}, version {}, accepting {:?}: {:?}",
         record.id,
         record.type_name,
-        hex(&record.owner),
+        record.owner,
         record.version,
         record
             .accepts

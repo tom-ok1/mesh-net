@@ -9,10 +9,14 @@
 //! binary `meshd` starts a node from its command line ([`cli`]) and serves it.
 //!
 //! ```no_run
-//! use coordination_node::Config;
+//! use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let node = coordination_node::start(Config::new([7; 32], "[::]:7300".parse()?, vec![]))?;
+//! let issuer = Issuer::from_seed([9; 32]);
+//! let mesh = MeshId::from_bytes([1; 16]);
+//! let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
+//! let config = Config::new([7; 32], "[::]:7300".parse()?, mesh, issuer.public_key(), vec![me]);
+//! let node = coordination_node::start(config)?;
 //! let socket = meshd::Socket::bind("/run/meshd.sock")?;
 //! tokio::select! {
 //!     ran = node.runner.run() => ran?,

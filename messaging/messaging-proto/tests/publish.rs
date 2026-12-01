@@ -2,9 +2,11 @@
 //! in docs/adr/0005), checked by feeding one Node signed and forged Publish frames and
 //! LSAs, and inspecting what it emits.
 
+mod members;
+
 use std::collections::BTreeSet;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::NodeKey;
 use messaging_proto::{
     Config, Diagnostic, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
@@ -74,9 +76,13 @@ struct Harness {
 impl Harness {
     /// Node 0 is under test; nodes 1..n are trusted peers.
     fn new(n: u8) -> TestResult<Self> {
-        let keys: Vec<NodeKey> = (1..=n).map(|s| NodeKey::from_seed([s; 32])).collect();
-        let trusted = TrustedKeys::new(keys.iter().map(NodeKey::node_id))?;
-        let me = NodeKey::from_seed([1; 32]);
+        let seeds: Vec<u8> = (1..=n).collect();
+        let trusted = members::members(&seeds)?;
+        let keys: Vec<NodeKey> = seeds
+            .iter()
+            .map(|s| NodeKey::new([*s; 32], &trusted))
+            .collect::<Result<_, _>>()?;
+        let me = NodeKey::new([1; 32], &trusted)?;
         let node = Node::new(
             me,
             trusted,
@@ -111,10 +117,7 @@ impl Harness {
     }
 
     fn hello(&mut self, link: u64) {
-        let hello = Frame::Hello(Hello {
-            heard: true,
-            names: None,
-        });
+        let hello = Frame::Hello(Hello { heard: true });
         self.node
             .receive(self.now, LinkId::from_raw(link), &hello.encode());
     }
@@ -476,13 +479,13 @@ fn forged_untrusted_and_echoed_publishes_are_neither_delivered_nor_forwarded() -
     moved.body.topic = Topic::new(b"elsewhere".to_vec())?;
     h.receive(2, moved);
 
-    let stranger = NodeKey::from_seed([99; 32]);
+    let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
     let untrusted = stranger
         .sign_publish(5, topic()?, Payload::default(), 10)
         .into_publish();
     h.receive(1, untrusted);
 
-    let me = NodeKey::from_seed([1; 32]);
+    let me = NodeKey::new([1; 32], &members::members(&[1])?)?;
     let echo = me
         .sign_publish(5, topic()?, Payload::default(), 10)
         .into_publish();

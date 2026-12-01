@@ -61,14 +61,14 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
-use messaging_identity::TrustedKeys;
+use messaging_identity::{Issuer, Membership, public_key};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, DiscoveryConfig, Event, LINK_MESSAGE_BYTES,
     LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PublishDrop, RequestId, ResponseToken,
     Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
-use messaging_wire::{AddrList, Class, Frame, NodeId, Pattern, Payload, Topic};
+use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 use crate::rng::SplitMix64;
 
@@ -79,6 +79,9 @@ const SEGMENT_LATENCY_MS: u64 = 2;
 const DIAL_MS: u64 = 5;
 const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
+const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
+const ISSUER_SEED: [u8; 32] = [0xee; 32];
+const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
 /// A check on the simulated mesh failed. The message says which and why.
 ///
@@ -243,9 +246,10 @@ struct InFlight {
 /// (docs/adr/0021).
 ///
 /// ```
-/// use messaging_sim::{Arrival, Event, NodeKey};
+/// use messaging_sim::{Arrival, Event};
+/// use messaging_wire::NodeId;
 ///
-/// let claimed = NodeKey::from_seed([1; 32]).node_id();
+/// let claimed = NodeId::from_raw(1);
 /// let event = Event::Notification { claimed, channel: None, payload: b"hi".to_vec() };
 /// let arrival = Arrival::new(1, event);
 /// assert_eq!(arrival.payload(), Some(&b"hi"[..]));
@@ -282,7 +286,7 @@ impl Arrival {
 pub struct Sim {
     now: Time,
     config: Config,
-    trusted: TrustedKeys,
+    trusted: Membership,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     index_of: BTreeMap<NodeId, usize>,
@@ -321,7 +325,9 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Creates `n` mutually trusting nodes with no links.
+    /// Creates `n` nodes with no links, members of one mesh. The numbers `1..=n` are
+    /// dealt to the nodes in an order drawn from the seed, so that the order of the
+    /// ids is not the order of the indices (docs/adr/0044).
     ///
     /// # Errors
     ///
@@ -329,28 +335,32 @@ impl Sim {
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let mut rng = SplitMix64::new(seed);
         let seeds: Vec<[u8; 32]> = (0..n).map(|_| rng.seed32()).collect();
-        let ids: Vec<NodeId> = seeds
+        let issuer = Issuer::from_seed(ISSUER_SEED);
+        let ids = numbers(seed, n)?;
+        let records = seeds
             .iter()
-            .map(|s| NodeKey::from_seed(*s).node_id())
-            .collect();
-        let trusted = TrustedKeys::new(ids.iter().copied())?.remembering_valid_signatures();
+            .zip(&ids)
+            .map(|(s, id)| issuer.issue(MESH, *id, public_key(*s), 1))
+            .collect::<Result<Vec<_>, _>>()?;
+        let trusted =
+            Membership::new(issuer.public_key(), MESH, records)?.remembering_valid_signatures();
         let mut run_rng = SplitMix64::new(seed ^ RUN_STREAM);
         let runs: Vec<Run> = (0..n).map(|_| Run::from_raw(run_rng.next_u64())).collect();
         let nodes = seeds
             .iter()
             .zip(&runs)
             .map(|(s, run)| {
-                let key = NodeKey::from_seed(*s);
-                Node::new(
+                let key = NodeKey::new(*s, &trusted)?;
+                Ok(Node::new(
                     key,
                     trusted.clone(),
                     config,
                     wall_clock_ms(Time::ZERO),
                     *run,
                     Time::ZERO,
-                )
+                )?)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
         let timers = timer_of.iter().copied().zip(0..).collect();
         let index_of = ids.iter().copied().zip(0..).collect();
@@ -396,7 +406,7 @@ impl Sim {
         })
     }
 
-    /// Creates `n` mutually trusting nodes, each running [`Discovery`], attached to no
+    /// Creates `n` nodes, members of one mesh,, each running [`Discovery`], attached to no
     /// medium yet. Add media with [`Sim::add_medium`] and attach nodes with
     /// [`Sim::attach`]; the links that exist are the ones discovery dials, plus any made
     /// with [`Sim::connect`] (docs/adr/0007).
@@ -419,7 +429,7 @@ impl Sim {
         Ok(sim)
     }
 
-    /// Creates `n` mutually trusting nodes running [`Discovery`], all attached to one
+    /// Creates `n` nodes, members of one mesh, running [`Discovery`], all attached to one
     /// switched medium (medium 0), with no links.
     ///
     /// # Errors
@@ -977,10 +987,18 @@ impl Sim {
         }
     }
 
-    /// The private key of node `i`, for crafting frames a trusted node could send.
+    /// The private key of node `i`, for crafting frames a member could send.
     #[must_use]
     pub fn node_key(&self, i: usize) -> Option<NodeKey> {
-        self.seeds.get(i).map(|s| NodeKey::from_seed(*s))
+        self.seeds
+            .get(i)
+            .and_then(|s| NodeKey::new(*s, &self.trusted).ok())
+    }
+
+    /// The members of the simulated mesh, as every node holds them.
+    #[must_use]
+    pub fn membership(&self) -> &Membership {
+        &self.trusted
     }
 
     /// Hands `bytes` to node `to` as if it arrived on `link` now.
@@ -1088,7 +1106,7 @@ impl Sim {
         };
         self.check_tally(i)?;
         let fresh = Node::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             self.config,
             started_ms,
@@ -2101,7 +2119,7 @@ impl Sim {
             return Ok(());
         };
         let mut discovery = Discovery::new(
-            NodeKey::from_seed(seed),
+            NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
             config,
             started_ms,
@@ -2206,6 +2224,19 @@ impl Sim {
 
 /// The wall clock a node started at `now` would read: simulated milliseconds plus one,
 /// so it is never zero and grows across restarts, as the real clock does.
+/// The numbers `1..=n` in an order drawn from `seed`: node `i` is the `i`-th.
+fn numbers(seed: u64, n: usize) -> Result<Vec<NodeId>, Box<dyn std::error::Error>> {
+    let mut ids = (1..=n)
+        .map(|i| u16::try_from(i).map(NodeId::from_raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut rng = SplitMix64::new(seed ^ NUMBER_STREAM);
+    for i in (1..ids.len()).rev() {
+        let j = usize::try_from(rng.below(u64::try_from(i + 1)?))?;
+        ids.swap(i, j);
+    }
+    Ok(ids)
+}
+
 fn wall_clock_ms(now: Time) -> u64 {
     now.as_millis().saturating_add(1)
 }

@@ -15,7 +15,7 @@ use messaging_wire::{LsaBody, NodeId, Topic};
 /// use messaging_proto::DeliveryTree;
 /// use messaging_wire::{LsaBody, NeighborList, NodeId, Pattern, Subscriptions, Topic};
 ///
-/// let [s, a, b] = [1, 2, 3].map(|n| NodeId::from_bytes([n; 32]));
+/// let [s, a, b] = [1, 2, 3].map(NodeId::from_raw);
 /// let lsa = |origin, neighbors: Vec<NodeId>, subscriptions: Vec<Pattern>| -> Result<LsaBody, messaging_wire::CapacityError> {
 ///     Ok(LsaBody {
 ///         origin,

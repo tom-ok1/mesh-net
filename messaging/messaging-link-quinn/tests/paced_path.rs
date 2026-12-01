@@ -9,6 +9,8 @@
 //! Every run is in real time; each test is as short as its warm-up and a few round
 //! trips allow.
 
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -17,7 +19,6 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use messaging_identity::{NodeKey, TrustedKeys};
 use messaging_link::{LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::QuinnTransport;
 use tokio::net::UdpSocket;
@@ -286,7 +287,7 @@ async fn relay(
 
 fn transport(seed: u8) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let trusted = TrustedKeys::new([1u8, 2].map(|s| NodeKey::from_seed([s; 32]).node_id()))?;
+    let trusted = common::members(&[1, 2])?;
     Ok(QuinnTransport::bind(addr, [seed; 32], &trusted)?)
 }
 

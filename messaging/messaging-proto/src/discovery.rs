@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use messaging_identity::{NodeKey, TrustedKeys};
+use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
 
 use crate::seq::{MAX_SEQ, OwnSeq};
@@ -206,7 +206,7 @@ struct Target {
 
 type PerSegment = (NodeId, SegmentId);
 
-/// Finds trusted nodes on this node's segments and decides whom to dial, up to the
+/// Finds members of its mesh on this node's segments and decides whom to dial, up to the
 /// neighbour limit (docs/adr/0004, docs/adr/0007).
 ///
 /// Sans-IO like [`crate::Node`]: announcements arrive as bytes with no source
@@ -215,7 +215,7 @@ type PerSegment = (NodeId, SegmentId);
 #[derive(Debug)]
 pub struct Discovery {
     key: NodeKey,
-    trusted: TrustedKeys,
+    members: Membership,
     config: DiscoveryConfig,
     segments: BTreeMap<SegmentId, AddrList>,
     seq: OwnSeq,
@@ -257,7 +257,7 @@ impl Discovery {
     /// or `start_seq` leaves too little room below the sequence ceiling.
     pub fn new(
         key: NodeKey,
-        trusted: TrustedKeys,
+        members: Membership,
         config: DiscoveryConfig,
         start_seq: u64,
         rng_seed: u64,
@@ -271,7 +271,7 @@ impl Discovery {
         }
         Ok(Self {
             key,
-            trusted,
+            members,
             config,
             segments: BTreeMap::new(),
             seq: OwnSeq::starting_at(start_seq),
@@ -361,7 +361,7 @@ impl Discovery {
             self.receive_own(now, segment, announce, bytes);
             return;
         }
-        if !self.trusted.contains(&origin) {
+        if !self.members.contains(&origin) {
             return;
         }
         if let Some(held) = self.held.get(&(origin, segment))
@@ -374,7 +374,7 @@ impl Discovery {
         if !self.may_check(now, (origin, segment)) {
             return;
         }
-        let Ok(verified) = self.trusted.verify_announce(announce) else {
+        let Ok(verified) = self.members.verify_announce(announce) else {
             return;
         };
         let addrs = verified.into_announce().body.addrs;
@@ -387,7 +387,7 @@ impl Discovery {
         );
         self.give_back_due.remove(&(origin, segment));
         let was_known = self.known.contains_key(&origin);
-        let addressed_before = self.has_addrs(&origin);
+        let addressed_before = self.has_addrs(origin);
         self.known.entry(origin).or_default().insert(
             segment,
             Heard {
@@ -395,7 +395,7 @@ impl Discovery {
                 last_heard: now,
             },
         );
-        let has_addrs = self.has_addrs(&origin);
+        let has_addrs = self.has_addrs(origin);
         if !was_known {
             self.reselect(now);
         }
@@ -573,7 +573,7 @@ impl Discovery {
         let redial = self
             .targets
             .iter()
-            .filter(|(peer, _)| room && self.may_dial(peer))
+            .filter(|(peer, _)| room && self.may_dial(**peer))
             .map(|(_, target)| target.next_attempt);
         expiry
             .chain(redial)
@@ -651,10 +651,7 @@ impl Discovery {
         {
             return;
         }
-        let Ok(own) = TrustedKeys::new([me]) else {
-            return;
-        };
-        if own.verify_announce(announce).is_err() || !self.seq.observe(seq, false) {
+        if self.members.verify_announce(announce).is_err() || !self.seq.observe(seq, false) {
             return;
         }
         self.sent.insert(segment, bytes.to_vec());
@@ -668,16 +665,16 @@ impl Discovery {
         }
     }
 
-    fn may_dial(&self, peer: &NodeId) -> bool {
-        !self.links.contains_key(peer)
-            && !self.in_flight.contains(peer)
-            && !self.static_peers.contains(peer)
+    fn may_dial(&self, peer: NodeId) -> bool {
+        !self.links.contains_key(&peer)
+            && !self.in_flight.contains(&peer)
+            && !self.static_peers.contains(&peer)
             && self.has_addrs(peer)
     }
 
-    fn has_addrs(&self, peer: &NodeId) -> bool {
+    fn has_addrs(&self, peer: NodeId) -> bool {
         self.known
-            .get(peer)
+            .get(&peer)
             .is_some_and(|heard| heard.values().any(|h| !h.addrs.as_slice().is_empty()))
     }
 
@@ -736,7 +733,7 @@ impl Discovery {
         let due: Vec<NodeId> = self
             .targets
             .iter()
-            .filter(|(peer, target)| target.next_attempt <= now && self.may_dial(peer))
+            .filter(|(peer, target)| target.next_attempt <= now && self.may_dial(**peer))
             .map(|(peer, _)| *peer)
             .collect();
         for peer in due {

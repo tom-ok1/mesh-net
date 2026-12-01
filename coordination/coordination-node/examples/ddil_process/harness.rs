@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::{LocalBoxStream, SelectAll};
-use messaging_node::node_id;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tracing::level_filters::LevelFilter;
@@ -29,7 +28,7 @@ use super::link_layer::{self, Files, Recording};
 use super::netns::{self, Names};
 use super::node::{CLOCK, parse_ready};
 use super::plan::{self, Act, Entry, Place, Timed};
-use super::player::{InProcess, PlayError, Player, key_seed};
+use super::player::{InProcess, PlayError, Player, key_seed, members};
 use super::profiles::{self, condition, named};
 use super::report::{Report, file_name};
 use super::scenario::{Profile, Scenario};
@@ -417,7 +416,7 @@ impl Player for Processes {
         let seeds: Vec<[u8; 32]> = (0..scenario.nodes)
             .map(|n| key_seed(scenario.seed, n))
             .collect();
-        let ids = seeds.iter().map(|&s| node_id(s)).collect();
+        let members = members(&seeds).map_err(|why| PlayError::Start { node: 0, why })?;
         let (places, testbed) = match self.backend {
             Backend::Local => {
                 let addresses = plan::local_addresses(scenario.nodes, self.base_port)
@@ -453,7 +452,7 @@ impl Player for Processes {
             recording,
             testbed,
             seeds,
-            ids,
+            members,
             places,
             logs,
             now: 0,
@@ -616,7 +615,7 @@ struct Stage<'a> {
     recording: Option<Recording>,
     testbed: Option<Testbed>,
     seeds: Vec<[u8; 32]>,
-    ids: Vec<coordination_node::NodeId>,
+    members: Vec<coordination_node::MemberRecord>,
     places: Vec<Place>,
     logs: PathBuf,
     now: Millis,
@@ -757,10 +756,10 @@ impl Stage<'_> {
 
     fn start(&mut self, node: usize) -> Result<(), PlayError> {
         let failed = |why: String| PlayError::Start { node, why };
-        let (Some(&seed), Some(place), Some(&id)) = (
+        let (Some(&seed), Some(place), Some(id)) = (
             self.seeds.get(node),
             self.places.get(node),
-            self.ids.get(node),
+            self.members.get(node).map(|record| record.node),
         ) else {
             return Err(failed("no such node".into()));
         };
@@ -772,7 +771,7 @@ impl Stage<'_> {
             &self.player.node_program,
             self.scenario,
             node,
-            &self.ids,
+            &self.members,
             seed,
             place,
             self.player.log,
@@ -796,7 +795,7 @@ impl Stage<'_> {
             node,
             What::Mark(Mark::Start {
                 run,
-                id: hex(id.as_bytes()),
+                id: hex(&id.to_be_bytes()),
             }),
         );
         if let Some(slot) = self.procs.get_mut(node) {
@@ -822,7 +821,10 @@ impl Stage<'_> {
         line: Option<String>,
     ) -> Result<(), PlayError> {
         let now = self.now;
-        let expected = self.ids.get(node).map(|id| hex(id.as_bytes()));
+        let expected = self
+            .members
+            .get(node)
+            .map(|record| hex(&record.node.to_be_bytes()));
         let Some(Some(proc)) = self.procs.get_mut(node) else {
             return Ok(());
         };
@@ -985,7 +987,8 @@ mod tests {
             .find(|r| r.node == 1 && matches!(r.what, What::Task(TaskEvent::Offered, _)))
             .unwrap();
         let log = std::fs::read_to_string(report.join("clear").join("trace-1.n1-r0.log")).unwrap();
-        let n1 = hex(node_id(key_seed(scenario.seed, 1)).as_bytes());
+        let n1 =
+            members(&[key_seed(scenario.seed, 0), key_seed(scenario.seed, 1)]).unwrap()[1].node;
         let line = |spans: &str, message: &str| {
             log.lines()
                 .find(|l| l.contains(spans) && l.contains(message))
