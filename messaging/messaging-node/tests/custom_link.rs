@@ -32,12 +32,12 @@ fn id(i: usize) -> NodeId {
 }
 
 /// Node `me`, a member with the nodes of `all`.
-fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+fn config(me: usize, all: &[usize]) -> LinkConfig {
     let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
     LinkConfig::new(seed(me), MESH, issuer(), records(&members))
 }
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut LinkConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -96,8 +96,8 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() -> TestResul
         let (transport, _) = air.radio(me);
         let mut config = config(me, &all);
         fast(&mut config);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        nodes.push(start_with_static(config, transport).unwrap());
+        let dial = me.checked_sub(1).into_iter().collect();
+        nodes.push(start_with_static(config, transport, dial).unwrap());
     }
     assert_eq!((nodes[0].node_id, nodes[2].node_id), (id(0), id(2)));
     let mut running = running(nodes);
@@ -127,8 +127,8 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
         let (transport, _) = air.radio(me);
         let mut config = config(me, &all);
         fast(&mut config);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        nodes.push(start_with_static(config, transport).unwrap());
+        let dial = me.checked_sub(1).into_iter().collect();
+        nodes.push(start_with_static(config, transport, dial).unwrap());
     }
     let mut running = running(nodes);
     air.set_range(0, 2, false);
@@ -210,9 +210,8 @@ async fn a_peer_whose_key_has_no_record_gets_no_link() -> TestResult {
     fast(&mut config_a);
     let mut config_b = config(1, &[0, 1]);
     fast(&mut config_b);
-    config_b.dial = vec![0];
-    let a = start_with_static(config_a, transport_a).unwrap();
-    let b = start_with_static(config_b, transport_b).unwrap();
+    let a = start_with_static(config_a, transport_a, Vec::new()).unwrap();
+    let b = start_with_static(config_b, transport_b, vec![0]).unwrap();
     let mut running = running(vec![a, b]);
     assert!(
         !advance_until(&mut running, 1, 3_000, |s| s.adjacent.contains(&id(0))).await?,
@@ -228,8 +227,8 @@ fn static_pair(air: &Air) -> Result<Vec<StartedWith>, StartError> {
             let (transport, _) = air.radio(*me);
             let mut config = config(*me, &all);
             fast(&mut config);
-            config.dial = me.checked_sub(1).into_iter().collect();
-            start_with_static(config, transport)
+            let dial = me.checked_sub(1).into_iter().collect();
+            start_with_static(config, transport, dial)
         })
         .collect()
 }
@@ -311,8 +310,7 @@ async fn each_start_takes_a_new_run() -> TestResult {
     let (transport, _) = air.radio(1);
     let mut config = config(1, &[0, 1]);
     fast(&mut config);
-    config.dial = vec![0];
-    running.start(start_with_static(config, transport).unwrap().node);
+    running.start(start_with_static(config, transport, vec![0]).unwrap().node);
     assert_eq!(
         running.event(0, WAIT, restarted).await?,
         Some(Event::Restarted(id(1))),

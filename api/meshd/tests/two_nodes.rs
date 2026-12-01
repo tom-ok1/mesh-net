@@ -98,7 +98,7 @@ async fn connect(path: &Path) -> TestResult<Client> {
     Ok(MeshClient::new(channel))
 }
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut LinkConfig) {
     config.protocol = Config {
         hello_interval_ms: 200,
         dead_interval_ms: 3_000,
@@ -147,9 +147,10 @@ where
     fast(&mut a_config);
     let mut b_config = LinkConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
-    b_config.dial = vec![1];
-    let a = coordination_node::start_on(start_with_static(a_config, air.radio(1).0)?.node)?;
-    let b = coordination_node::start_on(start_with_static(b_config, air.radio(2).0)?.node)?;
+    let a =
+        coordination_node::start_on(start_with_static(a_config, air.radio(1).0, Vec::new())?.node)?;
+    let b =
+        coordination_node::start_on(start_with_static(b_config, air.radio(2).0, vec![1])?.node)?;
     let a_socket = meshd::Socket::bind(dir.join("a.sock"))?;
     let b_socket = meshd::Socket::bind(dir.join("b.sock"))?;
     let mesh = Mesh {

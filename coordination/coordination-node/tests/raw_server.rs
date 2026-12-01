@@ -33,7 +33,7 @@ where
     let air = Air::new();
     let (transport, _) = air.radio(usize::from(seed));
     let config = members::link_config([seed; 32], &[]);
-    let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
+    let node = coordination_node::start_on(start_with_static(config, transport, Vec::new())?.node)?;
     assert_eq!(node.node_id, members::id([seed; 32]));
     let handle = node.handle.clone();
     let runner = node.runner.run();

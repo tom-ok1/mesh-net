@@ -215,8 +215,8 @@ impl Stage<'_> {
             .seeds
             .get(node)
             .ok_or_else(|| failed("no such node".into()))?;
-        let mut config = LinkConfig::new(seed, MESH, issuer(), self.members.clone());
-        config.dial = self
+        let config = LinkConfig::new(seed, MESH, issuer(), self.members.clone());
+        let dial = self
             .scenario
             .links
             .iter()
@@ -224,7 +224,8 @@ impl Stage<'_> {
             .map(|&(_, b)| b)
             .collect();
         let (transport, _) = self.air.radio(node);
-        let messaging = start_with_static(config, transport).map_err(|e| failed(e.to_string()))?;
+        let messaging =
+            start_with_static(config, transport, dial).map_err(|e| failed(e.to_string()))?;
         let StartedOn { handle, runner, .. } =
             coordination_node::start_on(messaging.node).map_err(|e| failed(e.to_string()))?;
         let run = self.runs.get(node).copied().unwrap_or(0);

@@ -37,7 +37,7 @@ fn id(i: usize) -> NodeId {
 }
 
 /// Node `me`, a member with the nodes of `all`.
-fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+fn config(me: usize, all: &[usize]) -> LinkConfig {
     let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
     LinkConfig::new(seed(me), MESH, issuer(), records(&members))
 }
@@ -58,9 +58,9 @@ fn slow_pair(air: &Air) -> Result<Running, StartError> {
     let mut running = Running::default();
     for me in all {
         let (transport, _) = air.radio(me);
-        let mut config = config(me, &all);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        let started: StartedWith = start_with_static(config, transport)?;
+        let config = config(me, &all);
+        let dial = me.checked_sub(1).into_iter().collect();
+        let started: StartedWith = start_with_static(config, transport, dial)?;
         running.start(started.node);
     }
     Ok(running)

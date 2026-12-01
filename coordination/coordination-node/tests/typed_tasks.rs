@@ -97,16 +97,16 @@ fn filler(gate: Arc<Notify>, calls: Arc<AtomicUsize>) -> impl Handler<Fill> {
     }
 }
 
-fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
+fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig {
     members::link_config(seed, trust)
 }
 
 /// Starts a node on the station of `air` named by the first byte of its seed, and
 /// returns the station's address for others to dial.
-fn start(air: &Air, config: LinkConfig<usize>) -> TestResult<(StartedOn, usize)> {
+fn start(air: &Air, config: LinkConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
+    let node = coordination_node::start_on(start_with_static(config, transport, dial)?.node)?;
     Ok((node, station))
 }
 
@@ -138,7 +138,7 @@ where
     Fut: Future<Output = TestResult>,
 {
     let air = Air::new();
-    let (node, _) = start(&air, config([seed; 32], &[]))?;
+    let (node, _) = start(&air, config([seed; 32], &[]), Vec::new())?;
     let handle = node.handle.clone();
     let runner = node.runner.run();
     let outcome = tokio::time::timeout(DEADLINE, async {
@@ -156,13 +156,11 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
 -> TestResult {
     let air = Air::new();
     let (sa, sb, sc) = ([71; 32], [72; 32], [73; 32]);
-    let (c, c_addr) = start(&air, config(sc, &[sa, sb]))?;
-    let mut b_config = config(sb, &[sa, sc]);
-    b_config.dial = vec![c_addr];
-    let (b, b_addr) = start(&air, b_config)?;
-    let mut a_config = config(sa, &[sb, sc]);
-    a_config.dial = vec![b_addr];
-    let (a, _) = start(&air, a_config)?;
+    let (c, c_addr) = start(&air, config(sc, &[sa, sb]), Vec::new())?;
+    let b_config = config(sb, &[sa, sc]);
+    let (b, b_addr) = start(&air, b_config, vec![c_addr])?;
+    let a_config = config(sa, &[sb, sc]);
+    let (a, _) = start(&air, a_config, vec![b_addr])?;
 
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let keep_b = b.handle.clone();
@@ -505,7 +503,7 @@ async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running(
 }
 
 /// Messaging timing fast enough that a link out of range is noticed within a second.
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut LinkConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -529,11 +527,10 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
     let (sa, sc) = ([75; 32], [76; 32]);
     let mut c_config = config(sc, &[sa]);
     fast(&mut c_config);
-    let (c, c_addr) = start(&air, c_config)?;
+    let (c, c_addr) = start(&air, c_config, Vec::new())?;
     let mut a_config = config(sa, &[sc]);
     fast(&mut a_config);
-    a_config.dial = vec![c_addr];
-    let (a, a_addr) = start(&air, a_config)?;
+    let (a, a_addr) = start(&air, a_config, vec![c_addr])?;
 
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async {

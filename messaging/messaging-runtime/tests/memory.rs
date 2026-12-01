@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Transport,
+    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkProfile, LinkReceiver,
+    LinkSender, MAX_MESSAGE_LEN, NoBeacon, PeerKey, Transport, TransportBearer,
 };
 use messaging_proto::{
     Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS,
@@ -30,6 +30,33 @@ use model::{
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// The profile of the one bearer of a test's node: what `config` says of every link.
+fn profile(config: &Config) -> LinkProfile {
+    LinkProfile {
+        cost: 1,
+        hello_interval_ms: config.hello_interval_ms,
+        dead_interval_ms: config.dead_interval_ms,
+    }
+}
+
+/// A node over `transport` alone, keeping a link to each of `dial`.
+fn plain_runtime(
+    node: Node,
+    transport: MemTransport,
+    dial: Vec<usize>,
+    config: &Config,
+    runtime: RuntimeConfig,
+) -> LinkRuntime {
+    let mut plain = LinkRuntime::new(node, runtime);
+    plain.add_bearer(Box::new(TransportBearer::new(
+        transport,
+        NoBeacon::default(),
+        dial,
+        profile(config),
+    )));
+    plain
+}
 
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -445,7 +472,7 @@ struct Plan {
 impl Plan {
     /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
     /// links.
-    fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
+    fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         self.net
@@ -473,7 +500,13 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(node, transport, dial, self.runtime))
+        Ok(plain_runtime(
+            node,
+            transport,
+            dial,
+            &self.config,
+            self.runtime,
+        ))
     }
 }
 
@@ -1303,11 +1336,11 @@ impl Segment {
         )?)
     }
 
-    fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+    fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime> {
         self.start_with(i, Spec::on_interface_1(start_seq))
     }
 
-    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
@@ -1337,29 +1370,34 @@ impl Segment {
             u64::try_from(i)?,
             Time::ZERO,
         )?;
-        Ok(LinkRuntime::with_discovery(
+        let mut runtime = LinkRuntime::with_discovery(
             self.node(i)?,
-            self.transport(i)?,
-            spec.dial,
             discovery,
-            beacon,
             RuntimeConfig {
                 redial_after_ms: 200,
                 interface_poll_ms: spec.interface_poll_ms,
                 ..RuntimeConfig::default()
             },
-        ))
+        );
+        runtime.add_bearer(Box::new(TransportBearer::new(
+            self.transport(i)?,
+            beacon,
+            spec.dial,
+            profile(&FAST_PROTO),
+        )));
+        Ok(runtime)
     }
 
-    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
+    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime> {
         let config = RuntimeConfig {
             redial_after_ms: 200,
             ..RuntimeConfig::default()
         };
-        Ok(LinkRuntime::new(
+        Ok(plain_runtime(
             self.node(i)?,
             self.transport(i)?,
             dial,
+            &FAST_PROTO,
             config,
         ))
     }

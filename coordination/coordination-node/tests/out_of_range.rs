@@ -53,7 +53,7 @@ impl TaskType for Start {
 
 accepts!(Pump: Start);
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut LinkConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -85,9 +85,9 @@ fn messaging(
 ) -> TestResult<Box<dyn Messaging>> {
     let mut config = members::link_config(seed, trust);
     fast(&mut config);
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(config, transport, dial)?.node)
 }
 
 fn start(

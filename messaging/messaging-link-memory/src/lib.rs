@@ -1,6 +1,6 @@
 //! An in-memory radio implementing the link contract of messaging-link (docs/adr/0015): raw
 //! channels ([`RadioTransport`]) and a beacon ([`RadioBeacon`]) between nodes of one
-//! process, with no socket. Hand them to messaging-node's `start_with` or
+//! process, with no socket. Hand them to messaging-node's `start_with`, `Builder` or
 //! `start_with_static`, which secures every channel with the same TLS 1.3 as over QUIC
 //! (docs/adr/0009); the radio itself knows no keys.
 //!

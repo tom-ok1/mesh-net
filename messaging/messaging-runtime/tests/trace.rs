@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
+    Bearer, Link, LinkError, LinkErrorKind, LinkProfile, LinkReceiver, LinkSender, NoBeacon,
+    PeerKey, Transport, TransportBearer,
 };
 use messaging_proto::{
     Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
@@ -276,31 +277,33 @@ impl Plan {
         }
     }
 
-    fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
+    fn bearer(&self, i: usize, dial: Vec<usize>, config: &Config) -> TestResult<Box<dyn Bearer>> {
+        let profile = LinkProfile {
+            cost: 1,
+            hello_interval_ms: config.hello_interval_ms,
+            dead_interval_ms: config.dead_interval_ms,
+        };
+        Ok(Box::new(TransportBearer::new(
+            self.transport(i)?,
+            NoBeacon::default(),
+            dial,
+            profile,
+        )))
+    }
+
+    fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime> {
         self.plain_with(i, dial, self.config)
     }
 
-    fn plain_with(
-        &self,
-        i: usize,
-        dial: Vec<usize>,
-        config: Config,
-    ) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
-            self.node_with(i, config)?,
-            self.transport(i)?,
-            dial,
-            Self::runtime_config(),
-        ))
+    fn plain_with(&self, i: usize, dial: Vec<usize>, config: Config) -> TestResult<LinkRuntime> {
+        let mut runtime = LinkRuntime::new(self.node_with(i, config)?, Self::runtime_config());
+        runtime.add_bearer(self.bearer(i, dial, &config)?);
+        Ok(runtime)
     }
 
     /// Node `i` with discovery and no beacon, so that it refuses links beyond
     /// `max_neighbors`.
-    fn limited(
-        &self,
-        i: usize,
-        max_neighbors: usize,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    fn limited(&self, i: usize, max_neighbors: usize) -> TestResult<LinkRuntime> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let discovery = Discovery::new(
             NodeKey::new(seed, &self.trusted)?,
@@ -313,14 +316,10 @@ impl Plan {
             u64::try_from(i)?,
             Time::ZERO,
         )?;
-        Ok(LinkRuntime::with_discovery(
-            self.node(i)?,
-            self.transport(i)?,
-            Vec::new(),
-            discovery,
-            NoBeacon::default(),
-            Self::runtime_config(),
-        ))
+        let mut runtime =
+            LinkRuntime::with_discovery(self.node(i)?, discovery, Self::runtime_config());
+        runtime.add_bearer(self.bearer(i, Vec::new(), &self.config)?);
+        Ok(runtime)
     }
 }
 

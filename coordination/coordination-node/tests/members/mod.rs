@@ -31,7 +31,7 @@ pub(crate) fn records(seeds: &[[u8; 32]]) -> Vec<MemberRecord> {
 }
 
 /// The node of `seed`, a member with the nodes of `others`.
-pub(crate) fn link_config(seed: [u8; 32], others: &[[u8; 32]]) -> LinkConfig<usize> {
+pub(crate) fn link_config(seed: [u8; 32], others: &[[u8; 32]]) -> LinkConfig {
     let mut seeds = others.to_vec();
     seeds.push(seed);
     LinkConfig::new(seed, MESH, issuer(), records(&seeds))

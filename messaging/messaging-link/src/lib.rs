@@ -9,6 +9,11 @@
 //! docs/adr/0007-neighbour-mesh-on-every-interface.md). This crate knows no
 //! concrete transport and no protocol.
 //!
+//! A [`Bearer`] is one means a node has of reaching its peers: a transport, its beacon,
+//! the addresses it keeps a link to and a [`LinkProfile`], behind one trait object, so
+//! that a node can hold several of different kinds (docs/adr/0048). [`TransportBearer`]
+//! makes one of a [`Transport`] and a [`Beacon`]; their typed address stays inside it.
+//!
 //! [`LinkSender::send`] returns when the link has taken the message, and a link holds
 //! no more unsent than a number of bytes that is part of its configuration
 //! (docs/adr/0026, L17).
@@ -26,6 +31,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 
 /// The largest message a link must carry.
 pub const MAX_MESSAGE_LEN: usize = 65_535;
@@ -362,5 +368,247 @@ impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
         std::future::pending().await
+    }
+}
+
+/// A boxed future that can be sent between threads, as the methods of [`Bearer`]
+/// return.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait ErasedSender: Send + 'static {
+    fn send_boxed(&mut self, message: Vec<u8>) -> BoxFuture<'_, Result<(), LinkError>>;
+}
+
+impl<S: LinkSender> ErasedSender for S {
+    fn send_boxed(&mut self, message: Vec<u8>) -> BoxFuture<'_, Result<(), LinkError>> {
+        Box::pin(self.send(message))
+    }
+}
+
+trait ErasedReceiver: Send + 'static {
+    fn recv_boxed(&mut self) -> BoxFuture<'_, Result<Vec<u8>, LinkError>>;
+}
+
+impl<R: LinkReceiver> ErasedReceiver for R {
+    fn recv_boxed(&mut self) -> BoxFuture<'_, Result<Vec<u8>, LinkError>> {
+        Box::pin(self.recv())
+    }
+}
+
+/// A [`LinkSender`] of any type, as the links of a [`Bearer`] carry it.
+pub struct DynSender(Box<dyn ErasedSender>);
+
+impl DynSender {
+    /// Erases the type of `sender`.
+    #[must_use]
+    pub fn new(sender: impl LinkSender) -> Self {
+        Self(Box::new(sender))
+    }
+}
+
+impl fmt::Debug for DynSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DynSender")
+    }
+}
+
+impl LinkSender for DynSender {
+    fn send(&mut self, message: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send {
+        self.0.send_boxed(message)
+    }
+}
+
+/// A [`LinkReceiver`] of any type, as the links of a [`Bearer`] carry it.
+pub struct DynReceiver(Box<dyn ErasedReceiver>);
+
+impl DynReceiver {
+    /// Erases the type of `receiver`.
+    #[must_use]
+    pub fn new(receiver: impl LinkReceiver) -> Self {
+        Self(Box::new(receiver))
+    }
+}
+
+impl fmt::Debug for DynReceiver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DynReceiver")
+    }
+}
+
+impl LinkReceiver for DynReceiver {
+    fn recv(&mut self) -> impl Future<Output = Result<Vec<u8>, LinkError>> + Send {
+        self.0.recv_boxed()
+    }
+}
+
+/// A link whose halves are of any type: what a [`Bearer`] hands out.
+pub type DynLink = Link<DynSender, DynReceiver>;
+
+impl<S: LinkSender, R: LinkReceiver> Link<S, R> {
+    /// The same link with the types of its halves erased.
+    #[must_use]
+    pub fn erased(self) -> DynLink {
+        Link {
+            peer: self.peer,
+            sender: DynSender::new(self.sender),
+            receiver: DynReceiver::new(self.receiver),
+        }
+    }
+}
+
+/// What a [`Bearer`] declares of the links it makes (docs/adr/0048): what a link of it
+/// costs, and how often a Hello is sent on it and how long it may stay silent.
+///
+/// ```
+/// use messaging_link::LinkProfile;
+///
+/// let radio = LinkProfile { cost: 64, hello_interval_ms: 5_000, dead_interval_ms: 20_000 };
+/// assert!(radio.cost > LinkProfile { cost: 1, ..radio }.cost);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkProfile {
+    /// What a link of this bearer costs; the lower, the better.
+    pub cost: u32,
+    /// How often each link of this bearer sends a Hello.
+    pub hello_interval_ms: u64,
+    /// How long a link of this bearer may go without a frame from its peer before it
+    /// is closed.
+    pub dead_interval_ms: u64,
+}
+
+/// One means a node has of reaching its peers (docs/adr/0048): it accepts links, dials
+/// the addresses it was given and the ones a peer announced on one of its interfaces,
+/// and, if it has a beacon, announces this node and hears others on its interfaces.
+/// It can be a trait object, so a node holds any number of bearers of different kinds.
+///
+/// The beacon half follows the contract of [`Beacon`]: it never reports where a
+/// datagram came from, reports an interface with [`BeaconEvent::InterfaceUp`] before
+/// any datagram on it, and never waits on a timer itself. A bearer without a beacon has
+/// no interfaces: [`Bearer::listen`] never returns and [`Bearer::announce`] sends
+/// nothing. An interface is this bearer's own; two bearers may number theirs alike.
+///
+/// [`TransportBearer`] makes a bearer of a [`Transport`] and a [`Beacon`].
+pub trait Bearer: Send + Sync + 'static {
+    /// What this bearer declares of its links.
+    fn profile(&self) -> LinkProfile;
+
+    /// Waits for the next inbound link whose peer authenticated and is trusted.
+    fn accept(&self) -> BoxFuture<'_, Result<DynLink, LinkError>>;
+
+    /// How many addresses this bearer keeps a link to regardless of discovery.
+    fn static_dials(&self) -> usize;
+
+    /// Dials the static address `index`, below [`Bearer::static_dials`], or `None` if
+    /// there is no such address.
+    fn dial_static(&self, index: usize) -> Option<BoxFuture<'_, Result<DynLink, LinkError>>>;
+
+    /// Dials an address a peer announced on `interface`, encoded as the peer's beacon
+    /// encoded it, or `None` if this bearer cannot dial it.
+    fn dial_announced(
+        &self,
+        interface: Interface,
+        addr: &[u8],
+    ) -> Option<BoxFuture<'_, Result<DynLink, LinkError>>>;
+
+    /// Sends one datagram to every node on `interface`'s link. Delivery is best effort.
+    fn announce(
+        &self,
+        interface: Interface,
+        datagram: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), LinkError>>;
+
+    /// Re-reads the interfaces now, as [`Beacon::rescan`].
+    fn rescan(&self) -> BoxFuture<'_, Result<(), LinkError>>;
+
+    /// Waits for the next beacon event, as [`Beacon::recv`].
+    fn listen(&self) -> BoxFuture<'_, Result<BeaconEvent, LinkError>>;
+}
+
+/// A [`Bearer`] made of a [`Transport`], the [`Beacon`] that announces it, and the
+/// addresses it keeps a link to. The transport's address type stays inside it.
+///
+/// ```
+/// use messaging_link::{Bearer, LinkProfile, NoBeacon, Transport, TransportBearer};
+///
+/// fn bearer<T: Transport>(transport: T, dial: Vec<T::Addr>) -> Box<dyn Bearer> {
+///     let profile = LinkProfile { cost: 1, hello_interval_ms: 1_000, dead_interval_ms: 4_000 };
+///     Box::new(TransportBearer::new(transport, NoBeacon::default(), dial, profile))
+/// }
+/// ```
+pub struct TransportBearer<T: Transport, B> {
+    transport: T,
+    beacon: B,
+    dial: Vec<T::Addr>,
+    profile: LinkProfile,
+}
+
+impl<T: Transport, B: Beacon<Addr = T::Addr>> TransportBearer<T, B> {
+    /// A bearer that accepts on `transport`, keeps a link to each of `dial`, and finds
+    /// neighbours through `beacon`; [`NoBeacon`] for none.
+    #[must_use]
+    pub fn new(transport: T, beacon: B, dial: Vec<T::Addr>, profile: LinkProfile) -> Self {
+        Self {
+            transport,
+            beacon,
+            dial,
+            profile,
+        }
+    }
+}
+
+impl<T: Transport, B> fmt::Debug for TransportBearer<T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportBearer")
+            .field("dial", &self.dial)
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Transport, B: Beacon<Addr = T::Addr>> Bearer for TransportBearer<T, B> {
+    fn profile(&self) -> LinkProfile {
+        self.profile
+    }
+
+    fn accept(&self) -> BoxFuture<'_, Result<DynLink, LinkError>> {
+        Box::pin(async move { self.transport.accept().await.map(Link::erased) })
+    }
+
+    fn static_dials(&self) -> usize {
+        self.dial.len()
+    }
+
+    fn dial_static(&self, index: usize) -> Option<BoxFuture<'_, Result<DynLink, LinkError>>> {
+        let addr = self.dial.get(index)?;
+        Some(Box::pin(async move {
+            self.transport.connect(addr).await.map(Link::erased)
+        }))
+    }
+
+    fn dial_announced(
+        &self,
+        interface: Interface,
+        addr: &[u8],
+    ) -> Option<BoxFuture<'_, Result<DynLink, LinkError>>> {
+        let addr = self.beacon.decode_addr(interface, addr)?;
+        Some(Box::pin(async move {
+            self.transport.connect(&addr).await.map(Link::erased)
+        }))
+    }
+
+    fn announce(
+        &self,
+        interface: Interface,
+        datagram: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), LinkError>> {
+        Box::pin(self.beacon.send(interface, datagram))
+    }
+
+    fn rescan(&self) -> BoxFuture<'_, Result<(), LinkError>> {
+        Box::pin(self.beacon.rescan())
+    }
+
+    fn listen(&self) -> BoxFuture<'_, Result<BeaconEvent, LinkError>> {
+        Box::pin(self.beacon.recv())
     }
 }

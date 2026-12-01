@@ -92,9 +92,9 @@ fn mesh_node(
         redial_max_ms: 400,
         ..RuntimeConfig::default()
     };
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(config, transport, dial)?.node)
 }
 
 /// What [`forger`] is told to do with its messaging node.

@@ -1,6 +1,6 @@
 # 0048: A node has several bearers, a peer is one adjacency, and an LSA carries a cost
 
-Status: proposed, not implemented. Amends ADR 0002 and ADR 0015 (what a node is
+Status: proposed; stage 1 is built (see Built), stages 2 and 3 are not. Amends ADR 0002 and ADR 0015 (what a node is
 composed of), ADR 0003 and ADR 0005 (which of the links to one peer carries the
 traffic, what an LSA holds and how a route is chosen), ADR 0007 (one link per peer),
 ADR 0013 (what the delivery tree is built by), ADR 0019 (L13 and L14 reworded),
@@ -148,12 +148,59 @@ needs both to be worth anything and is last.
 ### Not decided here
 
 - The width of `Cost` on the wire and the scale of its steps.
-- The names and the shape of the builder, and how meshd's configuration file names
-  bearers (ADR 0045).
+- How meshd's configuration file names bearers (ADR 0045). meshd keeps its one
+  QUIC bearer.
 - A budget for control traffic on a slow bearer (see Consequences).
 - Whether the end that accepts a QUIC link can tell which interface it came in on.
   Until it can, that end cannot name the segment of a link it accepted, and the
   limit per (peer, segment) can only be kept by the end that dials.
+
+## Built
+
+Stage 1 is built. What building it decided where this text left it open, or changed:
+
+- **`Bearer`** (messaging-link) is object safe; its futures are
+  `BoxFuture<'_, T>`, a pinned box. A link it hands out is a `DynLink`, a `Link` of a
+  `DynSender` and a `DynReceiver`, which erase the types of the two halves and are
+  themselves a `LinkSender` and a `LinkReceiver`; `Link::erased` makes one. Its
+  methods: `profile()`; `accept()`; `static_dials()`, the number of static addresses,
+  and `dial_static(index)`; `dial_announced(interface, addr)`, which decodes an
+  address a peer announced and dials it, or is `None` if the bearer cannot dial it;
+  and the beacon half, `announce(interface, datagram)`, `rescan()` and `listen()`. A
+  bearer without a beacon has no interfaces. An interface is a bearer's own.
+- **`LinkProfile`** is `{ cost: u32, hello_interval_ms: u64, dead_interval_ms: u64 }`.
+  In this stage the runtime reads only `cost`, which the `link` span records with the
+  new field `bearer` (ADR 0024 gains two fields, renames none); the two intervals are
+  carried and not read, and every link takes its timing from the protocol `Config` as
+  before. messaging-node gives each bearer it builds cost 1 and the intervals of the
+  node's protocol `Config`, so that passing the profile to `link_up` in stage 2
+  changes nothing for a node that sets no other. `u32` is the width in memory, not on
+  the wire, which stage 3 decides.
+- **`TransportBearer::new(transport, beacon, dial, profile)`** is the one adapter: a
+  `Transport` and a `Beacon` of the same address type, `NoBeacon` for none. A
+  `RawTransport` becomes a `Transport` through messaging-link-tls's `Secured` first,
+  as before, so it needs no adapter of its own; messaging-node composes the two.
+- **`LinkRuntime`** has no type parameter. `LinkRuntime::new(node, config)` and
+  `LinkRuntime::with_discovery(node, discovery, config)` make a node with no bearer;
+  `add_bearer(Box<dyn Bearer>) -> BearerId` adds one, numbered from 0 in the order
+  added, and starts it at once if the node runs. It holds them as
+  `BTreeMap<BearerId, Arc<dyn Bearer>>`, not `Box`: the tasks that accept, dial and
+  listen on a bearer each hold it. `BearerId` is messaging-runtime's. With discovery,
+  every bearer's beacon is listened to; one without a beacon never reports anything.
+- **A segment** is numbered by the runtime: each (bearer, interface) it first hears
+  of takes the next number, from 0, and keeps it for as long as the runtime runs.
+  An announcement for a segment goes out on that bearer's interface only, and a dial
+  of the addresses a peer announced on segments of two bearers tries each on its own
+  bearer. `Discovery` itself is unchanged: one link per peer, whatever the bearers.
+- **The builder** is messaging-node's `Builder`:
+  `Builder::new(LinkConfig)?.bearer(raw, dial)?.bearer_with_beacon(raw, beacon, dial)?.start()?`,
+  which gives a `StartedWith`. Each bearer is raw channels the node secures, as in
+  ADR 0009. The node has discovery when any of its bearers has a beacon, and refuses
+  to start with no bearer. `start_with(config, raw, beacon)` and
+  `start_with_static(config, raw, dial)` are its short forms for one bearer; `start`
+  builds one QUIC bearer as before. The builder takes no QUIC bearer yet.
+- **`LinkConfig`** loses its type parameter and its `dial`, which went to the bearer,
+  and `link_send_window`, which only QUIC read and `start_with` never did.
 
 ## Consequences
 
@@ -182,11 +229,25 @@ needs both to be worth anything and is last.
 - The cost is a declaration. A bearer that declares itself fast and is not is
   believed, until costs are measured.
 - An embedder that calls `start`, `start_with` or `start_on` changes nothing. One
-  that names `LinkRuntime<T, B>` loses the type parameters.
+  that names `LinkRuntime<T, B>` loses the type parameters, and one that calls
+  `start_with_static` passes its static addresses to it rather than in `LinkConfig`.
 
 ## Enforced by
 
-Nothing yet: no rule or test exists for this decision while it is not implemented.
+Stage 1, by tests:
+
+- messaging-node `tests/bearers.rs`:
+  `a_node_with_two_bearers_relays_between_a_peer_on_each` (a node links to one peer
+  over each of two bearers by static dials, and notifications and a publish cross
+  from one bearer to the other, each delivered once);
+  `a_node_finds_neighbours_through_the_beacons_of_two_bearers` (the same by
+  discovery, through two beacons that number their one interface alike);
+  `two_links_to_one_peer_over_two_bearers_are_one_adjacency_that_delivers_once` (two
+  static links to one peer, one on each bearer, are one adjacent peer, deliver a
+  publish and a notification once, and the peer stays reachable while either link
+  is cut in turn: ADR 0019, L12).
+- messaging-runtime `runtime::tests::two_bearers_that_number_an_interface_alike_have_a_segment_each`.
+
 What holds today and has to keep holding:
 
 - R-011: messaging-proto stays sans-IO; the adjacency, the choice of the active

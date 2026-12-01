@@ -42,11 +42,11 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-wire | Frame encoding/decoding, `MeshId` and the encoding of a `MemberRecord` (ADR 0044). Pure. | model |
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs (ADR 0044). Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
-| messaging-link | Link contract (traits/types) every transport implements | — |
+| messaging-link | Link contract (traits/types) every transport implements, and `Bearer`, one means of reaching peers as a trait object, with its `LinkProfile` and the adapter `TransportBearer` (ADR 0048) | — |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link (ADR 0009) | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed (ADR 0015) | messaging-link |
-| messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link (ADR 0017, ADR 0022) | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
+| messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a set of bearers, each a `BearerId` (ADR 0017, ADR 0022, ADR 0048) | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable (ADR 0005) | model and all product crates of the messaging layer except messaging-sim |
 
@@ -55,7 +55,7 @@ model ← messaging-wire ← messaging-identity ← messaging-proto ← messagin
                                                      ↑                  ↑                  ↑
                                                messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
                                                                         ↑
-                                                              messaging-link-memory   (tests: through start_with)
+                                                              messaging-link-memory   (tests: through start_with and Builder)
 model ← messaging-proto (Counters), messaging-runtime and messaging-node (the port Messaging)
 ```
 
@@ -208,17 +208,27 @@ is the first implementation; others (raw UDP, radio, serial, in-memory) must be 
 without touching messaging-proto or messaging-runtime.
 
 - messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
-- messaging-runtime is generic over the contract and may not depend on any concrete link (R-012).
+- messaging-runtime holds a set of `Bearer` trait objects, a `BTreeMap<BearerId, Arc<dyn Bearer>>`,
+  has no type parameter and may not depend on any concrete link (R-012). A bearer is a
+  transport, its beacon, the static addresses it keeps a link to and a `LinkProfile` (a
+  cost, a Hello interval, a dead interval); `TransportBearer` makes one of a `Transport`
+  and a `Beacon`, and the transport's typed address stays inside it (docs/adr/0048).
+  Links to one peer over several bearers are one adjacency of messaging-proto (L12).
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours (ADR 0004, ADR 0007) follows the same split: messaging-link defines the
   `Beacon` contract (datagrams and interface events per interface), messaging-proto's
   `Discovery` decides whom to dial and enforces the neighbour limit, messaging-runtime wires
   them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
-  messaging-link-quinn) is chosen by messaging-node.
+  messaging-link-quinn) is chosen by messaging-node. A segment of `Discovery` is an
+  interface of one bearer: messaging-runtime numbers each (bearer, interface) it hears of
+  in turn and keeps the number, so two bearers that number their interfaces alike never
+  share a segment (docs/adr/0048).
 
 An embedder can also supply its own raw channels and beacon through messaging-node's
-`start_with` and `start_with_static` (docs/adr/0008, docs/adr/0009). messaging-link-memory
+`start_with` and `start_with_static` (docs/adr/0008, docs/adr/0009), the short forms for
+one bearer, or several bearers of raw channels, each with its own static addresses and
+beacon, through its `Builder` (docs/adr/0048). messaging-link-memory
 is such a pair, in memory: tests above the link run the real messaging-proto, messaging-runtime
 and TLS over it without binding a socket (docs/adr/0015). The channels
 carry bytes only; messaging-node secures each one with the same TLS 1.3 as QUIC

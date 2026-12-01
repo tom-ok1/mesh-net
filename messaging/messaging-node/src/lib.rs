@@ -15,7 +15,9 @@
 //! [`start`] builds a node over QUIC. [`start_with`] and [`start_with_static`] build
 //! the same node over raw channels the embedder supplies (docs/adr/0009): the embedder
 //! moves bytes, and the node authenticates and encrypts every link itself with the
-//! same TLS 1.3 as over QUIC, so the embedder never handles keys.
+//! same TLS 1.3 as over QUIC, so the embedder never handles keys. Each is the short
+//! form of a [`Builder`] with one bearer; a [`Builder`] gives a node several, each
+//! with raw channels, static addresses and a beacon of its own (docs/adr/0048).
 //!
 //! A node joins one mesh: it is given the mesh's id, the public key of the mesh's
 //! issuer and the member records the issuer signed, its own among them
@@ -46,7 +48,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_link::{Beacon, NoBeacon, Transport};
+use messaging_link::{Beacon, Bearer, LinkProfile, NoBeacon, TransportBearer};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
 use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
@@ -213,16 +215,20 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
+    let profile = profile_of(&config.protocol);
     let settings = Settings {
         seed: config.seed,
         trusted,
-        dial: config.dial,
         neighbours: config.neighbours,
         protocol: config.protocol,
         runtime: config.runtime,
     };
-    let node = match config.discovery {
-        Discovery::Off => compose::<_, LinkLocalBeacon>(settings, transport, None)?,
+    let (bearer, discovering): (Box<dyn Bearer>, bool) = match config.discovery {
+        Discovery::Off => {
+            let beacon = NoBeacon::default();
+            let bearer = TransportBearer::new(transport, beacon, config.dial, profile);
+            (Box::new(bearer), false)
+        }
         Discovery::LinkLocal { interfaces, port } => {
             let beacon = LinkLocalBeacon::bind(BeaconConfig {
                 interfaces,
@@ -230,9 +236,11 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
                 quic_port: local_addr.port(),
             })
             .map_err(StartError::new)?;
-            compose(settings, transport, Some(beacon))?
+            let bearer = TransportBearer::new(transport, beacon, config.dial, profile);
+            (Box::new(bearer), true)
         }
     };
+    let node = compose(settings, vec![bearer], discovering)?;
     Ok(Started {
         node_id: node.node_id,
         local_addr,
@@ -241,8 +249,9 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     })
 }
 
-/// Everything [`start_with`] and [`start_with_static`] need besides the raw channels.
-/// Build it with [`LinkConfig::new`] and adjust the public fields.
+/// Everything a node over raw channels needs besides its bearers: its key, its mesh
+/// and its tuning. Build it with [`LinkConfig::new`] and adjust the public fields;
+/// each bearer brings its own static addresses.
 ///
 /// ```
 /// use messaging_node::{Issuer, LinkConfig, MeshId, NodeId, public_key};
@@ -250,13 +259,13 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
 /// let issuer = Issuer::from_seed([9; 32]);
 /// let mesh = MeshId::from_bytes([1; 16]);
 /// let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
-/// let config = LinkConfig::<u16>::new([7; 32], mesh, issuer.public_key(), vec![me]);
-/// assert!(config.dial.is_empty());
+/// let config = LinkConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
+/// assert_eq!(config.protocol, messaging_node::Config::default());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct LinkConfig<A> {
+pub struct LinkConfig {
     /// The 32-byte Ed25519 secret seed of this node's key. Only the node uses it; the
     /// raw channels never see it.
     pub seed: [u8; 32],
@@ -267,26 +276,18 @@ pub struct LinkConfig<A> {
     /// The member records of the mesh, this node's own among them. For one node the
     /// record of the highest revision counts.
     pub members: Vec<MemberRecord>,
-    /// Addresses of the raw transport's own kind to keep a link to regardless of
-    /// discovery.
-    pub dial: Vec<A>,
-    /// Discovery timing and the neighbour limit (10 by default). Unused by
-    /// [`start_with_static`].
+    /// Discovery timing and the neighbour limit (10 by default). Unused by a node none
+    /// of whose bearers has a beacon.
     pub neighbours: DiscoveryConfig,
     /// Protocol timing.
     pub protocol: Config,
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
-    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (docs/adr/0026, L17); below it a link holds what its congestion
-    /// window follows (docs/adr/0039). A small value bounds how stale a message can get
-    /// inside a link, and costs throughput on a fast path with a long delay.
-    pub link_send_window: u64,
 }
 
-impl<A> LinkConfig<A> {
+impl LinkConfig {
     /// A node with the given key, a member of `mesh` by the records `members` that
-    /// `issuer` signed, with default timing and no static dials.
+    /// `issuer` signed, with default timing.
     #[must_use]
     pub fn new(seed: [u8; 32], mesh: MeshId, issuer: [u8; 32], members: Vec<MemberRecord>) -> Self {
         Self {
@@ -294,40 +295,166 @@ impl<A> LinkConfig<A> {
             mesh,
             issuer,
             members,
-            dial: Vec::new(),
             neighbours: DiscoveryConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
-            link_send_window: DEFAULT_SEND_WINDOW,
         }
     }
 }
 
-/// A node started by [`start_with`] or [`start_with_static`]: like [`Started`], without
-/// a QUIC address.
+/// A node started by a [`Builder`], [`start_with`] or [`start_with_static`]: like
+/// [`Started`], without a QUIC address.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StartedWith {
     /// This node's id.
     pub node_id: NodeId,
-    /// The node, whatever its link.
+    /// The node, whatever its links.
     pub node: Box<dyn Messaging>,
     /// Things the node reports about itself.
     pub notices: Notices,
 }
 
-/// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
-/// embedder supplies (docs/adr/0009). Every channel is secured by a TLS 1.3 session
-/// with this node's key before it becomes a link, so the embedder never handles keys.
-/// Must be called inside a tokio runtime; nothing is sent until
-/// [`Messaging::next`] is awaited.
+/// Builds a node over one or more bearers of raw channels the embedder supplies
+/// (docs/adr/0009, docs/adr/0048). Each bearer is a [`RawTransport`], the static
+/// addresses of its own kind to keep a link to, and, if it is to find neighbours, a
+/// beacon of the same kind. Every channel is secured by a TLS 1.3 session with this
+/// node's key before it becomes a link, so the embedder never handles keys.
 ///
-/// The raw transport must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
+/// Links to one peer over several bearers are one adjacency: the peer is a neighbour
+/// while any of them is up, and nothing sent to it arrives twice (docs/adr/0019, L12).
+/// Every bearer's links take their timing from [`LinkConfig::protocol`] and cost the
+/// same, until links of different costs are told apart (docs/adr/0048).
+///
+/// The raw transports must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
 /// order or fail, and must fail rather than wait forever on a silent peer
-/// ([`RawTransport`]). The beacon reports every interface with
+/// ([`RawTransport`]). A beacon reports every interface with
 /// [`BeaconEvent::InterfaceUp`] before any datagram on it, never reports where a
 /// datagram came from, and never waits on a timer itself: the runtime calls
-/// [`LinkBeacon::rescan`]. Announcements are signed, so the beacon needs no keys either.
+/// [`LinkBeacon::rescan`]. Announcements are signed, so a beacon needs no keys either.
+/// Two bearers may number their interfaces alike.
+///
+/// ```no_run
+/// use messaging_node::{Builder, LinkBeacon, LinkConfig, RawTransport};
+///
+/// # fn demo<Q: RawTransport, R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(
+/// #     wired: Q, radio: R, beacon: B, config: LinkConfig, peer: Q::Addr,
+/// # ) -> Result<(), messaging_node::StartError> {
+/// let mut node = Builder::new(config)?
+///     .bearer(wired, vec![peer])?
+///     .bearer_with_beacon(radio, beacon, Vec::new())?
+///     .start()?
+///     .node;
+/// let running = node.next();
+/// # drop(running);
+/// # Ok(())
+/// # }
+/// ```
+pub struct Builder {
+    settings: Settings,
+    bearers: Vec<Box<dyn Bearer>>,
+    discovering: bool,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Builder")
+            .field("bearers", &self.bearers.len())
+            .field("discovering", &self.discovering)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Builder {
+    /// A node of `config` with no bearer yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if a member record cannot be held or no record holds
+    /// this node's key.
+    pub fn new(config: LinkConfig) -> Result<Self, StartError> {
+        let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
+        Ok(Self {
+            settings: Settings {
+                seed: config.seed,
+                trusted,
+                neighbours: config.neighbours,
+                protocol: config.protocol,
+                runtime: config.runtime,
+            },
+            bearers: Vec::new(),
+            discovering: false,
+        })
+    }
+
+    /// Adds a bearer over `raw` that keeps a link to each of `dial` and accepts the
+    /// links others dial, and finds no neighbours.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if the TLS configuration of its links cannot be built.
+    pub fn bearer<R: RawTransport>(self, raw: R, dial: Vec<R::Addr>) -> Result<Self, StartError> {
+        self.add(raw, NoBeacon::default(), dial, false)
+    }
+
+    /// Adds a bearer over `raw` that also announces this node, and finds neighbours,
+    /// on the interfaces of `beacon`. A node with such a bearer has discovery and its
+    /// neighbour limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if the TLS configuration of its links cannot be built.
+    pub fn bearer_with_beacon<R, B>(
+        self,
+        raw: R,
+        beacon: B,
+        dial: Vec<R::Addr>,
+    ) -> Result<Self, StartError>
+    where
+        R: RawTransport,
+        B: Beacon<Addr = R::Addr>,
+    {
+        self.add(raw, beacon, dial, true)
+    }
+
+    fn add<R, B>(
+        mut self,
+        raw: R,
+        beacon: B,
+        dial: Vec<R::Addr>,
+        discovers: bool,
+    ) -> Result<Self, StartError>
+    where
+        R: RawTransport,
+        B: Beacon<Addr = R::Addr>,
+    {
+        let transport = Secured::new(raw, self.settings.seed, &self.settings.trusted)
+            .map_err(StartError::new)?;
+        let profile = profile_of(&self.settings.protocol);
+        let bearer = TransportBearer::new(transport, beacon, dial, profile);
+        self.bearers.push(Box::new(bearer));
+        self.discovering |= discovers;
+        Ok(self)
+    }
+
+    /// Builds the node over its bearers. Must be called inside a tokio runtime;
+    /// nothing is sent until [`Messaging::next`] is awaited.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if the node has no bearer, the configuration is invalid
+    /// or the OS has no randomness for its run.
+    pub fn start(self) -> Result<StartedWith, StartError> {
+        if self.bearers.is_empty() {
+            return Err(StartError::new("a node needs at least one bearer"));
+        }
+        compose(self.settings, self.bearers, self.discovering)
+    }
+}
+
+/// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
+/// embedder supplies (docs/adr/0009): the short form of a [`Builder`] with one bearer,
+/// [`Builder::bearer_with_beacon`] with no static address.
 ///
 /// # Errors
 ///
@@ -337,29 +464,26 @@ pub struct StartedWith {
 /// ```no_run
 /// use messaging_node::{LinkBeacon, LinkConfig, RawTransport, start_with};
 ///
-/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, config: LinkConfig<R::Addr>) -> Result<(), messaging_node::StartError> {
+/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, config: LinkConfig) -> Result<(), messaging_node::StartError> {
 /// let mut node = start_with(config, raw, beacon)?.node;
 /// let running = node.next();
 /// # drop(running);
 /// # Ok(())
 /// # }
 /// ```
-pub fn start_with<R, B>(
-    config: LinkConfig<R::Addr>,
-    raw: R,
-    beacon: B,
-) -> Result<StartedWith, StartError>
+pub fn start_with<R, B>(config: LinkConfig, raw: R, beacon: B) -> Result<StartedWith, StartError>
 where
     R: RawTransport,
     B: Beacon<Addr = R::Addr>,
 {
-    let (settings, transport) = secure(config, raw)?;
-    compose(settings, transport, Some(beacon))
+    Builder::new(config)?
+        .bearer_with_beacon(raw, beacon, Vec::new())?
+        .start()
 }
 
 /// Builds the node [`start`] builds with [`Discovery::Off`]: links only to `dial` and
 /// to whoever dials it, over raw channels the embedder supplies, secured as in
-/// [`start_with`].
+/// [`start_with`]. The short form of a [`Builder`] with one [`Builder::bearer`].
 ///
 /// # Errors
 ///
@@ -369,28 +493,35 @@ where
 /// ```no_run
 /// use messaging_node::{LinkConfig, RawTransport, start_with_static};
 ///
-/// # fn demo<R: RawTransport>(raw: R, mut config: LinkConfig<R::Addr>, addr: R::Addr) -> Result<(), messaging_node::StartError> {
-/// config.dial.push(addr);
-/// let node = start_with_static(config, raw)?;
+/// # fn demo<R: RawTransport>(raw: R, config: LinkConfig, addr: R::Addr) -> Result<(), messaging_node::StartError> {
+/// let node = start_with_static(config, raw, vec![addr])?;
 /// # drop(node);
 /// # Ok(())
 /// # }
 /// ```
 pub fn start_with_static<R: RawTransport>(
-    config: LinkConfig<R::Addr>,
+    config: LinkConfig,
     raw: R,
+    dial: Vec<R::Addr>,
 ) -> Result<StartedWith, StartError> {
-    let (settings, transport) = secure(config, raw)?;
-    compose::<_, NoBeacon<R::Addr>>(settings, transport, None)
+    Builder::new(config)?.bearer(raw, dial)?.start()
 }
 
-struct Settings<A> {
+struct Settings {
     seed: [u8; 32],
     trusted: Membership,
-    dial: Vec<A>,
     neighbours: DiscoveryConfig,
     protocol: Config,
     runtime: RuntimeConfig,
+}
+
+/// The profile of a bearer whose links follow the node's protocol timing.
+fn profile_of(protocol: &Config) -> LinkProfile {
+    LinkProfile {
+        cost: 1,
+        hello_interval_ms: protocol.hello_interval_ms,
+        dead_interval_ms: protocol.dead_interval_ms,
+    }
 }
 
 fn membership(
@@ -404,32 +535,11 @@ fn membership(
     Ok(members)
 }
 
-fn secure<R: RawTransport>(
-    config: LinkConfig<R::Addr>,
-    raw: R,
-) -> Result<(Settings<R::Addr>, Secured<R>), StartError> {
-    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
-    let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
-    let settings = Settings {
-        seed: config.seed,
-        trusted,
-        dial: config.dial,
-        neighbours: config.neighbours,
-        protocol: config.protocol,
-        runtime: config.runtime,
-    };
-    Ok((settings, transport))
-}
-
-fn compose<T, B>(
-    settings: Settings<T::Addr>,
-    transport: T,
-    beacon: Option<B>,
-) -> Result<StartedWith, StartError>
-where
-    T: Transport,
-    B: Beacon<Addr = T::Addr>,
-{
+fn compose(
+    settings: Settings,
+    bearers: Vec<Box<dyn Bearer>>,
+    discovering: bool,
+) -> Result<StartedWith, StartError> {
     let key = NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?;
     let me = key.node_id();
     let started = wall_clock_ms();
@@ -443,39 +553,30 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
-        None => {
-            let mut runtime = LinkRuntime::new(node, transport, settings.dial, settings.runtime);
-            (runtime.take_notices(), Box::new(runtime))
-        }
-        Some(beacon) => {
-            let rng_seed = started ^ u64::from(me.as_raw());
-            let discovery = NeighbourDiscovery::new(
-                NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
-                settings.trusted,
-                settings.neighbours,
-                started,
-                rng_seed,
-                Time::ZERO,
-            )
-            .map_err(StartError::new)?;
-            let mut runtime = LinkRuntime::with_discovery(
-                node,
-                transport,
-                settings.dial,
-                discovery,
-                beacon,
-                settings.runtime,
-            );
-            (runtime.take_notices(), Box::new(runtime))
-        }
+    let mut runtime = if discovering {
+        let rng_seed = started ^ u64::from(me.as_raw());
+        let discovery = NeighbourDiscovery::new(
+            NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
+            settings.trusted,
+            settings.neighbours,
+            started,
+            rng_seed,
+            Time::ZERO,
+        )
+        .map_err(StartError::new)?;
+        LinkRuntime::with_discovery(node, discovery, settings.runtime)
+    } else {
+        LinkRuntime::new(node, settings.runtime)
     };
-    let notices = runtime_notices
-        .take()
+    for bearer in bearers {
+        runtime.add_bearer(bearer);
+    }
+    let notices = runtime
+        .take_notices()
         .ok_or_else(|| StartError::new("notices were already taken"))?;
     Ok(StartedWith {
         node_id: me,
-        node,
+        node: Box::new(runtime),
         notices,
     })
 }
