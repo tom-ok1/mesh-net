@@ -1,6 +1,5 @@
 //! What a QUIC link holds unacknowledged while its peer acknowledges nothing
-//! (docs/adr/0026, L17): its send window, or less while its congestion window is small
-//! (docs/adr/0039). The accepting endpoint reads its datagrams on a runtime of its
+//! (L17): its send window, or less while its congestion window is small. The accepting endpoint reads its datagrams on a runtime of its
 //! own that is shut down once the link is up; from then on it reads no datagram and
 //! acknowledges nothing, and its connection stays open. The sending end runs on its
 //! own runtime throughout, since `send` returns once quinn has sent the message.

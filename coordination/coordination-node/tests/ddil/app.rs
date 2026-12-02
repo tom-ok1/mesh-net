@@ -36,7 +36,7 @@ pub(crate) trait Recorder {
     fn instant(&self, at: Millis) -> Instant;
     fn record(&self, node: usize, what: What);
     /// The most memory the node's process has held, in KiB, where the node is a
-    /// process of its own (docs/adr/0019, N6); `None` where it shares one.
+    /// process of its own (N6); `None` where it shares one.
     fn peak_memory_kib(&self) -> Option<u64>;
 }
 

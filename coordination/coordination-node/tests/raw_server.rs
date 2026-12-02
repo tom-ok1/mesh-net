@@ -1,8 +1,7 @@
-//! docs/adr/0027, A raw server in coordination-node: an entity served over kinds and
+//! A raw server in coordination-node: an entity served over kinds and
 //! bytes, its offers and cancel requests, updates through the server, the release
 //! when it is dropped, and the raw task client that waits for its assignee. Every
-//! test runs one node over messaging-link-memory under paused tokio time
-//! (docs/adr/0015).
+//! test runs one node over messaging-link-memory under paused tokio time.
 
 mod members;
 

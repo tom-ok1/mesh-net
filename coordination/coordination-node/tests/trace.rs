@@ -1,4 +1,4 @@
-//! What coordination-node emits through `tracing` (docs/adr/0024): a `coordination`
+//! What coordination-node emits through `tracing`: a `coordination`
 //! span on each node, a `task` span on the author and on the owner of each task with
 //! the requests made for the task as its children, and events for its tasks and
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.

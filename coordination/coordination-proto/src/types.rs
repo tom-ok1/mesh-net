@@ -3,7 +3,7 @@ use std::fmt;
 use model::{ChannelId, Topic};
 
 /// A point on this node's monotonic clock, in milliseconds since an arbitrary origin.
-/// Never compared with another node's clock (docs/adr/0011, Time).
+/// Never compared with another node's clock.
 ///
 /// ```
 /// use coordination_proto::Time;
@@ -45,7 +45,7 @@ impl Time {
 }
 
 /// The id of an entity: 1 to 64 bytes of UTF-8 chosen by the application. It is
-/// also the mesh topic the entity is published on (docs/adr/0013).
+/// also the mesh topic the entity is published on.
 ///
 /// ```
 /// use coordination_proto::EntityId;
@@ -148,7 +148,7 @@ impl fmt::Display for InvalidEntityId {
 
 impl std::error::Error for InvalidEntityId {}
 
-/// FNV-1a, 64 bits, of `bytes` (docs/adr/0014, Kinds are names).
+/// FNV-1a, 64 bits, of `bytes`.
 const fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut rest = bytes;
@@ -162,7 +162,7 @@ const fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// The kind of an entity: names both what the body means and how it is encoded.
 /// Coordination compares kinds and never interprets them. A typed kind is the
-/// FNV-1a 64-bit hash of the type's name (docs/adr/0014); the name never travels.
+/// FNV-1a 64-bit hash of the type's name; the name never travels.
 ///
 /// ```
 /// use coordination_proto::EntityKind;
@@ -261,7 +261,7 @@ impl TaskId {
     }
 
     /// The channel of the task: a task is a channel, and its id is the channel's
-    /// (docs/adr/0019, A task is a channel).
+    /// (A task is a channel).
     ///
     /// ```
     /// use coordination_proto::TaskId;
@@ -327,7 +327,7 @@ pub enum Outcome {
     /// It failed, for this cause.
     Failed(Cause),
     /// It stopped because its author asked: the engine ended it while PENDING, or
-    /// the agent did after the request (docs/adr/0014, Cancel).
+    /// the agent did after the request.
     Cancelled,
 }
 

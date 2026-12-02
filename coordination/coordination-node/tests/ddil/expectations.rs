@@ -1,12 +1,11 @@
-//! What a run on DDIL links is expected to give, row by profile (docs/adr/0023,
-//! Expectations), read from [`FILE`]. A line is a profile, a row and `met`,
-//! `not-exercised` or `unmet`, separated by spaces; `unmet` is followed by the ADR
-//! that owns the row and one line of what was seen; the others may be followed by a
+//! What a run on DDIL links is expected to give, row by profile, read from [`FILE`]. A line is a profile, a row and `met`,
+//! `not-exercised` or `unmet`, separated by spaces; `unmet` is followed by one
+//! line of what was seen; the others may be followed by a
 //! reason. Blank lines and lines starting with `#` are skipped.
 //!
 //! ```text
 //! clear L4 not-exercised clear links have no rate
-//! limited-9k6 T2 unmet 0021 at 99389 ms n4 was handed a task again (partition-30s seed 1)
+//! limited-9k6 T2 unmet at 99389 ms n4 was handed a task again (partition-30s seed 1)
 //! ```
 //!
 //! An expectation is of the whole in-process matrix on a profile: the worst verdict
@@ -14,7 +13,7 @@
 //! a verdict the whole could fold into ([`Expectations::differences`]); the matrix
 //! of the test target compares equal to it as well.
 //!
-//! A profile written `netns:<profile>` is the netns run's alone (docs/adr/0031): the
+//! A profile written `netns:<profile>` is the netns run's alone: the
 //! rows only it exercises (L7, L8, N6) and the profiles only it plays. The netns run
 //! reads such a line in place of the in-process one ([`Expectations::netns`]); the
 //! in-process run skips it.
@@ -36,9 +35,8 @@ pub(crate) const NETNS: &str = "netns:";
 pub(crate) enum Expected {
     Met,
     NotExercised,
-    /// Broken, as `seen`, by a promise of the ADR `adr`.
+    /// Broken, as `seen`.
     Unmet {
-        adr: String,
         seen: String,
     },
 }
@@ -52,10 +50,10 @@ impl Expected {
         }
     }
 
-    /// The word, and for `unmet` the ADR and what was seen.
+    /// The word, and for `unmet` what was seen.
     pub(crate) fn describe(&self) -> String {
         match self {
-            Expected::Unmet { adr, seen } => format!("unmet (ADR {adr}: {seen})"),
+            Expected::Unmet { seen } => format!("unmet ({seen})"),
             other => other.word().to_owned(),
         }
     }
@@ -109,22 +107,15 @@ impl Expectations {
                 "met" => Expected::Met,
                 "not-exercised" => Expected::NotExercised,
                 "unmet" => {
-                    let adr = next();
                     let seen = line
-                        .splitn(5, char::is_whitespace)
-                        .nth(4)
+                        .splitn(4, char::is_whitespace)
+                        .nth(3)
                         .unwrap_or_default()
                         .trim();
-                    if adr.is_empty() || seen.is_empty() {
-                        return Err(format!(
-                            "line {}: `unmet` needs the ADR that owns the row and what was seen",
-                            number + 1
-                        ));
+                    if seen.is_empty() {
+                        return Err(format!("line {}: `unmet` needs what was seen", number + 1));
                     }
-                    Expected::Unmet {
-                        adr: adr.into(),
-                        seen: seen.into(),
-                    }
+                    Expected::Unmet { seen: seen.into() }
                 }
                 other => {
                     return Err(format!(
@@ -223,12 +214,11 @@ fn expectations_read_their_lines_and_admit_what_the_whole_could_fold_into() -> R
         "# a comment\n\n\
          clear L1 met\n\
          clear L4 not-exercised clear links have no rate\n\
-         limited-9k6 L5 unmet 0019 n2 lost n3 at 61 s (seed 1)\n",
+         limited-9k6 L5 unmet n2 lost n3 at 61 s (seed 1)\n",
     )?;
     assert_eq!(
         expectations.get("limited-9k6", "L5"),
         Some(&Expected::Unmet {
-            adr: "0019".into(),
             seen: "n2 lost n3 at 61 s (seed 1)".into()
         })
     );
@@ -252,7 +242,7 @@ fn expectations_read_their_lines_and_admit_what_the_whole_could_fold_into() -> R
         expectations.admits_part("limited-9k6", "L5", &Verdict::Met),
         None
     );
-    assert!(Expectations::parse("clear L1 unmet 0019").is_err());
+    assert!(Expectations::parse("clear L1 unmet").is_err());
     assert!(Expectations::parse("clear L1 maybe").is_err());
     assert!(Expectations::parse("clear L1 met\nclear L1 met").is_err());
     let report = Report {
@@ -269,12 +259,9 @@ fn expectations_read_their_lines_and_admit_what_the_whole_could_fold_into() -> R
         ]
     );
     assert!(
-        Expected::Unmet {
-            adr: "0019".into(),
-            seen: "s".into()
-        }
-        .describe()
-        .contains("0019: s")
+        Expected::Unmet { seen: "s".into() }
+            .describe()
+            .contains("(s)")
     );
     Ok(())
 }

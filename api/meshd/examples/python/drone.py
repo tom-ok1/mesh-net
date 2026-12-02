@@ -1,4 +1,4 @@
-"""A client of meshd in Python, written against the generated stubs only (docs/adr/0027).
+"""A client of meshd in Python, written against the generated stubs only.
 
 Its types are the protobuf messages of acme.proto: acme.Drone, acme.GoTo,
 acme.Progress and acme.Arrived.

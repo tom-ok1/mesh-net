@@ -1,4 +1,4 @@
-# meshd's configuration file (docs/adr/0045): `meshd run --config <this file>`.
+# meshd's configuration file: `meshd run --config <this file>`.
 #
 # Every key is optional and is written here at its default, so removing a line
 # changes nothing. The five under [node] that have no default (seed_file,

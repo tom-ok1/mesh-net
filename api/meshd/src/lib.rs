@@ -1,4 +1,4 @@
-//! meshd, the mesh daemon (docs/adr/0027): one node of a mesh, served over gRPC on
+//! meshd, the mesh daemon: one node of a mesh, served over gRPC on
 //! a Unix domain socket so an application in any language publishes, subscribes,
 //! runs and serves tasks without Rust, a runner or a key.
 //!
@@ -9,7 +9,7 @@
 //! binary `meshd` starts a node from its command line ([`cli`]) and its
 //! configuration file ([`config`]), which become one [`settings::Run`] that says
 //! no more which of the two a value came from, and serves it; it also makes a node's seed file
-//! ([`keys`]) and prints the status of a running meshd ([`status`], docs/adr/0045).
+//! ([`keys`]) and prints the status of a running meshd ([`status`]).
 //!
 //! ```no_run
 //! use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};

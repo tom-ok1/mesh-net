@@ -1,4 +1,4 @@
-//! Member records as text (docs/adr/0044): one in hex, as `meshd issue` prints it,
+//! Member records as text: one in hex, as `meshd issue` prints it,
 //! and a file of them, one a line.
 
 use std::path::Path;

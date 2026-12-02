@@ -1,4 +1,4 @@
-//! The service of mesh.proto over a [`CoordinationHandle`] (docs/adr/0027). It holds
+//! The service of mesh.proto over a [`CoordinationHandle`]. It holds
 //! no state of its own and no type: every call maps to the node's raw operations,
 //! and every stream is built inside the call, so nothing is spawned.
 
@@ -39,7 +39,7 @@ impl MeshService {
 }
 
 /// A client's stream while it is open: logged at DEBUG when it opens and when it
-/// is dropped, however it ends (docs/adr/0029).
+/// is dropped, however it ends.
 struct OpenStream {
     call: &'static str,
     on: String,

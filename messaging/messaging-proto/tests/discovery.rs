@@ -1,4 +1,4 @@
-//! Discovery rules of docs/adr/0004-predefined-node-autoconnect.md, checked by feeding
+//! Discovery rules, checked by feeding
 //! one Discovery hand-made announcements and inspecting what it emits.
 
 mod members;
@@ -625,7 +625,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     Ok(())
 }
 
-// Sequence numbers that heal from copies held by peers (docs/adr/0006).
+// Sequence numbers that heal from copies held by peers.
 
 fn announces(outputs: &[DiscoveryOutput]) -> Vec<Vec<u8>> {
     outputs
@@ -1014,7 +1014,7 @@ fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
     Ok(())
 }
 
-// Neighbour limit, short-lived links and segments (docs/adr/0007).
+// Neighbour limit, short-lived links and segments.
 
 const SEG2: SegmentId = SegmentId::from_raw(2);
 

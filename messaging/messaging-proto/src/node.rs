@@ -49,7 +49,7 @@ impl LinkId {
 }
 
 /// One run of a node: a random value the composition draws once per process start
-/// and passes to [`Node::new`] (docs/adr/0021). The node signs it into its LSA, so
+/// and passes to [`Node::new`]. The node signs it into its LSA, so
 /// other nodes can tell one start of it from another. messaging-proto reads no
 /// randomness.
 ///
@@ -87,12 +87,11 @@ pub enum Output {
         /// The link to close.
         link: LinkId,
     },
-    /// Something for the owner of this node (docs/adr/0021): a message sent to it, a
+    /// Something for the owner of this node: a message sent to it, a
     /// publish on a topic it subscribes to, how one of its requests ended, or what it
     /// learned about another node.
     Event(Event),
-    /// Something the node dropped, ended or sent again, or a Data frame it relayed
-    /// (docs/adr/0024). The caller has nothing to do but report it.
+    /// Something the node dropped, ended or sent again, or a Data frame it relayed. The caller has nothing to do but report it.
     Diagnostic(Diagnostic),
 }
 
@@ -130,7 +129,7 @@ struct Entry {
     expires_at: Time,
 }
 
-/// One mesh node's protocol state (docs/adr/0003-mvp-link-state.md).
+/// One mesh node's protocol state.
 ///
 /// Every input takes the current time; nothing inside reads a clock.
 #[derive(Debug)]
@@ -167,7 +166,7 @@ impl Node {
     ///
     /// `started_ms` is the wall-clock time at process start in milliseconds since the
     /// Unix epoch, read once by the caller. Publishes number from `started_ms * 1000`,
-    /// so a restarted node continues above its previous seqs (ADR 0005). `run` names
+    /// so a restarted node continues above its previous seqs. `run` names
     /// this start of the node and is signed into every LSA it originates.
     ///
     /// # Errors
@@ -225,8 +224,7 @@ impl Node {
         self.run
     }
 
-    /// The members of this node's mesh: whose links, LSAs and publishes it takes
-    /// (docs/adr/0044).
+    /// The members of this node's mesh: whose links, LSAs and publishes it takes.
     #[must_use]
     pub fn membership(&self) -> &Membership {
         &self.members
@@ -235,8 +233,7 @@ impl Node {
     /// A link to the authenticated `peer` came up. It owes a Hello at once, which
     /// [`Node::poll_transmit`] makes when the link takes it.
     ///
-    /// The link layer has proven `peer` holds the key its member record binds it to
-    /// (ADR 0002, ADR 0044). A link to a node that is not a member or to this node
+    /// The link layer has proven `peer` holds the key its member record binds it to. A link to a node that is not a member or to this node
     /// itself is ignored.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
         if peer == self.node_id() || !self.members.contains(&peer) {
@@ -304,8 +301,7 @@ impl Node {
     }
 
     /// Publishes `payload` on `topic` to the subscribers of the topic that this node
-    /// knows, signed by this node, along the [`DeliveryTree`] from this node
-    /// (docs/adr/0013). It is never delivered here.
+    /// knows, signed by this node, along the [`DeliveryTree`] from this node. It is never delivered here.
     ///
     /// Returns the seq of the publish, or `None` if no known node with a path from
     /// this one subscribes to `topic`: then nothing is signed or sent.
@@ -412,7 +408,7 @@ impl Node {
 
     /// What every input ends with: links whose messages passed their limit end,
     /// requests past their deadline time out before any copy is sent, then
-    /// reachability is reported (docs/adr/0021, M18, M19; docs/adr/0026, S7).
+    /// reachability is reported (M18, M19; S7).
     fn after_input(&mut self, now: Time) {
         loop {
             self.end_overfull(now);
@@ -449,7 +445,7 @@ impl Node {
         }
     }
 
-    /// Counts what waited for a link that is gone (docs/adr/0026, S14).
+    /// Counts what waited for a link that is gone (S14).
     fn forget_link(&mut self, link: Option<LinkState>) {
         if let Some(link) = link {
             link.schedule.end(&mut self.tally.report(&mut self.outputs));
@@ -457,7 +453,7 @@ impl Node {
     }
 
     /// The next frame to send on `link`, made now, or `None` if nothing waits for it
-    /// (docs/adr/0026, S1 to S6). The caller asks when `link` can take a frame: at
+    /// (S1 to S6). The caller asks when `link` can take a frame: at
     /// once, or when the link took the last one. This is the only way a frame
     /// leaves the node. An LSA or a copy of a request found expired on the way is
     /// dropped and leaves as an [`Output::Diagnostic`].
@@ -719,7 +715,7 @@ impl Node {
 
     /// Reads `data` here or forwards it. A relayed copy of a request takes as its
     /// deadline the time it arrived plus the time left it carried, by this node's
-    /// clock (docs/adr/0026, S11).
+    /// clock (S11).
     fn on_data(&mut self, now: Time, arrived: LinkId, data: Data) {
         if data.dst == self.node_id() {
             self.deliver_here(data, Some(arrived));

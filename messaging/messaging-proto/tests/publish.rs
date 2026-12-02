@@ -1,5 +1,5 @@
-//! Publish rules of docs/adr/0013-publish-to-subscribers.md (acceptance and window as
-//! in docs/adr/0005), checked by feeding one Node signed and forged Publish frames and
+//! Publish rules (acceptance and window as
+//! in), checked by feeding one Node signed and forged Publish frames and
 //! LSAs, and inspecting what it emits.
 
 mod members;

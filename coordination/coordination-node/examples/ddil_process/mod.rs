@@ -1,4 +1,4 @@
-//! The netns run of docs/adr/0023 over processes: the node process (`node`) and the
+//! The netns run over processes: the node process (`node`) and the
 //! subscriber it installs (`trace`), the harness that plays a scenario over such
 //! processes (`harness`), the `ip` and `tc` invocations it makes (`netns`), what
 //! it does when (`plan`), and the record of the link layer of each cell played on

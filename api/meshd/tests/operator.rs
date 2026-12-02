@@ -1,6 +1,6 @@
-//! docs/adr/0045: meshd as an operator runs it without writing Rust. `meshd keygen`
+//! Meshd as an operator runs it without writing Rust. `meshd keygen`
 //! makes each node's seed and the issuer's, `meshd issue` admits each node to the
-//! mesh (docs/adr/0044), a TOML file says what `meshd run` is told and how the node
+//! mesh, a TOML file says what `meshd run` is told and how the node
 //! is tuned, `meshd check-config` says whether run would take it, and
 //! `meshd status` prints what a running meshd sees.
 

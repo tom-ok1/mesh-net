@@ -25,7 +25,7 @@ pub fn public_key(seed: [u8; 32]) -> [u8; 32] {
 }
 
 /// A node's private signing key, with the number and the mesh its member record gives
-/// it (docs/adr/0044).
+/// it.
 ///
 /// Not `Clone`, and its `Debug` output never shows the secret. The secret is zeroized on drop.
 ///
@@ -88,7 +88,7 @@ impl NodeKey {
         self.signing.verifying_key().to_bytes()
     }
 
-    /// Signs an LSA whose origin is this node, in its run `run` (docs/adr/0021).
+    /// Signs an LSA whose origin is this node, in its run `run`.
     ///
     /// The origin is not a parameter, so a node cannot sign on behalf of another.
     ///
@@ -131,7 +131,7 @@ impl NodeKey {
         })
     }
 
-    /// Signs an announcement of this node's own addresses (docs/adr/0004).
+    /// Signs an announcement of this node's own addresses.
     ///
     /// ```
     /// use messaging_identity::{Issuer, Membership, NodeKey};
@@ -160,7 +160,7 @@ impl NodeKey {
         })
     }
 
-    /// Signs a payload this node publishes on a topic (docs/adr/0013).
+    /// Signs a payload this node publishes on a topic.
     ///
     /// ```
     /// use messaging_identity::{Issuer, Membership, NodeKey};
@@ -209,7 +209,7 @@ impl fmt::Debug for NodeKey {
 }
 
 /// The key that admits nodes to a mesh: it signs the member record that binds a
-/// node's number to its public key (docs/adr/0044). It is not a node's key.
+/// node's number to its public key. It is not a node's key.
 ///
 /// ```
 /// use messaging_identity::{Issuer, Membership};
@@ -247,7 +247,7 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidKeyError`] if `public_key` is not usable (docs/adr/0003).
+    /// Returns [`InvalidKeyError`] if `public_key` is not usable.
     pub fn issue(
         &self,
         mesh: MeshId,

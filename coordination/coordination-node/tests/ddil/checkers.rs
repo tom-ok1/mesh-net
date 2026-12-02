@@ -1,11 +1,11 @@
-//! The checkers: one function per row of docs/adr/0019 that docs/adr/0023 gives a
+//! The checkers: one function per row checked by a
 //! run, each reading only a transcript, so the same checker judges both runs. A
 //! checker sees what an application sees, and the scenario's own marks. It finds
 //! the row's instances in the transcript, judges each, and gives one [`Verdict`]: any
 //! instance that breaks the row makes it `Unmet`, and a transcript with no instance
 //! leaves it `NotExercised`. A row that is a bound is also measured: the measure is
-//! the worst instance, and the verdict compares each instance with the bound that
-//! docs/adr/0031 gives it on the run's condition ([`Bounds`]).
+//! the worst instance, and the verdict compares each instance with the bound it has
+//! on the run's condition ([`Bounds`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,12 +64,11 @@ pub(crate) const ROWS: [(&str, Checker); 13] = [
     ("T7", t7),
 ];
 
-/// The rows about a link slower than its load (docs/adr/0023, Which run checks which
-/// row), judged after [`ROWS`]. They read the condition the run records at its start
+/// The rows about a link slower than its load, judged after [`ROWS`]. They read the condition the run records at its start
 /// (`Mark::Condition`), and are not exercised without one.
 pub(crate) const SHAPED_ROWS: [(&str, Checker); 3] = [("L4", l4), ("L5", l5), ("L6", l6)];
 
-/// The rows of docs/adr/0019 whose number docs/adr/0031 fills in, judged against
+/// The rows whose number is a bound, judged against
 /// their [`Bounds`] after [`SHAPED_ROWS`]: met when every instance is within its
 /// bound. L7, L8 and N6 are exercised only where the netns run gives them: a path
 /// that loses packets, lost beacons, a node that is a process of its own.
@@ -83,7 +82,7 @@ pub(crate) const BOUND_ROWS: [(&str, Checker); 7] = [
     ("N6", n6_bound),
 ];
 
-/// The rows only the netns run exercises (docs/adr/0023, Which run checks which
+/// The rows only the netns run exercises (Which run checks which
 /// row): the in-process run cannot lose packets or beacons, and its nodes share one
 /// process. V2 does not compare them.
 pub(crate) const NETNS_ROWS: [&str; 3] = ["L7", "L8", "N6"];
@@ -203,16 +202,15 @@ fn judge_bound(
 /// unit of L8's bound.
 pub(crate) const ANNOUNCE_MS: Millis = 5_000;
 
-/// A link of this rate or slower gets the bounds of `limited-9k6` (docs/adr/0031,
-/// docs/adr/0041): what it shows is a backlog of the load and QUIC's handshake,
+/// A link of this rate or slower gets the bounds of `limited-9k6`: what it shows is a backlog of the load and QUIC's handshake,
 /// not a figure of the protocol.
 pub(crate) const SLOW_LINK_BPS: u64 = 9_600;
 
-/// The bounds of docs/adr/0019 that docs/adr/0031 fills in, for one condition. Each
+/// The bounds, for one condition. Each
 /// is what three seeds of the in-process run gave, with a margin, and not a model of
 /// the protocol; those of L7, L8 and N6, which only the netns run gives, are figured
 /// from the protocol's timers and wait for their first run in CI; that of N2 on a
-/// slow link is what the netns run gave, with a margin (docs/adr/0041).
+/// slow link is what the netns run gave, with a margin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bounds {
     /// Contact to adjacency: 5 s and six times the one-way delay.
@@ -248,9 +246,8 @@ pub(crate) const SLOW_V1_MS: Millis = 12_000;
 /// How many announce intervals L8 allows.
 pub(crate) const L8_INTERVALS: Millis = 8;
 
-/// The most memory a node's process may hold at its peak, in KiB (docs/adr/0019,
-/// N6): a debug build of the node process, five nodes in a line, figured with a
-/// margin over the limits of a link (docs/adr/0026: about 5 MiB a link) and what a
+/// The most memory a node's process may hold at its peak, in KiB (N6): a debug build of the node process, five nodes in a line, figured with a
+/// margin over the limits of a link (about 5 MiB a link) and what a
 /// process holds before its first link.
 pub(crate) const PEAK_KIB: u64 = 64 * 1_024;
 
@@ -379,7 +376,7 @@ impl<'a> View<'a> {
     }
 
     /// Whether the last sample of `node` before `at` lists task `task`: the node still
-    /// holds it (docs/adr/0021, A10: an author forgets a lost task 60 s after, once
+    /// holds it (A10: an author forgets a lost task 60 s after, once
     /// its requests have ended).
     fn holds_task(&self, node: usize, task: &str, at: Millis) -> bool {
         let Some(sampled) = self
@@ -1722,7 +1719,7 @@ fn t7_unreachable(
 
 /// T7: the author reports a task lost when its owner restarts or stays unreachable
 /// longer than the grace period, and reports it again when a later Status arrives
-/// while it still holds the task (docs/adr/0021, A10). A task whose owner is its
+/// while it still holds the task (A10). A task whose owner is its
 /// author, which a node creates for an id it publishes itself, has no owner to lose.
 /// A task the author still reports lost when its owner goes out of reach or stops
 /// again is not lost again.
@@ -1811,7 +1808,7 @@ pub(crate) fn t7(transcript: &Transcript) -> Verdict {
 /// long it was given from that fault, to the end of its lifetime, of the run or of the
 /// run of its author or owner, whichever came first. A task never seen so whose owner
 /// was down when it was created is left to T7: the owner's next run never held it,
-/// and its author reports it lost (docs/adr/0021, A10).
+/// and its author reports it lost (A10).
 fn v1_instances(view: &View<'_>) -> (Vec<Timed>, Vec<Unfinished>) {
     let mut instances = Vec::new();
     let mut unfinished = Vec::new();

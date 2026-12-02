@@ -1,5 +1,5 @@
 //! Two nodes over a QUIC link of 9 600 bit/s each way, loaded above its rate, the
-//! `limited-9k6` profile of docs/adr/0023 under its nominal load (docs/adr/0039). Each
+//! `limited-9k6` profile under its nominal load. Each
 //! node is started as an application starts it, over QUIC on 127.0.0.1, and its link
 //! runs through a relay that carries every datagram across the in-memory radio, shaped
 //! to 9 600 bit/s each way, and counts each datagram 62 bytes longer, as netem counts
@@ -14,7 +14,7 @@
 //!
 //! The same two nodes also play a path late by 250 ms each way with no limit of rate,
 //! each publishing a body larger than a link's congestion window when it starts, once
-//! a second (docs/adr/0039).
+//! a second.
 
 mod common;
 

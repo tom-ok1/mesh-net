@@ -22,7 +22,7 @@ pub enum Delivery {
     Notification,
 }
 
-/// Why an entity lost to the record held (docs/adr/0011).
+/// Why an entity lost to the record held.
 ///
 /// ```
 /// use coordination_proto::EntityDrop;
@@ -37,7 +37,7 @@ pub enum EntityDrop {
     OwnedElsewhere,
 }
 
-/// Why a Create failed the owner's checks (docs/adr/0021, O1 to O3).
+/// Why a Create failed the owner's checks (O1 to O3).
 ///
 /// ```
 /// use coordination_proto::CreateDrop;
@@ -55,7 +55,7 @@ pub enum CreateDrop {
     NotPublished,
 }
 
-/// Why a Cancel failed the owner's checks (docs/adr/0021, A4).
+/// Why a Cancel failed the owner's checks (A4).
 ///
 /// ```
 /// use coordination_proto::CancelDrop;
@@ -73,7 +73,7 @@ pub enum CancelDrop {
     OtherOwner,
 }
 
-/// Why a Status was not applied (docs/adr/0021, A2).
+/// Why a Status was not applied (A2).
 ///
 /// ```
 /// use coordination_proto::StatusDrop;
@@ -109,7 +109,7 @@ pub enum AnswerDrop {
     NotAnAnswer,
 }
 
-/// What the engine dropped, named by what it read of it (docs/adr/0024). Every
+/// What the engine dropped, named by what it read of it. Every
 /// variant grows one of the engine's [`Counters`], and each count but
 /// `bodies_undecodable` grows only with one. A diagnostic holds ids, node ids,
 /// versions and a reason, never a body, a spec or a detail.

@@ -1,4 +1,4 @@
-//! docs/adr/0019 (T1, T4, T6, T7, T9) and docs/adr/0021 at coordination-node: tasks
+//! T1, T4, T6, T7 and T9 at coordination-node: tasks
 //! whose owner is out of range, restarts, or was reachable before coordination
 //! started. A is the author and C the owner; one test adds the relay B. Every node
 //! runs over messaging-link-memory under paused tokio time with fast messaging
@@ -442,7 +442,7 @@ async fn a_task_whose_owner_stays_out_of_range_is_lost_after_the_grace_period_an
 /// owner that starts every task it is offered and ends cancelled every task whose
 /// cancel it is told of. When the owner comes back into range its mesh node sends
 /// the Create before the Cancel, so the owner may offer the task first: the rules
-/// let the agent start it then (docs/adr/0019, T3 covers only a cancel that arrives
+/// let the agent start it then (T3 covers only a cancel that arrives
 /// first). Promised either way: the task is offered at most once, an agent that
 /// started it is told of the cancel once, and it ends cancelled at both ends.
 #[tokio::test(start_paused = true)]

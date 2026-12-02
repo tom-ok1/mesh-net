@@ -1,15 +1,14 @@
-//! An in-memory radio implementing the link contract of messaging-link (docs/adr/0015): raw
+//! An in-memory radio implementing the link contract of messaging-link: raw
 //! channels ([`RadioTransport`]) and a beacon ([`RadioBeacon`]) between nodes of one
 //! process, with no socket. Hand them to messaging-node's `start_with` or
-//! `start_with_static`, which secures every channel with the same TLS 1.3 as over QUIC
-//! (docs/adr/0009); the radio itself knows no keys.
+//! `start_with_static`, which secures every channel with the same TLS 1.3 as over QUIC; the radio itself knows no keys.
 //!
 //! The nodes share one [`Air`], a table of which stations are in range of each other,
 //! which can change while they run. Taking two stations out of range silences their
 //! channels for good, as a channel may go silent but never resume after a gap, and
 //! keeps their beacon datagrams from arriving; once back in range they link anew.
 //!
-//! The [`Air`] also gives each ordered pair of stations a [`Shape`] (docs/adr/0023): a
+//! The [`Air`] also gives each ordered pair of stations a [`Shape`]: a
 //! delay that varies, a rate, how many bytes may wait to cross, a stall, and a share of
 //! beacon datagrams lost. A channel stays reliable and ordered whatever its shape. What
 //! varies is drawn from the seed of the [`Air`], and time is the clock of the tokio
@@ -85,8 +84,7 @@ pub const RADIO: Interface = Interface::from_index(1);
 
 const DEFAULT_SEED: u64 = 0x6d65_7368_2d6e_6574;
 
-/// How the air carries what one station sends to another, in one direction
-/// (docs/adr/0023). The default carries everything at once and loses nothing.
+/// How the air carries what one station sends to another, in one direction. The default carries everything at once and loses nothing.
 ///
 /// ```
 /// use std::time::Duration;
@@ -115,7 +113,7 @@ pub struct Shape {
     /// `None` for no limit. A sender whose channel holds that many waits in
     /// [`LinkSender::send`] until a message has been received; a channel holding
     /// nothing always takes one more message, however large. This is the number of
-    /// bytes the contract of messaging-link says a link may hold (docs/adr/0026, L17);
+    /// bytes the contract of messaging-link says a link may hold (L17);
     /// with `None` the radio states no such number.
     pub waiting_bytes: Option<usize>,
     /// The share of beacon datagrams lost, per mille, drawn per datagram from the seed

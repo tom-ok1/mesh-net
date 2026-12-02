@@ -1,8 +1,8 @@
 use std::fmt;
 
-/// The default of [`Config::link_message_bytes`]: 4 MiB (docs/adr/0026, S7).
+/// The default of [`Config::link_message_bytes`]: 4 MiB (S7).
 pub const LINK_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-/// The default of [`Config::link_publish_bytes`]: 1 MiB (docs/adr/0026, S8).
+/// The default of [`Config::link_publish_bytes`]: 1 MiB (S8).
 pub const LINK_PUBLISH_BYTES: usize = 1024 * 1024;
 
 /// Protocol timing and relay parameters.
@@ -38,11 +38,11 @@ pub struct Config {
     pub default_ttl: u8,
     /// The most bytes the requests, responses and notifications waiting for one link
     /// may add up to, as encoded frames. A link they pass it on is ended
-    /// (docs/adr/0026, S7).
+    /// (S7).
     pub link_message_bytes: usize,
     /// The most bytes the publishes waiting for one link may add up to, as encoded
     /// frames. To hold one more, the publish that waited longest is dropped
-    /// (docs/adr/0026, S8).
+    /// (S8).
     pub link_publish_bytes: usize,
 }
 

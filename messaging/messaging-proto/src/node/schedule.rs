@@ -85,7 +85,7 @@ impl<K: Ord + Clone, V> Places<K, V> {
     }
 }
 
-/// The identity of a message that a newer one replaces (docs/adr/0026, S4).
+/// The identity of a message that a newer one replaces (S4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MessageKey {
     Copy {
@@ -101,7 +101,7 @@ enum MessageKey {
 
 /// A request, response or notification waiting for a link. `deadline` is set for a
 /// copy of a request, of this node or relayed: its time left is written when it is
-/// taken (docs/adr/0026, S10, S11).
+/// taken (S10, S11).
 #[derive(Debug, Clone)]
 struct Message {
     data: Data,
@@ -139,9 +139,9 @@ pub(super) enum Taken {
     Frame(Frame),
 }
 
-/// What a node means to send on one link, by identity, in the three classes of
-/// docs/adr/0026 (S1 to S9). Whatever it replaces, drops or leaves unsent is recorded
-/// through the [`Report`] its methods take (docs/adr/0024).
+/// What a node means to send on one link, by identity, in three classes
+/// (S1 to S9). Whatever it replaces, drops or leaves unsent is recorded
+/// through the [`Report`] its methods take.
 #[derive(Debug, Clone)]
 pub(super) struct Schedule {
     link: LinkId,
@@ -171,7 +171,7 @@ impl Schedule {
     }
 
     /// Ends the schedule with its link and records what still waited, a Hello owed
-    /// counting as one frame (docs/adr/0026, S14). Records nothing if nothing waited.
+    /// counting as one frame (S14). Records nothing if nothing waited.
     pub(super) fn end(self, report: &mut Report<'_>) {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (mut requests, mut responses, mut notifications) = (0, 0, 0);
@@ -213,7 +213,7 @@ impl Schedule {
     }
 
     /// Puts a request for the LSA of its origin in the control class, after the
-    /// Hello and before the LSAs (docs/adr/0030, P4). The caller queues none for an
+    /// Hello and before the LSAs (P4). The caller queues none for an
     /// origin one waits for.
     pub(super) fn queue_lsa_request(&mut self, request: LsaRequest) {
         self.lsa_requests.push(Some(request.origin), request);
@@ -312,7 +312,7 @@ impl Schedule {
 
     /// Removes the waiting copy of request `id` of this node `me`, if one waits, and
     /// records it: as expired if its request reached its deadline, else as ended
-    /// (docs/adr/0026, S5).
+    /// (S5).
     pub(super) fn remove_copy(
         &mut self,
         me: NodeId,

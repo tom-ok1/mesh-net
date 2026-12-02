@@ -1,5 +1,5 @@
 //! The members of a test mesh: node `i` holds the key of seed `seeds[i]` and the
-//! number `i + 1`, its record signed by a test issuer (docs/adr/0044).
+//! number `i + 1`, its record signed by a test issuer.
 
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_wire::{MeshId, NodeId};

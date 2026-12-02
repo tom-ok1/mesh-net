@@ -1,11 +1,11 @@
 //! The digest of a cell's link-layer record ([`super::link_layer`]), which the CI
-//! job prints when a share fails (docs/adr/0036): the changes of a neighbour to a
+//! job prints when a share fails: the changes of a neighbour to a
 //! state in which it does not answer, or not yet (DELAY, PROBE, INCOMPLETE,
 //! FAILED), on the cell's clock; the states the monitor reported on each
 //! interface; each qdisc's largest backlog and its drops; and the counters that
 //! are not zero at the end. When there are more changes than [`CHANGES`], those to
 //! INCOMPLETE or FAILED are listed first and the others fill what is left, in the
-//! order of time (docs/adr/0036).
+//! order of time.
 //!
 //! It reads leniently: a line it does not know is skipped and a number it cannot
 //! read is left out, so a change in what `ip`, `tc` or `nstat` print shortens the

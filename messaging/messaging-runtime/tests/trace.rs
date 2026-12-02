@@ -1,4 +1,4 @@
-//! What the runtime emits through `tracing` (docs/adr/0024): its spans with their
+//! What the runtime emits through `tracing`: its spans with their
 //! fields and parents, and its events with their level, fields and span, captured
 //! by a subscriber each test installs as its thread's default. The runtimes run over
 //! an in-memory transport with tokio's clock paused.
@@ -898,7 +898,7 @@ fn publish_len(topic: &[u8]) -> TestResult<usize> {
     .encoded_len())
 }
 
-/// ADR 0026, S7: the messages waiting for a stalled link pass its limit in bytes,
+/// S7: the messages waiting for a stalled link pass its limit in bytes,
 /// which is what `full-queue` names now.
 #[tokio::test(start_paused = true)]
 async fn a_link_ended_at_a_full_writer_queue_warns_and_closes_with_full_queue() -> TestResult {
@@ -949,7 +949,7 @@ async fn stalled_toward_a_subscriber(plan: &Plan) -> TestResult<Running> {
     Ok(running)
 }
 
-/// ADR 0024 with ADR 0026, S6: a publish replaced at a link by a newer one of its
+/// S6: a publish replaced at a link by a newer one of its
 /// topic is the protocol working on a thin link, one DEBUG that names it in the span
 /// of the link, and no WARN.
 #[tokio::test(start_paused = true)]
@@ -998,7 +998,7 @@ async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn()
     Ok(())
 }
 
-/// ADR 0024 with ADR 0026, S8: the publish dropped because the publishes waiting
+/// S8: the publish dropped because the publishes waiting
 /// for a link passed its limit in bytes is lost with nothing newer standing for it,
 /// one WARN with the reason `full-queue` that names it, in the span of the link.
 #[tokio::test(start_paused = true)]
@@ -1042,7 +1042,7 @@ async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -
     Ok(())
 }
 
-/// ADR 0024 with ADR 0026, S14: when a link ends, what its schedule still held is one
+/// S14: when a link ends, what its schedule still held is one
 /// WARN that counts the frames and the messages among them, and the frame its writer
 /// had taken and not sent is one WARN of the runtime, both in the span of the link.
 #[tokio::test(start_paused = true)]
@@ -1095,7 +1095,7 @@ async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> 
     Ok(())
 }
 
-/// ADR 0024 with ADR 0026, Giving up a request: an abandoned request closes its span
+/// Giving up a request: an abandoned request closes its span
 /// at the call, with one DEBUG inside it and the copy it left unsent named there, and
 /// never warns that it timed out.
 #[tokio::test(start_paused = true)]

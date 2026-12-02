@@ -1,4 +1,4 @@
-//! The Unix domain socket meshd serves on (docs/adr/0027): whoever may open the
+//! The Unix domain socket meshd serves on: whoever may open the
 //! file may use the node.
 
 use std::future::Future;

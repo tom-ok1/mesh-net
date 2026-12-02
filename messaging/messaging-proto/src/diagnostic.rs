@@ -36,7 +36,7 @@ impl MessageClass {
     }
 }
 
-/// Why a relay could not send a Data frame on (docs/adr/0021, M17).
+/// Why a relay could not send a Data frame on (M17).
 ///
 /// ```
 /// use messaging_proto::Unroutable;
@@ -51,7 +51,7 @@ pub enum Unroutable {
     NoTtl,
 }
 
-/// Why a request ended without an answer (docs/adr/0021, M5, M18).
+/// Why a request ended without an answer (M5, M18).
 ///
 /// ```
 /// use messaging_proto::Timeout;
@@ -67,7 +67,7 @@ pub enum Timeout {
 }
 
 /// Why a publish that waited for a link, or that came to wait for one, was dropped
-/// (docs/adr/0026, S6, S8).
+/// (S6, S8).
 ///
 /// ```
 /// use messaging_proto::PublishDrop;
@@ -86,7 +86,7 @@ pub enum PublishDrop {
     Full,
 }
 
-/// Why a request for an LSA was neither answered nor sent on (docs/adr/0030, P3).
+/// Why a request for an LSA was neither answered nor sent on (P3).
 ///
 /// ```
 /// use messaging_proto::LsaRequestDrop;
@@ -110,7 +110,7 @@ pub enum LsaRequestDrop {
 }
 
 /// What the node dropped, ended or sent again, or a Data frame it relayed, named by
-/// what the protocol read of it (docs/adr/0024). Every variant but
+/// what the protocol read of it. Every variant but
 /// [`Diagnostic::Relayed`] grows one of the node's [`Counters`], and each count grows
 /// only with one: by one, or for [`Diagnostic::UnsentAtLinkEnd`] by the frames it
 /// names. A diagnostic holds ids, node ids, numbers and a reason, never a
@@ -353,7 +353,7 @@ pub enum Diagnostic {
     },
     /// This node asked on `link` for the LSA of `origin`: a message stamped with a
     /// run of `origin` other than the one it keeps arrived on it
-    /// (`lsa_requests_sent`, docs/adr/0030).
+    /// (`lsa_requests_sent`).
     LsaRequested {
         /// The node whose LSA was asked for.
         origin: NodeId,

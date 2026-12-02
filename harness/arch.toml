@@ -17,24 +17,24 @@
 
 [[forbid]]
 rule = "R-018"
-why = "Pure crates and the link contract name no tracing or logging crate (docs/adr/0024): `tracing` writes to a dispatcher global to the process. Say what happened as a value in the crate's outputs, or return the error, and let messaging-runtime or coordination-node emit it."
+why = "Pure crates and the link contract name no tracing or logging crate: `tracing` writes to a dispatcher global to the process. Say what happened as a value in the crate's outputs, or return the error, and let messaging-runtime or coordination-node emit it."
 crates = ["model", "messaging-wire", "messaging-identity", "messaging-proto", "messaging-sim", "coordination-proto", "coordination-sim", "messaging-link"]
 transitive = ["tracing*", "log"]
 
 [[forbid]]
 rule = "R-019"
-why = "No product crate installs an exporter (docs/adr/0024): which backend and sampling is the application's choice. Emit through `tracing` only; the application installs the exporter, and tests may install one through a dev-dependency."
+why = "No product crate installs an exporter: which backend and sampling is the application's choice. Emit through `tracing` only; the application installs the exporter, and tests may install one through a dev-dependency."
 transitive = ["tracing-opentelemetry", "opentelemetry*"]
 
 [[forbid]]
 rule = "R-019"
-why = "No library installs a subscriber (docs/adr/0024): which format and filter is the application's choice. Emit through `tracing` only; the application installs the subscriber, and tests may install one through a dev-dependency. Only meshd, the binary that is its process's entry point, installs one (docs/adr/0029); another such binary needs its own ADR."
+why = "No library installs a subscriber: which format and filter is the application's choice. Emit through `tracing` only; the application installs the subscriber, and tests may install one through a dev-dependency. Only meshd, the binary that is its process's entry point, installs one; another such binary needs its own ADR."
 except = ["meshd"]
 transitive = ["tracing-subscriber"]
 
 [crate.model]
 rule = "R-010"
-why = "model holds what the coordination and messaging layers share (docs/adr/0022): the plain values of the messaging contract (docs/adr/0012) and the port `Messaging`. No I/O, no async runtime, no OS randomness, and no frame."
+why = "model holds what the coordination and messaging layers share: the plain values of the messaging contract and the port `Messaging`. No I/O, no async runtime, no OS randomness, and no frame."
 workspace-deps = []
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-link", "messaging-wire"]
 
@@ -64,7 +64,7 @@ forbid-transitive = ["quinn", "rustls", "socket2"]
 
 [crate.messaging-link-tls]
 rule = "R-012"
-why = "TLS for links (docs/adr/0009): shared by QUIC and by the layer that secures raw links; it implements messaging-link and nothing above it, and names no concrete link."
+why = "TLS for links: shared by QUIC and by the layer that secures raw links; it implements messaging-link and nothing above it, and names no concrete link."
 workspace-deps = ["messaging-link", "messaging-identity"]
 forbid-transitive = ["messaging-proto", "messaging-runtime", "quinn", "messaging-link-quinn"]
 
@@ -76,7 +76,7 @@ forbid-transitive = ["messaging-proto", "messaging-runtime"]
 
 [crate.messaging-link-memory]
 rule = "R-012"
-why = "An in-memory link for tests (docs/adr/0015): it implements messaging-link and nothing above it, and holds no TLS; messaging-node secures its channels."
+why = "An in-memory link for tests: it implements messaging-link and nothing above it, and holds no TLS; messaging-node secures its channels."
 workspace-deps = ["messaging-link"]
 forbid-transitive = ["quinn", "rustls", "messaging-proto", "messaging-runtime"]
 
@@ -94,35 +94,35 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging
 
 [crate.messaging-node]
 rule = "R-012"
-why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by coordination-node and by other processes (docs/adr/0005, docs/adr/0018)."
+why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by coordination-node and by other processes."
 workspace-deps = ["model", "messaging-runtime", "messaging-link", "messaging-link-quinn", "messaging-link-tls", "messaging-proto", "messaging-wire", "messaging-identity"]
 
 [crate.coordination-proto]
 rule = "R-011"
-why = "coordination-proto is sans-IO like messaging-proto: deliveries, time and the task id seed arrive as inputs (docs/adr/0011). It names no messaging crate, only the plain values of model, and never sees a frame (docs/adr/0012, docs/adr/0022)."
+why = "coordination-proto is sans-IO like messaging-proto: deliveries, time and the task id seed arrive as inputs. It names no messaging crate, only the plain values of model, and never sees a frame."
 workspace-deps = ["model"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-wire"]
 
 [crate.coordination-sim]
 rule = "R-013"
-why = "coordination-sim is deterministic: one coordination-proto engine per node of a messaging-sim network, no runtime, sockets or OS randomness (docs/adr/0011)."
+why = "coordination-sim is deterministic: one coordination-proto engine per node of a messaging-sim network, no runtime, sockets or OS randomness."
 workspace-deps = ["coordination-proto", "messaging-sim", "model"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-runtime", "messaging-link", "messaging-node"]
 
 [crate.coordination-node]
 rule = "R-012"
-why = "coordination-node is the coordination layer's composition: it drives coordination-proto over model's port `Messaging` (docs/adr/0022), and messaging-node, the only messaging crate it names, composes the node `start(Config)` builds and gives its notices and start error (docs/adr/0010, docs/adr/0011, docs/adr/0015)."
+why = "coordination-node is the coordination layer's composition: it drives coordination-proto over model's port `Messaging`, and messaging-node, the only messaging crate it names, composes the node `start(Config)` builds and gives its notices and start error."
 workspace-deps = ["model", "coordination-proto", "messaging-node"]
 
 [crate.api-grpc]
 rule = "R-014"
-why = "api-grpc is the contract of meshd (docs/adr/0027): mesh.proto and the stubs generated from it, with no logic. It names no workspace crate, so a client builds it without the node, and a pure contract brings no node, link or transport of the mesh."
+why = "api-grpc is the contract of meshd: mesh.proto and the stubs generated from it, with no logic. It names no workspace crate, so a client builds it without the node, and a pure contract brings no node, link or transport of the mesh."
 workspace-deps = []
 forbid-transitive = ["coordination-node", "coordination-proto", "messaging-node", "messaging-runtime", "quinn", "rustls"]
 
 [crate.meshd]
 rule = "R-014"
-why = "meshd is the daemon (docs/adr/0027): it serves the contract of api-grpc over the raw interface of coordination-node and names no messaging crate; what it needs from below, the seed to NodeId function among it, coordination-node re-exports."
+why = "meshd is the daemon: it serves the contract of api-grpc over the raw interface of coordination-node and names no messaging crate; what it needs from below, the seed to NodeId function among it, coordination-node re-exports."
 workspace-deps = ["api-grpc", "coordination-node"]
 
 [crate.xtask]

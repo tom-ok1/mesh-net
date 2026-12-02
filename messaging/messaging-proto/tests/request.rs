@@ -1,4 +1,4 @@
-//! Requests and reachability (docs/adr/0021, M1 to M6, M10, M15 to M21), checked by
+//! Requests and reachability (M1 to M6, M10, M15 to M21), checked by
 //! feeding one node hand-made frames.
 
 mod common;
@@ -857,7 +857,7 @@ fn a_request_keeps_its_stamp_on_every_retry() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0026, Giving up a request: an abandoned request is removed and gives no
+/// Giving up a request: an abandoned request is removed and gives no
 /// result; its waiting copy leaves unsent and is counted, no copy follows, and a
 /// response that arrives later matches nothing and is counted (M15).
 #[test]

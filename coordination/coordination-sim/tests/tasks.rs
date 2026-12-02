@@ -1,6 +1,6 @@
 //! Tasks over requests, notifications and channels: the coordination-sim items of
-//! docs/adr/0021, "Done when", and the rows T1, T3, T4, T6, T7, T9 and T10 of
-//! docs/adr/0019, on a line, a ring and a 100-node mesh. Every reader subscribes to
+//! "Done when", and the rows T1, T3, T4, T6, T7, T9 and T10 of
+//! On a line, a ring and a 100-node mesh. Every reader subscribes to
 //! every entity, and every node reads its own clock, offset by up to four hours. A
 //! partition cuts every link of the owner; a fault on a task's messages acts below
 //! the mesh nodes. A failure names the seed and the topology.
@@ -256,7 +256,7 @@ impl Net {
         changes
     }
 
-    /// docs/adr/0019, T10, from the logs of what each engine handed its mesh node:
+    /// T10: from the logs of what each engine handed its mesh node:
     /// the author sent one Create request, at most one Cancel request and nothing
     /// else for the task; the owner one notification per change while RUNNING, one
     /// DONE request if the task ended and none otherwise, and nothing else.
@@ -375,7 +375,7 @@ fn every(shapes: &[Shape], seeds: std::ops::Range<u64>, scenario: fn(u64, Shape)
     Ok(())
 }
 
-/// A state that never moves back and nothing after DONE (docs/adr/0019, T1).
+/// A state that never moves back and nothing after DONE (T1).
 fn never_backwards(net: &Net, views: &[TaskView]) -> R {
     let rank = |s: TaskState| match s {
         TaskState::Pending => 0,
@@ -401,7 +401,7 @@ fn never_backwards(net: &Net, views: &[TaskView]) -> R {
 }
 
 /// The detail of every RUNNING view counts up: an older one never replaces a newer
-/// (docs/adr/0019, T1).
+/// (T1).
 fn details_never_go_back(net: &Net, views: &[TaskView]) -> R {
     let counts: Vec<u64> = views
         .iter()
@@ -646,7 +646,7 @@ fn after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun
             net.request_end(net.author, id, Purpose::Create),
             Some(RequestEnd::Answered(Some(_)))
         ) && !net.create_waits(id),
-        "the Create request had not ended before the restart (docs/adr/0019, T8)",
+        "the Create request had not ended before the restart (T8)",
     )?;
     let owner = net.owner;
     let r = net.sim.restart(owner, 0);
@@ -908,7 +908,7 @@ fn a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost_on_1
 }
 
 /// The owner answers a Create once it has opened the task's channel, so the response
-/// carries the channel's stamp (docs/adr/0021, The engine; M7). Answered before the
+/// carries the channel's stamp (M7). Answered before the
 /// channel opened, it would name no channel.
 fn the_response_to_a_create_names_the_tasks_channel(seed: u64, shape: Shape) -> R {
     let mut net = Net::new(seed, shape)?;
@@ -988,7 +988,7 @@ fn first_status_by_notification(seed: u64, shape: Shape) -> R<(Net, TaskId, Rc<C
     Ok((net, id, copies, after))
 }
 
-/// docs/adr/0026, A11 and "Giving up a request": once the author applied the first
+/// A11 and "Giving up a request": once the author applied the first
 /// Status, it gives up the Create, and no copy of it reaches the owner again.
 fn after_the_first_status_no_further_copy_of_the_create_is_sent(seed: u64, shape: Shape) -> R {
     let (mut net, id, copies, after) = first_status_by_notification(seed, shape)?;
@@ -1028,8 +1028,8 @@ fn after_the_first_status_no_further_copy_of_the_create_is_sent_on_line_and_ring
     )
 }
 
-/// docs/adr/0026, A11: a partition of the owner that heals after the first Status
-/// sends no copy of the given-up Create again (docs/adr/0021, M19).
+/// A11: a partition of the owner that heals after the first Status
+/// sends no copy of the given-up Create again (M19).
 fn after_the_first_status_a_healed_partition_sends_no_copy_of_the_create(
     seed: u64,
     shape: Shape,

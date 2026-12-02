@@ -1,4 +1,4 @@
-//! A subscriber that captures what `tracing` emits (docs/adr/0024): each span with
+//! A subscriber that captures what `tracing` emits: each span with
 //! its name, target, fields, parent and whether it closed, and each event with its
 //! level, target, fields and span. A test installs it as its thread's default. The
 //! tests of messaging-runtime and of coordination-node share this module, the latter

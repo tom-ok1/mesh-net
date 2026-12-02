@@ -1,6 +1,5 @@
 //! The runtime over an in-memory transport, with tokio's clock paused so runs are
-//! deterministic and fast. Each test owns its runtimes and turns them itself
-//! (docs/adr/0017-owned-messaging-node.md).
+//! deterministic and fast. Each test owns its runtimes and turns them itself.
 
 mod members;
 
@@ -183,7 +182,7 @@ fn mute(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     Ok(())
 }
 
-/// Takes `a` and `b` out of range of each other, as the radio of docs/adr/0023 does:
+/// Takes `a` and `b` out of range of each other, as the radio does:
 /// their links go silent, so the dead interval ends them, and a dial between them
 /// fails until [`back_in_range`].
 fn out_of_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
@@ -497,7 +496,7 @@ fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
 }
 
 /// A mesh whose links end once the messages waiting for one pass
-/// `link_message_bytes` (docs/adr/0026, S7).
+/// `link_message_bytes` (S7).
 fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> TestResult<Mesh> {
     mesh_of(
         n,
@@ -649,7 +648,7 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0044: a link whose peer presents a key no member record holds is closed
+/// A link whose peer presents a key no member record holds is closed
 /// at once, as the link layer would have refused it; the dialer keeps dialing.
 #[tokio::test(start_paused = true)]
 async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
@@ -782,12 +781,12 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
 }
 
 /// How long two nodes are in range at the start of every [`PERIOD_MS`], as on the
-/// profile `intermittent-5-30` of docs/adr/0023.
+/// profile `intermittent-5-30`.
 const CONTACT_MS: u64 = 5_000;
 
 const PERIOD_MS: u64 = 30_000;
 
-/// docs/adr/0034: a static link that comes up in a contact of 5 s, becomes adjacent
+/// A static link that comes up in a contact of 5 s, becomes adjacent
 /// and is then lost to range is made again in every contact, on the default runtime,
 /// however many contacts came before.
 #[tokio::test(start_paused = true)]
@@ -1028,7 +1027,7 @@ async fn the_65th_pattern_is_refused() -> TestResult {
     Ok(())
 }
 
-/// ADR 0026, S6, S8: behind a stalled link, publishes of one topic wait as one, the
+/// S6, S8: behind a stalled link, publishes of one topic wait as one, the
 /// newest, and when the publishes of many topics pass the limit of the link the one
 /// that waited longest is dropped. Each is counted and the link stays.
 #[tokio::test(start_paused = true)]
@@ -1671,7 +1670,7 @@ async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -
     Ok(())
 }
 
-/// ADR 0019, N5: a node at its neighbour limit whose owner does not read its
+/// N5: a node at its neighbour limit whose owner does not read its
 /// notices counts every notice it could not queue, and drops no other.
 #[tokio::test(start_paused = true)]
 async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult {
@@ -1717,7 +1716,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     Ok(())
 }
 
-/// ADR 0019, N5: announcements the beacon cannot send fast enough are dropped and
+/// N5: announcements the beacon cannot send fast enough are dropped and
 /// counted.
 #[tokio::test(start_paused = true)]
 async fn announcements_the_beacon_cannot_send_are_dropped_and_counted() -> TestResult {
@@ -1865,7 +1864,7 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     Ok(())
 }
 
-/// ADR 0019, L6; ADR 0026, S7: 120 request copies sent at their call behind a
+/// L6, S7: 120 request copies sent at their call behind a
 /// stalled link pass a limit of 100 copies and end the link, which is dialed again
 /// no sooner than the static redial delay. The copies sent again over the new link
 /// leave at most `RETRY_BURST` at a time, so they do not pass its limit.
@@ -1911,7 +1910,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_afte
 /// enough that three of them hold the eight request copies sent again on a new link.
 const RESPONSE_LEN: usize = 200;
 
-/// ADR 0019, L6; ADR 0026, S4, S7: responses to one request behind a stalled link
+/// L6, S4, S7: responses to one request behind a stalled link
 /// wait as one, the newest; responses to as many requests as pass the limit of the
 /// link end it, and it is dialed again no sooner than the static redial delay.
 #[tokio::test(start_paused = true)]
@@ -1965,7 +1964,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_aft
     Ok(())
 }
 
-/// ADR 0019, N5: a link cut with nothing waiting to be sent leaves nothing unsent.
+/// N5: a link cut with nothing waiting to be sent leaves nothing unsent.
 #[tokio::test(start_paused = true)]
 async fn a_link_cut_with_nothing_waiting_counts_no_unsent_frame() -> TestResult {
     let Mesh {
@@ -1993,7 +1992,7 @@ async fn a_link_cut_with_nothing_waiting_counts_no_unsent_frame() -> TestResult 
     Ok(())
 }
 
-/// ADR 0019, N5: notifications taken for a stalled link, one of them being handed to
+/// N5: notifications taken for a stalled link, one of them being handed to
 /// it and the others waiting in its queue, are all counted when the link is cut.
 #[tokio::test(start_paused = true)]
 async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestResult {
@@ -2028,7 +2027,7 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
     Ok(())
 }
 
-/// ADR 0019, N5; ADR 0026, S14: a link ended because its messages passed their
+/// N5, S14: a link ended because its messages passed their
 /// limit counts the frames waiting for it, the one that passed the limit among
 /// them, and the one being handed to it.
 #[tokio::test(start_paused = true)]

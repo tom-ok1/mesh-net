@@ -3,7 +3,7 @@
 pub const MAX_SEQ: u64 = u64::MAX / 2;
 
 /// An origin's own sequence number, which jumps over copies of its own messages that
-/// peers still hold from before a restart (docs/adr/0006).
+/// peers still hold from before a restart.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnSeq {
     current: u64,

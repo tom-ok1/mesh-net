@@ -1,5 +1,5 @@
 //! Requests, notifications, channels and notices across a simulated mesh
-//! (docs/adr/0021, messaging-sim; docs/adr/0019, N8 to N18).
+//! (messaging-sim; N8 to N18).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -721,7 +721,7 @@ fn heard_again_within(
     Ok((window, dropped))
 }
 
-/// The pull of docs/adr/0030: the first message of the new run that node 0 drops
+/// The pull: the first message of the new run that node 0 drops
 /// as old makes it ask its neighbour, which holds R's new LSA, so node 0 hears R
 /// again after one round trip, not at R's next refresh (29 s in these runs before
 /// the pull). One request, one answer, one message dropped.
@@ -741,7 +741,7 @@ fn a_restarted_node_is_heard_on_its_channels_right_after_its_first_message_pulls
 }
 
 /// A burst of messages of the new run arriving together makes one request
-/// (docs/adr/0030, P2).
+/// (P2).
 #[test]
 fn a_burst_of_messages_of_a_run_not_held_makes_one_request() -> TestResult {
     for seed in 0..20 {
@@ -760,7 +760,7 @@ fn a_burst_of_messages_of_a_run_not_held_makes_one_request() -> TestResult {
 
 /// A neighbour that missed the flood as well holds no newer LSA and sends the
 /// request on toward R; the next node answers, and the answer floods back to node 0
-/// (docs/adr/0030, P3).
+/// (P3).
 #[test]
 fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_node() -> TestResult {
     for seed in 0..20 {
@@ -775,7 +775,7 @@ fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_nod
     Ok(())
 }
 
-/// The case the adversarial review of docs/adr/0030 found. Line 0-1-2-3, R = 3:
+/// The case the adversarial review found. Line 0-1-2-3, R = 3:
 /// node 0 misses a refresh of R's first run, so node 1 holds a later LSA of that
 /// run than node 0. Then R restarts while 0-1 and 1-2 are silent, so only node 2
 /// holds the live LSA. Node 1 must not answer node 0's request with its LSA of the
@@ -852,8 +852,8 @@ fn a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on() -> TestResu
 
 /// Nodes 0 and 1 hold node 2's LSA when node 2 is cut off and restarts; node 3
 /// meets only the restarted node 2, then the two sides join over 3-0. Node 3 is
-/// handed node 2's LSA of the run before, with a higher seq (docs/adr/0006), and
-/// node 2 jumps above it (docs/adr/0021, Consequences).
+/// handed node 2's LSA of the run before, with a higher seq, and
+/// node 2 jumps above it.
 #[test]
 fn after_a_partition_merges_every_node_follows_the_live_run() -> TestResult {
     let mut sim = Sim::new(5, 4, Config::default())?;
@@ -1117,7 +1117,7 @@ fn next_delivery_returns_every_event_once_in_order_whatever_caused_it() -> TestR
     Ok(())
 }
 
-/// ADR 0021, M20: two hundred requests wait for a node behind a partition. When it
+/// M20: two hundred requests wait for a node behind a partition. When it
 /// heals, at most `RETRY_BURST` copies reach the node at any one instant, no link
 /// ends and no link is made, and every request is answered once.
 #[test]

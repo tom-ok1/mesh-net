@@ -6,7 +6,7 @@ use crate::time::Time;
 
 impl Node {
     /// Asks on `link` for the LSA of `origin`, whose message stamped with a run other
-    /// than the one kept for it arrived on `link` (docs/adr/0030, P1), unless a
+    /// than the one kept for it arrived on `link` (P1), unless a
     /// request for it waits for that link or left on it less than a Hello interval
     /// ago (P2).
     pub(super) fn pull_lsa(&mut self, origin: NodeId, link: LinkId) {
@@ -31,7 +31,7 @@ impl Node {
 
     /// A request for the LSA of its origin arrived on `link`: answered with the
     /// LSA this node holds if it is newer than the one the asking node holds and of
-    /// another run, else sent on toward the origin (docs/adr/0030, P3). An LSA of
+    /// another run, else sent on toward the origin (P3). An LSA of
     /// the run the asking node holds would teach it nothing it asked for.
     pub(super) fn on_lsa_request(&mut self, now: Time, link: LinkId, request: LsaRequest) {
         let LsaRequest {

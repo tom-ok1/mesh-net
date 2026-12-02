@@ -1,4 +1,4 @@
-//! `meshd status` (docs/adr/0045): asks a running meshd for `GetStatus` on its
+//! `meshd status`: asks a running meshd for `GetStatus` on its
 //! socket and writes the answer for a person to read.
 
 use std::collections::BTreeSet;

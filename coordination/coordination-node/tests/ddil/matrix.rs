@@ -1,4 +1,4 @@
-//! The matrix of the in-process run (docs/adr/0023, The in-process run): every
+//! The matrix of the in-process run: every
 //! profile of [`PROFILES`] with every scenario of [`SCENARIOS`], over the seeds
 //! [`SEEDS`] asks for, compared with the expectations; and a sweep of contact
 //! lengths that measures V1.
@@ -56,7 +56,7 @@ pub(crate) const SWEEP: [Millis; 6] = [2_000, 5_000, 10_000, 15_000, 20_000, 30_
 
 pub(crate) const SWEEP_PERIOD: Millis = 60_000;
 
-/// The contact the bound of V1 states on clear links (docs/adr/0031): every seed of
+/// The contact the bound of V1 states on clear links: every seed of
 /// the sweep at this contact carries a task from creation to its first Status, and
 /// misses none.
 pub(crate) const V1_CONTACT: Millis = 5_000;
@@ -579,8 +579,8 @@ impl Table {
                     .get(profile, row)
                     .filter(|e| word(&verdict) == e.word());
                 let line = match (&verdict, kept) {
-                    (_, Some(Expected::Unmet { adr, seen })) => {
-                        format!("{profile} {row} unmet {adr} {seen}")
+                    (_, Some(Expected::Unmet { seen })) => {
+                        format!("{profile} {row} unmet {seen}")
                     }
                     (Verdict::Unmet { why }, _) => {
                         let at = column
@@ -588,7 +588,7 @@ impl Table {
                             .get(row)
                             .map(|(_, at)| at.as_str())
                             .unwrap_or_default();
-                        format!("{profile} {row} unmet 0019 {at}: {why}")
+                        format!("{profile} {row} unmet {at}: {why}")
                     }
                     (verdict, _) => format!("{profile} {row} {}", word(verdict)),
                 };
@@ -609,7 +609,7 @@ impl Table {
 
     /// The title, the seeds and scenarios, and how the table is compared.
     fn render_head(&self) -> String {
-        let mut text = String::from("# The in-process run, row by profile (docs/adr/0023)\n\n");
+        let mut text = String::from("# The in-process run, row by profile\n\n");
         let seeds: Vec<u64> = self
             .columns
             .values()
@@ -870,7 +870,7 @@ fn a_table_folds_the_worst_verdict_and_every_measure_of_its_cells() -> Result<()
     assert!(
         table
             .proposed(&expectations)
-            .contains("clear L1 unmet 0019 nominal seed 2:")
+            .contains("clear L1 unmet nominal seed 2:")
     );
     assert!(
         table

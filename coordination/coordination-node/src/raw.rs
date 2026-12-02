@@ -1,4 +1,4 @@
-//! The raw server and the raw task client (docs/adr/0027): what the typed entry's
+//! The raw server and the raw task client: what the typed entry's
 //! server and task client do, over kinds and bytes, for a caller that holds no type
 //! of the application, such as a daemon that serves other processes.
 

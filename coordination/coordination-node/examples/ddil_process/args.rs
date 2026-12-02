@@ -13,7 +13,7 @@ usage:
   ddil_netns [--local | --in-process] [--node PATH] [--report DIR] [--log LEVEL]
              [--scenario NAME]... [--profile NAME]... [--partition K/N] [--seed N]
              [--base-port N]
-      Plays the scenarios of the netns run (docs/adr/0023) and judges them.
+      Plays the scenarios of the netns run and judges them.
       default     Linux only, as root or with CAP_NET_ADMIN: one network namespace
                   per node, a veth pair per link, links shaped with tc netem.
       --local     any system: every node on 127.0.0.1, static dials along the links,
@@ -93,7 +93,7 @@ pub(crate) enum Seed {
 pub(crate) struct NodeArgs {
     /// The node's index in the scenario.
     pub(crate) index: usize,
-    /// Every node's member record, by index, in hex (docs/adr/0044).
+    /// Every node's member record, by index, in hex.
     pub(crate) members: Vec<MemberRecord>,
     pub(crate) seed: Seed,
     pub(crate) listen: SocketAddr,

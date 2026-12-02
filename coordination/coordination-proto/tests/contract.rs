@@ -115,14 +115,13 @@ impl Side {
     }
 }
 
-/// One author and one owner over a model of the messaging contract of ADR 0019 and
-/// ADR 0021: every copy of a request is handed over, a request ends once, with the
+/// One author and one owner over a model of the messaging contract and
+/// Every copy of a request is handed over, a request ends once, with the
 /// answer of one delivered copy or a timeout, and a notification or a response on a
 /// channel is dropped once a newer message of its sender on that channel was handed
 /// over. A copy carries the time its request had left when it left the node that
 /// sent it last, so never less than the request has left when the copy is handed
-/// over, and one handed over at or after the deadline carries none (ADR 0026, Time
-/// left). The owner may publish its entity again with a lifetime short enough to
+/// over, and one handed over at or after the deadline carries none. The owner may publish its entity again with a lifetime short enough to
 /// expire, so a Create or a Cancel can reach an owner that holds no live record of
 /// it. The model never replaces the owner's engine: an owner restart is checked by
 /// the engine test
@@ -141,7 +140,7 @@ impl Side {
 /// exactly once, caught by the `cancel_requested` guard and the
 /// `TaskCancelRequested` event of `owner_cancel`.
 /// A11: the author gives up only a Create whose result it still waits for, and the
-/// model then hands it no result, as messaging promises (docs/adr/0026, Giving up a
+/// model then hands it no result, as messaging promises (Giving up a
 /// request); every property above must hold with that.
 #[derive(Debug)]
 struct Model {

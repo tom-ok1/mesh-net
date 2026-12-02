@@ -1,13 +1,13 @@
 ---
 name: verify-mesh
-description: Check end to end what the mesh promises on DDIL links (docs/adr/0019), by playing the scenarios of docs/adr/0023 in one process over shaped in-memory links or as processes in Linux network namespaces, and reading the table of row by profile. Use after a change to messaging or coordination behaviour, when asked whether a promise holds on a slow, late, intermittent or denied link, or to reproduce a verdict.
+description: Check end to end what the mesh promises on DDIL links, by playing the DDIL scenarios in one process over shaped in-memory links or as processes in Linux network namespaces, and reading the table of row by profile. Use after a change to messaging or coordination behaviour, when asked whether a promise holds on a slow, late, intermittent or denied link, or to reproduce a verdict.
 ---
 
 # verify-mesh
 
 Two runs play the same scenarios and judge them with the same checkers. A checker
 reads only what an application saw (the transcript) and gives one verdict for one
-row of docs/adr/0019.
+row (a promise with an id such as L2 or T8; its checker in `checkers.rs` defines it).
 
 | | In-process run | Netns run |
 |---|---|---|
@@ -51,7 +51,7 @@ as underscores; needs cargo-nextest):
 It rewrites that cell's files and leaves `table.md` as the last `cargo xtask ddil`
 wrote it.
 
-CI splits the run (docs/adr/0035): each of four jobs plays a share of the cells,
+CI splits the run: each of four jobs plays a share of the cells,
 and one job folds the files of all four into the table. The same locally:
 
     cargo xtask ddil --partition 2/4   # share 2 of 4 of the cells; clears nothing, no table
@@ -75,11 +75,11 @@ ones too: clear `target/verify/ddil/` before playing the shares into it. The
   and `entity-changed` (what it was told); `status`, `counters`, `task` and
   `entity` (what it holds, sampled every second); `mark-…` (a fault or a condition
   starting).
-- L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): each has a verdict,
+- L2, N2, E5, V1, L7, L8 and N6 are bounds: each has a verdict,
   every instance within the bound of the run's condition, and a measure, the worst
   instance. The bounds, `Bounds` in `checkers.rs`, are sums: L2 5 s and six times
   the one-way delay; N2 5 s and twenty times the delay, on a link of 9 600 bit/s or
-  slower 12 s (docs/adr/0041); E5 one publish interval, 3 s and twenty times the
+  slower 12 s; E5 one publish interval, 3 s and twenty times the
   delay, on such a slow link one publish interval and 10 s; V1 5 s and twenty times
   the delay, 12 s on such a slow link; on a path that loses packets or beacons N2
   and E5 get the bound of L7 or L8 on top. L7 is
@@ -117,7 +117,7 @@ On Linux, as root or with `sudo`:
     cargo xtask ddil-netns
 
 The command plays every cell (a scenario on a profile), or with `--partition K/N`
-share K of N of them, dealt out in turn (docs/adr/0036); CI plays four shares, each
+share K of N of them, dealt out in turn; CI plays four shares, each
 the whole verdict on its cells. For one scenario or profile, start the harness it
 builds (`--help` lists every option, `--partition` among them):
 
@@ -155,7 +155,7 @@ It compares its verdicts with the same expectations, reading a line
 exercises (L7, L8, N6) and the profiles only it plays. Reports go to
 `target/verify/ddil-netns/` (`target/linux/verify/ddil-netns/` with the Docker
 command above): `summary.txt`, then the same files as above, and each node's log.
-Beside a cell's node logs, its link layer (docs/adr/0036), recorded on namespaces
+Beside a cell's node logs, its link layer, recorded on namespaces
 only: `<scenario>-<seed>.n<i>.neigh.log` (node i's neighbour table at the start
 and the end, and every change of it between, stamped with the wall time in UTC,
 as every wall time of the link layer is),
@@ -175,7 +175,7 @@ failed, 130 interrupted.
   side by side: the harness's `--in-process`.
 - A verdict that differs here is first reproduced in the in-process run on the
   same scenario, profile and seed. If it cannot be, the in-process model of a link
-  is wrong, and that is fixed before the protocol (docs/adr/0023, V2).
+  is wrong, and that is fixed before the protocol (V2).
 
 ## Feature map
 

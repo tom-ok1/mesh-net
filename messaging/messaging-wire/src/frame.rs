@@ -7,8 +7,7 @@ use crate::types::{
 };
 use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks (docs/adr/0021, docs/adr/0030,
-/// docs/adr/0042, docs/adr/0044).
+/// The only wire version this crate speaks.
 pub const VERSION: u8 = 6;
 
 /// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
@@ -54,13 +53,13 @@ pub enum Frame {
     /// A signed application payload published to the subscribers of its topic.
     Publish(Publish),
     /// A request for the LSA of `origin`, sent toward it until a node that holds a
-    /// newer one answers (docs/adr/0030).
+    /// newer one answers.
     LsaRequest(LsaRequest),
 }
 
 /// Asks for an LSA of `origin` newer than `held_seq` and of another run than
 /// `held_run`. The node that receives it answers with the LSA it holds if that one
-/// is, and otherwise sends the request on toward `origin` (docs/adr/0030). Not
+/// is, and otherwise sends the request on toward `origin`. Not
 /// signed: it carries nothing a node acts on but the answer, which is.
 ///
 /// ```
@@ -91,7 +90,7 @@ pub struct LsaRequest {
 ///
 /// It names no node: a link has one authenticated peer at each end, so the sender
 /// is the peer of the link it came on and the node it heard is the one that reads
-/// it (docs/adr/0042).
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     /// Whether the sender has heard a Hello of its peer on this link.
@@ -118,18 +117,17 @@ pub struct LsaBody {
     pub origin: NodeId,
     /// Higher replaces lower for the same origin.
     pub seq: u64,
-    /// The run of the origin that signed this LSA: drawn at random once per start
-    /// (docs/adr/0021).
+    /// The run of the origin that signed this LSA: drawn at random once per start.
     pub run: u64,
     /// The origin's up adjacencies.
     pub neighbors: NeighborList,
-    /// The patterns the origin subscribes to (docs/adr/0013).
+    /// The patterns the origin subscribes to.
     pub subscriptions: Subscriptions,
 }
 
 impl LsaBody {
     /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq, run, neighbors and subscriptions (docs/adr/0044).
+    /// origin, seq, run, neighbors and subscriptions.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + MeshId::LEN + self.encoded_len());
@@ -257,11 +255,11 @@ pub struct Lsa {
 }
 
 /// Application payload addressed to `dst`, relayed hop by hop. A relay reads `dst`
-/// and `ttl` only; the class and the stamp are for the destination (docs/adr/0021).
+/// and `ttl` only; the class and the stamp are for the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
     /// The node that originated the payload. Not authenticated: a relay can write
-    /// any node here (docs/adr/0012).
+    /// any node here.
     pub src: NodeId,
     /// The node the payload is for.
     pub dst: NodeId,
@@ -275,7 +273,7 @@ pub struct Data {
     pub payload: Payload,
 }
 
-/// What a Data frame carries (docs/adr/0021).
+/// What a Data frame carries.
 ///
 /// ```
 /// use messaging_wire::{Class, RequestId};
@@ -300,7 +298,7 @@ pub enum Class {
 }
 
 /// The channel a Data frame is sent on, with what orders it: the sender's run and
-/// its next number in that run (docs/adr/0021).
+/// its next number in that run.
 ///
 /// ```
 /// use std::num::NonZeroU64;
@@ -419,7 +417,7 @@ impl Data {
     }
 }
 
-/// The signed part of a Publish (docs/adr/0013-publish-to-subscribers.md).
+/// The signed part of a Publish.
 ///
 /// ```
 /// use messaging_wire::{MeshId, NodeId, Payload, PublishBody, Topic};
@@ -447,7 +445,7 @@ pub struct PublishBody {
 
 impl PublishBody {
     /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq, topic length, topic and payload (docs/adr/0044).
+    /// origin, seq, topic length, topic and payload.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let topic = self.topic.as_bytes();

@@ -1,19 +1,19 @@
 # mesh
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
-Status: entities and tasks over a mesh that is checked on DDIL links (ADR 0019), served by
+Status: entities and tasks over a mesh that is checked on DDIL links, served by
 the daemon meshd; what is built and what comes next is in docs/roadmap.md.
 
 ## Use it
 
 A Rust application depends on coordination-node and starts a node with one call,
-from a key, a listen address and the nodes it trusts (ADR 0015); the example at the
+from a key, a listen address and the nodes it trusts; the example at the
 top of `coordination/coordination-node/src/lib.rs` is compiled with the tests. Nodes
 that trust each other find each other on the segment by IPv6 link-local multicast
-and relay for the ones out of reach (ADR 0007).
+and relay for the ones out of reach.
 
 An application in any other language runs the daemon meshd, the one binary the
-repository ships (ADR 0027), below.
+repository ships, below.
 
 Whole meshes run in one process in the tests:
 
@@ -47,7 +47,7 @@ the client.
         --mesh $(cat mesh.id) --issuer $(cat issuer.key) --members-file members \
         [--dial <address of b>] [--no-discover]
 
-A node's id is the number its record gives it (docs/adr/0044). A node joins only
+A node's id is the number its record gives it. A node joins only
 with a record of the mesh's issuer, its own among the records it is given, and
 links only to nodes whose records it holds. `meshd issue` keeps every record it
 signs in its ledger and refuses to give a number to a second key, or a key a second
@@ -65,7 +65,7 @@ again.
     meshd run --config /etc/meshd/meshd.toml
     meshd status --config /etc/meshd/meshd.toml                # or --socket <path>
 
-The file is TOML (docs/adr/0045). `[node]` holds what the flags say (`seed_file`,
+The file is TOML. `[node]` holds what the flags say (`seed_file`,
 `listen`, `socket`, `mesh`, `issuer`, `members`, `members_files`, `dial`); `[discovery]`, `[protocol]` and `[link]` tune
 the node (the neighbour limit, the Hello and dead intervals, the send window of a
 link and the rest, each with its default when absent); `[log]` holds the filter and
@@ -106,7 +106,7 @@ holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refus
 ## Install
 
 A release holds meshd for x86_64 and aarch64 Linux (glibc 2.35 or later), with a
-systemd unit, and a Python client (docs/adr/0047). None is tagged yet; `cargo xtask
+systemd unit, and a Python client. None is tagged yet; `cargo xtask
 dist` builds the same archive from a checkout, into `target/dist/`.
 
     V=0.1.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
@@ -133,7 +133,7 @@ The unit runs meshd as the user `meshd`, with the node's seed in
 `/var/lib/meshd/seed` (it makes one at its first start if none is there;
 `sudo meshd public-key --seed-file /var/lib/meshd/seed` prints the key the issuer
 needs), and serves on `/run/meshd/meshd.sock`. meshd does not start until a record
-in `/etc/meshd/members` holds that key (docs/adr/0044). A member of
+in `/etc/meshd/members` holds that key. A member of
 the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
 `SupplementaryGroups=meshd` in the application's own unit. `examples/meshd.toml` in
 the archive holds every key of the configuration file at its default.
@@ -175,5 +175,5 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
     cargo xtask ci       # full gate, what CI runs on every pull request and push to main
                          # (there as ci-gate and four shares of `simulations`)
 
-See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer),
-docs/architecture.md (crate boundaries) and docs/adr/.
+See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer)
+and docs/architecture.md (crate boundaries).

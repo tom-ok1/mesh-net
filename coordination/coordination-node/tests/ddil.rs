@@ -1,11 +1,10 @@
-//! docs/adr/0023, the in-process run: scenarios played on five nodes in a line over
-//! the in-memory radio under paused time, and judged by the checkers of the rows of
-//! docs/adr/0019. These are the part that runs in `cargo xtask check`: the clear
+//! The in-process run: scenarios played on five nodes in a line over
+//! the in-memory radio under paused time, and judged by the checkers of the rows. These are the part that runs in `cargo xtask check`: the clear
 //! control, and the faults the radio gives today (out of range, a node restarted).
 //! A failure names its scenario, profile and seed. With `MESH_DDIL_REPORT` set, each
 //! test also writes its transcript and table under `target/verify/ddil/`.
 //!
-//! [`cells`] is the matrix: every profile of docs/adr/0023 with every scenario, each
+//! [`cells`] is the matrix: every profile with every scenario, each
 //! compared with `harness/ddil-expectations.txt`. Five cells, the control and one
 //! profile of each condition under the nominal load with one seed, are ordinary
 //! tests; the others are ignored, and `cargo xtask ddil` plays them all, over the
@@ -116,7 +115,7 @@ fn the_same_seed_gives_the_same_transcript() -> TestResult {
 
 /// What the driver of a node does when a command of its application, a frame or
 /// timer of the mesh and a timer of the engine are ready at one instant has to be a
-/// function of the state, not of chance (docs/adr/0031, Determinism). The loads keep
+/// function of the state, not of chance. The loads keep
 /// their steps off the protocol's 100 ms grid so that this rarely happens; here every
 /// publish and creation is put on it, so the commands land with the mesh's own timers
 /// and with the frames those timers send, and one seed is played four times.
@@ -162,7 +161,7 @@ fn the_same_seed_gives_the_same_transcript_when_commands_meet_the_timers() -> Te
 
 /// The rows only the netns run exercises are expected not exercised on every profile
 /// of the in-process run, and the netns run has its own expectation of each, on
-/// the control and on the profiles only it plays (docs/adr/0031).
+/// the control and on the profiles only it plays.
 #[test]
 fn the_rows_of_the_netns_run_alone_are_expected_there_and_not_here() -> TestResult {
     use ddil::checkers::NETNS_ROWS;
@@ -188,7 +187,7 @@ fn the_rows_of_the_netns_run_alone_are_expected_there_and_not_here() -> TestResu
     Ok(())
 }
 
-/// The matrix of docs/adr/0023, one test per profile and scenario.
+/// The matrix, one test per profile and scenario.
 mod cells {
     use super::ddil::matrix;
 

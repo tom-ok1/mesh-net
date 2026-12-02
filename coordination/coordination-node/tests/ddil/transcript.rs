@@ -1,6 +1,6 @@
 //! What a run records, and the commands a player hands an application, each with a
 //! plain line format (`Display` and `FromStr`), so a node process can write records
-//! to its stdout and read commands from its stdin (docs/adr/0023, The netns run).
+//! to its stdout and read commands from its stdin.
 //!
 //! A record is one line: the time since the start of the run in milliseconds, the
 //! node as `n<index>`, a tag, then `key=value` fields separated by spaces. Values hold
@@ -125,17 +125,17 @@ pub(crate) enum Mark {
         id: String,
     },
     /// What the node sends to `peer` stalled from now for `length`: nothing arrives
-    /// and nothing is lost (docs/adr/0023, Shaping the in-memory radio).
+    /// and nothing is lost (Shaping the in-memory radio).
     Stall {
         peer: usize,
         length: Millis,
     },
     /// The condition the run was played under, recorded once at its start: the
     /// profile's name, the rate of its links in bit/s if it limits them, the load's
-    /// name, and whether that load is above what such a link carries
-    /// (docs/adr/0023, Conditions and load); the one-way delay of its links, how
+    /// name, and whether that load is above what such a link carries;
+    /// the one-way delay of its links, how
     /// often the load publishes an entity, and the packets and the beacons the links
-    /// lose, per thousand: what the bounds of docs/adr/0031 are figured from.
+    /// lose, per thousand: what the bounds are figured from.
     Condition {
         profile: String,
         rate_bps: Option<u64>,

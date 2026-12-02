@@ -1,4 +1,4 @@
-//! The contract of meshd (docs/adr/0027): `proto/mesh/v1/mesh.proto`, and the
+//! The contract of meshd: `proto/mesh/v1/mesh.proto`, and the
 //! client and server stubs tonic generates from it when this crate is built. No
 //! logic. A client in another language is generated from the same file by that
 //! language's own tools.

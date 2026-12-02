@@ -1,7 +1,6 @@
 //! The verdicts and measures of one played scenario, and the files that keep them
 //! under a directory the caller gives: `<dir>/<profile>/<scenario>-<seed>.transcript`,
-//! the transcript's lines, and `.table`, a table of row by profile (docs/adr/0023,
-//! The in-process run). The test target writes under `target/verify/ddil`, the netns
+//! the transcript's lines, and `.table`, a table of row by profile. The test target writes under `target/verify/ddil`, the netns
 //! run under its `--report`.
 
 use std::fmt::Write as _;

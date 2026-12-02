@@ -183,7 +183,7 @@ impl ClientCertVerifier for TrustListVerifier {
 
 /// The TLS 1.3 configurations a node uses on its links: both ends present the node's
 /// Ed25519 key as a raw public key (RFC 7250) and accept a peer only if a member record
-/// holds its key (docs/adr/0002, docs/adr/0009, docs/adr/0044).
+/// holds its key.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct TlsConfigs {

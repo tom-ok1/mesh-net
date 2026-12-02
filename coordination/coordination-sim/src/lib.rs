@@ -1,5 +1,5 @@
 //! Deterministic simulation of the coordination layer: one coordination-proto [`Engine`]
-//! per node of a messaging-sim network (docs/adr/0011, docs/adr/0021).
+//! per node of a messaging-sim network.
 //!
 //! Every run is a pure function of its seed and the calls made on [`CoordinationSim`].
 //! Each node reads its own clock, offset from the others by up to four hours, so no
@@ -11,7 +11,7 @@
 //! way to an engine; a task's messages are faulted below the mesh nodes with
 //! [`CoordinationSim::set_data_fault`], so the mesh's own retries and channel rule
 //! run. A node reads the entities its subscriptions cover, which subscribe its mesh
-//! node (docs/adr/0013).
+//! node.
 //!
 //! ```
 //! use std::time::Duration;
@@ -150,7 +150,7 @@ pub enum RequestEnd {
     TimedOut,
     /// The mesh refused it at once; the engine was given a timeout.
     Refused,
-    /// The engine gave it up (docs/adr/0026, A11), and the mesh was told to abandon
+    /// The engine gave it up (A11), and the mesh was told to abandon
     /// it; no result of it reaches the engine.
     Abandoned,
 }
@@ -311,8 +311,7 @@ impl CoordinationSim {
     }
 
     /// Every [`Diagnostic`] node `i`'s engine emitted, with the simulated time,
-    /// restarts included, in order: which message each count was for, and why
-    /// (docs/adr/0024). What its mesh node emitted is in [`Sim::diagnostics`].
+    /// restarts included, in order: which message each count was for, and why. What its mesh node emitted is in [`Sim::diagnostics`].
     #[must_use]
     pub fn diagnostics(&self, i: usize) -> &[(MessagingTime, Diagnostic)] {
         self.diagnostics.get(i).map_or(&[], Vec::as_slice)
@@ -320,7 +319,7 @@ impl CoordinationSim {
 
     /// Checks that every engine's diagnostics since it last started are as many of
     /// each kind as the counter of that kind, `bodies_undecodable` aside, which the
-    /// typed entry counts (docs/adr/0024). [`CoordinationSim::run_for`] ends with this
+    /// typed entry counts. [`CoordinationSim::run_for`] ends with this
     /// check and the mesh's, and a restart makes it on the node before it starts
     /// again.
     ///
@@ -479,8 +478,7 @@ impl CoordinationSim {
         Ok(view)
     }
 
-    /// Node `i` asks the owner to cancel a task it authored (docs/adr/0014, Cancel;
-    /// docs/adr/0021, A4).
+    /// Node `i` asks the owner to cancel a task it authored (A4).
     ///
     /// # Errors
     ///
@@ -496,7 +494,7 @@ impl CoordinationSim {
     }
 
     /// Hands node `i`'s engine a copy of a request as if its mesh node handed it
-    /// over, from `claimed`, which no hop authenticated (docs/adr/0012), and returns
+    /// over, from `claimed`, which no hop authenticated, and returns
     /// the engine's response. The response is not sent and not logged.
     pub fn inject_request(
         &mut self,
@@ -519,7 +517,7 @@ impl CoordinationSim {
     }
 
     /// Hands node `i`'s engine a notification as if its mesh node handed it over,
-    /// from `claimed`, which no hop authenticated (docs/adr/0012).
+    /// from `claimed`, which no hop authenticated.
     pub fn inject_notification(
         &mut self,
         i: usize,
@@ -539,7 +537,7 @@ impl CoordinationSim {
     /// Restarts node `i`'s process: the mesh node and the engine start again with
     /// empty state, no subscription in the engine or the mesh, and the same key and
     /// links. The mesh node takes a new run, so the other nodes are told of the
-    /// restart (docs/adr/0021, Runs). The new process reads its wall clock
+    /// restart. The new process reads its wall clock
     /// `clock_back_ms` behind the old one's, and a new task id seed. The results of
     /// the old engine's requests are never handed to the new one.
     ///
@@ -918,8 +916,8 @@ impl CoordinationSim {
     }
 }
 
-/// Grows the counter of `tally` that `diagnostic` names, as docs/adr/0024 pairs
-/// them, written apart from the engine's own count so that the two can disagree.
+/// Grows the counter of `tally` that `diagnostic` names,
+/// written apart from the engine's own count so that the two can disagree.
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
     match diagnostic {
         Diagnostic::EntityDropped { .. } => tally.entities_dropped += 1,

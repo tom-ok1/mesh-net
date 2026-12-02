@@ -48,7 +48,7 @@ pub(crate) fn os_seed() -> Result<[u8; 32], getrandom::Error> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "R-001: the coordination runtime is the one place the coordination layer reads time, monotonic and wall (docs/adr/0011)"
+    reason = "R-001: the coordination runtime is the one place the coordination layer reads time, monotonic and wall"
 )]
 fn read_clocks() -> (Instant, SystemTime) {
     (Instant::now(), SystemTime::now())

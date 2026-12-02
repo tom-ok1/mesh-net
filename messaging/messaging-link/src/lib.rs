@@ -1,17 +1,15 @@
 //! Link abstraction: the contract every concrete point-to-point transport implements.
 //!
 //! A [`Link`] is one reliable, ordered, message-oriented channel to one authenticated
-//! peer, split into a [`LinkSender`] and a [`LinkReceiver`] (docs/adr/0002-swappable-links.md).
+//! peer, split into a [`LinkSender`] and a [`LinkReceiver`].
 //! A [`Transport`] produces links by accepting and dialing. A [`RawTransport`] produces
-//! unauthenticated channels that the mesh secures itself before they become links
-//! (docs/adr/0009-mesh-secures-raw-links.md). A [`Beacon`] finds peers on
-//! the links of every interface (docs/adr/0004-predefined-node-autoconnect.md,
-//! docs/adr/0007-neighbour-mesh-on-every-interface.md). This crate knows no
+//! unauthenticated channels that the mesh secures itself before they become links. A [`Beacon`] finds peers on
+//! the links of every interface. This crate knows no
 //! concrete transport and no protocol.
 //!
 //! [`LinkSender::send`] returns when the link has taken the message, and a link holds
 //! no more unsent than a number of bytes that is part of its configuration
-//! (docs/adr/0026, L17).
+//! (L17).
 //!
 //! ```
 //! use messaging_link::{LinkError, LinkErrorKind, MAX_MESSAGE_LEN, PeerKey};
@@ -131,7 +129,7 @@ pub trait LinkSender: Send + 'static {
     ///
     /// Returns when the link has taken the message. A link holds no more unsent than
     /// a number of bytes stated in its configuration: while it holds that many, `send`
-    /// waits (docs/adr/0026, L17).
+    /// waits (L17).
     fn send(&mut self, message: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send;
 }
 
@@ -180,8 +178,7 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 }
 
-/// A way to open unauthenticated message channels, for links the mesh secures itself
-/// (docs/adr/0009-mesh-secures-raw-links.md).
+/// A way to open unauthenticated message channels, for links the mesh secures itself.
 ///
 /// A raw channel knows no keys. It carries messages of at most [`MAX_MESSAGE_LEN`]
 /// bytes in order, or fails; any error ends the channel. It need not detect tampering,
@@ -288,7 +285,7 @@ pub enum BeaconEvent {
 }
 
 /// A way to reach every node on the links of this node's interfaces with small
-/// datagrams, used to find trusted neighbours (docs/adr/0004, docs/adr/0007).
+/// datagrams, used to find trusted neighbours.
 ///
 /// A beacon belongs to a transport: it announces that transport's listening addresses
 /// per interface and decodes announced addresses into that transport's

@@ -1,4 +1,4 @@
-//! ADR 0007 done criterion 2: nodes link to the neighbours they hear, up to the limit,
+//! Nodes link to the neighbours they hear, up to the limit,
 //! when crowded, when some pairs cannot reach each other by unicast, when links die
 //! young and when nodes move, as seeded simulations over 20 seeds each.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.

@@ -34,7 +34,7 @@ jobs:
         run: cargo xtask ci-gate
 
   # The 100-node simulations of `cargo xtask ci`, in four shares that together are
-  # every one of them (docs/adr/0032). In the gate they passed its 30 minutes.
+  # every one of them. In the gate they passed its 30 minutes.
   simulations:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -56,8 +56,7 @@ jobs:
       - name: cargo xtask simulations --partition ${{ matrix.share }}/4
         run: cargo xtask simulations --partition ${{ matrix.share }}/4
 
-  # The cells of `cargo xtask ddil`, in four shares that together are every cell
-  # (docs/adr/0035). Each uploads the files of its cells; the job `ddil` folds them.
+  # The cells of `cargo xtask ddil`, in four shares that together are every cell. Each uploads the files of its cells; the job `ddil` folds them.
   ddil-cells:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -126,7 +125,7 @@ jobs:
           echo "a share of the cells did not pass: ddil-cells ${{ needs.ddil-cells.result }}"
           exit 1
 
-  # The netns run in four shares that together are every cell (docs/adr/0036). Each
+  # The netns run in four shares that together are every cell. Each
   # share judges its cells alone, so its exit code is the whole verdict on them.
   ddil-netns:
     if: github.event_name == 'pull_request'
@@ -188,7 +187,7 @@ jobs:
           if-no-files-found: warn
 
   # The Python client as a release builds it: the sdist, the wheel from that sdist,
-  # installed and driven against a meshd built here (docs/adr/0047).
+  # installed and driven against a meshd built here.
   client-python:
     runs-on: ubuntu-latest
     timeout-minutes: 20

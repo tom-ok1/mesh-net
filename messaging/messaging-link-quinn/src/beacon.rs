@@ -89,8 +89,7 @@ impl BeaconConfig {
 }
 
 /// Announces a [`crate::QuinnTransport`] by IPv6 link-local multicast on [`GROUP`]
-/// and receives other nodes' announcements, on every selected interface
-/// (docs/adr/0007).
+/// and receives other nodes' announcements, on every selected interface.
 ///
 /// One receiving socket, bound to `[::]` on the group port, joins the group on every
 /// usable interface; the kernel reports each datagram's arrival interface and

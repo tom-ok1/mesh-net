@@ -1,6 +1,6 @@
 name: release
 
-# What a tag `vX.Y.Z` publishes (docs/adr/0047). Run by hand (workflow_dispatch) it
+# What a tag `vX.Y.Z` publishes. Run by hand (workflow_dispatch) it
 # builds and tests the same files and leaves them as artifacts of the run: nothing
 # is released.
 on:

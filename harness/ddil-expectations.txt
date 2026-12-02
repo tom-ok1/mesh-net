@@ -1,12 +1,12 @@
-# What the in-process run of docs/adr/0023 is expected to give, row by profile:
+# What the in-process run is expected to give, row by profile:
 # the worst verdict over every scenario and seed of `cargo xtask ddil` (3 seeds).
-# A line: profile, row, met | not-exercised | unmet; `unmet` then the ADR that owns
-# the row and what was seen. `cargo xtask ddil` fails on any difference, either way;
+# A line: profile, row, met | not-exercised | unmet; `unmet` then what was
+# seen. `cargo xtask ddil` fails on any difference, either way;
 # target/verify/ddil/expectations.proposed.txt is what the last run would expect.
 # A run of fewer seeds (`--seeds 1`, and the cells of `cargo xtask check`) is compared
 # as a part of this matrix: a row expected met may be met or not exercised, one
 # expected not-exercised only not exercised, one expected unmet anything.
-# L2, N2, E5, V1, L7, L8 and N6 are bounds (docs/adr/0031): met when every instance is
+# L2, N2, E5, V1, L7, L8 and N6 are bounds: met when every instance is
 # within the bound of the run's condition. `intermittent-5-60 V1` is the V1 sweep: a
 # contact of 5 s in every 60 s carries every task on clear links.
 # A profile written `netns:<profile>` is read by the netns run alone, in place of the
@@ -231,7 +231,7 @@ denied-10min N6 not-exercised every node of the in-process run shares one proces
 
 intermittent-5-60 V1 met
 
-# The netns run alone (docs/adr/0031). N6 on every profile it plays; L7 and L8 on the
+# The netns run alone. N6 on every profile it plays; L7 and L8 on the
 # profiles that give them. Its other rows are the in-process lines of the profile. The
 # bounds of L7, L8 and N6 and the lines of lossy-100ms and beacon-loss-50 were figured
 # from the protocol's timers and wait for the first run in CI: a row that may be

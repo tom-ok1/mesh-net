@@ -1,4 +1,4 @@
-//! ADR 0013 done criteria for publishing to subscribers, as seeded simulations on a
+//! Publishing to subscribers, as seeded simulations on a
 //! line, a ring and a 100-node mesh with at most 10 neighbours, once LSDBs have
 //! converged: a publish is delivered exactly once at every subscriber of its topic
 //! and nowhere else, never at its origin, and its transmissions are exactly the links
@@ -410,7 +410,7 @@ fn after_a_partition_heals_publishes_reach_the_far_side_on_line_and_ring() -> Re
 }
 
 /// The contract, then a partition of nodes 80 to 99 from the rest. Each side fills its
-/// neighbour slots on its own while cut (ADR 0007), so the heal also adds a static
+/// neighbour slots on its own while cut, so the heal also adds a static
 /// link across, which no node refuses.
 fn hundred_nodes(seeds: std::ops::Range<u64>) -> Result<(), String> {
     for seed in seeds {
@@ -505,7 +505,7 @@ fn publishes_of_a_restarted_origin_reach_its_subscribers() -> Result<(), String>
 /// The largest latency [`Sim::connect`] gives a link.
 const MAX_LINK_LATENCY_MS: u64 = 10;
 
-/// ADR 0019, D4: on a line of five nodes, a subscription made while its node's
+/// D4: on a line of five nodes, a subscription made while its node's
 /// hold-down runs takes effect within one hold-down plus four hops of the largest
 /// link latency: a publish from the far end then reaches it. A publish from the far
 /// end at the instant of the subscription does not.

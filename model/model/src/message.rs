@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use crate::{NodeId, Topic};
 
-/// A channel between two nodes, chosen by the layer above (docs/adr/0019,
-/// docs/adr/0021). Opaque here: the messaging layer orders what it hands over on a
+/// A channel between two nodes, chosen by the layer above. Opaque here: the messaging layer orders what it hands over on a
 /// channel and never reads what the bytes mean.
 ///
 /// ```
@@ -46,7 +45,7 @@ impl fmt::Debug for ChannelId {
     }
 }
 
-/// A request, named by the node that sends it (docs/adr/0021). Unique among the
+/// A request, named by the node that sends it. Unique among the
 /// requests of one run of that node only.
 ///
 /// ```
@@ -71,8 +70,7 @@ impl RequestId {
     }
 }
 
-/// One arrived copy of a request: what a response must name to find it
-/// (docs/adr/0021). Each copy has its own token, and each is answered once.
+/// One arrived copy of a request: what a response must name to find it. Each copy has its own token, and each is answered once.
 ///
 /// ```
 /// use model::{ChannelId, NodeId, RequestId, ResponseToken};
@@ -102,7 +100,7 @@ impl ResponseToken {
         }
     }
 
-    /// The sender the request names. No hop authenticated it (docs/adr/0012).
+    /// The sender the request names. No hop authenticated it.
     #[must_use]
     pub const fn claimed(&self) -> NodeId {
         self.claimed
@@ -121,7 +119,7 @@ impl ResponseToken {
     }
 }
 
-/// What a node hands its owner (docs/adr/0021): what arrived for it, how its own
+/// What a node hands its owner: what arrived for it, how its own
 /// requests ended, and what it learned about other nodes.
 ///
 /// ```
@@ -134,7 +132,7 @@ impl ResponseToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// A publish on a topic this node subscribes to (docs/adr/0013).
+    /// A publish on a topic this node subscribes to.
     Published {
         /// The node that signed it. Every hop verified the signature.
         origin: NodeId,

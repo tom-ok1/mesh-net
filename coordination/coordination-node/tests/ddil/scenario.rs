@@ -1,4 +1,4 @@
-//! A scenario as data (docs/adr/0023, One scenario, two runs): the nodes and the links
+//! A scenario as data (One scenario, two runs): the nodes and the links
 //! between them, the faults played on them, and what each application does and when.
 //! A [`Profile`] names the condition of every link. [`Scenario::timeline`] expands
 //! both into the steps a player carries out, so a scenario stays a pure value: the
@@ -95,7 +95,7 @@ pub(crate) struct TaskLoad {
     pub(crate) lifetime: Millis,
 }
 
-/// The condition of every link, by name (docs/adr/0023, Conditions and load). A
+/// The condition of every link, by name. A
 /// player that cannot give a shape refuses the profile instead of playing it clear.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
@@ -123,8 +123,8 @@ pub(crate) struct Shape {
     /// Beacon datagrams lost, per thousand.
     pub(crate) beacon_loss_permille: u16,
     /// Packets lost, per thousand, whatever they carry: the loss of a real path
-    /// below a link (docs/adr/0019, L7), which only the netns run gives. The radio
-    /// never loses what a link carries (docs/adr/0002).
+    /// below a link (L7), which only the netns run gives. The radio
+    /// never loses what a link carries.
     pub(crate) loss_permille: u16,
 }
 
@@ -265,7 +265,7 @@ impl Scenario {
         (1..nodes).map(|b| (b - 1, b)).collect()
     }
 
-    /// The nominal load of docs/adr/0023 on five nodes in a line: each publishes one
+    /// The nominal load on five nodes in a line: each publishes one
     /// entity of 200 bytes every second with a lifetime of 10 s and subscribes to every
     /// entity; every 10 s one node creates a task of 100 bytes with a lifetime of 60 s
     /// for another node's entity; the owner's agent takes it, reports three times a

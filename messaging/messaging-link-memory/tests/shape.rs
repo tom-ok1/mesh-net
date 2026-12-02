@@ -1,6 +1,6 @@
-//! The shapes of the in-memory radio alone (docs/adr/0023): delay, jitter, rate, how
+//! The shapes of the in-memory radio alone: delay, jitter, rate, how
 //! many bytes may wait, stalls and beacon loss, under paused time. A channel stays
-//! reliable and ordered whatever its shape (ADR 0019, L11).
+//! reliable and ordered whatever its shape (L11).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;

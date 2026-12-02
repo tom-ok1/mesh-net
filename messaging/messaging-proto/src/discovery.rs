@@ -9,8 +9,7 @@ use crate::time::Time;
 
 const START_SEQ_HEADROOM: u64 = 1 << 32;
 
-/// Timing of announcements, expiry and re-dialing, and the neighbour limit
-/// (docs/adr/0004, docs/adr/0007).
+/// Timing of announcements, expiry and re-dialing, and the neighbour limit.
 ///
 /// ```
 /// use messaging_proto::DiscoveryConfig;
@@ -31,8 +30,7 @@ pub struct DiscoveryConfig {
     pub startup_interval_ms: u64,
     /// How long a node with no link up is remembered on a segment without hearing
     /// from it there. Its last announcement is kept even after it is forgotten, so
-    /// replays stay stale and a restart below it can be given the copy back
-    /// (docs/adr/0006).
+    /// replays stay stale and a restart below it can be given the copy back.
     pub expiry_ms: u64,
     /// The first re-dial delay after a failure.
     pub backoff_min_ms: u64,
@@ -129,7 +127,7 @@ impl fmt::Display for DiscoveryConfigError {
 impl std::error::Error for DiscoveryConfigError {}
 
 /// One network interface of this node, as an opaque number the caller chooses (the
-/// OS interface index). Announcements are sent and heard per segment (docs/adr/0007).
+/// OS interface index). Announcements are sent and heard per segment.
 ///
 /// ```
 /// use messaging_proto::SegmentId;
@@ -207,7 +205,7 @@ struct Target {
 type PerSegment = (NodeId, SegmentId);
 
 /// Finds members of its mesh on this node's segments and decides whom to dial, up to the
-/// neighbour limit (docs/adr/0004, docs/adr/0007).
+/// neighbour limit.
 ///
 /// Sans-IO like [`crate::Node`]: announcements arrive as bytes with no source
 /// address, so only addresses the origin signed can ever be dialed. Segments come and
@@ -248,7 +246,7 @@ impl Discovery {
     /// [`Discovery::segment_up`].
     ///
     /// `start_seq` should exceed every sequence number a previous run of this node
-    /// announced; the wall-clock time at process start in milliseconds does (ADR 0004).
+    /// announced; the wall-clock time at process start in milliseconds does.
     /// `rng_seed` drives the jitter.
     ///
     /// # Errors
@@ -339,12 +337,12 @@ impl Discovery {
     /// just started, or whose interface just came back, learns quickly about the peers it
     /// must dial. A peer this node knew already does so at most once per
     /// `announce_interval_ms`; one heard for the first time since it was last forgotten
-    /// does so whatever the others did (docs/adr/0040). A peer that announced no
+    /// does so whatever the others did. A peer that announced no
     /// addresses (it was at its limit) and now announces some is dialed at once.
     ///
     /// A stale announcement from a trusted origin makes this node send the newer copy it
     /// holds for that segment back on it, and a copy of this node's own announcement
-    /// above its seq makes it jump over that copy (docs/adr/0006).
+    /// above its seq makes it jump over that copy.
     pub fn receive(&mut self, now: Time, segment: SegmentId, bytes: &[u8]) {
         if !self.segments.contains_key(&segment) {
             return;
@@ -592,7 +590,7 @@ impl Discovery {
     }
 
     /// Whether a signature from `key.0` heard on `key.1` may be checked now: at most
-    /// one per origin and segment per half startup interval (ADR 0004). Counts the
+    /// one per origin and segment per half startup interval. Counts the
     /// check if so.
     fn may_check(&mut self, now: Time, key: PerSegment) -> bool {
         let check_gap = self.config.startup_interval_ms / 2;
@@ -675,7 +673,7 @@ impl Discovery {
     /// Brings the next announcement forward to within the startup interval, and no
     /// sooner than one startup interval after the last: at most once per announce
     /// interval, or for a peer heard for the first time since it was last forgotten
-    /// (`new_peer`) once any jump has settled (docs/adr/0040).
+    /// (`new_peer`) once any jump has settled.
     fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
         let allowed = if new_peer {
             now >= self.jump_settles_at

@@ -1,8 +1,7 @@
-//! Done criteria of docs/adr/0011, as seeded simulations, with every reader
-//! subscribed to every entity, and those of docs/adr/0013: a node holds exactly the
+//! Done criteria, as seeded simulations, with every reader
+//! subscribed to every entity: a node holds exactly the
 //! entities its subscriptions cover and the ones it publishes, and a task needs a
-//! subscription to its assignee. Tasks travel as the requests and notifications of
-//! docs/adr/0021; a fault on a task's messages acts below the mesh nodes, so the
+//! subscription to its assignee. Tasks travel as requests and notifications; a fault on a task's messages acts below the mesh nodes, so the
 //! mesh's own retries and channel rule run.
 //! Every run gives each node a different clock offset of up to four hours. A failure
 //! names the seed; rerun that seed alone to reproduce it exactly.
@@ -82,7 +81,7 @@ fn pattern(text: &str) -> R<Pattern> {
         .map_err(|e: model::CapacityError| e.to_string())
 }
 
-/// Node `i` subscribes to every entity, as every reader of ADR 0011's scenarios does.
+/// Node `i` subscribes to every entity, as every reader scenarios does.
 fn subscribe_all(sim: &mut CoordinationSim, seed: u64, i: usize) -> R {
     at(seed, sim.subscribe(i, pattern("**")?))
 }
@@ -258,7 +257,7 @@ fn running_changes(sim: &CoordinationSim, owner: usize, id: TaskId) -> usize {
     changes
 }
 
-/// docs/adr/0019, T10, from the logs of what each engine handed its mesh node: the
+/// T10: from the logs of what each engine handed its mesh node: the
 /// author sent one Create request, at most one Cancel request and nothing else for
 /// the task; the owner one notification per change while RUNNING, one DONE request
 /// if it ended (none otherwise) and nothing else.
@@ -433,7 +432,7 @@ fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
     Ok(())
 }
 
-/// docs/adr/0019, E6: nodes `a` and `b` publish one id at once, and within
+/// E6: nodes `a` and `b` publish one id at once, and within
 /// `within_ms` every node settles on the record of the lower `NodeId`; the higher
 /// one's next publish fails.
 fn two_nodes_publishing_one_id_converge_on_the_lower_node_id(
@@ -508,7 +507,7 @@ fn two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_100_nodes() -> R
     Ok(())
 }
 
-/// docs/adr/0019, E7, with its bound: the owner restarts with its clock an hour
+/// E7: with its bound: the owner restarts with its clock an hour
 /// back and republishes every second. Each subscriber applies it again not before
 /// its old record expired, the old publish's time plus the lifetime, and within one
 /// lifetime and the 60 s flood window of the restart, plus `E7_SLACK_MS`: the
@@ -578,7 +577,7 @@ fn an_owner_restarted_with_its_clock_set_back_is_applied_again_once_old_records_
     Ok(())
 }
 
-/// docs/adr/0019, E4 and E1: the owner, node 0, publishes a series of versions while
+/// E4, E1: the owner, node 0, publishes a series of versions while
 /// every publish on its way to an engine is dropped, duplicated or delayed by up to
 /// `MAX_DELAY_MS`, at random from `seed`. Once the fault is cleared and the owner has
 /// published once more, every node holds exactly that last version, also after every

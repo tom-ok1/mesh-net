@@ -1,5 +1,4 @@
-//! A QUIC link set up over a 9 600 bit/s path, the rate of the `limited-9k6` profile of
-//! docs/adr/0023 (docs/adr/0038). Two endpoints bound as messaging-link-quinn binds
+//! A QUIC link set up over a 9 600 bit/s path, the rate of the `limited-9k6` profile. Two endpoints bound as messaging-link-quinn binds
 //! them talk through a relay on 127.0.0.1 that carries every datagram across the
 //! in-memory radio, shaped to 9 600 bit/s each way, and counts each datagram 62 bytes
 //! longer, as netem counts it on a veth (Ethernet 14, IPv6 40, UDP 8). The clock is

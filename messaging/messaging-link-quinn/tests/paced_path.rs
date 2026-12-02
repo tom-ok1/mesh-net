@@ -1,4 +1,4 @@
-//! What a QUIC link does to the path below it (docs/adr/0039): two endpoints talk
+//! What a QUIC link does to the path below it: two endpoints talk
 //! through a relay on 127.0.0.1 that models a netem qdisc on each direction, a rate
 //! that charges every datagram its length and 62 bytes of Ethernet, IPv6 and UDP, a
 //! limit of 256 packets, a delay with a jitter, and a loss. The sending end is
@@ -425,7 +425,7 @@ fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestRe
 }
 
 #[test]
-#[ignore = "measures every path for docs/adr/0039 into paced_path.txt of the target's tmp directory; eight minutes"]
+#[ignore = "measures every path into paced_path.txt of the target's tmp directory; eight minutes"]
 fn measure() -> TestResult {
     let paths = [
         ("9 600 bit/s", Shape::rate(9_600)),

@@ -1,5 +1,5 @@
 //! Hook handlers: the Claude Code hooks (post-edit, stop). No git hook runs a
-//! gate; CI does, on every pull request and push to main (docs/adr/0028).
+//! gate; CI does, on every pull request and push to main.
 //! Exit code 2 (`Failure::Blocking`) feeds stderr
 //! back to the agent so it fixes the problem before moving on.
 
@@ -275,7 +275,7 @@ mod tests {
         let root = Path::new("/repo");
         assert!(!can_affect_gate(
             root,
-            Path::new("/repo/docs/adr/0001-x.md")
+            Path::new("/repo/docs/architecture.md")
         ));
     }
 

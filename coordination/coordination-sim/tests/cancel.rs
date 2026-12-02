@@ -1,6 +1,6 @@
-//! Cancel scenarios of docs/adr/0014 and docs/adr/0021 (A4, O4, O5, O6), on a line,
+//! Cancel scenarios (A4, O4, O5, O6), on a line,
 //! a ring and a 100-node mesh over 20 seeds, among them a Cancel that reaches an
-//! owner holding no record of the assignee (docs/adr/0019, T3). Every reader subscribes to every entity,
+//! owner holding no record of the assignee (T3). Every reader subscribes to every entity,
 //! and every node reads its own clock, offset by up to four hours. A task's messages
 //! are faulted below the mesh nodes, so the mesh's own retries run. A failure names
 //! the seed and the topology.
@@ -453,7 +453,7 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape
                 .sim
                 .engine(net.author)
                 .is_some_and(|e| !e.requests().contains(&create)),
-        "the Create request had not ended before the restart (docs/adr/0019, T8)",
+        "the Create request had not ended before the restart (T8)",
     )?;
     let owner = net.owner;
     let r = net.sim.restart(owner, 0);

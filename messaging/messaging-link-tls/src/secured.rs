@@ -43,7 +43,7 @@ impl std::error::Error for SetupError {
 }
 
 /// Turns a [`RawTransport`] into a [`Transport`] by running a TLS 1.3 session over each
-/// raw channel (docs/adr/0009). Both ends present their node key and accept only a
+/// raw channel. Both ends present their node key and accept only a
 /// trusted peer, exactly as over QUIC; every message after the handshake is encrypted
 /// and authenticated, so a channel that drops, reorders, alters or injects bytes ends
 /// the link instead of delivering them.

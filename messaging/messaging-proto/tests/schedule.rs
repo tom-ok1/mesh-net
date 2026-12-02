@@ -1,4 +1,4 @@
-//! The schedule of a link (docs/adr/0026, S1 to S9 and S14), checked by feeding one
+//! The schedule of a link (S1 to S9 and S14), checked by feeding one
 //! node hand-made frames and taking the frames of a link only when the test says the
 //! link can send.
 
@@ -718,7 +718,7 @@ fn diagnostics(outputs: Vec<Output>) -> Vec<Diagnostic> {
         .collect()
 }
 
-/// docs/adr/0024, docs/adr/0026 S6, S9: a publish replaced by a newer one and a
+/// S6, S9: a publish replaced by a newer one and a
 /// publish older than the one waiting each name the publish not sent, its link and
 /// why.
 #[test]
@@ -744,7 +744,7 @@ fn a_replaced_or_older_publish_names_its_origin_its_seq_its_link_and_why() -> Te
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S8, S9: the publish dropped at the byte limit of a
+/// S8, S9: the publish dropped at the byte limit of a
 /// link is named, the one that waited longest.
 #[test]
 fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
@@ -772,7 +772,7 @@ fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S3, S9: an LSA that gave way to a newer one names its
+/// S3, S9: an LSA that gave way to a newer one names its
 /// origin, its seq and its link; so does one whose lifetime was gone when the link
 /// took a frame.
 #[test]
@@ -805,7 +805,7 @@ fn a_replaced_or_expired_lsa_names_its_origin_its_seq_and_its_link() -> TestResu
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S4, S9: a copy replaced by a retry names its request,
+/// S4, S9: a copy replaced by a retry names its request,
 /// before the retry says it was sent again.
 #[test]
 fn a_replaced_copy_names_its_request_and_its_link() -> TestResult {
@@ -835,7 +835,7 @@ fn a_replaced_copy_names_its_request_and_its_link() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S4, S9: a replaced response names its responder, the
+/// S4, S9: a replaced response names its responder, the
 /// node that asked, the request and its link.
 #[test]
 fn a_replaced_response_names_its_request_and_its_link() -> TestResult {
@@ -876,7 +876,7 @@ fn a_replaced_response_names_its_request_and_its_link() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S5, S9: a copy with no time left when the link takes
+/// S5, S9: a copy with no time left when the link takes
 /// it names its request and its link; so does a relayed one, and a copy still waiting
 /// when its request reaches its deadline, before the request's own end.
 #[test]
@@ -937,7 +937,7 @@ fn a_copy_with_no_time_left_names_its_request_and_its_link() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S5, S9: a copy that waits when its request is
+/// S5, S9: a copy that waits when its request is
 /// answered, or given up, names its request and its link.
 #[test]
 fn a_copy_of_an_ended_request_names_its_request_and_its_link() -> TestResult {
@@ -975,7 +975,7 @@ fn a_copy_of_an_ended_request_names_its_request_and_its_link() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S7, S14: a link ended at the limit of its messages
+/// S7, S14: a link ended at the limit of its messages
 /// says so, then names what waited for it and of which kind, before it is closed.
 #[test]
 fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
@@ -1019,7 +1019,7 @@ fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
     Ok(())
 }
 
-/// docs/adr/0024, docs/adr/0026 S14: what waited for a link that went down is named
+/// S14: what waited for a link that went down is named
 /// by kind, a Hello it owed counting as a frame, and a link with nothing waiting
 /// names nothing.
 #[test]
