@@ -115,7 +115,6 @@ ADR touching meshd decides. The owner decided on 2026-11-30 that a daemon logs.
 - meshd `tests/logs.rs`, which runs the binary:
   `run_logs_its_node_id_and_socket_when_it_serves_and_its_signal_when_it_stops`,
   `log_format_json_writes_one_object_a_line`,
-  `log_filter_on_the_command_line_wins_over_rust_log`,
   `rust_log_at_debug_shows_each_client_stream_open_and_close`,
   `a_filter_meshd_cannot_read_ends_it_with_the_reason`; and the unit test
   `run_takes_a_log_filter_and_a_log_format` of `cli.rs`.

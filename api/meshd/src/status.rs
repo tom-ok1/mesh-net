@@ -11,7 +11,7 @@ use api_grpc::mesh::v1::mesh_client::MeshClient;
 use tonic::Code;
 use tonic::transport::Endpoint;
 
-use crate::cli::Failure;
+use crate::Failure;
 
 /// How long `meshd status` waits for the socket to take its connection, and then
 /// for the answer: a meshd that is stuck is what it is asked about.
