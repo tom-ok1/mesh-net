@@ -1,4 +1,4 @@
-//! What `meshd run` and `meshd check-config` work from (docs/adr/0045): [`Run`], what
+//! What `meshd run` and `meshd check-config` work from: [`Run`], what
 //! the command line and the configuration file said once [`crate::config`] has put
 //! them together, and [`Loaded`], what the files a `Run` names hold. Neither knows
 //! which of the two a value came from.
@@ -11,7 +11,7 @@ use coordination_node::{MemberRecord, MeshId, Tuning, public_key};
 use crate::{Failure, keys, members};
 
 /// What `meshd run` does: the command line over the configuration file over the
-/// defaults (docs/adr/0045).
+/// defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// The file holding the node's key seed.
@@ -44,7 +44,7 @@ pub struct Run {
     pub tuning: Tuning,
 }
 
-/// How `meshd run` writes its log lines on stderr (docs/adr/0029).
+/// How `meshd run` writes its log lines on stderr.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
     /// One readable line an event.
@@ -117,8 +117,7 @@ pub struct LogFilter<'a> {
 
 impl Run {
     /// What to log: `--log-filter`, else `rust_log`, the value of `RUST_LOG`, unless
-    /// it is blank, else the configuration file's filter, else `info`
-    /// (docs/adr/0029, docs/adr/0045).
+    /// it is blank, else the configuration file's filter, else `info`.
     #[must_use]
     pub fn log_filter<'a>(&'a self, rust_log: Option<&'a str>) -> LogFilter<'a> {
         let from = |said_by, directives| LogFilter {

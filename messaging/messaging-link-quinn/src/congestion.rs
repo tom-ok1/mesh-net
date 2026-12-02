@@ -1,6 +1,6 @@
 //! The congestion controller of a QUIC link: it follows the delay of the path, so the
 //! queue below a link stays at about a packet on a slow path and a fast or long path
-//! is not throttled (docs/adr/0039).
+//! is not throttled.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};

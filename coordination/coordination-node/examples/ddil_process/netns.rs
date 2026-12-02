@@ -5,11 +5,10 @@
 //! harness's process id. Every link of the scenario is one veth pair made straight
 //! into the two namespaces, so only linked nodes share a segment, and each end is
 //! named `ddil<peer>` and has a MAC of the run's own ([`mac`]). IPv6 is on and
-//! duplicate address detection off, so the link-local address that discovery uses
-//! (docs/adr/0007) is there as soon as the link is up; Linux makes it from the MAC,
+//! duplicate address detection off, so the link-local address that discovery uses is there as soon as the link is up; Linux makes it from the MAC,
 //! so the harness knows it beforehand ([`address`]). A link has no neighbour
 //! discovery: each end holds a permanent entry for the other end's address and MAC
-//! ([`neighbour`], docs/adr/0037). A direction is shaped by a netem qdisc on the
+//! ([`neighbour`]). A direction is shaped by a netem qdisc on the
 //! egress of its sender's end. Beacons are lost by an nftables rule on the input of
 //! the receiver's namespace that drops a share of the UDP datagrams to the beacon
 //! port arriving on the end of that link, chosen at random (`numgen random`): netem
@@ -32,15 +31,15 @@ const PACKET_BYTES: usize = 1_500;
 
 /// The smallest packet QUIC sends with something in it: a short header, one small
 /// frame and the tag of its seal. Counting the send window in packets this small
-/// gives a limit no sender of the run reaches (docs/adr/0031).
+/// gives a limit no sender of the run reaches.
 const SMALLEST_PACKET_BYTES: u64 = 64;
 
 /// The netem limit of a direction with a rate, in packets. The radio of the
 /// in-process run never drops what a link carries: a sender whose bytes fill its
-/// buffer waits (docs/adr/0023). netem cannot make a sender wait; it drops what
+/// buffer waits. netem cannot make a sender wait; it drops what
 /// passes its limit, and QUIC then sends it again and slows down, which the radio
 /// never does. What QUIC may have unacknowledged on a link is its send window
-/// (docs/adr/0026, L17), so a limit that holds the send window in the smallest
+/// (L17), so a limit that holds the send window in the smallest
 /// packets drops nothing a node sends, and the bytes wait in quinn, as they wait in
 /// the writer above the radio. The radio's own buffer (`queue_bytes`) is a figure of
 /// its model, not of the link, and is kept only as a floor.
@@ -238,7 +237,7 @@ fn written(mac: [u8; 6]) -> String {
 
 /// The permanent neighbour entry, in `at`'s namespace on its end of the link to
 /// `peer`, of the address and MAC of `peer`'s end: the link has no neighbour
-/// discovery (docs/adr/0037).
+/// discovery.
 pub(crate) fn neighbour(names: &Names, at: usize, peer: usize) -> Invocation {
     Invocation::ip(&[
         "-n",

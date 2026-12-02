@@ -7,8 +7,7 @@ use crate::types::{NodeId, Signature};
 
 const MEMBER_SIGNING_TAG: &[u8] = b"mesh-member-v1";
 
-/// The name of one mesh: 16 opaque bytes chosen when the mesh is set up
-/// (docs/adr/0044).
+/// The name of one mesh: 16 opaque bytes chosen when the mesh is set up.
 ///
 /// It never travels in a frame. Every signature a node makes covers it, so what one
 /// mesh signed is refused in another, and every member record names it.
@@ -100,7 +99,7 @@ impl fmt::Display for HexError {
 impl std::error::Error for HexError {}
 
 /// What binds a node's number to its public key in one mesh, signed by the mesh's
-/// issuer (docs/adr/0044). messaging-identity signs and verifies it; this is its
+/// issuer. messaging-identity signs and verifies it; this is its
 /// encoding only.
 ///
 /// Its encoding is [`MemberRecord::LEN`] bytes: the version (1), the mesh, the

@@ -1,5 +1,5 @@
 //! A client of meshd written against the generated stubs only, as an application in
-//! any language would be (docs/adr/0027). Its types are protobuf messages of the
+//! any language would be. Its types are protobuf messages of the
 //! application, `acme.Drone`, `acme.GoTo`, `acme.Progress` and `acme.Arrived`.
 //!
 //! `drone serve <socket> <id>` serves a drone: it publishes it every second and

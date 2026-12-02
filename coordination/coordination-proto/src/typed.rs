@@ -1,4 +1,4 @@
-//! The typed entry (docs/adr/0011, docs/adr/0014, docs/adr/0027): an application's
+//! The typed entry: an application's
 //! types are protobuf messages that state a name; the typed entry owns the bytes,
 //! one message each in protobuf's binary encoding.
 
@@ -70,7 +70,7 @@ pub fn decode_body<M: Message + Default>(bytes: &[u8]) -> Result<M, BodyError> {
 /// Protobuf's rules keep versions of a type readable by each other: a reader
 /// ignores a field number it does not know, and a field the bytes do not hold
 /// keeps its default; a field number is never reused or retyped; any other change
-/// takes a new name (docs/adr/0027).
+/// takes a new name.
 pub trait EntityType: Message + Default {
     /// The type's name, unique across the applications on a mesh.
     const NAME: &'static str;

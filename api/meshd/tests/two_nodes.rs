@@ -1,4 +1,4 @@
-//! docs/adr/0027, Enforced by: two coordination nodes in one process over
+//! Enforced by: two coordination nodes in one process over
 //! messaging-link-memory, B dialing A, each behind its own meshd service on a Unix
 //! domain socket in a temporary directory, driven only through the generated tonic
 //! client. The application's types are protobuf messages of this test, `acme.*`;
@@ -448,7 +448,7 @@ async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_
     .await
 }
 
-/// docs/adr/0045: `GetStatus` is what the node holds, unchanged: whom it is linked
+/// `GetStatus` is what the node holds, unchanged: whom it is linked
 /// to and reaches, what it subscribes to, and what it counted.
 #[tokio::test]
 async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() -> TestResult {

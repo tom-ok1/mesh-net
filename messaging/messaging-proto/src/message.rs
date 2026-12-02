@@ -2,7 +2,7 @@ use std::fmt;
 
 use messaging_wire::{ChannelId, NodeId};
 
-/// The first wait before a request is sent again, in milliseconds (docs/adr/0021, M4).
+/// The first wait before a request is sent again, in milliseconds (M4).
 pub const RETRY_FIRST_MS: u64 = 1_000;
 /// The longest wait between two copies of a request, in milliseconds (M18).
 pub const RETRY_MAX_MS: u64 = 30_000;
@@ -17,8 +17,7 @@ pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 /// The most channels a node holds open at once (M8).
 pub const MAX_OPEN_CHANNELS: usize = 4_096;
 
-/// Why a request, notification, response or channel call was refused
-/// (docs/adr/0021).
+/// Why a request, notification, response or channel call was refused.
 ///
 /// ```
 /// use messaging_proto::MessageError;

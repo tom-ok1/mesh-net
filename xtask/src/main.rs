@@ -1,6 +1,6 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand, `ci` in CI on
-//! every pull request and push to main (docs/adr/0020, docs/adr/0028).
+//! every pull request and push to main.
 
 mod arch;
 mod ddil;
@@ -25,7 +25,7 @@ Gates:
   simulations [--partition K/N]
                    the 100-node simulations, or share K of N (the CI jobs `simulations`)
 
-DDIL runs (docs/adr/0023):
+DDIL runs:
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
                    prints the table, fails where it differs from harness/ddil-expectations.txt
   ddil [--seeds N] --partition K/N
@@ -38,7 +38,7 @@ DDIL runs (docs/adr/0023):
                    the same, playing share K of N of the netns run's cells (the CI jobs
                    `ddil-netns`)
 
-Releases (docs/adr/0047):
+Releases:
   dist [--target T] [--tag vX.Y.Z]
                    meshd in release mode for one target (the host's), packed with
                    mesh.proto, the systemd files and the sample configuration into
@@ -96,21 +96,20 @@ fn main() -> ExitCode {
     }
 }
 
-/// Layer directories, lowest first (docs/adr/0010, docs/adr/0022, docs/adr/0027). A
+/// Layer directories, lowest first. A
 /// product crate lives directly under one of them, and its layer is that directory.
 /// Any crate may depend on a crate of the lowest layer, model.
 pub(crate) const LAYERS: [&str; 4] = ["model", "messaging", "coordination", "api"];
 
 /// The layer that a crate of a higher layer reaches only through [`CONTRACT_CRATES`]
-/// and [`DEV_CONTRACT_CRATES`] (docs/adr/0010, docs/adr/0022).
+/// and [`DEV_CONTRACT_CRATES`].
 pub(crate) const CONTRACT_LAYER: &str = "messaging";
 
-/// The messaging crates a crate of a higher layer may depend on directly (docs/adr/0010,
-/// docs/adr/0012, docs/adr/0022).
+/// The messaging crates a crate of a higher layer may depend on directly.
 pub(crate) const CONTRACT_CRATES: [&str; 2] = ["messaging-node", "messaging-sim"];
 
 /// The messaging crates a crate of a higher layer may use in its tests only: as a dev
-/// dependency, never a normal or build one (docs/adr/0015).
+/// dependency, never a normal or build one.
 pub(crate) const DEV_CONTRACT_CRATES: [&str; 1] = ["messaging-link-memory"];
 
 /// Workspace members that belong to no layer.

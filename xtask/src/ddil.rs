@@ -1,4 +1,4 @@
-//! The two runs of docs/adr/0023 on DDIL links. xtask only starts cargo and the
+//! The two runs on DDIL links. xtask only starts cargo and the
 //! harness binary; the scenarios, checkers and table live in coordination-node.
 //!
 //! - `ddil [--seeds N]`: the in-process run, all of it. It plays every cell of the
@@ -10,12 +10,12 @@
 //!   files to `target/verify/ddil`, clears nothing and reads no table.
 //! - `ddil --table`: `cells::the_table` alone, over the cell files already in
 //!   `target/verify/ddil`. CI plays the shares in jobs of their own and then the
-//!   table in one job (docs/adr/0035).
+//!   table in one job.
 //! - `ddil-netns`: builds the examples `ddil_node` and `ddil_netns` and runs the
 //!   harness, under `sudo -E` on Linux when not root.
 //! - `ddil-netns --partition K/N`: the same, the harness playing share K of N of the
 //!   cells of the netns run. Each share is the whole verdict on its cells, so no job
-//!   folds them; CI plays four (docs/adr/0036).
+//!   folds them; CI plays four.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

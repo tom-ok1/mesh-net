@@ -1,5 +1,5 @@
-//! The scenarios of the DDIL runs by name (docs/adr/0023, One scenario, two runs), so
-//! both runs play the same ones on any profile: the two loads of docs/adr/0023,
+//! The scenarios of the DDIL runs by name (One scenario, two runs), so
+//! both runs play the same ones on any profile: the two loads,
 //! `nominal` and `light`, and on top of the nominal load the middle link of the line
 //! out for 30 s inside the lifetimes (`partition-30s`), out for 120 s past the grace
 //! period (`partition-120s`), n3 stopped at 40 s and started at 60 s (`restart`), and

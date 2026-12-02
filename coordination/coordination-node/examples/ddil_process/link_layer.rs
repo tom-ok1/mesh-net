@@ -1,5 +1,5 @@
 //! The link layer of a cell played on network namespaces, recorded beside the
-//! cell's node logs (docs/adr/0036). Every file of a cell is named from its stem,
+//! cell's node logs. Every file of a cell is named from its stem,
 //! `<scenario>-<seed>`, as its node logs are, so they sort together ([`Files`]):
 //!
 //! - `<stem>.n<i>.neigh.log`: `ip -6 -s neigh show` in node i's namespace when the

@@ -1,4 +1,4 @@
-//! The netns run of docs/adr/0023: plays the DDIL scenarios with one `ddil_node`
+//! The netns run: plays the DDIL scenarios with one `ddil_node`
 //! process per node, in one Linux network namespace each, the links shaped by the
 //! kernel, and judges the transcript with the same checkers as the in-process run.
 //!

@@ -1,4 +1,4 @@
-//! ADR 0007 done criterion 3, property-based over seed and layout: nodes on one to four
+//! Property-based over seed and layout: nodes on one to four
 //! switched segments (each node on one or two), or scattered on one radio medium,
 //! settle maximal, converged and on loop-free shortest routes, and stay so through
 //! random crashes, revivals, detaches, attaches and moves, delivering between every

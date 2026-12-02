@@ -1,4 +1,4 @@
-//! The typed entry's servers and clients (docs/adr/0014): an entity served with one
+//! The typed entry's servers and clients: an entity served with one
 //! handler per task type, whose handlers are its accept list, and a task client that
 //! follows a task as decoded steps and can cancel it.
 
@@ -93,7 +93,7 @@ impl<T: TaskType> Running<T> {
     }
 
     /// Ends the task failed, with a result or none. Its author sees none as the
-    /// default result (docs/adr/0027).
+    /// default result.
     #[must_use]
     pub fn fail(self, result: Option<&T::Result>) -> Finished<T> {
         self.end(Outcome::Failed(Cause::Agent), result)
@@ -411,8 +411,7 @@ impl<E: Accepts<T>, T: TaskType> TaskClient<E, T> {
 impl CoordinationHandle {
     /// Starts declaring how this node serves entity `id` of type `E`: register a
     /// handler per task type with [`ServeBuilder::on`], then
-    /// [`ServeBuilder::start`]. The handlers are the entity's accept list
-    /// (docs/adr/0014).
+    /// [`ServeBuilder::start`]. The handlers are the entity's accept list.
     #[must_use]
     pub fn serve<E: EntityType>(&self, id: &EntityId) -> ServeBuilder<E> {
         ServeBuilder {
@@ -470,9 +469,9 @@ pub(crate) async fn create<T: TaskType>(
     })
 }
 
-/// One step of a task at its author, decoded (docs/adr/0014, A task type is three
+/// One step of a task at its author, decoded (A task type is three
 /// types). An empty detail decodes as the default value, as protobuf reads a
-/// message that holds no field (docs/adr/0027).
+/// message that holds no field.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step<F, R> {
     /// Created; no agent has started it.
@@ -485,7 +484,7 @@ pub enum Step<F, R> {
     Done(Outcome, R),
     /// The author has reason to think the owner does not hold it: the owner stayed
     /// unreachable, restarted, or answered that it does not hold the task
-    /// (docs/adr/0019, T7). A later step can follow.
+    /// (T7). A later step can follow.
     Lost,
 }
 

@@ -1,7 +1,7 @@
-//! The in-process run of docs/adr/0023, as modules any test target of
+//! The in-process run, as modules any test target of
 //! coordination-node can share: a scenario as data, the transcript a run records and
 //! its line format, the application that carries out a scenario on one node, the
-//! player, the checkers of the rows of docs/adr/0019, the report, the profiles and
+//! player, the checkers of the rows, the report, the profiles and
 //! the scenarios by name, and the expectations. The examples of the netns run include
 //! those by `#[path]`, so each of their items is used by an example too.
 //!

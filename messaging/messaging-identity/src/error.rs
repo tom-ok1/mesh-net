@@ -3,7 +3,7 @@ use std::fmt;
 use messaging_wire::{MeshId, NodeId};
 
 /// A public key that is not usable: not the canonical encoding of a prime-order
-/// Ed25519 point (docs/adr/0003). Weak (small-order) keys could validate forged
+/// Ed25519 point. Weak (small-order) keys could validate forged
 /// signatures; non-canonical or torsion-carrying encodings would let one key appear
 /// as several.
 ///
@@ -128,7 +128,7 @@ impl std::error::Error for MembershipError {
 }
 
 /// A node key whose public key no member record holds: a node cannot sign as a
-/// member of a mesh it has no record in (docs/adr/0044).
+/// member of a mesh it has no record in.
 ///
 /// ```
 /// use messaging_identity::{Issuer, Membership, NodeKey};

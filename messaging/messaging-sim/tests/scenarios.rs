@@ -1,4 +1,4 @@
-//! Phase 1 done criteria from docs/adr/0003-mvp-link-state.md, as seeded simulations.
+//! Phase 1 done criteria, as seeded simulations.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.
 
 use messaging_identity::NodeKey;
@@ -370,7 +370,7 @@ const NO_REFRESH: Config = Config {
     ..FAST
 };
 
-/// ADR 0019, L13: of two links to one peer, when the one that carries the traffic
+/// L13: of two links to one peer, when the one that carries the traffic
 /// ends, the other takes over and neither end originates an LSA.
 #[test]
 fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(), String> {
@@ -401,7 +401,7 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
     Ok(())
 }
 
-/// ADR 0019, L12: two links between each pair of a line are one adjacency, so a
+/// L12: two links between each pair of a line are one adjacency, so a
 /// notification, a request and its response that cross them are each handed over
 /// once.
 #[test]
@@ -445,7 +445,7 @@ fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
     Ok(())
 }
 
-/// ADR 0019, N3: while one adjacency of a triangle goes down and up every 100 ms
+/// N3: while one adjacency of a triangle goes down and up every 100 ms
 /// for 20 s, each of its ends originates at most one LSA per hold-down, plus its
 /// refreshes.
 #[test]

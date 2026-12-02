@@ -1,4 +1,4 @@
-// The mesh daemon's interface (docs/adr/0027).
+// The mesh daemon's interface.
 //
 // One meshd is one node of a mesh. It serves this service over gRPC on a Unix
 // domain socket; whoever may open the socket may use the node. An application in
@@ -43,7 +43,7 @@
 // Identifiers
 //
 //   A node id is the number the mesh's issuer gave the node, 0 to 65535, in a
-//   uint32 (docs/adr/0044); it means something only inside its mesh. A task id is
+//   uint32; it means something only inside its mesh. A task id is
 //   16 bytes.
 //   An entity id is a UTF-8 string of 1 to 64 bytes, such as "drone/7".
 //   A pattern selects entity ids: "drone/7" matches that id only, and a pattern

@@ -398,7 +398,7 @@ fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
     Ok(())
 }
 
-/// ADR 0044: a frame writes a node as its number whether or not the reader holds
+/// A frame writes a node as its number whether or not the reader holds
 /// its record; what the reader does not hold is untrusted, not malformed.
 #[test]
 fn a_data_frame_from_a_node_without_a_record_decodes_and_is_counted_untrusted() -> TestResult {

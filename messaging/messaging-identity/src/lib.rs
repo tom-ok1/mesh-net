@@ -1,6 +1,5 @@
 //! Node identity: Ed25519 keys, the member records an issuer signs, LSA, announcement
-//! and Publish signing, and verification against the members of one mesh
-//! (docs/adr/0044).
+//! and Publish signing, and verification against the members of one mesh.
 //!
 //! Pure: key material arrives as bytes chosen by the caller, so randomness stays injectable.
 //! An LSA becomes a [`VerifiedLsa`] only by being signed here or verified by

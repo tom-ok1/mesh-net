@@ -1,8 +1,8 @@
-//! The binary format of coordination's messages, version 4 (docs/adr/0021, The
-//! coordination wire format; a node is its two-byte number since docs/adr/0044): a format version byte, a message kind byte, then
+//! The binary format of coordination's messages, version 4 (The
+//! coordination wire format; a node is its two-byte number since): a format version byte, a message kind byte, then
 //! fields in a fixed order with explicit lengths, all integers big-endian. Kinds
 //! are 64 bits. An entity carries no id: it is published on the topic that is its
-//! id, and a receiver takes the id from there (docs/adr/0013). A task's messages
+//! id, and a receiver takes the id from there. A task's messages
 //! travel as requests, responses and notifications on the task's channel. A Create
 //! carries no lifetime: the owner takes it from the time the request has left.
 
@@ -84,7 +84,7 @@ pub struct TaskStatus {
 }
 
 /// The author's request to stop a task. It carries the task's envelope, so that one
-/// that reaches the owner before the Create can store the task (docs/adr/0021).
+/// that reaches the owner before the Create can store the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancel {
     /// The task.

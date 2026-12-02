@@ -6,13 +6,12 @@ use crate::{Failure, Outcome, arch, ratchet, selftest};
 const CANARY: &str = "harness-canary";
 
 /// What the name of a test holds when it simulates a mesh of a hundred nodes. Those
-/// tests are most of the time of the whole suite, so `check` leaves them to `ci`
-/// (docs/adr/0025). A test named otherwise runs in `check`: a wrong name costs time,
+/// tests are most of the time of the whole suite, so `check` leaves them to `ci`. A test named otherwise runs in `check`: a wrong name costs time,
 /// never a test that no gate runs.
 const HUNDRED_NODE_TESTS: [&str; 2] = ["100_node", "hundred_nodes"];
 
 /// The crates the simulations of a hundred nodes live in. The simulations build
-/// these and no other (docs/adr/0032). A test with such a name in another crate is
+/// these and no other. A test with such a name in another crate is
 /// no simulation to the gates: it runs in `check`.
 const SIMULATION_CRATES: [&str; 2] = ["coordination-sim", "messaging-sim"];
 
@@ -39,7 +38,7 @@ pub(crate) fn check(root: &Path) -> Outcome {
 }
 
 /// The static gate: every step of `check` that runs no test. The agent Stop hook
-/// runs only these, through `lint` (docs/adr/0020).
+/// runs only these, through `lint`.
 fn static_steps(root: &Path) -> Outcome {
     step("fmt", || {
         cargo(root, &["fmt", "--all", "--", "--check"])
@@ -73,15 +72,14 @@ pub(crate) fn ci(root: &Path) -> Outcome {
 }
 
 /// `ci` but the 100-node simulations, which CI runs in jobs of their own, a share
-/// each (docs/adr/0032).
+/// each.
 pub(crate) fn ci_gate(root: &Path) -> Outcome {
     ci_steps(root)?;
     eprintln!("\nci-gate: all gates passed");
     Ok(())
 }
 
-/// The 100-node simulations, all of them or the share `partition` names
-/// (docs/adr/0032).
+/// The 100-node simulations, all of them or the share `partition` names.
 pub(crate) fn simulations_command(root: &Path, args: &[&str]) -> Outcome {
     let partition = match args {
         [] => None,

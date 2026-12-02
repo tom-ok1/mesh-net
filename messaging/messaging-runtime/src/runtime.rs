@@ -35,8 +35,7 @@ pub struct RuntimeConfig {
     /// link that ended before it was.
     pub redial_after_ms: u64,
     /// The longest delay before re-dialing a static address whose links keep ending
-    /// before they are adjacent, such as a peer refusing at its neighbour limit
-    /// (docs/adr/0007, docs/adr/0034).
+    /// before they are adjacent, such as a peer refusing at its neighbour limit.
     pub redial_max_ms: u64,
     /// How often the beacon re-reads this node's interfaces, with discovery on.
     pub interface_poll_ms: u64,
@@ -53,7 +52,7 @@ impl Default for RuntimeConfig {
 }
 
 /// Whether a link has had a two-way adjacency since it came up, which decides how
-/// soon a static address is dialed again once its link ends (docs/adr/0034).
+/// soon a static address is dialed again once its link ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adjacency {
     /// Not yet: the peer refused the link, or closed it, before its protocol named
@@ -63,7 +62,7 @@ enum Adjacency {
     Reached,
 }
 
-/// Something noteworthy the runtime did on its own, for logging (docs/adr/0007).
+/// Something noteworthy the runtime did on its own, for logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Notice {
@@ -269,8 +268,7 @@ impl<S, R> Input<S, R> {
 }
 
 /// A link the runtime drives. Its writer holds at most the one frame in `out`;
-/// `busy` is set from the moment a frame is handed to it until its `send` returned
-/// (docs/adr/0026).
+/// `busy` is set from the moment a frame is handed to it until its `send` returned.
 struct Attached {
     out: mpsc::Sender<Vec<u8>>,
     busy: bool,
@@ -299,14 +297,13 @@ fn interface_of(segment: SegmentId) -> Interface {
     Interface::from_index(segment.as_raw())
 }
 
-/// The [`Messaging`] node over a [`Transport`] (docs/adr/0002-swappable-links.md).
+/// The [`Messaging`] node over a [`Transport`].
 ///
 /// It accepts inbound links, keeps a link to every configured address (re-dialing
 /// after failures), feeds link events and timers to the protocol and carries out its
 /// outputs. With [`LinkRuntime::with_discovery`] it also finds predefined nodes on
 /// every interface through a [`Beacon`], dials the ones [`Discovery`] chooses and
-/// refuses links beyond the neighbour limit, reporting each refusal as a [`Notice`]
-/// (docs/adr/0004, docs/adr/0007).
+/// refuses links beyond the neighbour limit, reporting each refusal as a [`Notice`].
 pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     node: Node,
     transport: Arc<T>,
@@ -875,7 +872,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     /// A link came up from a key no member record holds: the link layer of this
     /// node let it through, so it is closed here, as the link layer would have
-    /// refused it (docs/adr/0044).
+    /// refused it.
     fn refused_without_record(&mut self, source: Source) {
         warn!(
             source = source.as_str(),
@@ -1057,7 +1054,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     /// copy sent again or dropped in the span of its request; anything else in the
     /// node's. Why a request timed out is kept for the one WARN that `next` gives when
     /// it returns the end, and a link ended at its limit is the WARN of its "link
-    /// down" (docs/adr/0024, docs/adr/0026).
+    /// down".
     fn diagnosed(&mut self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::Malformed { link } => {
@@ -1160,7 +1157,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     /// Emits a DEBUG, in the span of its link, for each request for an LSA this node
-    /// made, answered, sent on or dropped (docs/adr/0030).
+    /// made, answered, sent on or dropped.
     fn pulled(&self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::LsaRequested {
@@ -1235,8 +1232,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    /// Emits what the schedule of a link replaced, dropped or left unsent
-    /// (docs/adr/0026): a DEBUG for what something newer stands for or what its
+    /// Emits what the schedule of a link replaced, dropped or left unsent: a DEBUG for what something newer stands for or what its
     /// request no longer needs, a WARN for what is lost with nothing standing for it.
     fn scheduled(&mut self, diagnostic: &Diagnostic) {
         match *diagnostic {
@@ -1408,7 +1404,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     /// How long to wait before dialing static address `index` again once a link to it
     /// ended with `adjacency`. A link that was adjacent starts the delay over at
     /// `redial_after_ms`; each link that ends and was not doubles it, up to
-    /// `redial_max_ms` (docs/adr/0034).
+    /// `redial_max_ms`.
     fn static_redial_delay(&mut self, index: usize, adjacency: Adjacency) -> u64 {
         let (min, max) = (self.config.redial_after_ms, self.config.redial_max_ms);
         let Some(delay) = self.static_backoff.get_mut(index) else {

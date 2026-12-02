@@ -1,4 +1,4 @@
-//! What plays a scenario and records its transcript (docs/adr/0023, One scenario, two
+//! What plays a scenario and records its transcript (One scenario, two
 //! runs). [`InProcess`] is the in-process run: every node is a
 //! `coordination_node::start_on` over messaging-link-memory's `Air`, in this test's
 //! own task, under tokio's paused clock, driven only through its
@@ -101,7 +101,7 @@ impl Recorder for Recording {
     }
 }
 
-/// The mesh the nodes of every scenario are members of (docs/adr/0044).
+/// The mesh the nodes of every scenario are members of.
 pub(crate) const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
 
 fn scenario_issuer() -> Issuer {
@@ -348,7 +348,7 @@ impl Player for InProcess {
 /// give it.
 fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
     if shape.loss_permille > 0 {
-        return Err("the radio never loses what a link carries (docs/adr/0002)".into());
+        return Err("the radio never loses what a link carries".into());
     }
     if shape.beacon_loss_permille > 0 {
         return Err("the in-process run links its nodes statically and sends no beacon".into());

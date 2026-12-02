@@ -1,4 +1,4 @@
-"""Builds meshd-client (docs/adr/0047).
+"""Builds meshd-client.
 
 The stubs of mesh.proto are generated here, when the package is built, and are
 never checked in. The contract is the repository's one file,

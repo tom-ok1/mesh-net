@@ -126,7 +126,7 @@ impl std::fmt::Display for Violation {
             Violation::OutsideLayers { krate, dir } => write!(
                 f,
                 "R-017: `{krate}` lives in `{dir}`, which is not directly under a layer directory ({}). \
-                 Move it to `<layer>/{krate}` (docs/adr/0010).",
+                 Move it to `<layer>/{krate}`.",
                 crate::LAYERS.join(", ")
             ),
             Violation::UpwardDependency {
@@ -137,21 +137,20 @@ impl std::fmt::Display for Violation {
             } => write!(
                 f,
                 "R-017: `{krate}` ({layer} layer) depends on `{dep}` ({dep_layer} layer), dev dependencies included. \
-                 Dependencies point downward only (docs/adr/0010): move the code that needs `{dep}` up a layer."
+                 Dependencies point downward only: move the code that needs `{dep}` up a layer."
             ),
             Violation::BelowContract { krate, layer, dep } => write!(
                 f,
                 "R-017: `{krate}` ({layer} layer) depends on messaging crate `{dep}`, dev dependencies included. \
                  A crate above the messaging layer uses only the contract crates {}, and {} as a dev dependency; \
-                 have one of them re-export what you need, or move what both layers share into the model layer \
-                 (docs/adr/0010, docs/adr/0022).",
+                 have one of them re-export what you need, or move what both layers share into the model layer.",
                 crate::CONTRACT_CRATES.join(", "),
                 crate::DEV_CONTRACT_CRATES.join(", ")
             ),
             Violation::DevOnlyContract { krate, layer, dep } => write!(
                 f,
                 "R-017: `{krate}` ({layer} layer) depends on messaging crate `{dep}` as a normal or build dependency. \
-                 `{dep}` is for tests only above the messaging layer: move it to [dev-dependencies] (docs/adr/0015)."
+                 `{dep}` is for tests only above the messaging layer: move it to [dev-dependencies]."
             ),
         }
     }

@@ -2,7 +2,7 @@
 //!
 //! Each link is one QUIC connection authenticated with TLS 1.3 raw public keys
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
-//! a member record holds its key (docs/adr/0002-swappable-links.md, docs/adr/0044). Messages travel
+//! a member record holds its key. Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
 //! The dialer opens the stream with a preamble byte. The acceptor, once it has read
 //! and checked it, answers with a confirmation byte and reports the link; the dialer
@@ -10,15 +10,14 @@
 //! finishes before the server has checked the client's key. A link sends no MTU
 //! probes: it keeps to QUIC's initial 1200-byte datagrams.
 //! A link holds no more unacknowledged than [`QuinnConfig::send_window`] bytes
-//! (docs/adr/0026, L17), and only what its congestion window lets it send at once: its
+//! (L17), and only what its congestion window lets it send at once: its
 //! congestion controller follows the delay of the path, so on a slow path a message
 //! spends seconds in the link, not the send window's worth, and the link never holds
 //! stream data its window keeps back, behind which quinn would hold its
-//! acknowledgements back too (docs/adr/0039).
+//! acknowledgements back too.
 //!
 //! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
-//! selected interface by multicast so trusted neighbours find each other
-//! (docs/adr/0004, docs/adr/0007).
+//! selected interface by multicast so trusted neighbours find each other.
 
 mod beacon;
 mod congestion;
@@ -57,7 +56,7 @@ const STREAM_PREAMBLE: u8 = 0x6d;
 const LINK_CONFIRMATION: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The round trip a link assumes until it has measured one (docs/adr/0038).
+/// The round trip a link assumes until it has measured one.
 const INITIAL_RTT: Duration = Duration::from_secs(1);
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
@@ -101,8 +100,7 @@ pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
 
 /// The most bytes a new link takes before its peer has acknowledged any, when its
 /// send window is larger: its initial congestion window of four datagrams less the
-/// datagram of room quinn asks for before it sends, of QUIC's initial 1 200 bytes
-/// (docs/adr/0039).
+/// datagram of room quinn asks for before it sends, of QUIC's initial 1 200 bytes.
 pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS - 1) * QUIC_DATAGRAM;
 
 const QUIC_DATAGRAM: u64 = 1_200;
@@ -122,11 +120,10 @@ const QUIC_DATAGRAM: u64 = 1_200;
 pub struct QuinnConfig {
     /// The most bytes a link may hold that it took and the peer has not acknowledged,
     /// whether sent or not: while it holds that many, [`LinkSender::send`] waits
-    /// (docs/adr/0026, L17). [`DEFAULT_SEND_WINDOW`] by default.
+    /// (L17). [`DEFAULT_SEND_WINDOW`] by default.
     ///
     /// Below it a link takes a message in pieces, each only when its congestion
-    /// window, which follows what the path carries, lets quinn send all of it at once
-    /// (docs/adr/0039): at most [`INITIAL_UNACKNOWLEDGED`] when it starts, and the send
+    /// window, which follows what the path carries, lets quinn send all of it at once: at most [`INITIAL_UNACKNOWLEDGED`] when it starts, and the send
     /// window once a fast path has shown it carries that much. A small value bounds how
     /// stale a message can get inside the link on any path, and costs throughput on a
     /// fast path with a long delay, which can carry no more than this many bytes per
@@ -242,7 +239,7 @@ impl QuinnTransport {
 
 /// What every connection of a transport is set up with. Each connection gets a
 /// transport configuration of its own, so that its congestion controller and its
-/// writer share one [`Gate`] (docs/adr/0039).
+/// writer share one [`Gate`].
 #[derive(Clone)]
 struct Links {
     server_crypto: Arc<QuicServerConfig>,
@@ -403,8 +400,7 @@ fn link(
 ///
 /// It writes a message in pieces, each only when quinn sends all of it at once, so
 /// that the connection never holds stream data its congestion window keeps back,
-/// whatever the size of the message: quinn sends no acknowledgement while it does
-/// (docs/adr/0039).
+/// whatever the size of the message: quinn sends no acknowledgement while it does.
 #[derive(Debug)]
 pub struct QuinnSender {
     stream: SendStream,

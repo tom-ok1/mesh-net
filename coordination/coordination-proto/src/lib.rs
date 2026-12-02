@@ -1,4 +1,4 @@
-//! The coordination layer's protocol (docs/adr/0011): entities, shared state written
+//! The coordination layer's protocol: entities, shared state written
 //! only by the node that publishes them, and tasks, commands that only the owner's
 //! node moves forward.
 //!
@@ -7,17 +7,16 @@
 //! and a seed as inputs, and returns publishes, requests, notifications, channels,
 //! subscriptions and events as [`Output`]s. What it drops leaves as an
 //! [`Output::Diagnostic`] that names the message and why, and grows one of its
-//! [`Counters`] (docs/adr/0024). A task is a channel between its author
+//! [`Counters`]. A task is a channel between its author
 //! and its owner: the author requests its Create and its Cancel once, the owner
 //! notifies each change while RUNNING and requests that the author take its DONE,
-//! and the messaging layer does the retrying (docs/adr/0019, docs/adr/0021). An
+//! and the messaging layer does the retrying. An
 //! entity is published on the topic
-//! that is its id, and a node reads the entities its subscriptions cover
-//! (docs/adr/0013). Bodies, specs and details are the application's bytes;
+//! that is its id, and a node reads the entities its subscriptions cover. Bodies, specs and details are the application's bytes;
 //! coordination reads the envelope and never decodes them. Applications that embed
 //! coordination in Rust derive `prost::Message` for their own types and implement
 //! [`EntityType`] and [`TaskType`] by naming them; the typed entry encodes each as
-//! one protobuf message with [`encode_body`] (docs/adr/0014, docs/adr/0027).
+//! one protobuf message with [`encode_body`].
 //!
 //! ```
 //! use std::time::Duration;

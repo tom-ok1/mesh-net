@@ -1,14 +1,14 @@
-//! ADR 0009: an embedder plugs raw channels and a beacon into messaging-node with
+//! An embedder plugs raw channels and a beacon into messaging-node with
 //! `start_with` and `start_with_static` without ever handling a key. The channels
-//! here are messaging-link-memory's in-memory radio (docs/adr/0015): a range table decides
+//! here are messaging-link-memory's in-memory radio: a range table decides
 //! which frames and beacon datagrams arrive, so taking a node out of range silences
 //! its channels for good (a channel may go silent, never resume after a gap) and the
 //! mesh routes around it, then relinks once the node is back in range.
 //! The node secures every channel itself, so a peer whose key has no record gets no
 //! link even though the radio carries its bytes. A publish crosses a relay that does
-//! not subscribe without the relay's application seeing it (ADR 0013). A request on
+//! not subscribe without the relay's application seeing it. A request on
 //! a channel is answered between two nodes, and a node started again with the same
-//! seed is a new run its peer reports restarted (ADR 0021).
+//! seed is a new run its peer reports restarted.
 
 mod common;
 

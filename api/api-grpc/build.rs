@@ -1,5 +1,5 @@
 //! Generates the client and server stubs of `proto/mesh/v1/mesh.proto` with protox,
-//! a protobuf compiler written in Rust, so no build needs `protoc` (docs/adr/0027).
+//! a protobuf compiler written in Rust, so no build needs `protoc`.
 
 use std::error::Error;
 

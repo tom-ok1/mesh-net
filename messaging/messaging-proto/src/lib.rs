@@ -1,27 +1,23 @@
 //! Sans-IO protocol state machines. Time, randomness and I/O arrive as inputs and leave as outputs.
 //!
 //! [`Discovery`] finds members of its mesh on this node's segments and decides whom to dial,
-//! up to a neighbour limit (docs/adr/0004-predefined-node-autoconnect.md,
-//! docs/adr/0007-neighbour-mesh-on-every-interface.md).
+//! up to a neighbour limit.
 //!
-//! [`Node`] implements the link-state protocol of docs/adr/0003-mvp-link-state.md:
+//! [`Node`] implements the link-state protocol:
 //! Hello adjacencies, signed LSA flooding with ageing, whole-LSDB sync when an adjacency
 //! comes up, hop-count shortest paths and hop-by-hop relaying of Data frames. Each
-//! start of a node is a [`Run`], signed into its LSA (docs/adr/0021); what arrives for
+//! start of a node is a [`Run`], signed into its LSA; what arrives for
 //! the node leaves as [`Output::Event`]. Over Data frames it sends requests, which it
 //! retries until they are answered or reach their deadline, notifications and
 //! responses, orders what arrives on the channels it opened, and reports which
-//! members are reachable and which restarted (docs/adr/0021). It also
+//! members are reachable and which restarted. It also
 //! sends signed publishes to the nodes that subscribe to their topic, along a
-//! [`DeliveryTree`] every node computes from its LSDB
-//! (docs/adr/0013-publish-to-subscribers.md); subscriptions travel in the LSA.
+//! [`DeliveryTree`] every node computes from its LSDB; subscriptions travel in the LSA.
 //! Each message it drops, each request that ends unanswered, each copy it sends
 //! again, each Data frame it relays and each frame the schedule of a link replaces,
 //! drops or leaves unsent leaves as an [`Output::Diagnostic`] that names the message
-//! and why; each but the relay grows one of its [`Counters`] (docs/adr/0024,
-//! docs/adr/0026). A node that receives a message stamped with a run of its sender
-//! other than the one it keeps asks the link it arrived on for the sender's LSA
-//! (docs/adr/0030).
+//! and why; each but the relay grows one of its [`Counters`]. A node that receives a message stamped with a run of its sender
+//! other than the one it keeps asks the link it arrived on for the sender's LSA.
 //!
 //! The caller feeds inputs (`link_up` with the link's authenticated peer, `link_down`,
 //! `receive`, `request`, `notify`, `respond`, `open_channel`, `close_channel`,
@@ -31,7 +27,7 @@
 //! taking a frame can drop what has expired, and arms a timer for
 //! [`Node::poll_timeout`].
 //! A node keeps, for each link, what it means to send by identity and makes the
-//! frame when the link takes it (docs/adr/0026).
+//! frame when the link takes it.
 //!
 //! ```
 //! use messaging_identity::{Issuer, Membership, NodeKey, public_key};

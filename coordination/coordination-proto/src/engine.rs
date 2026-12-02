@@ -15,14 +15,14 @@ use crate::wire::{Cancel, Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
 pub const TASK_RETENTION_MS: u64 = 60_000;
 
 /// How long the owner of a task may stay unreachable before the author reports the
-/// task lost (docs/adr/0021, A7).
+/// task lost (A7).
 pub const TASK_LOST_GRACE_MS: u64 = 60_000;
 
 /// The deadline of the request that carries a DONE Status to the author.
 pub const TASK_DONE_DEADLINE_MS: u64 = 60_000;
 
 /// The shortest deadline of a Cancel request. It waits longer while the Create
-/// can still arrive (docs/adr/0021, A4).
+/// can still arrive (A4).
 pub const TASK_CANCEL_DEADLINE_MS: u64 = 60_000;
 
 fn millis(d: Duration) -> u64 {
@@ -95,10 +95,10 @@ pub struct TaskView {
     pub detail: Vec<u8>,
     /// At the author: it asked the owner to cancel the task. At the owner: the
     /// author asked while the task was RUNNING, and the agent was told
-    /// (docs/adr/0014, Cancel). Not a state of the task.
+    ///. Not a state of the task.
     pub cancel_requested: bool,
     /// At the author only: it has reason to think the owner does not hold the task
-    /// (docs/adr/0019, T7). Not a state: a Status that arrives later is applied and
+    /// (T7). Not a state: a Status that arrives later is applied and
     /// clears it.
     pub lost: bool,
 }
@@ -139,7 +139,7 @@ pub enum Purpose {
     Done,
 }
 
-/// The engine's name for one of its requests (docs/adr/0021). The driver maps it to
+/// The engine's name for one of its requests. The driver maps it to
 /// the messaging layer's request id and hands the result back with it.
 ///
 /// ```
@@ -165,7 +165,7 @@ pub enum Output {
     Unsubscribe(Pattern),
     /// Publish `payload` on `topic` with the mesh.
     Publish {
-        /// The entity's id (docs/adr/0013).
+        /// The entity's id.
         topic: Topic,
         /// An encoded message.
         payload: Vec<u8>,
@@ -204,7 +204,7 @@ pub enum Output {
     },
     /// Give up the request `tag`, which [`Output::Request`] asked for: the driver
     /// abandons the mesh's request it mapped to `tag`, if it has not ended
-    /// (docs/adr/0026, A11). The engine has ended the request already and waits for
+    /// (A11). The engine has ended the request already and waits for
     /// no result of it; one that still comes is ignored and counted.
     Abandon {
         /// The engine's name for the request.
@@ -219,7 +219,7 @@ pub enum Output {
         /// An encoded message.
         payload: Vec<u8>,
     },
-    /// Something the engine dropped, and why (docs/adr/0024). The runtime has nothing
+    /// Something the engine dropped, and why. The runtime has nothing
     /// to do but report it.
     Diagnostic(Diagnostic),
 }
@@ -422,7 +422,7 @@ impl Authored {
     }
 }
 
-/// The coordination state machine of one node (docs/adr/0011, docs/adr/0021).
+/// The coordination state machine of one node.
 /// Sans-IO: deliveries, results of requests, notices about other nodes, local
 /// requests and the time are inputs; publishes, requests, notifications, channels
 /// and events are outputs.
@@ -514,7 +514,7 @@ impl Engine {
 
     /// Opens a subscription to `pattern` over entity ids. The first subscription to a
     /// pattern asks the mesh to subscribe to it with [`Output::Subscribe`]; from then
-    /// on this node holds the records the pattern covers (docs/adr/0013).
+    /// on this node holds the records the pattern covers.
     ///
     /// # Errors
     ///
@@ -654,7 +654,7 @@ impl Engine {
     }
 
     /// Takes a publish the mesh delivered, whose origin it verified. The topic of an
-    /// entity's publish is its id (docs/adr/0013). A topic that is not UTF-8 is
+    /// entity's publish is its id. A topic that is not UTF-8 is
     /// dropped and counted, and so is an id no open subscription covers.
     pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
         if origin == self.me {
@@ -710,7 +710,7 @@ impl Engine {
     /// channel opened here is open when the response leaves. `claimed` is the sender
     /// the frame names, `remaining` the time the request had left when this copy
     /// was sent. A Create or a Cancel is answered with the task's Status or
-    /// unknown, a DONE Status with a receipt or unknown (docs/adr/0021, O1 to O6
+    /// unknown, a DONE Status with a receipt or unknown (O1 to O6
     /// and A3). Anything else is answered with an empty payload and counted.
     pub fn handle_request(
         &mut self,
@@ -737,7 +737,7 @@ impl Engine {
     }
 
     /// Takes a notification to this node: a Status of a task it authored, applied by
-    /// the rules of docs/adr/0021, A2. Anything else is counted.
+    /// the rules, A2. Anything else is counted.
     pub fn handle_notification(
         &mut self,
         now: Time,
@@ -853,7 +853,7 @@ impl Engine {
     /// which needs a subscription that covers the assignee unless this node publishes
     /// it. A task for another node is stored PENDING, its channel opened and its
     /// Create requested once with the lifetime as deadline, whether or not the owner
-    /// can be reached now (docs/adr/0021, A1).
+    /// can be reached now (A1).
     ///
     /// # Errors
     ///
@@ -929,7 +929,7 @@ impl Engine {
     /// The agent moves a task this node owns forward, or changes its detail while
     /// RUNNING. A change while RUNNING notifies the author once; a move to DONE
     /// requests that the author take it. An update that changes nothing sends
-    /// nothing (docs/adr/0021, O7).
+    /// nothing (O7).
     ///
     /// # Errors
     ///
@@ -994,7 +994,7 @@ impl Engine {
     /// [`TASK_CANCEL_DEADLINE_MS`], and as long as the Create can still arrive. A
     /// task reported lost may be cancelled. For a task this node both authored and
     /// owns the request applies here directly. The outcome tells whether the owner
-    /// cancelled it (docs/adr/0014, Cancel; docs/adr/0021, A4).
+    /// cancelled it (A4).
     ///
     /// # Errors
     ///
@@ -1515,7 +1515,7 @@ impl Engine {
     }
 
     /// Ends the request `tag` here and asks the driver to give it up, if it has not
-    /// ended (docs/adr/0026, A11).
+    /// ended (A11).
     fn abandon(&mut self, tag: RequestTag) {
         if self.requests.remove(&tag) {
             self.outputs.push_back(Output::Abandon { tag });

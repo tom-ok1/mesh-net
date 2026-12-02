@@ -1,4 +1,4 @@
-//! docs/adr/0029: `meshd run` logs on stderr, through a `tracing_subscriber::fmt`
+//! `meshd run` logs on stderr, through a `tracing_subscriber::fmt`
 //! subscriber whose filter is `--log-filter`, else `RUST_LOG`, else `info`, as text
 //! or, with `--log-format json`, as one JSON object a line.
 
@@ -215,7 +215,7 @@ async fn run_logs_its_node_id_and_socket_when_it_serves_and_its_signal_when_it_s
     Ok(())
 }
 
-/// docs/adr/0027: meshd stops on SIGINT or SIGTERM and removes its socket. A signal
+/// Meshd stops on SIGINT or SIGTERM and removes its socket. A signal
 /// sent while meshd is still reading its seed, before it binds the socket, is taken
 /// once it serves: it starts, then stops with the signal as the reason.
 #[tokio::test]

@@ -1,5 +1,5 @@
 //! The mapping between the messages of mesh.proto and the values of coordination-node,
-//! and the status each error of the node is answered with (docs/adr/0027). No body,
+//! and the status each error of the node is answered with. No body,
 //! spec or detail is decoded here.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ fn nodes(ids: Vec<NodeId>) -> Vec<u32> {
     ids.into_iter().map(node).collect()
 }
 
-/// The node's status as mesh.proto carries it (docs/adr/0045): every list and
+/// The node's status as mesh.proto carries it: every list and
 /// count the messaging node and the engine hold, under the names they have there.
 pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) -> pb::NodeStatus {
     let counters = messaging.counters;

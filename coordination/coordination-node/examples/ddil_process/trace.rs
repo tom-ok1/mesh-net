@@ -1,5 +1,5 @@
 //! The subscriber of a node process: the worked example of what an application does
-//! with the spans and events of docs/adr/0024. The crates of this repository emit
+//! with the spans and events. The crates of this repository emit
 //! through `tracing` and install nothing; the application decides where the lines go,
 //! which of them it keeps, and what stamps them.
 //!

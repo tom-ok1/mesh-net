@@ -10,9 +10,9 @@ use messaging_wire::{
 use crate::error::{InvalidKeyError, MembershipError, VerifyError, VerifyErrorKind};
 
 /// The members of one mesh: for each node number, the public key its member record
-/// binds it to, as signed by the mesh's issuer (docs/adr/0044).
+/// binds it to, as signed by the mesh's issuer.
 ///
-/// It replaces the static trust list of ADR 0003: a node is a member when a record
+/// It replaces the static trust list: a node is a member when a record
 /// holds it, and what it signs is checked against the key of its record.
 ///
 /// ```
@@ -82,8 +82,7 @@ impl Membership {
     ///
     /// Returns [`MembershipError`] for the issuer's key if it is not usable, and
     /// otherwise for the first record, in the order of node, revision and key, that
-    /// names another mesh, is not signed by the issuer, holds a key that is not usable
-    /// (docs/adr/0003), or gives its node another key than a record of the same
+    /// names another mesh, is not signed by the issuer, holds a key that is not usable, or gives its node another key than a record of the same
     /// revision does; and if two held records hold the same key.
     ///
     /// ```
@@ -160,7 +159,7 @@ impl Membership {
     /// The same membership, remembering the signatures it finds valid. Its clones
     /// share what they remember, so a signature that one of them checked is not
     /// computed again by another: a simulation of a hundred nodes holding clones
-    /// checks each LSA once (docs/adr/0025). No answer changes: only a valid
+    /// checks each LSA once. No answer changes: only a valid
     /// signature is remembered, with its origin and the bytes it signs, and
     /// anything else is checked as before.
     ///

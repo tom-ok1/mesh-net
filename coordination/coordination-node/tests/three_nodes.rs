@@ -1,11 +1,11 @@
-//! ADR 0011 and ADR 0013: three coordination nodes in one process, A - B - C. A
+//! Three coordination nodes in one process, A - B - C. A
 //! subscribes to C's entity, creates a task for it through the relay B, and C's
 //! agent follows it to DONE, ok, which A sees. Once A's subscription is dropped, A
 //! forgets the entity before its next call and can no longer create a task for it.
 //!
 //! The nodes run on messaging-node's `start_with_static` over messaging-link-memory, with
 //! `start_on`, under paused tokio time, so no socket is bound and waiting costs no
-//! wall time (docs/adr/0015). Only the test through `start` runs over QUIC on
+//! wall time. Only the test through `start` runs over QUIC on
 //! loopback: two nodes started from `Config` alone exchange an entity.
 
 mod members;
@@ -443,7 +443,7 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     outcome.map_err(|_| "timed out")?
 }
 
-/// docs/adr/0045: what `Config::tuning` holds reaches the node `start` builds, so
+/// What `Config::tuning` holds reaches the node `start` builds, so
 /// tuning the protocol refuses is refused with the protocol's own message, and
 /// `Tuning::validate` says so before anything is bound.
 #[tokio::test(flavor = "current_thread")]

@@ -1,23 +1,21 @@
 //! A running coordination node: messaging-node plus the coordination engine, embeddable in an
-//! application's own tokio runtime (docs/adr/0011). Its [`CoordinationHandle`] handle is the
+//! application's own tokio runtime. Its [`CoordinationHandle`] handle is the
 //! interface applications program against: entities, shared state that only the
 //! publishing node writes, and tasks, commands that only the owner's agent moves
 //! forward. Reading is subscribing: a node holds the entities it publishes and the
 //! ones its open subscriptions cover, and each [`Subscription`] holds a mesh
-//! subscription for as long as it is open (docs/adr/0013).
+//! subscription for as long as it is open.
 //!
 //! [`start`] builds a mesh node over QUIC from a [`Config`] and starts coordination on
-//! it (docs/adr/0015). [`start_on`] starts coordination on a mesh node the caller built
-//! with messaging-node, over its own raw links (docs/adr/0008, docs/adr/0009) or with
+//! it. [`start_on`] starts coordination on a mesh node the caller built
+//! with messaging-node, over its own raw links or with
 //! settings [`Config`] does not hold; the mesh node's address and notices then stay with
-//! the caller (docs/adr/0012). It takes the node as model's port, a
-//! `Box<dyn` [`Messaging`]`>` (docs/adr/0022-model-layer.md). Either way coordination
-//! owns that node and calls it directly: one loop drives the engine and the mesh node
-//! (docs/adr/0017-owned-messaging-node.md). It spawns nothing: keep [`Runner::run`]
+//! the caller. It takes the node as model's port, a
+//! `Box<dyn` [`Messaging`]`>`. Either way coordination
+//! owns that node and calls it directly: one loop drives the engine and the mesh node. It spawns nothing: keep [`Runner::run`]
 //! polled for as long as the node should run.
 //!
-//! A task is a channel between its author and its owner (docs/adr/0019,
-//! docs/adr/0021): the author requests its Create and its Cancel once, the owner
+//! A task is a channel between its author and its owner: the author requests its Create and its Cancel once, the owner
 //! notifies each change while RUNNING and requests that the author take its DONE,
 //! and the mesh retries the requests until they are answered or reach their
 //! deadline. A task is created whether or not its owner can be reached; the author
@@ -26,7 +24,7 @@
 //! A node traces its coordination through `tracing`: a `coordination` span around
 //! all it does, a `task` span for each task it authored or owns, and events for
 //! what happens to its tasks and entities and for each message it drops and why,
-//! with the field names of docs/adr/0024.
+//! with the field names.
 //! It installs no subscriber; without one, nothing is recorded.
 //!
 //! ```no_run
@@ -118,7 +116,7 @@ pub enum Error {
     Subscribe(SubscribeError),
     /// The cancel was refused: `UnknownTask` or `Ended`.
     Cancel(CancelError),
-    /// This node already serves the entity (docs/adr/0014, Handlers are the accept
+    /// This node already serves the entity (Handlers are the accept
     /// list).
     AlreadyServed,
     /// The node has stopped.
@@ -170,8 +168,7 @@ impl std::error::Error for StartError {
     }
 }
 
-/// What tunes a node [`start`] builds, each part with messaging-node's defaults
-/// (docs/adr/0045). Build it with [`Tuning::default`] and adjust the public fields.
+/// What tunes a node [`start`] builds, each part with messaging-node's defaults. Build it with [`Tuning::default`] and adjust the public fields.
 ///
 /// ```
 /// use coordination_node::{DEFAULT_SEND_WINDOW, Tuning};
@@ -198,7 +195,7 @@ pub struct Tuning {
     /// When a static address is dialed again and how often interfaces are read.
     pub runtime: RuntimeConfig,
     /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (docs/adr/0026, docs/adr/0039).
+    /// by default.
     pub link_send_window: u64,
 }
 
@@ -283,8 +280,7 @@ impl std::error::Error for SeedError {
 }
 
 /// A fresh key seed for [`Config::seed`], 32 bytes from the OS random source;
-/// [`public_key`] gives the key an issuer writes in the node's member record
-/// (docs/adr/0044, docs/adr/0045).
+/// [`public_key`] gives the key an issuer writes in the node's member record.
 ///
 /// ```
 /// let (one, other) = (coordination_node::generate_seed()?, coordination_node::generate_seed()?);
@@ -300,8 +296,7 @@ pub fn generate_seed() -> Result<[u8; 32], SeedError> {
 }
 
 /// What an application must say to join a mesh over QUIC, and in `tuning` what
-/// tunes it, which [`Config::new`] leaves at its defaults (docs/adr/0015,
-/// docs/adr/0045). Build it with [`Config::new`] and adjust the public fields; for
+/// tunes it, which [`Config::new`] leaves at its defaults. Build it with [`Config::new`] and adjust the public fields; for
 /// its own link, an application builds the mesh node with messaging-node and uses
 /// [`start_on`].
 ///
@@ -326,7 +321,7 @@ pub struct Config {
     pub seed: [u8; 32],
     /// The QUIC listen address, normally `[::]:port` (dual-stack).
     pub listen: SocketAddr,
-    /// The mesh this node joins (docs/adr/0044).
+    /// The mesh this node joins.
     pub mesh: MeshId,
     /// The public key of the mesh's issuer, which signs every member record.
     pub issuer: [u8; 32],
@@ -335,11 +330,11 @@ pub struct Config {
     pub members: Vec<MemberRecord>,
     /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
-    /// Whether to find neighbours on every non-loopback interface (docs/adr/0007);
+    /// Whether to find neighbours on every non-loopback interface;
     /// with it off, a node links only to `dial` and to whoever dials it.
     pub discover: bool,
     /// Timing, limits and the send window of a link; messaging-node's defaults
-    /// unless changed (docs/adr/0045).
+    /// unless changed.
     pub tuning: Tuning,
 }
 
@@ -465,13 +460,13 @@ pub fn start(config: Config) -> Result<Started, StartError> {
 
 /// Starts coordination on a mesh node the caller built: pass the `node` of
 /// messaging-node's `Started` or `StartedWith`. Any other [`Messaging`] is taken as
-/// well, and must keep the promises of a node and of the delivery of a publish that
-/// docs/adr/0019 states for the messaging layer (docs/adr/0022). Must be called inside
+/// well, and must keep the promises of a node and of the delivery of a publish
+/// that the messaging layer makes. Must be called inside
 /// a tokio runtime. Reads the wall clock once, for the first entity version, and 32
 /// bytes from the OS random source, for the task ids.
 ///
 /// Coordination owns the mesh node from then on and reads every event: a notification or a
-/// request carries nothing that tells two readers apart (docs/adr/0011, Interface).
+/// request carries nothing that tells two readers apart.
 ///
 /// # Errors
 ///
@@ -683,7 +678,7 @@ impl Agent {
     }
 }
 
-/// The interface applications program against (docs/adr/0011, Interface). Cheap to
+/// The interface applications program against. Cheap to
 /// clone; the node stops once every clone is dropped.
 #[derive(Debug, Clone)]
 pub struct CoordinationHandle {
@@ -772,7 +767,7 @@ impl CoordinationHandle {
     /// `UnknownAssignee` unless this node publishes the entity. A task for another
     /// node is stored PENDING and its Create is sent once, which the mesh retries for
     /// the task's lifetime, whether or not the owner can be reached now
-    /// (docs/adr/0021, A1). If the owner stays unreachable for
+    /// (A1). If the owner stays unreachable for
     /// [`TASK_LOST_GRACE_MS`], restarts, or answers that it does not hold the task,
     /// the task is reported lost with `TaskLost`; a Status that arrives later is
     /// applied and reports it again.
@@ -780,7 +775,7 @@ impl CoordinationHandle {
     /// # Errors
     ///
     /// [`Error::Create`] or [`Error::Stopped`]; nothing is stored then. A creation
-    /// never fails for lack of a route (docs/adr/0019, T4).
+    /// never fails for lack of a route (T4).
     pub async fn create_task_raw(&self, task: NewTask) -> Result<TaskView, Error> {
         self.ask(|reply| Command::CreateTask { task, reply })
             .await?
@@ -860,7 +855,7 @@ impl CoordinationHandle {
     /// that the mesh retries for at least [`TASK_CANCEL_DEADLINE_MS`], and for as
     /// long as the Create can still arrive; asking again sends nothing. A task
     /// reported lost can be cancelled. The outcome tells whether the owner cancelled
-    /// it (docs/adr/0014, Cancel; docs/adr/0021, A4).
+    /// it (A4).
     ///
     /// # Errors
     ///
@@ -919,7 +914,7 @@ impl CoordinationHandle {
     /// The entities of type `E` this node holds whose ids `pattern` matches. A
     /// body that does not decode is returned as [`Undecodable`]. Only the entities
     /// this node publishes or subscribes to are held: there is no subscription by
-    /// kind, since relays do not read it (docs/adr/0013).
+    /// kind, since relays do not read it.
     ///
     /// # Errors
     ///
@@ -1133,7 +1128,7 @@ impl fmt::Debug for Command {
 
 /// What the driver takes in one turn. Of the inputs ready at once it takes a closed
 /// handle first, then the engine's timer, then a command and a mesh event, the one
-/// it did not take last first (docs/adr/0031), so a seed gives one order.
+/// it did not take last first, so a seed gives one order.
 enum Input {
     Dropped(Closed),
     Timer,

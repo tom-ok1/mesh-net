@@ -12,7 +12,7 @@ use crate::message::{
 };
 use crate::time::Time;
 
-/// A request this node sent and that has not ended (docs/adr/0021, M4).
+/// A request this node sent and that has not ended (M4).
 #[derive(Debug, Clone)]
 struct Pending {
     dst: NodeId,
@@ -89,7 +89,7 @@ impl Requests {
 
 impl Node {
     /// Sends `payload` to `dst` as a request, on `channel` if one is named, and
-    /// returns its id (docs/adr/0021). The request ends exactly once, with
+    /// returns its id. The request ends exactly once, with
     /// [`Event::Answered`] or [`Event::TimedOut`] at the latest `deadline_ms` from
     /// `now`. Without a route it waits for one; with one it is sent now and again
     /// after [`RETRY_FIRST_MS`](crate::RETRY_FIRST_MS), doubling up to
@@ -144,7 +144,7 @@ impl Node {
     }
 
     /// Answers the copy of a request that `token` names with `payload`, once, to
-    /// its claimed sender (docs/adr/0021, M7). The response carries a stamp only if
+    /// its claimed sender (M7). The response carries a stamp only if
     /// this node has the token's channel open toward the sender.
     ///
     /// # Errors
@@ -176,7 +176,7 @@ impl Node {
         Ok(())
     }
 
-    /// Gives up request `request` of this node (docs/adr/0026, Giving up a
+    /// Gives up request `request` of this node (Giving up a
     /// request). It is removed and ends with no [`Event::Answered`] and no
     /// [`Event::TimedOut`]; its copies still waiting for a link leave unsent and are
     /// counted, and a response that arrives later matches nothing and is counted
@@ -258,7 +258,7 @@ impl Node {
     /// Puts one copy of request `id` in the schedule of its link now if it has a
     /// route and the burst allows, and schedules the next (M18, M20). Without a
     /// route it waits for one. Its time left is written when the link takes it
-    /// (docs/adr/0026, S10).
+    /// (S10).
     fn send_copy(&mut self, id: RequestId, now: Time) {
         let me = self.node_id();
         let Some(p) = self.requests.pending.get_mut(&id) else {

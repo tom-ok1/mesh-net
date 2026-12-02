@@ -1,4 +1,4 @@
-//! The seed file of a node (docs/adr/0045): `meshd keygen` creates it, readable by
+//! The seed file of a node: `meshd keygen` creates it, readable by
 //! its owner only, and `meshd run` says when others can read the one it is given.
 
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ const GROUP_AND_OTHERS: u32 = 0o077;
 
 /// Writes a fresh seed in a new file at `path`, as 64 hex digits and a newline,
 /// with mode 0600, and returns its public key, which an issuer writes in the
-/// node's member record (docs/adr/0044). A file that exists is left as it is, and
+/// node's member record. A file that exists is left as it is, and
 /// a seed that cannot be written leaves no file.
 ///
 /// # Errors

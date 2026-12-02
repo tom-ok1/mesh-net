@@ -44,8 +44,7 @@ fn read_clock() -> Instant {
 }
 
 /// Milliseconds since the Unix epoch by the wall clock. Only for values that must
-/// grow across process restarts, such as the first announcement sequence number
-/// (docs/adr/0004); protocol timing uses the monotonic [`Clock`].
+/// grow across process restarts, such as the first announcement sequence number; protocol timing uses the monotonic [`Clock`].
 #[must_use]
 pub fn wall_clock_ms() -> u64 {
     let since_epoch = read_clocks()
@@ -56,8 +55,7 @@ pub fn wall_clock_ms() -> u64 {
 }
 
 /// A run for this start of the node, from OS randomness: the composition draws it
-/// once per process start and passes it to `messaging_proto::Node::new`
-/// (docs/adr/0021).
+/// once per process start and passes it to `messaging_proto::Node::new`.
 ///
 /// ```
 /// let a = messaging_runtime::random_run()?;

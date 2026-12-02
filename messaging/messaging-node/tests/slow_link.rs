@@ -1,13 +1,12 @@
 //! Two nodes with default protocol timing over the in-memory radio shaped as the
-//! `limited-9k6` profile of docs/adr/0023: 9 600 bit/s each way and 1 200 bytes that may
+//! `limited-9k6` profile: 9 600 bit/s each way and 1 200 bytes that may
 //! wait to cross. A frame of 60 KiB takes about 51 s on such a link, while the dead
 //! interval is 4 s. Whether the adjacency outlives such a frame, and whether the frame
-//! arrives, is not promised (docs/adr/0026, L19), so no test here asserts either for a
+//! arrives, is not promised (L19), so no test here asserts either for a
 //! large frame. What is promised there is checked instead: a small notification
 //! crosses a link that stays up; a large notification being sent when the link ends
 //! is counted as unsent (N5); a large request gets exactly one result by its deadline
-//! (N10), and what each ended link took and did not send is counted (N5,
-//! docs/adr/0026, S14). Each failure message carries the timeline the run gave, in
+//! (N10), and what each ended link took and did not send is counted (N5, S14). Each failure message carries the timeline the run gave, in
 //! virtual milliseconds.
 
 mod common;
@@ -231,7 +230,7 @@ async fn a_small_notification_crosses_a_9k6_link_that_stays_up() -> TestResult {
     Ok(())
 }
 
-/// ADR 0019, N5: a 60 KiB notification being sent when the link ends is counted
+/// N5: a 60 KiB notification being sent when the link ends is counted
 /// as unsent by its sender.
 #[tokio::test(start_paused = true)]
 async fn a_60_kib_notification_being_sent_when_the_9k6_link_ends_is_counted() -> TestResult {
@@ -265,7 +264,7 @@ async fn a_60_kib_notification_being_sent_when_the_9k6_link_ends_is_counted() ->
     Ok(())
 }
 
-/// ADR 0019, N10 and N5 (docs/adr/0026, L19, S14): a request of one frame longer to
+/// N10 and N5 (L19, S14): a request of one frame longer to
 /// send than the dead interval, with a deadline of 120 s, ends exactly once by its
 /// deadline, answered or timed out, and whenever node 0 lost the link it counted what
 /// the link had taken and not sent. Whether and how often the link ends is not

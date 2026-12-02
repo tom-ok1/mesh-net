@@ -1,25 +1,23 @@
 //! A running mesh node, built from its configuration: the embeddable composition of
-//! docs/adr/0005-flooding-and-application-contract.md, whose `publish` reaches the
-//! nodes that subscribe to its topic (docs/adr/0013-publish-to-subscribers.md).
+//! Whose `publish` reaches the
+//! nodes that subscribe to its topic.
 //!
 //! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
-//! link-local multicast, docs/adr/0007).
+//! link-local multicast).
 //! A process embeds it: it owns the started node, a `Box<dyn` [`Messaging`]`>`, calls
-//! it, and awaits [`Messaging::next`] in its own loop
-//! (docs/adr/0017-owned-messaging-node.md, docs/adr/0022-model-layer.md).
+//! it, and awaits [`Messaging::next`] in its own loop.
 //! Besides publishing, a node sends requests, which it retries until they are
 //! answered or reach their deadline, notifications and responses, and orders what
-//! arrives on the channels it opened (docs/adr/0021). Each start of a node is a new
+//! arrives on the channels it opened. Each start of a node is a new
 //! run, so its peers see it restarted. coordination-node is such an embedder.
 //!
 //! [`start`] builds a node over QUIC. [`start_with`] and [`start_with_static`] build
-//! the same node over raw channels the embedder supplies (docs/adr/0009): the embedder
+//! the same node over raw channels the embedder supplies: the embedder
 //! moves bytes, and the node authenticates and encrypts every link itself with the
 //! same TLS 1.3 as over QUIC, so the embedder never handles keys.
 //!
 //! A node joins one mesh: it is given the mesh's id, the public key of the mesh's
-//! issuer and the member records the issuer signed, its own among them
-//! (docs/adr/0044). It is the member whose record holds its key.
+//! issuer and the member records the issuer signed, its own among them. It is the member whose record holds its key.
 //!
 //! ```no_run
 //! use messaging_node::{Issuer, MeshId, NodeConfig, NodeId, Topic, public_key};
@@ -78,7 +76,7 @@ pub enum Discovery {
     /// Only static dials and inbound links.
     Off,
     /// Announce on, and listen to, the IPv6 link-local group on `interfaces`, on UDP
-    /// port `port` (docs/adr/0007).
+    /// port `port`.
     LinkLocal {
         /// The interfaces to discover on.
         interfaces: InterfaceSelection,
@@ -97,7 +95,7 @@ pub struct NodeConfig {
     /// The QUIC listen address, normally `[::]:port` (dual-stack). With discovery, its
     /// port is announced with each interface's link-local address.
     pub listen: SocketAddr,
-    /// The mesh this node joins (docs/adr/0044).
+    /// The mesh this node joins.
     pub mesh: MeshId,
     /// The public key of the mesh's issuer, which signs every member record.
     pub issuer: [u8; 32],
@@ -116,8 +114,8 @@ pub struct NodeConfig {
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
     /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (docs/adr/0026, L17); below it a link holds what its congestion
-    /// window follows (docs/adr/0039). A small value bounds how stale a message can get
+    /// by default (L17); below it a link holds what its congestion
+    /// window follows. A small value bounds how stale a message can get
     /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
@@ -197,7 +195,7 @@ impl std::error::Error for StartError {
 
 /// Builds the node: binds the QUIC listener, opens the announcement socket if
 /// discovery is on, and reads the wall clock once for the start time that both publish
-/// seqs and announcement seqs count from (ADR 0004, ADR 0005). Must be called inside a
+/// seqs and announcement seqs count from. Must be called inside a
 /// tokio runtime; nothing is sent until [`Messaging::next`] is awaited, and
 /// interfaces are joined from then on.
 ///
@@ -260,7 +258,7 @@ pub struct LinkConfig<A> {
     /// The 32-byte Ed25519 secret seed of this node's key. Only the node uses it; the
     /// raw channels never see it.
     pub seed: [u8; 32],
-    /// The mesh this node joins (docs/adr/0044).
+    /// The mesh this node joins.
     pub mesh: MeshId,
     /// The public key of the mesh's issuer, which signs every member record.
     pub issuer: [u8; 32],
@@ -278,8 +276,8 @@ pub struct LinkConfig<A> {
     /// Runtime tuning.
     pub runtime: RuntimeConfig,
     /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (docs/adr/0026, L17); below it a link holds what its congestion
-    /// window follows (docs/adr/0039). A small value bounds how stale a message can get
+    /// by default (L17); below it a link holds what its congestion
+    /// window follows. A small value bounds how stale a message can get
     /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
@@ -317,7 +315,7 @@ pub struct StartedWith {
 }
 
 /// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
-/// embedder supplies (docs/adr/0009). Every channel is secured by a TLS 1.3 session
+/// embedder supplies. Every channel is secured by a TLS 1.3 session
 /// with this node's key before it becomes a link, so the embedder never handles keys.
 /// Must be called inside a tokio runtime; nothing is sent until
 /// [`Messaging::next`] is awaited.

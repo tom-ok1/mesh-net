@@ -1,4 +1,4 @@
-//! The members of a test mesh (docs/adr/0044). These tests' seeds repeat one byte,
+//! The members of a test mesh. These tests' seeds repeat one byte,
 //! and the node of seed `[n; 32]` is numbered `n`; its record is signed by a test
 //! issuer.
 

@@ -2,8 +2,7 @@
 //!
 //! Every run is a pure function of its seed and the calls made on [`Sim`]: link
 //! latencies and node keys come from a seeded generator, events are ordered by
-//! (time, insertion order), and links deliver in FIFO order like the reliable links
-//! of ADR 0003.
+//! (time, insertion order), and links deliver in FIFO order like the reliable links.
 //!
 //! ```
 //! use messaging_proto::Config;
@@ -32,8 +31,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! With discovery, nodes attach interfaces to media and link to whom they hear
-//! (docs/adr/0007):
+//! With discovery, nodes attach interfaces to media and link to whom they hear:
 //!
 //! ```
 //! use messaging_proto::{Config, DiscoveryConfig};
@@ -184,7 +182,7 @@ enum Datagram {
     },
 }
 
-/// The kind of a Data frame, as [`Sim::set_data_fault`] shows it (docs/adr/0021).
+/// The kind of a Data frame, as [`Sim::set_data_fault`] shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataClass {
@@ -242,8 +240,7 @@ struct InFlight {
     publish: bool,
 }
 
-/// An event a node handed its owner, returned once by [`Sim::next_delivery`]
-/// (docs/adr/0021).
+/// An event a node handed its owner, returned once by [`Sim::next_delivery`].
 ///
 /// ```
 /// use messaging_sim::{Arrival, Event};
@@ -327,7 +324,7 @@ pub struct Sim {
 impl Sim {
     /// Creates `n` nodes with no links, members of one mesh. The numbers `1..=n` are
     /// dealt to the nodes in an order drawn from the seed, so that the order of the
-    /// ids is not the order of the indices (docs/adr/0044).
+    /// ids is not the order of the indices.
     ///
     /// # Errors
     ///
@@ -409,7 +406,7 @@ impl Sim {
     /// Creates `n` nodes, members of one mesh,, each running [`Discovery`], attached to no
     /// medium yet. Add media with [`Sim::add_medium`] and attach nodes with
     /// [`Sim::attach`]; the links that exist are the ones discovery dials, plus any made
-    /// with [`Sim::connect`] (docs/adr/0007).
+    /// with [`Sim::connect`].
     ///
     /// # Errors
     ///
@@ -555,7 +552,7 @@ impl Sim {
     /// `None`. A link without a rate takes every frame a node has for it at once. A
     /// link with one takes a frame only once it has sent the last, which takes the
     /// frame's length at that rate, rounded up to whole milliseconds; meanwhile what
-    /// the node means to send waits in its schedule (docs/adr/0026).
+    /// the node means to send waits in its schedule.
     ///
     /// ```
     /// use std::num::NonZeroU64;
@@ -680,7 +677,7 @@ impl Sim {
 
     /// Like [`Sim::revive`], but the new process starts with `run` instead of one
     /// drawn from the seed: the same run as before models a restart that drew it
-    /// again (docs/adr/0021).
+    /// again.
     ///
     /// # Errors
     ///
@@ -695,7 +692,7 @@ impl Sim {
 
     /// Like [`Sim::revive`], but the restarted process reads `started_ms` from its wall
     /// clock: a value below the previous run's models a clock that went backwards or a
-    /// restored VM (docs/adr/0006).
+    /// restored VM.
     ///
     /// # Errors
     ///
@@ -729,7 +726,7 @@ impl Sim {
         Ok(())
     }
 
-    /// Checks the neighbour rule of docs/adr/0007 over running nodes: no node links to
+    /// Checks the neighbour rule over running nodes: no node links to
     /// more than `max_neighbors` distinct peers beyond its static ones, no pair has two
     /// links, every dialed link joins a pair that hears each other on its medium with
     /// unicast open, and no two nodes that hear each other on some medium with unicast
@@ -869,7 +866,7 @@ impl Sim {
     }
 
     /// The links of the delivery tree of a publish from `origin` on `topic`, as node
-    /// `at` computes it from its LSDB, as `(parent, child)` by child (docs/adr/0013).
+    /// `at` computes it from its LSDB, as `(parent, child)` by child.
     #[must_use]
     pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
         let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
@@ -1050,7 +1047,7 @@ impl Sim {
 
     /// Like [`Sim::restart`], but the new process starts with `run` instead of one
     /// drawn from the seed: the same run as before models a restart that drew it
-    /// again (docs/adr/0021).
+    /// again.
     ///
     /// # Errors
     ///
@@ -1063,7 +1060,7 @@ impl Sim {
         self.restart_as(i, wall_clock_ms(self.now), run)
     }
 
-    /// The run node `i` started with last (docs/adr/0021): drawn from the seed at
+    /// The run node `i` started with last: drawn from the seed at
     /// [`Sim::new`] and at every restart and revive, unless chosen with
     /// [`Sim::restart_with_run`] or [`Sim::revive_with_run`].
     ///
@@ -1121,7 +1118,7 @@ impl Sim {
 
     /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
     /// clock: a value below the previous run's models a clock set back, whose
-    /// publishes receivers ignore until they forget the old ones (docs/adr/0005).
+    /// publishes receivers ignore until they forget the old ones.
     ///
     /// # Errors
     ///
@@ -1164,7 +1161,7 @@ impl Sim {
     }
 
     /// Asks node `from` to send `payload` to node `to` as a request, on `channel` if
-    /// one is named, that ends at the latest `deadline_ms` from now (docs/adr/0021).
+    /// one is named, that ends at the latest `deadline_ms` from now.
     /// How it ends is in [`Sim::events`] of node `from`.
     ///
     /// # Errors
@@ -1212,7 +1209,7 @@ impl Sim {
     }
 
     /// Node `i` gives up its request `request`: it ends with no event, and its
-    /// copies that still wait for a link are not sent (docs/adr/0026, Giving up a
+    /// copies that still wait for a link are not sent (Giving up a
     /// request). A request that has ended, or a bad index, is left alone.
     pub fn abandon(&mut self, i: usize, request: RequestId) {
         if let Some(node) = self.nodes.get_mut(i) {
@@ -1289,8 +1286,7 @@ impl Sim {
     }
 
     /// Every [`Diagnostic`] node `i` emitted, with the simulated time, restarts
-    /// included, in order: which message each count was for, and why
-    /// (docs/adr/0024).
+    /// included, in order: which message each count was for, and why.
     ///
     /// ```
     /// use messaging_sim::{Config, Diagnostic, Sim};
@@ -1312,7 +1308,7 @@ impl Sim {
     }
 
     /// Checks that every node's diagnostics since it last started are as many of each
-    /// kind as the counter of that kind (docs/adr/0024). [`Diagnostic::Relayed`] has no
+    /// kind as the counter of that kind. [`Diagnostic::Relayed`] has no
     /// counter. [`Sim::run_for`] and [`Sim::next_delivery`] end with this check
     /// whenever they advance, and a restart or revive makes it on the node before it
     /// starts again.
@@ -1353,7 +1349,7 @@ impl Sim {
 
     /// Puts `hook` on every Data frame that reaches its destination node, before the
     /// node reads it: it decides whether the node reads it now, never, now and again
-    /// later, or only later (docs/adr/0021). A frame read later is read by the same
+    /// later, or only later. A frame read later is read by the same
     /// node, on the link it came on if that is still up and else on another of its
     /// links; a node with no link up, or not running, then never reads it. Frames
     /// passing through relays, and frames read later, are not shown to the hook.
@@ -2239,8 +2235,8 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
-/// Grows the counter of `tally` that `diagnostic` names, as docs/adr/0024 pairs
-/// them, written apart from the node's own count so that the two can disagree.
+/// Grows the counter of `tally` that `diagnostic` names,
+/// written apart from the node's own count so that the two can disagree.
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
     match diagnostic {
         Diagnostic::Malformed { .. } => tally.frames_malformed += 1,

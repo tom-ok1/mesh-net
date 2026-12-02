@@ -1,8 +1,8 @@
-//! The binary `meshd` (docs/adr/0027): `meshd run` starts one node and serves it
+//! The binary `meshd`: `meshd run` starts one node and serves it
 //! over gRPC on a Unix domain socket until it is interrupted or terminated, and logs
-//! on stderr (docs/adr/0029); `meshd public-key` prints the public key of a seed and
-//! `meshd issue` signs a member record and adds it to a ledger (docs/adr/0044).
-//! Beside them (docs/adr/0045), `meshd check-config` says whether `run` would take
+//! on stderr; `meshd public-key` prints the public key of a seed and
+//! `meshd issue` signs a member record and adds it to a ledger.
+//! Beside them, `meshd check-config` says whether `run` would take
 //! its configuration, `meshd keygen` makes a seed file and `meshd status` prints
 //! what a running meshd reports. See [`meshd::cli::USAGE`].
 

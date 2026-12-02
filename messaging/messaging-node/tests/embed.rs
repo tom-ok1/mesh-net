@@ -1,4 +1,4 @@
-//! ADR 0005 and ADR 0013: a process embeds messaging-node, starts nodes in-process over
+//! A process embeds messaging-node, starts nodes in-process over
 //! real QUIC on loopback, and subscribes, publishes and sends through the contract it
 //! re-exports.
 

@@ -1,5 +1,4 @@
-//! Several owned nodes in one test. A node runs only while its `next` is awaited
-//! (docs/adr/0017-owned-messaging-node.md), so a test turns its nodes together and
+//! Several owned nodes in one test. A node runs only while its `next` is awaited, so a test turns its nodes together and
 //! keeps every event each was handed.
 
 use std::collections::VecDeque;
@@ -14,7 +13,7 @@ use messaging_node::{
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The mesh the nodes of a test are members of (docs/adr/0044).
+/// The mesh the nodes of a test are members of.
 pub(crate) const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
 /// The public key of the test mesh's issuer.

@@ -1,8 +1,8 @@
-//! The command line of the binary `meshd` (docs/adr/0027, docs/adr/0045): what a
+//! The command line of the binary `meshd`: what a
 //! node must be told to join a mesh and the socket it serves on, as flags, in a
 //! configuration file ([`crate::config`]) or both; the commands an operator runs
 //! beside the daemon; and the two commands of whoever runs the mesh: the public key
-//! of a seed and the member record an issuer signs (docs/adr/0044).
+//! of a seed and the member record an issuer signs.
 //!
 //! ```
 //! use meshd::cli::{Command, parse};

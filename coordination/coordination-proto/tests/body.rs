@@ -1,4 +1,4 @@
-//! The typed entry's body format (docs/adr/0027): one protobuf message in its binary
+//! The typed entry's body format: one protobuf message in its binary
 //! encoding, a field that holds its default written as nothing, and protobuf's
 //! compatibility rules.
 

@@ -1,5 +1,5 @@
-//! The engine by hand-fed inputs: the rules of docs/adr/0021, The engine, and the
-//! entity rows of docs/adr/0019. Tests are named by behaviour; this map names, for
+//! The engine by hand-fed inputs: the rules, The engine, and the
+//! entity rows. Tests are named by behaviour; this map names, for
 //! each rule, the tests that check it. contract.rs checks O2, O5 and T1 to T3, T6
 //! and T10 over generated schedules of the messaging contract.
 //!

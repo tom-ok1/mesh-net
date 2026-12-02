@@ -1,9 +1,8 @@
-//! docs/adr/0014 and docs/adr/0027: protobuf messages only, an entity served with
+//! Protobuf messages only, an entity served with
 //! handlers, a task client, typed steps, an empty detail read as the default value,
 //! cancel, and a dropped server. The relay test runs three nodes,
-//! A - B - C; the out-of-range test two, A - C, with fast messaging timing (docs/adr/0019,
-//! T7); the others run one node. Every node runs over messaging-link-memory under
-//! paused tokio time (docs/adr/0015).
+//! A - B - C; the out-of-range test two, A - C, with fast messaging timing (T7); the others run one node. Every node runs over messaging-link-memory under
+//! paused tokio time.
 
 mod members;
 
@@ -398,7 +397,7 @@ async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
     .await
 }
 
-/// docs/adr/0027: a result whose fields are all default is zero bytes, which the
+/// A result whose fields are all default is zero bytes, which the
 /// author reads as the default result, the same as an end with none.
 #[tokio::test(start_paused = true)]
 async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -> TestResult {
@@ -434,7 +433,7 @@ async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -
     .await
 }
 
-/// docs/adr/0027: a DONE the engine wrote has no detail, which the author reads as
+/// A DONE the engine wrote has no detail, which the author reads as
 /// the default result.
 #[tokio::test(start_paused = true)]
 async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult {

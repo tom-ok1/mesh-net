@@ -1,4 +1,4 @@
-//! Links with a rate (docs/adr/0026): what a node means to send waits in its schedule
+//! Links with a rate: what a node means to send waits in its schedule
 //! while the link sends, and the promises of the schedule hold under a load above
 //! the rate.
 
@@ -113,7 +113,7 @@ fn loaded_line(seed: u64) -> TestResult<Outcome> {
     })
 }
 
-/// ADR 0026, S6 and L15: under a load above the rate of the links, no publish waits
+/// S6, L15: under a load above the rate of the links, no publish waits
 /// at the first link longer than one turn of its topics, and the second, which the
 /// first thinned, sends it in the time of one publish; publishes are replaced on the
 /// way and counted, and no link ends, over 100 seeds.
@@ -146,7 +146,7 @@ fn under_a_load_above_the_rate_the_delay_of_a_publish_stays_under_one_turn() -> 
     Ok(())
 }
 
-/// ADR 0019, N10; ADR 0026, S4: on links slower than the load every request still
+/// N10, S4: on links slower than the load every request still
 /// ends exactly once, over 100 seeds.
 #[test]
 fn every_request_still_gets_exactly_one_result_on_a_rated_link() -> TestResult {
@@ -171,7 +171,7 @@ fn every_request_still_gets_exactly_one_result_on_a_rated_link() -> TestResult {
     Ok(())
 }
 
-/// ADR 0026: a seed gives the same events on links with a rate, every time.
+/// A seed gives the same events on links with a rate, every time.
 #[test]
 fn the_same_seed_gives_the_same_events_on_a_rated_link() -> TestResult {
     for seed in [3, 17, 99] {
@@ -180,7 +180,7 @@ fn the_same_seed_gives_the_same_events_on_a_rated_link() -> TestResult {
     Ok(())
 }
 
-/// ADR 0024 with ADR 0026: on a loaded line whose first link is cut while frames wait
+/// On a loaded line whose first link is cut while frames wait
 /// for it, every node still names as many messages of each kind as it counts; the
 /// publishes replaced on the way are named one by one, and what waited for the cut
 /// link is named once for the link, with every frame it counts.

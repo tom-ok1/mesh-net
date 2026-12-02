@@ -1,13 +1,13 @@
 # mesh
 
-P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers over a model layer they share, and an API layer above them (docs/adr/0010, docs/adr/0016, docs/adr/0022, docs/adr/0027):
+P2P mesh network in Rust, inspired by Anduril Lattice Mesh. Two layers over a model layer they share, and an API layer above them:
 
 | Layer | What it does | Where |
 |-------|--------------|-------|
-| API | The daemon meshd, one node served over gRPC on a Unix domain socket, and its contract mesh.proto (docs/adr/0027) | `api/` |
-| Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes (docs/adr/0011, docs/adr/0012) | `coordination/` |
-| Messaging | Links, identity, membership, dissemination: requests, notifications, `publish` (docs/adr/0021) | `messaging/` |
-| Model | What both share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it (docs/adr/0022) | `model/` |
+| API | The daemon meshd, one node served over gRPC on a Unix domain socket, and its contract mesh.proto | `api/` |
+| Coordination | Entities (shared state) and tasks (commands); bodies are opaque bytes | `coordination/` |
+| Messaging | Links, identity, membership, dissemination: requests, notifications, `publish` | `messaging/` |
+| Model | What both share: the plain values of the messaging contract and the port `Messaging`, a messaging node as its owner sees it | `model/` |
 
 Messaging crates never interpret payloads, and meshd never decodes a body. Entities and tasks live in `coordination/`.
 The types of a particular application (what a drone is, what GoTo means) are out of
@@ -16,15 +16,15 @@ scope for the whole repository; they stay in the application.
 ## Commands (identical locally, in hooks and in CI)
 
 - `cargo xtask lint`: static gate (fmt, comments, arch-check, ratchet, clippy); runs when an agent stops
-- `cargo xtask check`: fast gate (lint + tests but the 100-node simulations, doctests); run it yourself before you push; no git hook runs it (docs/adr/0025, docs/adr/0028)
+- `cargo xtask check`: fast gate (lint + tests but the 100-node simulations, doctests); run it yourself before you push; no git hook runs it
 - `cargo xtask ci`: check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny; CI runs it on every pull request and push to main,
-  split into `cargo xtask ci-gate` and `cargo xtask simulations --partition K/4` jobs (docs/adr/0032)
+  split into `cargo xtask ci-gate` and `cargo xtask simulations --partition K/4` jobs
 - `cargo xtask fmt`: format
 
 Done means `cargo xtask check` passes **and** you have evidence the behaviour works
 (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
 A change whose behaviour depends on the size of the mesh also needs the 100-node
-simulations, which only `cargo xtask ci` runs (docs/adr/0025).
+simulations, which only `cargo xtask ci` runs.
 
 ## Architecture
 
@@ -50,9 +50,8 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
   besides; coordination-node re-exports what meshd needs from below, `node_id` among it.
 - An application uses the mesh in one of two ways. In Rust it embeds coordination-node and starts a node with
   `coordination_node::start(Config)`; an embedder with its own link builds the mesh node with messaging-node and
-  passes it, a `Box<dyn Messaging>`, to `start_on` (docs/adr/0015, docs/adr/0022). In any language it runs
-  `meshd` and talks to it over gRPC, with a client generated from `api/api-grpc/proto/mesh/v1/mesh.proto`
-  (docs/adr/0027).
+  passes it, a `Box<dyn Messaging>`, to `start_on`. In any language it runs
+  `meshd` and talks to it over gRPC, with a client generated from `api/api-grpc/proto/mesh/v1/mesh.proto`.
 
 ## Rules
 
@@ -63,6 +62,5 @@ Judgment rules (the only ones without an enforcer):
 - Prefer making a mistake impossible (types, crate boundaries) over adding a runtime check.
 - Never weaken a lint, rule, test or arch entry to get green. If a check looks wrong, stop and say why.
 - Write a failing test before fixing a bug.
-- Design rationale goes in docs/adr/, not in code comments.
-- An accepted ADR is never edited and may be stale; a change to it is a new ADR (docs/adr/README.md).
-  What is true now is docs/architecture.md, docs/rules.md and the code.
+- Design rationale goes in the commit message or the pull request, not in code comments
+  and not in a document of its own. What is true now is docs/architecture.md, docs/rules.md and the code.

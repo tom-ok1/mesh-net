@@ -1,15 +1,14 @@
 //! Frame encoding and decoding. Pure: no I/O, no time, no randomness.
 //!
-//! The format is specified in docs/adr/0003-mvp-link-state.md (link frames),
-//! docs/adr/0004-predefined-node-autoconnect.md (announcements) and
-//! docs/adr/0013-publish-to-subscribers.md (Publish, topics and subscriptions), with
-//! the Data header and the run of an LSA of docs/adr/0021 (frame version 3), the
-//! request for an LSA of docs/adr/0030 (frame version 4), and a node written as its
-//! assigned number, signatures that cover the mesh, and the member record of
-//! docs/adr/0044 (frame version 6). The
+//! The format covers link frames, announcements, and Publish, topics and
+//! subscriptions, with
+//! the Data header and the run of an LSA (frame version 3), the
+//! request for an LSA (frame version 4), and a node written as its
+//! assigned number, signatures that cover the mesh, and the member record
+//! (frame version 6). The
 //! plain values a layer above the messaging layer names (`NodeId`, `Topic`, `Pattern`,
 //! `Event` and its parts)
-//! live in model and are re-exported here (docs/adr/0012, docs/adr/0022). Every value that can
+//! live in model and are re-exported here. Every value that can
 //! be encoded is valid: bounds and canonical forms are checked when values are built,
 //! so [`Frame::encode`] cannot fail and its output always decodes back to the same
 //! frame.

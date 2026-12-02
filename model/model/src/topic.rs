@@ -3,10 +3,10 @@ use std::str::FromStr;
 
 use crate::CapacityError;
 
-/// The longest topic and the longest pattern, in bytes (docs/adr/0013).
+/// The longest topic and the longest pattern, in bytes.
 pub const MAX_TOPIC_LEN: usize = 64;
 
-/// The most patterns a node holds and an LSA lists (docs/adr/0013).
+/// The most patterns a node holds and an LSA lists.
 pub const MAX_SUBSCRIPTIONS: usize = 64;
 
 /// A publish topic: 1 to [`MAX_TOPIC_LEN`] bytes chosen by the publisher. The mesh

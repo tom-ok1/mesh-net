@@ -1,4 +1,4 @@
-//! What a release holds (docs/adr/0047). xtask only starts cargo, tar, sha256sum
+//! What a release holds. xtask only starts cargo, tar, sha256sum
 //! and Python; `.github/workflows/release.yml` runs these two commands and attaches
 //! what they leave.
 //!
@@ -127,14 +127,13 @@ fn release_version(
     {
         return Err(Failure::Gate(format!(
             "the version {version} is not three numbers: a pre-release or a build part is \
-             written one way by cargo and another by Python, so a release has neither \
-             (docs/adr/0047)"
+             written one way by cargo and another by Python, so a release has neither"
         )));
     }
     if python.project.version != version {
         return Err(Failure::Gate(format!(
             "{CLIENT_PYTHON}/pyproject.toml is version {} and the workspace {version}: \
-             a release is one version (docs/adr/0047); make them equal",
+             a release is one version; make them equal",
             python.project.version
         )));
     }
@@ -143,7 +142,7 @@ fn release_version(
     {
         return Err(Failure::Gate(format!(
             "the tag {tag} is not v{version}, the version of the workspace: set the version \
-             in Cargo.toml and {CLIENT_PYTHON}/pyproject.toml first, then tag (docs/adr/0047)"
+             in Cargo.toml and {CLIENT_PYTHON}/pyproject.toml first, then tag"
         )));
     }
     Ok(version)

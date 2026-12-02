@@ -1,4 +1,4 @@
-//! The binary `meshd` as an operator runs it (docs/adr/0027, docs/adr/0044):
+//! The binary `meshd` as an operator runs it:
 //! `meshd public-key` prints the public key of a seed file, `meshd issue` prints a
 //! member record and keeps it in a ledger, and a command line, seed or record it
 //! cannot use ends it with the reason and a failing exit status.

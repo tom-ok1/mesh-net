@@ -8,7 +8,7 @@ use crate::diagnostic::{self, Diagnostic};
 use crate::message::{MAX_OPEN_CHANNELS, MessageError};
 
 /// What this node knows of one channel it opened: the run of the peer it follows
-/// and the highest number handed over on it (docs/adr/0021, M12, M13).
+/// and the highest number handed over on it (M12, M13).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Channel {
     peer_run: Option<u64>,
@@ -38,7 +38,7 @@ impl Order {
 
 impl Node {
     /// Opens `channel` toward `peer`, so that messages on it are ordered and
-    /// requests and notifications can be sent on it (docs/adr/0021, M8). Opening a
+    /// requests and notifications can be sent on it (M8). Opening a
     /// channel that is open changes nothing.
     ///
     /// # Errors
@@ -71,7 +71,7 @@ impl Node {
     }
 
     /// Sends `payload` to `dst` as a notification, on `channel` if one is named, or
-    /// hands it over here if `dst` is this node (docs/adr/0021). It is sent once.
+    /// hands it over here if `dst` is this node. It is sent once.
     ///
     /// # Errors
     ///
@@ -164,7 +164,7 @@ impl Node {
     }
 
     /// The run kept for `node`: its own for this node, else the run of the last
-    /// LSA of it stored (Runs).
+    /// LSA of it stored.
     fn kept_run(&self, node: NodeId) -> Option<u64> {
         if node == self.node_id() {
             Some(self.run.as_raw())
@@ -279,7 +279,7 @@ impl Node {
     /// its sender, and on an open channel follows that run (M11, M12, M13, M14).
     /// Emits `ChannelPeerRestarted` when the channel followed another run, before
     /// the message. A message of another run that arrived on a link asks on that
-    /// link for the sender's LSA (docs/adr/0030, P1).
+    /// link for the sender's LSA (P1).
     fn order(
         &mut self,
         src: NodeId,

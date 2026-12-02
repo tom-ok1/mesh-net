@@ -4,7 +4,7 @@ severity: error
 message: "R-020: block comments are banned. Express intent with names, types and tests."
 note: |
   Use `///` doc comments for public API, `#[expect(lint, reason = "...")]` for
-  lint exceptions, and docs/adr/ for design rationale. See docs/rules.md#r-020.
+  lint exceptions, and the commit message for design rationale. See docs/rules.md#r-020.
 rule:
   kind: block_comment
   not:

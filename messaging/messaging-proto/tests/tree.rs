@@ -1,4 +1,4 @@
-//! The delivery tree of docs/adr/0013-publish-to-subscribers.md: its properties over
+//! The delivery tree: its properties over
 //! random connected graphs, and that the nodes forward a publish along exactly that
 //! tree, checked on a network of Nodes wired together in this test.
 

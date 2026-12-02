@@ -1,4 +1,4 @@
-//! ADR 0004 behaviours kept by ADR 0007: predefined nodes on one switched segment find
+//! Predefined nodes on one switched segment find
 //! each other, link up to the neighbour limit and recover from late starts and clocks
 //! that went backwards, as seeded simulations.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.

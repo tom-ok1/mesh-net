@@ -1,9 +1,6 @@
-//! The model layer: what the coordination layer and the messaging layer share
-//! (docs/adr/0022-model-layer.md). The plain values of the messaging contract
-//! (docs/adr/0012), which a layer above the messaging layer names without seeing a
+//! The model layer: what the coordination layer and the messaging layer share. The plain values of the messaging contract, which a layer above the messaging layer names without seeing a
 //! frame, and the port [`Messaging`], one messaging node as its owner sees it, with
-//! what its calls return (docs/adr/0017, docs/adr/0021). Topics, patterns and
-//! subscriptions are specified in docs/adr/0013. Pure: no I/O, no time, no
+//! what its calls return. Pure: no I/O, no time, no
 //! randomness, no async runtime, and no encoding.
 //!
 //! ```
@@ -29,13 +26,11 @@ pub use messaging::{Counters, Messaging, NextEvent, RequestError, RuntimeError, 
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 /// The largest application payload, the same for a notification, a request, a
-/// response and a publish: what fits in a Publish frame with the longest topic
-/// (ADR 0013). messaging-wire checks at compile time that this is what fits in its
+/// response and a publish: what fits in a Publish frame with the longest topic. messaging-wire checks at compile time that this is what fits in its
 /// largest header.
 pub const MAX_PAYLOAD_LEN: usize = 65_393;
 
-/// A node's identity in its mesh: a number the mesh's issuer assigned it
-/// (docs/adr/0044).
+/// A node's identity in its mesh: a number the mesh's issuer assigned it.
 ///
 /// A number means something only inside its mesh, where a member record binds it to
 /// the node's public key; messaging-identity holds the records. Ordering is numeric

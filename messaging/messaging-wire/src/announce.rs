@@ -85,7 +85,7 @@ pub struct AnnounceBody {
 
 impl AnnounceBody {
     /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq and addresses (docs/adr/0044).
+    /// origin, seq and addresses.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let mut out =
@@ -107,7 +107,7 @@ impl AnnounceBody {
     }
 }
 
-/// A node telling its L2 segment where it can be dialed (docs/adr/0004).
+/// A node telling its L2 segment where it can be dialed.
 ///
 /// Travels as one datagram, never on a link: [`crate::Frame::decode`] rejects it.
 ///

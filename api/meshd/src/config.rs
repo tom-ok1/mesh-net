@@ -1,4 +1,4 @@
-//! The configuration file of `meshd run` (docs/adr/0045): TOML that says what the
+//! The configuration file of `meshd run`: TOML that says what the
 //! flags say and what tunes the node. A flag wins over the file and the file over
 //! the defaults; `--member`, `--members-file` and `--dial` add to the file's lists. A key the file
 //! may not hold is an error, so a misspelt one is not silently a default.

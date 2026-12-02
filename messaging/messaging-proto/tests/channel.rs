@@ -1,5 +1,5 @@
-//! Channels and runs (docs/adr/0021, Runs, M3, M7 to M9, M11 to M14), and the pull
-//! of an LSA a run not held calls for (docs/adr/0030, P1 to P4), checked by feeding
+//! Channels and runs (Runs, M3, M7 to M9, M11 to M14), and the pull
+//! of an LSA a run not held calls for (P1 to P4), checked by feeding
 //! one node hand-made frames.
 
 mod common;
@@ -465,7 +465,7 @@ fn a_message_of_an_old_run_names_its_sender_its_class_its_channel_and_the_run_in
                 run: PEER_RUN,
             }
         ],
-        "a run other than the one kept asks for the LSA first (docs/adr/0030)"
+        "a run other than the one kept asks for the LSA first"
     );
     let old_reply = h.data_from(1, Class::Response(id), stamp(c, PEER_RUN, 70), b"r");
     assert_eq!(
@@ -738,7 +738,7 @@ fn an_lsa_with_a_new_run_reports_restarted_once() -> TestResult {
 
 /// After a partition merges, a copy of node 1's LSA of its run before, with a
 /// higher seq, reaches a node that knew only the live run; node 1 then jumps above
-/// it and originates again (docs/adr/0006, docs/adr/0021, Consequences).
+/// it and originates again.
 #[test]
 fn an_old_run_copy_with_a_higher_seq_reports_restarted_until_the_live_run_jumps_above_it()
 -> TestResult {
@@ -1165,7 +1165,7 @@ fn a_request_still_waiting_when_its_link_ends_is_counted_unsent() -> TestResult 
     Ok(())
 }
 
-/// What the adversarial review of docs/adr/0030 found: a relay that holds a later
+/// What the adversarial review found: a relay that holds a later
 /// LSA of the run the asking node already holds sends the request on instead of
 /// answering with it.
 #[test]

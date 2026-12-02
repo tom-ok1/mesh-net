@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use messaging_wire::{LsaBody, NodeId, Topic};
 
 /// The nodes a publish from `origin` on a topic crosses, and the link each one
-/// receives it on (docs/adr/0013, The delivery tree).
+/// receives it on.
 ///
 /// Every subscriber of the topic that has a path from the origin is in the tree at
 /// its hop distance from the origin, every leaf is a subscriber, and among shortest

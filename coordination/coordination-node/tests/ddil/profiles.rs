@@ -1,4 +1,4 @@
-//! The profiles of docs/adr/0023, Conditions and load, by name, and what a player
+//! The profiles, Conditions and load, by name, and what a player
 //! needs of them beyond [`Scenario::timeline`]: the stalls to play, and the
 //! condition to record at the start of a run.
 //!
@@ -19,13 +19,13 @@
 //! is in [`MISSING`]: the radio has no way to give it, and its players link nodes
 //! statically, without beacons.
 //!
-//! Two profiles only the netns run plays ([`NETNS_ONLY`], docs/adr/0031), as the
+//! Two profiles only the netns run plays ([`NETNS_ONLY`]), as the
 //! radio never loses what a link carries and the in-process run sends no beacon:
 //!
 //! - `lossy-100ms`: 100 ms of delay varying by a fifth, and 10% of the packets lost
-//!   each way, whatever they carry (docs/adr/0019, L7).
+//!   each way, whatever they carry (L7).
 //! - `beacon-loss-50`: half the beacons lost each way, and nothing else
-//!   (docs/adr/0019, L8).
+//!   (L8).
 
 use super::scenario::{Contact, FAULT_AT, Profile, Scenario, Shape, Stall};
 use super::transcript::{Mark, Millis, Record, What};
@@ -43,11 +43,10 @@ pub(crate) const PROFILES: [&str; 9] = [
     "denied-10min",
 ];
 
-/// The profiles of docs/adr/0023 that no player gives yet.
+/// The profiles that no player gives yet.
 pub(crate) const MISSING: [&str; 1] = ["denied-heard"];
 
-/// The profiles only the netns run plays: the loss of L7 and the lost beacons of L8
-/// (docs/adr/0031). The in-process player refuses them.
+/// The profiles only the netns run plays: the loss of L7 and the lost beacons of L8. The in-process player refuses them.
 pub(crate) const NETNS_ONLY: [&str; 2] = ["lossy-100ms", "beacon-loss-50"];
 
 /// When the stall of a disrupted profile starts: once the links of the line are up
@@ -67,7 +66,7 @@ pub(crate) const AFTER: Millis = 90_000;
 /// `rate_bps`: one second of air time. The point is that the radio's own buffer can
 /// never hold a frame back for longer than a second, well inside the dead interval
 /// of 4 s, so a sender faster than the link waits after a second's worth, which
-/// fills the runtime's writer queue above the radio (docs/adr/0019, L4 to L6). A
+/// fills the runtime's writer queue above the radio (L4 to L6). A
 /// buffer of no bytes would make the radio a pipe with no room, and an unbounded one
 /// would hide the writer queue.
 pub(crate) fn waiting_bytes(rate_bps: u64) -> usize {
@@ -296,7 +295,7 @@ pub(crate) fn publish_every(scenario: &Scenario) -> Option<Millis> {
 /// The condition of a run of `scenario` under the load named `load` on `profile`,
 /// as the record a player puts first in the transcript. The load is above what a
 /// link carries when its bodies, times [`OVERHEAD`], exceed the link's rate: so the
-/// nominal load is above 9 600 bit/s and the light one below it (docs/adr/0023).
+/// nominal load is above 9 600 bit/s and the light one below it.
 /// The delay and the losses are the worse of the two directions.
 pub(crate) fn condition(scenario: &Scenario, profile: &Profile, load: &str) -> Record {
     let rate = rate_bps(profile);

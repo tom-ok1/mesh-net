@@ -1,4 +1,4 @@
-//! What the netns run plays and how: the scenarios and profiles of docs/adr/0023's
+//! What the netns run plays and how: the scenarios and profiles
 //! netns run, and a scenario on a profile turned into what the process player does
 //! and when, for one back end. Pure, so the translation is tested where it cannot
 //! run.
@@ -15,7 +15,7 @@ use super::scenario::{Action, Profile, Scenario};
 use super::scenarios::{self, SCENARIOS};
 use super::transcript::{Command, Millis, hex};
 
-/// The profiles of the netns run (docs/adr/0023, The netns run, and docs/adr/0031),
+/// The profiles of the netns run,
 /// in the order it plays them; each is one of the shared [`profiles::PROFILES`] or
 /// one of [`profiles::NETNS_ONLY`], which give L7 and L8.
 pub(crate) const PROFILES: [&str; 8] = [
@@ -61,11 +61,11 @@ pub(crate) fn scenario(name: &str, profile: &Profile, seed: u64) -> Option<Entry
 pub(crate) struct Entry {
     pub(crate) scenario: Scenario,
     pub(crate) profile: Profile,
-    /// The name of the scenario's load (docs/adr/0023, Conditions and load).
+    /// The name of the scenario's load.
     pub(crate) load: &'static str,
 }
 
-/// The run of docs/adr/0023: on every profile, in order, the scenarios of
+/// The run: on every profile, in order, the scenarios of
 /// [`SCENARIOS`] it plays there ([`plays`]); the first is the nominal load on the
 /// clear control. Only the scenarios and profiles named in the filters, when they
 /// are not empty. Returns the entries and the profiles and scenarios asked for that

@@ -1,4 +1,4 @@
-"""The installed package against real meshd processes (docs/adr/0047).
+"""The installed package against real meshd processes.
 
 Bodies are the well-known wrapper messages of protobuf: to meshd a type is a
 name and a body is bytes, so the tests need no types of their own.

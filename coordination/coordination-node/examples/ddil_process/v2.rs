@@ -1,4 +1,4 @@
-//! V2 of docs/adr/0019 as a check that fails (docs/adr/0031): the netns run and the
+//! V2 as a check that fails: the netns run and the
 //! in-process run give the same verdict on the same scenario, profile and seed. The
 //! measures may differ; a verdict that differs is an error in the in-process model
 //! of a link, or a bound too tight for one of the two runs. The rows only the netns
