@@ -1,14 +1,13 @@
 id: no-block-comments
 language: rust
 severity: error
-message: "R-020: block comments are banned. Express intent with names, types and tests."
+message: "R-020: comments are banned, doc comments included. Express intent with names, types and tests."
 note: |
-  Use `///` doc comments for public API, `#[expect(lint, reason = "...")]` for
-  lint exceptions, and the commit message for design rationale. See docs/rules.md#r-020.
+  The only published API is mesh.proto; document it there. Show how Rust code is used
+  in a test, justify a lint exception inside `#[expect(lint, reason = "...")]`, and put
+  design rationale in the commit message. See docs/rules.md#r-020.
 rule:
   kind: block_comment
-  not:
-    regex: '^/\*[*!][^*/]'
 files:
   - model/**/*.rs
   - messaging/**/*.rs

@@ -1,16 +1,3 @@
-//! The harness: plays every scenario of the run with a [`Player`] (the process
-//! player over namespaces or loopback, or the in-process player), judges each
-//! transcript with the checkers, writes the files under `--report`, and exits with
-//! the code of the worst outcome. After a run of processes it plays the same
-//! scenario, profile and seed with the in-process player and fails when a verdict
-//! differs between the two (V2, [`super::v2`]); a profile the in-process player
-//! cannot give is not compared, and the summary says so.
-//!
-//! The process player keeps time as the in-process one does (R-001, R-002): a tokio
-//! interval ticks every millisecond, and the time of the run is a tick's instant less
-//! the first tick's. It writes `clock <ms>` to a node when the node is ready, so the
-//! node's records are on the same time.
-
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,13 +22,10 @@ use super::scenario::{Profile, Scenario};
 use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 use super::{Exit, out, say, v2};
 
-/// How long after its end a run may take to finish before it counts as hung.
 const FINISH: Millis = 60_000;
 
-/// How long a node may take from its start to its `ready` line.
 const READY_WITHIN: Millis = 20_000;
 
-/// How long the links may take to have their link-local addresses.
 const ADDRESSES_WITHIN: Duration = Duration::from_secs(10);
 
 pub(crate) fn list() -> Exit {
@@ -114,8 +98,6 @@ pub(crate) fn cleanup() -> Exit {
     }
 }
 
-/// Tries what the run needs and says what is missing and how to get it: netem only
-/// when a profile shapes a link with it, nftables only when one loses beacons.
 fn check_environment(names: &Names, entries: &[Entry]) -> Result<(), String> {
     let needs = netns::Needs {
         netem: entries.iter().any(|e| netns::shapes(&e.profile)),
@@ -235,8 +217,6 @@ pub(crate) fn main(options: &Options) -> Exit {
     exit
 }
 
-/// The worse of two outcomes: interrupted, then not played or a failed node, then a
-/// differing verdict.
 fn worse(a: Exit, b: Exit) -> Exit {
     let rank = |e: Exit| match e {
         Exit::Ok => 0,
@@ -251,13 +231,9 @@ fn worse(a: Exit, b: Exit) -> Exit {
 struct Outcome {
     exit: Exit,
     line: String,
-    /// The verdicts, when the scenario was played to its end.
     judged: Option<Report>,
 }
 
-/// Plays `entry` with the in-process player on a paused runtime of its own, as the
-/// matrix does, writes its files under `<report>/in-process`, and compares its
-/// verdicts with `judged`, those of the run of processes (V2).
 fn side_by_side(entry: &Entry, judged: &Report, report: &Path) -> Outcome {
     let name = judged.reproduce();
     let played = tokio::runtime::Builder::new_current_thread()
@@ -396,14 +372,12 @@ async fn play_one(player: &Processes, entry: &Entry, report: &Path) -> Outcome {
     }
 }
 
-/// The process player, or with `Backend::InProcess` the in-process one.
 struct Processes {
     backend: Backend,
     node_program: String,
     names: Names,
     base_port: u16,
     report: PathBuf,
-    /// The level every node process logs from.
     log: LevelFilter,
 }
 
@@ -494,14 +468,10 @@ impl Player for Processes {
     }
 }
 
-/// The start of the name of every file of a cell, but its transcript and table:
-/// `<scenario>-<seed>`.
 fn stem(scenario: &Scenario) -> String {
     format!("{}-{}", file_name(&scenario.name), scenario.seed)
 }
 
-/// The namespaces and links of one scenario; removed when dropped, so also when the
-/// run fails or is interrupted.
 struct Testbed {
     namespaces: Vec<String>,
 }
@@ -578,20 +548,17 @@ impl Drop for Testbed {
     }
 }
 
-/// A node's process of one run.
 struct Proc {
     child: Child,
     stdin: ChildStdin,
     run: u32,
     started: Millis,
     ready: bool,
-    /// Commands due before the node was ready.
     queued: Vec<Command>,
 }
 
 type Output = LocalBoxStream<'static, (usize, u32, Option<String>)>;
 
-/// The lines of a node's stdout, then `None` when it closes.
 fn lines_of(node: usize, run: u32, stdout: ChildStdout) -> Output {
     futures_util::stream::unfold(
         Some(BufReader::new(stdout).lines()),
@@ -610,8 +577,6 @@ struct Stage<'a> {
     player: &'a Processes,
     scenario: &'a Scenario,
     profile: &'a Profile,
-    /// The record of the link layer, on namespaces; before the testbed, so that a
-    /// stage dropped mid-cell stops it before the namespaces go.
     recording: Option<Recording>,
     testbed: Option<Testbed>,
     seeds: Vec<[u8; 32]>,
@@ -620,7 +585,6 @@ struct Stage<'a> {
     logs: PathBuf,
     now: Millis,
     procs: Vec<Option<Proc>>,
-    /// Processes killed by a stop, reaped at the end.
     stopped: Vec<Child>,
     runs: Vec<u32>,
     outputs: SelectAll<Output>,
@@ -688,8 +652,6 @@ impl Stage<'_> {
         Ok(())
     }
 
-    /// The file a run of a node writes its stderr to: its log, the lines of the
-    /// subscriber of `trace.rs` and the process's own diagnostics.
     fn log(&self, node: usize, run: u32) -> PathBuf {
         self.logs
             .join(format!("{}.n{node}-r{run}.log", stem(self.scenario)))
@@ -704,7 +666,6 @@ impl Stage<'_> {
         Ok(())
     }
 
-    /// Shapes the direction from `from` to `to` as the profile has it, stalled or not.
     fn shape(&self, from: usize, to: usize, stalled: bool) -> Result<(), PlayError> {
         let shape = if self.scenario.links.contains(&(from, to)) {
             &self.profile.forward
@@ -858,8 +819,6 @@ impl Stage<'_> {
         Ok(())
     }
 
-    /// The node's process closed its stdout: it ended, after a final sample or not.
-    /// One that ends before it was ready did not start.
     async fn ended(&mut self, node: usize) -> Result<(), PlayError> {
         let Some(mut proc) = self.procs.get_mut(node).and_then(Option::take) else {
             return Ok(());
@@ -896,8 +855,6 @@ impl Stage<'_> {
     }
 }
 
-/// Writes one line to a node; a node that went away is noticed when its stdout
-/// closes.
 async fn send(node: usize, proc: &mut Proc, line: &str) {
     let mut bytes = line.as_bytes().to_vec();
     bytes.push(b'\n');
@@ -917,7 +874,6 @@ mod tests {
     use super::super::transcript::TaskEvent;
     use super::*;
 
-    /// The node program, which `cargo test` builds beside this test.
     fn ddil_node() -> PathBuf {
         let test = std::env::current_exe().unwrap();
         let node = test.with_file_name(format!("ddil_node{}", std::env::consts::EXE_SUFFIX));
@@ -929,7 +885,6 @@ mod tests {
         node
     }
 
-    /// A port free on loopback whose next port is free too, for two nodes.
     fn two_free_ports() -> u16 {
         (0..100)
             .find_map(|_| {
@@ -941,14 +896,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Two node processes on loopback, logging from TRACE; n0 creates a task for n1's
-    /// entity. stdout holds only `ready` and records, since the player notes any other
-    /// line. n1's log, its stderr, holds the subscriber's lines: events inside the
-    /// `node` and the `coordination` spans with their fields, inside a `turn` span,
-    /// which is TRACE, nothing of quinn's below WARN, and the offer of the task
-    /// stamped with the time of the run, no later than the record of it. The task is
-    /// created at 6 s: a first dial that meets no listener yet is made again a second
-    /// later, and n1's entity then reaches n0 with the publish of the fourth second.
     #[tokio::test]
     async fn a_node_process_logs_its_traces_on_stderr_and_only_records_on_stdout() {
         let mut scenario = Scenario::nominal("trace", 1, 8_000);

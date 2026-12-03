@@ -1,12 +1,3 @@
-//! The netns run over processes: the node process (`node`) and the
-//! subscriber it installs (`trace`), the harness that plays a scenario over such
-//! processes (`harness`), the `ip` and `tc` invocations it makes (`netns`), what
-//! it does when (`plan`), and the record of the link layer of each cell played on
-//! namespaces (`link_layer`) with its digest (`link_digest`). The scenario, the
-//! scenarios and profiles by name, the transcript, the application, the checkers,
-//! the report, the expectations and the in-process player are the in-process run's
-//! own modules, included from the tests, not copied.
-
 #[path = "../../tests/ddil/app.rs"]
 mod app;
 #[path = "../../tests/ddil/checkers.rs"]
@@ -41,24 +32,15 @@ use std::process::ExitCode;
 
 use args::Mode;
 
-/// How the program ends; each a distinct exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exit {
-    /// Every verdict is as expected.
     Ok,
-    /// A verdict differs from its expectation.
     Differs,
-    /// The arguments are wrong.
     Usage,
-    /// Not Linux, and neither `--local` nor `--in-process`.
     NotLinux,
-    /// This system cannot make namespaces or shape links; the message says why.
     Environment,
-    /// A scenario could not be played to its end.
     Unplayed,
-    /// Ctrl-C.
     Interrupted,
-    /// The node process failed to start or its node stopped under it.
     NodeFailed,
 }
 
@@ -77,13 +59,11 @@ impl Exit {
     }
 }
 
-/// Writes one line of diagnostics to stderr.
 pub(crate) fn say(line: &str) {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "{line}");
 }
 
-/// Writes one line to stdout and flushes it.
 pub(crate) fn out(line: &str) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{line}")?;

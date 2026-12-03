@@ -1,26 +1,3 @@
-//! QUIC links (quinn) implementing the messaging-link contract.
-//!
-//! Each link is one QUIC connection authenticated with TLS 1.3 raw public keys
-//! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
-//! a member record holds its key. Messages travel
-//! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
-//! The acceptor opens the stream with a preamble byte once its handshake is done, and
-//! reports the link; the dialer reports the link only once it has read that byte,
-//! because in TLS 1.3 the client finishes before the server has checked the client's
-//! key. Only the acceptor sends before the link is up: the dialer's first round trip
-//! can measure a lost flight of the acceptor's, seconds, and data it sent first could
-//! wait for longer than the acceptor's idle timeout to be sent again. A link sends no
-//! MTU probes: it keeps to QUIC's initial 1200-byte datagrams.
-//! A link holds no more unacknowledged than [`QuinnConfig::send_window`] bytes
-//! (L17), and only what its congestion window lets it send at once: its
-//! congestion controller follows the delay of the path, so on a slow path a message
-//! spends seconds in the link, not the send window's worth, and the link never holds
-//! stream data its window keeps back, behind which quinn would hold its
-//! acknowledgements back too.
-//!
-//! [`LinkLocalBeacon`] announces a transport's IPv6 link-local address on every
-//! selected interface by multicast so trusted neighbours find each other.
-
 mod beacon;
 mod congestion;
 mod interfaces;
@@ -58,14 +35,12 @@ const STREAM_PREAMBLE: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
-/// The round trip a link assumes until it has measured one.
 const INITIAL_RTT: Duration = Duration::from_secs(1);
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
 type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
 type QuinnLink = Link<QuinnSender, QuinnReceiver>;
 
-/// Why a [`QuinnTransport`] could not be set up.
 #[derive(Debug)]
 pub struct SetupError {
     detail: String,
@@ -97,39 +72,15 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-/// The most bytes a QUIC link holds unacknowledged by default: 16 KiB.
 pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
 
-/// The most bytes a new link takes before its peer has acknowledged any, when its
-/// send window is larger: its initial congestion window of four datagrams less the
-/// datagram of room quinn asks for before it sends, of QUIC's initial 1 200 bytes.
 pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS - 1) * QUIC_DATAGRAM;
 
 const QUIC_DATAGRAM: u64 = 1_200;
 
-/// How a [`QuinnTransport`] sets up its links. Build it with
-/// [`QuinnConfig::default`] and adjust the public fields.
-///
-/// ```
-/// use messaging_link_quinn::{DEFAULT_SEND_WINDOW, QuinnConfig};
-///
-/// let mut config = QuinnConfig::default();
-/// assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
-/// config.send_window = 64 * 1024;
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuinnConfig {
-    /// The most bytes a link may hold that it took and the peer has not acknowledged,
-    /// whether sent or not: while it holds that many, [`LinkSender::send`] waits
-    /// (L17). [`DEFAULT_SEND_WINDOW`] by default.
-    ///
-    /// Below it a link takes a message in pieces, each only when its congestion
-    /// window, which follows what the path carries, lets quinn send all of it at once: at most [`INITIAL_UNACKNOWLEDGED`] when it starts, and the send
-    /// window once a fast path has shown it carries that much. A small value bounds how
-    /// stale a message can get inside the link on any path, and costs throughput on a
-    /// fast path with a long delay, which can carry no more than this many bytes per
-    /// round trip.
     pub send_window: u64,
 }
 
@@ -141,16 +92,6 @@ impl Default for QuinnConfig {
     }
 }
 
-/// A UDP endpoint that accepts and dials authenticated QUIC links.
-///
-/// A dialer reports its link only after it has read the acceptor's preamble, because in
-/// TLS 1.3 the client finishes before the server has checked the client's key.
-///
-/// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
-/// so a peer that stalls its handshake cannot hold up others. Quinn's idle timeout
-/// (10 s) bounds how long TLS may stall; once TLS is done, the link's stream must be
-/// up within another 10 s, on both sides, even while the peer keeps the connection
-/// alive, or the handshake fails and gives its slot back.
 pub struct QuinnTransport {
     endpoint: Endpoint,
     links: Links,
@@ -166,16 +107,6 @@ impl fmt::Debug for QuinnTransport {
 }
 
 impl QuinnTransport {
-    /// Binds a UDP socket at `addr` and prepares TLS with the node key derived from
-    /// `seed`, accepting only peers whose keys `members` holds. Must be called inside a
-    /// tokio runtime.
-    ///
-    /// An IPv6 `addr` is dual-stack: bound to `[::]`, the transport accepts and dials
-    /// IPv4 as well as IPv6, including link-local addresses with a scope.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetupError`] if the socket cannot be bound or TLS cannot be configured.
     pub fn bind(
         addr: SocketAddr,
         seed: [u8; 32],
@@ -184,11 +115,6 @@ impl QuinnTransport {
         Self::bind_with(addr, seed, members, QuinnConfig::default())
     }
 
-    /// Binds as [`QuinnTransport::bind`] does, with the links set up by `config`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetupError`] if the socket cannot be bound or TLS cannot be configured.
     pub fn bind_with(
         addr: SocketAddr,
         seed: [u8; 32],
@@ -226,24 +152,15 @@ impl QuinnTransport {
         })
     }
 
-    /// The address the endpoint is bound to.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetupError`] if the socket cannot report its address.
     pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
         self.endpoint.local_addr().map_err(SetupError::new)
     }
 
-    /// Closes every connection and stops accepting.
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
 }
 
-/// What every connection of a transport is set up with. Each connection gets a
-/// transport configuration of its own, so that its congestion controller and its
-/// writer share one [`Gate`].
 #[derive(Clone)]
 struct Links {
     server_crypto: Arc<QuicServerConfig>,
@@ -404,11 +321,6 @@ fn link(
     }
 }
 
-/// The sending half of a QUIC link.
-///
-/// It writes a message in pieces, each only when quinn sends all of it at once, so
-/// that the connection never holds stream data its congestion window keeps back,
-/// whatever the size of the message: quinn sends no acknowledgement while it does.
 #[derive(Debug)]
 pub struct QuinnSender {
     stream: SendStream,
@@ -464,7 +376,6 @@ impl LinkSender for QuinnSender {
     }
 }
 
-/// The receiving half of a QUIC link.
 #[derive(Debug)]
 pub struct QuinnReceiver {
     stream: RecvStream,

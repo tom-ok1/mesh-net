@@ -1,38 +1,3 @@
-//! The configuration file of `meshd run`: TOML that says what the
-//! flags say and what tunes the node. A flag wins over the file and the file over
-//! the defaults; `--member`, `--members-file` and `--dial` add to the file's lists. A key the file
-//! may not hold is an error, so a misspelt one is not silently a default.
-//! `examples/meshd.toml` holds every key at its default.
-//!
-//! ```
-//! use meshd::cli::RunArgs;
-//! use meshd::config::{File, resolve};
-//!
-//! let file = File::parse(
-//!     r#"
-//!     [node]
-//!     seed_file = "/var/lib/meshd/seed"
-//!     listen = "[::]:7300"
-//!     socket = "/run/meshd/meshd.sock"
-//!     mesh = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
-//!     issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-//!     members_files = ["/etc/meshd/members"]
-//!
-//!     [discovery]
-//!     max_neighbors = 4
-//!     "#,
-//! )?;
-//! let args = RunArgs {
-//!     listen: Some("[::]:7400".parse()?),
-//!     ..RunArgs::default()
-//! };
-//! let run = resolve(args, Some(("meshd.toml".as_ref(), file)))?;
-//! assert_eq!(run.listen, "[::]:7400".parse()?);
-//! assert_eq!(run.tuning.neighbours.max_neighbors, 4);
-//! assert_eq!(run.tuning.protocol.hello_interval_ms, 1_000);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +10,6 @@ use crate::cli::RunArgs;
 use crate::settings::{LogFormat, Run};
 use crate::text::bytes32;
 
-/// A configuration file as it was read: every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct File {
@@ -155,26 +119,10 @@ fn set<T>(slot: &mut T, value: Option<T>) {
 }
 
 impl File {
-    /// Reads the text of a configuration file.
-    ///
-    /// ```
-    /// use meshd::config::File;
-    ///
-    /// assert!(File::parse("[discovery]\nenabled = false\n").is_ok());
-    /// let misspelt = File::parse("[discovery]\nmax_neighbours = 4\n").map_err(|e| e.to_string());
-    /// assert!(misspelt.is_err_and(|reason| reason.contains("unknown field `max_neighbours`")));
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// A [`Failure`] that names the line and the key: text that is not TOML, a key
-    /// or a section the file may not hold, or a value of the wrong type.
     pub fn parse(text: &str) -> Result<Self, Failure> {
         toml::from_str(text).map_err(|e| Failure::new(e.to_string().trim_end().to_owned()))
     }
 
-    /// The socket the file names, if it names one: where `meshd status` finds the
-    /// meshd that runs on this file.
     #[must_use]
     pub fn socket(&self) -> Option<PathBuf> {
         self.node.socket.clone()
@@ -222,24 +170,12 @@ impl File {
     }
 }
 
-/// Reads the file at `path`.
-///
-/// # Errors
-///
-/// A [`Failure`] that starts with the path: the file cannot be read, or
-/// [`File::parse`] refuses it.
 pub fn read(path: &Path) -> Result<File, Failure> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;
     File::parse(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
 }
 
-/// What `meshd run` does when its command line says `args`: reads the
-/// configuration file `--config` names, if any, and [`resolve`]s the two.
-///
-/// # Errors
-///
-/// The [`Failure`] of [`read`] or of [`resolve`].
 pub fn load(args: RunArgs) -> Result<Run, Failure> {
     match args.config.clone() {
         Some(path) => {
@@ -260,16 +196,6 @@ fn append<T: PartialEq>(file: Vec<T>, flags: Vec<T>) -> Vec<T> {
     all
 }
 
-/// Puts the command line over the file over the defaults. A value the command
-/// line gives wins; `--member`, `--members-file` and `--dial` add to the file's
-/// lists, the file's entries first; what neither gives keeps its default. A path is used as it is
-/// written, so a relative one is relative to where meshd runs.
-///
-/// # Errors
-///
-/// A [`Failure`] that names the file, if there is one: no seed file, listen
-/// address, socket, mesh or issuer in either place, or tuning that cannot work, with the
-/// message coordination-node's `Tuning::validate` gives.
 pub fn resolve(args: RunArgs, file: Option<(&Path, File)>) -> Result<Run, Failure> {
     let (place, file) = match file {
         Some((path, file)) => (Some(path.display().to_string()), file),

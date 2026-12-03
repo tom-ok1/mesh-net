@@ -1,45 +1,3 @@
-//! A running mesh node, built from its configuration: the embeddable composition of
-//! Whose `publish` reaches the
-//! nodes that subscribe to its topic.
-//!
-//! This is the only crate that names a concrete link (QUIC) and beacon (IPv6
-//! link-local multicast).
-//! A process embeds it: it owns the started node, a `Box<dyn` [`Messaging`]`>`, calls
-//! it, and awaits [`Messaging::next`] in its own loop.
-//! Besides publishing, a node sends requests, which it retries until they are
-//! answered or reach their deadline, notifications and responses, and orders what
-//! arrives on the channels it opened. Each start of a node is a new
-//! run, so its peers see it restarted. coordination-node is such an embedder.
-//!
-//! [`start`] builds a node over QUIC. [`start_with`] and [`start_with_static`] build
-//! the same node over raw channels the embedder supplies: the embedder
-//! moves bytes, and the node authenticates and encrypts every link itself with the
-//! same TLS 1.3 as over QUIC, so the embedder never handles keys.
-//!
-//! A node joins one mesh: it is given the mesh's id, the public key of the mesh's
-//! issuer and the member records the issuer signed, its own among them. It is the member whose record holds its key.
-//!
-//! ```no_run
-//! use messaging_node::{Issuer, MeshId, NodeConfig, NodeId, Topic, public_key};
-//!
-//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let issuer = Issuer::from_seed([9; 32]);
-//! let mesh = MeshId::from_bytes([1; 16]);
-//! let (seed, peer) = ([7; 32], [8; 32]);
-//! let members = vec![
-//!     issuer.issue(mesh, NodeId::from_raw(1), public_key(seed), 1)?,
-//!     issuer.issue(mesh, NodeId::from_raw(2), public_key(peer), 1)?,
-//! ];
-//! let config = NodeConfig::new(seed, "[::]:7300".parse()?, mesh, issuer.public_key(), members);
-//! let mut node = messaging_node::start(config)?.node;
-//! node.subscribe("drone**".parse()?)?;
-//! node.publish(Topic::new(b"drone-a".to_vec())?, b"hello".to_vec())?;
-//! let event = node.next().await?;
-//! # drop(event);
-//! # Ok(())
-//! # }
-//! ```
-
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -69,61 +27,33 @@ pub use model::{
     Topic,
 };
 
-/// How a node finds its neighbours besides the static `dial` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Discovery {
-    /// Only static dials and inbound links.
     Off,
-    /// Announce on, and listen to, the IPv6 link-local group on `interfaces`, on UDP
-    /// port `port`.
     LinkLocal {
-        /// The interfaces to discover on.
         interfaces: InterfaceSelection,
-        /// The UDP port of the announcement group; [`DEFAULT_BEACON_PORT`] by default.
         port: u16,
     },
 }
 
-/// Everything needed to start a node. Build it with [`NodeConfig::new`] and adjust
-/// the public fields.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeConfig {
-    /// The 32-byte Ed25519 secret seed of this node's key.
     pub seed: [u8; 32],
-    /// The QUIC listen address, normally `[::]:port` (dual-stack). With discovery, its
-    /// port is announced with each interface's link-local address.
     pub listen: SocketAddr,
-    /// The mesh this node joins.
     pub mesh: MeshId,
-    /// The public key of the mesh's issuer, which signs every member record.
     pub issuer: [u8; 32],
-    /// The member records of the mesh, this node's own among them. For one node the
-    /// record of the highest revision counts.
     pub members: Vec<MemberRecord>,
-    /// Addresses to keep a link to regardless of discovery.
     pub dial: Vec<SocketAddr>,
-    /// Neighbour discovery; every non-loopback interface on [`DEFAULT_BEACON_PORT`]
-    /// by default.
     pub discovery: Discovery,
-    /// Discovery timing and the neighbour limit (10 by default).
     pub neighbours: DiscoveryConfig,
-    /// Protocol timing.
     pub protocol: Config,
-    /// Runtime tuning.
     pub runtime: RuntimeConfig,
-    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (L17); below it a link holds what its congestion
-    /// window follows. A small value bounds how stale a message can get
-    /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
 
 impl NodeConfig {
-    /// A node with the given key and listen address, a member of `mesh` by the
-    /// records `members` that `issuer` signed, discovering on every non-loopback
-    /// interface with default timing and no static dials.
     #[must_use]
     pub fn new(
         seed: [u8; 32],
@@ -151,23 +81,15 @@ impl NodeConfig {
     }
 }
 
-/// A started node: own `node`, call it, and await [`Messaging::next`] for as long as
-/// it should run.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Started {
-    /// This node's id.
     pub node_id: NodeId,
-    /// The address the QUIC listener is bound to (useful with port 0).
     pub local_addr: SocketAddr,
-    /// The node, whatever its link.
     pub node: Box<dyn Messaging>,
-    /// Things the node reports about itself, such as a link refused at the neighbour
-    /// limit.
     pub notices: Notices,
 }
 
-/// Why [`start`] failed: a bad key or configuration, or a socket that could not be bound.
 #[derive(Debug)]
 pub struct StartError {
     source: Box<dyn std::error::Error + Send + Sync>,
@@ -193,17 +115,6 @@ impl std::error::Error for StartError {
     }
 }
 
-/// Builds the node: binds the QUIC listener, opens the announcement socket if
-/// discovery is on, and reads the wall clock once for the start time that both publish
-/// seqs and announcement seqs count from. Must be called inside a
-/// tokio runtime; nothing is sent until [`Messaging::next`] is awaited, and
-/// interfaces are joined from then on.
-///
-/// # Errors
-///
-/// Returns [`StartError`] if a member record cannot be held ([`MembershipError`]),
-/// no record holds this node's key ([`NotAMemberError`]), the configuration is
-/// invalid, or a socket cannot be bound.
 pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
     let mut link = QuinnConfig::default();
@@ -239,52 +150,21 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     })
 }
 
-/// Everything [`start_with`] and [`start_with_static`] need besides the raw channels.
-/// Build it with [`LinkConfig::new`] and adjust the public fields.
-///
-/// ```
-/// use messaging_node::{Issuer, LinkConfig, MeshId, NodeId, public_key};
-///
-/// let issuer = Issuer::from_seed([9; 32]);
-/// let mesh = MeshId::from_bytes([1; 16]);
-/// let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
-/// let config = LinkConfig::<u16>::new([7; 32], mesh, issuer.public_key(), vec![me]);
-/// assert!(config.dial.is_empty());
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct LinkConfig<A> {
-    /// The 32-byte Ed25519 secret seed of this node's key. Only the node uses it; the
-    /// raw channels never see it.
     pub seed: [u8; 32],
-    /// The mesh this node joins.
     pub mesh: MeshId,
-    /// The public key of the mesh's issuer, which signs every member record.
     pub issuer: [u8; 32],
-    /// The member records of the mesh, this node's own among them. For one node the
-    /// record of the highest revision counts.
     pub members: Vec<MemberRecord>,
-    /// Addresses of the raw transport's own kind to keep a link to regardless of
-    /// discovery.
     pub dial: Vec<A>,
-    /// Discovery timing and the neighbour limit (10 by default). Unused by
-    /// [`start_with_static`].
     pub neighbours: DiscoveryConfig,
-    /// Protocol timing.
     pub protocol: Config,
-    /// Runtime tuning.
     pub runtime: RuntimeConfig,
-    /// The most bytes each QUIC link may hold unacknowledged, [`DEFAULT_SEND_WINDOW`]
-    /// by default (L17); below it a link holds what its congestion
-    /// window follows. A small value bounds how stale a message can get
-    /// inside a link, and costs throughput on a fast path with a long delay.
     pub link_send_window: u64,
 }
 
 impl<A> LinkConfig<A> {
-    /// A node with the given key, a member of `mesh` by the records `members` that
-    /// `issuer` signed, with default timing and no static dials.
     #[must_use]
     pub fn new(seed: [u8; 32], mesh: MeshId, issuer: [u8; 32], members: Vec<MemberRecord>) -> Self {
         Self {
@@ -301,47 +181,14 @@ impl<A> LinkConfig<A> {
     }
 }
 
-/// A node started by [`start_with`] or [`start_with_static`]: like [`Started`], without
-/// a QUIC address.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StartedWith {
-    /// This node's id.
     pub node_id: NodeId,
-    /// The node, whatever its link.
     pub node: Box<dyn Messaging>,
-    /// Things the node reports about itself.
     pub notices: Notices,
 }
 
-/// Builds the node [`start`] builds with discovery, over raw channels and a beacon the
-/// embedder supplies. Every channel is secured by a TLS 1.3 session
-/// with this node's key before it becomes a link, so the embedder never handles keys.
-/// Must be called inside a tokio runtime; nothing is sent until
-/// [`Messaging::next`] is awaited.
-///
-/// The raw transport must carry messages of at most [`MAX_MESSAGE_LEN`] bytes in
-/// order or fail, and must fail rather than wait forever on a silent peer
-/// ([`RawTransport`]). The beacon reports every interface with
-/// [`BeaconEvent::InterfaceUp`] before any datagram on it, never reports where a
-/// datagram came from, and never waits on a timer itself: the runtime calls
-/// [`LinkBeacon::rescan`]. Announcements are signed, so the beacon needs no keys either.
-///
-/// # Errors
-///
-/// Returns [`StartError`] if a member record cannot be held, no record holds this
-/// node's key, or the configuration is invalid.
-///
-/// ```no_run
-/// use messaging_node::{LinkBeacon, LinkConfig, RawTransport, start_with};
-///
-/// # fn demo<R: RawTransport, B: LinkBeacon<Addr = R::Addr>>(raw: R, beacon: B, config: LinkConfig<R::Addr>) -> Result<(), messaging_node::StartError> {
-/// let mut node = start_with(config, raw, beacon)?.node;
-/// let running = node.next();
-/// # drop(running);
-/// # Ok(())
-/// # }
-/// ```
 pub fn start_with<R, B>(
     config: LinkConfig<R::Addr>,
     raw: R,
@@ -355,25 +202,6 @@ where
     compose(settings, transport, Some(beacon))
 }
 
-/// Builds the node [`start`] builds with [`Discovery::Off`]: links only to `dial` and
-/// to whoever dials it, over raw channels the embedder supplies, secured as in
-/// [`start_with`].
-///
-/// # Errors
-///
-/// Returns [`StartError`] if a member record cannot be held, no record holds this
-/// node's key, or the configuration is invalid.
-///
-/// ```no_run
-/// use messaging_node::{LinkConfig, RawTransport, start_with_static};
-///
-/// # fn demo<R: RawTransport>(raw: R, mut config: LinkConfig<R::Addr>, addr: R::Addr) -> Result<(), messaging_node::StartError> {
-/// config.dial.push(addr);
-/// let node = start_with_static(config, raw)?;
-/// # drop(node);
-/// # Ok(())
-/// # }
-/// ```
 pub fn start_with_static<R: RawTransport>(
     config: LinkConfig<R::Addr>,
     raw: R,

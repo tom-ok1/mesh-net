@@ -18,7 +18,7 @@ cargo xtask <command>
 
 Gates:
   lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
-  check            fast gate: lint + tests but the 100-node simulations, doctests (on demand)
+  check            fast gate: lint + tests but the 100-node simulations (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
                    (CI, on every pull request and push to main)
   ci-gate          ci but the 100-node simulations (the CI job `gate`)

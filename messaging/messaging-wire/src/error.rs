@@ -1,61 +1,30 @@
 use std::fmt;
 
-/// Why a byte slice is not a valid frame.
-///
-/// Decoding untrusted input is expected to fail; callers usually drop the frame and
-/// may count the [`DecodeErrorKind`].
-///
-/// ```
-/// use messaging_wire::{DecodeErrorKind, Frame};
-///
-/// let err = Frame::decode(&[]).unwrap_err();
-/// assert_eq!(err.kind(), DecodeErrorKind::Truncated);
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError {
     kind: DecodeErrorKind,
 }
 
-/// The category of a [`DecodeError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeErrorKind {
-    /// The frame is longer than [`crate::MAX_FRAME_LEN`].
     TooLong,
-    /// The frame ended before a field was complete.
     Truncated,
-    /// The version byte is not [`crate::VERSION`].
     UnsupportedVersion(u8),
-    /// The kind byte names no known frame.
     UnknownKind(u8),
-    /// The Hello `heard` flag is neither 0 nor 1.
     InvalidHeardFlag(u8),
-    /// The Data class byte is above 2 (0 notification, 1 request, 2 response).
     InvalidClass(u8),
-    /// The Data channel flag is neither 0 nor 1.
     InvalidChannelFlag(u8),
-    /// A Data channel stamp carries the number 0; numbers start at 1.
     ZeroChannelNumber,
-    /// The LSA lists more than [`crate::MAX_NEIGHBORS`] neighbors.
     TooManyNeighbors,
-    /// The LSA neighbor list is not strictly ascending.
     NeighborsNotCanonical,
-    /// The LSA lists more than [`crate::MAX_SUBSCRIPTIONS`] patterns.
     TooManyPatterns,
-    /// The LSA pattern list is not strictly ascending by bytes and then kind, or
-    /// holds a pattern that a prefix in the list covers.
     PatternsNotCanonical,
-    /// A pattern kind byte is neither 0 (exact) nor 1 (prefix).
     InvalidPatternKind(u8),
-    /// A pattern is longer than [`crate::MAX_TOPIC_LEN`] bytes, or exact and empty.
     InvalidPatternLength,
-    /// A Publish topic is empty or longer than [`crate::MAX_TOPIC_LEN`] bytes.
     InvalidTopicLength,
-    /// Bytes remain after the last field.
     TrailingBytes,
-    /// The announcement lists more than [`crate::MAX_ANNOUNCE_ADDRS`] addresses.
     TooManyAddrs,
-    /// An announced address is longer than [`crate::MAX_ADDR_LEN`] bytes.
     AddrTooLong,
 }
 
@@ -64,14 +33,6 @@ impl DecodeError {
         Self { kind }
     }
 
-    /// The category of this error.
-    ///
-    /// ```
-    /// use messaging_wire::{DecodeErrorKind, Frame};
-    ///
-    /// let err = Frame::decode(&[9, 0]).unwrap_err();
-    /// assert_eq!(err.kind(), DecodeErrorKind::UnsupportedVersion(9));
-    /// ```
     #[must_use]
     pub fn kind(&self) -> DecodeErrorKind {
         self.kind

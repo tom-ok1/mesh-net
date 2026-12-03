@@ -6,8 +6,6 @@ use super::{Entry, LinkId, aged};
 use crate::diagnostic::{Diagnostic, PublishDrop, Report};
 use crate::time::Time;
 
-/// Places served in the order they were first filled. A place with a key can be
-/// found again and refilled; it keeps its turn.
 #[derive(Debug, Clone)]
 struct Places<K, V> {
     next: u64,
@@ -60,7 +58,6 @@ impl<K: Ord + Clone, V> Places<K, V> {
         self.remove_turn(turn)
     }
 
-    /// Removes the value with the least `rank`.
     fn remove_least(&mut self, rank: impl Fn(&V) -> u64) -> Option<V> {
         let turn = self
             .order
@@ -70,7 +67,6 @@ impl<K: Ord + Clone, V> Places<K, V> {
         self.remove_turn(turn)
     }
 
-    /// Removes every value `doomed` accepts, in turn order.
     fn remove_where(&mut self, doomed: impl Fn(&V) -> bool) -> Vec<V> {
         let turns: Vec<u64> = self
             .order
@@ -85,7 +81,6 @@ impl<K: Ord + Clone, V> Places<K, V> {
     }
 }
 
-/// The identity of a message that a newer one replaces (S4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MessageKey {
     Copy {
@@ -99,9 +94,6 @@ enum MessageKey {
     },
 }
 
-/// A request, response or notification waiting for a link. `deadline` is set for a
-/// copy of a request, of this node or relayed: its time left is written when it is
-/// taken (S10, S11).
 #[derive(Debug, Clone)]
 struct Message {
     data: Data,
@@ -110,7 +102,6 @@ struct Message {
 }
 
 impl Message {
-    /// The diagnostic of this copy of a request, not sent for lack of time left.
     fn expired(&self, link: LinkId) -> Option<Diagnostic> {
         match self.data.class {
             Class::Request { id, .. } => Some(Diagnostic::CopyExpired {
@@ -131,17 +122,12 @@ struct WaitingPublish {
     arrived: u64,
 }
 
-/// What a link takes next: a Hello, made by the node with what it heard by now,
-/// or a frame.
 #[derive(Debug)]
 pub(super) enum Taken {
     Hello,
     Frame(Frame),
 }
 
-/// What a node means to send on one link, by identity, in three classes
-/// (S1 to S9). Whatever it replaces, drops or leaves unsent is recorded
-/// through the [`Report`] its methods take.
 #[derive(Debug, Clone)]
 pub(super) struct Schedule {
     link: LinkId,
@@ -170,8 +156,6 @@ impl Schedule {
         }
     }
 
-    /// Ends the schedule with its link and records what still waited, a Hello owed
-    /// counting as one frame (S14). Records nothing if nothing waited.
     pub(super) fn end(self, report: &mut Report<'_>) {
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (mut requests, mut responses, mut notifications) = (0, 0, 0);
@@ -197,29 +181,22 @@ impl Schedule {
         }
     }
 
-    /// The bytes of the requests, responses and notifications waiting.
     pub(super) fn message_bytes(&self) -> usize {
         self.message_bytes
     }
 
-    /// S2.
     pub(super) fn owe_hello(&mut self) {
         self.owes_hello = true;
     }
 
-    /// Whether a request for the LSA of `origin` waits.
     pub(super) fn has_lsa_request(&self, origin: NodeId) -> bool {
         self.lsa_requests.index.contains_key(&origin)
     }
 
-    /// Puts a request for the LSA of its origin in the control class, after the
-    /// Hello and before the LSAs (P4). The caller queues none for an
-    /// origin one waits for.
     pub(super) fn queue_lsa_request(&mut self, request: LsaRequest) {
         self.lsa_requests.push(Some(request.origin), request);
     }
 
-    /// S3.
     pub(super) fn queue_lsa(&mut self, entry: Entry, report: &mut Report<'_>) {
         let origin = entry.lsa.body().origin;
         let seq = entry.lsa.body().seq;
@@ -243,7 +220,6 @@ impl Schedule {
         }
     }
 
-    /// S4.
     pub(super) fn queue_message(
         &mut self,
         data: Data,
@@ -297,7 +273,6 @@ impl Schedule {
         );
     }
 
-    /// S5 on what waits: drops the copies of requests with no time left at `now`.
     pub(super) fn drop_expired_copies(&mut self, now: Time, report: &mut Report<'_>) {
         let dropped = self
             .messages
@@ -310,9 +285,6 @@ impl Schedule {
         }
     }
 
-    /// Removes the waiting copy of request `id` of this node `me`, if one waits, and
-    /// records it: as expired if its request reached its deadline, else as ended
-    /// (S5).
     pub(super) fn remove_copy(
         &mut self,
         me: NodeId,
@@ -342,7 +314,6 @@ impl Schedule {
         });
     }
 
-    /// S6 and S8.
     pub(super) fn queue_publish(
         &mut self,
         publish: Publish,
@@ -398,8 +369,6 @@ impl Schedule {
         }
     }
 
-    /// The next frame of the link at `now` (S1), or `None` if nothing waits that can
-    /// still be sent.
     pub(super) fn take(
         &mut self,
         now: Time,

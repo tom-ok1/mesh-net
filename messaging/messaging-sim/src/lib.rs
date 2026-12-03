@@ -1,57 +1,3 @@
-//! Deterministic simulator that runs the protocol state machines over a modelled network.
-//!
-//! Every run is a pure function of its seed and the calls made on [`Sim`]: link
-//! latencies and node keys come from a seeded generator, events are ordered by
-//! (time, insertion order), and links deliver in FIFO order like the reliable links.
-//!
-//! ```
-//! use messaging_proto::Config;
-//! use messaging_sim::{Event, Sim};
-//! use messaging_wire::Topic;
-//!
-//! let mut sim = Sim::new(7, 3, Config::default())?;
-//! sim.connect(0, 1);
-//! sim.connect(1, 2);
-//! sim.run_for(10_000)?;
-//! sim.check_converged()?;
-//! sim.notify(0, 2, None, b"hi")?;
-//! sim.run_for(1_000)?;
-//! let (_, last) = sim.events(2).last().unwrap();
-//! assert_eq!(last, &Event::Notification { claimed: sim.id(0).unwrap(), channel: None, payload: b"hi".to_vec() });
-//!
-//! let topic = Topic::new(b"four".to_vec())?;
-//! assert_eq!(sim.publish(1, topic.clone(), b"nobody")?, None);
-//! sim.subscribe(0, "f**".parse()?)?;
-//! sim.run_for(2_000)?;
-//! let seq = sim.publish(1, topic.clone(), b"to 0")?.unwrap();
-//! sim.run_for(1_000)?;
-//! assert_eq!(sim.published(0), &[(sim.id(1).unwrap(), topic, b"to 0".to_vec())]);
-//! assert!(sim.published(2).is_empty());
-//! assert_eq!(sim.transmissions_of(1, seq), &[(1, 0)]);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! With discovery, nodes attach interfaces to media and link to whom they hear:
-//!
-//! ```
-//! use messaging_proto::{Config, DiscoveryConfig};
-//! use messaging_sim::{MediumKind, Sim};
-//!
-//! let mut sim = Sim::with_discovery(1, 3, Config::default(), DiscoveryConfig::default())?;
-//! let air = sim.add_medium(MediumKind::Radio);
-//! for i in 0..3 {
-//!     sim.attach(i, air);
-//! }
-//! sim.set_in_range(air, 0, 1, true);
-//! sim.set_in_range(air, 1, 2, true);
-//! sim.run_for(10_000)?;
-//! sim.check_links_maximal()?;
-//! sim.check_converged()?;
-//! assert_eq!(sim.linked_peers(1).len(), 2);
-//! assert!(sim.linked_peers(0).contains(&1) && !sim.linked_peers(0).contains(&2));
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 mod rng;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -81,18 +27,10 @@ const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
 const ISSUER_SEED: [u8; 32] = [0xee; 32];
 const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
-/// A check on the simulated mesh failed. The message says which and why.
-///
-/// ```
-/// use messaging_sim::Violation;
-///
-/// assert_eq!(Violation::new("two links between 0 and 1").to_string(), "two links between 0 and 1");
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation(String);
 
 impl Violation {
-    /// A failed check of a simulation built on this one, saying which and why.
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
@@ -107,12 +45,9 @@ impl fmt::Display for Violation {
 
 impl std::error::Error for Violation {}
 
-/// How a medium decides which attached nodes hear each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediumKind {
-    /// Every attached node hears every other attached node, like an L2 switch.
     Switched,
-    /// Only pairs set in range with [`Sim::set_in_range`] hear each other, both ways.
     Radio,
 }
 
@@ -182,43 +117,28 @@ enum Datagram {
     },
 }
 
-/// The kind of a Data frame, as [`Sim::set_data_fault`] shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataClass {
-    /// A notification.
     Notification,
-    /// A copy of a request.
     Request,
-    /// A response.
     Response,
 }
 
-/// A Data frame that reached its destination node and is about to be read by it,
-/// in the vocabulary of model, as [`Sim::set_data_fault`] shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DataArrival {
-    /// The index of the destination node.
     pub to: usize,
-    /// The sender the frame names.
     pub claimed: NodeId,
-    /// What kind of message it is.
     pub class: DataClass,
-    /// The channel it names, if any.
     pub channel: Option<ChannelId>,
 }
 
-/// What [`Sim::set_data_fault`]'s hook does with a [`DataArrival`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFault {
-    /// The node reads it now.
     Deliver,
-    /// The node never reads it.
     Drop,
-    /// The node reads it now and again this many milliseconds later.
     Duplicate(u64),
-    /// The node reads it this many milliseconds later instead of now.
     Delay(u64),
 }
 
@@ -240,35 +160,19 @@ struct InFlight {
     publish: bool,
 }
 
-/// An event a node handed its owner, returned once by [`Sim::next_delivery`].
-///
-/// ```
-/// use messaging_sim::{Arrival, Event};
-/// use messaging_wire::NodeId;
-///
-/// let claimed = NodeId::from_raw(1);
-/// let event = Event::Notification { claimed, channel: None, payload: b"hi".to_vec() };
-/// let arrival = Arrival::new(1, event);
-/// assert_eq!(arrival.payload(), Some(&b"hi"[..]));
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Arrival {
-    /// The index of the node that handed it over.
     pub node: usize,
-    /// What the node handed over.
     pub event: Event,
 }
 
 impl Arrival {
-    /// The `event` node `node` handed over.
     #[must_use]
     pub fn new(node: usize, event: Event) -> Self {
         Self { node, event }
     }
 
-    /// The application bytes of a notification or a publish; `None` for any other
-    /// event.
     #[must_use]
     pub fn payload(&self) -> Option<&[u8]> {
         match &self.event {
@@ -278,7 +182,6 @@ impl Arrival {
     }
 }
 
-/// A simulated mesh of [`Node`]s, addressed by index `0..n`.
 #[derive(Debug)]
 pub struct Sim {
     now: Time,
@@ -322,13 +225,6 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Creates `n` nodes with no links, members of one mesh. The numbers `1..=n` are
-    /// dealt to the nodes in an order drawn from the seed, so that the order of the
-    /// ids is not the order of the indices.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `config` is invalid.
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let mut rng = SplitMix64::new(seed);
         let seeds: Vec<[u8; 32]> = (0..n).map(|_| rng.seed32()).collect();
@@ -403,14 +299,6 @@ impl Sim {
         })
     }
 
-    /// Creates `n` nodes, members of one mesh,, each running [`Discovery`], attached to no
-    /// medium yet. Add media with [`Sim::add_medium`] and attach nodes with
-    /// [`Sim::attach`]; the links that exist are the ones discovery dials, plus any made
-    /// with [`Sim::connect`].
-    ///
-    /// # Errors
-    ///
-    /// Fails if `config` or `discovery` is invalid.
     pub fn with_discovery(
         seed: u64,
         n: usize,
@@ -426,12 +314,6 @@ impl Sim {
         Ok(sim)
     }
 
-    /// Creates `n` nodes, members of one mesh, running [`Discovery`], all attached to one
-    /// switched medium (medium 0), with no links.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `config` or `discovery` is invalid.
     pub fn on_segment(
         seed: u64,
         n: usize,
@@ -446,8 +328,6 @@ impl Sim {
         Ok(sim)
     }
 
-    /// Adds a medium no node is attached to and returns its index, which is also the
-    /// [`SegmentId`] every attached node sees it as.
     pub fn add_medium(&mut self, kind: MediumKind) -> usize {
         self.media.push(Medium {
             kind,
@@ -457,8 +337,6 @@ impl Sim {
         self.media.len().saturating_sub(1)
     }
 
-    /// Attaches an interface of `node` to `medium`. A running node's discovery sees the
-    /// segment come up with an address naming the node and medium.
     pub fn attach(&mut self, node: usize, medium: usize) {
         if node >= self.nodes.len() {
             return;
@@ -482,8 +360,6 @@ impl Sim {
         }
     }
 
-    /// Detaches `node`'s interface from `medium`: its discovery sees the segment go
-    /// down, and links on that medium stop carrying frames.
     pub fn detach(&mut self, node: usize, medium: usize) {
         let Some(m) = self.media.get_mut(medium) else {
             return;
@@ -502,7 +378,6 @@ impl Sim {
         }
     }
 
-    /// Whether `node` has an interface on `medium`.
     #[must_use]
     pub fn is_attached(&self, node: usize, medium: usize) -> bool {
         self.media
@@ -510,9 +385,6 @@ impl Sim {
             .is_some_and(|m| m.attached.contains(&node))
     }
 
-    /// Puts `a` and `b` in or out of range of each other on radio `medium`. Has no
-    /// effect on a switched medium. Links between them on it stop carrying frames when
-    /// out of range, so they end by the dead interval.
     pub fn set_in_range(&mut self, medium: usize, a: usize, b: usize, in_range: bool) {
         if a == b {
             return;
@@ -526,7 +398,6 @@ impl Sim {
         }
     }
 
-    /// Whether `a` and `b` are both attached to `medium` and hear each other on it.
     #[must_use]
     pub fn hears(&self, medium: usize, a: usize, b: usize) -> bool {
         a != b
@@ -537,38 +408,14 @@ impl Sim {
             })
     }
 
-    /// Blocks unicast between `a` and `b`: announcements still arrive, dials between
-    /// them fail and links between them carry nothing.
     pub fn block_unicast(&mut self, a: usize, b: usize) {
         self.blocked.insert(pair(a, b));
     }
 
-    /// Undoes [`Sim::block_unicast`].
     pub fn unblock_unicast(&mut self, a: usize, b: usize) {
         self.blocked.remove(&pair(a, b));
     }
 
-    /// Gives `link` a rate of `bytes_per_second` in each direction, or lifts it with
-    /// `None`. A link without a rate takes every frame a node has for it at once. A
-    /// link with one takes a frame only once it has sent the last, which takes the
-    /// frame's length at that rate, rounded up to whole milliseconds; meanwhile what
-    /// the node means to send waits in its schedule.
-    ///
-    /// ```
-    /// use std::num::NonZeroU64;
-    /// use messaging_sim::{Config, Event, Sim};
-    ///
-    /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// let link = sim.connect(0, 1);
-    /// sim.run_for(5_000)?;
-    /// sim.set_link_rate(link, NonZeroU64::new(1_000));
-    /// sim.notify(0, 1, None, &[0; 2_000])?;
-    /// sim.run_for(1_000)?;
-    /// assert!(!sim.events(1).iter().any(|(_, e)| matches!(e, Event::Notification { .. })));
-    /// sim.run_for(2_000)?;
-    /// assert!(sim.events(1).iter().any(|(_, e)| matches!(e, Event::Notification { .. })));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
         if let Some(rate) = bytes_per_second {
             self.rates.insert(link, rate);
@@ -583,8 +430,6 @@ impl Sim {
         }
     }
 
-    /// Makes every link between `a` and `b` that comes up from now on go down at both
-    /// ends `lifetime_ms` after it came up, or lifts that with `None`.
     pub fn set_link_lifetime(&mut self, a: usize, b: usize, lifetime_ms: Option<u64>) {
         match lifetime_ms {
             Some(ms) => self.lifetimes.insert(pair(a, b), ms),
@@ -592,7 +437,6 @@ impl Sim {
         };
     }
 
-    /// How many dials discovery made between `a` and `b` so far, in either direction.
     #[must_use]
     pub fn dial_attempts(&self, a: usize, b: usize) -> u64 {
         let one = self.dial_attempts.get(&(a, b)).copied().unwrap_or(0);
@@ -600,32 +444,26 @@ impl Sim {
         if a == b { one } else { one + other }
     }
 
-    /// How many links an end refused at its neighbour limit so far.
     #[must_use]
     pub fn refusals(&self) -> u64 {
         self.refusals
     }
 
-    /// How many LSAs node `i` originated and sent on some link so far, counting each
-    /// own seq once per run of the node.
     #[must_use]
     pub fn lsa_originations_of(&self, i: usize) -> u64 {
         self.lsa_originations.get(i).copied().unwrap_or(0)
     }
 
-    /// [`Sim::lsa_originations_of`] summed over every node.
     #[must_use]
     pub fn lsa_originations(&self) -> u64 {
         self.lsa_originations.iter().sum()
     }
 
-    /// Node `i`'s discovery state, for inspection.
     #[must_use]
     pub fn discovery(&self, i: usize) -> Option<&Discovery> {
         self.discoveries.get(i).and_then(Option::as_ref)
     }
 
-    /// The distinct nodes `i` has an up, carrying link to.
     #[must_use]
     pub fn linked_peers(&self, i: usize) -> BTreeSet<usize> {
         self.links
@@ -635,14 +473,11 @@ impl Sim {
             .collect()
     }
 
-    /// Whether node `i` is running.
     #[must_use]
     pub fn is_running(&self, i: usize) -> bool {
         self.alive.get(i).copied().unwrap_or(false)
     }
 
-    /// Stops node `i` as if its process died: every link to it goes down and it sends
-    /// and receives nothing until [`Sim::revive`]. Its interfaces stay attached.
     pub fn crash(&mut self, i: usize) {
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = false;
@@ -664,24 +499,10 @@ impl Sim {
         self.refresh_timer(i);
     }
 
-    /// Starts a crashed node again with fresh protocol and discovery state and the
-    /// same key, on the media it is attached to. Its announcement sequence starts from
-    /// the current time, as a real process starts it from the wall clock.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after creation.
     pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
         self.revive_with_clock(i, wall_clock_ms(self.now))
     }
 
-    /// Like [`Sim::revive`], but the new process starts with `run` instead of one
-    /// drawn from the seed: the same run as before models a restart that drew it
-    /// again.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after creation.
     pub fn revive_with_run(
         &mut self,
         i: usize,
@@ -690,13 +511,6 @@ impl Sim {
         self.revive_as(i, wall_clock_ms(self.now), run)
     }
 
-    /// Like [`Sim::revive`], but the restarted process reads `started_ms` from its wall
-    /// clock: a value below the previous run's models a clock that went backwards or a
-    /// restored VM.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after creation.
     pub fn revive_with_clock(
         &mut self,
         i: usize,
@@ -726,16 +540,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Checks the neighbour rule over running nodes: no node links to
-    /// more than `max_neighbors` distinct peers beyond its static ones, no pair has two
-    /// links, every dialed link joins a pair that hears each other on its medium with
-    /// unicast open, and no two nodes that hear each other on some medium with unicast
-    /// open, no link lifetime set, and both below the limit are left unlinked.
-    /// Without discovery only the duplicate check applies.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] naming the first offending node or pair.
     pub fn check_links_maximal(&self) -> Result<(), Violation> {
         let n = self.nodes.len();
         let mut pairs = BTreeSet::new();
@@ -804,60 +608,46 @@ impl Sim {
         Ok(())
     }
 
-    /// The current simulated time.
     #[must_use]
     pub fn now(&self) -> Time {
         self.now
     }
 
-    /// The number of nodes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// Whether the mesh has no nodes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
-    /// The identity of node `i`.
     #[must_use]
     pub fn id(&self, i: usize) -> Option<NodeId> {
         self.ids.get(i).copied()
     }
 
-    /// Node `i`'s protocol state, for inspection.
     #[must_use]
     pub fn node(&self, i: usize) -> Option<&Node> {
         self.nodes.get(i)
     }
 
-    /// Every event node `i` handed over so far, with the instant it did, across its
-    /// restarts.
     #[must_use]
     pub fn events(&self, i: usize) -> &[(Time, Event)] {
         self.events.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Payloads published by other nodes and delivered to node `i` so far, with their
-    /// verified origin and topic.
     #[must_use]
     pub fn published(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
         self.published.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// How many Publish frames have been put on links so far, by publishers and
-    /// relays. Counted apart from the storm budget of [`Sim::run_for`].
     #[must_use]
     pub fn publish_transmissions(&self) -> u64 {
         self.publish_transmissions
     }
 
-    /// Every transmission of the publish node `origin` made with `seq`, as
-    /// `(sender, receiver)` in the order they were put on a link. A frame put on a
-    /// link that carries nothing is not counted.
     #[must_use]
     pub fn transmissions_of(&self, origin: usize, seq: u64) -> &[(usize, usize)] {
         self.id(origin)
@@ -865,8 +655,6 @@ impl Sim {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The links of the delivery tree of a publish from `origin` on `topic`, as node
-    /// `at` computes it from its LSDB, as `(parent, child)` by child.
     #[must_use]
     pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
         let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
@@ -878,8 +666,6 @@ impl Sim {
             .collect()
     }
 
-    /// Links that are up and carry frames (not silenced, unicast open, and on a medium
-    /// where their pair hears each other), as `(link, a, b)`.
     #[must_use]
     pub fn up_links(&self) -> Vec<(LinkId, usize, usize)> {
         self.links
@@ -889,15 +675,11 @@ impl Sim {
             .collect()
     }
 
-    /// How many links have been created so far, including ones since closed. A dial
-    /// refused by either end creates none.
     #[must_use]
     pub fn links_created(&self) -> u64 {
         self.next_link
     }
 
-    /// Connects nodes `a` and `b` with a new static link of seeded latency (1..=10 ms),
-    /// on no medium. With discovery it is reported as [`LinkKind::Static`].
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
         self.new_link(a, b, None, None)
     }
@@ -932,7 +714,6 @@ impl Sim {
         id
     }
 
-    /// Takes a link down at both ends and drops frames in flight on it.
     pub fn disconnect(&mut self, link: LinkId) {
         let Some(l) = self.links.get_mut(&link) else {
             return;
@@ -958,16 +739,12 @@ impl Sim {
         }
     }
 
-    /// Silently drops every frame on `link` from now on, without telling either end:
-    /// the nodes must notice through missing Hellos. Frames already in flight still arrive.
     pub fn silence(&mut self, link: LinkId) {
         if let Some(l) = self.links.get_mut(&link) {
             l.silent = true;
         }
     }
 
-    /// Undoes [`Sim::silence`]. A static link a node closed while it was silent is
-    /// re-dialed.
     pub fn unsilence(&mut self, link: LinkId) {
         let redial = self.links.get_mut(&link).is_some_and(|l| {
             l.silent = false;
@@ -978,7 +755,6 @@ impl Sim {
         }
     }
 
-    /// The private key of node `i`, for crafting frames a member could send.
     #[must_use]
     pub fn node_key(&self, i: usize) -> Option<NodeKey> {
         self.seeds
@@ -986,13 +762,11 @@ impl Sim {
             .and_then(|s| NodeKey::new(*s, &self.trusted).ok())
     }
 
-    /// The members of the simulated mesh, as every node holds them.
     #[must_use]
     pub fn membership(&self) -> &Membership {
         &self.trusted
     }
 
-    /// Hands `bytes` to node `to` as if it arrived on `link` now.
     pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
         let now = self.now;
         if let Some(node) = self.nodes.get_mut(to) {
@@ -1001,12 +775,6 @@ impl Sim {
         self.drain(to);
     }
 
-    /// Runs in 1 ms steps until no LSA frame is in flight, so that a following
-    /// [`Sim::check_converged`] does not observe a refresh half-way through flooding.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] if LSAs are still in flight after `max_ms`.
     pub fn run_until_lsa_quiet(&mut self, max_ms: u64) -> Result<(), Violation> {
         for _ in 0..=max_ms {
             let lsa_in_flight = self
@@ -1024,8 +792,6 @@ impl Sim {
         )))
     }
 
-    /// Brings a previously disconnected static link back up. Links discovery dialed
-    /// are never brought back this way; discovery dials anew.
     pub fn reconnect(&mut self, link: LinkId) {
         if self
             .links
@@ -1036,22 +802,10 @@ impl Sim {
         }
     }
 
-    /// Replaces node `i` with a fresh instance holding the same key, as after a crash.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after `new`.
     pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
         self.restart_with_clock(i, wall_clock_ms(self.now))
     }
 
-    /// Like [`Sim::restart`], but the new process starts with `run` instead of one
-    /// drawn from the seed: the same run as before models a restart that drew it
-    /// again.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after `new`.
     pub fn restart_with_run(
         &mut self,
         i: usize,
@@ -1060,23 +814,6 @@ impl Sim {
         self.restart_as(i, wall_clock_ms(self.now), run)
     }
 
-    /// The run node `i` started with last: drawn from the seed at
-    /// [`Sim::new`] and at every restart and revive, unless chosen with
-    /// [`Sim::restart_with_run`] or [`Sim::revive_with_run`].
-    ///
-    /// ```
-    /// use messaging_proto::Config;
-    /// use messaging_sim::Sim;
-    ///
-    /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// let first = sim.run(0).unwrap();
-    /// sim.restart(0)?;
-    /// assert_ne!(sim.run(0), Some(first));
-    /// sim.restart_with_run(0, first)?;
-    /// assert_eq!(sim.run(0), Some(first));
-    /// assert_eq!(Sim::new(7, 2, Config::default())?.run(0), Some(first));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
     pub fn run(&self, i: usize) -> Option<Run> {
         self.runs.get(i).copied()
@@ -1116,13 +853,6 @@ impl Sim {
         Ok(true)
     }
 
-    /// Like [`Sim::restart`], but the new process reads `started_ms` from its wall
-    /// clock: a value below the previous run's models a clock set back, whose
-    /// publishes receivers ignore until they forget the old ones.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid, which cannot happen after `new`.
     pub fn restart_with_clock(
         &mut self,
         i: usize,
@@ -1160,36 +890,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Asks node `from` to send `payload` to node `to` as a request, on `channel` if
-    /// one is named, that ends at the latest `deadline_ms` from now.
-    /// How it ends is in [`Sim::events`] of node `from`.
-    ///
-    /// # Errors
-    ///
-    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
-    /// payload.
-    ///
-    /// ```
-    /// use messaging_sim::{Config, Event, Sim};
-    ///
-    /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// sim.connect(0, 1);
-    /// sim.run_for(5_000)?;
-    /// let request = sim.request(0, 1, None, b"ping", 10_000)?;
-    /// sim.run_for(100)?;
-    /// let token = sim.events(1).iter().find_map(|(_, e)| match e {
-    ///     Event::Request { token, .. } => Some(*token),
-    ///     _ => None,
-    /// }).unwrap();
-    /// sim.respond(1, token, b"pong")?;
-    /// sim.run_for(100)?;
-    /// assert!(sim.events(0).iter().any(|(_, e)| *e == Event::Answered {
-    ///     request,
-    ///     payload: Some(b"pong".to_vec()),
-    /// }));
-    /// assert_eq!(sim.pending_requests(0), 0);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn request(
         &mut self,
         from: usize,
@@ -1208,22 +908,12 @@ impl Sim {
         Ok(id)
     }
 
-    /// Node `i` gives up its request `request`: it ends with no event, and its
-    /// copies that still wait for a link are not sent (Giving up a
-    /// request). A request that has ended, or a bad index, is left alone.
     pub fn abandon(&mut self, i: usize, request: RequestId) {
         if let Some(node) = self.nodes.get_mut(i) {
             node.abandon(request);
         }
     }
 
-    /// Asks node `from` to send `payload` to node `to` as a notification, on
-    /// `channel` if one is named.
-    ///
-    /// # Errors
-    ///
-    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
-    /// payload.
     pub fn notify(
         &mut self,
         from: usize,
@@ -1238,12 +928,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Node `at` answers the copy of a request that `token` names with `payload`.
-    ///
-    /// # Errors
-    ///
-    /// The node's [`MessageError`], or a [`Violation`] for a bad index or oversized
-    /// payload.
     pub fn respond(
         &mut self,
         at: usize,
@@ -1256,11 +940,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Node `i` opens `channel` toward node `peer`.
-    ///
-    /// # Errors
-    ///
-    /// The node's [`MessageError`], or a [`Violation`] for a bad index.
     pub fn open_channel(
         &mut self,
         i: usize,
@@ -1272,51 +951,22 @@ impl Sim {
         Ok(())
     }
 
-    /// Node `i` closes `channel` toward node `peer`.
     pub fn close_channel(&mut self, i: usize, peer: usize, channel: &ChannelId) {
         if let (Some(peer), Some(node)) = (self.id(peer), self.nodes.get_mut(i)) {
             node.close_channel(peer, channel);
         }
     }
 
-    /// What node `i` dropped, timed out or sent again since it last started.
     #[must_use]
     pub fn counters(&self, i: usize) -> Counters {
         self.nodes.get(i).map(Node::counters).unwrap_or_default()
     }
 
-    /// Every [`Diagnostic`] node `i` emitted, with the simulated time, restarts
-    /// included, in order: which message each count was for, and why.
-    ///
-    /// ```
-    /// use messaging_sim::{Config, Diagnostic, Sim};
-    ///
-    /// let mut sim = Sim::new(7, 3, Config::default())?;
-    /// sim.connect(0, 1);
-    /// sim.connect(1, 2);
-    /// sim.run_for(5_000)?;
-    /// sim.request(0, 2, None, b"ping", 10_000)?;
-    /// sim.run_for(100)?;
-    /// let relayed = sim.diagnostics(1).iter().filter(|(_, d)| matches!(d, Diagnostic::Relayed { .. }));
-    /// assert_eq!(relayed.count(), 1);
-    /// assert_eq!(sim.counters(1).frames_unroutable, 0);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
     pub fn diagnostics(&self, i: usize) -> &[(Time, Diagnostic)] {
         self.diagnostics.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Checks that every node's diagnostics since it last started are as many of each
-    /// kind as the counter of that kind. [`Diagnostic::Relayed`] has no
-    /// counter. [`Sim::run_for`] and [`Sim::next_delivery`] end with this check
-    /// whenever they advance, and a restart or revive makes it on the node before it
-    /// starts again.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] naming the first node whose counters and diagnostics
-    /// differ.
     pub fn check_diagnostics(&self) -> Result<(), Violation> {
         (0..self.nodes.len()).try_for_each(|i| self.check_tally(i))
     }
@@ -1341,42 +991,15 @@ impl Sim {
         }
     }
 
-    /// How many requests of node `i` have not ended.
     #[must_use]
     pub fn pending_requests(&self, i: usize) -> usize {
         self.nodes.get(i).map_or(0, Node::pending_requests)
     }
 
-    /// Puts `hook` on every Data frame that reaches its destination node, before the
-    /// node reads it: it decides whether the node reads it now, never, now and again
-    /// later, or only later. A frame read later is read by the same
-    /// node, on the link it came on if that is still up and else on another of its
-    /// links; a node with no link up, or not running, then never reads it. Frames
-    /// passing through relays, and frames read later, are not shown to the hook.
-    ///
-    /// ```
-    /// use messaging_sim::{Config, DataClass, DataFault, Event, Sim};
-    ///
-    /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// sim.connect(0, 1);
-    /// sim.run_for(5_000)?;
-    /// sim.set_data_fault(|arrival| match arrival.class {
-    ///     DataClass::Notification => DataFault::Duplicate(50),
-    ///     _ => DataFault::Deliver,
-    /// });
-    /// sim.notify(0, 1, None, b"twice")?;
-    /// sim.run_for(100)?;
-    /// let twice = sim.events(1).iter().filter(|(_, e)| matches!(e, Event::Notification { .. }));
-    /// assert_eq!(twice.count(), 2);
-    /// sim.clear_data_fault();
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn set_data_fault(&mut self, hook: impl FnMut(&DataArrival) -> DataFault + 'static) {
         self.data_fault = Some(DataFaultHook(Box::new(hook)));
     }
 
-    /// Removes the hook of [`Sim::set_data_fault`]. Frames it held back are still
-    /// read when their time comes.
     pub fn clear_data_fault(&mut self) {
         self.data_fault = None;
     }
@@ -1391,13 +1014,6 @@ impl Sim {
             .ok_or_else(|| Violation(format!("no node {i}")))
     }
 
-    /// Asks node `from` to publish `payload` on `topic` to the nodes that subscribe
-    /// to it. Returns the seq the publish took, or `None` if node `from` knows no
-    /// subscriber and sent nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] for a bad index or oversized payload.
     pub fn publish(
         &mut self,
         from: usize,
@@ -1415,11 +1031,6 @@ impl Sim {
         Ok(seq)
     }
 
-    /// Node `i` subscribes to `pattern`; its LSA carries it after the hold-down.
-    ///
-    /// # Errors
-    ///
-    /// The node's [`TooManySubscriptions`], or a [`Violation`] for a bad index.
     pub fn subscribe(
         &mut self,
         i: usize,
@@ -1435,7 +1046,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Node `i` stops holding `pattern`.
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
         if let Some(node) = self.nodes.get_mut(i) {
@@ -1444,13 +1054,6 @@ impl Sim {
         self.drain(i);
     }
 
-    /// Advances simulated time by `ms`, processing every frame arrival and timer on the way.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] if the nodes keep generating work without time advancing.
-    /// Publish frame arrivals do not count towards that budget; instead, more publish
-    /// transmissions than two per link ever created per publish is a storm.
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         let target = self.now.plus_millis(ms);
         self.advance(target, ms, false)?;
@@ -1458,45 +1061,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Returns the next event a node handed over that this has not returned yet,
-    /// each exactly once and in the order the nodes handed them over, whatever
-    /// caused them. One already handed over is returned at once, without advancing:
-    /// one caused by a direct call such as [`Sim::disconnect`], [`Sim::restart`] or
-    /// [`Sim::notify`] happened at [`Sim::now`], one handed over during
-    /// [`Sim::run_for`] earlier ([`Sim::events`] has its instant). Otherwise this
-    /// advances simulated time to the next event any node hands over and returns it,
-    /// or to `until` if none comes first, processing every frame arrival and timer on
-    /// the way; [`Sim::now`] is then the instant of the event. A driver that runs one
-    /// state machine per node above the messaging layer calls this with its earliest
-    /// timer as `until`, so each event reaches it at the instant it happens.
-    ///
-    /// # Errors
-    ///
-    /// As [`Sim::run_for`].
-    ///
-    /// ```
-    /// use messaging_sim::{Config, Event, Sim};
-    ///
-    /// let mut sim = Sim::new(7, 2, Config::default())?;
-    /// let link = sim.connect(0, 1);
-    /// sim.run_for(5_000)?;
-    /// while sim.next_delivery(sim.now())?.is_some() {}
-    /// sim.notify(0, 1, None, b"hi")?;
-    /// let until = sim.now().plus_millis(1_000);
-    /// let arrival = sim.next_delivery(until)?.unwrap();
-    /// let claimed = sim.id(0).unwrap();
-    /// assert_eq!(arrival.event, Event::Notification { claimed, channel: None, payload: b"hi".to_vec() });
-    /// assert_eq!((arrival.node, arrival.payload()), (1, Some(&b"hi"[..])));
-    /// assert!(sim.now() < until);
-    /// assert_eq!(sim.next_delivery(until)?, None);
-    /// assert_eq!(sim.now(), until);
-    ///
-    /// sim.disconnect(link);
-    /// let arrival = sim.next_delivery(until.plus_millis(1_000))?.unwrap();
-    /// assert_eq!(arrival.event, Event::Unreachable(sim.id(1).unwrap()));
-    /// assert_eq!(sim.now(), until);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn next_delivery(&mut self, until: Time) -> Result<Option<Arrival>, Violation> {
         if let Some(arrival) = self.arrivals.pop_front() {
             return Ok(Some(arrival));
@@ -1585,12 +1149,6 @@ impl Sim {
         self.check_diagnostics()
     }
 
-    /// Checks that within every connected component all nodes hold the same LSDB
-    /// (origin and seq) and that it describes exactly that component's members.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] naming the first node that disagrees.
     pub fn check_converged(&self) -> Result<(), Violation> {
         for component in self.components() {
             let expected: BTreeSet<NodeId> = component.iter().filter_map(|i| self.id(*i)).collect();
@@ -1625,12 +1183,6 @@ impl Sim {
         Ok(())
     }
 
-    /// Checks that every node routes to every other node of its component along a
-    /// shortest path, and has no route to nodes outside it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`Violation`] describing the first loop, black hole or detour found.
     pub fn check_routes(&self) -> Result<(), Violation> {
         let n = self.nodes.len();
         for src in (0..n).filter(|i| self.is_running(*i)) {
@@ -1681,8 +1233,6 @@ impl Sim {
         Ok(())
     }
 
-    /// The sets of running nodes joined by carrying links, each sorted, in order of
-    /// their lowest member.
     #[must_use]
     pub fn components(&self) -> Vec<BTreeSet<usize>> {
         let mut seen = BTreeSet::new();
@@ -1816,8 +1366,6 @@ impl Sim {
         self.next_event += 1;
     }
 
-    /// The link a held Data frame for `to` is read on: the one it came on if it is
-    /// still up at `to`, else the lowest link up at `to`.
     fn link_at(&self, to: usize, came_on: LinkId) -> Option<LinkId> {
         let up_at = |l: &SimLink| l.up && l.other(to).is_some();
         if self.links.get(&came_on).is_some_and(up_at) {
@@ -1892,8 +1440,6 @@ impl Sim {
         self.arrivals.push_back(Arrival { node, event });
     }
 
-    /// Lets node `i` hand `link` the frames it has for it: every one at once, or,
-    /// on a link with a rate, the next one when the last has been sent.
     fn feed(&mut self, i: usize, link: LinkId) {
         let now = self.now;
         loop {
@@ -2150,8 +1696,6 @@ impl Sim {
         self.timers.insert((next, i));
     }
 
-    /// Puts `bytes` on `link` from node `from`, to arrive after `sending_ms` and the
-    /// latency of the link. `publish` names the publish it carries, if any.
     fn enqueue(
         &mut self,
         from: usize,
@@ -2212,9 +1756,6 @@ impl Sim {
     }
 }
 
-/// The wall clock a node started at `now` would read: simulated milliseconds plus one,
-/// so it is never zero and grows across restarts, as the real clock does.
-/// The numbers `1..=n` in an order drawn from `seed`: node `i` is the `i`-th.
 fn numbers(seed: u64, n: usize) -> Result<Vec<NodeId>, Box<dyn std::error::Error>> {
     let mut ids = (1..=n)
         .map(|i| u16::try_from(i).map(NodeId::from_raw))
@@ -2235,8 +1776,6 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
-/// Grows the counter of `tally` that `diagnostic` names,
-/// written apart from the node's own count so that the two can disagree.
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
     match diagnostic {
         Diagnostic::Malformed { .. } => tally.frames_malformed += 1,

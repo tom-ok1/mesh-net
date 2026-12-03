@@ -1,25 +1,9 @@
-//! The digest of a cell's link-layer record ([`super::link_layer`]), which the CI
-//! job prints when a share fails: the changes of a neighbour to a
-//! state in which it does not answer, or not yet (DELAY, PROBE, INCOMPLETE,
-//! FAILED), on the cell's clock; the states the monitor reported on each
-//! interface; each qdisc's largest backlog and its drops; and the counters that
-//! are not zero at the end. When there are more changes than [`CHANGES`], those to
-//! INCOMPLETE or FAILED are listed first and the others fill what is left, in the
-//! order of time.
-//!
-//! It reads leniently: a line it does not know is skipped and a number it cannot
-//! read is left out, so a change in what `ip`, `tc` or `nstat` print shortens the
-//! digest and never fails it.
-
 use std::collections::BTreeMap;
 
 use super::link_layer::{NSTAT_AT_END, NTABLE_AT_END, NTABLE_AT_START};
 
-/// At most this many changes of a neighbour are listed; the others are counted.
 pub(crate) const CHANGES: usize = 40;
 
-/// The states of a neighbour as `ip` names them, in the order the digest counts
-/// them.
 const STATES: [&str; 9] = [
     "REACHABLE",
     "STALE",
@@ -32,13 +16,10 @@ const STATES: [&str; 9] = [
     "NONE",
 ];
 
-/// The states of a neighbour that does not answer, or not yet.
 const UNANSWERED: [&str; 4] = ["DELAY", "PROBE", "INCOMPLETE", "FAILED"];
 
-/// The states of a neighbour that did not answer at all.
 const UNRESOLVED: [&str; 2] = ["INCOMPLETE", "FAILED"];
 
-/// The statistics of a neighbour table that `ip -s ntable show` prints.
 const NTABLE_STATS: [&str; 12] = [
     "allocs",
     "destroys",
@@ -54,7 +35,6 @@ const NTABLE_STATS: [&str; 12] = [
     "table_fulls",
 ];
 
-/// What the files of one node hold.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NodeRecord<'a> {
     pub(crate) neighbours: &'a str,
@@ -62,17 +42,12 @@ pub(crate) struct NodeRecord<'a> {
     pub(crate) counters: &'a str,
 }
 
-/// A wall time as `ip -ts` and the record's `date` write it.
 #[derive(Debug, Clone, Copy)]
 struct Stamp<'a> {
-    /// Microseconds since the start of 1970, in the local time.
     micros: i64,
-    /// As written, without the brackets.
     text: &'a str,
 }
 
-/// The days from 1970-01-01 to the date `year-month-day` of the proleptic
-/// Gregorian calendar.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -82,15 +57,12 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// Three numbers separated by `separator`, and nothing else.
 fn three(text: &str, separator: char) -> Option<[i64; 3]> {
     let mut parts = text.split(separator).map(|part| part.parse::<i64>().ok());
     let numbers = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(numbers)
 }
 
-/// The wall time `[YYYY-MM-DDTHH:MM:SS.fraction]` at the start of `line`, and the
-/// rest of the line. The fraction may have any number of digits, or none.
 fn stamp(line: &str) -> Option<(Stamp<'_>, &str)> {
     let (text, rest) = line.strip_prefix('[')?.split_once(']')?;
     let (date, time) = text.split_once('T')?;
@@ -117,7 +89,6 @@ fn stamp(line: &str) -> Option<(Stamp<'_>, &str)> {
     Some((Stamp { micros, text }, rest.trim_start()))
 }
 
-/// The cell's clock against the wall: a time of the cell and the wall time at it.
 #[derive(Debug, Clone, Copy)]
 struct Clock<'a> {
     cell: i64,
@@ -125,7 +96,6 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    /// The first line `[<wall time>] cell <ms> ms` of the clock file.
     fn of(text: &str) -> Option<Clock<'_>> {
         text.lines().find_map(|line| {
             let (at, rest) = stamp(line)?;
@@ -138,8 +108,6 @@ impl Clock<'_> {
         })
     }
 
-    /// The time of the cell at `wall`, in milliseconds; negative before its clock
-    /// started.
     fn cell_at(&self, wall: Stamp<'_>) -> Option<i64> {
         wall.micros
             .checked_sub(self.at.micros)?
@@ -148,20 +116,17 @@ impl Clock<'_> {
     }
 }
 
-/// `wall` on the cell's clock when there is one, else as written.
 fn when(clock: Option<&Clock<'_>>, wall: Stamp<'_>) -> String {
     clock
         .and_then(|clock| clock.cell_at(wall))
         .map_or_else(|| format!("[{}]", wall.text), |ms| format!("{ms:>8} ms"))
 }
 
-/// The word after the first `key` among `words`.
 fn after<'a>(words: &[&'a str], key: &str) -> Option<&'a str> {
     let at = words.iter().position(|word| *word == key)?;
     words.get(at + 1).copied()
 }
 
-/// One change of a neighbour, as the monitor reported it.
 #[derive(Debug, Clone, Copy)]
 struct Change<'a> {
     at: Stamp<'a>,
@@ -169,9 +134,6 @@ struct Change<'a> {
     line: &'a str,
 }
 
-/// The changes of the neighbour tables to a state of [`UNANSWERED`], in the order
-/// of time, and how many times the monitor reported each state of [`STATES`], by
-/// node and interface. Deletions and misses are not changes of state.
 type Neighbours<'a> = (Vec<Change<'a>>, BTreeMap<(usize, &'a str), [u32; 9]>);
 
 fn neighbours<'a>(nodes: &[NodeRecord<'a>]) -> Neighbours<'a> {
@@ -205,8 +167,6 @@ fn neighbours<'a>(nodes: &[NodeRecord<'a>]) -> Neighbours<'a> {
     (changes, states)
 }
 
-/// The changes listed: all when they are no more than [`CHANGES`], else those to a
-/// state of [`UNRESOLVED`] first and then the others, in the order of time.
 fn listed<'a>(changes: &[Change<'a>]) -> Vec<Change<'a>> {
     let unresolved = |change: &Change<'_>| {
         change
@@ -232,7 +192,6 @@ fn listed<'a>(changes: &[Change<'a>]) -> Vec<Change<'a>> {
     listed
 }
 
-/// What the samples of one qdisc show.
 #[derive(Debug, Default)]
 struct Queue<'a> {
     kind: &'a str,
@@ -240,11 +199,8 @@ struct Queue<'a> {
     samples: u64,
     most_packets: Option<(u64, Option<Stamp<'a>>)>,
     most_bytes: Option<(u64, Option<Stamp<'a>>)>,
-    /// Every drop over the samples, counted again from 0 when the counter starts
-    /// again, as it does when the qdisc is made anew.
     dropped: u64,
     last_dropped: Option<u64>,
-    /// The first sample that counted more drops than the one before it.
     first_drop: Option<Stamp<'a>>,
 }
 
@@ -313,7 +269,6 @@ impl<'a> Queue<'a> {
     }
 }
 
-/// A size as `tc` prints it: `1500b`, `12Kb`, `1Mb`.
 fn size(token: &str) -> Option<u64> {
     let token = token.strip_suffix(['b', 'B']).unwrap_or(token);
     let (number, scale) = [
@@ -328,7 +283,6 @@ fn size(token: &str) -> Option<u64> {
     number.parse::<u64>().ok()?.checked_mul(scale)
 }
 
-/// A rate as `tc` prints it, in bits a second: `9600bit`, `64Kbit`, `1Mbit`.
 fn bits_per_second(token: &str) -> Option<u64> {
     let token = token.strip_suffix("bit")?;
     let (token, kilo) = token
@@ -344,13 +298,10 @@ fn bits_per_second(token: &str) -> Option<u64> {
         .checked_mul(kilo.checked_pow(power)?)
 }
 
-/// How long `bytes` take to leave at `rate` bits a second, in milliseconds.
 fn drain_ms(bytes: u64, rate: u64) -> Option<u64> {
     bytes.checked_mul(8_000)?.checked_div(rate)
 }
 
-/// What the samples of `text`, the qdisc file of a node, show of each qdisc, by
-/// interface. A sample is a line that is a wall time alone, then the qdiscs.
 fn queues(text: &str) -> BTreeMap<&str, Queue<'_>> {
     let mut queues: BTreeMap<&str, Queue<'_>> = BTreeMap::new();
     let mut at = None;
@@ -396,8 +347,6 @@ fn queues(text: &str) -> BTreeMap<&str, Queue<'_>> {
     queues
 }
 
-/// The lines under `heading` in `text`, up to the next heading, without the line
-/// of the command; `None` when there is no such heading.
 fn under<'a>(text: &'a str, heading: &str) -> Option<Vec<&'a str>> {
     let mut lines = text.lines().skip_while(|line| *line != heading);
     lines.next()?;
@@ -409,8 +358,6 @@ fn under<'a>(text: &'a str, heading: &str) -> Option<Vec<&'a str>> {
     )
 }
 
-/// The counters of `nstat` that are not zero, but those of each ICMP type by its
-/// number, which repeat the named ones.
 fn not_zero(nstat: &[&str]) -> Vec<String> {
     nstat
         .iter()
@@ -424,8 +371,6 @@ fn not_zero(nstat: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The statistics of the IPv6 neighbour table in the output of `ip -s ntable show`:
-/// those under a heading of the family `inet6`, or of no heading.
 fn ntable_stats(lines: &[&str]) -> BTreeMap<&'static str, u64> {
     let mut stats = BTreeMap::new();
     let mut inet6 = true;
@@ -451,9 +396,6 @@ fn ntable_stats(lines: &[&str]) -> BTreeMap<&'static str, u64> {
     stats
 }
 
-/// What the statistics of the neighbour table changed by over the cell, from the
-/// first node whose file has them at the end. The table's statistics count every
-/// namespace of the host.
 fn ntable_change(nodes: &[NodeRecord<'_>]) -> Option<String> {
     let (start, end) = nodes.iter().find_map(|record| {
         let end = ntable_stats(&under(record.counters, NTABLE_AT_END)?);
@@ -483,8 +425,6 @@ fn ntable_change(nodes: &[NodeRecord<'_>]) -> Option<String> {
     ))
 }
 
-/// The digest of the record of the cell `stem`: `clock` is its clock file, `nodes`
-/// the files of each node, by index.
 pub(crate) fn digest(stem: &str, clock: &str, nodes: &[NodeRecord<'_>]) -> String {
     let clock = Clock::of(clock);
     let mut lines = vec![format!(
@@ -568,7 +508,6 @@ pub(crate) fn digest(stem: &str, clock: &str, nodes: &[NodeRecord<'_>]) -> Strin
 mod tests {
     use super::*;
 
-    /// The clock file of a cell whose clock started at 10:00:00.25, local time.
     const CLOCK: &str = "\
 == the cell's clock
 $ sh -c while IFS= read -r ms; do echo \"$(date '+[%Y-%m-%dT%H:%M:%S.%N]') cell $ms ms\"; done
@@ -576,10 +515,6 @@ $ sh -c while IFS= read -r ms; do echo \"$(date '+[%Y-%m-%dT%H:%M:%S.%N]') cell 
 [2026-11-30T10:04:00.270000000] cell 240012 ms
 ";
 
-    /// A hand-made neighbour file of n2, in the formats of `ip -6 -s neigh show` and
-    /// of `ip -ts -6 monitor neigh` (iproute2 6): the start's snapshot, then an entry
-    /// of n2's end of the link to n1 that goes stale, is probed, fails, is deleted,
-    /// is looked up again and is answered 13 s later, then the end's snapshot.
     const N2_NEIGHBOURS: &str = "\
 == neighbours at the start
 $ ip -n mddil-7-n2 -6 -s neigh show
@@ -599,9 +534,6 @@ fe80::8c2f:4bff:fe5e:1a01 dev ddil1 lladdr 8e:2f:4b:5e:1a:01 ref 1 used 0/0/0 pr
 fe80::5c11:22ff:fe33:4403 dev ddil3 lladdr 5e:11:22:33:44:03 ref 1 used 0/0/0 probes 4 FAILED
 ";
 
-    /// A hand-made qdisc file of n2, in the format of `tc -s qdisc show` (iproute2 6)
-    /// with netem's rate and limit: three samples; the second holds 26 KiB, the third
-    /// counts drops after the qdisc was made anew, which counted 3 before.
     const N2_QDISCS: &str = "\
 == samples
 $ ip netns exec mddil-7-n2 nice -n 19 sh -c while :; do date '+[%Y-%m-%dT%H:%M:%S.%N]'; tc -s qdisc show; sleep 1; done
@@ -632,9 +564,6 @@ qdisc netem 8002: dev ddil3 root refcnt 2 limit 256 rate 9600bit
  backlog what 0p requeues 0
 ";
 
-    /// A hand-made counters file of n2: `ip -6 -s -s ntable show` (iproute2 6) at the
-    /// start and the end, an `inet` table among them, and the kept lines of `nstat
-    /// -asz`.
     const N2_COUNTERS: &str = "\
 == ntable at the start
 $ ip -n mddil-7-n2 -6 -s -s ntable show
@@ -843,7 +772,6 @@ Udp6RcvbufErrors                3                  0.0
         );
     }
 
-    /// Nothing, garbage, and numbers too large to add up give a digest, not a panic.
     #[test]
     fn a_digest_of_what_it_cannot_read_is_short_and_never_fails() {
         let huge = "\

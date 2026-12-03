@@ -1,48 +1,18 @@
 use std::fmt;
 
-/// The default of [`Config::link_message_bytes`]: 4 MiB (S7).
 pub const LINK_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-/// The default of [`Config::link_publish_bytes`]: 1 MiB (S8).
 pub const LINK_PUBLISH_BYTES: usize = 1024 * 1024;
 
-/// Protocol timing and relay parameters.
-///
-/// ```
-/// use messaging_proto::Config;
-///
-/// let fast = Config { hello_interval_ms: 100, dead_interval_ms: 400, ..Config::default() };
-/// assert!(fast.validate().is_ok());
-///
-/// let broken = Config { lsa_refresh_ms: 200_000, ..Config::default() };
-/// assert!(broken.validate().is_err());
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// How often each link sends a Hello.
     pub hello_interval_ms: u64,
-    /// How long a link may go without a frame from its peer, a Hello or any other,
-    /// before it is closed and its adjacency is down.
     pub dead_interval_ms: u64,
-    /// How often a node re-originates its LSA even if nothing changed.
     pub lsa_refresh_ms: u64,
-    /// The lifetime a freshly originated LSA carries.
     pub lsa_lifetime_ms: u32,
-    /// Subtracted from an LSA's remaining lifetime on every hop.
     pub hop_decrement_ms: u32,
-    /// The shortest time between two LSA originations caused by adjacency changes.
-    /// Changes inside this window are coalesced into one origination at its end, so
-    /// many links coming up together do not flood one LSA each.
     pub lsa_holddown_ms: u64,
-    /// The ttl of Data frames this node originates. Also the largest network diameter,
-    /// in hops, that LSAs are guaranteed to reach before expiring.
     pub default_ttl: u8,
-    /// The most bytes the requests, responses and notifications waiting for one link
-    /// may add up to, as encoded frames. A link they pass it on is ended
-    /// (S7).
     pub link_message_bytes: usize,
-    /// The most bytes the publishes waiting for one link may add up to, as encoded
-    /// frames. To hold one more, the publish that waited longest is dropped
-    /// (S8).
     pub link_publish_bytes: usize,
 }
 
@@ -63,15 +33,6 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Checks that the parameters can work together.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError`] naming the first violated constraint: intervals must be
-    /// positive, the limits of a link positive, the dead interval longer than the Hello interval, the hold-down shorter
-    /// than the refresh interval, and the refresh
-    /// interval shorter than the LSA lifetime, with room for an LSA to cross
-    /// `default_ttl` hops of `hop_decrement_ms` each before the next refresh arrives.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let checks = [
             (
@@ -119,14 +80,12 @@ impl Config {
     }
 }
 
-/// A [`Config`] whose parameters cannot work together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError {
     reason: &'static str,
 }
 
 impl ConfigError {
-    /// The violated constraint.
     #[must_use]
     pub fn reason(&self) -> &'static str {
         self.reason

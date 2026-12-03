@@ -1,8 +1,3 @@
-//! What `meshd run` and `meshd check-config` work from: [`Run`], what
-//! the command line and the configuration file said once [`crate::config`] has put
-//! them together, and [`Loaded`], what the files a `Run` names hold. Neither knows
-//! which of the two a value came from.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -10,78 +5,43 @@ use coordination_node::{MemberRecord, MeshId, Tuning, public_key};
 
 use crate::{Failure, keys, members};
 
-/// What `meshd run` does: the command line over the configuration file over the
-/// defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    /// The file holding the node's key seed.
     pub seed_file: PathBuf,
-    /// The QUIC listen address.
     pub listen: SocketAddr,
-    /// The Unix domain socket to serve on.
     pub socket: PathBuf,
-    /// The mesh the node joins.
     pub mesh: MeshId,
-    /// The public key of the mesh's issuer.
     pub issuer: [u8; 32],
-    /// The member records given on the command line.
     pub members: Vec<MemberRecord>,
-    /// The files of member records, one a line.
     pub members_files: Vec<PathBuf>,
-    /// Addresses to keep a link to.
     pub dial: Vec<SocketAddr>,
-    /// Whether to find neighbours on every non-loopback interface.
     pub discover: bool,
-    /// What `--log-filter` says to log, in `RUST_LOG`'s syntax; `None` leaves it
-    /// to `RUST_LOG`.
     pub log_filter: Option<String>,
-    /// What the configuration file says to log, which holds when neither
-    /// `--log-filter` nor `RUST_LOG` says.
     pub file_log_filter: Option<String>,
-    /// How each line on stderr is written.
     pub log_format: LogFormat,
-    /// Timing, limits and the send window of a link.
     pub tuning: Tuning,
 }
 
-/// How `meshd run` writes its log lines on stderr.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
-    /// One readable line an event.
     #[default]
     Text,
-    /// One JSON object a line.
     Json,
 }
 
-/// What the files a [`Run`] names hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
-    /// The node's key seed.
     pub seed: [u8; 32],
-    /// The mode of the seed file when others than its owner can read it.
     pub seed_exposed: Option<u32>,
-    /// The member records the `Run` holds, then those of each of its files.
     pub members: Vec<MemberRecord>,
 }
 
 impl Run {
-    /// Reads the seed file, and says whether others than its owner can read it.
-    ///
-    /// # Errors
-    ///
-    /// A [`Failure`] that names the file, if it cannot be read or holds no seed.
     pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {
         let seed = keys::read_seed(&self.seed_file)?;
         Ok((seed, keys::exposed(&self.seed_file)))
     }
 
-    /// The member records this run holds, then those of each of its files.
-    ///
-    /// # Errors
-    ///
-    /// A [`Failure`] that names the first file that cannot be read or holds a line
-    /// that is not a record.
     pub fn members(&self) -> Result<Vec<MemberRecord>, Failure> {
         let mut members = self.members.clone();
         for file in &self.members_files {
@@ -90,12 +50,6 @@ impl Run {
         Ok(members)
     }
 
-    /// [`Run::seed`], then [`Run::members`]. `meshd run` calls the two itself, to
-    /// warn of a seed others can read before a file of records can end it.
-    ///
-    /// # Errors
-    ///
-    /// The [`Failure`] of the first of the two that fails.
     pub fn load(&self) -> Result<Loaded, Failure> {
         let (seed, seed_exposed) = self.seed()?;
         Ok(Loaded {
@@ -106,18 +60,13 @@ impl Run {
     }
 }
 
-/// What a run logs, and who said so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogFilter<'a> {
-    /// Where the directives come from, as a failure names it.
     pub said_by: &'static str,
-    /// The directives, in `RUST_LOG`'s syntax.
     pub directives: &'a str,
 }
 
 impl Run {
-    /// What to log: `--log-filter`, else `rust_log`, the value of `RUST_LOG`, unless
-    /// it is blank, else the configuration file's filter, else `info`.
     #[must_use]
     pub fn log_filter<'a>(&'a self, rust_log: Option<&'a str>) -> LogFilter<'a> {
         let from = |said_by, directives| LogFilter {
@@ -134,8 +83,6 @@ impl Run {
 }
 
 impl Loaded {
-    /// The record of the highest revision that gives the seed's key a number in
-    /// `run`'s mesh: the node `run` would start as.
     #[must_use]
     pub fn own(&self, run: &Run) -> Option<&MemberRecord> {
         let key = public_key(self.seed);

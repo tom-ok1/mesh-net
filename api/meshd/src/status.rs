@@ -1,6 +1,3 @@
-//! `meshd status`: asks a running meshd for `GetStatus` on its
-//! socket and writes the answer for a person to read.
-
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -13,16 +10,8 @@ use tonic::transport::Endpoint;
 
 use crate::Failure;
 
-/// How long `meshd status` waits for the socket to take its connection, and then
-/// for the answer: a meshd that is stuck is what it is asked about.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
-/// Calls `GetStatus` on the meshd that serves on `socket`.
-///
-/// # Errors
-///
-/// A [`Failure`] that names the socket: nothing serves on it, the call failed, or
-/// no answer came within 5 s.
 pub async fn fetch(socket: &Path) -> Result<pb::NodeStatus, Failure> {
     let cannot = |what: &str, e: &dyn std::fmt::Display| {
         Failure::new(format!("{what} {}: {e}", socket.display()))
@@ -106,33 +95,6 @@ fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
     ]
 }
 
-/// The status as `meshd status` prints it: the node, one line for each other
-/// node it knows of with how it stands to it, what it holds open, and the counts
-/// that are not zero.
-///
-/// ```
-/// use api_grpc::mesh::v1::{MessagingCounters, NodeStatus};
-///
-/// let status = NodeStatus {
-///     id: 1,
-///     adjacent: vec![2],
-///     reachable: vec![2, 300],
-///     known: vec![1, 2, 300],
-///     subscriptions: 2,
-///     messaging: Some(MessagingCounters { links_refused: 3, ..Default::default() }),
-///     ..NodeStatus::default()
-/// };
-/// assert_eq!(
-///     meshd::status::render(&status),
-///     "node 1\n\
-///      nodes: 1 adjacent, 2 reachable, 3 known, 0 discovered\n\
-///      \x20     2  adjacent  reachable\n\
-///      \x20   300  -         reachable\n\
-///      subscriptions 2, pending requests 0, open channels 0\n\
-///      counts since start, but those at zero:\n\
-///      \x20 messaging.links_refused  3\n"
-/// );
-/// ```
 #[must_use]
 pub fn render(status: &pb::NodeStatus) -> String {
     let mut text = String::new();

@@ -1,7 +1,3 @@
-//! The congestion controller of a QUIC link: it follows the delay of the path, so the
-//! queue below a link stays at about a packet on a slow path and a fast or long path
-//! is not throttled.
-
 use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,31 +5,20 @@ use std::time::{Duration, Instant};
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
-/// How long a link asks its peer to hold an acknowledgement back at most, so that it
-/// rides on the peer's next datagram rather than in one of its own. quinn asks for no
-/// more than the round trip.
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(200);
 
-/// The queueing delay a link accepts on any path: above the delay a peer may hold an
-/// acknowledgement back, with 100 ms for the jitter of a busy host.
 const LEAST_TARGET: Duration = MAX_ACK_DELAY.saturating_add(Duration::from_millis(100));
 
-/// The datagrams a link may have in flight when it starts.
 pub(crate) const INITIAL_DATAGRAMS: u64 = 4;
 
 const LEAST_DATAGRAMS: u64 = 3;
 
-/// What a link's writer reads of its connection's congestion controller, and a
-/// wake-up each time it changes.
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     state: Mutex<GateState>,
     changed: tokio::sync::Notify,
 }
 
-/// The window; the bytes in flight, as quinn counted them when acknowledgements last
-/// came; the bytes the writer wrote since, each message with [`DATAGRAM_OVERHEAD`] for
-/// each datagram it takes; and the bytes of every datagram sent so far.
 #[derive(Debug, Default)]
 struct GateState {
     window: u64,
@@ -44,14 +29,6 @@ struct GateState {
 }
 
 impl Gate {
-    /// Takes as much of `bytes` of stream data as quinn sends at once, and returns how
-    /// much, or 0: a datagram of room is left in the window after it, which is what
-    /// quinn asks before it sends, with [`DATAGRAM_OVERHEAD`] for each datagram it
-    /// takes. Less than a datagram's worth is taken only as the last piece of what was
-    /// asked; with nothing in flight at least a datagram's worth is taken, so a window
-    /// at its least never starves a message. What it does not take counts as held back
-    /// by the window, which the controller then grows as if quinn had been sending all
-    /// the time.
     pub(crate) fn take(&self, bytes: u64, mtu: u64) -> u64 {
         let payload = mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1);
         let mut state = self.state();
@@ -82,12 +59,10 @@ impl Gate {
         taken
     }
 
-    /// The bytes of every datagram the connection sent so far.
     pub(crate) fn sent(&self) -> u64 {
         self.state().sent
     }
 
-    /// A wake-up for the next change, to be enabled before the state is read.
     pub(crate) fn changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.changed.notified()
     }
@@ -129,19 +104,14 @@ impl Gate {
     }
 }
 
-/// The bytes a datagram carries besides stream data, at most: QUIC's short header,
-/// the stream frame's header and the tag.
 const DATAGRAM_OVERHEAD: u64 = 64;
 
-/// Builds a [`QueueDelay`] for one connection, and every controller quinn builds again
-/// for it, sharing one [`Gate`] with the connection's writer.
 #[derive(Debug, Default)]
 pub(crate) struct QueueDelayFactory {
     gate: Arc<Gate>,
 }
 
 impl QueueDelayFactory {
-    /// The gate the controllers of this factory keep.
     pub(crate) fn gate(&self) -> Arc<Gate> {
         Arc::clone(&self.gate)
     }
@@ -156,18 +126,6 @@ impl ControllerFactory for QueueDelayFactory {
     }
 }
 
-/// A congestion window that grows while the round trip stays near the least one seen
-/// and shrinks to what the path carries once the round trip shows a queue.
-///
-/// The queue it accepts is half the least round trip, and at least
-/// [`LEAST_TARGET`]. Each batch of acknowledgements gives one sample, the round trip of
-/// the latest packet it acknowledges. Below the target the window doubles each round
-/// trip until the first queue, and then grows by a datagram each round trip.
-/// Above it the window is cut, once for each round trip, to what carries the same rate
-/// with the queue at the target, and never below two full datagrams and a quarter, so
-/// quinn still sends full datagrams. A loss alone is not taken for congestion: a queue
-/// that grows shows in the round trip before it overflows. Persistent congestion
-/// starts over from the least window, doubling.
 #[derive(Debug, Clone)]
 pub(crate) struct QueueDelay {
     gate: Arc<Gate>,

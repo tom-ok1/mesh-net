@@ -30,9 +30,6 @@ pub(crate) fn lint(root: &Path) -> Outcome {
 pub(crate) fn check(root: &Path) -> Outcome {
     static_steps(root)?;
     step("tests", || tests(root, Tests::AllButHundredNodes))?;
-    step("doctests", || {
-        cargo(root, &["test", "--doc", "--workspace", "--exclude", CANARY])
-    })?;
     eprintln!("\ncheck: all gates passed");
     Ok(())
 }

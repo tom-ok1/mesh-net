@@ -7,16 +7,12 @@ use super::{Node, Output};
 use crate::diagnostic::{self, Diagnostic};
 use crate::message::{MAX_OPEN_CHANNELS, MessageError};
 
-/// What this node knows of one channel it opened: the run of the peer it follows
-/// and the highest number handed over on it (M12, M13).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Channel {
     peer_run: Option<u64>,
     highest: u64,
 }
 
-/// Where a stamped message stands against the run kept for its sender and its
-/// channel.
 enum Order {
     Unstamped,
     Unopened(ChannelId),
@@ -37,15 +33,6 @@ impl Order {
 }
 
 impl Node {
-    /// Opens `channel` toward `peer`, so that messages on it are ordered and
-    /// requests and notifications can be sent on it (M8). Opening a
-    /// channel that is open changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`MessageError::NotFound`] if `peer` has no member record and is not this
-    /// node, [`MessageError::TooManyChannels`] if
-    /// [`MAX_OPEN_CHANNELS`](crate::MAX_OPEN_CHANNELS) are open already.
     pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
         self.check_trusted(peer)?;
         if self.channels.contains_key(&(peer, channel)) {
@@ -58,26 +45,15 @@ impl Node {
         Ok(())
     }
 
-    /// Closes `channel` toward `peer` and forgets what was handed over on it (M9).
-    /// Requests sent on it keep running.
     pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
         self.channels.remove(&(peer, *channel));
     }
 
-    /// How many channels are open.
     #[must_use]
     pub fn open_channels(&self) -> usize {
         self.channels.len()
     }
 
-    /// Sends `payload` to `dst` as a notification, on `channel` if one is named, or
-    /// hands it over here if `dst` is this node. It is sent once.
-    ///
-    /// # Errors
-    ///
-    /// [`MessageError::NotFound`] if `dst` has no member record,
-    /// [`MessageError::ChannelNotOpen`] if `channel` is not open toward `dst`,
-    /// [`MessageError::NoRoute`] if no route to `dst` is known now.
     pub fn notify(
         &mut self,
         dst: NodeId,
@@ -130,8 +106,6 @@ impl Node {
         self.channels.contains_key(&(peer, channel))
     }
 
-    /// The stamp of the next message this node sends on `channel`: its run and the
-    /// next number of the one counter all its channels share (M3).
     pub(super) fn next_stamp(&mut self, id: ChannelId) -> ChannelStamp {
         let number = NonZeroU64::new(self.next_number).unwrap_or(NonZeroU64::MAX);
         self.next_number = self.next_number.saturating_add(1);
@@ -142,8 +116,6 @@ impl Node {
         }
     }
 
-    /// Puts `data` in the schedule of `link`, or reads it here when there is no
-    /// link: it is for this node.
     pub(super) fn dispatch(&mut self, link: Option<super::LinkId>, data: Data) {
         match link {
             Some(link) => self.queue_message(link, data, None),
@@ -151,9 +123,6 @@ impl Node {
         }
     }
 
-    /// Keeps `run` as the run of `node`, taught by an LSA of it just stored, and
-    /// reports a restart when another run was kept (Runs, M11). An LSA of this
-    /// node's own origin teaches nothing.
     pub(super) fn learn_run(&mut self, node: NodeId, run: u64) {
         if node == self.node_id() {
             return;
@@ -163,8 +132,6 @@ impl Node {
         }
     }
 
-    /// The run kept for `node`: its own for this node, else the run of the last
-    /// LSA of it stored.
     fn kept_run(&self, node: NodeId) -> Option<u64> {
         if node == self.node_id() {
             Some(self.run.as_raw())
@@ -173,8 +140,6 @@ impl Node {
         }
     }
 
-    /// The receive rules for a Data frame addressed to this node (M10 to M16), which
-    /// arrived on `arrived` or was sent here by this node.
     pub(super) fn deliver_here(&mut self, data: Data, arrived: Option<super::LinkId>) {
         let (src, dst) = (data.src, data.dst);
         if src != self.node_id() && !self.members.contains(&src) {
@@ -275,11 +240,6 @@ impl Node {
         });
     }
 
-    /// Says where a stamped message stands: old unless its run is the run kept for
-    /// its sender, and on an open channel follows that run (M11, M12, M13, M14).
-    /// Emits `ChannelPeerRestarted` when the channel followed another run, before
-    /// the message. A message of another run that arrived on a link asks on that
-    /// link for the sender's LSA (P1).
     fn order(
         &mut self,
         src: NodeId,
