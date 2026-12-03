@@ -1,21 +1,3 @@
-//! One node as a process. It starts a node with `coordination_node::start(Config)`
-//! and prints `ready id=<hex> listen=<addr>`. Its first line on stdin is
-//! `clock <ms>`: the time of the run when the harness wrote it, which starts the
-//! node's clock, so the records of several processes line up. Every other line is a
-//! [`Command`], carried out by the same [`App`] as the in-process run, which writes
-//! each record as one line on stdout. `stop`, a final sample or the end of stdin
-//! ends the process. The runtime is shut down without waiting for the read of stdin,
-//! which tokio cannot cancel.
-//!
-//! stderr is the node's log: before the node starts, the process installs the
-//! subscriber of [`super::trace`], which writes every event of this repository's
-//! crates from `--log` up (default INFO), and quinn's from WARN up, as one line with
-//! the spans it is inside, stamped with the time of the run, or `-` before the `clock`
-//! line. The few diagnostics of the process itself are lines without a stamp.
-//!
-//! The clock reads no time (R-001): a tokio interval ticks every millisecond and the
-//! time of the run is the clock line's plus the ticks' instants less the first's.
-
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -32,30 +14,24 @@ use super::trace::{self, TimeOfRun};
 use super::transcript::{Command, Millis, Record, What, hex};
 use super::{out, say};
 
-/// The first line on stdin.
 pub(crate) const CLOCK: &str = "clock";
-/// The first line on stdout.
 pub(crate) const READY: &str = "ready";
 
-/// The `ready` line of a node.
 pub(crate) fn ready_line(id: NodeId, listen: std::net::SocketAddr) -> String {
     format!("{READY} id={} listen={listen}", hex(&id.to_be_bytes()))
 }
 
-/// The node id of a `ready` line.
 pub(crate) fn parse_ready(line: &str) -> Option<String> {
     let mut words = line.split_whitespace();
     (words.next()? == READY).then_some(())?;
     words.next()?.strip_prefix("id=").map(str::to_owned)
 }
 
-/// The time a `clock` line gives.
 pub(crate) fn parse_clock(line: &str) -> Option<Millis> {
     line.trim().strip_prefix(CLOCK)?.trim().parse().ok()
 }
 
 struct Clock {
-    /// Shared with the subscriber, which stamps each line with it.
     now: TimeOfRun,
     start: Instant,
     offset: Millis,
@@ -99,7 +75,6 @@ impl Recorder for Lines {
     }
 }
 
-/// The peak resident set size, `VmHWM`, of a `/proc/<pid>/status`, in KiB.
 pub(crate) fn peak_kib(status: &str) -> Option<u64> {
     status
         .lines()
@@ -135,8 +110,6 @@ pub(crate) fn main(args: &NodeArgs) -> Exit {
     exit
 }
 
-/// Starts the node `args` describe, and checks that its seed is the key of its
-/// record.
 fn start(args: &NodeArgs) -> Result<Started, String> {
     let seed = seed(&args.seed)?;
     let me = args.members.get(args.index).map(|record| record.node);

@@ -26,7 +26,6 @@ const ACCEPTED: u8 = 0x6d;
 type SecuredLink<R> = Link<SecuredSender<<R as RawTransport>::Sender>, SecuredReceiver<R>>;
 type Handshake<R> = Pin<Box<dyn Future<Output = Result<SecuredLink<R>, LinkError>> + Send>>;
 
-/// Why a [`Secured`] transport could not be set up.
 #[derive(Debug)]
 pub struct SetupError(rustls::Error);
 
@@ -42,18 +41,6 @@ impl std::error::Error for SetupError {
     }
 }
 
-/// Turns a [`RawTransport`] into a [`Transport`] by running a TLS 1.3 session over each
-/// raw channel. Both ends present their node key and accept only a
-/// trusted peer, exactly as over QUIC; every message after the handshake is encrypted
-/// and authenticated, so a channel that drops, reorders, alters or injects bytes ends
-/// the link instead of delivering them.
-///
-/// A dialer reports its link only after the acceptor confirms it, because in TLS 1.3
-/// the client finishes before the server has checked the client's key.
-///
-/// Inbound handshakes run concurrently (up to 64 at a time) inside
-/// [`Transport::accept`], so one stalled peer cannot hold up others; the raw channel's
-/// own failure bounds how long a stalled one is kept.
 pub struct Secured<R: RawTransport> {
     raw: R,
     client: Arc<rustls::ClientConfig>,
@@ -68,12 +55,6 @@ impl<R: RawTransport> fmt::Debug for Secured<R> {
 }
 
 impl<R: RawTransport> Secured<R> {
-    /// Secures `raw` for the node whose key derives from `seed`, accepting only peers
-    /// whose keys `members` holds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetupError`] if TLS cannot be configured with the key.
     pub fn new(raw: R, seed: [u8; 32], members: &Membership) -> Result<Self, SetupError> {
         let TlsConfigs { client, mut server } =
             tls_configs(seed, members, ALPN).map_err(SetupError)?;
@@ -119,7 +100,6 @@ impl<R: RawTransport> Transport for Secured<R> {
     }
 }
 
-/// The sending half of a [`Secured`] link.
 pub struct SecuredSender<S> {
     shared: Arc<Shared<S>>,
 }
@@ -130,7 +110,6 @@ impl<S> fmt::Debug for SecuredSender<S> {
     }
 }
 
-/// The receiving half of a [`Secured`] link.
 pub struct SecuredReceiver<R: RawTransport> {
     shared: Arc<Shared<R::Sender>>,
     raw: R::Receiver,

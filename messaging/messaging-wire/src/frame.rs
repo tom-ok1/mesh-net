@@ -7,10 +7,8 @@ use crate::types::{
 };
 use std::num::NonZeroU64;
 
-/// The only wire version this crate speaks.
 pub const VERSION: u8 = 6;
 
-/// The longest frame, in bytes, that [`Frame::decode`] accepts and [`Frame::encode`] can produce.
 pub const MAX_FRAME_LEN: usize = 65_535;
 
 const FRAME_HEADER_LEN: usize = 2;
@@ -33,101 +31,38 @@ const CLASS_RESPONSE: u8 = 2;
 const LSA_SIGNING_TAG: &[u8] = b"mesh-lsa-v4";
 const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 
-/// One message on a link.
-///
-/// ```
-/// use messaging_wire::{Frame, Hello};
-///
-/// let hello = Frame::Hello(Hello { heard: false });
-/// assert_eq!(Frame::decode(&hello.encode())?, hello);
-/// # Ok::<(), messaging_wire::DecodeError>(())
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// Adjacency keep-alive.
     Hello(Hello),
-    /// A signed link-state advertisement.
     Lsa(Lsa),
-    /// Application payload being relayed towards `dst`.
     Data(Data),
-    /// A signed application payload published to the subscribers of its topic.
     Publish(Publish),
-    /// A request for the LSA of `origin`, sent toward it until a node that holds a
-    /// newer one answers.
     LsaRequest(LsaRequest),
 }
 
-/// Asks for an LSA of `origin` newer than `held_seq` and of another run than
-/// `held_run`. The node that receives it answers with the LSA it holds if that one
-/// is, and otherwise sends the request on toward `origin`. Not
-/// signed: it carries nothing a node acts on but the answer, which is.
-///
-/// ```
-/// use messaging_wire::{Frame, LsaRequest, NodeId};
-///
-/// let request = Frame::LsaRequest(LsaRequest {
-///     origin: NodeId::from_raw(1),
-///     held_seq: 7,
-///     held_run: 9,
-///     ttl: 64,
-/// });
-/// assert_eq!(Frame::decode(&request.encode())?, request);
-/// # Ok::<(), messaging_wire::DecodeError>(())
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LsaRequest {
-    /// The node whose LSA is asked for.
     pub origin: NodeId,
-    /// The seq of the LSA of `origin` the asking node holds, 0 if it holds none.
     pub held_seq: u64,
-    /// The run of that LSA, 0 if it holds none. Means nothing when `held_seq` is 0.
     pub held_run: u64,
-    /// Remaining hops before the request is no longer sent on.
     pub ttl: u8,
 }
 
-/// Sent periodically on every link to establish and keep a two-way adjacency.
-///
-/// It names no node: a link has one authenticated peer at each end, so the sender
-/// is the peer of the link it came on and the node it heard is the one that reads
-/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
-    /// Whether the sender has heard a Hello of its peer on this link.
     pub heard: bool,
 }
 
-/// The signed part of an LSA.
-///
-/// ```
-/// use messaging_wire::{LsaBody, MeshId, NeighborList, NodeId, Subscriptions};
-///
-/// let body = LsaBody {
-///     origin: NodeId::from_raw(1),
-///     seq: 7,
-///     run: 42,
-///     neighbors: NeighborList::default(),
-///     subscriptions: Subscriptions::default(),
-/// };
-/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-lsa-v4"));
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LsaBody {
-    /// The node whose adjacencies this describes.
     pub origin: NodeId,
-    /// Higher replaces lower for the same origin.
     pub seq: u64,
-    /// The run of the origin that signed this LSA: drawn at random once per start.
     pub run: u64,
-    /// The origin's up adjacencies.
     pub neighbors: NeighborList,
-    /// The patterns the origin subscribes to.
     pub subscriptions: Subscriptions,
 }
 
 impl LsaBody {
-    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq, run, neighbors and subscriptions.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let mut out = Vec::with_capacity(LSA_SIGNING_TAG.len() + MeshId::LEN + self.encoded_len());
@@ -243,97 +178,38 @@ fn decode_topic(r: &mut Reader<'_>) -> Result<Topic, DecodeError> {
         .map_err(|_| DecodeError::new(DecodeErrorKind::InvalidTopicLength))
 }
 
-/// A link-state advertisement as it travels: the signed body plus a hop-rewritten lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lsa {
-    /// Remaining lifetime in milliseconds. Not signed; every hop rewrites it.
     pub lifetime_ms: u32,
-    /// The signed content.
     pub body: LsaBody,
-    /// The origin's signature over [`LsaBody::signing_bytes`].
     pub signature: Signature,
 }
 
-/// Application payload addressed to `dst`, relayed hop by hop. A relay reads `dst`
-/// and `ttl` only; the class and the stamp are for the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
-    /// The node that originated the payload. Not authenticated: a relay can write
-    /// any node here.
     pub src: NodeId,
-    /// The node the payload is for.
     pub dst: NodeId,
-    /// Remaining hops before the frame is dropped.
     pub ttl: u8,
-    /// Whether the payload is a notification, a request or a response.
     pub class: Class,
-    /// The channel the payload is sent on, with the sender's run and number.
     pub channel: Option<ChannelStamp>,
-    /// Opaque application bytes.
     pub payload: Payload,
 }
 
-/// What a Data frame carries.
-///
-/// ```
-/// use messaging_wire::{Class, RequestId};
-///
-/// let request = Class::Request { id: RequestId::from_raw(1), remaining_ms: 500 };
-/// assert_ne!(request, Class::Response(RequestId::from_raw(1)));
-/// assert_ne!(Class::Notification, Class::Response(RequestId::from_raw(1)));
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
-    /// A message that expects no answer.
     Notification,
-    /// A request, answered by a response that names its id.
-    Request {
-        /// The id the sender gave the request.
-        id: RequestId,
-        /// The time the request had left to its deadline when this copy was sent.
-        remaining_ms: u64,
-    },
-    /// The response to the request with this id.
+    Request { id: RequestId, remaining_ms: u64 },
     Response(RequestId),
 }
 
-/// The channel a Data frame is sent on, with what orders it: the sender's run and
-/// its next number in that run.
-///
-/// ```
-/// use std::num::NonZeroU64;
-/// use messaging_wire::{ChannelId, ChannelStamp};
-///
-/// let stamp = ChannelStamp { id: ChannelId::from_bytes([1; 16]), run: 9, number: NonZeroU64::MIN };
-/// assert_eq!(stamp.number.get(), 1);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChannelStamp {
-    /// The channel, chosen by the layer above.
     pub id: ChannelId,
-    /// The run of the sender.
     pub run: u64,
-    /// The sender's number for this message; numbers start at 1.
     pub number: NonZeroU64,
 }
 
 impl Data {
-    /// The length of this frame as [`Frame::encode`] writes it, without encoding it.
-    ///
-    /// ```
-    /// use messaging_wire::{Class, Data, Frame, NodeId, Payload};
-    ///
-    /// let data = Data {
-    ///     src: NodeId::from_raw(1),
-    ///     dst: NodeId::from_raw(2),
-    ///     ttl: 8,
-    ///     class: Class::Notification,
-    ///     channel: None,
-    ///     payload: Payload::new(b"hi".to_vec())?,
-    /// };
-    /// assert_eq!(data.encoded_len(), Frame::Data(data).encode().len());
-    /// # Ok::<(), messaging_wire::CapacityError>(())
-    /// ```
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         self.header_len() + self.payload.as_bytes().len()
@@ -417,35 +293,15 @@ impl Data {
     }
 }
 
-/// The signed part of a Publish.
-///
-/// ```
-/// use messaging_wire::{MeshId, NodeId, Payload, PublishBody, Topic};
-///
-/// let body = PublishBody {
-///     origin: NodeId::from_raw(1),
-///     seq: 7,
-///     topic: Topic::new(b"drone-a".to_vec())?,
-///     payload: Payload::new(b"hi".to_vec())?,
-/// };
-/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-publish-v2"));
-/// # Ok::<(), messaging_wire::CapacityError>(())
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PublishBody {
-    /// The node that published the payload.
     pub origin: NodeId,
-    /// Distinguishes the origin's publishes; receivers drop a seq they have seen.
     pub seq: u64,
-    /// Chosen by the publisher; the mesh matches it against subscriptions byte by byte.
     pub topic: Topic,
-    /// Opaque application bytes.
     pub payload: Payload,
 }
 
 impl PublishBody {
-    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq, topic length, topic and payload.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let topic = self.topic.as_bytes();
@@ -470,37 +326,14 @@ impl PublishBody {
     }
 }
 
-/// A published payload as it travels: the signed body plus a hop-rewritten ttl.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publish {
-    /// Remaining hops before the frame is no longer forwarded. Not signed; every hop
-    /// rewrites it.
     pub ttl: u8,
-    /// The signed content.
     pub body: PublishBody,
-    /// The origin's signature over [`PublishBody::signing_bytes`].
     pub signature: Signature,
 }
 
 impl Publish {
-    /// The length of this frame as [`Frame::encode`] writes it, without encoding it.
-    ///
-    /// ```
-    /// use messaging_wire::{Frame, NodeId, Payload, Publish, PublishBody, Signature, Topic};
-    ///
-    /// let publish = Publish {
-    ///     ttl: 8,
-    ///     body: PublishBody {
-    ///         origin: NodeId::from_raw(1),
-    ///         seq: 7,
-    ///         topic: Topic::new(b"drone-a".to_vec())?,
-    ///         payload: Payload::new(b"hi".to_vec())?,
-    ///     },
-    ///     signature: Signature::from_bytes([0; 64]),
-    /// };
-    /// assert_eq!(publish.encoded_len(), Frame::Publish(publish).encode().len());
-    /// # Ok::<(), messaging_wire::CapacityError>(())
-    /// ```
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         PUBLISH_HEADER_LEN - MAX_TOPIC_LEN
@@ -510,7 +343,6 @@ impl Publish {
 }
 
 impl Frame {
-    /// Encodes the frame. Never longer than [`MAX_FRAME_LEN`].
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -562,12 +394,6 @@ impl Frame {
         }
     }
 
-    /// Decodes exactly one frame from `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError`] if `bytes` is not exactly one valid frame; see
-    /// [`DecodeErrorKind`] for the cases.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_FRAME_LEN {
             return Err(DecodeError::new(DecodeErrorKind::TooLong));

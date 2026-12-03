@@ -4,45 +4,22 @@ use crate::member::MeshId;
 use crate::reader::Reader;
 use crate::types::{NodeId, Signature};
 
-/// The most listening addresses one announcement may carry.
 pub const MAX_ANNOUNCE_ADDRS: usize = 8;
 
-/// The longest single address, in bytes.
 pub const MAX_ADDR_LEN: usize = 64;
 
-/// The longest announcement, in bytes. Fits one UDP datagram on any link with an
-/// IPv6 minimum MTU.
 pub const MAX_ANNOUNCE_LEN: usize =
     2 + NodeId::LEN + 8 + 1 + MAX_ANNOUNCE_ADDRS * (1 + MAX_ADDR_LEN) + Signature::LEN;
 
 const KIND_ANNOUNCE: u8 = 4;
 const ANNOUNCE_SIGNING_TAG: &[u8] = b"mesh-announce-v2";
 
-/// The addresses a node can be dialed at, in its order of preference.
-///
-/// Opaque to messaging-wire: the transport that announces them encodes and decodes them.
-/// At most [`MAX_ANNOUNCE_ADDRS`] entries of at most [`MAX_ADDR_LEN`] bytes each.
-///
-/// ```
-/// use messaging_wire::{AddrList, MAX_ADDR_LEN};
-///
-/// let addrs = AddrList::new([b"one".to_vec(), b"two".to_vec()])?;
-/// assert_eq!(addrs.as_slice().len(), 2);
-/// assert!(AddrList::new([vec![0; MAX_ADDR_LEN + 1]]).is_err());
-/// # Ok::<(), messaging_wire::CapacityError>(())
-/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AddrList {
     addrs: Vec<Vec<u8>>,
 }
 
 impl AddrList {
-    /// Keeps `addrs` in the given order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CapacityError`] if there are more than [`MAX_ANNOUNCE_ADDRS`]
-    /// addresses or one is longer than [`MAX_ADDR_LEN`] bytes.
     pub fn new(addrs: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, CapacityError> {
         let addrs: Vec<Vec<u8>> = addrs.into_iter().collect();
         if addrs.len() > MAX_ANNOUNCE_ADDRS {
@@ -58,34 +35,20 @@ impl AddrList {
         Ok(Self { addrs })
     }
 
-    /// The addresses in order of preference.
     #[must_use]
     pub fn as_slice(&self) -> &[Vec<u8>] {
         &self.addrs
     }
 }
 
-/// The signed part of an announcement.
-///
-/// ```
-/// use messaging_wire::{AddrList, AnnounceBody, MeshId, NodeId};
-///
-/// let body = AnnounceBody { origin: NodeId::from_raw(1), seq: 9, addrs: AddrList::default() };
-/// assert!(body.signing_bytes(&MeshId::from_bytes([9; 16])).starts_with(b"mesh-announce-v2"));
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnnounceBody {
-    /// The announcing node.
     pub origin: NodeId,
-    /// Higher replaces lower for the same origin.
     pub seq: u64,
-    /// Where the origin can be dialed.
     pub addrs: AddrList,
 }
 
 impl AnnounceBody {
-    /// The exact bytes the origin signs in `mesh`: a domain tag, the mesh, then
-    /// origin, seq and addresses.
     #[must_use]
     pub fn signing_bytes(&self, mesh: &MeshId) -> Vec<u8> {
         let mut out =
@@ -107,34 +70,13 @@ impl AnnounceBody {
     }
 }
 
-/// A node telling its L2 segment where it can be dialed.
-///
-/// Travels as one datagram, never on a link: [`crate::Frame::decode`] rejects it.
-///
-/// ```
-/// use messaging_wire::{AddrList, Announce, AnnounceBody, NodeId, Signature};
-///
-/// let announce = Announce {
-///     body: AnnounceBody {
-///         origin: NodeId::from_raw(1),
-///         seq: 9,
-///         addrs: AddrList::new([b"addr".to_vec()])?,
-///     },
-///     signature: Signature::from_bytes([0; 64]),
-/// };
-/// assert_eq!(Announce::decode(&announce.encode())?, announce);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announce {
-    /// The signed content.
     pub body: AnnounceBody,
-    /// The origin's signature over [`AnnounceBody::signing_bytes`].
     pub signature: Signature,
 }
 
 impl Announce {
-    /// Encodes the announcement. Never longer than [`MAX_ANNOUNCE_LEN`].
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAX_ANNOUNCE_LEN);
@@ -145,11 +87,6 @@ impl Announce {
         out
     }
 
-    /// Decodes exactly one announcement from `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError`] if `bytes` is not exactly one valid announcement.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_ANNOUNCE_LEN {
             return Err(DecodeError::new(DecodeErrorKind::TooLong));

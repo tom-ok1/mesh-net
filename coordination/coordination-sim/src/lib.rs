@@ -1,59 +1,3 @@
-//! Deterministic simulation of the coordination layer: one coordination-proto [`Engine`]
-//! per node of a messaging-sim network.
-//!
-//! Every run is a pure function of its seed and the calls made on [`CoordinationSim`].
-//! Each node reads its own clock, offset from the others by up to four hours, so no
-//! rule that compared two nodes' clocks could pass. Every event a mesh node hands
-//! over reaches its engine at the instant it happens: publishes, requests,
-//! notifications, the results of the engine's requests, and the notices about other
-//! nodes. A request is answered with the engine's response once the outputs it
-//! queued are taken. A [`Fault`] hook drops, duplicates or delays publishes on their
-//! way to an engine; a task's messages are faulted below the mesh nodes with
-//! [`CoordinationSim::set_data_fault`], so the mesh's own retries and channel rule
-//! run. A node reads the entities its subscriptions cover, which subscribe its mesh
-//! node.
-//!
-//! ```
-//! use std::time::Duration;
-//!
-//! use coordination_proto::{EntityId, EntityKind, NewEntity, NewTask, Outcome, TaskKind, TaskState};
-//! use coordination_sim::{Config, CoordinationSim, SentKind};
-//!
-//! let mut sim = CoordinationSim::new(1, 3, Config::default())?;
-//! sim.mesh_mut().connect(0, 1);
-//! sim.mesh_mut().connect(1, 2);
-//! sim.subscribe(0, "pu**".parse()?)?;
-//! sim.run_for(10_000)?;
-//! let id = EntityId::new("pump")?;
-//! sim.publish_entity(2, NewEntity {
-//!     id: id.clone(),
-//!     kind: EntityKind::from_raw(1),
-//!     lifetime: Duration::from_millis(60_000),
-//!     accepts: vec![TaskKind::from_raw(3)],
-//!     live: true,
-//!     body: b"on".to_vec(),
-//! })?;
-//! sim.run_for(1_000)?;
-//! assert_eq!(sim.entity(0, &id).unwrap().owner, sim.id(2).unwrap());
-//! assert!(sim.entity(1, &id).is_none());
-//!
-//! let task = sim.create_task(0, NewTask {
-//!     assignee: id,
-//!     kind: TaskKind::from_raw(3),
-//!     lifetime: Duration::from_millis(30_000),
-//!     spec: b"start".to_vec(),
-//! })?;
-//! sim.run_for(1_000)?;
-//! assert_eq!(sim.offered(2).len(), 1);
-//! sim.update_task(2, task.id, TaskState::Done(Outcome::Ok), b"started".to_vec())?;
-//! sim.run_for(1_000)?;
-//! assert_eq!(sim.task(0, &task.id).unwrap().state, TaskState::Done(Outcome::Ok));
-//! let requests = sim.sent(0).iter().filter(|s| matches!(s.kind, SentKind::Request { .. }));
-//! assert_eq!(requests.count(), 1);
-//! assert_eq!(sim.results(0).len(), 1);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -72,28 +16,19 @@ use model::{ChannelId, Event as MessagingEvent, NodeId, RequestId};
 const MAX_OFFSET_MS: u64 = 4 * 3_600 * 1_000;
 const BASE_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
 
-/// What happens to a publish on its way to an engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// It arrives now.
     Deliver,
-    /// It never arrives.
     Drop,
-    /// It arrives now and again this many milliseconds later.
     Duplicate(u64),
-    /// It arrives this many milliseconds later instead of now.
     Delay(u64),
 }
 
-/// Decides the [`Fault`] of each publish a mesh node hands over.
 pub type FaultHook = Box<dyn FnMut(&Arrival) -> Fault>;
 
-/// Why [`CoordinationSim::create_task`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskError {
-    /// The engine refused it.
     Create(CreateError),
-    /// No such node.
     NoNode,
 }
 
@@ -108,65 +43,37 @@ impl fmt::Display for TaskError {
 
 impl std::error::Error for TaskError {}
 
-/// What kind of message an engine handed to its mesh node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SentKind {
-    /// A request, with how long the mesh may try and the engine's name for it.
-    Request {
-        /// How long the mesh may try.
-        deadline: Duration,
-        /// The engine's name for the request.
-        tag: RequestTag,
-    },
-    /// A notification.
+    Request { deadline: Duration, tag: RequestTag },
     Notification,
-    /// The response to one copy of a request.
     Response,
 }
 
-/// A message an engine handed to its mesh node, as logged by
-/// [`CoordinationSim::sent`]. One the mesh refused at the call is logged too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
-    /// The simulated time it was handed over.
     pub at: MessagingTime,
-    /// The destination: for a response, the sender the request claimed.
     pub dst: NodeId,
-    /// The channel it names: for a response, the one the request named.
     pub channel: Option<ChannelId>,
-    /// What kind of message it is.
     pub kind: SentKind,
-    /// The coordination message, if the payload decodes as one.
     pub message: Option<Message>,
 }
 
-/// How a request ended, as logged by [`CoordinationSim::results`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestEnd {
-    /// A response arrived; `None` when the mesh dropped it as older than something
-    /// already handed over on the channel.
     Answered(Option<Vec<u8>>),
-    /// It reached its deadline.
     TimedOut,
-    /// The mesh refused it at once; the engine was given a timeout.
     Refused,
-    /// The engine gave it up (A11), and the mesh was told to abandon
-    /// it; no result of it reaches the engine.
     Abandoned,
 }
 
-/// The end of one request of an engine, as logged by [`CoordinationSim::results`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestResult {
-    /// The simulated time it ended.
     pub at: MessagingTime,
-    /// The engine's name for the request.
     pub tag: RequestTag,
-    /// How it ended.
     pub end: RequestEnd,
 }
 
-/// A messaging-sim network with a coordination engine on every node.
 pub struct CoordinationSim {
     mesh: Sim,
     seed: u64,
@@ -198,12 +105,6 @@ impl fmt::Debug for CoordinationSim {
 }
 
 impl CoordinationSim {
-    /// Creates `n` mutually trusting nodes with no links, each with an engine and a
-    /// clock offset drawn from `seed`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `config` is invalid.
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let mesh = Sim::new(seed, n, config)?;
         let mut rng = SplitMix64(seed ^ 0x6d65_7373_6167_696e);
@@ -238,94 +139,70 @@ impl CoordinationSim {
         Ok(sim)
     }
 
-    /// The network, for inspection.
     #[must_use]
     pub fn mesh(&self) -> &Sim {
         &self.mesh
     }
 
-    /// The network, to add links, partition or heal it. What its nodes hand over in
-    /// the meantime reaches the engines at the next call on this simulation.
     pub fn mesh_mut(&mut self) -> &mut Sim {
         &mut self.mesh
     }
 
-    /// The number of nodes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.engines.len()
     }
 
-    /// Whether there are no nodes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.engines.is_empty()
     }
 
-    /// The id of node `i`.
     #[must_use]
     pub fn id(&self, i: usize) -> Option<NodeId> {
         self.mesh.id(i)
     }
 
-    /// The index of the node with this id.
     #[must_use]
     pub fn index(&self, id: NodeId) -> Option<usize> {
         self.index_of.get(&id).copied()
     }
 
-    /// Node `i`'s engine, for inspection.
     #[must_use]
     pub fn engine(&self, i: usize) -> Option<&Engine> {
         self.engines.get(i)
     }
 
-    /// Node `i`'s clock offset from simulated time, in milliseconds.
     #[must_use]
     pub fn offset(&self, i: usize) -> u64 {
         self.offsets.get(i).copied().unwrap_or(0)
     }
 
-    /// Node `i`'s local time now.
     #[must_use]
     pub fn local_now(&self, i: usize) -> Time {
         Time::from_millis(self.mesh.now().as_millis().saturating_add(self.offset(i)))
     }
 
-    /// Node `i`'s unexpired record of `id`.
     #[must_use]
     pub fn entity(&self, i: usize, id: &EntityId) -> Option<&EntityRecord> {
         self.engines.get(i)?.entity(self.local_now(i), id)
     }
 
-    /// Node `i`'s view of task `id`, if it authored or owns it.
     #[must_use]
     pub fn task(&self, i: usize, id: &TaskId) -> Option<TaskView> {
         self.engines.get(i)?.task(id)
     }
 
-    /// Every event node `i`'s engine reported since start, restarts included.
     #[must_use]
     pub fn events(&self, i: usize) -> &[Event] {
         self.events.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Every [`Diagnostic`] node `i`'s engine emitted, with the simulated time,
-    /// restarts included, in order: which message each count was for, and why. What its mesh node emitted is in [`Sim::diagnostics`].
     #[must_use]
     pub fn diagnostics(&self, i: usize) -> &[(MessagingTime, Diagnostic)] {
         self.diagnostics.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// Checks that every engine's diagnostics since it last started are as many of
-    /// each kind as the counter of that kind, `bodies_undecodable` aside, which the
-    /// typed entry counts. [`CoordinationSim::run_for`] ends with this
-    /// check and the mesh's, and a restart makes it on the node before it starts
-    /// again.
-    ///
-    /// # Errors
-    ///
-    /// A [`Violation`] naming the first node whose counters and diagnostics differ.
     pub fn check_diagnostics(&self) -> Result<(), Violation> {
         (0..self.engines.len()).try_for_each(|i| self.check_tally(i))
     }
@@ -345,21 +222,16 @@ impl CoordinationSim {
         )))
     }
 
-    /// Every request, notification and response node `i`'s engine handed to its mesh
-    /// node, in order, restarts included.
     #[must_use]
     pub fn sent(&self, i: usize) -> &[Sent] {
         self.sent.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// How each request of node `i`'s engine ended, in order, restarts included. A
-    /// request of an engine that was restarted before it ended has no entry.
     #[must_use]
     pub fn results(&self, i: usize) -> &[RequestResult] {
         self.results.get(i).map_or(&[], Vec::as_slice)
     }
 
-    /// The tasks node `i`'s engine has offered to its agent, in order.
     #[must_use]
     pub fn offered(&self, i: usize) -> Vec<TaskView> {
         self.events(i)
@@ -371,35 +243,22 @@ impl CoordinationSim {
             .collect()
     }
 
-    /// Sets the hook that decides the fate of every publish from now on.
     pub fn set_fault(&mut self, hook: impl FnMut(&Arrival) -> Fault + 'static) {
         self.fault = Some(Box::new(hook));
     }
 
-    /// Delivers every publish as it arrives again.
     pub fn clear_fault(&mut self) {
         self.fault = None;
     }
 
-    /// Puts `hook` on every Data frame (request, notification or response) that
-    /// reaches its destination mesh node, before the node reads it, as
-    /// [`Sim::set_data_fault`] does. The mesh's retries and channel rule then run as
-    /// they would on a real link.
     pub fn set_data_fault(&mut self, hook: impl FnMut(&DataArrival) -> DataFault + 'static) {
         self.mesh.set_data_fault(hook);
     }
 
-    /// Removes the hook of [`CoordinationSim::set_data_fault`].
     pub fn clear_data_fault(&mut self) {
         self.mesh.clear_data_fault();
     }
 
-    /// Opens a subscription to `pattern` at node `i`. Its mesh node subscribes to
-    /// the pattern when the first subscription to it opens.
-    ///
-    /// # Errors
-    ///
-    /// The engine's [`SubscribeError`].
     pub fn subscribe(&mut self, i: usize, pattern: Pattern) -> Result<(), SubscribeError> {
         self.catch_up();
         if let Some(engine) = self.engines.get_mut(i) {
@@ -410,7 +269,6 @@ impl CoordinationSim {
         Ok(())
     }
 
-    /// Closes one subscription to `pattern` at node `i`.
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         self.catch_up();
         if let Some(engine) = self.engines.get_mut(i) {
@@ -420,11 +278,6 @@ impl CoordinationSim {
         self.catch_up();
     }
 
-    /// Publishes an entity from node `i`.
-    ///
-    /// # Errors
-    ///
-    /// The engine's [`PublishError`].
     pub fn publish_entity(
         &mut self,
         i: usize,
@@ -441,12 +294,6 @@ impl CoordinationSim {
         Ok(record)
     }
 
-    /// Creates a task at node `i`. A task for another node opens its channel and
-    /// requests its Create whether or not the owner can be reached now.
-    ///
-    /// # Errors
-    ///
-    /// [`TaskError`].
     pub fn create_task(&mut self, i: usize, task: NewTask) -> Result<TaskView, TaskError> {
         self.catch_up();
         let now = self.local_now(i);
@@ -457,11 +304,6 @@ impl CoordinationSim {
         Ok(view)
     }
 
-    /// Node `i`'s agent updates a task its node owns.
-    ///
-    /// # Errors
-    ///
-    /// The engine's [`UpdateError`].
     pub fn update_task(
         &mut self,
         i: usize,
@@ -478,11 +320,6 @@ impl CoordinationSim {
         Ok(view)
     }
 
-    /// Node `i` asks the owner to cancel a task it authored (A4).
-    ///
-    /// # Errors
-    ///
-    /// The engine's [`CancelError`].
     pub fn cancel_task(&mut self, i: usize, id: TaskId) -> Result<TaskView, CancelError> {
         self.catch_up();
         let now = self.local_now(i);
@@ -493,9 +330,6 @@ impl CoordinationSim {
         Ok(view)
     }
 
-    /// Hands node `i`'s engine a copy of a request as if its mesh node handed it
-    /// over, from `claimed`, which no hop authenticated, and returns
-    /// the engine's response. The response is not sent and not logged.
     pub fn inject_request(
         &mut self,
         i: usize,
@@ -516,8 +350,6 @@ impl CoordinationSim {
         response
     }
 
-    /// Hands node `i`'s engine a notification as if its mesh node handed it over,
-    /// from `claimed`, which no hop authenticated.
     pub fn inject_notification(
         &mut self,
         i: usize,
@@ -534,16 +366,6 @@ impl CoordinationSim {
         self.catch_up();
     }
 
-    /// Restarts node `i`'s process: the mesh node and the engine start again with
-    /// empty state, no subscription in the engine or the mesh, and the same key and
-    /// links. The mesh node takes a new run, so the other nodes are told of the
-    /// restart. The new process reads its wall clock
-    /// `clock_back_ms` behind the old one's, and a new task id seed. The results of
-    /// the old engine's requests are never handed to the new one.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if the configuration became invalid.
     pub fn restart(
         &mut self,
         i: usize,
@@ -575,14 +397,6 @@ impl CoordinationSim {
         Ok(())
     }
 
-    /// Advances simulated time by `ms`. Each event a mesh node hands over reaches its
-    /// engine at the instant it happens, and each engine's timers fire at their time
-    /// on its clock. Everything due at the last instant is done before it returns.
-    ///
-    /// # Errors
-    ///
-    /// The mesh's [`Violation`] if it storms or livelocks, and the one of
-    /// [`CoordinationSim::check_diagnostics`].
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
         self.catch_up();
         let target = self.mesh.now().plus_millis(ms);
@@ -878,8 +692,6 @@ impl CoordinationSim {
         }
     }
 
-    /// Abandons the mesh's request that `tag` names at node `i`, if it has not
-    /// ended, and logs that it ended so.
     fn abandon(&mut self, i: usize, tag: RequestTag) {
         let request = self
             .requests
@@ -916,8 +728,6 @@ impl CoordinationSim {
     }
 }
 
-/// Grows the counter of `tally` that `diagnostic` names,
-/// written apart from the engine's own count so that the two can disagree.
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
     match diagnostic {
         Diagnostic::EntityDropped { .. } => tally.entities_dropped += 1,

@@ -1,6 +1,3 @@
-//! Bytes as hex digits, as seeds, keys and ids are written on a command line and in
-//! a file.
-
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()

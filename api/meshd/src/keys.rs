@@ -1,6 +1,3 @@
-//! The seed file of a node: `meshd keygen` creates it, readable by
-//! its owner only, and `meshd run` says when others can read the one it is given.
-
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -15,25 +12,12 @@ use crate::text::bytes32;
 const OWNER_ONLY: u32 = 0o600;
 const GROUP_AND_OTHERS: u32 = 0o077;
 
-/// Writes a fresh seed in a new file at `path`, as 64 hex digits and a newline,
-/// with mode 0600, and returns its public key, which an issuer writes in the
-/// node's member record. A file that exists is left as it is, and
-/// a seed that cannot be written leaves no file.
-///
-/// # Errors
-///
-/// A [`Failure`] that names the path: the file exists or cannot be created, or
-/// the OS random source failed.
 pub fn generate(path: &Path) -> Result<[u8; 32], Failure> {
     let seed = generate_seed().map_err(|e| Failure::new(e.to_string()))?;
     write_new(path, seed)?;
     Ok(public_key(seed))
 }
 
-/// Writes the seed in a file of its own beside `path`, then gives that file the
-/// name `path` with a hard link, which fails when the name is taken: a seed that
-/// could not be written whole leaves nothing at `path`, and a file that is there
-/// is never written to.
 fn write_new(path: &Path, seed: [u8; 32]) -> Result<(), Failure> {
     let cannot = |e: std::io::Error| Failure::new(format!("cannot create {}: {e}", path.display()));
     let mut text = seed.iter().fold(String::new(), |mut text, byte| {
@@ -61,40 +45,17 @@ fn write_new(path: &Path, seed: [u8; 32]) -> Result<(), Failure> {
     placed.map_err(cannot)
 }
 
-/// The permission bits of the file at `path` if its group or others can read,
-/// write or execute it; `None` if only its owner can, or if the file cannot be
-/// looked at, which reading it then reports.
-///
-/// ```
-/// assert_eq!(meshd::keys::exposed("/nonexistent/seed".as_ref()), None);
-/// ```
 #[must_use]
 pub fn exposed(path: &Path) -> Option<u32> {
     let mode = std::fs::metadata(path).ok()?.mode() & 0o777;
     (mode & GROUP_AND_OTHERS != 0).then_some(mode)
 }
 
-/// Reads 32 bytes written as 64 hex digits, with any whitespace around them.
-///
-/// ```
-/// let seed = meshd::keys::parse_seed(&format!("  {}\n", "0a".repeat(32)))?;
-/// assert_eq!(seed, [10; 32]);
-/// # Ok::<(), meshd::Failure>(())
-/// ```
-///
-/// # Errors
-///
-/// A [`Failure`] if the text is not 64 hex digits.
 pub fn parse_seed(text: &str) -> Result<[u8; 32], Failure> {
     bytes32(text.trim())
         .ok_or_else(|| Failure::new("a seed is 64 hex digits (32 bytes)".to_owned()))
 }
 
-/// Reads the seed in the file at `path`.
-///
-/// # Errors
-///
-/// A [`Failure`] if the file cannot be read or does not hold a seed.
 pub fn read_seed(path: &Path) -> Result<[u8; 32], Failure> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Failure::new(format!("cannot read {}: {e}", path.display())))?;

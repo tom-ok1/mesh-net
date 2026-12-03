@@ -1,31 +1,3 @@
-//! The link layer of a cell played on network namespaces, recorded beside the
-//! cell's node logs. Every file of a cell is named from its stem,
-//! `<scenario>-<seed>`, as its node logs are, so they sort together ([`Files`]):
-//!
-//! - `<stem>.n<i>.neigh.log`: `ip -6 -s neigh show` in node i's namespace when the
-//!   cell starts, then every change of its neighbour table that `ip -ts -6 monitor
-//!   neigh` reports, stamped with the wall time, then `ip -6 -s neigh show` again
-//!   when the cell ends;
-//! - `<stem>.n<i>.qdisc.log`: once a second, the wall time and `tc -s qdisc show`,
-//!   each qdisc of the namespace with what it sent, dropped and holds;
-//! - `<stem>.n<i>.counters.log`: `ip -6 -s -s ntable show` when the cell starts and
-//!   when it ends, and the counters of `nstat` that [`kept`] keeps when it ends;
-//! - `<stem>.clock.log`: the wall time at which the cell's clock read 0, and the
-//!   one at which it read its last value;
-//! - `<stem>.link-layer.txt`: the digest of all of them ([`super::link_digest`]).
-//!
-//! Nothing of it runs in the player's thread while the cell plays. The monitor and
-//! the sampler are processes of their own, started once the testbed is made and
-//! before the first node, each leading a process group of its own, and stopped and
-//! reaped after the last node and before the testbed is removed; the snapshots are
-//! taken before the cell's clock starts and after it stops, and the two lines of
-//! the clock file are appended when it starts and when it stops. Every wall time
-//! is in UTC: `date` stamps the samples and `ip -ts` the monitor's lines with `TZ`
-//! set to it ([`ZONE`]), and the harness reads the wall clock for the clock file in
-//! [`wall_time`] alone, an exception to R-001 that labels a file and decides
-//! nothing. What cannot be recorded is said once a cell on stderr and changes
-//! nothing else.
-
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -41,23 +13,14 @@ use super::netns::{Invocation, Names};
 use super::say;
 use super::transcript::Millis;
 
-/// How long a snapshot may take before it is given up.
 const SNAPSHOT_WITHIN: Duration = Duration::from_secs(5);
 
-/// How long a process may take to end once asked to, before it is killed, and to
-/// be reaped once killed.
 const STOP_WITHIN: Duration = Duration::from_secs(2);
 
-/// The form of the wall time the sampler writes, as `ip -ts` prints it and
-/// [`stamp`] writes it, to the nanosecond.
 const STAMP: &str = "+[%Y-%m-%dT%H:%M:%S.%N]";
 
-/// The time zone of every wall time of the record, UTC, as `TZ` names it: the
-/// monitor and the sampler run with it, and [`stamp`] writes in it, so that the
-/// digest lines them up whatever the host's own zone.
 const ZONE: &str = "UTC0";
 
-/// The heading of each part of the files, which the digest finds them by.
 pub(crate) const NEIGHBOURS_AT_START: &str = "== neighbours at the start";
 pub(crate) const TRANSITIONS: &str = "== transitions";
 pub(crate) const NEIGHBOURS_AT_END: &str = "== neighbours at the end";
@@ -67,35 +30,24 @@ pub(crate) const NSTAT_AT_END: &str = "== nstat at the end";
 pub(crate) const SAMPLES: &str = "== samples";
 pub(crate) const CLOCK: &str = "== the cell's clock";
 
-/// What a recording runs in one node's namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeCommands {
-    /// Runs until stopped, writing every change of the neighbour table.
     pub(crate) monitor: Invocation,
-    /// Runs until stopped, writing the qdiscs once a second.
     pub(crate) sampler: Invocation,
-    /// The neighbour table, when the cell starts and when it ends.
     pub(crate) neighbours: Invocation,
-    /// The neighbour table's parameters and statistics, when the cell starts and
-    /// when it ends.
     pub(crate) ntable: Invocation,
-    /// The kernel's counters, when the cell ends.
     pub(crate) nstat: Invocation,
 }
 
-/// What a recording runs: [`commands`] on namespaces, stand-ins in the tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Commands {
     pub(crate) nodes: Vec<NodeCommands>,
 }
 
-/// The sampler's loop: the wall time, then every qdisc of the namespace with its
-/// counters, once a second.
 fn sample_loop() -> String {
     format!("while :; do date '{STAMP}'; tc -s qdisc show; sleep 1; done")
 }
 
-/// The wall time now, which stamps the clock file.
 #[expect(
     clippy::disallowed_methods,
     reason = "R-001: the wall time only labels the clock file of a cell the netns harness plays in real time, to line the cell's clock up with the stamps of `ip -ts` and `date`; no cell's behaviour or verdict depends on it"
@@ -104,8 +56,6 @@ fn wall_time() -> SystemTime {
     SystemTime::now()
 }
 
-/// `at` in UTC, in the form of [`STAMP`] and `ip -ts`:
-/// `[YYYY-MM-DDTHH:MM:SS.nnnnnnnnn]`. A time before 1970 is written as 1970.
 fn stamp(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = since.as_secs();
@@ -120,8 +70,6 @@ fn stamp(at: SystemTime) -> String {
     )
 }
 
-/// The date of the proleptic Gregorian calendar `days` days after 1970-01-01:
-/// year, month and day.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let days = days + 719_468;
     let era = days / 146_097;
@@ -139,10 +87,6 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (era * 400 + year_of_era + u64::from(month <= 2), month, day)
 }
 
-/// What the recording of a cell of `nodes` nodes runs in the namespaces of
-/// `names`. The monitor's output is line-buffered (`stdbuf -oL`), so that a monitor
-/// ended by a signal has written every line; the sampler runs at the lowest
-/// priority (`nice -n 19`), so that it yields to the nodes and the player.
 pub(crate) fn commands(names: &Names, nodes: usize) -> Commands {
     let sample = sample_loop();
     let nodes = (0..nodes)
@@ -171,9 +115,6 @@ pub(crate) fn commands(names: &Names, nodes: usize) -> Commands {
     Commands { nodes }
 }
 
-/// Sends `signal` to the process groups `groups`, which the diagnostics lead, so
-/// that the commands a shell runs get it too; `None` when there is none. Group 0 and
-/// group 1 are never signalled: `kill -- -1` reaches every process.
 pub(crate) fn signal(signal: &str, groups: &[u32]) -> Option<Invocation> {
     let groups = groups
         .iter()
@@ -190,10 +131,6 @@ pub(crate) fn signal(signal: &str, groups: &[u32]) -> Option<Invocation> {
     })
 }
 
-/// Whether the counter `name` of `nstat` is one the record keeps: every ICMP
-/// counter of IPv6, neighbour solicitations and advertisements among them, and
-/// those of IPv6 and of UDP over IPv6 that count packets discarded, unroutable, in
-/// error or to no port.
 pub(crate) fn kept(name: &str) -> bool {
     const LOST: [&str; 6] = [
         "Discards",
@@ -208,8 +145,6 @@ pub(crate) fn kept(name: &str) -> bool {
             && LOST.iter().any(|word| name.contains(word)))
 }
 
-/// The lines of `nstat`'s output the record keeps: its headings and the counters
-/// [`kept`] keeps.
 pub(crate) fn kept_lines(nstat: &str) -> String {
     nstat
         .lines()
@@ -218,7 +153,6 @@ pub(crate) fn kept_lines(nstat: &str) -> String {
         .collect()
 }
 
-/// The files of one cell's record, in the directory of its profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Files {
     dir: PathBuf,
@@ -257,8 +191,6 @@ impl Files {
         self.named("link-layer.txt")
     }
 
-    /// The digest of the files of a cell of `nodes` nodes, as they are on disk; a
-    /// file that is missing reads as empty.
     pub(crate) fn digest_of(&self, nodes: usize) -> String {
         let texts: Vec<[String; 3]> = (0..nodes)
             .map(|node| {
@@ -281,8 +213,6 @@ impl Files {
     }
 }
 
-/// The text of the file at `path`, bytes that are not UTF-8 replaced; empty when
-/// it cannot be read.
 fn text_of(path: &Path) -> String {
     std::fs::read(path).map_or_else(
         |_| String::new(),
@@ -290,8 +220,6 @@ fn text_of(path: &Path) -> String {
     )
 }
 
-/// What could not be recorded in a cell: each kind once, with the nodes it failed
-/// on and the first reason.
 #[derive(Debug, Default)]
 struct Problems(BTreeMap<&'static str, (Vec<String>, String)>);
 
@@ -314,21 +242,16 @@ impl Problems {
     }
 }
 
-/// One diagnostic that runs until stopped.
 #[derive(Debug)]
 struct Running {
     what: &'static str,
     node: Option<usize>,
     child: Child,
-    /// The process group it leads: its process id.
     group: u32,
-    /// Where its stdout and stderr go.
     file: PathBuf,
 }
 
 impl Running {
-    /// Starts `call` in [`ZONE`] with its stdout and stderr appended to `file`,
-    /// leading a process group of its own.
     fn spawn(
         what: &'static str,
         node: Option<usize>,
@@ -370,7 +293,6 @@ impl Running {
     }
 }
 
-/// Runs `call` to its end, within [`SNAPSHOT_WITHIN`], and returns its stdout.
 async fn snapshot(call: &Invocation) -> Result<String, String> {
     let output = tokio::process::Command::new(call.program)
         .args(&call.args)
@@ -394,13 +316,10 @@ async fn snapshot(call: &Invocation) -> Result<String, String> {
     }
 }
 
-/// Runs every one of `calls` at once.
 async fn snapshots<'a>(calls: impl Iterator<Item = &'a Invocation>) -> Vec<Result<String, String>> {
     join_all(calls.map(snapshot)).await
 }
 
-/// A part of a file: its heading, the command, and what the command wrote, or why
-/// it wrote nothing.
 fn part(heading: &str, call: &Invocation, result: Result<&str, &str>) -> String {
     let body = match result {
         Ok(out) if out.is_empty() || out.ends_with('\n') => out.to_owned(),
@@ -418,8 +337,6 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
         .write_all(text.as_bytes())
 }
 
-/// Sends `signal` to the groups of `running`; with no `kill` to send it, the
-/// leaders are killed alone.
 fn send(signal: &str, running: &mut [Running], problems: &mut Problems) {
     let groups: Vec<u32> = running.iter().map(|each| each.group).collect();
     let Some(call) = self::signal(signal, &groups) else {
@@ -439,15 +356,11 @@ fn send(signal: &str, running: &mut [Running], problems: &mut Problems) {
     }
 }
 
-/// Waits for every one of `running`, [`STOP_WITHIN`] at most.
 async fn reap(running: &mut [Running]) {
     let waits = join_all(running.iter_mut().map(|each| each.child.wait()));
     let _ = tokio::time::timeout(STOP_WITHIN, waits).await;
 }
 
-/// Stops and reaps every diagnostic of `running`: each is sent SIGTERM, with what
-/// its shell runs, and what still runs [`STOP_WITHIN`] later is sent SIGKILL. A
-/// diagnostic that had ended before it was asked to is a problem.
 async fn stop(running: &mut Vec<Running>, problems: &mut Problems) {
     let mut live = Vec::new();
     for mut each in running.drain(..) {
@@ -490,25 +403,17 @@ fn still(mut each: Running) -> Option<Running> {
     each.running().then_some(each)
 }
 
-/// The link layer of one cell being recorded: started with [`Recording::start`] once
-/// the testbed is made, told the cell's clock with [`Recording::mark`], and ended
-/// with [`Recording::finish`] before the testbed is removed. Dropped before that,
-/// as when the run is interrupted, it kills what it started.
 #[derive(Debug)]
 pub(crate) struct Recording {
     cell: String,
     commands: Commands,
     files: Files,
     running: Vec<Running>,
-    /// Whether the clock file takes lines: not once one could not be written.
     clock: bool,
     problems: Problems,
 }
 
 impl Recording {
-    /// Takes the snapshots of the start, starts the monitors and the samplers, and
-    /// begins the clock file; what cannot start is a problem, said by
-    /// [`Recording::finish`].
     pub(crate) async fn start(commands: Commands, files: Files, cell: String) -> Recording {
         let mut recording = Recording {
             cell,
@@ -586,8 +491,6 @@ impl Recording {
         }
     }
 
-    /// Appends `now`, the time of the cell, to the clock file after the wall time:
-    /// one small write, no process and no wait.
     pub(crate) fn mark(&mut self, now: Millis) {
         if !self.clock {
             return;
@@ -600,9 +503,6 @@ impl Recording {
         }
     }
 
-    /// Marks `now`, the cell's last time, takes the snapshots of the end, stops and
-    /// reaps every process it started, writes the digest, and says what could not be
-    /// recorded; returns the lines it said.
     pub(crate) async fn finish(mut self, now: Millis) -> Vec<String> {
         self.mark(now);
         let nodes = &self.commands.nodes;
@@ -705,12 +605,10 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
-    /// Whether a line of the file at `path` starts with `start`.
     fn has_line(path: &Path, start: &str) -> bool {
         read(path).lines().any(|line| line.starts_with(start))
     }
 
-    /// Whether process `pid` is gone or a zombie, as `ps` sees it.
     fn gone(pid: &str) -> bool {
         let out = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
@@ -720,7 +618,6 @@ mod tests {
         state.trim().is_empty() || state.trim().starts_with('Z')
     }
 
-    /// Whether `condition` holds within five seconds, looked at every 20 ms.
     async fn within_5_s(mut condition: impl FnMut() -> bool) -> bool {
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         for _ in 0..250 {
@@ -732,7 +629,6 @@ mod tests {
         false
     }
 
-    /// The word after `key` in the first line of `text` that has it.
     fn after(text: &str, key: &str) -> String {
         text.lines()
             .find_map(|line| line.strip_prefix(key))
@@ -781,8 +677,6 @@ mod tests {
         );
     }
 
-    /// The clock file's wall time is UTC in the form `ip -ts` and the sampler write,
-    /// to the nanosecond, on the proleptic Gregorian calendar.
     #[test]
     fn the_wall_time_is_written_in_utc_as_ip_ts_writes_it() {
         let at = |seconds, nanos| stamp(UNIX_EPOCH + Duration::new(seconds, nanos));
@@ -800,8 +694,6 @@ mod tests {
         assert_eq!(stamp(before_1970), "[1970-01-01T00:00:00.000000000]");
     }
 
-    /// `date`, run in [`ZONE`] as the sampler is, writes the minute that [`stamp`]
-    /// writes of the wall time on this host, whatever the host's own zone.
     #[test]
     fn date_in_the_zone_of_the_diagnostics_agrees_with_the_clock_file() {
         let minute = |stamp: String| stamp.get(1..17).unwrap().to_owned();
@@ -844,8 +736,6 @@ mod tests {
         );
     }
 
-    /// The counters of a hand-made `nstat -asz`, in its format: a heading, then a
-    /// name, the absolute value and a rate a line.
     #[test]
     fn the_counters_kept_are_icmpv6_and_the_lost_packets_of_ipv6_and_udp() {
         let nstat = "\
@@ -882,14 +772,9 @@ Udp6NoPorts                     0                  0.0
         assert!(!kept("Ip6OutRequests") && !kept("UdpInErrors"));
     }
 
-    /// The change node 0's stand-in monitor writes.
     const TRANSITION: &str =
         "[2026-11-30T10:00:33.001207] fe80::1 dev ddil1 lladdr 02:00:00:00:00:01 PROBE";
 
-    /// Two nodes of stand-ins: node 0's monitor writes [`TRANSITION`] and the time
-    /// zone it runs in, and runs with a child of its shell, and its snapshots answer;
-    /// node 1's monitor ends at once, as one whose `stdbuf` is missing would, its
-    /// ntable snapshot fails and its `nstat` does not exist.
     fn stand_ins() -> Commands {
         let node = |monitor: Invocation, ntable: Invocation, nstat: Invocation| NodeCommands {
             monitor,
@@ -925,9 +810,6 @@ Udp6NoPorts                     0                  0.0
         }
     }
 
-    /// A cell of two nodes recorded with [`stand_ins`] on any system. Every file is
-    /// written with its parts, the problems are said once each, the digest is
-    /// written, and when `finish` returns nothing it started runs.
     #[tokio::test]
     async fn a_recording_writes_its_files_and_leaves_nothing_running() {
         let dir = report("lifecycle");
@@ -1029,8 +911,6 @@ Udp6NoPorts                     0                  0.0
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A sampler that ignores SIGTERM, with what its shell runs, is killed
-    /// [`STOP_WITHIN`] later, and `finish` still ends.
     #[tokio::test]
     async fn a_diagnostic_that_ignores_sigterm_is_killed() {
         let dir = report("stubborn");
@@ -1061,8 +941,6 @@ Udp6NoPorts                     0                  0.0
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Dropped before `finish`, as when the run is interrupted or fails mid-cell, a
-    /// recording kills the process groups it started.
     #[tokio::test]
     async fn a_recording_dropped_mid_cell_kills_what_it_started() {
         let dir = report("dropped");

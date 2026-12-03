@@ -95,8 +95,6 @@ impl Traces {
         self.touched.insert(id);
     }
 
-    /// Emits what the engine dropped as a WARN: one that names a task inside the
-    /// task's span when one is open, never opening one, and else where it is.
     pub(crate) fn diagnostic(&self, diagnostic: &Diagnostic) {
         match diagnostic {
             Diagnostic::EntityDropped {
@@ -177,7 +175,6 @@ impl Traces {
         }
     }
 
-    /// The span of task `id` if one is open, else the current one.
     fn open_span(&self, id: &TaskId) -> Span {
         self.tasks
             .get(id)

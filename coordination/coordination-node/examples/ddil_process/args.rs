@@ -1,5 +1,3 @@
-//! The command line of both roles, parsed without touching the system.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -46,7 +44,6 @@ exit codes: 0 every verdict as expected, 1 a verdict differs, 2 usage,
   3 not Linux (use --local), 4 this system cannot make namespaces or shape links,
   5 a scenario could not be played, 6 a node failed, 130 interrupted";
 
-/// What the program was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mode {
     Help,
@@ -56,7 +53,6 @@ pub(crate) enum Mode {
     Node(NodeArgs),
 }
 
-/// Who plays the scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
     Netns,
@@ -67,22 +63,16 @@ pub(crate) enum Backend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
     pub(crate) backend: Backend,
-    /// The node program; `None` for this program.
     pub(crate) node: Option<PathBuf>,
     pub(crate) report: PathBuf,
-    /// Only these scenarios, when not empty.
     pub(crate) scenarios: Vec<String>,
-    /// Only these profiles, when not empty.
     pub(crate) profiles: Vec<String>,
-    /// Only this share of the cells the filters select, when given.
     pub(crate) partition: Option<Partition>,
     pub(crate) seed: u64,
     pub(crate) base_port: u16,
-    /// The level every node process logs this repository's events from.
     pub(crate) log: LevelFilter,
 }
 
-/// Where a node's key seed comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Seed {
     Hex(String),
@@ -91,19 +81,15 @@ pub(crate) enum Seed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeArgs {
-    /// The node's index in the scenario.
     pub(crate) index: usize,
-    /// Every node's member record, by index, in hex.
     pub(crate) members: Vec<MemberRecord>,
     pub(crate) seed: Seed,
     pub(crate) listen: SocketAddr,
     pub(crate) dial: Vec<SocketAddr>,
     pub(crate) discover: bool,
-    /// The level the process logs this repository's events from, on stderr.
     pub(crate) log: LevelFilter,
 }
 
-/// The default directory of the reports, under the target directory.
 pub(crate) const DEFAULT_REPORT: &str = "target/verify/ddil-netns";
 const DEFAULT_BASE_PORT: u16 = 47_300;
 const DEFAULT_LOG: LevelFilter = LevelFilter::INFO;
@@ -218,7 +204,6 @@ fn address(text: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("`{text}` is not an address such as [::]:7300"))
 }
 
-/// 32 bytes from 64 hex digits.
 pub(crate) fn bytes32(text: &str) -> Result<[u8; 32], String> {
     let text = text.trim();
     let bad = || format!("`{text}` is not 64 hex digits");

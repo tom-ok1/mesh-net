@@ -1,6 +1,3 @@
-//! The Unix domain socket meshd serves on: whoever may open the
-//! file may use the node.
-
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +10,6 @@ use tonic::transport::Server;
 
 use crate::MeshService;
 
-/// A Unix domain socket bound for meshd. Binding fails if the path exists; the file
-/// is removed when the socket, or the [`serve`] that took it, is dropped.
 #[derive(Debug)]
 pub struct Socket {
     listener: UnixListener,
@@ -31,12 +26,6 @@ impl Drop for SocketFile {
 }
 
 impl Socket {
-    /// Binds a socket at `path`, with the permissions the process's umask gives
-    /// it. Must be called inside a tokio runtime.
-    ///
-    /// # Errors
-    ///
-    /// The error of the bind: among others, the path exists.
     pub fn bind(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let listener = UnixListener::bind(&path)?;
@@ -46,20 +35,12 @@ impl Socket {
         })
     }
 
-    /// The socket's path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.file.0
     }
 }
 
-/// Serves the service over `node` on `socket` until `shutdown` resolves, then stops
-/// taking connections and returns once the calls in progress have ended. The
-/// socket's file is removed when it returns or is dropped.
-///
-/// # Errors
-///
-/// The transport's error.
 pub async fn serve(
     node: CoordinationHandle,
     socket: Socket,

@@ -11,226 +11,120 @@ use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Cancel, Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
 
-/// How long a task is kept after it ends, or after its author reported it lost.
 pub const TASK_RETENTION_MS: u64 = 60_000;
 
-/// How long the owner of a task may stay unreachable before the author reports the
-/// task lost (A7).
 pub const TASK_LOST_GRACE_MS: u64 = 60_000;
 
-/// The deadline of the request that carries a DONE Status to the author.
 pub const TASK_DONE_DEADLINE_MS: u64 = 60_000;
 
-/// The shortest deadline of a Cancel request. It waits longer while the Create
-/// can still arrive (A4).
 pub const TASK_CANCEL_DEADLINE_MS: u64 = 60_000;
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-/// An entity as this node holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityRecord {
-    /// The id: the topic its publish was delivered on.
     pub id: EntityId,
-    /// The node whose publish carried it, verified by the mesh.
     pub owner: NodeId,
-    /// The envelope and body.
     pub entity: Entity,
-    /// When this node forgets it, by this node's clock.
     pub expires_at: Time,
 }
 
-/// What an application publishes. The engine assigns the version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEntity {
-    /// The id.
     pub id: EntityId,
-    /// How the body is decoded.
     pub kind: EntityKind,
-    /// How long receivers keep it. Carried in whole milliseconds, rounded up.
     pub lifetime: Duration,
-    /// The task kinds this node takes for it.
     pub accepts: Vec<TaskKind>,
-    /// Off to delete it logically.
     pub live: bool,
-    /// The application's bytes.
     pub body: Vec<u8>,
 }
 
-/// What an application asks of an entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
-    /// The entity it is for.
     pub assignee: EntityId,
-    /// What it asks for.
     pub kind: TaskKind,
-    /// How long it may wait for an agent, and the deadline of its Create request.
-    /// Carried in whole milliseconds, rounded up.
     pub lifetime: Duration,
-    /// The parameters.
     pub spec: Vec<u8>,
 }
 
-/// A task as this node holds it, as its author or its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskView {
-    /// The task.
     pub id: TaskId,
-    /// The node that created it.
     pub author: NodeId,
-    /// The node that holds it and whose agent runs it.
     pub owner: NodeId,
-    /// The entity it is for.
     pub assignee: EntityId,
-    /// What it asks for.
     pub kind: TaskKind,
-    /// Where it is, as far as this node knows.
     pub state: TaskState,
-    /// The parameters, fixed at creation.
     pub spec: Vec<u8>,
-    /// The agent's latest detail: while RUNNING a feedback, in a DONE the agent
-    /// wrote a result, in a DONE the engine wrote nothing.
     pub detail: Vec<u8>,
-    /// At the author: it asked the owner to cancel the task. At the owner: the
-    /// author asked while the task was RUNNING, and the agent was told
-    ///. Not a state of the task.
     pub cancel_requested: bool,
-    /// At the author only: it has reason to think the owner does not hold the task
-    /// (T7). Not a state: a Status that arrives later is applied and
-    /// clears it.
     pub lost: bool,
 }
 
-/// Something that changed, for readers, subscriptions and task watches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// An entity was published here or applied from another node. A record with the
-    /// live flag off is a deletion.
     EntityChanged(EntityRecord),
-    /// An entity's record expired and was forgotten.
-    EntityExpired {
-        /// The entity.
-        id: EntityId,
-        /// Its last owner.
-        owner: NodeId,
-    },
-    /// A task this node authored or owns changed.
+    EntityExpired { id: EntityId, owner: NodeId },
     TaskChanged(TaskView),
-    /// A PENDING task arrived for an entity this node owns: hand it to the agent.
     TaskOffered(TaskView),
-    /// The author of a RUNNING task this node owns asked to cancel it: tell the
-    /// agent. Reported once per task.
     TaskCancelRequested(TaskView),
-    /// The author has reason to think the owner does not hold the task. Reported
-    /// once each time the task becomes lost.
     TaskLost(TaskView),
 }
 
-/// Why a task's request was made: a task has at most one request of each purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Purpose {
-    /// The author's Create, answered with a Status.
     Create,
-    /// The author's Cancel, answered with a Status.
     Cancel,
-    /// The owner's DONE Status, answered with a Receipt.
     Done,
 }
 
-/// The engine's name for one of its requests. The driver maps it to
-/// the messaging layer's request id and hands the result back with it.
-///
-/// ```
-/// use coordination_proto::{Purpose, RequestTag, TaskId};
-///
-/// let tag = RequestTag { task: TaskId::from_bytes([1; 16]), purpose: Purpose::Create };
-/// assert!(tag < RequestTag { purpose: Purpose::Done, ..tag });
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestTag {
-    /// The task the request is about.
     pub task: TaskId,
-    /// What it is for.
     pub purpose: Purpose,
 }
 
-/// What the engine asks its runtime to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// Subscribe the mesh to `0`: the first subscription to this pattern opened.
     Subscribe(Pattern),
-    /// Unsubscribe the mesh from `0`: the last subscription to this pattern closed.
     Unsubscribe(Pattern),
-    /// Publish `payload` on `topic` with the mesh.
     Publish {
-        /// The entity's id.
         topic: Topic,
-        /// An encoded message.
         payload: Vec<u8>,
     },
-    /// Report a change to readers.
     Event(Event),
-    /// Open `channel` toward `peer`: a task is stored here.
     OpenChannel {
-        /// The other end of the task.
         peer: NodeId,
-        /// The task's channel.
         channel: ChannelId,
     },
-    /// Close `channel` toward `peer`: the task is forgotten here.
     CloseChannel {
-        /// The other end of the task.
         peer: NodeId,
-        /// The task's channel.
         channel: ChannelId,
     },
-    /// Send a request. Its one result goes back to the engine with `tag`, through
-    /// [`Engine::handle_answered`] or [`Engine::handle_timed_out`], unless the engine
-    /// gives it up with [`Output::Abandon`] first; a request the mesh refuses at once
-    /// is given back as a timeout.
     Request {
-        /// The destination.
         dst: NodeId,
-        /// The task's channel.
         channel: ChannelId,
-        /// An encoded message.
         payload: Vec<u8>,
-        /// How long the mesh may try.
         deadline: Duration,
-        /// The engine's name for the request.
         tag: RequestTag,
     },
-    /// Give up the request `tag`, which [`Output::Request`] asked for: the driver
-    /// abandons the mesh's request it mapped to `tag`, if it has not ended
-    /// (A11). The engine has ended the request already and waits for
-    /// no result of it; one that still comes is ignored and counted.
     Abandon {
-        /// The engine's name for the request.
         tag: RequestTag,
     },
-    /// Send a notification. A failure is ignored: the next Status makes up for it.
     Notify {
-        /// The destination.
         dst: NodeId,
-        /// The task's channel.
         channel: ChannelId,
-        /// An encoded message.
         payload: Vec<u8>,
     },
-    /// Something the engine dropped, and why. The runtime has nothing
-    /// to do but report it.
     Diagnostic(Diagnostic),
 }
 
-/// Why a publish failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PublishError {
-    /// Another node with a lower id holds this entity.
     OwnedElsewhere(NodeId),
-    /// The message would not fit one payload, or lists more than 255 accepted kinds.
     TooLarge,
 }
 
@@ -247,13 +141,9 @@ impl fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// Why a subscription could not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SubscribeError {
-    /// No subscription to the pattern is open yet and [`MAX_SUBSCRIPTIONS`] other
-    /// patterns have one: the mesh holds no more. Subscribe to a prefix that covers
-    /// them instead.
     TooManyPatterns,
 }
 
@@ -270,15 +160,11 @@ impl fmt::Display for SubscribeError {
 
 impl std::error::Error for SubscribeError {}
 
-/// Why a task could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CreateError {
-    /// This node holds no record of the assignee.
     UnknownAssignee,
-    /// The assignee does not accept the kind.
     KindNotAccepted,
-    /// The Create would not fit one payload.
     TooLarge,
 }
 
@@ -294,13 +180,10 @@ impl fmt::Display for CreateError {
 
 impl std::error::Error for CreateError {}
 
-/// Why a cancel could not be asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancelError {
-    /// This node did not author the task, or has forgotten it.
     UnknownTask,
-    /// The task is DONE.
     Ended,
 }
 
@@ -315,21 +198,11 @@ impl fmt::Display for CancelError {
 
 impl std::error::Error for CancelError {}
 
-/// Why an agent's update was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UpdateError {
-    /// This node does not own the task.
     UnknownTask,
-    /// The task would move backwards, change after DONE, change its detail while
-    /// PENDING, or end as cancelled when its author has not asked.
-    InvalidTransition {
-        /// Its state now.
-        from: TaskState,
-        /// The state asked for.
-        to: TaskState,
-    },
-    /// The Status would not fit one payload.
+    InvalidTransition { from: TaskState, to: TaskState },
     TooLarge,
 }
 
@@ -347,30 +220,16 @@ impl fmt::Display for UpdateError {
 
 impl std::error::Error for UpdateError {}
 
-/// Messages dropped since start, by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Counters {
-    /// Entities that lost to the record held.
     pub entities_dropped: u64,
-    /// Creates that failed the owner's checks, answered unknown.
     pub creates_dropped: u64,
-    /// Cancels that failed the owner's checks, answered unknown.
     pub cancels_dropped: u64,
-    /// Statuses not applied: wrong sender or channel, unknown task, inconsistent,
-    /// behind, or after DONE.
     pub statuses_dropped: u64,
-    /// Answers to a request this node no longer waits for, or that do not decode as
-    /// an answer about the request's task.
     pub answers_dropped: u64,
-    /// Payloads that did not decode, a message on the wrong path, or an entity whose
-    /// topic is not UTF-8.
     pub undecodable: u64,
-    /// Entities delivered for an id no open subscription covers, as when one closes
-    /// while a publish is on its way.
     pub unsubscribed: u64,
-    /// Entity bodies an application's type could not decode, as reported with
-    /// [`Engine::count_undecodable_bodies`].
     pub bodies_undecodable: u64,
 }
 
@@ -422,30 +281,6 @@ impl Authored {
     }
 }
 
-/// The coordination state machine of one node.
-/// Sans-IO: deliveries, results of requests, notices about other nodes, local
-/// requests and the time are inputs; publishes, requests, notifications, channels
-/// and events are outputs.
-///
-/// ```
-/// use std::time::Duration;
-///
-/// use model::NodeId;
-/// use coordination_proto::{Engine, EntityId, EntityKind, NewEntity, Output, Time};
-///
-/// let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
-/// let record = engine.publish_entity(Time::ZERO, NewEntity {
-///     id: EntityId::new("drone-a")?,
-///     kind: EntityKind::from_raw(1),
-///     lifetime: Duration::from_millis(10_000),
-///     accepts: vec![],
-///     live: true,
-///     body: b"at home".to_vec(),
-/// })?;
-/// assert_eq!(record.entity.version, 1_000_000);
-/// assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 #[derive(Debug, Clone)]
 pub struct Engine {
     me: NodeId,
@@ -462,10 +297,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// An engine for node `me`. `wall_clock_ms` is read once at process start and
-    /// seeds the entity versions; `seed` seeds the task ids and must differ between
-    /// two starts of the same node. It knows of no reachable node until told with
-    /// [`Engine::handle_reachable`].
     #[must_use]
     pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
         Self {
@@ -483,43 +314,29 @@ impl Engine {
         }
     }
 
-    /// This node.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.me
     }
 
-    /// Messages dropped so far.
     #[must_use]
     pub fn counters(&self) -> Counters {
         self.tally.counters()
     }
 
-    /// Counts entity bodies that an application's type could not decode. The engine
-    /// never decodes a body; the typed entry reports them here.
     pub fn count_undecodable_bodies(&mut self, n: u64) {
         self.tally.bodies_undecodable(n);
     }
 
-    /// The next output, if any.
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
 
-    /// The requests this node sent whose result it still waits for, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<RequestTag> {
         self.requests.iter().copied().collect()
     }
 
-    /// Opens a subscription to `pattern` over entity ids. The first subscription to a
-    /// pattern asks the mesh to subscribe to it with [`Output::Subscribe`]; from then
-    /// on this node holds the records the pattern covers.
-    ///
-    /// # Errors
-    ///
-    /// [`SubscribeError::TooManyPatterns`] if no subscription to `pattern` is open
-    /// yet and [`MAX_SUBSCRIPTIONS`] other patterns have one.
     pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), SubscribeError> {
         if let Some(count) = self.subscriptions.get_mut(&pattern) {
             *count = count.saturating_add(1);
@@ -533,9 +350,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Closes one subscription to `pattern`. When the last one closes the mesh is
-    /// asked to unsubscribe with [`Output::Unsubscribe`], and every record no other
-    /// subscription covers is forgotten at once, unless this node publishes it.
     pub fn unsubscribe(&mut self, pattern: &Pattern) {
         let Some(count) = self.subscriptions.get_mut(pattern) else {
             return;
@@ -553,30 +367,24 @@ impl Engine {
         });
     }
 
-    /// The patterns subscribed to, each with the number of subscriptions open on it.
     pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
         self.subscriptions.iter().map(|(p, n)| (p, *n))
     }
 
-    /// Whether an open subscription covers `id`.
     #[must_use]
     pub fn subscribed(&self, id: &EntityId) -> bool {
         self.subscriptions.keys().any(|p| p.matches(id.topic()))
     }
 
-    /// The unexpired record of `id`.
     #[must_use]
     pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
         self.entities.get(id).filter(|r| r.expires_at > now)
     }
 
-    /// Every unexpired record, by id: the ones this node publishes and the ones its
-    /// open subscriptions cover.
     pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
         self.entities.values().filter(move |r| r.expires_at > now)
     }
 
-    /// The task `id`, if this node authored or owns it.
     #[must_use]
     pub fn task(&self, id: &TaskId) -> Option<TaskView> {
         self.owned
@@ -585,7 +393,6 @@ impl Engine {
             .or_else(|| self.authored.get(id).map(|a| a.view.clone()))
     }
 
-    /// Every task this node authored or owns.
     #[must_use]
     pub fn tasks(&self) -> Vec<TaskView> {
         let mut all: Vec<TaskView> = self.owned.values().map(|o| o.view.clone()).collect();
@@ -593,8 +400,6 @@ impl Engine {
         all
     }
 
-    /// The PENDING tasks this node owns whose deadline has not passed at `now`, for
-    /// an agent that attaches.
     #[must_use]
     pub fn pending(&self, now: Time) -> Vec<TaskView> {
         self.owned
@@ -604,14 +409,6 @@ impl Engine {
             .collect()
     }
 
-    /// Publishes an entity from this node with the next version, on the topic that is
-    /// its id.
-    ///
-    /// # Errors
-    ///
-    /// [`PublishError::OwnedElsewhere`] if a node with a lower id holds it, which
-    /// this node learns only while it subscribes to the id, and
-    /// [`PublishError::TooLarge`] if it does not fit one payload.
     pub fn publish_entity(
         &mut self,
         now: Time,
@@ -653,9 +450,6 @@ impl Engine {
         Ok(record)
     }
 
-    /// Takes a publish the mesh delivered, whose origin it verified. The topic of an
-    /// entity's publish is its id. A topic that is not UTF-8 is
-    /// dropped and counted, and so is an id no open subscription covers.
     pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
         if origin == self.me {
             return;
@@ -705,13 +499,6 @@ impl Engine {
         self.event(Event::EntityChanged(record));
     }
 
-    /// Takes one copy of a request to this node and returns the response, which the
-    /// driver sends once it has taken every output this call queued, so that a
-    /// channel opened here is open when the response leaves. `claimed` is the sender
-    /// the frame names, `remaining` the time the request had left when this copy
-    /// was sent. A Create or a Cancel is answered with the task's Status or
-    /// unknown, a DONE Status with a receipt or unknown (O1 to O6
-    /// and A3). Anything else is answered with an empty payload and counted.
     pub fn handle_request(
         &mut self,
         now: Time,
@@ -736,8 +523,6 @@ impl Engine {
         response.encode().unwrap_or_default()
     }
 
-    /// Takes a notification to this node: a Status of a task it authored, applied by
-    /// the rules, A2. Anything else is counted.
     pub fn handle_notification(
         &mut self,
         now: Time,
@@ -762,9 +547,6 @@ impl Engine {
         }
     }
 
-    /// Takes the result of the request `tag`: its response, or `None` when the mesh
-    /// dropped the response as older than something already handed over on the
-    /// channel. Either way the request has ended.
     pub fn handle_answered(&mut self, now: Time, tag: RequestTag, payload: Option<&[u8]>) {
         if !self.requests.remove(&tag) {
             self.diagnose(Diagnostic::AnswerDropped {
@@ -797,16 +579,12 @@ impl Engine {
         }
     }
 
-    /// Takes the end of the request `tag` without an answer: it reached its
-    /// deadline, or the mesh refused it at once.
     pub fn handle_timed_out(&mut self, now: Time, tag: RequestTag) {
         if self.requests.remove(&tag) {
             self.request_timed_out(now, tag);
         }
     }
 
-    /// The mesh has a route to `node` again, or for the first time. The driver
-    /// reports every reachable node at start.
     pub fn handle_reachable(&mut self, _now: Time, node: NodeId) {
         self.reachable.insert(node);
         for a in self.authored.values_mut().filter(|a| a.view.owner == node) {
@@ -814,8 +592,6 @@ impl Engine {
         }
     }
 
-    /// The mesh has no route to `node`. A task it owns is reported lost if the node
-    /// stays unreachable for [`TASK_LOST_GRACE_MS`].
     pub fn handle_unreachable(&mut self, now: Time, node: NodeId) {
         self.reachable.remove(&node);
         for a in self
@@ -827,7 +603,6 @@ impl Engine {
         }
     }
 
-    /// `node` started again: the tasks it owns are reported lost.
     pub fn handle_restarted(&mut self, now: Time, node: NodeId) {
         let ids: Vec<TaskId> = self
             .authored
@@ -840,8 +615,6 @@ impl Engine {
         }
     }
 
-    /// The peer of `channel` started again: the task of the channel is reported lost
-    /// if `peer` owns it.
     pub fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
         let id = TaskId::from_bytes(*channel.as_bytes());
         if self.authored.get(&id).is_some_and(|a| a.view.owner == peer) {
@@ -849,16 +622,6 @@ impl Engine {
         }
     }
 
-    /// Creates a task for `new.assignee`, checked against this node's record of it,
-    /// which needs a subscription that covers the assignee unless this node publishes
-    /// it. A task for another node is stored PENDING, its channel opened and its
-    /// Create requested once with the lifetime as deadline, whether or not the owner
-    /// can be reached now (A1).
-    ///
-    /// # Errors
-    ///
-    /// [`CreateError::UnknownAssignee`], [`CreateError::KindNotAccepted`] or
-    /// [`CreateError::TooLarge`]; nothing is stored then.
     pub fn create_task(&mut self, now: Time, new: NewTask) -> Result<TaskView, CreateError> {
         let record = self
             .entity(now, &new.assignee)
@@ -926,15 +689,6 @@ impl Engine {
         Ok(view)
     }
 
-    /// The agent moves a task this node owns forward, or changes its detail while
-    /// RUNNING. A change while RUNNING notifies the author once; a move to DONE
-    /// requests that the author take it. An update that changes nothing sends
-    /// nothing (O7).
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::UnknownTask`], [`UpdateError::InvalidTransition`] or
-    /// [`UpdateError::TooLarge`]; nothing changes then.
     pub fn update_task(
         &mut self,
         now: Time,
@@ -989,17 +743,6 @@ impl Engine {
         Ok(view)
     }
 
-    /// The author asks the owner to stop task `id`, with one Cancel request; asking
-    /// again sends nothing. The request waits at least
-    /// [`TASK_CANCEL_DEADLINE_MS`], and as long as the Create can still arrive. A
-    /// task reported lost may be cancelled. For a task this node both authored and
-    /// owns the request applies here directly. The outcome tells whether the owner
-    /// cancelled it (A4).
-    ///
-    /// # Errors
-    ///
-    /// [`CancelError::UnknownTask`] if this node did not author it, and
-    /// [`CancelError::Ended`] if it is DONE; nothing is sent then.
     pub fn cancel_task(&mut self, now: Time, id: TaskId) -> Result<TaskView, CancelError> {
         self.fail_overdue(now);
         if let Some(owned) = self.owned.get(&id)
@@ -1053,8 +796,6 @@ impl Engine {
         Ok(view)
     }
 
-    /// When [`Engine::handle_timeout`] next has work, if ever. It may be at or before
-    /// the time of the last input, when a request that held a task back has ended.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         let entities = self.entities.values().map(|r| r.expires_at);
@@ -1080,10 +821,6 @@ impl Engine {
         entities.chain(owned).chain(authored).min()
     }
 
-    /// Does everything due at `now`: expires records, fails PENDING tasks at their
-    /// deadline, reports tasks lost whose owner stayed unreachable for the grace
-    /// period and forgets ended tasks, closing their channels. The only message it
-    /// can send is the DONE request of a task it failed at its deadline.
     pub fn handle_timeout(&mut self, now: Time) {
         let expired: Vec<EntityId> = self
             .entities
@@ -1156,7 +893,6 @@ impl Engine {
         self.outputs.push_back(Output::Event(event));
     }
 
-    /// Counts `diagnostic` and hands it to the runtime.
     fn diagnose(&mut self, diagnostic: Diagnostic) {
         self.tally.record(&mut self.outputs, diagnostic);
     }
@@ -1211,8 +947,6 @@ impl Engine {
         self.entity(now, id).is_some_and(|r| r.owner == self.me)
     }
 
-    /// Whether a Status of task `id` from `claimed` on `channel` was sent by the
-    /// owner of a task this node authored, on the task's channel, and else why not.
     fn sent_by_owner(
         &self,
         id: &TaskId,
@@ -1406,9 +1140,6 @@ impl Engine {
         view
     }
 
-    /// Applies an author's cancel request to a task this node owns, by its state:
-    /// a PENDING task ends cancelled, a RUNNING one is marked once and its agent
-    /// told, a DONE one is left alone. The caller answers the author.
     fn owner_cancel(&mut self, now: Time, id: TaskId) {
         self.fail_overdue(now);
         let Some(owned) = self.owned.get_mut(&id) else {
@@ -1457,8 +1188,6 @@ impl Engine {
         self.event(Event::TaskLost(view));
     }
 
-    /// Applies a Status of a task this node authored, from `src` when a notification
-    /// or a request claimed one.
     fn apply_status(&mut self, now: Time, src: Option<NodeId>, status: TaskStatus) {
         let task = status.task;
         let Some(a) = self.authored.get_mut(&task) else {
@@ -1514,8 +1243,6 @@ impl Engine {
         }
     }
 
-    /// Ends the request `tag` here and asks the driver to give it up, if it has not
-    /// ended (A11).
     fn abandon(&mut self, tag: RequestTag) {
         if self.requests.remove(&tag) {
             self.outputs.push_back(Output::Abandon { tag });

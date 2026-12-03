@@ -1,8 +1,9 @@
 id: no-block-comments
 valid:
-  - "/** Block doc comment. */\nfn f() {}"
-  - "/*! Inner block doc. */"
+  - "fn f() { let s = \"/* not a comment */\"; }"
 invalid:
   - "/* explain the hack */\nfn f() {}"
   - "fn f(/* unused */ x: u8) {}"
   - "/**/\nfn f() {}"
+  - "/** Block doc comment. */\nfn f() {}"
+  - "/*! Inner block doc. */"
