@@ -4,11 +4,13 @@
 //! (RFC 7250): both ends present their node's Ed25519 key and accept the other only if
 //! a member record holds its key. Messages travel
 //! on one bidirectional stream, each prefixed with its length as a big-endian `u32`.
-//! The dialer opens the stream with a preamble byte. The acceptor, once it has read
-//! and checked it, answers with a confirmation byte and reports the link; the dialer
-//! reports the link only once it has read that byte, because in TLS 1.3 the client
-//! finishes before the server has checked the client's key. A link sends no MTU
-//! probes: it keeps to QUIC's initial 1200-byte datagrams.
+//! The acceptor opens the stream with a preamble byte once its handshake is done, and
+//! reports the link; the dialer reports the link only once it has read that byte,
+//! because in TLS 1.3 the client finishes before the server has checked the client's
+//! key. Only the acceptor sends before the link is up: the dialer's first round trip
+//! can measure a lost flight of the acceptor's, seconds, and data it sent first could
+//! wait for longer than the acceptor's idle timeout to be sent again. A link sends no
+//! MTU probes: it keeps to QUIC's initial 1200-byte datagrams.
 //! A link holds no more unacknowledged than [`QuinnConfig::send_window`] bytes
 //! (L17), and only what its congestion window lets it send at once: its
 //! congestion controller follows the delay of the path, so on a slow path a message
@@ -51,9 +53,8 @@ use rustls::pki_types::CertificateDer;
 use congestion::{Gate, QueueDelayFactory};
 
 const SERVER_NAME: &str = "mesh";
-const ALPN: &[u8] = b"mesh/2";
+const ALPN: &[u8] = b"mesh/3";
 const STREAM_PREAMBLE: u8 = 0x6d;
-const LINK_CONFIRMATION: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The round trip a link assumes until it has measured one.
@@ -141,8 +142,8 @@ impl Default for QuinnConfig {
 
 /// A UDP endpoint that accepts and dials authenticated QUIC links.
 ///
-/// A dialer reports its link only after the acceptor confirms it, because in TLS 1.3
-/// the client finishes before the server has checked the client's key.
+/// A dialer reports its link only after it has read the acceptor's preamble, because in
+/// TLS 1.3 the client finishes before the server has checked the client's key.
 ///
 /// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
 /// so a peer that stalls its handshake cannot hold up others; quinn's idle timeout
@@ -335,15 +336,12 @@ impl Transport for QuinnTransport {
             .await
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (mut send, mut recv) = connection.open_bi().await.map_err(transport_error)?;
-        send.write_all(&[STREAM_PREAMBLE])
+        let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+        let mut preamble = [0u8; 1];
+        recv.read_exact(&mut preamble)
             .await
             .map_err(transport_error)?;
-        let mut confirmation = [0u8; 1];
-        recv.read_exact(&mut confirmation)
-            .await
-            .map_err(transport_error)?;
-        if confirmation != [LINK_CONFIRMATION] {
+        if preamble != [STREAM_PREAMBLE] {
             return Err(LinkError::new(LinkErrorKind::Transport));
         }
         Ok(link(peer, connection, send, recv, gate))
@@ -361,15 +359,8 @@ async fn inbound_handshake(
         .await
         .map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
-    let (mut send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
-    let mut preamble = [0u8; 1];
-    recv.read_exact(&mut preamble)
-        .await
-        .map_err(transport_error)?;
-    if preamble != [STREAM_PREAMBLE] {
-        return Err(LinkError::new(LinkErrorKind::Transport));
-    }
-    send.write_all(&[LINK_CONFIRMATION])
+    let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
+    send.write_all(&[STREAM_PREAMBLE])
         .await
         .map_err(transport_error)?;
     Ok(link(peer, connection, send, recv, gate))

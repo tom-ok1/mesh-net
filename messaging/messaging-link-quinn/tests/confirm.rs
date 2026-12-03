@@ -1,7 +1,7 @@
-//! A dialer has its link only once the acceptor confirmed it. A raw quinn endpoint
-//! with the TLS of a trusted node accepts the dial and reads the preamble, then
-//! holds its confirmation until told; the dialer has no link before it, and the
-//! link carries a message each way after it.
+//! A dialer has its link only once it has read the acceptor's preamble. A raw quinn
+//! endpoint with the TLS of a trusted node accepts the dial, opens the stream and
+//! holds its preamble until told; the dialer has no link before it, and the link
+//! carries a message each way after it.
 
 mod common;
 
@@ -17,9 +17,8 @@ use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const ALPN: &[u8] = b"mesh/2";
+const ALPN: &[u8] = b"mesh/3";
 const PREAMBLE: u8 = 0x6d;
-const CONFIRMATION: u8 = 0x6d;
 const STALL: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(3);
 
@@ -35,48 +34,42 @@ fn raw_acceptor(seed: u8) -> TestResult<quinn::Endpoint> {
     Ok(quinn::Endpoint::server(server, "127.0.0.1:0".parse()?)?)
 }
 
-/// What the raw acceptor holds once it confirmed: the connection and both halves
-/// of the stream.
+/// What the raw acceptor holds once it sent its preamble: the connection and both
+/// halves of the stream.
 type Accepted = (quinn::Connection, quinn::SendStream, quinn::RecvStream);
 
-/// Accepts one dial at `acceptor`, reads and checks the preamble, waits for
-/// `confirm`, then writes `confirmation`.
-async fn accept_and_confirm(
+/// Accepts one dial at `acceptor`, opens the stream, waits for `go`, then writes
+/// `preamble`.
+async fn accept_and_open(
     acceptor: &quinn::Endpoint,
-    confirm: oneshot::Receiver<()>,
-    confirmation: u8,
+    go: oneshot::Receiver<()>,
+    preamble: u8,
 ) -> TestResult<Accepted> {
     let connection = acceptor.accept().await.ok_or("no dial")?.await?;
-    let (mut send, mut recv) = connection.accept_bi().await?;
-    let mut preamble = [0u8; 1];
-    recv.read_exact(&mut preamble).await?;
-    assert_eq!(preamble, [PREAMBLE]);
-    confirm.await?;
-    send.write_all(&[confirmation]).await?;
+    let (mut send, recv) = connection.open_bi().await?;
+    go.await?;
+    send.write_all(&[preamble]).await?;
     Ok((connection, send, recv))
 }
 
 #[tokio::test]
-async fn the_dialer_has_its_link_only_once_the_acceptor_confirmed_it() -> TestResult {
+async fn the_dialer_has_its_link_only_once_it_read_the_acceptors_preamble() -> TestResult {
     let dialer = QuinnTransport::bind("127.0.0.1:0".parse()?, [1; 32], &trusted()?)?;
     let acceptor = raw_acceptor(2)?;
     let to = acceptor.local_addr()?;
-    let (confirm, confirmed) = oneshot::channel();
+    let (go, gone) = oneshot::channel();
     let dialing = async {
         let connect = dialer.connect(&to);
         tokio::pin!(connect);
         let before = timeout(STALL, &mut connect).await;
         assert!(
             before.is_err(),
-            "the dialer had a link before it was confirmed"
+            "the dialer had a link before the acceptor's preamble"
         );
-        let _ = confirm.send(());
+        let _ = go.send(());
         Ok::<_, Box<dyn std::error::Error>>(timeout(PATIENCE, &mut connect).await??)
     };
-    let (linked, held) = tokio::join!(
-        dialing,
-        accept_and_confirm(&acceptor, confirmed, CONFIRMATION)
-    );
+    let (linked, held) = tokio::join!(dialing, accept_and_open(&acceptor, gone, PREAMBLE));
     let mut link = linked?;
     let (_connection, mut send, mut recv) = held?;
 
@@ -91,20 +84,20 @@ async fn the_dialer_has_its_link_only_once_the_acceptor_confirmed_it() -> TestRe
 }
 
 #[tokio::test]
-async fn a_dialer_refuses_a_link_whose_confirmation_is_another_byte() -> TestResult {
+async fn a_dialer_refuses_a_link_whose_preamble_is_another_byte() -> TestResult {
     let dialer = QuinnTransport::bind("127.0.0.1:0".parse()?, [1; 32], &trusted()?)?;
     let acceptor = raw_acceptor(2)?;
     let to = acceptor.local_addr()?;
-    let (confirm, confirmed) = oneshot::channel();
-    let _ = confirm.send(());
+    let (go, gone) = oneshot::channel();
+    let _ = go.send(());
     let (outcome, held) = tokio::join!(
         timeout(PATIENCE, dialer.connect(&to)),
-        accept_and_confirm(&acceptor, confirmed, 0x00)
+        accept_and_open(&acceptor, gone, 0x00)
     );
     held?;
     let refused = outcome?
         .err()
-        .ok_or("the dialer took a link with a wrong confirmation")?;
+        .ok_or("the dialer took a link with a wrong preamble")?;
     assert_eq!(refused.kind(), LinkErrorKind::Transport);
     Ok(())
 }
