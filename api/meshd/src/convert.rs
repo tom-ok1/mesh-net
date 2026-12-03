@@ -1,7 +1,3 @@
-//! The mapping between the messages of mesh.proto and the values of coordination-node,
-//! and the status each error of the node is answered with. No body,
-//! spec or detail is decoded here.
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -21,8 +17,6 @@ fn nodes(ids: Vec<NodeId>) -> Vec<u32> {
     ids.into_iter().map(node).collect()
 }
 
-/// The node's status as mesh.proto carries it: every list and
-/// count the messaging node and the engine hold, under the names they have there.
 pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) -> pb::NodeStatus {
     let counters = messaging.counters;
     pb::NodeStatus {
@@ -77,8 +71,6 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
     }
 }
 
-/// The names a call declared, by the kind each hashes to. A kind is the same hash
-/// of a name for an entity type and a task type, so one table serves both.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Names(BTreeMap<u64, String>);
 
@@ -151,7 +143,6 @@ pub(crate) fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
-/// A type's name, which a request must give.
 pub(crate) fn type_name<'a>(name: &'a str, field: &str) -> Result<&'a str, Status> {
     if name.is_empty() {
         Err(Status::invalid_argument(format!("`{field}` names no type")))
@@ -212,8 +203,6 @@ fn failure(cause: Cause) -> pb::Cause {
     }
 }
 
-/// The state an update asks for: RUNNING, or DONE with an outcome; a failure without
-/// a cause is the agent's.
 pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> {
     let invalid = |what: &str| Status::invalid_argument(what.to_owned());
     match update.state() {
@@ -238,7 +227,6 @@ pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> 
     }
 }
 
-/// The status an error of the node is answered with; the message is the node's.
 pub(crate) fn status(error: &Error) -> Status {
     Status::new(code(error), error.to_string())
 }
@@ -262,7 +250,6 @@ fn code(error: &Error) -> Code {
     }
 }
 
-/// A refusal of a Serve stream's publish or update, which does not end the stream.
 pub(crate) fn refused(request_id: u64, status: &Status) -> pb::ServeEvent {
     serve_event(pb::serve_event::Event::Refused(pb::Refused {
         request_id,
@@ -283,8 +270,6 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 mod tests {
     use super::*;
 
-    /// A status whose every list has a length of its own and whose every count a
-    /// value of its own, so that one taken for another shows.
     fn messaging_status() -> MessagingStatus {
         let ids = |raw: &[u16]| {
             raw.iter()

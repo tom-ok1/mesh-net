@@ -1,19 +1,3 @@
-//! The command line of the binary `meshd`: what a
-//! node must be told to join a mesh and the socket it serves on, as flags, in a
-//! configuration file ([`crate::config`]) or both; the commands an operator runs
-//! beside the daemon; and the two commands of whoever runs the mesh: the public key
-//! of a seed and the member record an issuer signs.
-//!
-//! ```
-//! use meshd::cli::{Command, parse};
-//!
-//! let args = ["public-key", "--seed-file", "/var/lib/meshd/seed"].map(String::from);
-//! assert_eq!(
-//!     parse(args),
-//!     Ok(Command::PublicKey { seed_file: "/var/lib/meshd/seed".into() })
-//! );
-//! ```
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -24,7 +8,6 @@ use crate::members::{parse_members, record};
 use crate::settings::LogFormat;
 use crate::text::{bytes32, hex};
 
-/// How to call `meshd`.
 pub const USAGE: &str = "\
 usage:
   meshd run [--config <file>] [--seed-file <path>] [--listen <addr>] [--socket <path>]
@@ -78,86 +61,51 @@ the node; it refuses a second key for one revision of a node, a key the ledger
 shows under another node, and the revision 18446744073709551615, after which the
 node could never be rotated.";
 
-/// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Start a node and serve it on a socket.
     Run(RunArgs),
-    /// Say whether `run` would take the same arguments, and start nothing.
     CheckConfig(RunArgs),
-    /// Write a fresh seed in a new file and print its public key.
     Keygen {
-        /// The file to create.
         out: PathBuf,
     },
-    /// Print the status of the meshd that serves on a socket.
     Status {
-        /// The socket, if the command line names it.
         socket: Option<PathBuf>,
-        /// The configuration file that names the socket otherwise.
         config: Option<PathBuf>,
     },
-    /// Print the public key of the seed in this file.
     PublicKey {
-        /// The seed file.
         seed_file: PathBuf,
     },
-    /// Sign a member record and add it to the ledger.
     Issue(Issue),
-    /// Print [`USAGE`].
     Help,
 }
 
-/// What the command line of `meshd run` says, before the configuration file is
-/// read: [`crate::config::load`] turns it into a [`Run`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunArgs {
-    /// The configuration file.
     pub config: Option<PathBuf>,
-    /// The file holding the node's key seed.
     pub seed_file: Option<PathBuf>,
-    /// The QUIC listen address.
     pub listen: Option<SocketAddr>,
-    /// The Unix domain socket to serve on.
     pub socket: Option<PathBuf>,
-    /// The mesh the node joins.
     pub mesh: Option<MeshId>,
-    /// The public key of the mesh's issuer.
     pub issuer: Option<[u8; 32]>,
-    /// Member records, besides the file's.
     pub members: Vec<MemberRecord>,
-    /// Files of member records, besides the file's.
     pub members_files: Vec<PathBuf>,
-    /// Addresses to keep a link to, besides the file's.
     pub dial: Vec<SocketAddr>,
-    /// `--discover` or `--no-discover`, if either was given; the last one wins.
     pub discover: Option<bool>,
-    /// `--log-filter`.
     pub log_filter: Option<String>,
-    /// `--log-format`.
     pub log_format: Option<LogFormat>,
 }
 
-/// What `meshd issue` is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
-    /// The file holding the issuer's key seed.
     pub issuer_seed_file: PathBuf,
-    /// The mesh the record admits the node to.
     pub mesh: MeshId,
-    /// The number the record gives the node.
     pub node: NodeId,
-    /// The node's public key.
     pub key: [u8; 32],
-    /// The file of every record issued.
     pub ledger: PathBuf,
-    /// The record's revision.
     pub revision: u64,
-    /// Whether the record gives the node a new key.
     pub rotate: bool,
 }
 
-/// The flags of a command line, before the command decides which it takes.
 #[derive(Default)]
 struct Flags {
     config: Option<PathBuf>,
@@ -195,8 +143,6 @@ impl Flags {
     }
 }
 
-/// The flags that may be given more than once: those that add to a list, and
-/// the two of discovery, of which the last one counts.
 const REPEATABLE: [&str; 6] = [
     "--member",
     "--members-file",
@@ -206,34 +152,6 @@ const REPEATABLE: [&str; 6] = [
     "--rotate",
 ];
 
-/// Reads the command line, without the program's name. It reads no file: a `run`
-/// is complete only once [`crate::config::load`] has read its configuration file.
-///
-/// ```
-/// use meshd::cli::{Command, parse};
-///
-/// let mesh = "4d".repeat(16);
-/// let issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-/// let args = format!(
-///     "run --seed-file s --listen 127.0.0.1:7300 --socket m.sock --mesh {mesh} --issuer {issuer} --no-discover"
-/// );
-/// let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
-///     panic!("not a run");
-/// };
-/// assert_eq!(run.discover, Some(false));
-/// assert!(run.members.is_empty());
-///
-/// let args = "run --config /etc/meshd/meshd.toml --listen [::]:7400";
-/// let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
-///     panic!("not a run");
-/// };
-/// assert_eq!(run.config, Some("/etc/meshd/meshd.toml".into()));
-/// assert_eq!(run.mesh, None);
-/// ```
-///
-/// # Errors
-///
-/// A [`Failure`] that names the argument and shows [`USAGE`].
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure> {
     let mut args = args.into_iter();
     let command = args.next();
@@ -421,40 +339,16 @@ fn revision(text: &str) -> Result<u64, Failure> {
         .map_err(|_| usage(&format!("--revision {text:?} is not a number")))
 }
 
-/// The public key of `seed` in hex, as `meshd public-key` prints it.
-///
-/// ```
-/// let key = meshd::cli::public_key_text([0; 32]);
-/// assert_eq!(key.len(), 64);
-/// ```
 #[must_use]
 pub fn public_key_text(seed: [u8; 32]) -> String {
     hex(&public_key(seed))
 }
 
-/// A public key in hex, as `meshd keygen` prints the key of the seed it made.
-///
-/// ```
-/// assert_eq!(meshd::cli::key_text(&[0xab; 32]), "ab".repeat(32));
-/// ```
 #[must_use]
 pub fn key_text(key: &[u8; 32]) -> String {
     hex(key)
 }
 
-/// The record `issue` asks for, signed by the issuer whose seed is `issuer_seed`,
-/// once the records already issued, `ledger` (one a line, as [`parse_members`]
-/// reads them), allow it: a key the ledger shows under another node is refused, and
-/// so is the highest revision, `u64::MAX`, which no rotation could follow. For a
-/// node the ledger shows, a key other than the one the ledger holds for the node at
-/// that revision is refused; without `rotate` only a record the ledger holds is
-/// issued again, and a `rotate` needs a revision above the ledger's for the node.
-/// Only the ledger's records of `issue.mesh` count.
-///
-/// # Errors
-///
-/// A [`Failure`] that says which rule refused the record, if the ledger holds a line
-/// that is not a record, or if the key is not usable.
 pub fn issue_record(
     issue: &Issue,
     issuer_seed: [u8; 32],

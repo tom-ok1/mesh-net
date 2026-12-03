@@ -1,70 +1,3 @@
-//! An in-memory radio implementing the link contract of messaging-link: raw
-//! channels ([`RadioTransport`]) and a beacon ([`RadioBeacon`]) between nodes of one
-//! process, with no socket. Hand them to messaging-node's `start_with` or
-//! `start_with_static`, which secures every channel with the same TLS 1.3 as over QUIC; the radio itself knows no keys.
-//!
-//! The nodes share one [`Air`], a table of which stations are in range of each other,
-//! which can change while they run. Taking two stations out of range silences their
-//! channels for good, as a channel may go silent but never resume after a gap, and
-//! keeps their beacon datagrams from arriving; once back in range they link anew.
-//!
-//! The [`Air`] also gives each ordered pair of stations a [`Shape`]: a
-//! delay that varies, a rate, how many bytes may wait to cross, a stall, and a share of
-//! beacon datagrams lost. A channel stays reliable and ordered whatever its shape. What
-//! varies is drawn from the seed of the [`Air`], and time is the clock of the tokio
-//! runtime the radio runs in, so under paused time a run is a function of its seed. It
-//! models no protocol: the real messaging-proto, messaging-runtime and link security run
-//! on top of it, and protocol properties are tested in messaging-sim and
-//! coordination-sim.
-//!
-//! ```
-//! use messaging_link::{LinkReceiver, LinkSender, RawTransport};
-//! use messaging_link_memory::Air;
-//!
-//! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> Result<(), messaging_link::LinkError> {
-//! let air = Air::new();
-//! let (a, _) = air.radio(0);
-//! let (b, _) = air.radio(1);
-//! let (mut to_b, _) = a.connect(&1).await?;
-//! let (_, mut from_a) = b.accept().await?;
-//! to_b.send(b"hello".to_vec()).await?;
-//! assert_eq!(from_a.recv().await?, b"hello".to_vec());
-//!
-//! air.set_range(0, 1, false);
-//! assert!(a.connect(&1).await.is_err());
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! A shaped channel, under paused time:
-//!
-//! ```
-//! use std::num::NonZeroU64;
-//! use std::time::Duration;
-//!
-//! use messaging_link::{LinkReceiver, LinkSender, RawTransport};
-//! use messaging_link_memory::{Air, Shape};
-//!
-//! # #[tokio::main(flavor = "current_thread", start_paused = true)]
-//! # async fn main() -> Result<(), messaging_link::LinkError> {
-//! let air = Air::with_seed(7);
-//! let (a, _) = air.radio(0);
-//! let (b, _) = air.radio(1);
-//! air.set_shape(0, 1, Shape {
-//!     delay: Duration::from_millis(250),
-//!     rate_bps: NonZeroU64::new(9_600),
-//!     ..Shape::default()
-//! });
-//! let (mut to_b, _) = a.connect(&1).await?;
-//! let (_, mut from_a) = b.accept().await?;
-//! to_b.send(vec![0; 1_200]).await?;
-//! assert_eq!(from_a.recv().await?.len(), 1_200);
-//! assert_eq!(air.elapsed(), Duration::from_millis(1_250));
-//! # Ok(())
-//! # }
-//! ```
-
 mod sys;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -79,52 +12,19 @@ use messaging_link::{
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-/// The one interface every radio is on.
 pub const RADIO: Interface = Interface::from_index(1);
 
 const DEFAULT_SEED: u64 = 0x6d65_7368_2d6e_6574;
 
-/// How the air carries what one station sends to another, in one direction. The default carries everything at once and loses nothing.
-///
-/// ```
-/// use std::time::Duration;
-///
-/// use messaging_link_memory::{Air, Shape};
-///
-/// let air = Air::new();
-/// let late = Shape { delay: Duration::from_secs(1), ..Shape::default() };
-/// air.set_shape(0, 1, late);
-/// assert_eq!(air.shape(0, 1), late);
-/// assert_eq!(air.shape(1, 0), Shape::default());
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Shape {
-    /// How long a message takes to arrive once it has been sent.
     pub delay: Duration,
-    /// How much the delay varies either way, drawn per message from the seed of the
-    /// [`Air`]. A channel still delivers in order: a message never arrives before the
-    /// one sent ahead of it.
     pub jitter: Duration,
-    /// Bits per second, or `None` for no limit. A message of `n` bytes occupies the
-    /// direction for `n * 8 / rate` seconds before its delay starts, one message after
-    /// another, across every channel between the two stations.
     pub rate_bps: Option<NonZeroU64>,
-    /// How many bytes a channel may hold that were sent and not yet received, or
-    /// `None` for no limit. A sender whose channel holds that many waits in
-    /// [`LinkSender::send`] until a message has been received; a channel holding
-    /// nothing always takes one more message, however large. This is the number of
-    /// bytes the contract of messaging-link says a link may hold (L17);
-    /// with `None` the radio states no such number.
     pub waiting_bytes: Option<usize>,
-    /// The share of beacon datagrams lost, per mille, drawn per datagram from the seed
-    /// of the [`Air`]. 1000 or more loses every one. Channels lose nothing.
     pub beacon_loss_per_mille: u16,
 }
 
-/// The medium the radios of one process share: which stations are registered, which
-/// pairs of them are out of range, and the [`Shape`] of each direction between two
-/// stations. Every pair is in range until [`Air::set_range`] says otherwise. Cheap to
-/// clone; clones share the table.
 #[derive(Debug, Clone)]
 pub struct Air {
     state: Arc<Mutex<State>>,
@@ -228,15 +128,11 @@ impl SplitMix {
 }
 
 impl Air {
-    /// Air with no station on it and a fixed seed.
     #[must_use]
     pub fn new() -> Self {
         Self::with_seed(DEFAULT_SEED)
     }
 
-    /// Air with no station on it, whose jitter and beacon loss are drawn from `seed`.
-    /// Under paused time, the same seed and the same calls give the same arrival times
-    /// and lose the same beacon datagrams.
     #[must_use]
     pub fn with_seed(seed: u64) -> Self {
         Self {
@@ -255,10 +151,6 @@ impl Air {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts station `me` on the air and returns its raw channels and its beacon. The
-    /// station's address, which others dial and its beacon announces, is `me`. A
-    /// second radio for the same station takes over its inbound channels and beacon
-    /// datagrams.
     #[must_use]
     pub fn radio(&self, me: usize) -> (RadioTransport, RadioBeacon) {
         let (offer_tx, offers) = mpsc::unbounded_channel();
@@ -281,7 +173,6 @@ impl Air {
         )
     }
 
-    /// Puts stations `a` and `b` in or out of range of each other.
     pub fn set_range(&self, a: usize, b: usize, in_range: bool) {
         let mut state = self.state();
         if in_range {
@@ -291,29 +182,20 @@ impl Air {
         }
     }
 
-    /// Whether stations `a` and `b` are in range of each other.
     #[must_use]
     pub fn in_range(&self, a: usize, b: usize) -> bool {
         self.state().in_range(a, b)
     }
 
-    /// Gives what station `from` sends to station `to` the shape `shape`, from the
-    /// next message on, on channels already open too. The other direction keeps its
-    /// own shape.
     pub fn set_shape(&self, from: usize, to: usize, shape: Shape) {
         self.state().directions.entry((from, to)).or_default().shape = shape;
     }
 
-    /// The shape of what station `from` sends to station `to`.
     #[must_use]
     pub fn shape(&self, from: usize, to: usize) -> Shape {
         self.state().shape(from, to)
     }
 
-    /// Stalls what station `from` sends to station `to` for `duration` from now:
-    /// nothing due to arrive in that time arrives before its end, and then all of it
-    /// arrives, in order, with nothing lost. A stall that overlaps one in progress
-    /// extends it.
     pub fn stall(&self, from: usize, to: usize, duration: Duration) {
         let now = sys::now();
         let end = now + duration;
@@ -325,8 +207,6 @@ impl Air {
         };
     }
 
-    /// The time on the clock the radio follows, the tokio runtime's, since this air was
-    /// made.
     #[must_use]
     pub fn elapsed(&self) -> Duration {
         sys::now().saturating_duration_since(self.state().origin)
@@ -400,9 +280,6 @@ fn channel(from: usize, to: usize, air: &Air) -> (RadioSender, RadioReceiver) {
     )
 }
 
-/// The sending half of a radio channel. Once it finds its peer out of range it drops
-/// every later message, so the channel stays silent. While its channel holds the
-/// [`Shape::waiting_bytes`] of its direction, [`LinkSender::send`] waits.
 #[derive(Debug)]
 pub struct RadioSender {
     me: usize,
@@ -412,8 +289,6 @@ pub struct RadioSender {
     silenced: bool,
 }
 
-/// The receiving half of a radio channel. It hands over each message once the
-/// [`Shape`] of its direction lets it arrive.
 #[derive(Debug)]
 pub struct RadioReceiver {
     me: usize,
@@ -535,8 +410,6 @@ impl LinkReceiver for RadioReceiver {
     }
 }
 
-/// The raw channels of one station: it dials stations in range and accepts the
-/// channels they dial.
 #[derive(Debug)]
 pub struct RadioTransport {
     me: usize,
@@ -582,8 +455,6 @@ impl RawTransport for RadioTransport {
     }
 }
 
-/// The beacon of one station, on [`RADIO`]: its datagrams reach every other station
-/// in range, less the [`Shape::beacon_loss_per_mille`] of each direction.
 #[derive(Debug)]
 pub struct RadioBeacon {
     me: usize,

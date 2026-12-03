@@ -1,7 +1,3 @@
-//! The typed entry's servers and clients: an entity served with one
-//! handler per task type, whose handlers are its accept list, and a task client that
-//! follows a task as decoded steps and can cancel it.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -23,9 +19,6 @@ use tokio::sync::watch;
 use crate::raw::{Link, RawServer, ServerEvent, create_raw, follow, wait_for_record};
 use crate::{Command, CoordinationHandle, Error, Seen, Watch, seen_published};
 
-/// A task a handler is running: its decoded spec, a way to report feedback, and
-/// whether its author asked to cancel it. A handler ends it by consuming it into a
-/// [`Finished`], so it cannot end a task twice or return without ending it.
 pub struct Running<T: TaskType> {
     id: TaskId,
     spec: T,
@@ -44,24 +37,16 @@ impl<T: TaskType> fmt::Debug for Running<T> {
 }
 
 impl<T: TaskType> Running<T> {
-    /// The task.
     #[must_use]
     pub fn id(&self) -> TaskId {
         self.id
     }
 
-    /// The parameters, fixed at creation.
     #[must_use]
     pub fn spec(&self) -> &T {
         &self.spec
     }
 
-    /// Reports progress: the task's detail becomes `feedback` until the next one or
-    /// its end.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Update`] if it does not fit one payload, or [`Error::Stopped`].
     pub async fn feedback(&self, feedback: &T::Feedback) -> Result<(), Error> {
         let detail = encode_body(feedback);
         self.link
@@ -70,15 +55,11 @@ impl<T: TaskType> Running<T> {
             .map(drop)
     }
 
-    /// Whether the author has asked to cancel the task. A cancel is a request: the
-    /// handler decides how the task ends.
     #[must_use]
     pub fn cancel_requested(&self) -> bool {
         *self.cancel.borrow()
     }
 
-    /// Resolves once the author has asked to cancel the task, at once if it has.
-    /// Never resolves once the server has stopped, which drops this handler too.
     pub async fn until_cancel_requested(&self) {
         let mut cancel = self.cancel.clone();
         if cancel.wait_for(|asked| *asked).await.is_err() {
@@ -86,23 +67,16 @@ impl<T: TaskType> Running<T> {
         }
     }
 
-    /// Ends the task ok with `result`.
     #[must_use]
     pub fn succeed(self, result: &T::Result) -> Finished<T> {
         self.end(Outcome::Ok, Some(result))
     }
 
-    /// Ends the task failed, with a result or none. Its author sees none as the
-    /// default result.
     #[must_use]
     pub fn fail(self, result: Option<&T::Result>) -> Finished<T> {
         self.end(Outcome::Failed(Cause::Agent), result)
     }
 
-    /// Ends the task cancelled, with a result or none, which its author sees as the
-    /// default result. Only after its author asked
-    /// ([`Running::cancel_requested`]); without a request the engine refuses it and
-    /// the task ends failed instead.
     #[must_use]
     pub fn cancelled(self, result: Option<&T::Result>) -> Finished<T> {
         self.end(Outcome::Cancelled, result)
@@ -118,7 +92,6 @@ impl<T: TaskType> Running<T> {
     }
 }
 
-/// How a handler ended its task. Made only by [`Running`].
 pub struct Finished<T> {
     id: TaskId,
     outcome: Outcome,
@@ -135,13 +108,9 @@ impl<T> fmt::Debug for Finished<T> {
     }
 }
 
-/// The code that runs tasks of type `T`: any `Fn(Running<T>) -> impl Future<Output =
-/// Finished<T>>`, an `async fn` included.
 pub trait Handler<T: TaskType>: Send + Sync + 'static {
-    /// The future the handler returns.
     type Future: Future<Output = Finished<T>> + Send + 'static;
 
-    /// Runs one task.
     fn call(&self, task: Running<T>) -> Self::Future;
 }
 
@@ -161,9 +130,6 @@ where
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Erased = Arc<dyn Fn(Link, TaskView, watch::Receiver<bool>) -> BoxFuture<TaskId> + Send + Sync>;
 
-/// Decodes the spec, moves the task to RUNNING, runs the handler and writes DONE
-/// with what it returns. A spec that does not decode fails the task without
-/// calling the handler; an end the engine refuses fails it.
 fn erase<T, H>(handler: H) -> Erased
 where
     T: TaskType + Send + 'static,
@@ -211,8 +177,6 @@ where
     })
 }
 
-/// Registers the handlers of an entity before it is served; made by
-/// [`CoordinationHandle::serve`].
 pub struct ServeBuilder<E> {
     handle: CoordinationHandle,
     id: EntityId,
@@ -230,8 +194,6 @@ impl<E> fmt::Debug for ServeBuilder<E> {
 }
 
 impl<E: EntityType> ServeBuilder<E> {
-    /// Runs tasks of type `T` with `handler`, and lists `T`'s kind in every publish
-    /// of the entity. Registering `T` again replaces its handler.
     #[must_use]
     pub fn on<T, H>(mut self, handler: H) -> Self
     where
@@ -243,14 +205,6 @@ impl<E: EntityType> ServeBuilder<E> {
         self
     }
 
-    /// Serves the entity: the handle publishes it, and [`Tasks`] runs its tasks
-    /// for as long as it is polled. Tasks of the entity are no longer offered to
-    /// `agent()`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::AlreadyServed`] if this node serves the entity already, or
-    /// [`Error::Stopped`].
     pub async fn start(self) -> Result<(Served<E>, Tasks), Error> {
         let kinds: Vec<TaskKind> = self.handlers.keys().copied().collect();
         let raw = self.handle.serve_raw(&self.id, kinds).await?;
@@ -293,11 +247,6 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
     drop(server);
 }
 
-/// Runs a served entity's tasks: poll it (or `.await` it) beside the node's runner.
-/// Handlers run concurrently inside it and nothing is spawned; an application that
-/// wants one task at a time holds its own lock. When it is dropped the entity is no
-/// longer served: the tasks its handlers held end failed, before any later call of
-/// the same caller is served. It ends when the node stops.
 pub struct Tasks(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl fmt::Debug for Tasks {
@@ -314,8 +263,6 @@ impl Future for Tasks {
     }
 }
 
-/// Publishes a served entity, listing exactly the task kinds that have a handler;
-/// none once its [`Tasks`] is dropped.
 pub struct Served<E> {
     handle: CoordinationHandle,
     id: EntityId,
@@ -331,17 +278,11 @@ impl<E> fmt::Debug for Served<E> {
 }
 
 impl<E: EntityType + Clone> Served<E> {
-    /// The entity's id.
     #[must_use]
     pub fn id(&self) -> &EntityId {
         &self.id
     }
 
-    /// Publishes `value` as the entity.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Publish`] or [`Error::Stopped`].
     pub async fn publish(&self, lifetime: Duration, value: &E) -> Result<Seen<E>, Error> {
         let entity = NewEntity {
             id: self.id.clone(),
@@ -360,9 +301,6 @@ impl<E: EntityType + Clone> Served<E> {
     }
 }
 
-/// Creates tasks of type `T` for one entity of type `E`, holding a subscription to
-/// it for as long as the client is open; made by
-/// [`CoordinationHandle::task_client`]. It holds one of the node's 64 patterns.
 pub struct TaskClient<E, T> {
     handle: CoordinationHandle,
     id: EntityId,
@@ -379,12 +317,6 @@ impl<E, T> fmt::Debug for TaskClient<E, T> {
 }
 
 impl<E: Accepts<T>, T: TaskType> TaskClient<E, T> {
-    /// Resolves once this node holds a record of the assignee, of type `E`, that
-    /// accepts `T`. It does not time out; the caller bounds it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Subscribe`] or [`Error::Stopped`].
     pub async fn ready(&self) -> Result<(), Error> {
         let accepts = |r: &coordination_proto::EntityRecord| {
             r.id == self.id
@@ -398,20 +330,12 @@ impl<E: Accepts<T>, T: TaskType> TaskClient<E, T> {
             .map(drop)
     }
 
-    /// Creates a task for the assignee.
-    ///
-    /// # Errors
-    ///
-    /// As [`CoordinationHandle::create_task`].
     pub async fn create(&self, lifetime: Duration, spec: &T) -> Result<TypedTask<T>, Error> {
         create(&self.handle, &self.id, lifetime, spec).await
     }
 }
 
 impl CoordinationHandle {
-    /// Starts declaring how this node serves entity `id` of type `E`: register a
-    /// handler per task type with [`ServeBuilder::on`], then
-    /// [`ServeBuilder::start`]. The handlers are the entity's accept list.
     #[must_use]
     pub fn serve<E: EntityType>(&self, id: &EntityId) -> ServeBuilder<E> {
         ServeBuilder {
@@ -422,14 +346,6 @@ impl CoordinationHandle {
         }
     }
 
-    /// Opens a client for tasks of type `T` on entity `id` of type `E`. It
-    /// subscribes to the entity, so the record a creation needs arrives without a
-    /// separate call.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Subscribe`] if 64 other patterns are subscribed to, or
-    /// [`Error::Stopped`].
     pub async fn task_client<E: Accepts<T>, T: TaskType>(
         &self,
         id: &EntityId,
@@ -469,31 +385,17 @@ pub(crate) async fn create<T: TaskType>(
     })
 }
 
-/// One step of a task at its author, decoded (A task type is three
-/// types). An empty detail decodes as the default value, as protobuf reads a
-/// message that holds no field.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step<F, R> {
-    /// Created; no agent has started it.
     Pending,
-    /// An agent runs it, with its latest feedback: the default until it reports one.
     Running(F),
-    /// It ended, with the agent's result. A DONE the engine wrote (expired, kind
-    /// not accepted, cancelled before it ran), or one the agent wrote with no
-    /// result, holds the default.
     Done(Outcome, R),
-    /// The author has reason to think the owner does not hold it: the owner stayed
-    /// unreachable, restarted, or answered that it does not hold the task
-    /// (T7). A later step can follow.
     Lost,
 }
 
-/// The steps of a task of type `T`.
 pub type TaskStep<T> = Step<<T as TaskType>::Feedback, <T as TaskType>::Result>;
 
-/// A task this node created, followed as decoded steps.
 pub struct TypedTask<T> {
-    /// The task as this node last saw it.
     pub view: TaskView,
     handle: CoordinationHandle,
     changes: Watch,
@@ -510,15 +412,11 @@ impl<T> fmt::Debug for TypedTask<T> {
 }
 
 impl<T: TaskType> TypedTask<T> {
-    /// The task's id.
     #[must_use]
     pub fn id(&self) -> TaskId {
         self.view.id
     }
 
-    /// The next step: the task as it is now on the first call, then each change.
-    /// `None` after DONE, once this node forgets the task, or once the node stops.
-    /// A detail that does not decode is an error on that step, never skipped.
     pub async fn next(&mut self) -> Option<Result<TaskStep<T>, BodyError>> {
         loop {
             if let Some(step) = self.step() {
@@ -531,11 +429,6 @@ impl<T: TaskType> TypedTask<T> {
         }
     }
 
-    /// Asks the owner to stop the task. The outcome tells what came of it.
-    ///
-    /// # Errors
-    ///
-    /// As [`CoordinationHandle::cancel_task`].
     pub async fn cancel(&self) -> Result<(), Error> {
         self.handle.cancel_task(self.view.id).await.map(drop)
     }

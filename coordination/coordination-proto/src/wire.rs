@@ -1,21 +1,11 @@
-//! The binary format of coordination's messages, version 4 (The
-//! coordination wire format; a node is its two-byte number since): a format version byte, a message kind byte, then
-//! fields in a fixed order with explicit lengths, all integers big-endian. Kinds
-//! are 64 bits. An entity carries no id: it is published on the topic that is its
-//! id, and a receiver takes the id from there. A task's messages
-//! travel as requests, responses and notifications on the task's channel. A Create
-//! carries no lifetime: the owner takes it from the time the request has left.
-
 use std::fmt;
 
 use model::{MAX_PAYLOAD_LEN, NodeId};
 
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState};
 
-/// The format version every message starts with.
 pub const FORMAT_VERSION: u8 = 4;
 
-/// The most task kinds one entity may accept.
 pub const MAX_ACCEPTS: usize = 255;
 
 const KIND_ENTITY: u8 = 1;
@@ -27,102 +17,58 @@ const KIND_RECEIPT: u8 = 7;
 
 const FLAG_BEFORE_STATUS: u8 = 0b1;
 
-/// An entity as published: the envelope coordination reads and the body it carries.
-/// Its id is the topic it is published on, not a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
-    /// How the body is decoded.
     pub kind: EntityKind,
-    /// Assigned by the owner's engine; higher is newer.
     pub version: u64,
-    /// Off for a logical deletion.
     pub live: bool,
-    /// How long a receiver keeps the record after it arrives, in milliseconds.
     pub lifetime_ms: u64,
-    /// The task kinds the owner takes for this entity.
     pub accepts: Vec<TaskKind>,
-    /// The application's bytes.
     pub body: Vec<u8>,
 }
 
-/// A task as its author asks the owner to take it: a request whose deadline is the
-/// task's lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Create {
-    /// The task.
     pub task: TaskId,
-    /// The node that created it.
     pub author: NodeId,
-    /// The node that owns the assignee, by the author's record.
     pub owner: NodeId,
-    /// The entity it is for.
     pub assignee: EntityId,
-    /// What it asks for.
     pub kind: TaskKind,
-    /// The parameters, fixed at creation.
     pub spec: Vec<u8>,
 }
 
-/// A task as its owner holds it: a notification while RUNNING, the response to a
-/// Create or a Cancel, and a request when DONE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStatus {
-    /// The task.
     pub task: TaskId,
-    /// The node that created it.
     pub author: NodeId,
-    /// The node that holds it.
     pub owner: NodeId,
-    /// The entity it is for.
     pub assignee: EntityId,
-    /// What it asks for.
     pub kind: TaskKind,
-    /// Where it is.
     pub state: TaskState,
-    /// The agent's latest detail.
     pub detail: Vec<u8>,
 }
 
-/// The author's request to stop a task. It carries the task's envelope, so that one
-/// that reaches the owner before the Create can store the task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancel {
-    /// The task.
     pub task: TaskId,
-    /// The node that created it.
     pub author: NodeId,
-    /// The node that owns the assignee, by the author's record.
     pub owner: NodeId,
-    /// The entity it is for.
     pub assignee: EntityId,
-    /// What it asks for.
     pub kind: TaskKind,
-    /// The time the task had left to its deadline when the author asked, in
-    /// milliseconds.
     pub remaining_ms: u64,
-    /// Flag bit 0: the author had applied no Status when it asked.
     pub before_status: bool,
 }
 
-/// One coordination message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Published by the entity's owner on the topic that is the entity's id.
     Entity(Entity),
-    /// Requested by a task's author of its owner.
     Create(Create),
-    /// Sent by a task's owner to its author.
     Status(TaskStatus),
-    /// Requested by a task's author of its owner.
     Cancel(Cancel),
-    /// The response about a task the responding node does not hold, or will not
-    /// take from the requester.
     Unknown(TaskId),
-    /// The author's response to a DONE Status for a task it holds.
     Receipt(TaskId),
 }
 
-/// Why a message could not be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooLarge;
 
@@ -137,21 +83,14 @@ impl fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
-/// Why bytes did not decode as a [`Message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
-    /// Longer than one mesh payload.
     Oversize,
-    /// The bytes ended inside a field.
     Truncated,
-    /// Bytes follow the last field.
     TrailingBytes,
-    /// The first byte is not [`FORMAT_VERSION`].
     UnknownVersion(u8),
-    /// The second byte names no message.
     UnknownKind(u8),
-    /// A field holds a value it cannot have.
     Invalid(&'static str),
 }
 
@@ -171,23 +110,6 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 impl Message {
-    /// Encodes the message.
-    ///
-    /// # Errors
-    ///
-    /// [`TooLarge`] if the result would exceed `MAX_PAYLOAD_LEN` or an entity lists
-    /// more than [`MAX_ACCEPTS`] kinds. Nothing is truncated.
-    ///
-    /// ```
-    /// use coordination_proto::TaskId;
-    /// use coordination_proto::wire::Message;
-    ///
-    /// let receipt = Message::Receipt(TaskId::from_bytes([7; 16]));
-    /// let bytes = receipt.encode()?;
-    /// assert_eq!(bytes[..2], [4, 7]);
-    /// assert_eq!(Message::decode(&bytes)?, receipt);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn encode(&self) -> Result<Vec<u8>, TooLarge> {
         let mut w = Writer(vec![FORMAT_VERSION]);
         match self {
@@ -239,15 +161,6 @@ impl Message {
         Ok(w.0)
     }
 
-    /// The task a task message is about; `None` for an entity.
-    ///
-    /// ```
-    /// use coordination_proto::TaskId;
-    /// use coordination_proto::wire::Message;
-    ///
-    /// let task = TaskId::from_bytes([2; 16]);
-    /// assert_eq!(Message::Unknown(task).task(), Some(task));
-    /// ```
     #[must_use]
     pub fn task(&self) -> Option<TaskId> {
         match self {
@@ -259,13 +172,6 @@ impl Message {
         }
     }
 
-    /// Decodes one message, rejecting oversize input, truncation, trailing bytes, an
-    /// unknown version or kind (the retired Query, kind 3, included) and Cancel
-    /// flags other than bit 0.
-    ///
-    /// # Errors
-    ///
-    /// The first [`DecodeError`] found.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_PAYLOAD_LEN {
             return Err(DecodeError::Oversize);

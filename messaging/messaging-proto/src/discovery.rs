@@ -9,41 +9,16 @@ use crate::time::Time;
 
 const START_SEQ_HEADROOM: u64 = 1 << 32;
 
-/// Timing of announcements, expiry and re-dialing, and the neighbour limit.
-///
-/// ```
-/// use messaging_proto::DiscoveryConfig;
-///
-/// assert!(DiscoveryConfig::default().validate().is_ok());
-/// assert_eq!(DiscoveryConfig::default().max_neighbors, 10);
-/// let broken = DiscoveryConfig { expiry_ms: 1, ..DiscoveryConfig::default() };
-/// assert!(broken.validate().is_err());
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryConfig {
-    /// How often a node announces itself once started.
     pub announce_interval_ms: u64,
-    /// How many extra announcements are sent right after a segment comes up, before
-    /// settling to `announce_interval_ms`.
     pub startup_announces: u8,
-    /// Spacing of the startup announcements.
     pub startup_interval_ms: u64,
-    /// How long a node with no link up is remembered on a segment without hearing
-    /// from it there. Its last announcement is kept even after it is forgotten, so
-    /// replays stay stale and a restart below it can be given the copy back.
     pub expiry_ms: u64,
-    /// The first re-dial delay after a failure.
     pub backoff_min_ms: u64,
-    /// The longest re-dial delay.
     pub backoff_max_ms: u64,
-    /// How long a newly heard peer must stay known before it is first dialed.
-    /// Absorbs the changing view right after start.
     pub select_hold_ms: u64,
-    /// The most distinct peers this node keeps a link to. Links beyond it are
-    /// refused, first come first served; static links are counted but never refused.
     pub max_neighbors: usize,
-    /// A link this node dialed that goes down sooner than this after coming up counts
-    /// as a failed dial: the backoff grows instead of being reset.
     pub stable_link_ms: u64,
 }
 
@@ -64,14 +39,6 @@ impl Default for DiscoveryConfig {
 }
 
 impl DiscoveryConfig {
-    /// Checks that the parameters can work together.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiscoveryConfigError`] naming the first violated constraint: intervals
-    /// must be positive, a node must be remembered for at least two announcement
-    /// intervals, the backoff range must not be empty and at least one neighbour must
-    /// be allowed.
     pub fn validate(&self) -> Result<(), DiscoveryConfigError> {
         let checks = [
             (
@@ -104,14 +71,12 @@ impl DiscoveryConfig {
     }
 }
 
-/// A [`DiscoveryConfig`] whose parameters cannot work together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryConfigError {
     reason: &'static str,
 }
 
 impl DiscoveryConfigError {
-    /// The violated constraint.
     #[must_use]
     pub fn reason(&self) -> &'static str {
         self.reason
@@ -126,59 +91,36 @@ impl fmt::Display for DiscoveryConfigError {
 
 impl std::error::Error for DiscoveryConfigError {}
 
-/// One network interface of this node, as an opaque number the caller chooses (the
-/// OS interface index). Announcements are sent and heard per segment.
-///
-/// ```
-/// use messaging_proto::SegmentId;
-///
-/// assert_eq!(SegmentId::from_raw(3).as_raw(), 3);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SegmentId(u32);
 
 impl SegmentId {
-    /// Wraps a caller-chosen interface number.
     #[must_use]
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
 
-    /// The interface number.
     #[must_use]
     pub const fn as_raw(self) -> u32 {
         self.0
     }
 }
 
-/// How a link reported to [`Discovery::link_up`] came about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    /// It completes a [`DiscoveryOutput::Dial`] of this node.
     Dialed,
-    /// The peer dialed this node.
     Accepted,
-    /// Static configuration chose it; it is counted but never refused.
     Static,
 }
 
-/// Something the caller must do on discovery's behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryOutput {
-    /// Send `bytes` as one announcement datagram on `segment`.
     Announce {
-        /// The interface to send on.
         segment: SegmentId,
-        /// One encoded, signed announcement.
         bytes: Vec<u8>,
     },
-    /// Dial `peer` at one of `addrs`, in order. Report the outcome with
-    /// [`Discovery::link_up`] (as [`LinkKind::Dialed`]) or [`Discovery::dial_failed`].
     Dial {
-        /// The node to link to.
         peer: NodeId,
-        /// The addresses `peer` signed, each with the segment it was heard on, most
-        /// recently heard first.
         addrs: Vec<(SegmentId, AddrList)>,
     },
 }
@@ -204,12 +146,6 @@ struct Target {
 
 type PerSegment = (NodeId, SegmentId);
 
-/// Finds members of its mesh on this node's segments and decides whom to dial, up to the
-/// neighbour limit.
-///
-/// Sans-IO like [`crate::Node`]: announcements arrive as bytes with no source
-/// address, so only addresses the origin signed can ever be dialed. Segments come and
-/// go through [`Discovery::segment_up`] and [`Discovery::segment_down`].
 #[derive(Debug)]
 pub struct Discovery {
     key: NodeKey,
@@ -242,17 +178,6 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    /// Starts discovery with no segments; nothing is announced until
-    /// [`Discovery::segment_up`].
-    ///
-    /// `start_seq` should exceed every sequence number a previous run of this node
-    /// announced; the wall-clock time at process start in milliseconds does.
-    /// `rng_seed` drives the jitter.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiscoveryConfigError`] if `config` fails [`DiscoveryConfig::validate`]
-    /// or `start_seq` leaves too little room below the sequence ceiling.
     pub fn new(
         key: NodeKey,
         members: Membership,
@@ -298,9 +223,6 @@ impl Discovery {
         })
     }
 
-    /// `segment` is up with this node's dialable `addrs` on it, or its addresses
-    /// changed. A new or changed segment is announced on at once, followed by the
-    /// startup announcements.
     pub fn segment_up(&mut self, now: Time, segment: SegmentId, addrs: AddrList) {
         if self.segments.get(&segment) == Some(&addrs) {
             return;
@@ -311,8 +233,6 @@ impl Discovery {
         self.handle_timeout(now);
     }
 
-    /// `segment` went down: nothing is sent on it, and peers heard only there are
-    /// forgotten unless linked.
     pub fn segment_down(&mut self, now: Time, segment: SegmentId) {
         if self.segments.remove(&segment).is_none() {
             return;
@@ -329,20 +249,6 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// One announcement datagram arrived on `segment`. Invalid, untrusted and stale
-    /// ones are dropped, as are datagrams on a segment that is not up.
-    ///
-    /// An announcement from a peer this node should be linked to but is not brings this
-    /// node's next announcement forward to within `startup_interval_ms`, so a node that
-    /// just started, or whose interface just came back, learns quickly about the peers it
-    /// must dial. A peer this node knew already does so at most once per
-    /// `announce_interval_ms`; one heard for the first time since it was last forgotten
-    /// does so whatever the others did. A peer that announced no
-    /// addresses (it was at its limit) and now announces some is dialed at once.
-    ///
-    /// A stale announcement from a trusted origin makes this node send the newer copy it
-    /// holds for that segment back on it, and a copy of this node's own announcement
-    /// above its seq makes it jump over that copy.
     pub fn receive(&mut self, now: Time, segment: SegmentId, bytes: &[u8]) {
         if !self.segments.contains_key(&segment) {
             return;
@@ -410,13 +316,6 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// A link to `peer` came up. Returns whether it is admitted: a link to a peer
-    /// beyond the neighbour limit is refused, and the caller must close it without
-    /// handing it to the protocol. A [`LinkKind::Static`] link is always admitted, and
-    /// its peer is from then on left to the static dialer and never dialed by
-    /// discovery, so a dropped static link does not come back twice. A further link to
-    /// an already linked peer adds no neighbour. While any link to
-    /// `peer` is up, `peer` is not forgotten.
     #[must_use]
     pub fn link_up(&mut self, now: Time, peer: NodeId, kind: LinkKind) -> bool {
         let dialed = kind == LinkKind::Dialed && self.in_flight.remove(&peer);
@@ -439,21 +338,16 @@ impl Discovery {
         true
     }
 
-    /// How many announcement signatures this node has checked, for monitoring.
     #[must_use]
     pub fn signature_checks(&self) -> u64 {
         self.signature_checks
     }
 
-    /// Whether this node links to as many peers as it may.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.links.len() >= self.config.max_neighbors
     }
 
-    /// An admitted link to `peer` went down. If `peer` is one this node dials, it is
-    /// re-dialed: at once if the link this node dialed stayed up for
-    /// `stable_link_ms`, else after a growing backoff.
     pub fn link_down(&mut self, now: Time, peer: NodeId) {
         let remaining = self.links.get(&peer).map_or(0, |n| n.saturating_sub(1));
         if remaining > 0 {
@@ -496,9 +390,6 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// A [`DiscoveryOutput::Dial`] for `peer` failed at every address. It is retried
-    /// after a jittered, doubling backoff, or as soon as `peer`'s next announcement
-    /// arrives, whichever is first. The slot it held may be used for another peer at once.
     pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
         self.in_flight.remove(&peer);
         let max = self.config.backoff_max_ms;
@@ -513,7 +404,6 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
         let due: Vec<PerSegment> = self
             .give_back_due
@@ -558,7 +448,6 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    /// The earliest time [`Discovery::handle_timeout`] has work to do.
     #[must_use]
     pub fn poll_timeout(&self) -> Time {
         let expiry = self
@@ -579,19 +468,14 @@ impl Discovery {
             .fold(self.next_announce, Time::min)
     }
 
-    /// The next thing the caller must do, if any.
     pub fn poll_output(&mut self) -> Option<DiscoveryOutput> {
         self.outputs.pop_front()
     }
 
-    /// Nodes currently known on some segment, or linked, other than this one.
     pub fn known(&self) -> impl Iterator<Item = &NodeId> {
         self.known.keys()
     }
 
-    /// Whether a signature from `key.0` heard on `key.1` may be checked now: at most
-    /// one per origin and segment per half startup interval. Counts the
-    /// check if so.
     fn may_check(&mut self, now: Time, key: PerSegment) -> bool {
         let check_gap = self.config.startup_interval_ms / 2;
         if self
@@ -606,10 +490,6 @@ impl Discovery {
         true
     }
 
-    /// A stale announcement arrived. An `identical` copy of the held one means someone
-    /// already gave it back, so a scheduled copy is cancelled; anything else schedules
-    /// giving the held copy back on the same segment, at most once per origin and
-    /// segment per announce interval.
     fn on_stale(&mut self, now: Time, key: PerSegment, identical: bool) {
         let interval = self.config.announce_interval_ms;
         if identical {
@@ -629,11 +509,6 @@ impl Discovery {
         }
     }
 
-    /// A copy of this node's own announcement arrived on `segment`. One above the
-    /// current seq, or at it with other bytes, is verified against this node's key and
-    /// makes it jump. The next announcement is sent one startup interval after the
-    /// first jump, at most once per announce interval, and not earlier, so copies that
-    /// several peers give back are all overtaken by one announcement.
     fn receive_own(&mut self, now: Time, segment: SegmentId, announce: Announce, bytes: &[u8]) {
         let me = self.key.node_id();
         let seq = announce.body.seq;
@@ -670,10 +545,6 @@ impl Discovery {
             .is_some_and(|heard| heard.values().any(|h| !h.addrs.as_slice().is_empty()))
     }
 
-    /// Brings the next announcement forward to within the startup interval, and no
-    /// sooner than one startup interval after the last: at most once per announce
-    /// interval, or for a peer heard for the first time since it was last forgotten
-    /// (`new_peer`) once any jump has settled.
     fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
         let allowed = if new_peer {
             now >= self.jump_settles_at

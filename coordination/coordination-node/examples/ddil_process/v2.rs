@@ -1,19 +1,7 @@
-//! V2 as a check that fails: the netns run and the
-//! in-process run give the same verdict on the same scenario, profile and seed. The
-//! measures may differ; a verdict that differs is an error in the in-process model
-//! of a link, or a bound too tight for one of the two runs. The rows only the netns
-//! run exercises ([`NETNS_ROWS`]) are not compared, and neither is a row one of the
-//! two runs had no instance of: not exercised is no verdict ([`unjudged`] names
-//! them).
-
 use super::checkers::{NETNS_ROWS, Verdict};
 use super::expectations::word;
 use super::report::Report;
 
-/// Every row whose verdict differs between `netns`, a run of processes, and
-/// `in_process`, the in-process run of the same scenario, profile and seed, each
-/// naming the run, the row and both verdicts; empty when they agree. A row one of
-/// the two did not list differs too; a row one of the two did not exercise does not.
 pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
     let mut differences = Vec::new();
     if (&netns.scenario, &netns.profile, netns.seed)
@@ -63,8 +51,6 @@ pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
     differences
 }
 
-/// Every row that one of the two runs judged and the other did not exercise: no
-/// difference, but what V2 could not compare.
 pub(crate) fn unjudged(netns: &Report, in_process: &Report) -> Vec<String> {
     let verdict = |report: &Report, row: &str| -> Option<Verdict> {
         report

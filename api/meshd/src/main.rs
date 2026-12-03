@@ -1,11 +1,3 @@
-//! The binary `meshd`: `meshd run` starts one node and serves it
-//! over gRPC on a Unix domain socket until it is interrupted or terminated, and logs
-//! on stderr; `meshd public-key` prints the public key of a seed and
-//! `meshd issue` signs a member record and adds it to a ledger.
-//! Beside them, `meshd check-config` says whether `run` would take
-//! its configuration, `meshd keygen` makes a seed file and `meshd status` prints
-//! what a running meshd reports. See [`meshd::cli::USAGE`].
-
 use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
@@ -52,11 +44,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// `meshd check-config`: reads the log filter, the seed and the member records
-/// `run` would, starts nothing, and says on stdout what `run` would start. It finds the node's number
-/// in the record of the mesh that holds the seed's key, at the highest revision,
-/// and checks no signature: `run` does. A seed file others can read is a warning
-/// on stderr.
 fn check(run: &Run) -> Result<(), Box<dyn Error>> {
     log_filter(run)?;
     let loaded = run.load()?;
@@ -85,8 +72,6 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// SIGINT and SIGTERM, caught from the moment a `Stop` is made: one that arrives
-/// while meshd starts is taken once it serves.
 struct Stop {
     interrupt: Signal,
     terminate: Signal,
@@ -100,7 +85,6 @@ impl Stop {
         })
     }
 
-    /// The name of the first of the two signals to arrive.
     async fn recv(&mut self) -> &'static str {
         tokio::select! {
             _ = self.interrupt.recv() => "SIGINT",
@@ -109,16 +93,12 @@ impl Stop {
     }
 }
 
-/// What `run` logs: `--log-filter`, else `RUST_LOG`, else the configuration file's
-/// filter, else `info`. `check-config` reads it too, so that it refuses what `run`
-/// would.
 fn log_filter(run: &Run) -> Result<EnvFilter, Failure> {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = run.log_filter(rust_log.as_deref());
     EnvFilter::try_new(filter.directives).map_err(|e| failed(filter.said_by, &e))
 }
 
-/// Installs the subscriber that writes on stderr what [`log_filter`] lets through.
 fn install_logs(run: &Run) -> Result<(), Failure> {
     let logs = tracing_subscriber::fmt()
         .with_env_filter(log_filter(run)?)
@@ -130,9 +110,6 @@ fn install_logs(run: &Run) -> Result<(), Failure> {
     installed.map_err(|e| failed("cannot install the log subscriber", &e))
 }
 
-/// Signs the record `issue` asks for if the ledger allows it, and appends it to the
-/// ledger, which is created only then if absent. The record goes in one write and is
-/// synced before it is returned.
 fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
     let issuer_seed = keys::read_seed(&issue.issuer_seed_file)?;
     let at_ledger = |e: std::io::Error| failed(&issue.ledger.display().to_string(), &e);
@@ -158,8 +135,6 @@ fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
     Ok(record)
 }
 
-/// Starts the node and serves it until `stop` takes SIGINT or SIGTERM. The socket's
-/// file is removed on the way out.
 async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     install_logs(&run)?;
     let (seed, exposed) = run.seed()?;

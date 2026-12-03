@@ -27,17 +27,10 @@ const EVENT_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
 
-/// Runtime tuning that does not affect the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
-    /// Delay before re-dialing a static address whose link failed or could not be
-    /// established, or whose link ended after it was adjacent; the first delay after a
-    /// link that ended before it was.
     pub redial_after_ms: u64,
-    /// The longest delay before re-dialing a static address whose links keep ending
-    /// before they are adjacent, such as a peer refusing at its neighbour limit.
     pub redial_max_ms: u64,
-    /// How often the beacon re-reads this node's interfaces, with discovery on.
     pub interface_poll_ms: u64,
 }
 
@@ -51,27 +44,16 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// Whether a link has had a two-way adjacency since it came up, which decides how
-/// soon a static address is dialed again once its link ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adjacency {
-    /// Not yet: the peer refused the link, or closed it, before its protocol named
-    /// this node in a Hello.
     Never,
-    /// The link was adjacent: whatever ended it, the peer had taken it.
     Reached,
 }
 
-/// Something noteworthy the runtime did on its own, for logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Notice {
-    /// A link to `peer` was closed at once, without reaching the protocol, because this
-    /// node already links to as many neighbours as it may.
-    LinkRefused {
-        /// The peer of the refused link.
-        peer: NodeId,
-    },
+    LinkRefused { peer: NodeId },
 }
 
 impl fmt::Display for Notice {
@@ -94,16 +76,12 @@ fn request_error(error: MessageError, dst: NodeId) -> RequestError {
     }
 }
 
-/// [`Notice`]s from a [`LinkRuntime`], in the order they happened. When the owner
-/// does not keep up, further notices are dropped and counted in
-/// [`Status::notices_dropped`] rather than slowing the runtime down.
 #[derive(Debug)]
 pub struct Notices {
     inner: mpsc::Receiver<Notice>,
 }
 
 impl Notices {
-    /// Waits for the next notice; `None` once the runtime has stopped.
     pub async fn next(&mut self) -> Option<Notice> {
         self.inner.recv().await
     }
@@ -157,8 +135,6 @@ impl Reason {
     }
 }
 
-/// The fields that name a Data frame in an event: `src` and `dst` of the request for
-/// a request and for its response, the frame's own for a notification.
 struct Named {
     src: NodeId,
     dst: NodeId,
@@ -190,8 +166,6 @@ impl Named {
         }
     }
 
-    /// The WARN of a message the protocol dropped: why, the channel of its stamp,
-    /// and the run or the number in the stamp when that is why.
     fn dropped(
         &self,
         channel: Option<ChannelId>,
@@ -267,8 +241,6 @@ impl<S, R> Input<S, R> {
     }
 }
 
-/// A link the runtime drives. Its writer holds at most the one frame in `out`;
-/// `busy` is set from the moment a frame is handed to it until its `send` returned.
 struct Attached {
     out: mpsc::Sender<Vec<u8>>,
     busy: bool,
@@ -297,13 +269,6 @@ fn interface_of(segment: SegmentId) -> Interface {
     Interface::from_index(segment.as_raw())
 }
 
-/// The [`Messaging`] node over a [`Transport`].
-///
-/// It accepts inbound links, keeps a link to every configured address (re-dialing
-/// after failures), feeds link events and timers to the protocol and carries out its
-/// outputs. With [`LinkRuntime::with_discovery`] it also finds predefined nodes on
-/// every interface through a [`Beacon`], dials the ones [`Discovery`] chooses and
-/// refuses links beyond the neighbour limit, reporting each refusal as a [`Notice`].
 pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     node: Node,
     transport: Arc<T>,
@@ -556,8 +521,6 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
 }
 
 impl<T: Transport> LinkRuntime<T> {
-    /// Prepares a node that links only to `dial` and to whoever dials it; nothing
-    /// is sent until [`Messaging::next`] is awaited.
     #[must_use]
     pub fn new(node: Node, transport: T, dial: Vec<T::Addr>, config: RuntimeConfig) -> Self {
         Self::build(node, transport, dial, None, config)
@@ -565,8 +528,6 @@ impl<T: Transport> LinkRuntime<T> {
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
-    /// Prepares a node that also announces itself through `beacon` and dials the
-    /// peers `discovery` chooses, in addition to `dial`.
     #[must_use]
     pub fn with_discovery(
         node: Node,
@@ -584,8 +545,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         Self::build(node, transport, dial, Some(discovering), config)
     }
 
-    /// The node's [`Notices`]; `Some` only on the first call. Notices are counted as
-    /// dropped while nobody reads them.
     pub fn take_notices(&mut self) -> Option<Notices> {
         self.notices_rx.take()
     }
@@ -870,9 +829,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         d.discovery.link_up(now, peer, kind)
     }
 
-    /// A link came up from a key no member record holds: the link layer of this
-    /// node let it through, so it is closed here, as the link layer would have
-    /// refused it.
     fn refused_without_record(&mut self, source: Source) {
         warn!(
             source = source.as_str(),
@@ -1007,7 +963,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         progressed
     }
 
-    /// Hands each link whose writer is idle the next frame the node has for it.
     fn feed_links(&mut self) -> bool {
         let now = self.clock.now();
         let mut progressed = false;
@@ -1034,7 +989,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         progressed
     }
 
-    /// The span of `link`, up or ended in this flush, or the current one.
     fn link_span(&self, link: LinkId) -> Span {
         self.links
             .get(&link)
@@ -1043,18 +997,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             .unwrap_or_else(Span::current)
     }
 
-    /// The span of request `request` of this node while `next` has not returned its
-    /// end.
     fn request_span(&self, request: RequestId) -> Option<&Span> {
         self.requests.get(&request)
     }
 
-    /// Emits what the protocol dropped, sent again or relayed: a malformed frame, and
-    /// what the schedule of a link dropped or left unsent, in the span of its link; a
-    /// copy sent again or dropped in the span of its request; anything else in the
-    /// node's. Why a request timed out is kept for the one WARN that `next` gives when
-    /// it returns the end, and a link ended at its limit is the WARN of its "link
-    /// down".
     fn diagnosed(&mut self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::Malformed { link } => {
@@ -1156,8 +1102,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    /// Emits a DEBUG, in the span of its link, for each request for an LSA this node
-    /// made, answered, sent on or dropped.
     fn pulled(&self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::LsaRequested {
@@ -1232,8 +1176,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    /// Emits what the schedule of a link replaced, dropped or left unsent: a DEBUG for what something newer stands for or what its
-    /// request no longer needs, a WARN for what is lost with nothing standing for it.
     fn scheduled(&mut self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::PublishDropped {
@@ -1334,9 +1276,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    /// The DEBUG of a request, a copy of one or a response that the schedule of
-    /// `link` did not send, for `reason`: in the span of the request if it is this
-    /// node's and still open, else in the span of the link.
     fn unsent_copy(
         &self,
         src: NodeId,
@@ -1401,10 +1340,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    /// How long to wait before dialing static address `index` again once a link to it
-    /// ended with `adjacency`. A link that was adjacent starts the delay over at
-    /// `redial_after_ms`; each link that ends and was not doubles it, up to
-    /// `redial_max_ms`.
     fn static_redial_delay(&mut self, index: usize, adjacency: Adjacency) -> u64 {
         let (min, max) = (self.config.redial_after_ms, self.config.redial_max_ms);
         let Some(delay) = self.static_backoff.get_mut(index) else {

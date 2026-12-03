@@ -1,20 +1,3 @@
-//! The namespaces, links and shapes of the netns run, as `ip` and `tc` invocations
-//! built by pure functions, and [`execute`], the one place that runs them.
-//!
-//! Every node gets a namespace `<tag>-n<i>`, where the tag is [`PREFIX`] and the
-//! harness's process id. Every link of the scenario is one veth pair made straight
-//! into the two namespaces, so only linked nodes share a segment, and each end is
-//! named `ddil<peer>` and has a MAC of the run's own ([`mac`]). IPv6 is on and
-//! duplicate address detection off, so the link-local address that discovery uses is there as soon as the link is up; Linux makes it from the MAC,
-//! so the harness knows it beforehand ([`address`]). A link has no neighbour
-//! discovery: each end holds a permanent entry for the other end's address and MAC
-//! ([`neighbour`]). A direction is shaped by a netem qdisc on the
-//! egress of its sender's end. Beacons are lost by an nftables rule on the input of
-//! the receiver's namespace that drops a share of the UDP datagrams to the beacon
-//! port arriving on the end of that link, chosen at random (`numgen random`): netem
-//! on a whole link cannot tell a beacon from a QUIC packet. Deleting a namespace
-//! deletes its ends of the links, their entries and its rules.
-
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::process::Command;
@@ -23,26 +6,12 @@ use messaging_node::{DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW};
 
 use super::scenario::{Profile, Shape};
 
-/// The start of every namespace the run makes, so `--cleanup` finds them.
 pub(crate) const PREFIX: &str = "mddil-";
 
-/// The size netem's packet limit is counted in, for a queue given in bytes.
 const PACKET_BYTES: usize = 1_500;
 
-/// The smallest packet QUIC sends with something in it: a short header, one small
-/// frame and the tag of its seal. Counting the send window in packets this small
-/// gives a limit no sender of the run reaches.
 const SMALLEST_PACKET_BYTES: u64 = 64;
 
-/// The netem limit of a direction with a rate, in packets. The radio of the
-/// in-process run never drops what a link carries: a sender whose bytes fill its
-/// buffer waits. netem cannot make a sender wait; it drops what
-/// passes its limit, and QUIC then sends it again and slows down, which the radio
-/// never does. What QUIC may have unacknowledged on a link is its send window
-/// (L17), so a limit that holds the send window in the smallest
-/// packets drops nothing a node sends, and the bytes wait in quinn, as they wait in
-/// the writer above the radio. The radio's own buffer (`queue_bytes`) is a figure of
-/// its model, not of the link, and is kept only as a floor.
 pub(crate) fn limit(queue_bytes: usize) -> u64 {
     let radio = u64::try_from(queue_bytes.div_ceil(PACKET_BYTES)).unwrap_or(u64::MAX);
     radio
@@ -50,17 +19,12 @@ pub(crate) fn limit(queue_bytes: usize) -> u64 {
         .max(1)
 }
 
-/// What the profiles of a run need of the system beyond namespaces and veth pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Needs {
-    /// A netem qdisc: a delay, a rate, a loss or a stall.
     pub(crate) netem: bool,
-    /// nftables: beacons lost.
     pub(crate) nft: bool,
 }
 
-/// Whether `profile` puts a netem qdisc on some direction: a shape other than lost
-/// beacons, or a stall.
 pub(crate) fn shapes(profile: &Profile) -> bool {
     [&profile.forward, &profile.back].iter().any(|shape| {
         let beacons_aside = Shape {
@@ -71,12 +35,10 @@ pub(crate) fn shapes(profile: &Profile) -> bool {
     })
 }
 
-/// Whether `profile` loses beacons on some direction.
 pub(crate) fn loses_beacons(profile: &Profile) -> bool {
     profile.forward.beacon_loss_permille > 0 || profile.back.beacon_loss_permille > 0
 }
 
-/// The table and the input chain of the beacon rules in `node`'s namespace.
 pub(crate) fn beacon_filter(names: &Names, node: usize) -> Vec<Invocation> {
     let ns = names.namespace(node);
     vec![
@@ -96,8 +58,6 @@ pub(crate) fn beacon_filter(names: &Names, node: usize) -> Vec<Invocation> {
     ]
 }
 
-/// Drops `permille` of the beacons `from` sends to `to`, at random: a rule in the
-/// chain of [`beacon_filter`] in `to`'s namespace, on the end of their link.
 pub(crate) fn beacon_drop(names: &Names, from: usize, to: usize, permille: u16) -> Invocation {
     let port = DEFAULT_BEACON_PORT.to_string();
     let share = permille.to_string();
@@ -127,7 +87,6 @@ pub(crate) fn beacon_drop(names: &Names, from: usize, to: usize, permille: u16) 
     ])
 }
 
-/// One program and its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Invocation {
     pub(crate) program: &'static str,
@@ -159,14 +118,12 @@ impl fmt::Display for Invocation {
     }
 }
 
-/// The names of one run's namespaces and interfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Names {
     tag: String,
 }
 
 impl Names {
-    /// The names of the run of the harness with process id `pid`.
     pub(crate) fn of_process(pid: u32) -> Self {
         Self {
             tag: format!("{PREFIX}{pid}"),
@@ -177,31 +134,21 @@ impl Names {
         format!("{}-n{node}", self.tag)
     }
 
-    /// The namespace the environment check makes and deletes.
     pub(crate) fn probe(&self) -> String {
         format!("{}-probe", self.tag)
     }
 
-    /// The end, in `node`'s namespace, of its link to `peer`.
     pub(crate) fn interface(peer: usize) -> String {
         format!("ddil{peer}")
     }
 }
 
-/// The MAC address of `node`'s end of its link to `peer`: locally administered and
-/// unicast (`02`), a zero, then the low two bytes of `node` and of `peer`. The ends
-/// of a link differ, and so do the ends of a node, while the run has fewer than
-/// 65 537 nodes; the harness plays five.
 pub(crate) fn mac(node: usize, peer: usize) -> [u8; 6] {
     let [.., node_high, node_low] = node.to_be_bytes();
     let [.., peer_high, peer_low] = peer.to_be_bytes();
     [0x02, 0x00, node_high, node_low, peer_high, peer_low]
 }
 
-/// The link-local address Linux gives an Ethernet interface with `mac` when it makes
-/// the interface identifier from the MAC (`addr_gen_mode` 0, which [`setup`] sets):
-/// `fe80::/64` and the modified EUI-64 of RFC 4291, appendix A, the MAC with `ff:fe`
-/// in its middle and the universal/local bit flipped.
 pub(crate) fn link_local_of(mac: [u8; 6]) -> Ipv6Addr {
     let [m0, m1, m2, m3, m4, m5] = mac;
     Ipv6Addr::from([
@@ -224,20 +171,14 @@ pub(crate) fn link_local_of(mac: [u8; 6]) -> Ipv6Addr {
     ])
 }
 
-/// The link-local address of `node`'s end of its link to `peer`, the one its
-/// beacons announce and its peer dials.
 pub(crate) fn address(node: usize, peer: usize) -> Ipv6Addr {
     link_local_of(mac(node, peer))
 }
 
-/// `mac` as `ip` reads and writes it.
 fn written(mac: [u8; 6]) -> String {
     mac.map(|byte| format!("{byte:02x}")).join(":")
 }
 
-/// The permanent neighbour entry, in `at`'s namespace on its end of the link to
-/// `peer`, of the address and MAC of `peer`'s end: the link has no neighbour
-/// discovery.
 pub(crate) fn neighbour(names: &Names, at: usize, peer: usize) -> Invocation {
     Invocation::ip(&[
         "-n",
@@ -255,9 +196,6 @@ pub(crate) fn neighbour(names: &Names, at: usize, peer: usize) -> Invocation {
     ])
 }
 
-/// Makes the namespaces of `nodes` nodes, with IPv6 on, no duplicate address
-/// detection and interface identifiers made from the MAC, and one veth pair per
-/// link, each end with its [`mac`], up.
 pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Vec<Invocation> {
     let mut calls = Vec::new();
     for node in 0..nodes {
@@ -292,9 +230,6 @@ pub(crate) fn setup(names: &Names, nodes: usize, links: &[(usize, usize)]) -> Ve
     calls
 }
 
-/// Sets both ends of the link between `a` and `b` up or down: in and out of range.
-/// An end that goes down loses its neighbour entries, so each gets the
-/// [`neighbour`] entry for the other again before it is up.
 pub(crate) fn link(names: &Names, a: usize, b: usize, up: bool) -> Vec<Invocation> {
     let state = if up { "up" } else { "down" };
     let ends = [(a, b), (b, a)];
@@ -316,8 +251,6 @@ pub(crate) fn link(names: &Names, a: usize, b: usize, up: bool) -> Vec<Invocatio
     entries.chain(states).collect()
 }
 
-/// Lists the link-local address of `node`'s end of its link to `peer`, the one
-/// [`address`] derives from its MAC: empty until that address is there.
 pub(crate) fn link_local(names: &Names, node: usize, peer: usize) -> Invocation {
     let derived = format!("{}/128", address(node, peer));
     Invocation::ip(&[
@@ -336,11 +269,6 @@ pub(crate) fn link_local(names: &Names, node: usize, peer: usize) -> Invocation 
     ])
 }
 
-/// The netem options of a direction with `shape`, stalled or not; `None` when the
-/// direction needs no qdisc. A stall is a loss of every packet for its time, which a
-/// QUIC sender retransmits after it; the rate is netem's own, its packet limit is
-/// [`limit`], and a loss is netem's random loss of that share of the packets. Lost
-/// beacons are not netem's ([`beacon_drop`]).
 pub(crate) fn netem(shape: &Shape, stalled: bool) -> Option<Vec<String>> {
     let beacons_aside = Shape {
         beacon_loss_permille: 0,
@@ -379,8 +307,6 @@ pub(crate) fn netem(shape: &Shape, stalled: bool) -> Option<Vec<String>> {
     Some(options)
 }
 
-/// Shapes the direction from `from` to `to`: a netem qdisc on the egress of `from`'s
-/// end, replaced whole each time; `None` when the direction stays clear.
 pub(crate) fn shape(
     names: &Names,
     from: usize,
@@ -397,12 +323,10 @@ pub(crate) fn shape(
     )
 }
 
-/// Lists the processes still in a namespace.
 pub(crate) fn pids(namespace: &str) -> Invocation {
     Invocation::ip(&["netns", "pids", namespace])
 }
 
-/// Kills the processes [`pids`] listed; `None` when there is none.
 pub(crate) fn kill(pids_output: &str) -> Option<Invocation> {
     let pids: Vec<String> = pids_output
         .split_whitespace()
@@ -412,17 +336,14 @@ pub(crate) fn kill(pids_output: &str) -> Option<Invocation> {
     (!pids.is_empty()).then(|| Invocation::new("kill", &["-KILL"]).with(pids))
 }
 
-/// Deletes a namespace and with it its ends of the links.
 pub(crate) fn delete(namespace: &str) -> Invocation {
     Invocation::ip(&["netns", "del", namespace])
 }
 
-/// Lists every namespace.
 pub(crate) fn list() -> Invocation {
     Invocation::ip(&["netns", "list"])
 }
 
-/// The namespaces of `ip netns list` that a run of this harness made.
 pub(crate) fn ours(list_output: &str) -> Vec<String> {
     list_output
         .lines()
@@ -432,9 +353,6 @@ pub(crate) fn ours(list_output: &str) -> Vec<String> {
         .collect()
 }
 
-/// What the environment check tries, in order, each with what to do when it fails:
-/// the tools, a namespace and a veth pair always, netem and nftables when `needs`
-/// says so.
 pub(crate) fn probe(names: &Names, needs: Needs) -> Vec<(Invocation, &'static str)> {
     let ns = names.probe();
     let mut steps = vec![
@@ -487,12 +405,10 @@ pub(crate) fn probe(names: &Names, needs: Needs) -> Vec<(Invocation, &'static st
     steps
 }
 
-/// Why an invocation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failed {
     pub(crate) invocation: String,
     pub(crate) why: String,
-    /// The program does not exist.
     pub(crate) missing: bool,
 }
 
@@ -502,7 +418,6 @@ impl fmt::Display for Failed {
     }
 }
 
-/// Runs one invocation to its end and returns its stdout.
 pub(crate) fn execute(call: &Invocation) -> Result<String, Failed> {
     let failed = |why: String, missing: bool| Failed {
         invocation: call.to_string(),
@@ -527,8 +442,6 @@ pub(crate) fn execute(call: &Invocation) -> Result<String, Failed> {
     }
 }
 
-/// Removes namespaces: kills what still runs in each, then deletes it. Returns what
-/// failed; a namespace already gone is not a failure.
 pub(crate) fn remove(namespaces: &[String]) -> Vec<Failed> {
     let mut failures = Vec::new();
     for ns in namespaces {
@@ -621,7 +534,6 @@ mod tests {
         );
     }
 
-    /// The MAC that `ip link add` gives each end, by namespace and interface.
     fn macs_made(calls: &[String]) -> std::collections::BTreeMap<(String, String), String> {
         let mut made = std::collections::BTreeMap::new();
         for call in calls.iter().filter(|c| c.starts_with("ip link add ")) {

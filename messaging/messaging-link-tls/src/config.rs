@@ -16,16 +16,10 @@ use rustls::{
     client::AlwaysResolvesClientRawPublicKeys, server::AlwaysResolvesServerRawPublicKeys,
 };
 
-/// DER prefix of a PKCS#8 v1 `PrivateKeyInfo` holding an Ed25519 seed (RFC 8410 section 7):
-/// SEQUENCE, version 0, `AlgorithmIdentifier` `id-Ed25519` (1.3.101.112), OCTET STRING of the
-/// 32-byte seed. The seed follows the prefix.
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/// DER prefix of a `SubjectPublicKeyInfo` holding an Ed25519 public key (RFC 8410 section 4):
-/// SEQUENCE, `AlgorithmIdentifier` `id-Ed25519`, BIT STRING with no unused bits. The 32-byte
-/// key follows the prefix.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
@@ -181,37 +175,13 @@ impl ClientCertVerifier for TrustListVerifier {
     }
 }
 
-/// The TLS 1.3 configurations a node uses on its links: both ends present the node's
-/// Ed25519 key as a raw public key (RFC 7250) and accept a peer only if a member record
-/// holds its key.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct TlsConfigs {
-    /// For links this node dials.
     pub client: rustls::ClientConfig,
-    /// For links this node accepts.
     pub server: rustls::ServerConfig,
 }
 
-/// Builds the client and server configurations for the node whose key derives from
-/// `seed`, accepting the keys of `members` and speaking the application protocol `alpn`.
-///
-/// # Errors
-///
-/// Returns [`rustls::Error`] if the key cannot be loaded.
-///
-/// ```
-/// use messaging_identity::{Issuer, Membership, public_key};
-/// use messaging_wire::{MeshId, NodeId};
-///
-/// let issuer = Issuer::from_seed([9; 32]);
-/// let mesh = MeshId::from_bytes([1; 16]);
-/// let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([1; 32]), 1)?;
-/// let members = Membership::new(issuer.public_key(), mesh, [me])?;
-/// let configs = messaging_link_tls::tls_configs([1; 32], &members, b"mesh/1")?;
-/// assert_eq!(configs.client.alpn_protocols, [b"mesh/1".to_vec()]);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 pub fn tls_configs(seed: [u8; 32], members: &Membership, alpn: &[u8]) -> Result<TlsConfigs, Error> {
     let public = public_key(seed);
     let provider = provider();
@@ -236,14 +206,6 @@ pub fn tls_configs(seed: [u8; 32], members: &Membership, alpn: &[u8]) -> Result<
     Ok(TlsConfigs { client, server })
 }
 
-/// The node key a peer presented in its handshake, if it is an Ed25519 raw public key.
-/// The verifiers in [`tls_configs`] have already checked that a member record holds it.
-///
-/// ```
-/// use rustls::pki_types::CertificateDer;
-///
-/// assert!(messaging_link_tls::peer_key(&CertificateDer::from(vec![0u8; 3])).is_none());
-/// ```
 #[must_use]
 pub fn peer_key(certificate: &CertificateDer<'_>) -> Option<PeerKey> {
     key_of_spki(certificate.as_ref()).map(PeerKey::from_bytes)

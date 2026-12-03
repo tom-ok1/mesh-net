@@ -1,7 +1,3 @@
-//! The service of mesh.proto over a [`CoordinationHandle`]. It holds
-//! no state of its own and no type: every call maps to the node's raw operations,
-//! and every stream is built inside the call, so nothing is spawned.
-
 use std::pin::Pin;
 
 use api_grpc::mesh::v1 as pb;
@@ -22,24 +18,18 @@ use crate::convert::{
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-/// The `mesh.v1.Mesh` service over one node. Wrap it in
-/// [`MeshServer`](api_grpc::mesh::v1::mesh_server::MeshServer) to serve it, or use
-/// [`crate::serve`], which does so on a Unix domain socket.
 #[derive(Debug, Clone)]
 pub struct MeshService {
     node: CoordinationHandle,
 }
 
 impl MeshService {
-    /// The service over `node`.
     #[must_use]
     pub fn new(node: CoordinationHandle) -> Self {
         Self { node }
     }
 }
 
-/// A client's stream while it is open: logged at DEBUG when it opens and when it
-/// is dropped, however it ends.
 struct OpenStream {
     call: &'static str,
     on: String,
@@ -305,19 +295,13 @@ fn out_of_order(what: &str) -> Status {
     Status::invalid_argument(what.to_owned())
 }
 
-/// What a Serve stream heard next: from its client or from its server.
 enum Heard {
     Client(Result<Option<pb::ServeRequest>, Status>),
     Server(Option<ServerEvent>),
 }
 
-/// What answering one message of a Serve stream's client gives: an event to send,
-/// and whether the stream ends with it.
 type Answer = (Result<pb::ServeEvent, Status>, bool);
 
-/// A Serve stream: the server's offers and cancel requests interleaved with the
-/// answers to the client's publishes and updates. The server is dropped with the
-/// stream, so the entity is released however the stream ends.
 fn served(
     mut server: RawServer,
     kind: EntityKind,
@@ -402,7 +386,6 @@ async fn answer(
     }
 }
 
-/// A refused publish or update goes on; a node that stopped ends the stream.
 fn refusal(request_id: u64, error: &Error) -> Answer {
     if *error == Error::Stopped {
         (Err(stopped()), true)

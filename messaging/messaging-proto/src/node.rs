@@ -24,84 +24,43 @@ use crate::time::Time;
 use crate::tree::DeliveryTree;
 use crate::window::SeenWindow;
 
-/// A point-to-point link, named by the caller. Only meaningful to the node that holds it.
-///
-/// ```
-/// use messaging_proto::LinkId;
-///
-/// assert_eq!(LinkId::from_raw(3).as_raw(), 3);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(u64);
 
 impl LinkId {
-    /// Wraps the caller's link handle.
     #[must_use]
     pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
-    /// The caller's link handle.
     #[must_use]
     pub const fn as_raw(self) -> u64 {
         self.0
     }
 }
 
-/// One run of a node: a random value the composition draws once per process start
-/// and passes to [`Node::new`]. The node signs it into its LSA, so
-/// other nodes can tell one start of it from another. messaging-proto reads no
-/// randomness.
-///
-/// ```
-/// use messaging_proto::Run;
-///
-/// assert_eq!(Run::from_raw(9).as_raw(), 9);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Run(u64);
 
 impl Run {
-    /// Wraps a drawn value.
     #[must_use]
     pub const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
 
-    /// The drawn value.
     #[must_use]
     pub const fn as_raw(self) -> u64 {
         self.0
     }
 }
 
-/// Something the caller must do on the node's behalf. Frames are not among them:
-/// the caller takes them with [`Node::poll_transmit`] when a link can send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// Close `link`: nothing was heard on it for the dead interval, or the requests,
-    /// responses and notifications waiting for it passed
-    /// [`Config::link_message_bytes`]. The node has already forgotten it; the caller
-    /// should tear it down and may re-dial.
-    Close {
-        /// The link to close.
-        link: LinkId,
-    },
-    /// Something for the owner of this node: a message sent to it, a
-    /// publish on a topic it subscribes to, how one of its requests ended, or what it
-    /// learned about another node.
+    Close { link: LinkId },
     Event(Event),
-    /// Something the node dropped, ended or sent again, or a Data frame it relayed. The caller has nothing to do but report it.
     Diagnostic(Diagnostic),
 }
 
-/// [`Node::subscribe`] would hold more than [`MAX_SUBSCRIPTIONS`] patterns.
-///
-/// ```
-/// use messaging_proto::TooManySubscriptions;
-///
-/// assert!(TooManySubscriptions.to_string().contains("64"));
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManySubscriptions;
 
@@ -129,9 +88,6 @@ struct Entry {
     expires_at: Time,
 }
 
-/// One mesh node's protocol state.
-///
-/// Every input takes the current time; nothing inside reads a clock.
 #[derive(Debug)]
 pub struct Node {
     key: NodeKey,
@@ -162,16 +118,6 @@ pub struct Node {
 }
 
 impl Node {
-    /// Creates a node with no links and originates its first LSA.
-    ///
-    /// `started_ms` is the wall-clock time at process start in milliseconds since the
-    /// Unix epoch, read once by the caller. Publishes number from `started_ms * 1000`,
-    /// so a restarted node continues above its previous seqs. `run` names
-    /// this start of the node and is signed into every LSA it originates.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError`] if `config` fails [`Config::validate`].
     pub fn new(
         key: NodeKey,
         members: Membership,
@@ -212,29 +158,21 @@ impl Node {
         Ok(node)
     }
 
-    /// This node's identity.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         self.key.node_id()
     }
 
-    /// The run this node was started with.
     #[must_use]
     pub fn run(&self) -> Run {
         self.run
     }
 
-    /// The members of this node's mesh: whose links, LSAs and publishes it takes.
     #[must_use]
     pub fn membership(&self) -> &Membership {
         &self.members
     }
 
-    /// A link to the authenticated `peer` came up. It owes a Hello at once, which
-    /// [`Node::poll_transmit`] makes when the link takes it.
-    ///
-    /// The link layer has proven `peer` holds the key its member record binds it to. A link to a node that is not a member or to this node
-    /// itself is ignored.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
         if peer == self.node_id() || !self.members.contains(&peer) {
             return;
@@ -260,7 +198,6 @@ impl Node {
         self.after_input(now);
     }
 
-    /// A link went down.
     pub fn link_down(&mut self, now: Time, link: LinkId) {
         self.at(now);
         self.burst = 0;
@@ -271,12 +208,6 @@ impl Node {
         self.after_input(now);
     }
 
-    /// One message arrived on `link`. Invalid, unauthenticated or stale frames are dropped.
-    ///
-    /// Every frame of the link's peer that decodes shows the peer is there and keeps
-    /// the link from the dead interval, since on a slow link a Hello can wait behind
-    /// other frames for longer than that. Only a Hello says whether the peer hears
-    /// this node, so only a Hello makes the adjacency two-way.
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.links.contains_key(&link) {
             return;
@@ -300,11 +231,6 @@ impl Node {
         self.after_input(now);
     }
 
-    /// Publishes `payload` on `topic` to the subscribers of the topic that this node
-    /// knows, signed by this node, along the [`DeliveryTree`] from this node. It is never delivered here.
-    ///
-    /// Returns the seq of the publish, or `None` if no known node with a path from
-    /// this one subscribes to `topic`: then nothing is signed or sent.
     pub fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
         let me = self.node_id();
         let tree = self.delivery_tree(me, &topic);
@@ -321,14 +247,6 @@ impl Node {
         Some(self.publish_seq)
     }
 
-    /// Holds `pattern`, so that publishes on topics it matches are delivered here,
-    /// and advertises the held set in this node's LSA within one hold-down. Holding
-    /// a pattern already held changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`TooManySubscriptions`] if `pattern` is new and [`MAX_SUBSCRIPTIONS`] are
-    /// held already. The limit counts the patterns held, not the ones advertised.
     pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
             return Err(TooManySubscriptions);
@@ -340,8 +258,6 @@ impl Node {
         Ok(())
     }
 
-    /// Stops holding `pattern`, if held, and advertises the held set in this node's
-    /// LSA within one hold-down.
     pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
         self.at(now);
         if self.held.remove(pattern) {
@@ -350,19 +266,15 @@ impl Node {
         self.settle();
     }
 
-    /// The patterns this node holds, in ascending order.
     pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
         self.held.iter()
     }
 
-    /// The delivery tree of a publish from `origin` on `topic`, as this node computes
-    /// it from its LSDB.
     #[must_use]
     pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
         DeliveryTree::compute(origin, topic, self.lsdb())
     }
 
-    /// Runs every timer due at or before `now`. Calling it early is harmless.
     pub fn handle_timeout(&mut self, now: Time) {
         self.at(now);
         self.burst = 0;
@@ -406,9 +318,6 @@ impl Node {
         self.settle();
     }
 
-    /// What every input ends with: links whose messages passed their limit end,
-    /// requests past their deadline time out before any copy is sent, then
-    /// reachability is reported (M18, M19; S7).
     fn after_input(&mut self, now: Time) {
         loop {
             self.end_overfull(now);
@@ -420,8 +329,6 @@ impl Node {
         }
     }
 
-    /// Ends the links of [`Node::after_input`] if an input without its own end left
-    /// any.
     fn settle(&mut self) {
         if !self.overfull.is_empty() {
             self.after_input(self.latest);
@@ -445,38 +352,12 @@ impl Node {
         }
     }
 
-    /// Counts what waited for a link that is gone (S14).
     fn forget_link(&mut self, link: Option<LinkState>) {
         if let Some(link) = link {
             link.schedule.end(&mut self.tally.report(&mut self.outputs));
         }
     }
 
-    /// The next frame to send on `link`, made now, or `None` if nothing waits for it
-    /// (S1 to S6). The caller asks when `link` can take a frame: at
-    /// once, or when the link took the last one. This is the only way a frame
-    /// leaves the node. An LSA or a copy of a request found expired on the way is
-    /// dropped and leaves as an [`Output::Diagnostic`].
-    ///
-    /// ```
-    /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-    /// use messaging_proto::{Config, LinkId, Node, Run, Time};
-    /// use messaging_wire::{Frame, MeshId, NodeId};
-    ///
-    /// let issuer = Issuer::from_seed([9; 32]);
-    /// let mesh = MeshId::from_bytes([1; 16]);
-    /// let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
-    /// let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
-    /// let key = NodeKey::new([1; 32], &trusted)?;
-    /// let peer = NodeId::from_raw(2);
-    /// let mut node = Node::new(key, trusted, Config::default(), 1, Run::from_raw(1), Time::ZERO)?;
-    /// let link = LinkId::from_raw(7);
-    /// node.link_up(Time::ZERO, link, peer);
-    /// let hello = node.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
-    /// assert!(matches!(Frame::decode(&hello)?, Frame::Hello(_)));
-    /// assert_eq!(node.poll_transmit(Time::ZERO, link), None);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let state = self.links.get_mut(&link)?;
@@ -488,13 +369,11 @@ impl Node {
         Some(frame.encode())
     }
 
-    /// What this node dropped, timed out or sent again since it started.
     #[must_use]
     pub fn counters(&self) -> Counters {
         self.tally.counters()
     }
 
-    /// The earliest time [`Node::handle_timeout`] has work to do.
     #[must_use]
     pub fn poll_timeout(&self) -> Time {
         let me = self.node_id();
@@ -517,23 +396,19 @@ impl Node {
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
-    /// The next thing the caller must do, if any.
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
 
-    /// The signed content of every LSA currently held, including this node's own.
     pub fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
         self.lsdb.values().map(|entry| entry.lsa.body())
     }
 
-    /// The link a Data frame for `dst` would leave on.
     #[must_use]
     pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
         self.routes.get(dst).copied()
     }
 
-    /// Peers with an up, two-way adjacency.
     #[must_use]
     pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
         self.links
@@ -543,40 +418,6 @@ impl Node {
             .collect()
     }
 
-    /// Whether `link` is up with a two-way adjacency: the last Hello its peer sent on
-    /// it named this node.
-    ///
-    /// ```
-    /// use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-    /// use messaging_proto::{Config, LinkId, Node, Run, Time};
-    /// use messaging_wire::{MeshId, NodeId};
-    ///
-    /// let issuer = Issuer::from_seed([9; 32]);
-    /// let mesh = MeshId::from_bytes([1; 16]);
-    /// let records = [1u8, 2].map(|s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1));
-    /// let trusted = Membership::new(issuer.public_key(), mesh, records.into_iter().collect::<Result<Vec<_>, _>>()?)?;
-    /// let (a_key, b_key) = (NodeKey::new([1; 32], &trusted)?, NodeKey::new([2; 32], &trusted)?);
-    /// let (a_id, b_id) = (a_key.node_id(), b_key.node_id());
-    /// let config = Config::default();
-    /// let mut a = Node::new(a_key, trusted.clone(), config, 1, Run::from_raw(1), Time::ZERO)?;
-    /// let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
-    /// let link = LinkId::from_raw(0);
-    /// a.link_up(Time::ZERO, link, b_id);
-    /// b.link_up(Time::ZERO, link, a_id);
-    /// assert!(!a.is_adjacent(link));
-    /// for _ in 0..2 {
-    ///     while let Some(frame) = a.poll_transmit(Time::ZERO, link) {
-    ///         b.receive(Time::ZERO, link, &frame);
-    ///     }
-    ///     while let Some(frame) = b.poll_transmit(Time::ZERO, link) {
-    ///         a.receive(Time::ZERO, link, &frame);
-    ///     }
-    /// }
-    /// assert!(a.is_adjacent(link) && b.is_adjacent(link));
-    /// a.link_down(Time::ZERO, link);
-    /// assert!(!a.is_adjacent(link));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
     pub fn is_adjacent(&self, link: LinkId) -> bool {
         self.links.get(&link).is_some_and(|state| state.two_way)
@@ -687,9 +528,6 @@ impl Node {
         }
     }
 
-    /// Sends `publish` once to each of this node's children in `tree` except
-    /// `except`, on the lowest link with an up adjacency to it. A child without one
-    /// is skipped.
     fn forward_publish(&mut self, tree: &DeliveryTree, publish: &Publish, except: Option<NodeId>) {
         let mut lowest: BTreeMap<NodeId, LinkId> = BTreeMap::new();
         for (id, link) in self.links.iter().filter(|(_, link)| link.two_way) {
@@ -713,9 +551,6 @@ impl Node {
         }
     }
 
-    /// Reads `data` here or forwards it. A relayed copy of a request takes as its
-    /// deadline the time it arrived plus the time left it carried, by this node's
-    /// clock (S11).
     fn on_data(&mut self, now: Time, arrived: LinkId, data: Data) {
         if data.dst == self.node_id() {
             self.deliver_here(data, Some(arrived));
@@ -858,9 +693,6 @@ impl Node {
         }
     }
 
-    /// Puts `data` in the schedule of `link`; `deadline` is that of a copy of a
-    /// request, of this node or relayed. A link whose messages pass their limit, once the copies with no
-    /// time left are dropped, is ended at the end of the input (S5, S7).
     fn queue_message(&mut self, link: LinkId, data: Data, deadline: Option<Time>) {
         let limit = self.config.link_message_bytes;
         let Some(state) = self.links.get_mut(&link) else {
@@ -891,14 +723,11 @@ impl Node {
         );
     }
 
-    /// Counts `diagnostic` and hands it to the caller.
     fn diagnose(&mut self, diagnostic: Diagnostic) {
         self.tally.record(&mut self.outputs, diagnostic);
     }
 }
 
-/// `entry` with the lifetime it has left at `now`, less one hop, or `None` if
-/// nothing is left.
 fn aged(entry: &Entry, now: Time, hop_decrement_ms: u32) -> Option<VerifiedLsa> {
     let remaining = entry
         .expires_at

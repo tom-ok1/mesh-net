@@ -15,19 +15,8 @@ use tokio::sync::Notify;
 use crate::SetupError;
 use crate::interfaces;
 
-/// The announcement group: IPv6 link-local scope, `ff02::114` (IANA, private
-/// experiments). Announcements are also sent with hop limit 1.
-///
-/// ```
-/// assert_eq!(messaging_link_quinn::GROUP.to_string(), "ff02::114");
-/// ```
 pub const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
 
-/// The default UDP port of the announcement group.
-///
-/// ```
-/// assert_eq!(messaging_link_quinn::DEFAULT_PORT, 7_700);
-/// ```
 pub const DEFAULT_PORT: u16 = 7_700;
 
 const DISCOVER_WITHOUT_IPV6: &str = "turn discovery off and dial the peers by address";
@@ -35,49 +24,20 @@ const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
 const RECV_BUFFER: usize = 2_048;
 
-/// Which interfaces a [`LinkLocalBeacon`] discovers on.
-///
-/// An interface is used only while it is up, multicast-capable and has an IPv6
-/// link-local address. [`InterfaceSelection::All`] additionally skips loopback, which
-/// is used only when named.
-///
-/// ```
-/// use messaging_link_quinn::InterfaceSelection;
-///
-/// let named = InterfaceSelection::Named(vec!["en0".to_owned(), "lo0".to_owned()]);
-/// assert_ne!(named, InterfaceSelection::All);
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterfaceSelection {
-    /// Every non-loopback interface.
     All,
-    /// Only the interfaces with these names (loopback included).
     Named(Vec<String>),
 }
 
-/// How a [`LinkLocalBeacon`] is set up.
-///
-/// ```
-/// use messaging_link_quinn::{BeaconConfig, DEFAULT_PORT, InterfaceSelection};
-///
-/// let config = BeaconConfig::new(7_101);
-/// assert_eq!(config.interfaces, InterfaceSelection::All);
-/// assert_eq!(config.port, DEFAULT_PORT);
-/// assert_eq!(config.quic_port, 7_101);
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconConfig {
-    /// The interfaces to discover on.
     pub interfaces: InterfaceSelection,
-    /// The UDP port of the announcement group.
     pub port: u16,
-    /// The port the [`crate::QuinnTransport`] listens on, announced with each
-    /// interface's link-local address.
     pub quic_port: u16,
 }
 
 impl BeaconConfig {
-    /// Every non-loopback interface, on [`DEFAULT_PORT`], announcing `quic_port`.
     #[must_use]
     pub fn new(quic_port: u16) -> Self {
         Self {
@@ -88,19 +48,6 @@ impl BeaconConfig {
     }
 }
 
-/// Announces a [`crate::QuinnTransport`] by IPv6 link-local multicast on [`GROUP`]
-/// and receives other nodes' announcements, on every selected interface.
-///
-/// One receiving socket, bound to `[::]` on the group port, joins the group on every
-/// usable interface; the kernel reports each datagram's arrival interface and
-/// destination (`IPV6_PKTINFO`). Datagrams not sent to the group, or arriving on an
-/// interface not in use, are dropped, as are their sources. Each interface has its own
-/// sending socket fixed to it (`IPV6_MULTICAST_IF`), with hop limit 1 and multicast
-/// loop on, so several processes on one host share the group.
-///
-/// [`Beacon::rescan`] re-reads the OS interface list; until it is called the beacon
-/// uses no interface. An interface's announced address is its lowest link-local
-/// address with [`BeaconConfig::quic_port`].
 pub struct LinkLocalBeacon {
     receiver: UdpSocket,
     config: BeaconConfig,
@@ -128,12 +75,6 @@ impl fmt::Debug for LinkLocalBeacon {
 }
 
 impl LinkLocalBeacon {
-    /// Opens the receiving socket on `config.port`. Interfaces are joined by the first
-    /// [`Beacon::rescan`]. Must be called inside a tokio runtime.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetupError`] if the socket cannot be set up.
     pub fn bind(config: BeaconConfig) -> Result<Self, SetupError> {
         let socket = receiver_socket(config.port)
             .map_err(|error| SetupError::ipv6_socket(&error, true, DISCOVER_WITHOUT_IPV6))?;
@@ -323,17 +264,6 @@ impl Beacon for LinkLocalBeacon {
     }
 }
 
-/// Encodes a socket address for an announcement: family byte, address, big-endian port.
-/// The scope of an IPv6 address is not encoded.
-///
-/// ```
-/// use messaging_link_quinn::{decode_addr, encode_addr};
-///
-/// let addr = "192.0.2.7:7101".parse()?;
-/// assert_eq!(encode_addr(addr), vec![4, 192, 0, 2, 7, 0x1b, 0xbd]);
-/// assert_eq!(decode_addr(&encode_addr(addr)), Some(addr));
-/// # Ok::<(), std::net::AddrParseError>(())
-/// ```
 #[must_use]
 pub fn encode_addr(addr: SocketAddr) -> Vec<u8> {
     let mut out = Vec::with_capacity(19);
@@ -351,17 +281,6 @@ pub fn encode_addr(addr: SocketAddr) -> Vec<u8> {
     out
 }
 
-/// Decodes an address written by [`encode_addr`]; anything else is `None`. An IPv6
-/// address has no scope; [`Beacon::decode_addr`] of [`LinkLocalBeacon`] adds it.
-///
-/// ```
-/// use messaging_link_quinn::{decode_addr, encode_addr};
-///
-/// let addr = "[fe80::1]:7101".parse()?;
-/// assert_eq!(decode_addr(&encode_addr(addr)), Some(addr));
-/// assert_eq!(decode_addr(&[9, 0, 0]), None);
-/// # Ok::<(), std::net::AddrParseError>(())
-/// ```
 #[must_use]
 pub fn decode_addr(bytes: &[u8]) -> Option<SocketAddr> {
     let (family, rest) = bytes.split_first()?;

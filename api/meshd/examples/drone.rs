@@ -1,12 +1,3 @@
-//! A client of meshd written against the generated stubs only, as an application in
-//! any language would be. Its types are protobuf messages of the
-//! application, `acme.Drone`, `acme.GoTo`, `acme.Progress` and `acme.Arrived`.
-//!
-//! `drone serve <socket> <id>` serves a drone: it publishes it every second and
-//! flies each `acme.GoTo` it is offered, reporting progress, until interrupted.
-//! `drone run <socket> <id> <x> <y>` waits for the drone, prints its record, sends
-//! it to `(x, y)` and prints each step of the task until it is done.
-
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io::Write as _;

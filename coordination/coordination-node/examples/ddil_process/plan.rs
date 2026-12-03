@@ -1,8 +1,3 @@
-//! What the netns run plays and how: the scenarios and profiles
-//! netns run, and a scenario on a profile turned into what the process player does
-//! and when, for one back end. Pure, so the translation is tested where it cannot
-//! run.
-
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use coordination_node::MemberRecord;
@@ -15,9 +10,6 @@ use super::scenario::{Action, Profile, Scenario};
 use super::scenarios::{self, SCENARIOS};
 use super::transcript::{Command, Millis, hex};
 
-/// The profiles of the netns run,
-/// in the order it plays them; each is one of the shared [`profiles::PROFILES`] or
-/// one of [`profiles::NETNS_ONLY`], which give L7 and L8.
 pub(crate) const PROFILES: [&str; 8] = [
     "clear",
     "limited-64k",
@@ -29,13 +21,8 @@ pub(crate) const PROFILES: [&str; 8] = [
     "beacon-loss-50",
 ];
 
-/// The port every node listens on in its own namespace.
 pub(crate) const NETNS_PORT: u16 = 7_300;
 
-/// Which scenarios of [`SCENARIOS`] the run plays on a profile: the nominal load on
-/// every one, the restart of a node on clear links, and the light load on a limited
-/// link, both of `limited-9k6`'s loads included: the nominal one above what the link
-/// carries and the light one below.
 fn plays(scenario: &str, profile: &Profile) -> bool {
     match scenario {
         "nominal" => true,
@@ -45,8 +32,6 @@ fn plays(scenario: &str, profile: &Profile) -> bool {
     }
 }
 
-/// The scenario `name` on `profile` with `seed`, as both runs play it
-/// ([`scenarios::named`]), with the name of its load.
 pub(crate) fn scenario(name: &str, profile: &Profile, seed: u64) -> Option<Entry> {
     let (scenario, load) = scenarios::named(name, profile, seed)?;
     Some(Entry {
@@ -56,20 +41,13 @@ pub(crate) fn scenario(name: &str, profile: &Profile, seed: u64) -> Option<Entry
     })
 }
 
-/// One scenario on one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) scenario: Scenario,
     pub(crate) profile: Profile,
-    /// The name of the scenario's load.
     pub(crate) load: &'static str,
 }
 
-/// The run: on every profile, in order, the scenarios of
-/// [`SCENARIOS`] it plays there ([`plays`]); the first is the nominal load on the
-/// clear control. Only the scenarios and profiles named in the filters, when they
-/// are not empty. Returns the entries and the profiles and scenarios asked for that
-/// are not defined.
 pub(crate) fn matrix(
     seed: u64,
     scenarios: &[String],
@@ -107,7 +85,6 @@ pub(crate) fn matrix(
     (entries, missing)
 }
 
-/// Share `k` of `n` of the cells, `1 <= k <= n` (`--partition K/N`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Partition {
     k: usize,
@@ -115,7 +92,6 @@ pub(crate) struct Partition {
 }
 
 impl Partition {
-    /// Share `k` of `n`, or `None` unless `1 <= k <= n`.
     pub(crate) fn new(k: usize, n: usize) -> Option<Partition> {
         (1 <= k && k <= n).then_some(Partition { k, n })
     }
@@ -127,9 +103,6 @@ impl std::fmt::Display for Partition {
     }
 }
 
-/// Share `partition` of `cells`, dealt out in turn in their order: cell `i` goes to
-/// share `i mod n + 1`, so the `n` shares together are every cell, each once. A
-/// share that holds no cell is an error.
 pub(crate) fn share<T>(cells: Vec<T>, partition: Partition) -> Result<Vec<T>, String> {
     let selected = cells.len();
     let share: Vec<T> = cells
@@ -146,28 +119,32 @@ pub(crate) fn share<T>(cells: Vec<T>, partition: Partition) -> Result<Vec<T>, St
     Ok(share)
 }
 
-/// What the process player does at one time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Act {
-    /// Start a process for the node.
     Start(usize),
-    /// Kill the node's process.
     Stop(usize),
-    /// Write a command to the node's stdin.
-    Command { node: usize, command: Command },
-    /// Two nodes with no link between them: out of range for the run, which needs no
-    /// change and is only marked.
-    Unlinked { a: usize, b: usize },
-    /// Set the link between `a` and `b` up or down.
-    Range { a: usize, b: usize, in_range: bool },
-    /// Stall the direction from `from` to `to` for `length`.
+    Command {
+        node: usize,
+        command: Command,
+    },
+    Unlinked {
+        a: usize,
+        b: usize,
+    },
+    Range {
+        a: usize,
+        b: usize,
+        in_range: bool,
+    },
     Stall {
         from: usize,
         to: usize,
         length: Millis,
     },
-    /// End the stall of the direction from `from` to `to`.
-    Unstall { from: usize, to: usize },
+    Unstall {
+        from: usize,
+        to: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,8 +160,6 @@ fn is_link(scenario: &Scenario, a: usize, b: usize) -> bool {
         .any(|&(x, y)| (x, y) == (a, b) || (y, x) == (a, b))
 }
 
-/// What the process player does to play `scenario` on `profile` with `backend`, in
-/// order of time, or why it cannot.
 pub(crate) fn plan(
     scenario: &Scenario,
     profile: &Profile,
@@ -245,7 +220,6 @@ pub(crate) fn plan(
     Ok(timed)
 }
 
-/// Where the nodes listen with `--local`: node `i` on 127.0.0.1, port `base + i`.
 pub(crate) fn local_addresses(nodes: usize, base_port: u16) -> Result<Vec<SocketAddr>, String> {
     (0..nodes)
         .map(|node| {
@@ -258,24 +232,18 @@ pub(crate) fn local_addresses(nodes: usize, base_port: u16) -> Result<Vec<Socket
         .collect()
 }
 
-/// How one node process is started: the program and its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Spawn {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
 }
 
-/// Where a node runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// In this namespace, listening on [`NETNS_PORT`], discovering its neighbours.
     Namespace(String),
-    /// On loopback, at its index in these addresses, dialling the nodes it links to.
     Loopback(Vec<SocketAddr>),
 }
 
-/// How to start node `index` of `scenario` with key `seed` at `place`, logging from
-/// `log` up.
 pub(crate) fn spawn(
     node_program: &str,
     scenario: &Scenario,
