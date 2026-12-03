@@ -30,11 +30,11 @@ use rustls::pki_types::CertificateDer;
 use congestion::{Gate, QueueDelayFactory};
 
 const SERVER_NAME: &str = "mesh";
-const ALPN: &[u8] = b"mesh/2";
+const ALPN: &[u8] = b"mesh/3";
 const STREAM_PREAMBLE: u8 = 0x6d;
-const LINK_CONFIRMATION: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 const INITIAL_RTT: Duration = Duration::from_secs(1);
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
@@ -256,19 +256,54 @@ impl Transport for QuinnTransport {
             .await
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (mut send, mut recv) = connection.open_bi().await.map_err(transport_error)?;
-        send.write_all(&[STREAM_PREAMBLE])
-            .await
-            .map_err(transport_error)?;
-        let mut confirmation = [0u8; 1];
-        recv.read_exact(&mut confirmation)
-            .await
-            .map_err(transport_error)?;
-        if confirmation != [LINK_CONFIRMATION] {
-            return Err(LinkError::new(LinkErrorKind::Transport));
-        }
+        let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
         Ok(link(peer, connection, send, recv, gate))
     }
+}
+
+fn quinn_idle_timeout(rtt: Duration) -> Duration {
+    let pto = rtt
+        .saturating_add(rtt.saturating_mul(2))
+        .saturating_add(congestion::MAX_ACK_DELAY);
+    IDLE_TIMEOUT.max(pto.saturating_mul(3))
+}
+
+async fn while_quinn_keeps<T>(
+    connection: &Connection,
+    step: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    tokio::pin!(step);
+    let mut waited = Duration::ZERO;
+    loop {
+        let allowed = quinn_idle_timeout(connection.rtt());
+        if allowed <= waited {
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
+        if let Ok(done) = tokio::time::timeout(allowed.saturating_sub(waited), &mut step).await {
+            return done;
+        }
+        waited = allowed;
+    }
+}
+
+async fn take_stream(connection: &Connection) -> Result<(SendStream, RecvStream), LinkError> {
+    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let mut preamble = [0u8; 1];
+    recv.read_exact(&mut preamble)
+        .await
+        .map_err(transport_error)?;
+    if preamble != [STREAM_PREAMBLE] {
+        return Err(LinkError::new(LinkErrorKind::Transport));
+    }
+    Ok((send, recv))
+}
+
+async fn open_stream(connection: &Connection) -> Result<(SendStream, RecvStream), LinkError> {
+    let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
+    send.write_all(&[STREAM_PREAMBLE])
+        .await
+        .map_err(transport_error)?;
+    Ok((send, recv))
 }
 
 async fn inbound_handshake(
@@ -282,17 +317,9 @@ async fn inbound_handshake(
         .await
         .map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
-    let (mut send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
-    let mut preamble = [0u8; 1];
-    recv.read_exact(&mut preamble)
+    let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
         .await
-        .map_err(transport_error)?;
-    if preamble != [STREAM_PREAMBLE] {
-        return Err(LinkError::new(LinkErrorKind::Transport));
-    }
-    send.write_all(&[LINK_CONFIRMATION])
-        .await
-        .map_err(transport_error)?;
+        .map_err(transport_error)??;
     Ok(link(peer, connection, send, recv, gate))
 }
 
