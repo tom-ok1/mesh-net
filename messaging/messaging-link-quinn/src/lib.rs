@@ -256,10 +256,33 @@ impl Transport for QuinnTransport {
             .await
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, take_stream(&connection))
-            .await
-            .map_err(transport_error)??;
+        let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
         Ok(link(peer, connection, send, recv, gate))
+    }
+}
+
+fn quinn_idle_timeout(rtt: Duration) -> Duration {
+    let pto = rtt
+        .saturating_add(rtt.saturating_mul(2))
+        .saturating_add(congestion::MAX_ACK_DELAY);
+    IDLE_TIMEOUT.max(pto.saturating_mul(3))
+}
+
+async fn while_quinn_keeps<T>(
+    connection: &Connection,
+    step: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    tokio::pin!(step);
+    let mut waited = Duration::ZERO;
+    loop {
+        let allowed = quinn_idle_timeout(connection.rtt());
+        if allowed <= waited {
+            return Err(LinkError::new(LinkErrorKind::Transport));
+        }
+        if let Ok(done) = tokio::time::timeout(allowed.saturating_sub(waited), &mut step).await {
+            return done;
+        }
+        waited = allowed;
     }
 }
 

@@ -9,6 +9,7 @@ use std::time::Duration;
 use messaging_identity::public_key;
 use messaging_link::{LinkErrorKind, LinkReceiver, Transport};
 use messaging_link_quinn::QuinnTransport;
+use messaging_link_tls::{TlsConfigs, tls_configs};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::sign::CertifiedKey;
@@ -246,5 +247,33 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
     assert!(
         released,
         "the acceptor still holds {SLOTS} stalled handshakes after more than 10 s"
+    );
+}
+
+#[tokio::test]
+async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
+    let trusted = common::members(&[1, 2]).unwrap();
+    let TlsConfigs { server, .. } = tls_configs([2; 32], &trusted, b"mesh/3").unwrap();
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    server.transport_config(Arc::new(transport));
+    let acceptor = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let to = acceptor.local_addr().unwrap();
+    let client = QuinnTransport::bind("127.0.0.1:0".parse().unwrap(), [1; 32], &trusted).unwrap();
+    let silent = async {
+        let _connection = acceptor.accept().await.unwrap().await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    let dialed = tokio::select! {
+        () = silent => unreachable!("the silent acceptor finished"),
+        dialed = timeout(Duration::from_secs(20), client.connect(&to)) => dialed,
+    };
+    assert!(
+        matches!(dialed, Ok(Err(_))),
+        "the dial did not end within 20 s: {:?}",
+        dialed.map(|r| r.map(|l| l.peer))
     );
 }
