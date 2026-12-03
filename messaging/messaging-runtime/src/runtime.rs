@@ -39,6 +39,10 @@ pub struct RuntimeConfig {
     pub redial_max_ms: u64,
     /// How often the beacon re-reads this node's interfaces, with discovery on.
     pub interface_poll_ms: u64,
+    /// How long a dial may take before it is given up as failed: above the longest
+    /// handshake of a slow or late link, and below what a link on a lossy path is
+    /// given to come up, so that a dial whose handshake stalled is made again.
+    pub dial_timeout_ms: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -47,6 +51,7 @@ impl Default for RuntimeConfig {
             redial_after_ms: 1_000,
             redial_max_ms: 30_000,
             interface_poll_ms: 2_000,
+            dial_timeout_ms: 15_000,
         }
     }
 }
@@ -136,6 +141,7 @@ enum Reason {
     NeighbourLimit,
     OtherPeer,
     NoAddress,
+    TimedOut,
 }
 
 impl Reason {
@@ -153,6 +159,7 @@ impl Reason {
             Reason::NeighbourLimit => "neighbour-limit",
             Reason::OtherPeer => "other-peer",
             Reason::NoAddress => "no-address",
+            Reason::TimedOut => "timed-out",
         }
     }
 }
@@ -976,6 +983,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                         Arc::clone(&self.transport),
                         (peer, expected),
                         addrs,
+                        (self.clock, self.config.dial_timeout_ms),
                         self.events.clone(),
                     ));
                 }
@@ -1426,6 +1434,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let events = self.events.clone();
         let clock = self.clock;
         let retry_ms = self.config.redial_after_ms;
+        let timeout_ms = self.config.dial_timeout_ms;
         let members = self.node.membership().clone();
         self.tasks.spawn(async move {
             if delay_ms > 0 {
@@ -1433,7 +1442,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             loop {
                 let dial = info_span!("dial", peer = Empty, source = "static");
-                match transport.connect(&addr).instrument(dial.clone()).await {
+                match connect_within(&*transport, &addr, clock, timeout_ms)
+                    .instrument(dial.clone())
+                    .await
+                {
                     Ok(link) => {
                         if let Some(peer) = members.node_of(link.peer.as_bytes()) {
                             dial.record("peer", display(peer));
@@ -1449,11 +1461,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                         );
                         return;
                     }
-                    Err(error) => {
+                    Err(failure) => {
                         warn!(
                             parent: &dial,
-                            reason = Reason::Link(error.kind()).as_str(),
-                            %error,
+                            reason = failure.reason().as_str(),
+                            error = failure.error().map(display),
                             "dial failed"
                         );
                         drop(dial);
@@ -1536,16 +1548,57 @@ async fn write_loop<S: LinkSender, R>(
     }
 }
 
+/// Why a dial gave no link.
+enum DialFailure {
+    Link(LinkError),
+    /// It had not ended after the dial timeout.
+    TimedOut,
+}
+
+impl DialFailure {
+    fn reason(&self) -> Reason {
+        match self {
+            DialFailure::Link(error) => Reason::Link(error.kind()),
+            DialFailure::TimedOut => Reason::TimedOut,
+        }
+    }
+
+    fn error(&self) -> Option<&LinkError> {
+        match self {
+            DialFailure::Link(error) => Some(error),
+            DialFailure::TimedOut => None,
+        }
+    }
+}
+
+/// Dials `addr`, giving up once `timeout_ms` has passed by `clock`; the dial's
+/// future is dropped then, which ends whatever connection it had begun.
+async fn connect_within<T: Transport>(
+    transport: &T,
+    addr: &T::Addr,
+    clock: Clock,
+    timeout_ms: u64,
+) -> Result<Link<T::Sender, T::Receiver>, DialFailure> {
+    tokio::select! {
+        linked = transport.connect(addr) => linked.map_err(DialFailure::Link),
+        () = clock.sleep_for(timeout_ms) => Err(DialFailure::TimedOut),
+    }
+}
+
 async fn discovered_dial<T: Transport>(
     transport: Arc<T>,
     (peer, expected): (NodeId, Option<[u8; 32]>),
     addrs: Vec<T::Addr>,
+    (clock, timeout_ms): (Clock, u64),
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
     let dial = info_span!("dial", peer = %peer, source = Source::Discovered.as_str());
     let mut failure = (Reason::NoAddress, None);
     for addr in &addrs {
-        match transport.connect(addr).instrument(dial.clone()).await {
+        match connect_within(&*transport, addr, clock, timeout_ms)
+            .instrument(dial.clone())
+            .await
+        {
             Ok(link) if Some(*link.peer.as_bytes()) == expected => {
                 drop(dial);
                 let up = Input::Up {
@@ -1556,7 +1609,8 @@ async fn discovered_dial<T: Transport>(
                 return;
             }
             Ok(_) => failure = (Reason::OtherPeer, None),
-            Err(error) => failure = (Reason::Link(error.kind()), Some(error)),
+            Err(DialFailure::Link(error)) => failure = (Reason::Link(error.kind()), Some(error)),
+            Err(DialFailure::TimedOut) => failure = (Reason::TimedOut, None),
         }
     }
     let (reason, error) = failure;

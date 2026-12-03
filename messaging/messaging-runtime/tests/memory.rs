@@ -84,6 +84,9 @@ struct Net {
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
     /// The pairs out of range: a dial between them fails.
     apart: BTreeSet<(usize, usize)>,
+    /// The dials, from the first node of a pair to the second, whose next attempt never
+    /// ends, as a QUIC dial whose handshake stalls.
+    hang_next: BTreeSet<(usize, usize)>,
 }
 
 struct MemTransport {
@@ -116,6 +119,15 @@ impl Transport for MemTransport {
             .keys
             .get(self.me)
             .ok_or(LinkError::new(LinkErrorKind::Transport))?;
+        let hangs = self
+            .net
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
+            .hang_next
+            .remove(&(self.me, *addr));
+        if hangs {
+            return std::future::pending().await;
+        }
         let (to_peer, from_me) = mpsc::unbounded_channel();
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
@@ -189,6 +201,15 @@ fn out_of_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     mute(net, a, b)?;
     let mut net = net.lock().map_err(|_| "poisoned")?;
     net.apart.insert((a.min(b), a.max(b)));
+    Ok(())
+}
+
+/// Makes the next dial from `from` to `to` never end.
+fn hang_next_dial(net: &Arc<Mutex<Net>>, from: usize, to: usize) -> TestResult {
+    net.lock()
+        .map_err(|_| "poisoned")?
+        .hang_next
+        .insert((from, to));
     Ok(())
 }
 
@@ -645,6 +666,36 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
     running.nodes[0]
         .notify(peer, None, b"after redial".to_vec())
         .unwrap();
+    Ok(())
+}
+
+/// A static dial that never ends is given up after the dial timeout and made again,
+/// so the link comes up after it rather than never.
+#[tokio::test(start_paused = true)]
+async fn a_static_dial_that_never_ends_is_given_up_and_made_again() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    hang_next_dial(&net, 0, 1)?;
+    let peer = ids[1];
+    let timeout_ms = RuntimeConfig::default().dial_timeout_ms;
+    assert!(
+        !running
+            .advance_until(0, timeout_ms - 1_000, |s| s.adjacent.contains(&peer))
+            .await?,
+        "linked although the dial never ended"
+    );
+    assert!(
+        running
+            .advance_until(0, 1_000 + REDIAL_AFTER_MS + 2_000, |s| s
+                .adjacent
+                .contains(&peer))
+            .await?,
+        "the dial that never ended was not given up"
+    );
     Ok(())
 }
 
@@ -1410,6 +1461,35 @@ async fn runtimes_on_a_segment_find_each_other_without_static_dials() -> TestRes
             running.nodes[i].status()
         );
     }
+    Ok(())
+}
+
+/// A discovered dial that never ends is given up after the dial timeout, and
+/// discovery dials the peer again.
+#[tokio::test(start_paused = true)]
+async fn a_discovered_dial_that_never_ends_is_given_up_and_made_again() -> TestResult {
+    let segment = Segment::new(2).unwrap();
+    hang_next_dial(&segment.net, 0, 1)?;
+    hang_next_dial(&segment.net, 1, 0)?;
+    let mut running = Running::default();
+    for i in 0..2 {
+        running.start(segment.start(i, 1).unwrap());
+    }
+    let peer = segment.ids[1];
+    let timeout_ms = RuntimeConfig::default().dial_timeout_ms;
+    assert!(
+        !running
+            .advance_until(0, timeout_ms - 1_000, |s| s.reachable.contains(&peer))
+            .await?,
+        "linked although the dial never ended"
+    );
+    assert!(
+        running
+            .advance_until(0, 8_000, |s| s.reachable.contains(&peer))
+            .await?,
+        "the dial that never ended was not given up: {:?}",
+        running.nodes[0].status()
+    );
     Ok(())
 }
 
