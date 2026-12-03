@@ -79,6 +79,12 @@ fn server(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
 }
 
 fn raw_client(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::Endpoint> {
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(raw_client_config(presented_key, signing_seed)?);
+    Ok(endpoint)
+}
+
+fn raw_client_config(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pkcs8 = [PKCS8_PREFIX.as_slice(), &[signing_seed; 32]].concat();
     let signing = provider
@@ -94,11 +100,9 @@ fn raw_client(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::En
             rustls::client::AlwaysResolvesClientRawPublicKeys::new(key),
         ));
     config.alpn_protocols = vec![b"mesh/3".to_vec()];
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+    Ok(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)?,
-    )));
-    Ok(endpoint)
+    )))
 }
 
 /// A raw link: the connection and both halves of its stream.
@@ -193,5 +197,54 @@ async fn stalled_handshake_from_a_stranger_does_not_block_trusted_peers() {
     assert!(
         matches!(accepted, Ok(Ok(_))),
         "accept blocked by a stranger"
+    );
+}
+
+#[tokio::test]
+async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
+    const SLOTS: usize = 64;
+    const QUINN_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+    let b = server(1, &[1, 2]).unwrap();
+    let b_addr = b.local_addr().unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(0u32.into());
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    let mut stalling = raw_client_config(public(2), 2).unwrap();
+    stalling.transport_config(Arc::new(transport));
+    let attacker = raw_client(public(2), 2).unwrap();
+    let a = server(2, &[1, 2]).unwrap();
+    let scenario = async {
+        let stalled = futures_util::future::try_join_all((0..SLOTS).map(|_| async {
+            attacker
+                .connect_with(stalling.clone(), b_addr, "mesh")?
+                .await
+                .map_err(Box::<dyn std::error::Error>::from)
+        }))
+        .await
+        .unwrap();
+        let released = timeout(
+            QUINN_IDLE_TIMEOUT + Duration::from_secs(2),
+            futures_util::future::join_all(stalled.iter().map(quinn::Connection::closed)),
+        )
+        .await
+        .is_ok();
+        (released, timeout(PATIENCE, a.connect(&b_addr)).await)
+    };
+    let (accepted, (released, dialed)) = tokio::join!(
+        timeout(QUINN_IDLE_TIMEOUT + PATIENCE * 3, b.accept()),
+        scenario
+    );
+    assert!(
+        matches!(dialed, Ok(Ok(_))),
+        "a dial after the stall failed: {:?}",
+        dialed.map(|r| r.map(|l| l.peer))
+    );
+    assert!(
+        matches!(accepted, Ok(Ok(_))),
+        "accept yielded no link after the stall"
+    );
+    assert!(
+        released,
+        "the acceptor still holds {SLOTS} stalled handshakes after more than 10 s"
     );
 }

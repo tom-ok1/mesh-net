@@ -57,6 +57,7 @@ const ALPN: &[u8] = b"mesh/3";
 const STREAM_PREAMBLE: u8 = 0x6d;
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 /// The round trip a link assumes until it has measured one.
 const INITIAL_RTT: Duration = Duration::from_secs(1);
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
@@ -146,8 +147,10 @@ impl Default for QuinnConfig {
 /// TLS 1.3 the client finishes before the server has checked the client's key.
 ///
 /// Inbound handshakes run concurrently (up to 64 at a time) inside [`Transport::accept`],
-/// so a peer that stalls its handshake cannot hold up others; quinn's idle timeout
-/// (10 s) bounds how long a stalled one is kept.
+/// so a peer that stalls its handshake cannot hold up others. Quinn's idle timeout
+/// (10 s) bounds how long TLS may stall; once TLS is done, the link's stream must be
+/// up within another 10 s, on both sides, even while the peer keeps the connection
+/// alive, or the handshake fails and gives its slot back.
 pub struct QuinnTransport {
     endpoint: Endpoint,
     links: Links,
@@ -336,16 +339,31 @@ impl Transport for QuinnTransport {
             .await
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
-        let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
-        let mut preamble = [0u8; 1];
-        recv.read_exact(&mut preamble)
+        let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, take_stream(&connection))
             .await
-            .map_err(transport_error)?;
-        if preamble != [STREAM_PREAMBLE] {
-            return Err(LinkError::new(LinkErrorKind::Transport));
-        }
+            .map_err(transport_error)??;
         Ok(link(peer, connection, send, recv, gate))
     }
+}
+
+async fn take_stream(connection: &Connection) -> Result<(SendStream, RecvStream), LinkError> {
+    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let mut preamble = [0u8; 1];
+    recv.read_exact(&mut preamble)
+        .await
+        .map_err(transport_error)?;
+    if preamble != [STREAM_PREAMBLE] {
+        return Err(LinkError::new(LinkErrorKind::Transport));
+    }
+    Ok((send, recv))
+}
+
+async fn open_stream(connection: &Connection) -> Result<(SendStream, RecvStream), LinkError> {
+    let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
+    send.write_all(&[STREAM_PREAMBLE])
+        .await
+        .map_err(transport_error)?;
+    Ok((send, recv))
 }
 
 async fn inbound_handshake(
@@ -359,10 +377,9 @@ async fn inbound_handshake(
         .await
         .map_err(transport_error)?;
     let peer = authenticated_peer(&connection)?;
-    let (mut send, recv) = connection.open_bi().await.map_err(transport_error)?;
-    send.write_all(&[STREAM_PREAMBLE])
+    let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
         .await
-        .map_err(transport_error)?;
+        .map_err(transport_error)??;
     Ok(link(peer, connection, send, recv, gate))
 }
 
