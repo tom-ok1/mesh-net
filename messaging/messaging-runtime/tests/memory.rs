@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS,
-    Node, Run, Time,
+    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS, Node, Peering,
+    PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{
@@ -84,6 +84,13 @@ struct Net {
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
     /// The pairs out of range: a dial between them fails.
     apart: BTreeSet<(usize, usize)>,
+    /// How often each node dialed each address, failed dials included.
+    attempts: BTreeMap<(usize, usize), u64>,
+    /// The attachment both ends of every new link are on, if any.
+    attachment: Option<u32>,
+    /// The inbound ends of new links, with the node each was dialed at, while they are
+    /// held back from it.
+    held: Option<Vec<(usize, MemLink)>>,
 }
 
 struct MemTransport {
@@ -125,12 +132,15 @@ impl Transport for MemTransport {
             .net
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        *net.attempts.entry((self.me, *addr)).or_default() += 1;
         let pair = (self.me.min(*addr), self.me.max(*addr));
         if net.apart.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Transport));
         }
+        let attachment = net.attachment.map(Attachment::from_index);
         let remote = Link {
             peer: me,
+            attachment,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -142,11 +152,15 @@ impl Transport for MemTransport {
                 cut: cut.clone(),
             },
         };
-        net.inboxes
-            .get(addr)
-            .ok_or(LinkError::new(LinkErrorKind::Transport))?
-            .send(remote)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
+        match net.held.as_mut() {
+            Some(held) => held.push((*addr, remote)),
+            None => net
+                .inboxes
+                .get(addr)
+                .ok_or(LinkError::new(LinkErrorKind::Transport))?
+                .send(remote)
+                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?,
+        }
         net.cuts.entry(pair).or_default().push(cut_tx);
         net.mutes.entry(pair).or_default().push(Arc::clone(&muted));
         net.stalls
@@ -155,6 +169,7 @@ impl Transport for MemTransport {
             .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
+            attachment,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -196,6 +211,33 @@ fn back_in_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     let mut net = net.lock().map_err(|_| "poisoned")?;
     net.apart.remove(&(a.min(b), a.max(b)));
     Ok(())
+}
+
+fn attempts(net: &Arc<Mutex<Net>>, dialer: usize, addr: usize) -> TestResult<u64> {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    Ok(net.attempts.get(&(dialer, addr)).copied().unwrap_or(0))
+}
+
+/// Hands every inbound end held back since `held` was set to the node it was dialed
+/// at, in the order they were dialed, and holds no more.
+fn release_inbound(net: &Arc<Mutex<Net>>) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    for (to, link) in net.held.take().unwrap_or_default() {
+        net.inboxes
+            .get(&to)
+            .ok_or("no such node")?
+            .send(link)
+            .map_err(|_| "inbox closed")?;
+    }
+    Ok(())
+}
+
+/// How many links between `a` and `b` some end still holds.
+fn live_links(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult<usize> {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    Ok(net.cuts.get(&(a.min(b), a.max(b))).map_or(0, |cuts| {
+        cuts.iter().filter(|cut| cut.receiver_count() > 0).count()
+    }))
 }
 
 fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
@@ -436,6 +478,7 @@ struct Plan {
     keys: Vec<PeerKey>,
     trusted: Membership,
     config: Config,
+    neighbours: PeeringConfig,
     runtime: RuntimeConfig,
     dials: Vec<(usize, usize)>,
     net: Arc<Mutex<Net>>,
@@ -472,12 +515,34 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(node, transport, dial, self.runtime))
+        let peering = Peering::new(
+            NodeKey::new(seed, &self.trusted)?,
+            self.trusted.clone(),
+            self.neighbours,
+            1,
+            u64::try_from(i)?,
+            Time::ZERO,
+        )?;
+        Ok(LinkRuntime::new(
+            node,
+            transport,
+            dial,
+            peering,
+            self.runtime,
+        ))
     }
 }
 
-/// The first delay before a node of a [`Mesh`] dials a static address again.
+/// The first backoff of a node of a [`Mesh`] before it dials a lost static address
+/// again.
 const REDIAL_AFTER_MS: u64 = 200;
+
+fn mesh_peering() -> PeeringConfig {
+    PeeringConfig {
+        backoff_min_ms: REDIAL_AFTER_MS,
+        ..PeeringConfig::default()
+    }
+}
 
 const MESH_PROTO: Config = Config {
     hello_interval_ms: 100,
@@ -542,18 +607,14 @@ fn publish_len() -> TestResult<usize> {
 }
 
 fn mesh_of(n: usize, dials: &[(usize, usize)], config: Config) -> TestResult<Mesh> {
-    let runtime = RuntimeConfig {
-        redial_after_ms: REDIAL_AFTER_MS,
-        ..RuntimeConfig::default()
-    };
-    mesh_on(n, dials, config, runtime)
+    mesh_on(n, dials, config, mesh_peering())
 }
 
 fn mesh_on(
     n: usize,
     dials: &[(usize, usize)],
     config: Config,
-    runtime: RuntimeConfig,
+    neighbours: PeeringConfig,
 ) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
@@ -570,7 +631,8 @@ fn mesh_on(
         keys,
         trusted,
         config,
-        runtime,
+        neighbours,
+        runtime: RuntimeConfig::default(),
         dials: dials.to_vec(),
         net: Arc::clone(&net),
     };
@@ -663,10 +725,8 @@ async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
         keys,
         trusted,
         config: MESH_PROTO,
-        runtime: RuntimeConfig {
-            redial_after_ms: REDIAL_AFTER_MS,
-            ..RuntimeConfig::default()
-        },
+        neighbours: mesh_peering(),
+        runtime: RuntimeConfig::default(),
         dials: vec![(0, 1)],
         net: Arc::new(Mutex::new(Net::default())),
     };
@@ -780,6 +840,141 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
     Ok(())
 }
 
+/// B: a static dial that keeps failing says the address is not reachable now, not
+/// that a link to it is harmful: it is tried again after the shortest backoff,
+/// jittered, however long it kept failing, so the link is back soon after the
+/// address is.
+#[tokio::test(start_paused = true)]
+async fn a_static_dial_that_keeps_failing_is_tried_again_after_the_shortest_backoff() -> TestResult
+{
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        plan,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    out_of_range(&net, 0, 1).unwrap();
+    let window_ms = 60_000;
+    running.advance(window_ms).await?;
+    let made = attempts(&net, 0, 1)?;
+    let min = plan.neighbours.backoff_min_ms;
+    let (fewest, most) = (window_ms / min, window_ms / (min / 2) + 1);
+    assert!(
+        (fewest..=most).contains(&made),
+        "{made} attempts of one static dial in {window_ms} ms, not between {fewest} and {most}"
+    );
+    back_in_range(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, min + 500, |s| s.adjacent.contains(&ids[1]))
+            .await?,
+        "the link was not back soon after the address was"
+    );
+    Ok(())
+}
+
+/// C: a static link that stayed adjacent for `stable_link_ms` and is then lost is
+/// dialed again at once.
+#[tokio::test(start_paused = true)]
+async fn a_static_link_that_proved_stable_is_dialed_again_at_once() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        plan,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running
+        .advance(plan.neighbours.stable_link_ms + 1_000)
+        .await?;
+    let before = attempts(&net, 0, 1)?;
+    cut(&net, 0, 1).unwrap();
+    running.advance(10).await?;
+    assert!(
+        attempts(&net, 0, 1)? > before,
+        "a lost static link that had proved stable was not dialed again at once"
+    );
+    Ok(())
+}
+
+/// F: two static addresses that reach one peer on one attachment leave one link to
+/// it, the newer, and losing it brings one back; without an attachment both stay.
+#[tokio::test(start_paused = true)]
+async fn two_links_to_a_peer_on_one_attachment_leave_one() -> TestResult {
+    for (attachment, kept) in [(Some(1), 1), (None, 2)] {
+        let Mesh {
+            mut running,
+            ids,
+            net,
+            ..
+        } = mesh(2, &[(0, 1), (0, 1)])?;
+        net.lock().map_err(|_| "poisoned")?.attachment = attachment;
+        assert!(
+            running
+                .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+                .await?
+        );
+        running.advance(2_000).await?;
+        assert_eq!(
+            live_links(&net, 0, 1)?,
+            kept,
+            "attachment {attachment:?}: links to one peer"
+        );
+        assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
+    }
+    Ok(())
+}
+
+/// F: two nodes that dial each other at once on one attachment, each seeing its own
+/// dial come up before the other's, keep the same one link at both ends and dial
+/// neither again.
+#[tokio::test(start_paused = true)]
+async fn two_nodes_that_dial_each_other_at_once_on_one_attachment_keep_one_link() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (1, 0)])?;
+    {
+        let mut net = net.lock().map_err(|_| "poisoned")?;
+        net.attachment = Some(1);
+        net.held = Some(Vec::new());
+    }
+    running.advance(50).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 2, "each node dials the other once");
+    release_inbound(&net)?;
+    running.advance(50).await?;
+    assert_eq!(
+        live_links(&net, 0, 1)?,
+        1,
+        "links left once both ends saw both"
+    );
+    running.advance(2_000).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 1);
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        let status = running.nodes[i].status();
+        assert!(
+            status.adjacent.contains(&peer),
+            "node {i} is not adjacent to the other"
+        );
+        assert_eq!(
+            status.links_refused, 0,
+            "node {i} took the link it gave up for a refusal"
+        );
+    }
+    assert_eq!(
+        (attempts(&net, 0, 1)?, attempts(&net, 1, 0)?),
+        (1, 1),
+        "a node dialed the other again"
+    );
+    Ok(())
+}
+
 /// How long two nodes are in range at the start of every [`PERIOD_MS`], as on the
 /// profile `intermittent-5-30`.
 const CONTACT_MS: u64 = 5_000;
@@ -787,13 +982,17 @@ const CONTACT_MS: u64 = 5_000;
 const PERIOD_MS: u64 = 30_000;
 
 /// A static link that comes up in a contact of 5 s, becomes adjacent
-/// and is then lost to range is made again in every contact, on the default runtime,
-/// however many contacts came before.
+/// and is then lost to range is made again in every contact, on the default peering
+/// config, however many contacts came before: it is lost young, which doubles the
+/// backoff, but the dials that fail out of range reset it.
 #[tokio::test(start_paused = true)]
 async fn a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each() -> TestResult
 {
-    let config = RuntimeConfig::default();
-    assert!(PERIOD_MS <= config.redial_max_ms);
+    let config = PeeringConfig::default();
+    assert!(
+        CONTACT_MS < config.stable_link_ms && PERIOD_MS <= config.backoff_max_ms,
+        "the link of a contact is lost young, and a backoff it kept growing would wait past a period"
+    );
     let Mesh {
         mut running,
         ids,
@@ -1106,8 +1305,8 @@ struct MemBeacon {
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
 }
 
-fn addr_on(interface: u32, node: usize) -> Vec<u8> {
-    let mut bytes = interface.to_be_bytes().to_vec();
+fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
+    let mut bytes = attachment.to_be_bytes().to_vec();
     bytes.extend_from_slice(&node.to_be_bytes());
     bytes
 }
@@ -1115,15 +1314,15 @@ fn addr_on(interface: u32, node: usize) -> Vec<u8> {
 impl Beacon for MemBeacon {
     type Addr = usize;
 
-    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<usize> {
+    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
         let (scope, node) = bytes.split_at_checked(4)?;
-        if scope != interface.index().to_be_bytes() {
+        if scope != attachment.index().to_be_bytes() {
             return None;
         }
         Some(usize::from_be_bytes(node.try_into().ok()?))
     }
 
-    async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
         let stalled = self
             .bus
             .lock()
@@ -1138,7 +1337,7 @@ impl Beacon for MemBeacon {
             .bus
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        let index = interface.index();
+        let index = attachment.index();
         let me = bus
             .members
             .get_mut(&self.me)
@@ -1153,7 +1352,7 @@ impl Beacon for MemBeacon {
             .filter(|(i, m)| **i != self.me && m.reported.contains(&index));
         for (_, member) in hearers {
             drop(member.events.send(BeaconEvent::Datagram {
-                interface,
+                attachment,
                 bytes: datagram.clone(),
             }));
         }
@@ -1175,14 +1374,14 @@ impl Beacon for MemBeacon {
             } else {
                 Vec::new()
             };
-            drop(me.events.send(BeaconEvent::InterfaceUp {
-                interface: Interface::from_index(*index),
+            drop(me.events.send(BeaconEvent::AttachmentUp {
+                attachment: Attachment::from_index(*index),
                 addrs,
             }));
         }
         for index in me.reported.difference(&me.wanted) {
-            drop(me.events.send(BeaconEvent::InterfaceDown {
-                interface: Interface::from_index(*index),
+            drop(me.events.send(BeaconEvent::AttachmentDown {
+                attachment: Attachment::from_index(*index),
             }));
         }
         me.reported = me.wanted.clone();
@@ -1199,7 +1398,7 @@ impl Beacon for MemBeacon {
     }
 }
 
-const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const FAST_PEERING: PeeringConfig = PeeringConfig {
     announce_interval_ms: 500,
     startup_announces: 3,
     startup_interval_ms: 100,
@@ -1225,7 +1424,7 @@ const FAST_PROTO: Config = Config {
 
 struct Spec {
     start_seq: u64,
-    interfaces: Vec<u32>,
+    attachments: Vec<u32>,
     dialable: bool,
     max_neighbors: usize,
     dial: Vec<usize>,
@@ -1233,12 +1432,12 @@ struct Spec {
 }
 
 impl Spec {
-    fn on_interface_1(start_seq: u64) -> Self {
+    fn on_attachment_1(start_seq: u64) -> Self {
         Self {
             start_seq,
-            interfaces: vec![1],
+            attachments: vec![1],
             dialable: true,
-            max_neighbors: FAST_DISCOVERY.max_neighbors,
+            max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
         }
@@ -1303,7 +1502,7 @@ impl Segment {
     }
 
     fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        self.start_with(i, Spec::on_interface_1(start_seq))
+        self.start_with(i, Spec::on_attachment_1(start_seq))
     }
 
     fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
@@ -1313,7 +1512,7 @@ impl Segment {
             i,
             Member {
                 events,
-                wanted: spec.interfaces.into_iter().collect(),
+                wanted: spec.attachments.into_iter().collect(),
                 reported: BTreeSet::new(),
                 dialable: spec.dialable,
                 sent: BTreeMap::new(),
@@ -1325,51 +1524,55 @@ impl Segment {
             bus: Arc::clone(&self.bus),
             rx: tokio::sync::Mutex::new(rx),
         };
-        let discovery = Discovery::new(
+        let peering = Peering::new(
             NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
-            DiscoveryConfig {
+            PeeringConfig {
                 max_neighbors: spec.max_neighbors,
-                ..FAST_DISCOVERY
+                ..FAST_PEERING
             },
             spec.start_seq,
             u64::try_from(i)?,
             Time::ZERO,
         )?;
-        Ok(LinkRuntime::with_discovery(
+        Ok(LinkRuntime::with_beacon(
             self.node(i)?,
             self.transport(i)?,
             spec.dial,
-            discovery,
+            peering,
             beacon,
             RuntimeConfig {
-                redial_after_ms: 200,
                 interface_poll_ms: spec.interface_poll_ms,
-                ..RuntimeConfig::default()
             },
         ))
     }
 
     fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        let config = RuntimeConfig {
-            redial_after_ms: 200,
-            ..RuntimeConfig::default()
-        };
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        let peering = Peering::new(
+            NodeKey::new(seed, &self.trusted)?,
+            self.trusted.clone(),
+            PeeringConfig::default(),
+            1,
+            u64::try_from(i)?,
+            Time::ZERO,
+        )?;
         Ok(LinkRuntime::new(
             self.node(i)?,
             self.transport(i)?,
             dial,
-            config,
+            peering,
+            RuntimeConfig::default(),
         ))
     }
 
-    fn set_interface(&self, i: usize, interface: u32, up: bool) -> TestResult {
+    fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {
         let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
         let member = bus.members.get_mut(&i).ok_or("no such member")?;
         if up {
-            member.wanted.insert(interface);
+            member.wanted.insert(attachment);
         } else {
-            member.wanted.remove(&interface);
+            member.wanted.remove(&attachment);
         }
         Ok(())
     }
@@ -1381,10 +1584,10 @@ impl Segment {
         Ok(())
     }
 
-    fn sent(&self, i: usize, interface: u32) -> TestResult<u64> {
+    fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {
         let bus = self.bus.lock().map_err(|_| "poisoned")?;
         let member = bus.members.get(&i).ok_or("no such member")?;
-        Ok(member.sent.get(&interface).copied().unwrap_or(0))
+        Ok(member.sent.get(&attachment).copied().unwrap_or(0))
     }
 }
 
@@ -1486,13 +1689,13 @@ async fn a_runtime_restarted_with_a_lower_start_seq_is_linked_again() -> TestRes
 }
 
 #[tokio::test(start_paused = true)]
-async fn interface_events_reach_discovery() -> TestResult {
+async fn attachment_events_reach_discovery() -> TestResult {
     let segment = Segment::new(2).unwrap();
-    let quiet = |interfaces: Vec<u32>| Spec {
-        interfaces,
+    let quiet = |attachments: Vec<u32>| Spec {
+        attachments,
         dialable: false,
         interface_poll_ms: 100,
-        ..Spec::on_interface_1(1)
+        ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
     running.start(segment.start_with(0, quiet(vec![1])).unwrap());
@@ -1502,11 +1705,11 @@ async fn interface_events_reach_discovery() -> TestResult {
         !running
             .advance_until(1, 2_000, |s| !s.discovered.is_empty())
             .await?,
-        "a node without interfaces discovered someone"
+        "a node without attachments discovered someone"
     );
     assert!(running.nodes[0].status().discovered.is_empty());
 
-    segment.set_interface(1, 1, true).unwrap();
+    segment.set_attachment(1, 1, true).unwrap();
     assert!(
         running
             .advance_until(1, 2_000, |s| s.discovered == vec![id0])
@@ -1518,12 +1721,12 @@ async fn interface_events_reach_discovery() -> TestResult {
             .await?
     );
 
-    segment.set_interface(1, 1, false).unwrap();
+    segment.set_attachment(1, 1, false).unwrap();
     assert!(
         running
             .advance_until(1, 1_000, |s| s.discovered.is_empty())
             .await?,
-        "a peer heard only on a downed interface was not forgotten"
+        "a peer heard only on a downed attachment was not forgotten"
     );
     running.advance(500).await?;
     let sent_before = segment.sent(1, 1).unwrap();
@@ -1538,19 +1741,19 @@ async fn interface_events_reach_discovery() -> TestResult {
     assert_eq!(
         segment.sent(1, 1).unwrap(),
         sent_before,
-        "announced on an interface that is down"
+        "announced on an attachment that is down"
     );
     assert!(segment.sent(0, 1).unwrap() > peer_sent_before);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() -> TestResult {
+async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> TestResult {
     let segment = Segment::new(2).unwrap();
-    let on = |interfaces: Vec<u32>| Spec {
-        interfaces,
+    let on = |attachments: Vec<u32>| Spec {
+        attachments,
         interface_poll_ms: 100,
-        ..Spec::on_interface_1(1)
+        ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
     running.start(segment.start_with(0, on(vec![1, 2])).unwrap());
@@ -1560,7 +1763,7 @@ async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() -> TestR
         running
             .advance_until(0, 5_000, |s| s.reachable.contains(&peer))
             .await?,
-        "{:?}: never linked over interface 2",
+        "{:?}: never linked over attachment 2",
         running.nodes[0].status()
     );
     Ok(())
@@ -1574,10 +1777,10 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
         .start_with(
             0,
             Spec {
-                interfaces: Vec::new(),
+                attachments: Vec::new(),
                 max_neighbors: 1,
                 dial: vec![3],
-                ..Spec::on_interface_1(1)
+                ..Spec::on_attachment_1(1)
             },
         )
         .unwrap();
@@ -1623,6 +1826,30 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
     Ok(())
 }
 
+/// D: a runtime without a beacon keeps the neighbour limit as well; what dials it
+/// beyond the limit is refused.
+#[tokio::test(start_paused = true)]
+async fn a_runtime_without_a_beacon_refuses_inbound_links_beyond_the_default_limit() -> TestResult {
+    let limit = PeeringConfig::default().max_neighbors;
+    let n = limit + 3;
+    let segment = Segment::new(n).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start_plain(0, Vec::new()).unwrap());
+    for i in 1..n {
+        running.start(segment.start_plain(i, vec![0]).unwrap());
+    }
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.links_refused > 0)
+            .await?,
+        "{} inbound links and none refused",
+        n - 1
+    );
+    running.advance(2_000).await?;
+    assert_eq!(running.nodes[0].status().adjacent.len(), limit);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -> TestResult {
     let segment = Segment::new(3).unwrap();
@@ -1633,9 +1860,9 @@ async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -
             .start_with(
                 0,
                 Spec {
-                    interfaces: Vec::new(),
+                    attachments: Vec::new(),
                     max_neighbors: 1,
-                    ..Spec::on_interface_1(1)
+                    ..Spec::on_attachment_1(1)
                 },
             )
             .unwrap(),
@@ -1655,12 +1882,9 @@ async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -
     let window_ms = 60_000;
     running.advance(window_ms).await?;
     let refused = running.nodes[0].status().links_refused;
-    let config = RuntimeConfig {
-        redial_after_ms: 200,
-        ..RuntimeConfig::default()
-    };
-    let doublings = (config.redial_max_ms / config.redial_after_ms).ilog2();
-    let at_max = window_ms / config.redial_max_ms;
+    let config = PeeringConfig::default();
+    let doublings = (config.backoff_max_ms / config.backoff_min_ms).ilog2();
+    let at_max = window_ms / (config.backoff_max_ms / 2);
     let bound = u64::from(doublings) + at_max + 2;
     assert!(
         refused <= bound,
@@ -1681,9 +1905,9 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
         .start_with(
             0,
             Spec {
-                interfaces: Vec::new(),
+                attachments: Vec::new(),
                 max_neighbors: 1,
-                ..Spec::on_interface_1(1)
+                ..Spec::on_attachment_1(1)
             },
         )
         .unwrap();
@@ -1744,12 +1968,12 @@ async fn announcements_the_beacon_cannot_send_are_dropped_and_counted() -> TestR
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
+async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult {
     let segment = Segment::new(2).unwrap();
-    let on = |interfaces: Vec<u32>| Spec {
-        interfaces,
+    let on = |attachments: Vec<u32>| Spec {
+        attachments,
         interface_poll_ms: 100,
-        ..Spec::on_interface_1(1)
+        ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
     running.start(segment.start_with(0, on((1..=20).collect())).unwrap());
@@ -1759,12 +1983,12 @@ async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
         running
             .advance_until(1, 10_000, |s| s.discovered.contains(&id0))
             .await?,
-        "node 1 never heard node 0 on its twentieth interface"
+        "node 1 never heard node 0 on its twentieth attachment"
     );
-    for interface in 1..=20 {
+    for attachment in 1..=20 {
         assert!(
-            segment.sent(0, interface).unwrap() > 0,
-            "nothing announced on interface {interface}"
+            segment.sent(0, attachment).unwrap() > 0,
+            "nothing announced on attachment {attachment}"
         );
     }
     Ok(())
@@ -1831,7 +2055,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
 }
 
 /// Asserts that node `i` ended its link to `peer` for a full writer queue and made
-/// it again, no sooner than the static redial delay.
+/// it again, no sooner than the jittered first backoff allows.
 async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     running: &mut Running,
     i: usize,
@@ -1845,10 +2069,10 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     );
     assert_eq!(status.links_ended_full_queue, 1);
     assert_eq!(status.publishes_dropped, 0);
-    running.advance(REDIAL_AFTER_MS - 10).await?;
+    running.advance(REDIAL_AFTER_MS / 2 - 10).await?;
     assert!(
         !status_of(running).is_some_and(|s| s.adjacent.contains(&peer)),
-        "the link was made again before the redial delay"
+        "the link was made again before the backoff"
     );
     assert!(
         running
@@ -1866,7 +2090,7 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
 
 /// L6, S7: 120 request copies sent at their call behind a
 /// stalled link pass a limit of 100 copies and end the link, which is dialed again
-/// no sooner than the static redial delay. The copies sent again over the new link
+/// no sooner than its backoff allows. The copies sent again over the new link
 /// leave at most `RETRY_BURST` at a time, so they do not pass its limit.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_after_the_delay()
@@ -1912,7 +2136,7 @@ const RESPONSE_LEN: usize = 200;
 
 /// L6, S4, S7: responses to one request behind a stalled link
 /// wait as one, the newest; responses to as many requests as pass the limit of the
-/// link end it, and it is dialed again no sooner than the static redial delay.
+/// link end it, and it is dialed again no sooner than its backoff allows.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_after_the_delay()
 -> TestResult {

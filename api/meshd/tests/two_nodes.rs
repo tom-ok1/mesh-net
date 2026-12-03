@@ -16,9 +16,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{
-    Config, Issuer, LinkConfig, MeshId, NodeId, RuntimeConfig, public_key, start_with_static,
-};
+use messaging_node::{Config, Issuer, LinkConfig, MeshId, NodeId, public_key, start_with_static};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -109,11 +107,8 @@ fn fast(config: &mut LinkConfig<usize>) {
         default_ttl: 16,
         ..Config::default()
     };
-    config.runtime = RuntimeConfig {
-        redial_after_ms: 200,
-        redial_max_ms: 400,
-        ..RuntimeConfig::default()
-    };
+    config.neighbours.backoff_min_ms = 200;
+    config.neighbours.backoff_max_ms = 400;
 }
 
 /// Starts nodes A and B, B dialing A, serves each on its own socket in a fresh

@@ -225,6 +225,7 @@ async fn handshake<R: RawTransport>(
     });
     Ok(Link {
         peer,
+        attachment: None,
         sender: SecuredSender {
             shared: Arc::clone(&shared),
         },

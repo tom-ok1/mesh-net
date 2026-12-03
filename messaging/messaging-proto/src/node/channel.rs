@@ -66,7 +66,7 @@ impl Node {
         let link = if dst == me {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.next_hop(&dst).ok_or(MessageError::NoRoute(dst))?)
         };
         let data = Data {
             src: me,

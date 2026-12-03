@@ -65,7 +65,7 @@ impl Node {
             self.diagnose(dropped(LsaRequestDrop::NotNewer));
             return;
         }
-        let Some(to) = self.routes.get(&origin).copied() else {
+        let Some(to) = self.next_hop(&origin) else {
             self.diagnose(dropped(LsaRequestDrop::NoRoute));
             return;
         };
@@ -99,7 +99,7 @@ impl Node {
     fn place_lsa_request(&mut self, link: LinkId, request: LsaRequest) -> bool {
         let now = self.latest;
         let interval_ms = self.config.hello_interval_ms;
-        let Some(state) = self.links.get_mut(&link) else {
+        let Some(state) = self.adjacencies.get_mut(link) else {
             return false;
         };
         state

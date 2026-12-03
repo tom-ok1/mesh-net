@@ -17,8 +17,8 @@ use std::time::Duration;
 use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link_memory::Air;
 use messaging_node::{
-    ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeConfig, RuntimeError,
-    StartError, StartedWith, Status, Topic, start_with, start_with_static,
+    ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeError, StartError,
+    StartedWith, Status, Topic, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -47,10 +47,6 @@ fn fast(config: &mut LinkConfig<usize>) {
         lsa_holddown_ms: 200,
         default_ttl: 16,
         ..Config::default()
-    };
-    config.runtime = RuntimeConfig {
-        redial_after_ms: 200,
-        ..RuntimeConfig::default()
     };
     config.neighbours.announce_interval_ms = 200;
     config.neighbours.startup_interval_ms = 50;

@@ -6,83 +6,20 @@ use super::{Entry, LinkId, aged};
 use crate::diagnostic::{Diagnostic, PublishDrop, Report};
 use crate::time::Time;
 
-#[derive(Debug, Clone)]
-struct Places<K, V> {
-    next: u64,
-    order: BTreeMap<u64, (Option<K>, V)>,
-    index: BTreeMap<K, u64>,
-}
-
-impl<K: Ord + Clone, V> Places<K, V> {
-    fn new() -> Self {
-        Self {
-            next: 0,
-            order: BTreeMap::new(),
-            index: BTreeMap::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let turn = self.index.get(key)?;
-        self.order.get_mut(turn).map(|(_, value)| value)
-    }
-
-    fn push(&mut self, key: Option<K>, value: V) {
-        let turn = self.next;
-        self.next = self.next.wrapping_add(1);
-        if let Some(key) = &key {
-            self.index.insert(key.clone(), turn);
-        }
-        self.order.insert(turn, (key, value));
-    }
-
-    fn remove_turn(&mut self, turn: u64) -> Option<V> {
-        let (key, value) = self.order.remove(&turn)?;
-        if let Some(key) = key {
-            self.index.remove(&key);
-        }
-        Some(value)
-    }
-
-    fn remove(&mut self, key: &K) -> Option<V> {
-        let turn = *self.index.get(key)?;
-        self.remove_turn(turn)
-    }
-
-    fn pop_front(&mut self) -> Option<V> {
-        let turn = *self.order.keys().next()?;
-        self.remove_turn(turn)
-    }
-
-    fn remove_least(&mut self, rank: impl Fn(&V) -> u64) -> Option<V> {
-        let turn = self
-            .order
-            .iter()
-            .min_by_key(|(_, (_, value))| rank(value))
-            .map(|(turn, _)| *turn)?;
-        self.remove_turn(turn)
-    }
-
-    fn remove_where(&mut self, doomed: impl Fn(&V) -> bool) -> Vec<V> {
-        let turns: Vec<u64> = self
-            .order
-            .iter()
-            .filter(|(_, (_, value))| doomed(value))
-            .map(|(turn, _)| *turn)
-            .collect();
-        turns
-            .into_iter()
-            .filter_map(|turn| self.remove_turn(turn))
-            .collect()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MessageKey {
+enum Lane {
+    Hello,
+    LsaRequest,
+    Lsa,
+    Message,
+    Publish,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Hello,
+    LsaRequest(NodeId),
+    Lsa(NodeId),
     Copy {
         src: NodeId,
         id: RequestId,
@@ -92,16 +29,25 @@ enum MessageKey {
         dst: NodeId,
         id: RequestId,
     },
+    Publish(NodeId, Topic),
 }
 
 #[derive(Debug, Clone)]
 struct Message {
     data: Data,
     deadline: Option<Time>,
-    len: usize,
 }
 
 impl Message {
+    fn key(&self) -> Option<Key> {
+        let Data { src, dst, .. } = self.data;
+        match self.data.class {
+            Class::Notification => None,
+            Class::Request { id, .. } => Some(Key::Copy { src, id }),
+            Class::Response(id) => Some(Key::Response { src, dst, id }),
+        }
+    }
+
     fn expired(&self, link: LinkId) -> Option<Diagnostic> {
         match self.data.class {
             Class::Request { id, .. } => Some(Diagnostic::CopyExpired {
@@ -113,13 +59,180 @@ impl Message {
             Class::Response(_) | Class::Notification => None,
         }
     }
+
+    fn replaced(&self, dst: NodeId, link: LinkId) -> Option<Diagnostic> {
+        let src = self.data.src;
+        match self.data.class {
+            Class::Request { id, .. } => Some(Diagnostic::CopyReplaced {
+                src,
+                dst,
+                request: id,
+                link,
+            }),
+            Class::Response(id) => Some(Diagnostic::ResponseReplaced {
+                src,
+                dst,
+                request: id,
+                link,
+            }),
+            Class::Notification => None,
+        }
+    }
+
+    fn sendable(self, now: Time, link: LinkId) -> Result<Data, Diagnostic> {
+        let mut data = self.data;
+        if let (Some(deadline), Class::Request { id, .. }) = (self.deadline, data.class) {
+            let remaining_ms = deadline.millis_since(now);
+            if remaining_ms == 0 {
+                return Err(Diagnostic::CopyExpired {
+                    src: data.src,
+                    dst: data.dst,
+                    request: id,
+                    link,
+                });
+            }
+            data.class = Class::Request { id, remaining_ms };
+        }
+        Ok(data)
+    }
 }
 
 #[derive(Debug, Clone)]
-struct WaitingPublish {
-    publish: Publish,
-    len: usize,
+enum Waiting {
+    Hello,
+    LsaRequest(LsaRequest),
+    Lsa(Entry),
+    Message(Message),
+    Publish(Publish),
+}
+
+impl Waiting {
+    fn lane(&self) -> Lane {
+        match self {
+            Self::Hello => Lane::Hello,
+            Self::LsaRequest(_) => Lane::LsaRequest,
+            Self::Lsa(_) => Lane::Lsa,
+            Self::Message(_) => Lane::Message,
+            Self::Publish(_) => Lane::Publish,
+        }
+    }
+
+    fn key(&self) -> Option<Key> {
+        match self {
+            Self::Hello => Some(Key::Hello),
+            Self::LsaRequest(request) => Some(Key::LsaRequest(request.origin)),
+            Self::Lsa(entry) => Some(Key::Lsa(entry.lsa.body().origin)),
+            Self::Message(message) => message.key(),
+            Self::Publish(publish) => Some(Key::Publish(
+                publish.body.origin,
+                publish.body.topic.clone(),
+            )),
+        }
+    }
+
+    fn limited_len(&self) -> usize {
+        match self {
+            Self::Message(message) => message.data.encoded_len(),
+            Self::Publish(publish) => publish.encoded_len(),
+            Self::Hello | Self::LsaRequest(_) | Self::Lsa(_) => 0,
+        }
+    }
+}
+
+type Place = (Lane, u64);
+
+#[derive(Debug, Clone)]
+struct Slot {
     arrived: u64,
+    waiting: Waiting,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Queue {
+    arrivals: u64,
+    order: BTreeMap<Place, Slot>,
+    index: BTreeMap<Key, Place>,
+    bytes: BTreeMap<Lane, usize>,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn bytes(&self, lane: Lane) -> usize {
+        self.bytes.get(&lane).copied().unwrap_or(0)
+    }
+
+    fn waiting(&self) -> impl Iterator<Item = &Waiting> {
+        self.order.values().map(|slot| &slot.waiting)
+    }
+
+    fn get(&self, key: &Key) -> Option<&Waiting> {
+        let place = self.index.get(key)?;
+        self.order.get(place).map(|slot| &slot.waiting)
+    }
+
+    fn put(&mut self, waiting: Waiting) -> Option<Waiting> {
+        self.arrivals = self.arrivals.wrapping_add(1);
+        let arrived = self.arrivals;
+        let fresh = (waiting.lane(), arrived);
+        let place = match waiting.key() {
+            Some(key) => *self.index.entry(key).or_insert(fresh),
+            None => fresh,
+        };
+        *self.bytes.entry(place.0).or_default() += waiting.limited_len();
+        let old = self.order.insert(place, Slot { arrived, waiting })?;
+        self.uncount(&old.waiting);
+        Some(old.waiting)
+    }
+
+    fn remove_at(&mut self, place: Place) -> Option<Waiting> {
+        let slot = self.order.remove(&place)?;
+        if let Some(key) = slot.waiting.key() {
+            self.index.remove(&key);
+        }
+        self.uncount(&slot.waiting);
+        Some(slot.waiting)
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<Waiting> {
+        let place = *self.index.get(key)?;
+        self.remove_at(place)
+    }
+
+    fn pop_first(&mut self) -> Option<Waiting> {
+        let place = *self.order.keys().next()?;
+        self.remove_at(place)
+    }
+
+    fn remove_oldest(&mut self, lane: Lane) -> Option<Waiting> {
+        let place = self
+            .order
+            .range((lane, 0)..=(lane, u64::MAX))
+            .min_by_key(|(_, slot)| slot.arrived)
+            .map(|(place, _)| *place)?;
+        self.remove_at(place)
+    }
+
+    fn remove_where(&mut self, doomed: impl Fn(&Waiting) -> bool) -> Vec<Waiting> {
+        let places: Vec<Place> = self
+            .order
+            .iter()
+            .filter(|(_, slot)| doomed(&slot.waiting))
+            .map(|(place, _)| *place)
+            .collect();
+        places
+            .into_iter()
+            .filter_map(|place| self.remove_at(place))
+            .collect()
+    }
+
+    fn uncount(&mut self, waiting: &Waiting) {
+        if let Some(bytes) = self.bytes.get_mut(&waiting.lane()) {
+            *bytes = bytes.saturating_sub(waiting.limited_len());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -131,45 +244,29 @@ pub(super) enum Taken {
 #[derive(Debug, Clone)]
 pub(super) struct Schedule {
     link: LinkId,
-    owes_hello: bool,
-    lsa_requests: Places<NodeId, LsaRequest>,
-    lsas: Places<NodeId, Entry>,
-    messages: Places<MessageKey, Message>,
-    message_bytes: usize,
-    publishes: Places<(NodeId, Topic), WaitingPublish>,
-    publish_bytes: usize,
-    arrivals: u64,
+    queue: Queue,
 }
 
 impl Schedule {
     pub(super) fn new(link: LinkId) -> Self {
         Self {
             link,
-            owes_hello: false,
-            lsa_requests: Places::new(),
-            lsas: Places::new(),
-            messages: Places::new(),
-            message_bytes: 0,
-            publishes: Places::new(),
-            publish_bytes: 0,
-            arrivals: 0,
+            queue: Queue::default(),
         }
     }
 
     pub(super) fn end(self, report: &mut Report<'_>) {
-        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (mut requests, mut responses, mut notifications) = (0, 0, 0);
-        for (_, message) in self.messages.order.values() {
-            match message.data.class {
-                Class::Request { .. } => requests += 1,
-                Class::Response(_) => responses += 1,
-                Class::Notification => notifications += 1,
+        for waiting in self.queue.waiting() {
+            if let Waiting::Message(message) = waiting {
+                match message.data.class {
+                    Class::Request { .. } => requests += 1,
+                    Class::Response(_) => responses += 1,
+                    Class::Notification => notifications += 1,
+                }
             }
         }
-        let frames = count(
-            self.lsa_requests.len() + self.lsas.len() + self.messages.len() + self.publishes.len(),
-        )
-        .saturating_add(u64::from(self.owes_hello));
+        let frames = u64::try_from(self.queue.len()).unwrap_or(u64::MAX);
         if frames > 0 {
             report.record(Diagnostic::UnsentAtLinkEnd {
                 link: self.link,
@@ -182,30 +279,36 @@ impl Schedule {
     }
 
     pub(super) fn message_bytes(&self) -> usize {
-        self.message_bytes
+        self.queue.bytes(Lane::Message)
     }
 
     pub(super) fn owe_hello(&mut self) {
-        self.owes_hello = true;
+        self.queue.put(Waiting::Hello);
     }
 
     pub(super) fn has_lsa_request(&self, origin: NodeId) -> bool {
-        self.lsa_requests.index.contains_key(&origin)
+        self.queue.get(&Key::LsaRequest(origin)).is_some()
     }
 
     pub(super) fn queue_lsa_request(&mut self, request: LsaRequest) {
-        self.lsa_requests.push(Some(request.origin), request);
+        self.queue.put(Waiting::LsaRequest(request));
     }
 
     pub(super) fn queue_lsa(&mut self, entry: Entry, report: &mut Report<'_>) {
         let origin = entry.lsa.body().origin;
         let seq = entry.lsa.body().seq;
-        match self.lsas.get_mut(&origin) {
-            Some(waiting) if waiting.lsa.body().seq == seq => {}
-            Some(waiting) => {
-                let waiting_seq = waiting.lsa.body().seq;
+        let waiting_seq = match self.queue.get(&Key::Lsa(origin)) {
+            Some(Waiting::Lsa(waiting)) => Some(waiting.lsa.body().seq),
+            _ => None,
+        };
+        match waiting_seq {
+            None => {
+                self.queue.put(Waiting::Lsa(entry));
+            }
+            Some(waiting_seq) if waiting_seq == seq => {}
+            Some(waiting_seq) => {
                 let unsent = if seq > waiting_seq {
-                    *waiting = entry;
+                    self.queue.put(Waiting::Lsa(entry));
                     waiting_seq
                 } else {
                     seq
@@ -216,7 +319,6 @@ impl Schedule {
                     link: self.link,
                 });
             }
-            None => self.lsas.push(Some(origin), entry),
         }
     }
 
@@ -226,60 +328,23 @@ impl Schedule {
         deadline: Option<Time>,
         report: &mut Report<'_>,
     ) {
-        let len = data.encoded_len();
-        let key = match data.class {
-            Class::Notification => None,
-            Class::Request { id, .. } => Some(MessageKey::Copy { src: data.src, id }),
-            Class::Response(id) => Some(MessageKey::Response {
-                src: data.src,
-                dst: data.dst,
-                id,
-            }),
-        };
-        if let Some(key) = key
-            && let Some(waiting) = self.messages.get_mut(&key)
+        let dst = data.dst;
+        let replaced = self.queue.put(Waiting::Message(Message { data, deadline }));
+        if let Some(Waiting::Message(old)) = replaced
+            && let Some(diagnostic) = old.replaced(dst, self.link)
         {
-            self.message_bytes = self.message_bytes.saturating_sub(waiting.len) + len;
-            *waiting = Message {
-                data,
-                deadline,
-                len,
-            };
-            let link = self.link;
-            report.record(match key {
-                MessageKey::Copy { src, id } => Diagnostic::CopyReplaced {
-                    src,
-                    dst: waiting.data.dst,
-                    request: id,
-                    link,
-                },
-                MessageKey::Response { src, dst, id } => Diagnostic::ResponseReplaced {
-                    src,
-                    dst,
-                    request: id,
-                    link,
-                },
-            });
-            return;
+            report.record(diagnostic);
         }
-        self.message_bytes += len;
-        self.messages.push(
-            key,
-            Message {
-                data,
-                deadline,
-                len,
-            },
-        );
     }
 
     pub(super) fn drop_expired_copies(&mut self, now: Time, report: &mut Report<'_>) {
-        let dropped = self
-            .messages
-            .remove_where(|m| m.deadline.is_some_and(|deadline| deadline <= now));
-        for message in dropped {
-            self.message_bytes = self.message_bytes.saturating_sub(message.len);
-            if let Some(diagnostic) = message.expired(self.link) {
+        let dropped = self.queue.remove_where(|waiting| {
+            matches!(waiting, Waiting::Message(m) if m.deadline.is_some_and(|deadline| deadline <= now))
+        });
+        for waiting in dropped {
+            if let Waiting::Message(message) = waiting
+                && let Some(diagnostic) = message.expired(self.link)
+            {
                 report.record(diagnostic);
             }
         }
@@ -292,10 +357,9 @@ impl Schedule {
         at_deadline: bool,
         report: &mut Report<'_>,
     ) {
-        let Some(message) = self.messages.remove(&MessageKey::Copy { src: me, id }) else {
+        let Some(Waiting::Message(message)) = self.queue.remove(&Key::Copy { src: me, id }) else {
             return;
         };
-        self.message_bytes = self.message_bytes.saturating_sub(message.len);
         let (dst, link) = (message.data.dst, self.link);
         report.record(if at_deadline {
             Diagnostic::CopyExpired {
@@ -320,52 +384,37 @@ impl Schedule {
         limit: usize,
         report: &mut Report<'_>,
     ) {
-        let len = publish.encoded_len();
-        self.arrivals = self.arrivals.wrapping_add(1);
-        let arrived = self.arrivals;
         let origin = publish.body.origin;
-        let key = (origin, publish.body.topic.clone());
-        if let Some(waiting) = self.publishes.get_mut(&key) {
-            let waiting_seq = waiting.publish.body.seq;
-            let (seq, reason) = if publish.body.seq > waiting_seq {
-                self.publish_bytes = self.publish_bytes.saturating_sub(waiting.len) + len;
-                *waiting = WaitingPublish {
-                    publish,
-                    len,
-                    arrived,
-                };
-                (waiting_seq, PublishDrop::Replaced)
-            } else {
-                (publish.body.seq, PublishDrop::NotNewer)
-            };
+        let seq = publish.body.seq;
+        let key = Key::Publish(origin, publish.body.topic.clone());
+        let waiting_seq = match self.queue.get(&key) {
+            Some(Waiting::Publish(waiting)) => Some(waiting.body.seq),
+            _ => None,
+        };
+        let link = self.link;
+        let mut dropped = |origin, seq, reason| {
             report.record(Diagnostic::PublishDropped {
                 origin,
                 seq,
-                link: self.link,
+                link,
                 reason,
             });
-        } else {
-            self.publish_bytes += len;
-            self.publishes.push(
-                Some(key),
-                WaitingPublish {
-                    publish,
-                    len,
-                    arrived,
-                },
-            );
+        };
+        match waiting_seq {
+            Some(waiting_seq) if seq <= waiting_seq => dropped(origin, seq, PublishDrop::NotNewer),
+            Some(waiting_seq) => {
+                self.queue.put(Waiting::Publish(publish));
+                dropped(origin, waiting_seq, PublishDrop::Replaced);
+            }
+            None => {
+                self.queue.put(Waiting::Publish(publish));
+            }
         }
-        while self.publish_bytes > limit {
-            let Some(oldest) = self.publishes.remove_least(|w| w.arrived) else {
+        while self.queue.bytes(Lane::Publish) > limit {
+            let Some(Waiting::Publish(oldest)) = self.queue.remove_oldest(Lane::Publish) else {
                 break;
             };
-            self.publish_bytes = self.publish_bytes.saturating_sub(oldest.len);
-            report.record(Diagnostic::PublishDropped {
-                origin: oldest.publish.body.origin,
-                seq: oldest.publish.body.seq,
-                link: self.link,
-                reason: PublishDrop::Full,
-            });
+            dropped(oldest.body.origin, oldest.body.seq, PublishDrop::Full);
         }
     }
 
@@ -375,42 +424,28 @@ impl Schedule {
         hop_decrement_ms: u32,
         report: &mut Report<'_>,
     ) -> Option<Taken> {
-        if std::mem::take(&mut self.owes_hello) {
-            return Some(Taken::Hello);
-        }
-        if let Some(request) = self.lsa_requests.pop_front() {
-            return Some(Taken::Frame(Frame::LsaRequest(request)));
-        }
-        while let Some(entry) = self.lsas.pop_front() {
-            match aged(&entry, now, hop_decrement_ms) {
-                Some(lsa) => return Some(Taken::Frame(Frame::Lsa(lsa.into_lsa()))),
-                None => report.record(Diagnostic::LsaExpired {
-                    origin: entry.lsa.body().origin,
-                    seq: entry.lsa.body().seq,
-                    link: self.link,
-                }),
-            }
-        }
-        while let Some(message) = self.messages.pop_front() {
-            self.message_bytes = self.message_bytes.saturating_sub(message.len);
-            let mut data = message.data;
-            if let (Some(deadline), Class::Request { id, .. }) = (message.deadline, data.class) {
-                let remaining_ms = deadline.millis_since(now);
-                if remaining_ms == 0 {
-                    report.record(Diagnostic::CopyExpired {
-                        src: data.src,
-                        dst: data.dst,
-                        request: id,
-                        link: self.link,
-                    });
-                    continue;
+        while let Some(waiting) = self.queue.pop_first() {
+            let unsent = match waiting {
+                Waiting::Hello => return Some(Taken::Hello),
+                Waiting::LsaRequest(request) => {
+                    return Some(Taken::Frame(Frame::LsaRequest(request)));
                 }
-                data.class = Class::Request { id, remaining_ms };
-            }
-            return Some(Taken::Frame(Frame::Data(data)));
+                Waiting::Lsa(entry) => match aged(&entry, now, hop_decrement_ms) {
+                    Some(lsa) => return Some(Taken::Frame(Frame::Lsa(lsa.into_lsa()))),
+                    None => Diagnostic::LsaExpired {
+                        origin: entry.lsa.body().origin,
+                        seq: entry.lsa.body().seq,
+                        link: self.link,
+                    },
+                },
+                Waiting::Message(message) => match message.sendable(now, self.link) {
+                    Ok(data) => return Some(Taken::Frame(Frame::Data(data))),
+                    Err(diagnostic) => diagnostic,
+                },
+                Waiting::Publish(publish) => return Some(Taken::Frame(Frame::Publish(publish))),
+            };
+            report.record(unsent);
         }
-        let waiting = self.publishes.pop_front()?;
-        self.publish_bytes = self.publish_bytes.saturating_sub(waiting.len);
-        Some(Taken::Frame(Frame::Publish(waiting.publish)))
+        None
     }
 }

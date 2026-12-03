@@ -1,7 +1,7 @@
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, DeliveryTree, Diagnostic, DiscoveryConfig, LinkId, LsaRequestDrop, MessageClass,
-    MessageError, Node, Output, PublishDrop, RequestId, Run, SegmentId, Time, Timeout,
+    AttachmentId, Config, DeliveryTree, Diagnostic, LinkId, LsaRequestDrop, MessageClass,
+    MessageError, Node, Output, PeeringConfig, PublishDrop, RequestId, Run, Time, Timeout,
     TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{
@@ -60,19 +60,19 @@ fn a_config_with_fast_hellos_is_valid_and_one_refreshing_lsas_too_slowly_is_not(
 }
 
 #[test]
-fn the_default_discovery_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
-    assert!(DiscoveryConfig::default().validate().is_ok());
-    assert_eq!(DiscoveryConfig::default().max_neighbors, 10);
-    let broken = DiscoveryConfig {
+fn the_default_peering_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
+    assert!(PeeringConfig::default().validate().is_ok());
+    assert_eq!(PeeringConfig::default().max_neighbors, 10);
+    let broken = PeeringConfig {
         expiry_ms: 1,
-        ..DiscoveryConfig::default()
+        ..PeeringConfig::default()
     };
     assert!(broken.validate().is_err());
 }
 
 #[test]
-fn a_segment_id_gives_back_its_raw_value() {
-    assert_eq!(SegmentId::from_raw(3).as_raw(), 3);
+fn an_attachment_id_gives_back_its_raw_value() {
+    assert_eq!(AttachmentId::from_raw(3).as_raw(), 3);
 }
 
 #[test]

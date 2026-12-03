@@ -5,12 +5,12 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, DiscoveryConfig};
+use messaging_proto::{Config, PeeringConfig};
 use messaging_sim::{Event, MediumKind, Sim, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
-const DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const DISCOVERY: PeeringConfig = PeeringConfig {
     announce_interval_ms: 5_000,
     startup_announces: 3,
     startup_interval_ms: 250,
@@ -303,7 +303,7 @@ fn churn_on_a_radio_medium(seeds: std::ops::Range<u64>) -> Result<(), String> {
         let mut rng = Rng(seed);
         let mut sim = at(
             seed,
-            Sim::with_discovery(seed, n, Config::default(), DISCOVERY),
+            Sim::with_peering(seed, n, Config::default(), DISCOVERY),
         )?;
         let air = sim.add_medium(MediumKind::Radio);
         for i in 0..n {
@@ -343,7 +343,7 @@ fn nodes_moving_in_and_out_of_radio_range_stay_within_the_storm_budget_then_sett
 
 /// Out of range for this long, every link has died and every peer is forgotten.
 const OUT_OF_RANGE_MS: u64 = 25_000;
-/// How much later than its neighbours a node notices that its interface is back: the
+/// How much later than its neighbours a node notices that its attachment is back: the
 /// runtime reads the interfaces every 2 s.
 const NOTICED_LATE_MS: u64 = 2_000;
 
@@ -352,7 +352,7 @@ const NOTICED_LATE_MS: u64 = 2_000;
 fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]), String> {
     let mut sim = at(
         seed,
-        Sim::with_discovery(seed, 3, Config::default(), DISCOVERY),
+        Sim::with_peering(seed, 3, Config::default(), DISCOVERY),
     )?;
     let middle = (0..3).max_by_key(|i| sim.id(*i)).unwrap_or(0);
     let [left, right] = [(middle + 1) % 3, (middle + 2) % 3];
@@ -364,7 +364,7 @@ fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]
 }
 
 #[test]
-fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
+fn a_node_that_notices_its_attachment_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
 {
     for seed in 0..20 {
         let (mut sim, [left, middle, right], [m_left, m_right]) =
@@ -400,7 +400,7 @@ fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -
             let waited = sim.now().millis_since(noticed);
             assert!(
                 waited <= bound_ms,
-                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its interface back"
+                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its attachment back"
             );
             at(seed, sim.run_for(10))?;
         }

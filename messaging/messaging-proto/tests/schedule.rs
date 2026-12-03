@@ -4,13 +4,15 @@
 
 mod members;
 
+use std::num::NonZeroU64;
+
 use messaging_identity::NodeKey;
 use messaging_proto::{
     Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
 };
 use messaging_wire::{
-    Class, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload, Publish, Subscriptions,
-    Topic,
+    ChannelId, ChannelStamp, Class, Data, Frame, Hello, NeighborList, NodeId, Pattern, Payload,
+    Publish, Subscriptions, Topic,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -234,6 +236,58 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
         })
         .collect();
     assert_eq!(kinds, ["hello", "lsa", "publish"]);
+    Ok(())
+}
+
+/// S1, S2: a link takes a Hello, then LSA requests, then LSAs, then messages, then
+/// publishes, whatever order they were queued in.
+#[test]
+fn a_link_takes_hello_lsa_requests_lsas_messages_then_publishes() -> TestResult {
+    let mut h = Harness::star(3, config(), &[(2, &["**"])])?;
+    assert_eq!(
+        h.node.publish(topic("seven")?, payload(b"x")),
+        Some(1_001),
+        "no publish was made"
+    );
+    let notification = Data {
+        src: h.id(1),
+        dst: h.id(2),
+        ttl: 8,
+        class: Class::Notification,
+        channel: None,
+        payload: payload(b"relayed"),
+    };
+    h.node
+        .receive(h.now, link(1), &Frame::Data(notification).encode());
+    let of_another_run = Data {
+        src: h.id(2),
+        dst: h.me(),
+        ttl: 8,
+        class: Class::Notification,
+        channel: Some(ChannelStamp {
+            id: ChannelId::from_bytes([1; 16]),
+            run: PEER_RUN + 1,
+            number: NonZeroU64::MIN,
+        }),
+        payload: payload(b"stamped"),
+    };
+    h.node
+        .receive(h.now, link(2), &Frame::Data(of_another_run).encode());
+    h.node.subscribe(h.now, pattern("mine")?)?;
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.node.handle_timeout(h.now);
+    let kinds: Vec<&str> = h
+        .take_all(2)?
+        .iter()
+        .map(|frame| match frame {
+            Frame::Hello(_) => "hello",
+            Frame::LsaRequest(_) => "lsa-request",
+            Frame::Lsa(_) => "lsa",
+            Frame::Data(_) => "data",
+            Frame::Publish(_) => "publish",
+        })
+        .collect();
+    assert_eq!(kinds, ["hello", "lsa-request", "lsa", "data", "publish"]);
     Ok(())
 }
 
