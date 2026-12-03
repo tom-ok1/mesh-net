@@ -492,3 +492,46 @@ fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_n
     assert_eq!(h.node.next_hop(&stranger), None);
     Ok(())
 }
+
+#[test]
+fn a_peer_on_two_links_stays_adjacent_until_its_last_two_way_link_goes() -> TestResult {
+    let mut h = Harness::new(2)?;
+    let holddown = Config::default().lsa_holddown_ms;
+    let me = h.node.node_id();
+    let peer = h.id(1)?;
+    let own_seq =
+        |h: &Harness| -> Option<u64> { h.node.lsdb().find(|b| b.origin == me).map(|b| b.seq) };
+    let (eth, wifi) = (LinkId::from_raw(1), LinkId::from_raw(2));
+
+    h.now = Time::from_millis(holddown);
+    h.adjacent(1, 1)?;
+    h.deliver_lsa(1, 1, 1, &[0], 60_000)?;
+    let up = own_seq(&h).ok_or("no own LSA")?;
+    assert_eq!(h.node.next_hop(&peer), Some(eth));
+
+    h.now = h.now.plus_millis(holddown);
+    h.adjacent(2, 1)?;
+    assert_eq!(own_seq(&h), Some(up), "a second link re-originated");
+    assert_eq!(h.node.next_hop(&peer), Some(eth));
+
+    h.now = h.now.plus_millis(holddown);
+    h.node.link_down(h.now, eth);
+    assert_eq!(
+        own_seq(&h),
+        Some(up),
+        "losing one of two links re-originated"
+    );
+    assert_eq!(h.node.next_hop(&peer), Some(wifi));
+    assert!(h.node.adjacent_peers().contains(&peer));
+
+    h.now = h.now.plus_millis(holddown);
+    h.node.link_down(h.now, wifi);
+    assert_eq!(
+        own_seq(&h),
+        Some(up + 1),
+        "losing the last link kept the LSA"
+    );
+    assert_eq!(h.node.next_hop(&peer), None);
+    assert!(h.node.adjacent_peers().is_empty());
+    Ok(())
+}

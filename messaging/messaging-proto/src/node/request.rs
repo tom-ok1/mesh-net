@@ -131,7 +131,7 @@ impl Node {
         let link = if dst == self.node_id() {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.next_hop(&dst).ok_or(MessageError::NoRoute(dst))?)
         };
         let stamp = token
             .channel()
@@ -220,13 +220,18 @@ impl Node {
 
     fn send_copy(&mut self, id: RequestId, now: Time) {
         let me = self.node_id();
+        let route = self
+            .requests
+            .pending
+            .get(&id)
+            .and_then(|p| self.next_hop(&p.dst));
         let Some(p) = self.requests.pending.get_mut(&id) else {
             return;
         };
         if p.local || p.deadline <= now {
             return;
         }
-        let Some(link) = self.routes.get(&p.dst).copied() else {
+        let Some(link) = route else {
             p.next_attempt = None;
             p.restart_interval = true;
             p.sent_via = None;
@@ -294,9 +299,8 @@ impl Node {
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for link in self.links.values_mut() {
-            link.schedule.remove_copy(me, id, at_deadline, &mut report);
-        }
+        self.adjacencies
+            .for_each_mut(|link| link.schedule.remove_copy(me, id, at_deadline, &mut report));
     }
 
     pub(super) fn retry_due(&mut self, now: Time) {
@@ -336,7 +340,7 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|l| !self.links.contains_key(&l)))
+                        || p.sent_via.is_some_and(|l| !self.adjacencies.contains(l)))
             })
             .map(|(id, _)| *id)
             .collect();
