@@ -157,7 +157,14 @@ struct InFlight {
     to: usize,
     link: LinkId,
     bytes: Vec<u8>,
-    publish: bool,
+    application: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Cargo {
+    Control,
+    Publish(NodeId, u64),
+    Data { originated: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +221,8 @@ pub struct Sim {
     run_rng: SplitMix64,
     publishes: u64,
     publish_transmissions: u64,
+    data_originations: u64,
+    data_transmissions: u64,
     transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
@@ -221,7 +230,7 @@ pub struct Sim {
     arrivals: VecDeque<Arrival>,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
-    busy_until: BTreeMap<(LinkId, usize), Time>,
+    busy_until_us: BTreeMap<(LinkId, usize), u64>,
 }
 
 impl Sim {
@@ -288,6 +297,8 @@ impl Sim {
             run_rng,
             publishes: 0,
             publish_transmissions: 0,
+            data_originations: 0,
+            data_transmissions: 0,
             transmissions: BTreeMap::new(),
             timers,
             timer_of,
@@ -295,7 +306,7 @@ impl Sim {
             arrivals: VecDeque::new(),
             data_fault: None,
             rates: BTreeMap::new(),
-            busy_until: BTreeMap::new(),
+            busy_until_us: BTreeMap::new(),
         })
     }
 
@@ -422,7 +433,7 @@ impl Sim {
             return;
         }
         self.rates.remove(&link);
-        self.busy_until.retain(|(id, _), _| *id != link);
+        self.busy_until_us.retain(|(id, _), _| *id != link);
         if let Some(l) = self.links.get(&link).copied() {
             for end in [l.a, l.b] {
                 self.drain(end);
@@ -725,7 +736,7 @@ impl Sim {
         l.up = false;
         let (a, b) = (l.a, l.b);
         self.in_flight.retain(|_, f| f.link != link);
-        self.busy_until.retain(|(id, _), _| *id != link);
+        self.busy_until_us.retain(|(id, _), _| *id != link);
         let now = self.now;
         let ids = (self.id(b), self.id(a));
         for (end, peer) in [(a, ids.0), (b, ids.1)] {
@@ -1092,6 +1103,18 @@ impl Sim {
                     self.publish_transmissions, self.publishes, self.next_link, self.now
                 )));
             }
+            let data_bound = self
+                .data_originations
+                .saturating_mul(u64::try_from(self.nodes.len()).unwrap_or(u64::MAX));
+            if self.data_transmissions > data_bound {
+                return Err(Violation(format!(
+                    "{} data transmissions for {} data frames originated among {} nodes by {:?}: loop",
+                    self.data_transmissions,
+                    self.data_originations,
+                    self.nodes.len(),
+                    self.now
+                )));
+            }
             let next_frame = self.in_flight.keys().next().copied();
             let next_datagram = self.datagrams.keys().next().copied();
             let datagram_first = match (next_frame, next_datagram) {
@@ -1119,13 +1142,13 @@ impl Sim {
             } else {
                 at_instant = 0;
             }
-            let publish_arrival = next_arrival == Some(next)
+            let application_arrival = next_arrival == Some(next)
                 && !datagram_first
                 && self
                     .in_flight
                     .first_key_value()
-                    .is_some_and(|(_, f)| f.publish);
-            if !publish_arrival {
+                    .is_some_and(|(_, f)| f.application);
+            if !application_arrival {
                 events += 1;
                 if events > budget {
                     return Err(Violation(format!(
@@ -1442,8 +1465,18 @@ impl Sim {
 
     fn feed(&mut self, i: usize, link: LinkId) {
         let now = self.now;
+        let now_us = now.as_millis().saturating_mul(1_000);
+        let tick_end_us = now_us.saturating_add(1_000);
+        let mut sent = false;
         loop {
-            if self.busy_until.get(&(link, i)).is_some_and(|t| *t > now) {
+            let busy_us = self.busy_until_us.get(&(link, i)).copied().unwrap_or(0);
+            if busy_us >= tick_end_us {
+                if sent {
+                    let free = Time::from_millis(busy_us / 1_000);
+                    self.datagrams
+                        .insert((free, self.next_event), Datagram::Free { from: i, link });
+                    self.next_event += 1;
+                }
                 return;
             }
             let taken = self
@@ -1458,23 +1491,26 @@ impl Sim {
             if let Some(Frame::Lsa(lsa)) = &frame {
                 self.count_origination(i, lsa.body.origin, lsa.body.seq);
             }
-            let publish = match &frame {
-                Some(Frame::Publish(publish)) => Some((publish.body.origin, publish.body.seq)),
-                _ => None,
+            let cargo = match &frame {
+                Some(Frame::Publish(publish)) => {
+                    Cargo::Publish(publish.body.origin, publish.body.seq)
+                }
+                Some(Frame::Data(data)) => Cargo::Data {
+                    originated: self.id(i) == Some(data.src),
+                },
+                _ => Cargo::Control,
             };
             let Some(rate) = self.rates.get(&link).copied() else {
-                self.enqueue(i, link, bytes, publish, 0);
+                self.enqueue(i, link, bytes, cargo, 0);
                 continue;
             };
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let sending_ms = len.saturating_mul(1_000).div_ceil(rate.get()).max(1);
-            self.enqueue(i, link, bytes, publish, sending_ms);
-            let free = now.plus_millis(sending_ms);
-            self.busy_until.insert((link, i), free);
-            self.datagrams
-                .insert((free, self.next_event), Datagram::Free { from: i, link });
-            self.next_event += 1;
-            return;
+            let airtime_us = len.saturating_mul(1_000_000).div_ceil(rate.get());
+            let done_us = busy_us.max(now_us).saturating_add(airtime_us);
+            let sent_in_ms = done_us.div_ceil(1_000).saturating_sub(now.as_millis());
+            self.enqueue(i, link, bytes, cargo, sent_in_ms);
+            self.busy_until_us.insert((link, i), done_us);
+            sent = true;
         }
     }
 
@@ -1701,7 +1737,7 @@ impl Sim {
         from: usize,
         link: LinkId,
         bytes: Vec<u8>,
-        publish: Option<(NodeId, u64)>,
+        cargo: Cargo,
         sending_ms: u64,
     ) {
         if !self.links.get(&link).is_some_and(|l| self.carries(l)) {
@@ -1713,9 +1749,19 @@ impl Sim {
         let Some(to) = l.other(from) else {
             return;
         };
-        if let Some(key) = publish {
-            self.publish_transmissions += 1;
-            self.transmissions.entry(key).or_default().push((from, to));
+        match cargo {
+            Cargo::Publish(origin, seq) => {
+                self.publish_transmissions += 1;
+                self.transmissions
+                    .entry((origin, seq))
+                    .or_default()
+                    .push((from, to));
+            }
+            Cargo::Data { originated } => {
+                self.data_transmissions += 1;
+                self.data_originations += u64::from(originated);
+            }
+            Cargo::Control => {}
         }
         let earliest = self.now.plus_millis(sending_ms).plus_millis(l.latency_ms);
         let last = if to == l.a {
@@ -1731,7 +1777,7 @@ impl Sim {
                 to,
                 link,
                 bytes,
-                publish: publish.is_some(),
+                application: !matches!(cargo, Cargo::Control),
             },
         );
         self.next_event += 1;
