@@ -19,7 +19,8 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
+    Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -246,6 +247,7 @@ impl Transport for QuinnTransport {
 
     async fn connect(
         &self,
+        attachment: Option<Attachment>,
         addr: &SocketAddr,
     ) -> Result<Link<QuinnSender, QuinnReceiver>, LinkError> {
         let (gate, client) = self.links.client();
@@ -257,7 +259,10 @@ impl Transport for QuinnTransport {
             .map_err(transport_error)?;
         let peer = authenticated_peer(&connection)?;
         let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
-        Ok(link(peer, connection, send, recv, gate))
+        Ok(Link {
+            attachment,
+            ..link(peer, connection, send, recv, gate)
+        })
     }
 }
 
@@ -332,6 +337,7 @@ fn link(
 ) -> Link<QuinnSender, QuinnReceiver> {
     Link {
         peer,
+        attachment: None,
         sender: QuinnSender {
             stream: send,
             connection: connection.clone(),

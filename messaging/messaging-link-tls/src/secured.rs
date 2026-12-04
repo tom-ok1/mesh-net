@@ -8,8 +8,8 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, RawTransport,
-    Transport,
+    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
+    RawTransport, Transport,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
@@ -92,11 +92,16 @@ impl<R: RawTransport> Transport for Secured<R> {
         }
     }
 
-    async fn connect(&self, addr: &R::Addr) -> Result<SecuredLink<R>, LinkError> {
+    async fn connect(
+        &self,
+        attachment: Option<Attachment>,
+        addr: &R::Addr,
+    ) -> Result<SecuredLink<R>, LinkError> {
         let (tx, rx) = self.raw.connect(addr).await?;
         let name = ServerName::try_from(SERVER_NAME).map_err(untrusted)?;
         let tls = ClientConnection::new(Arc::clone(&self.client), name).map_err(untrusted)?;
-        handshake::<R>(Connection::Client(tls), tx, rx).await
+        let link = handshake::<R>(Connection::Client(tls), tx, rx).await?;
+        Ok(Link { attachment, ..link })
     }
 }
 
@@ -225,6 +230,7 @@ async fn handshake<R: RawTransport>(
     });
     Ok(Link {
         peer,
+        attachment: None,
         sender: SecuredSender {
             shared: Arc::clone(&shared),
         },

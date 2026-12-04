@@ -142,7 +142,7 @@ async fn handshake_at_9k6() -> TestResult<Tally> {
     let tally = Mutex::new(Tally::default());
     let link = async {
         tokio::time::timeout(PATIENCE, async {
-            tokio::try_join!(dialer.connect(&front_addr), acceptor.accept())
+            tokio::try_join!(dialer.connect(None, &front_addr), acceptor.accept())
         })
         .await
     };

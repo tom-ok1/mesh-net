@@ -59,7 +59,7 @@ async fn the_dialer_has_its_link_only_once_it_read_the_acceptors_preamble() -> T
     let to = acceptor.local_addr()?;
     let (go, gone) = oneshot::channel();
     let dialing = async {
-        let connect = dialer.connect(&to);
+        let connect = dialer.connect(None, &to);
         tokio::pin!(connect);
         let before = timeout(STALL, &mut connect).await;
         assert!(
@@ -91,7 +91,7 @@ async fn a_dialer_refuses_a_link_whose_preamble_is_another_byte() -> TestResult 
     let (go, gone) = oneshot::channel();
     let _ = go.send(());
     let (outcome, held) = tokio::join!(
-        timeout(PATIENCE, dialer.connect(&to)),
+        timeout(PATIENCE, dialer.connect(None, &to)),
         accept_and_open(&acceptor, gone, 0x00)
     );
     held?;

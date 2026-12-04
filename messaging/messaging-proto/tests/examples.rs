@@ -1,7 +1,7 @@
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, DeliveryTree, Diagnostic, DiscoveryConfig, LinkId, LsaRequestDrop, MessageClass,
-    MessageError, Node, Output, PublishDrop, RequestId, Run, SegmentId, Time, Timeout,
+    AttachmentId, Config, DeliveryTree, Diagnostic, DiscoveryConfig, LinkId, LsaRequestDrop,
+    MessageClass, MessageError, Node, Output, PublishDrop, RequestId, Run, Time, Timeout,
     TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{
@@ -72,7 +72,7 @@ fn the_default_discovery_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_
 
 #[test]
 fn a_segment_id_gives_back_its_raw_value() {
-    assert_eq!(SegmentId::from_raw(3).as_raw(), 3);
+    assert_eq!(AttachmentId::from_raw(3).as_raw(), 3);
 }
 
 #[test]

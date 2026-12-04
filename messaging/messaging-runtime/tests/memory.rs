@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
@@ -107,7 +107,11 @@ impl Transport for MemTransport {
             .ok_or(LinkError::new(LinkErrorKind::Closed))
     }
 
-    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
+    async fn connect(
+        &self,
+        attachment: Option<Attachment>,
+        addr: &usize,
+    ) -> Result<MemLink, LinkError> {
         let peer = *self
             .keys
             .get(*addr)
@@ -131,6 +135,7 @@ impl Transport for MemTransport {
         }
         let remote = Link {
             peer: me,
+            attachment: None,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -155,6 +160,7 @@ impl Transport for MemTransport {
             .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
+            attachment,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -1106,8 +1112,8 @@ struct MemBeacon {
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
 }
 
-fn addr_on(interface: u32, node: usize) -> Vec<u8> {
-    let mut bytes = interface.to_be_bytes().to_vec();
+fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
+    let mut bytes = attachment.to_be_bytes().to_vec();
     bytes.extend_from_slice(&node.to_be_bytes());
     bytes
 }
@@ -1115,15 +1121,15 @@ fn addr_on(interface: u32, node: usize) -> Vec<u8> {
 impl Beacon for MemBeacon {
     type Addr = usize;
 
-    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<usize> {
+    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
         let (scope, node) = bytes.split_at_checked(4)?;
-        if scope != interface.index().to_be_bytes() {
+        if scope != attachment.index().to_be_bytes() {
             return None;
         }
         Some(usize::from_be_bytes(node.try_into().ok()?))
     }
 
-    async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
         let stalled = self
             .bus
             .lock()
@@ -1138,7 +1144,7 @@ impl Beacon for MemBeacon {
             .bus
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        let index = interface.index();
+        let index = attachment.index();
         let me = bus
             .members
             .get_mut(&self.me)
@@ -1153,7 +1159,7 @@ impl Beacon for MemBeacon {
             .filter(|(i, m)| **i != self.me && m.reported.contains(&index));
         for (_, member) in hearers {
             drop(member.events.send(BeaconEvent::Datagram {
-                interface,
+                attachment,
                 bytes: datagram.clone(),
             }));
         }
@@ -1175,14 +1181,14 @@ impl Beacon for MemBeacon {
             } else {
                 Vec::new()
             };
-            drop(me.events.send(BeaconEvent::InterfaceUp {
-                interface: Interface::from_index(*index),
+            drop(me.events.send(BeaconEvent::AttachmentUp {
+                attachment: Attachment::from_index(*index),
                 addrs,
             }));
         }
         for index in me.reported.difference(&me.wanted) {
-            drop(me.events.send(BeaconEvent::InterfaceDown {
-                interface: Interface::from_index(*index),
+            drop(me.events.send(BeaconEvent::AttachmentDown {
+                attachment: Attachment::from_index(*index),
             }));
         }
         me.reported = me.wanted.clone();
@@ -1363,13 +1369,13 @@ impl Segment {
         ))
     }
 
-    fn set_interface(&self, i: usize, interface: u32, up: bool) -> TestResult {
+    fn set_interface(&self, i: usize, attachment: u32, up: bool) -> TestResult {
         let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
         let member = bus.members.get_mut(&i).ok_or("no such member")?;
         if up {
-            member.wanted.insert(interface);
+            member.wanted.insert(attachment);
         } else {
-            member.wanted.remove(&interface);
+            member.wanted.remove(&attachment);
         }
         Ok(())
     }
@@ -1381,10 +1387,10 @@ impl Segment {
         Ok(())
     }
 
-    fn sent(&self, i: usize, interface: u32) -> TestResult<u64> {
+    fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {
         let bus = self.bus.lock().map_err(|_| "poisoned")?;
         let member = bus.members.get(&i).ok_or("no such member")?;
-        Ok(member.sent.get(&interface).copied().unwrap_or(0))
+        Ok(member.sent.get(&attachment).copied().unwrap_or(0))
     }
 }
 
@@ -1523,7 +1529,7 @@ async fn interface_events_reach_discovery() -> TestResult {
         running
             .advance_until(1, 1_000, |s| s.discovered.is_empty())
             .await?,
-        "a peer heard only on a downed interface was not forgotten"
+        "a peer heard only on a downed attachment was not forgotten"
     );
     running.advance(500).await?;
     let sent_before = segment.sent(1, 1).unwrap();
@@ -1538,7 +1544,7 @@ async fn interface_events_reach_discovery() -> TestResult {
     assert_eq!(
         segment.sent(1, 1).unwrap(),
         sent_before,
-        "announced on an interface that is down"
+        "announced on an attachment that is down"
     );
     assert!(segment.sent(0, 1).unwrap() > peer_sent_before);
     Ok(())
@@ -1560,7 +1566,7 @@ async fn a_peer_heard_on_a_second_interface_is_dialed_with_that_scope() -> TestR
         running
             .advance_until(0, 5_000, |s| s.reachable.contains(&peer))
             .await?,
-        "{:?}: never linked over interface 2",
+        "{:?}: never linked over attachment 2",
         running.nodes[0].status()
     );
     Ok(())
@@ -1759,12 +1765,12 @@ async fn a_node_on_twenty_interfaces_is_announced_on_every_one() -> TestResult {
         running
             .advance_until(1, 10_000, |s| s.discovered.contains(&id0))
             .await?,
-        "node 1 never heard node 0 on its twentieth interface"
+        "node 1 never heard node 0 on its twentieth attachment"
     );
-    for interface in 1..=20 {
+    for attachment in 1..=20 {
         assert!(
-            segment.sent(0, interface).unwrap() > 0,
-            "nothing announced on interface {interface}"
+            segment.sent(0, attachment).unwrap() > 0,
+            "nothing announced on attachment {attachment}"
         );
     }
     Ok(())

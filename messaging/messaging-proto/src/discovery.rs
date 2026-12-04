@@ -92,9 +92,9 @@ impl fmt::Display for DiscoveryConfigError {
 impl std::error::Error for DiscoveryConfigError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SegmentId(u32);
+pub struct AttachmentId(u32);
 
-impl SegmentId {
+impl AttachmentId {
     #[must_use]
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
@@ -116,12 +116,12 @@ pub enum LinkKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryOutput {
     Announce {
-        segment: SegmentId,
+        attachment: AttachmentId,
         bytes: Vec<u8>,
     },
     Dial {
         peer: NodeId,
-        addrs: Vec<(SegmentId, AddrList)>,
+        addrs: Vec<(AttachmentId, AddrList)>,
     },
 }
 
@@ -144,23 +144,23 @@ struct Target {
     retry_on_announce: bool,
 }
 
-type PerSegment = (NodeId, SegmentId);
+type PerAttachment = (NodeId, AttachmentId);
 
 #[derive(Debug)]
 pub struct Discovery {
     key: NodeKey,
     members: Membership,
     config: DiscoveryConfig,
-    segments: BTreeMap<SegmentId, AddrList>,
+    attachments: BTreeMap<AttachmentId, AddrList>,
     seq: OwnSeq,
-    sent: BTreeMap<SegmentId, Vec<u8>>,
+    sent: BTreeMap<AttachmentId, Vec<u8>>,
     announced_full: bool,
     jump_announce_allowed_at: Time,
-    known: BTreeMap<NodeId, BTreeMap<SegmentId, Heard>>,
-    held: BTreeMap<PerSegment, Held>,
-    give_back_due: BTreeMap<PerSegment, Time>,
-    give_back_allowed_at: BTreeMap<PerSegment, Time>,
-    last_check: BTreeMap<PerSegment, Time>,
+    known: BTreeMap<NodeId, BTreeMap<AttachmentId, Heard>>,
+    held: BTreeMap<PerAttachment, Held>,
+    give_back_due: BTreeMap<PerAttachment, Time>,
+    give_back_allowed_at: BTreeMap<PerAttachment, Time>,
+    last_check: BTreeMap<PerAttachment, Time>,
     links: BTreeMap<NodeId, usize>,
     dialed_up_at: BTreeMap<NodeId, Time>,
     static_peers: BTreeSet<NodeId>,
@@ -196,7 +196,7 @@ impl Discovery {
             key,
             members,
             config,
-            segments: BTreeMap::new(),
+            attachments: BTreeMap::new(),
             seq: OwnSeq::starting_at(start_seq),
             sent: BTreeMap::new(),
             announced_full: false,
@@ -223,24 +223,24 @@ impl Discovery {
         })
     }
 
-    pub fn segment_up(&mut self, now: Time, segment: SegmentId, addrs: AddrList) {
-        if self.segments.get(&segment) == Some(&addrs) {
+    pub fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
+        if self.attachments.get(&attachment) == Some(&addrs) {
             return;
         }
-        self.segments.insert(segment, addrs);
+        self.attachments.insert(attachment, addrs);
         self.next_announce = now;
         self.startup_left = self.config.startup_announces;
         self.handle_timeout(now);
     }
 
-    pub fn segment_down(&mut self, now: Time, segment: SegmentId) {
-        if self.segments.remove(&segment).is_none() {
+    pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
+        if self.attachments.remove(&attachment).is_none() {
             return;
         }
-        self.sent.remove(&segment);
-        self.give_back_due.retain(|(_, s), _| *s != segment);
+        self.sent.remove(&attachment);
+        self.give_back_due.retain(|(_, s), _| *s != attachment);
         for heard in self.known.values_mut() {
-            heard.remove(&segment);
+            heard.remove(&attachment);
         }
         let links = &self.links;
         self.known
@@ -249,8 +249,8 @@ impl Discovery {
         self.dial_due(now);
     }
 
-    pub fn receive(&mut self, now: Time, segment: SegmentId, bytes: &[u8]) {
-        if !self.segments.contains_key(&segment) {
+    pub fn receive(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
+        if !self.attachments.contains_key(&attachment) {
             return;
         }
         let Ok(announce) = Announce::decode(bytes) else {
@@ -262,20 +262,20 @@ impl Discovery {
             return;
         }
         if origin == self.key.node_id() {
-            self.receive_own(now, segment, announce, bytes);
+            self.receive_own(now, attachment, announce, bytes);
             return;
         }
         if !self.members.contains(&origin) {
             return;
         }
-        if let Some(held) = self.held.get(&(origin, segment))
+        if let Some(held) = self.held.get(&(origin, attachment))
             && held.seq >= seq
         {
             let identical = held.seq == seq && held.bytes == bytes;
-            self.on_stale(now, (origin, segment), identical);
+            self.on_stale(now, (origin, attachment), identical);
             return;
         }
-        if !self.may_check(now, (origin, segment)) {
+        if !self.may_check(now, (origin, attachment)) {
             return;
         }
         let Ok(verified) = self.members.verify_announce(announce) else {
@@ -283,17 +283,17 @@ impl Discovery {
         };
         let addrs = verified.into_announce().body.addrs;
         self.held.insert(
-            (origin, segment),
+            (origin, attachment),
             Held {
                 seq,
                 bytes: bytes.to_vec(),
             },
         );
-        self.give_back_due.remove(&(origin, segment));
+        self.give_back_due.remove(&(origin, attachment));
         let was_known = self.known.contains_key(&origin);
         let addressed_before = self.has_addrs(origin);
         self.known.entry(origin).or_default().insert(
-            segment,
+            attachment,
             Heard {
                 addrs,
                 last_heard: now,
@@ -405,7 +405,7 @@ impl Discovery {
     }
 
     pub fn handle_timeout(&mut self, now: Time) {
-        let due: Vec<PerSegment> = self
+        let due: Vec<PerAttachment> = self
             .give_back_due
             .iter()
             .filter(|(_, at)| **at <= now)
@@ -415,7 +415,7 @@ impl Discovery {
             self.give_back_due.remove(&key);
             if let Some(held) = self.held.get(&key) {
                 self.outputs.push_back(DiscoveryOutput::Announce {
-                    segment: key.1,
+                    attachment: key.1,
                     bytes: held.bytes.clone(),
                 });
             }
@@ -476,7 +476,7 @@ impl Discovery {
         self.known.keys()
     }
 
-    fn may_check(&mut self, now: Time, key: PerSegment) -> bool {
+    fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
         let check_gap = self.config.startup_interval_ms / 2;
         if self
             .last_check
@@ -490,7 +490,7 @@ impl Discovery {
         true
     }
 
-    fn on_stale(&mut self, now: Time, key: PerSegment, identical: bool) {
+    fn on_stale(&mut self, now: Time, key: PerAttachment, identical: bool) {
         let interval = self.config.announce_interval_ms;
         if identical {
             if self.give_back_due.remove(&key).is_some() {
@@ -509,20 +509,26 @@ impl Discovery {
         }
     }
 
-    fn receive_own(&mut self, now: Time, segment: SegmentId, announce: Announce, bytes: &[u8]) {
+    fn receive_own(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        announce: Announce,
+        bytes: &[u8],
+    ) {
         let me = self.key.node_id();
         let seq = announce.body.seq;
         if self.sent.values().any(|sent| sent == bytes)
             || !self.seq.could_jump(seq)
-            || !self.may_check(now, (me, segment))
+            || !self.may_check(now, (me, attachment))
         {
             return;
         }
         if self.members.verify_announce(announce).is_err() || !self.seq.observe(seq, false) {
             return;
         }
-        self.sent.insert(segment, bytes.to_vec());
-        self.last_check.remove(&(me, segment));
+        self.sent.insert(attachment, bytes.to_vec());
+        self.last_check.remove(&(me, attachment));
         if now >= self.jump_announce_allowed_at {
             self.jump_announce_allowed_at = now.plus_millis(self.config.announce_interval_ms);
             let settled = now.plus_millis(self.config.startup_interval_ms);
@@ -606,10 +612,10 @@ impl Discovery {
             let Some(heard) = self.known.get(&peer) else {
                 continue;
             };
-            let mut addrs: Vec<(Time, SegmentId, AddrList)> = heard
+            let mut addrs: Vec<(Time, AttachmentId, AddrList)> = heard
                 .iter()
                 .filter(|(_, h)| !h.addrs.as_slice().is_empty())
-                .map(|(segment, h)| (h.last_heard, *segment, h.addrs.clone()))
+                .map(|(attachment, h)| (h.last_heard, *attachment, h.addrs.clone()))
                 .collect();
             addrs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             self.outputs.push_back(DiscoveryOutput::Dial {
@@ -623,15 +629,18 @@ impl Discovery {
     fn announce(&mut self, now: Time) {
         self.last_announced_at = Some(now);
         let full = self.is_full();
-        let segments: Vec<(SegmentId, AddrList)> =
-            self.segments.iter().map(|(s, a)| (*s, a.clone())).collect();
-        for (segment, addrs) in segments {
+        let attachments: Vec<(AttachmentId, AddrList)> = self
+            .attachments
+            .iter()
+            .map(|(s, a)| (*s, a.clone()))
+            .collect();
+        for (attachment, addrs) in attachments {
             let seq = self.seq.advance();
             let addrs = if full { AddrList::default() } else { addrs };
             let bytes = self.key.sign_announce(seq, addrs).as_announce().encode();
-            self.sent.insert(segment, bytes.clone());
+            self.sent.insert(attachment, bytes.clone());
             self.outputs
-                .push_back(DiscoveryOutput::Announce { segment, bytes });
+                .push_back(DiscoveryOutput::Announce { attachment, bytes });
         }
         self.announced_full = full;
     }

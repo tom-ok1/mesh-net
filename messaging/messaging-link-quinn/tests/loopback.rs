@@ -30,7 +30,7 @@ async fn trusted_peers_authenticate_and_exchange_messages_both_ways() {
     let b = transport(2, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
 
-    let (dialed, accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (dialed, accepted) = tokio::join!(a.connect(None, &b_addr), b.accept());
     let mut at_a = dialed.unwrap();
     let mut at_b = accepted.unwrap();
     assert_eq!(at_a.peer, key(2));
@@ -53,7 +53,7 @@ async fn server_refuses_an_untrusted_dialer() {
     let b = transport(1, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
     let (_dialed, accepted) = tokio::join!(
-        stranger.connect(&b_addr),
+        stranger.connect(None, &b_addr),
         tokio::time::timeout(PATIENCE, b.accept())
     );
     assert!(
@@ -68,7 +68,7 @@ async fn dialer_refuses_an_untrusted_server() {
     let stranger = transport(9, &[1, 9]).unwrap();
     let addr = stranger.local_addr().unwrap();
     let (dialed, _accepted) = tokio::join!(
-        a.connect(&addr),
+        a.connect(None, &addr),
         tokio::time::timeout(PATIENCE, stranger.accept())
     );
     assert!(dialed.is_err(), "dialer accepted an untrusted server");
@@ -79,7 +79,7 @@ async fn oversized_message_is_refused_before_sending() {
     let a = transport(1, &[1, 2]).unwrap();
     let b = transport(2, &[1, 2]).unwrap();
     let b_addr = b.local_addr().unwrap();
-    let (dialed, _accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (dialed, _accepted) = tokio::join!(a.connect(None, &b_addr), b.accept());
     let err = dialed
         .unwrap()
         .sender
@@ -96,7 +96,7 @@ fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTranspo
 
 async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAddr) -> TestResult {
     let (dialed, accepted) = tokio::join!(
-        tokio::time::timeout(PATIENCE, from.connect(&to)),
+        tokio::time::timeout(PATIENCE, from.connect(None, &to)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
     let mut at_dialer = dialed??;

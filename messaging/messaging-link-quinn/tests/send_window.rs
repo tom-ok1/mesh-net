@@ -58,7 +58,7 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
     let b_addr = b.local_addr()?;
     let (dialed, accepted) = sending.block_on(async {
         tokio::join!(
-            tokio::time::timeout(PATIENCE, a.connect(&b_addr)),
+            tokio::time::timeout(PATIENCE, a.connect(None, &b_addr)),
             tokio::time::timeout(PATIENCE, b.accept())
         )
     });

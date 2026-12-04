@@ -4,7 +4,7 @@
 mod members;
 
 use messaging_identity::{Membership, NodeKey};
-use messaging_proto::{Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, SegmentId, Time};
+use messaging_proto::{AttachmentId, Discovery, DiscoveryConfig, DiscoveryOutput, LinkKind, Time};
 use messaging_wire::{AddrList, Announce, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -21,7 +21,7 @@ const CONFIG: DiscoveryConfig = DiscoveryConfig {
     stable_link_ms: 10_000,
 };
 
-const SEG: SegmentId = SegmentId::from_raw(1);
+const SEG: AttachmentId = AttachmentId::from_raw(1);
 
 fn key(seed: u8) -> TestResult<NodeKey> {
     Ok(NodeKey::new([seed; 32], &members::members(&[seed])?)?)
@@ -53,7 +53,7 @@ fn started(
     now: Time,
 ) -> TestResult<Discovery> {
     let mut d = Discovery::new(key, trusted, config, start_seq, rng, now)?;
-    d.segment_up(now, SEG, addrs);
+    d.attachment_up(now, SEG, addrs);
     Ok(d)
 }
 
@@ -397,7 +397,7 @@ fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
 fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() -> TestResult {
     let [low, later_low, high] = seeds_by_id([1, 2, 3]);
     let mut higher = discovery(high, &[1, 2, 3])?;
-    higher.segment_up(Time::ZERO, SEG2, addrs("high-on-2")?);
+    higher.attachment_up(Time::ZERO, SEG2, addrs("high-on-2")?);
     let start = Time::from_millis(100);
     higher.handle_timeout(start);
     drain(&mut higher);
@@ -421,10 +421,10 @@ fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() ->
     higher.handle_timeout(answer);
     let answered = drain(&mut higher);
     assert!(
-        answered
-            .iter()
-            .any(|o| matches!(o, DiscoveryOutput::Announce { segment, .. } if *segment == SEG2)),
-        "no announcement on the segment the peer was heard on: {answered:?}"
+        answered.iter().any(
+            |o| matches!(o, DiscoveryOutput::Announce { attachment, .. } if *attachment == SEG2)
+        ),
+        "no announcement on the attachment the peer was heard on: {answered:?}"
     );
     Ok(())
 }
@@ -1014,9 +1014,9 @@ fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
     Ok(())
 }
 
-// Neighbour limit, short-lived links and segments.
+// Neighbour limit, short-lived links and attachments.
 
-const SEG2: SegmentId = SegmentId::from_raw(2);
+const SEG2: AttachmentId = AttachmentId::from_raw(2);
 
 fn seeds_ascending(n: u8) -> Vec<u8> {
     let mut seeds: Vec<u8> = (1..=n).collect();
@@ -1229,7 +1229,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
     let t = Time::from_millis(10);
     let checks = d.signature_checks();
@@ -1238,7 +1238,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
     assert_eq!(
         d.signature_checks() - checks,
         2,
-        "the second segment's announcement was not checked"
+        "the second attachment's announcement was not checked"
     );
     for (dialed, _) in dials(&drain(&mut d)) {
         d.dial_failed(t, dialed);
@@ -1259,7 +1259,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
     assert_eq!(
         at,
         &vec![(SEG, addrs("high-on-1")?), (SEG2, addrs("high-on-2")?)],
-        "both segments' addresses, most recent first then by segment"
+        "both attachments' addresses, most recent first then by attachment"
     );
     Ok(())
 }
@@ -1268,7 +1268,7 @@ fn honest_announcements_on_two_segments_are_both_accepted_even_when_sent_togethe
 fn an_older_announcement_on_another_segment_is_not_stale() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
     d.receive(
         Time::from_millis(10),
@@ -1284,7 +1284,7 @@ fn an_older_announcement_on_another_segment_is_not_stale() -> TestResult {
     assert_eq!(
         announces_of(&out, high),
         Vec::<Vec<u8>>::new(),
-        "an older copy on another segment was answered as stale"
+        "an older copy on another attachment was answered as stale"
     );
     Ok(())
 }
@@ -1293,7 +1293,7 @@ fn an_older_announcement_on_another_segment_is_not_stale() -> TestResult {
 fn a_copy_is_given_back_on_the_segment_the_stale_one_arrived_on() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
     let held = announcement(high, 5_000, "on-2")?;
     d.receive(Time::ZERO, SEG2, &held);
@@ -1305,10 +1305,12 @@ fn a_copy_is_given_back_on_the_segment_the_stale_one_arrived_on() -> TestResult 
         &announcement(high, 10, "restarted")?,
     );
     let out = run(&mut d, Time::from_millis(100), Time::from_millis(400), 1);
-    let given: Vec<(SegmentId, Vec<u8>)> = out
+    let given: Vec<(AttachmentId, Vec<u8>)> = out
         .into_iter()
         .filter_map(|o| match o {
-            DiscoveryOutput::Announce { segment, bytes } if bytes == held => Some((segment, bytes)),
+            DiscoveryOutput::Announce { attachment, bytes } if bytes == held => {
+                Some((attachment, bytes))
+            }
             _ => None,
         })
         .collect();
@@ -1319,13 +1321,13 @@ fn a_copy_is_given_back_on_the_segment_the_stale_one_arrived_on() -> TestResult 
 #[test]
 fn each_segment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
     let mut d = discovery(1, &[1])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("on-2")?);
     let out = drain(&mut d);
     let mut seen = Vec::new();
     for o in &out {
-        if let DiscoveryOutput::Announce { segment, bytes } = o {
+        if let DiscoveryOutput::Announce { attachment, bytes } = o {
             let a = Announce::decode(bytes)?;
-            seen.push((*segment, a.body.addrs, a.body.seq));
+            seen.push((*attachment, a.body.addrs, a.body.seq));
         }
     }
     assert_eq!(seen.len(), 2, "{seen:?}");
@@ -1337,7 +1339,7 @@ fn each_segment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
         seen.iter()
             .any(|(s, a, _)| *s == SEG2 && *a == addrs("on-2").unwrap_or_default())
     );
-    assert_ne!(seen[0].2, seen[1].2, "two segments shared one seq");
+    assert_ne!(seen[0].2, seen[1].2, "two attachments shared one seq");
     Ok(())
 }
 
@@ -1345,7 +1347,7 @@ fn each_segment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
 fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     let seeds = seeds_ascending(3);
     let mut d = discovery(seeds[0], &seeds)?;
-    d.segment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("mine-on-2")?);
     drain(&mut d);
     let (both, only2) = (id(seeds[1]), id(seeds[2]));
     d.receive(Time::ZERO, SEG, &announcement(seeds[1], 10, "b1")?);
@@ -1354,7 +1356,7 @@ fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     for (peer, _) in dials(&drain(&mut d)) {
         d.dial_failed(Time::ZERO, peer);
     }
-    d.segment_down(Time::from_millis(5), SEG2);
+    d.attachment_down(Time::from_millis(5), SEG2);
     assert_eq!(d.known().copied().collect::<Vec<_>>(), vec![both]);
     assert!(!d.known().any(|p| *p == only2));
     let later = Time::from_millis(CONFIG.backoff_max_ms);
@@ -1363,10 +1365,10 @@ fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     assert_eq!(
         redial,
         vec![(both, addrs("b1")?)],
-        "re-dialed at a forgotten segment's address"
+        "re-dialed at a forgotten attachment's address"
     );
     d.receive(later, SEG2, &announcement(seeds[2], 20, "c2")?);
-    assert_eq!(d.known().count(), 1, "heard on a segment that is down");
+    assert_eq!(d.known().count(), 1, "heard on a attachment that is down");
     let out = run(
         &mut d,
         later,
@@ -1374,9 +1376,10 @@ fn a_segment_going_down_forgets_only_what_was_heard_there() -> TestResult {
         10,
     );
     assert!(
-        out.iter()
-            .all(|o| !matches!(o, DiscoveryOutput::Announce { segment, .. } if *segment == SEG2)),
-        "announced on a segment that is down"
+        out.iter().all(
+            |o| !matches!(o, DiscoveryOutput::Announce { attachment, .. } if *attachment == SEG2)
+        ),
+        "announced on a attachment that is down"
     );
     Ok(())
 }
@@ -1456,16 +1459,18 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
 #[test]
 fn own_current_announcement_heard_on_another_segment_of_the_same_link_is_ignored() -> TestResult {
     let mut d = discovery(1, &[1])?;
-    d.segment_up(Time::ZERO, SEG2, addrs("on-2")?);
+    d.attachment_up(Time::ZERO, SEG2, addrs("on-2")?);
     let out = drain(&mut d);
     let on2 = out
         .iter()
         .rev()
         .find_map(|o| match o {
-            DiscoveryOutput::Announce { segment, bytes } if *segment == SEG2 => Some(bytes.clone()),
+            DiscoveryOutput::Announce { attachment, bytes } if *attachment == SEG2 => {
+                Some(bytes.clone())
+            }
             _ => None,
         })
-        .ok_or("no announcement on segment 2")?;
+        .ok_or("no announcement on attachment 2")?;
     let checks = d.signature_checks();
     let next = d.poll_timeout();
     d.receive(Time::from_millis(1), SEG, &on2);

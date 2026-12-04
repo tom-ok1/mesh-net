@@ -313,7 +313,7 @@ async fn play_on(shape: Shape, warm_up: Duration, length: Duration) -> TestResul
     let delivered = RefCell::new(Seen::default());
     let link = async {
         let (dialed, accepted) = tokio::time::timeout(PATIENCE, async {
-            tokio::join!(a.connect(&relay_addr), b.accept())
+            tokio::join!(a.connect(None, &relay_addr), b.accept())
         })
         .await?;
         let (mut at_a, mut at_b) = (dialed?, accepted?);

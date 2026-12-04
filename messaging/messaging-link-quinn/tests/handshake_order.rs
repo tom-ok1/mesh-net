@@ -115,7 +115,8 @@ async fn a_dial_whose_first_1rtt_packets_the_acceptor_drops_still_links_both_end
     let relay_addr = toward_a.local_addr()?;
     let acceptor_addr = acceptor.local_addr()?;
     let exchange = async {
-        let (outbound, inbound) = tokio::join!(dialer.connect(&relay_addr), acceptor.accept());
+        let (outbound, inbound) =
+            tokio::join!(dialer.connect(None, &relay_addr), acceptor.accept());
         let (mut at_dialer, mut at_acceptor) = (outbound?, inbound?);
         at_dialer.sender.send(b"to the acceptor".to_vec()).await?;
         at_acceptor.sender.send(b"to the dialer".to_vec()).await?;

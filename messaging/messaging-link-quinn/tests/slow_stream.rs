@@ -93,7 +93,7 @@ async fn a_dial_whose_preamble_is_lost_twice_on_a_slow_path_still_links() {
     let linked = tokio::time::timeout(PATIENCE, async {
         tokio::select! {
             relayed = relay(&toward_a, &toward_b, b) => unreachable!("relay stopped: {relayed:?}"),
-            linked = async { tokio::join!(client.connect(&relay_addr), acceptor.accept()) } => linked,
+            linked = async { tokio::join!(client.connect(None, &relay_addr), acceptor.accept()) } => linked,
         }
     })
     .await;

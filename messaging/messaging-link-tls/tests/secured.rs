@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_link::{
-    LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, RawTransport,
-    Transport,
+    Attachment, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
+    RawTransport, Transport,
 };
 use messaging_link_tls::Secured;
 use messaging_wire::{MeshId, NodeId};
@@ -166,8 +166,19 @@ type SecuredLink = messaging_link::Link<
 async fn linked(net: &Arc<Net>) -> Option<(SecuredLink, SecuredLink)> {
     let a = node(net, 1, &[1, 2])?;
     let b = node(net, 2, &[1, 2])?;
-    let (dialed, accepted) = tokio::join!(a.connect(&2), b.accept());
+    let (dialed, accepted) = tokio::join!(a.connect(None, &2), b.accept());
     Some((dialed.ok()?, accepted.ok()?))
+}
+
+#[tokio::test]
+async fn a_dialed_link_names_the_attachment_it_was_dialed_on_and_an_accepted_one_none() {
+    let net = Arc::new(Net::default());
+    let a = node(&net, 1, &[1, 2]).unwrap();
+    let b = node(&net, 2, &[1, 2]).unwrap();
+    let on = Attachment::from_index(7);
+    let (dialed, accepted) = tokio::join!(a.connect(Some(on), &2), b.accept());
+    assert_eq!(dialed.unwrap().attachment, Some(on));
+    assert_eq!(accepted.unwrap().attachment, None);
 }
 
 #[tokio::test]
@@ -191,7 +202,7 @@ async fn a_dialer_whose_key_the_acceptor_holds_no_record_of_gets_no_link_on_eith
     let a = node(&net, 1, &[1, 2]).unwrap();
     let c = node(&net, 3, &[1, 3]).unwrap();
     tokio::select! {
-        dialed = c.connect(&1) => {
+        dialed = c.connect(None, &1) => {
             assert!(dialed.is_err(), "c reported a link a never accepted");
         }
         accepted = a.accept() => panic!("accepted an untrusted peer: {:?}", accepted.map(|l| l.peer)),
@@ -204,7 +215,7 @@ async fn an_acceptor_whose_key_the_dialer_holds_no_record_of_is_untrusted() {
     let a = node(&net, 1, &[1, 2]).unwrap();
     let c = node(&net, 3, &[1, 3]).unwrap();
     tokio::select! {
-        dialed = a.connect(&3) => {
+        dialed = a.connect(None, &3) => {
             assert_eq!(dialed.unwrap_err().kind(), LinkErrorKind::Untrusted);
         }
         accepted = c.accept() => panic!("accepted a peer that refused us: {:?}", accepted.map(|l| l.peer)),

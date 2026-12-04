@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
+    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey,
+    Transport,
 };
 use messaging_proto::{
     Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
@@ -111,7 +112,11 @@ impl Transport for MemTransport {
             .ok_or(LinkError::new(LinkErrorKind::Closed))
     }
 
-    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
+    async fn connect(
+        &self,
+        attachment: Option<Attachment>,
+        addr: &usize,
+    ) -> Result<MemLink, LinkError> {
         let transport = || LinkError::new(LinkErrorKind::Transport);
         let peer = *self.keys.get(*addr).ok_or_else(transport)?;
         let me = *self.keys.get(self.me).ok_or_else(transport)?;
@@ -122,6 +127,7 @@ impl Transport for MemTransport {
         let mut net = self.net.lock().map_err(|_| transport())?;
         let remote = Link {
             peer: me,
+            attachment: None,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -145,6 +151,7 @@ impl Transport for MemTransport {
             .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
+            attachment,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -781,7 +788,7 @@ async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> Tes
     let mut running = Running::default();
     running.start(plan.plain(0, Vec::new())?);
     let impostor = plan.transport(1)?;
-    let mut link = impostor.connect(&0).await?;
+    let mut link = impostor.connect(None, &0).await?;
     running.run(100).await?;
     link.sender.send(vec![0xff, 0x00]).await?;
     running.run(100).await?;

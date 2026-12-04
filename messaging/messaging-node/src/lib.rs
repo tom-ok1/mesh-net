@@ -10,7 +10,7 @@ use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
 pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
 pub use messaging_link::{
-    Beacon as LinkBeacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver,
+    Attachment, Beacon as LinkBeacon, BeaconEvent, LinkError, LinkErrorKind, LinkReceiver,
     LinkSender, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{

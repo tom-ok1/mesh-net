@@ -97,6 +97,7 @@ pub trait LinkReceiver: Send + 'static {
 
 pub struct Link<S, R> {
     pub peer: PeerKey,
+    pub attachment: Option<Attachment>,
     pub sender: S,
     pub receiver: R,
 }
@@ -105,6 +106,7 @@ impl<S, R> fmt::Debug for Link<S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Link")
             .field("peer", &self.peer)
+            .field("attachment", &self.attachment)
             .finish_non_exhaustive()
     }
 }
@@ -120,6 +122,7 @@ pub trait Transport: Send + Sync + 'static {
 
     fn connect(
         &self,
+        attachment: Option<Attachment>,
         addr: &Self::Addr,
     ) -> impl Future<Output = Result<Link<Self::Sender, Self::Receiver>, LinkError>> + Send;
 }
@@ -140,9 +143,9 @@ pub trait RawTransport: Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Interface(u32);
+pub struct Attachment(u32);
 
-impl Interface {
+impl Attachment {
     #[must_use]
     pub const fn from_index(index: u32) -> Self {
         Self(index)
@@ -158,26 +161,26 @@ impl Interface {
 #[non_exhaustive]
 pub enum BeaconEvent {
     Datagram {
-        interface: Interface,
+        attachment: Attachment,
         bytes: Vec<u8>,
     },
-    InterfaceUp {
-        interface: Interface,
+    AttachmentUp {
+        attachment: Attachment,
         addrs: Vec<Vec<u8>>,
     },
-    InterfaceDown {
-        interface: Interface,
+    AttachmentDown {
+        attachment: Attachment,
     },
 }
 
 pub trait Beacon: Send + Sync + 'static {
     type Addr: Clone + fmt::Debug + Send + Sync + 'static;
 
-    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<Self::Addr>;
+    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<Self::Addr>;
 
     fn send(
         &self,
-        interface: Interface,
+        attachment: Attachment,
         datagram: Vec<u8>,
     ) -> impl Future<Output = Result<(), LinkError>> + Send;
 
@@ -207,11 +210,11 @@ impl<A> fmt::Debug for NoBeacon<A> {
 impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
     type Addr = A;
 
-    fn decode_addr(&self, _interface: Interface, _bytes: &[u8]) -> Option<A> {
+    fn decode_addr(&self, _attachment: Attachment, _bytes: &[u8]) -> Option<A> {
         None
     }
 
-    async fn send(&self, _interface: Interface, _datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, _attachment: Attachment, _datagram: Vec<u8>) -> Result<(), LinkError> {
         Ok(())
     }
 
