@@ -8,8 +8,9 @@
 //!
 //! What a run gives for a path and a send window of the link: the payload bytes
 //! node 1 was handed a second (goodput), the share of the rate that is, the share of
-//! the rate the relay was busy sending from node 0 to node 1 (frames and QUIC's
-//! headers), and the datagrams the relay dropped at a full queue. How late a
+//! the rate the relay sent on from node 0 to node 1 (frames and QUIC's headers, as
+//! they leave the delay), and the datagrams the relay dropped at a full queue. As
+//! netem does, the relay loses a datagram before its rate stage. How late a
 //! notification arrives says nothing of the path here, as it waited behind what node
 //! 0 keeps waiting, and is not given. Every run is in real time.
 
@@ -72,9 +73,9 @@ const fn shaped(name: &'static str, rate_bps: u64, delay_ms: u64, loss_permille:
     }
 }
 
-/// The send windows of a link [`measure`] plays every path with: the default, and
-/// one above the bytes in flight of the fastest and of the longest path.
-const SEND_WINDOWS: [u64; 2] = [DEFAULT_SEND_WINDOW, 4 * 1024 * 1024];
+/// The send windows of a link [`measure`] plays every path with: 16 KiB, which
+/// carries 16 KiB a round trip at most, and the default.
+const SEND_WINDOWS: [u64; 2] = [16 * 1024, DEFAULT_SEND_WINDOW];
 
 /// Every path [`measure`] plays.
 const PATHS: [Path; 7] = [
@@ -153,16 +154,12 @@ impl Direction {
             }
             return;
         }
-        if let Some(counted) = counted {
-            let len = u64::try_from(datagram.len()).unwrap_or(0) + WIRE_OVERHEAD;
-            counted.wire_bytes.set(counted.wire_bytes.get() + len);
+        if self.lost() {
+            return;
         }
         let leaves = self.busy_until.max(now) + self.shape.air(datagram.len());
         self.busy_until = leaves;
         self.leaving.push_back(leaves);
-        if self.lost() {
-            return;
-        }
         self.order += 1;
         self.delayed.push(Reverse(Delayed {
             release: leaves + self.shape.delay,
@@ -171,7 +168,7 @@ impl Direction {
         }));
     }
 
-    fn due(&mut self, now: Duration) -> Vec<Vec<u8>> {
+    fn due(&mut self, now: Duration, counted: Option<&Relayed>) -> Vec<Vec<u8>> {
         let mut due = Vec::new();
         while self
             .delayed
@@ -179,6 +176,10 @@ impl Direction {
             .is_some_and(|Reverse(next)| next.release <= now)
         {
             if let Some(Reverse(next)) = self.delayed.pop() {
+                if let Some(counted) = counted {
+                    let len = u64::try_from(next.datagram.len()).unwrap_or(0) + WIRE_OVERHEAD;
+                    counted.wire_bytes.set(counted.wire_bytes.get() + len);
+                }
                 due.push(next.datagram);
             }
         }
@@ -218,11 +219,11 @@ async fn relay(
             }
         }
         let now = relayed.now.get();
-        for datagram in forward.due(now) {
+        for datagram in forward.due(now, Some(relayed)) {
             back.send_to(&datagram, b).await?;
         }
         if let Some(a) = a {
-            for datagram in backward.due(now) {
+            for datagram in backward.due(now, None) {
                 front.send_to(&datagram, a).await?;
             }
         }
@@ -264,14 +265,14 @@ impl fmt::Display for Line<'_> {
         write!(f, "{:<28} goodput {:>11} B/s", path.name, seen.goodput())?;
         if let Some(shape) = path.shape {
             let carried = Seen::per_mille_of(seen.payload_bytes, shape.rate_bps);
-            let busy = Seen::per_mille_of(seen.wire_bytes, shape.rate_bps);
+            let sent = Seen::per_mille_of(seen.wire_bytes, shape.rate_bps);
             write!(
                 f,
-                " = {:>3}.{}% of the rate, relay busy {:>3}.{}%, {} drops",
+                " = {:>3}.{}% of the rate, relay sent {:>3}.{}%, {} drops",
                 carried / 10,
                 carried % 10,
-                busy / 10,
-                busy % 10,
+                sent / 10,
+                sent % 10,
                 seen.drops
             )?;
         }

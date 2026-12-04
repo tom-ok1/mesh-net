@@ -72,7 +72,7 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-pub const DEFAULT_SEND_WINDOW: u64 = 16 * 1024;
+pub const DEFAULT_SEND_WINDOW: u64 = 1024 * 1024;
 
 pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS - 1) * QUIC_DATAGRAM;
 

@@ -9,7 +9,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use messaging_link::{LinkSender, Transport};
+use messaging_link::{LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::{
     DEFAULT_SEND_WINDOW, INITIAL_UNACKNOWLEDGED, QuinnConfig, QuinnTransport,
 };
@@ -21,6 +21,7 @@ const STALL: Duration = Duration::from_millis(500);
 const MESSAGE: usize = 1_024;
 const FRAMING: usize = 4;
 const CEILING: usize = 4 * 1024 * 1024;
+const WARM_UP: Duration = Duration::from_secs(2);
 
 fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
@@ -105,6 +106,89 @@ fn a_link_whose_peer_acknowledges_nothing_holds_no_more_than_a_send_window_below
 {
     for bytes in [2 * 1024, 4 * 1024] {
         holds_about(Some(bytes), bytes)?;
+    }
+    Ok(())
+}
+
+async fn carry(sender: &mut impl LinkSender) -> Result<(), messaging_link::LinkError> {
+    loop {
+        sender.send(vec![0; MESSAGE]).await?;
+    }
+}
+
+async fn read(receiver: &mut impl LinkReceiver) -> Result<(), messaging_link::LinkError> {
+    loop {
+        receiver.recv().await?;
+    }
+}
+
+/// The bytes `send` took before it waited for longer than [`STALL`], once the link
+/// of `send_window` carried as much as it could for [`WARM_UP`] with its peer
+/// reading everything, and its peer then stopped acknowledging.
+fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
+    let sending = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let silent = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let a = {
+        let _entered = sending.enter();
+        transport(1, send_window)?
+    };
+    let b = {
+        let _entered = silent.enter();
+        transport(2, None)?
+    };
+    let b_addr = b.local_addr()?;
+    let (dialed, accepted) = sending.block_on(async {
+        tokio::join!(
+            tokio::time::timeout(PATIENCE, a.connect(&b_addr)),
+            tokio::time::timeout(PATIENCE, b.accept())
+        )
+    });
+    let mut at_a = dialed??;
+    let mut at_b = accepted??;
+    sending.block_on(async {
+        let carried = tokio::time::timeout(WARM_UP, async {
+            tokio::try_join!(carry(&mut at_a.sender), read(&mut at_b.receiver))
+        })
+        .await;
+        match carried {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(_)) | Err(_) => Ok(()),
+        }
+    })?;
+    silent.shutdown_background();
+    let taken = sending.block_on(async {
+        let mut taken = 0;
+        while taken < CEILING {
+            match tokio::time::timeout(STALL, at_a.sender.send(vec![0; MESSAGE])).await {
+                Ok(sent) => sent?,
+                Err(_) => break,
+            }
+            taken += MESSAGE + FRAMING;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(taken)
+    })?;
+    drop((at_a, at_b, a, b));
+    Ok(taken)
+}
+
+/// A link that carried as much as it could and whose peer then acknowledges nothing
+/// holds what its congestion window had grown to, up to its send window: the send
+/// window, not the congestion window, bounds it.
+#[test]
+fn a_warmed_up_link_whose_peer_stops_acknowledging_holds_no_more_than_its_send_window() -> TestResult
+{
+    for (send_window, bound) in [(Some(16 * 1024), 16 * 1024), (None, DEFAULT_SEND_WINDOW)] {
+        let taken = taken_after_warm_up(send_window)?;
+        assert!(
+            taken <= usize::try_from(bound)? + MESSAGE + FRAMING,
+            "send took {taken} bytes, its send window is {bound}"
+        );
     }
     Ok(())
 }
