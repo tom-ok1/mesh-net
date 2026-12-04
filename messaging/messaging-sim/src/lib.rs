@@ -779,6 +779,9 @@ impl Sim {
     }
 
     pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
+        if let Ok(Frame::Data(_)) = Frame::decode(bytes) {
+            self.data_originations += 1;
+        }
         let now = self.now;
         if let Some(node) = self.nodes.get_mut(to) {
             node.receive(now, link, bytes);

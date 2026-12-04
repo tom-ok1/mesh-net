@@ -5,7 +5,7 @@
 
 use std::num::NonZeroU64;
 
-use messaging_sim::{Config, Sim, Time};
+use messaging_sim::{Config, Diagnostic, Sim, Time};
 use messaging_wire::{Class, Data, Frame, NodeId, Payload, Publish, PublishBody, Signature, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -225,5 +225,39 @@ fn a_load_below_the_rate_crosses_the_line_without_waiting() -> TestResult {
             assert_eq!(sim.counters(0).publishes_dropped, 0, "seed {seed}");
         }
     }
+    Ok(())
+}
+
+/// A Data frame a test hands a node, from a sender no node of the sim is, is relayed
+/// to its destination like any other, which refuses it as untrusted: Data arrivals
+/// left the event budget, and the bound that took its place counts the injected
+/// frame as one that started where it was handed over.
+#[test]
+fn an_injected_data_frame_is_relayed_without_being_called_a_loop() -> TestResult {
+    let mut sim = Sim::new(4, 3, Config::default())?;
+    let near = sim.connect(0, 1);
+    let _far = sim.connect(1, 2);
+    sim.run_for(5_000)?;
+    sim.check_converged()?;
+    let frame = Frame::Data(Data {
+        src: NodeId::from_raw(999),
+        dst: sim.id(2).ok_or("no node 2")?,
+        ttl: 64,
+        class: Class::Notification,
+        channel: None,
+        payload: Payload::new(b"from outside".to_vec())?,
+    });
+    sim.inject(1, near, &frame.encode());
+    sim.run_for(100)?;
+    let outsider = NodeId::from_raw(999);
+    let arrived = sim
+        .diagnostics(2)
+        .iter()
+        .any(|(_, d)| matches!(d, Diagnostic::Untrusted { src, .. } if *src == outsider));
+    assert!(
+        arrived,
+        "the injected frame did not reach node 2: {:?}",
+        sim.diagnostics(1)
+    );
     Ok(())
 }
