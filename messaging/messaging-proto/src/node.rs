@@ -171,10 +171,7 @@ impl Node {
         }
         self.at(now);
         self.burst = 0;
-        if let Some((replaced, peers)) = self.adjacencies.link_up(now, link, peer) {
-            self.forget_link(replaced);
-            self.after_adjacency_change(now, peers);
-        }
+        self.adjacencies.link_up(now, link, peer);
         self.after_input(now);
     }
 

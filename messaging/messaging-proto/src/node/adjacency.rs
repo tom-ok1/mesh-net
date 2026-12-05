@@ -78,14 +78,7 @@ pub(super) struct Adjacencies {
 }
 
 impl Adjacencies {
-    #[must_use]
-    pub(super) fn link_up(
-        &mut self,
-        now: Time,
-        link: LinkId,
-        peer: NodeId,
-    ) -> Option<(Ended, Peers)> {
-        let replaced = self.remove(link);
+    pub(super) fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
         let state = LinkState {
             heard: false,
             two_way: false,
@@ -98,7 +91,6 @@ impl Adjacencies {
             .links
             .insert(link, state);
         self.peer_of.insert(link, peer);
-        replaced
     }
 
     #[must_use]

@@ -1,0 +1,369 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use messaging_identity::Membership;
+use messaging_wire::{
+    AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
+};
+use model::Counters;
+
+use crate::diagnostic::Diagnostic;
+use crate::message::MessageError;
+use crate::node::{self, LinkId, Node, Run, TooManySubscriptions};
+use crate::peering::{AttachmentId, LinkKind, Peering, PeeringOutput};
+use crate::time::Time;
+use crate::tree::DeliveryTree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Dead,
+    FullQueue,
+    Replaced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreOutput {
+    Close {
+        link: LinkId,
+        reason: CloseReason,
+    },
+    Event(Event),
+    Diagnostic(Diagnostic),
+    Announce {
+        attachment: AttachmentId,
+        bytes: Vec<u8>,
+    },
+    Dial {
+        peer: NodeId,
+        addrs: Vec<(AttachmentId, AddrList)>,
+    },
+    DialStatic {
+        index: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Untrusted,
+    NeighbourLimit { peer: NodeId },
+}
+
+#[derive(Debug)]
+pub struct Core {
+    node: Node,
+    peering: Peering,
+    links: BTreeMap<LinkId, NodeId>,
+    next_link: u64,
+    outputs: VecDeque<CoreOutput>,
+}
+
+impl Core {
+    #[must_use]
+    pub fn new(node: Node, peering: Peering) -> Self {
+        Self {
+            node,
+            peering,
+            links: BTreeMap::new(),
+            next_link: 0,
+            outputs: VecDeque::new(),
+        }
+    }
+
+    pub fn restart(&mut self, now: Time, node: Node) {
+        self.node = node;
+        for (link, peer) in &self.links {
+            self.node.link_up(now, *link, *peer);
+        }
+        self.settle(now);
+    }
+
+    pub fn add_static(&mut self, now: Time) -> usize {
+        let index = self.peering.add_static(now);
+        self.settle(now);
+        index
+    }
+
+    pub fn link_up(
+        &mut self,
+        now: Time,
+        key: &[u8; 32],
+        attachment: Option<AttachmentId>,
+        kind: LinkKind,
+    ) -> Result<(LinkId, NodeId), Refused> {
+        let Some(peer) = self.node.membership().node_of(key) else {
+            if let LinkKind::Static(index) = kind {
+                self.peering.static_dial_failed(now, index);
+            }
+            self.settle(now);
+            return Err(Refused::Untrusted);
+        };
+        let link = LinkId::from_raw(self.next_link);
+        if !self.peering.link_up(now, link, peer, attachment, kind) {
+            self.settle(now);
+            return Err(Refused::NeighbourLimit { peer });
+        }
+        self.next_link += 1;
+        self.links.insert(link, peer);
+        self.node.link_up(now, link, peer);
+        self.settle(now);
+        Ok((link, peer))
+    }
+
+    pub fn link_down(&mut self, now: Time, link: LinkId) {
+        self.end(now, link);
+        self.settle(now);
+    }
+
+    pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
+        self.node.receive(now, link, bytes);
+        if self.node.is_adjacent(link) {
+            self.peering.link_adjacent(now, link);
+        }
+        self.settle(now);
+    }
+
+    pub fn receive_announcement(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
+        self.peering.receive(now, attachment, bytes);
+        self.settle(now);
+    }
+
+    pub fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
+        self.peering.attachment_up(now, attachment, addrs);
+        self.settle(now);
+    }
+
+    pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
+        self.peering.attachment_down(now, attachment);
+        self.settle(now);
+    }
+
+    pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
+        self.peering.dial_failed(now, peer);
+        self.settle(now);
+    }
+
+    pub fn static_dial_failed(&mut self, now: Time, index: usize) {
+        self.peering.static_dial_failed(now, index);
+        self.settle(now);
+    }
+
+    pub fn handle_timeout(&mut self, now: Time) {
+        self.node.handle_timeout(now);
+        self.peering.handle_timeout(now);
+        self.settle(now);
+    }
+
+    #[must_use]
+    pub fn poll_timeout(&self) -> Time {
+        let node = self.node.poll_timeout();
+        self.peering
+            .poll_timeout()
+            .map_or(node, |peering| node.min(peering))
+    }
+
+    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+        let bytes = self.node.poll_transmit(now, link);
+        self.settle(now);
+        bytes
+    }
+
+    pub fn poll_output(&mut self) -> Option<CoreOutput> {
+        self.outputs.pop_front()
+    }
+
+    pub fn request(
+        &mut self,
+        now: Time,
+        dst: NodeId,
+        channel: Option<ChannelId>,
+        payload: Payload,
+        deadline_ms: u64,
+    ) -> Result<RequestId, MessageError> {
+        let result = self.node.request(now, dst, channel, payload, deadline_ms);
+        self.settle(now);
+        result
+    }
+
+    pub fn respond(
+        &mut self,
+        now: Time,
+        token: ResponseToken,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
+        let result = self.node.respond(token, payload);
+        self.settle(now);
+        result
+    }
+
+    pub fn notify(
+        &mut self,
+        now: Time,
+        dst: NodeId,
+        channel: Option<ChannelId>,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
+        let result = self.node.notify(dst, channel, payload);
+        self.settle(now);
+        result
+    }
+
+    pub fn abandon(&mut self, now: Time, request: RequestId) {
+        self.node.abandon(request);
+        self.settle(now);
+    }
+
+    pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
+        self.node.open_channel(peer, channel)
+    }
+
+    pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
+        self.node.close_channel(peer, channel);
+    }
+
+    pub fn publish(&mut self, now: Time, topic: Topic, payload: Payload) -> Option<u64> {
+        let seq = self.node.publish(topic, payload);
+        self.settle(now);
+        seq
+    }
+
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+        let result = self.node.subscribe(now, pattern);
+        self.settle(now);
+        result
+    }
+
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+        self.node.unsubscribe(now, pattern);
+        self.settle(now);
+    }
+
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.node.node_id()
+    }
+
+    #[must_use]
+    pub fn run(&self) -> Run {
+        self.node.run()
+    }
+
+    #[must_use]
+    pub fn membership(&self) -> &Membership {
+        self.node.membership()
+    }
+
+    pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
+        self.node.subscriptions()
+    }
+
+    pub fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
+        self.node.lsdb()
+    }
+
+    #[must_use]
+    pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
+        self.node.delivery_tree(origin, topic)
+    }
+
+    #[must_use]
+    pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
+        self.node.next_hop(dst)
+    }
+
+    #[must_use]
+    pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
+        self.node.adjacent_peers()
+    }
+
+    pub fn known(&self) -> impl Iterator<Item = &NodeId> {
+        self.peering.known()
+    }
+
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        self.node.counters()
+    }
+
+    #[must_use]
+    pub fn pending_requests(&self) -> usize {
+        self.node.pending_requests()
+    }
+
+    #[must_use]
+    pub fn open_channels(&self) -> usize {
+        self.node.open_channels()
+    }
+
+    fn end(&mut self, now: Time, link: LinkId) {
+        if self.links.remove(&link).is_some() {
+            self.node.link_down(now, link);
+            self.peering.link_down(now, link);
+        }
+    }
+
+    fn settle(&mut self, now: Time) {
+        loop {
+            let (drained, ended) = self.take_node_outputs();
+            for link in ended {
+                self.end(now, link);
+            }
+            if !self.take_peering_outputs(now) && !drained {
+                return;
+            }
+        }
+    }
+
+    fn take_node_outputs(&mut self) -> (bool, Vec<LinkId>) {
+        let mut drained = false;
+        let mut full = BTreeSet::new();
+        let mut ended = Vec::new();
+        while let Some(output) = self.node.poll_output() {
+            drained = true;
+            let output = match output {
+                node::Output::Close { link } => {
+                    let reason = if full.remove(&link) {
+                        CloseReason::FullQueue
+                    } else {
+                        CloseReason::Dead
+                    };
+                    ended.push(link);
+                    CoreOutput::Close { link, reason }
+                }
+                node::Output::Event(event) => CoreOutput::Event(event),
+                node::Output::Diagnostic(diagnostic) => {
+                    if let Diagnostic::LinkFull { link } = diagnostic {
+                        full.insert(link);
+                    }
+                    CoreOutput::Diagnostic(diagnostic)
+                }
+            };
+            self.outputs.push_back(output);
+        }
+        (drained, ended)
+    }
+
+    fn take_peering_outputs(&mut self, now: Time) -> bool {
+        let mut drained = false;
+        while let Some(output) = self.peering.poll_output() {
+            drained = true;
+            match output {
+                PeeringOutput::Close { link } => {
+                    self.outputs.push_back(CoreOutput::Close {
+                        link,
+                        reason: CloseReason::Replaced,
+                    });
+                    self.end(now, link);
+                }
+                PeeringOutput::Announce { attachment, bytes } => self
+                    .outputs
+                    .push_back(CoreOutput::Announce { attachment, bytes }),
+                PeeringOutput::Dial { peer, addrs } => {
+                    self.outputs.push_back(CoreOutput::Dial { peer, addrs });
+                }
+                PeeringOutput::DialStatic { index } => {
+                    self.outputs.push_back(CoreOutput::DialStatic { index });
+                }
+            }
+        }
+        drained
+    }
+}

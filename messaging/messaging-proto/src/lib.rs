@@ -1,4 +1,5 @@
 mod config;
+mod core;
 mod diagnostic;
 mod message;
 mod node;
@@ -9,6 +10,7 @@ mod time;
 mod tree;
 mod window;
 
+pub use self::core::{CloseReason, Core, CoreOutput, Refused};
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{
