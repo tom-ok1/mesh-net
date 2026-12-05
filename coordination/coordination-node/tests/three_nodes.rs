@@ -472,7 +472,7 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
     config.tuning.neighbours.max_neighbors = 0;
     assert_eq!(
         config.tuning.validate().map_err(|e| e.to_string()),
-        Err("invalid discovery config: max_neighbors must be positive".to_owned())
+        Err("invalid peering config: max_neighbors must be positive".to_owned())
     );
     config.tuning.neighbours.max_neighbors = 2;
     config.tuning.link_send_window = 0;
@@ -481,18 +481,18 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         Err("invalid link config: link_send_window must be positive".to_owned())
     );
     config.tuning.link_send_window = 8 * 1024;
-    config.tuning.runtime.redial_after_ms = 0;
+    config.tuning.neighbours.backoff_min_ms = 0;
     assert_eq!(
         config.tuning.validate().map_err(|e| e.to_string()),
-        Err("invalid runtime config: redial_after_ms must be positive".to_owned())
+        Err("invalid peering config: backoff_min_ms must be positive".to_owned())
     );
-    config.tuning.runtime.redial_after_ms = 500;
-    config.tuning.runtime.redial_max_ms = 499;
+    config.tuning.neighbours.backoff_min_ms = 500;
+    config.tuning.neighbours.backoff_max_ms = 499;
     assert_eq!(
         config.tuning.validate().map_err(|e| e.to_string()),
-        Err("invalid runtime config: redial_max_ms must be at least redial_after_ms".to_owned())
+        Err("invalid peering config: backoff_max_ms must be at least backoff_min_ms".to_owned())
     );
-    config.tuning.runtime.redial_max_ms = 500;
+    config.tuning.neighbours.backoff_max_ms = 500;
     config.tuning.validate()?;
     let started = coordination_node::start(config)?;
     assert_eq!(started.node_id, node_id([67; 32]));

@@ -19,8 +19,8 @@ pub use coordination_proto::{
 };
 use coordination_proto::{Engine, Output, RequestTag};
 pub use messaging_node::{
-    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, DiscoveryConfig, HexError, Issuer, MemberRecord,
-    MeshId, Notice, Notices, RecordTextError, RuntimeConfig, StartError as MessagingStartError,
+    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, Issuer, MemberRecord, MeshId, Notice,
+    Notices, PeeringConfig, RecordTextError, RuntimeConfig, StartError as MessagingStartError,
     public_key,
 };
 use messaging_node::{Discovery, NodeConfig};
@@ -98,7 +98,7 @@ impl std::error::Error for StartError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
-    pub neighbours: DiscoveryConfig,
+    pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
     pub link_send_window: u64,
@@ -107,7 +107,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            neighbours: DiscoveryConfig::default(),
+            neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),
             link_send_window: DEFAULT_SEND_WINDOW,
@@ -122,16 +122,6 @@ impl Tuning {
         if self.link_send_window == 0 {
             return Err(TuningError::new(
                 "invalid link config: link_send_window must be positive",
-            ));
-        }
-        if self.runtime.redial_after_ms == 0 {
-            return Err(TuningError::new(
-                "invalid runtime config: redial_after_ms must be positive",
-            ));
-        }
-        if self.runtime.redial_max_ms < self.runtime.redial_after_ms {
-            return Err(TuningError::new(
-                "invalid runtime config: redial_max_ms must be at least redial_after_ms",
             ));
         }
         Ok(())

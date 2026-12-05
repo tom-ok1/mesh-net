@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use messaging_sim::{
-    Arrival, Config, DataClass, DataFault, Diagnostic, DiscoveryConfig, Event, MediumKind, Sim,
+    Arrival, Config, DataClass, DataFault, Diagnostic, Event, MediumKind, PeeringConfig, Sim,
     Violation,
 };
 use messaging_wire::{NodeId, Topic};
@@ -45,7 +45,7 @@ fn a_line_of_three_converges_carries_a_notification_and_publishes_only_to_the_su
 
 #[test]
 fn nodes_on_one_radio_medium_link_to_whom_they_hear_and_converge() -> TestResult {
-    let mut sim = Sim::with_discovery(1, 3, Config::default(), DiscoveryConfig::default())?;
+    let mut sim = Sim::with_peering(1, 3, Config::default(), PeeringConfig::default())?;
     let air = sim.add_medium(MediumKind::Radio);
     for i in 0..3 {
         sim.attach(i, air);

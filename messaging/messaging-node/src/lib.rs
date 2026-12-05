@@ -5,7 +5,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
-use messaging_proto::{Discovery as NeighbourDiscovery, Node, Run, Time};
+use messaging_proto::{Node, Peering, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
 pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
@@ -17,7 +17,7 @@ pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
 };
 pub use messaging_proto::{
-    Config, DiscoveryConfig, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS,
+    Config, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, PeeringConfig,
 };
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
@@ -47,7 +47,7 @@ pub struct NodeConfig {
     pub members: Vec<MemberRecord>,
     pub dial: Vec<SocketAddr>,
     pub discovery: Discovery,
-    pub neighbours: DiscoveryConfig,
+    pub neighbours: PeeringConfig,
     pub protocol: Config,
     pub runtime: RuntimeConfig,
     pub link_send_window: u64,
@@ -73,7 +73,7 @@ impl NodeConfig {
                 interfaces: InterfaceSelection::All,
                 port: DEFAULT_BEACON_PORT,
             },
-            neighbours: DiscoveryConfig::default(),
+            neighbours: PeeringConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
             link_send_window: DEFAULT_SEND_WINDOW,
@@ -158,7 +158,7 @@ pub struct LinkConfig<A> {
     pub issuer: [u8; 32],
     pub members: Vec<MemberRecord>,
     pub dial: Vec<A>,
-    pub neighbours: DiscoveryConfig,
+    pub neighbours: PeeringConfig,
     pub protocol: Config,
     pub runtime: RuntimeConfig,
     pub link_send_window: u64,
@@ -173,7 +173,7 @@ impl<A> LinkConfig<A> {
             issuer,
             members,
             dial: Vec::new(),
-            neighbours: DiscoveryConfig::default(),
+            neighbours: PeeringConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
             link_send_window: DEFAULT_SEND_WINDOW,
@@ -214,7 +214,7 @@ struct Settings<A> {
     seed: [u8; 32],
     trusted: Membership,
     dial: Vec<A>,
-    neighbours: DiscoveryConfig,
+    neighbours: PeeringConfig,
     protocol: Config,
     runtime: RuntimeConfig,
 }
@@ -269,27 +269,27 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
+    let peering = Peering::new(
+        NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
+        settings.trusted,
+        settings.neighbours,
+        started,
+        u64::from(me.as_raw()),
+        Time::ZERO,
+    )
+    .map_err(StartError::new)?;
     let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
         None => {
-            let mut runtime = LinkRuntime::new(node, transport, settings.dial, settings.runtime);
+            let mut runtime =
+                LinkRuntime::new(node, transport, settings.dial, peering, settings.runtime);
             (runtime.take_notices(), Box::new(runtime))
         }
         Some(beacon) => {
-            let rng_seed = started ^ u64::from(me.as_raw());
-            let discovery = NeighbourDiscovery::new(
-                NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
-                settings.trusted,
-                settings.neighbours,
-                started,
-                rng_seed,
-                Time::ZERO,
-            )
-            .map_err(StartError::new)?;
-            let mut runtime = LinkRuntime::with_discovery(
+            let mut runtime = LinkRuntime::with_beacon(
                 node,
                 transport,
                 settings.dial,
-                discovery,
+                peering,
                 beacon,
                 settings.runtime,
             );

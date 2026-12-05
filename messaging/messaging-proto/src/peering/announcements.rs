@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
 
-use super::{AttachmentId, DiscoveryConfig, DiscoveryOutput, Rng};
+use super::{AttachmentId, PeeringConfig, PeeringOutput, Rng};
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
 
@@ -59,7 +59,7 @@ pub(super) enum Accepted {
 pub(super) struct Announcements {
     key: NodeKey,
     members: Membership,
-    config: DiscoveryConfig,
+    config: PeeringConfig,
     attachments: BTreeMap<AttachmentId, AddrList>,
     seq: OwnSeq,
     sent: BTreeMap<AttachmentId, Vec<u8>>,
@@ -77,14 +77,16 @@ pub(super) struct Announcements {
     capacity_announce_allowed_at: Time,
     startup_left: u8,
     signature_checks: u64,
+    rng: Rng,
 }
 
 impl Announcements {
     pub(super) fn new(
         key: NodeKey,
         members: Membership,
-        config: DiscoveryConfig,
+        config: PeeringConfig,
         start_seq: u64,
+        rng: Rng,
         now: Time,
     ) -> Self {
         Self {
@@ -108,6 +110,7 @@ impl Announcements {
             capacity_announce_allowed_at: now,
             startup_left: 0,
             signature_checks: 0,
+            rng,
         }
     }
 
@@ -162,7 +165,6 @@ impl Announcements {
         attachment: AttachmentId,
         bytes: &[u8],
         could_link: impl Fn(NodeId) -> bool,
-        rng: &mut Rng,
     ) -> Option<Accepted> {
         if !self.attachments.contains_key(&attachment) {
             return None;
@@ -184,7 +186,7 @@ impl Announcements {
             && held.seq >= seq
         {
             let identical = held.seq == seq && held.bytes == bytes;
-            self.on_stale(now, (origin, attachment), identical, rng);
+            self.on_stale(now, (origin, attachment), identical);
             return None;
         }
         if !self.may_check(now, (origin, attachment)) {
@@ -211,7 +213,7 @@ impl Announcements {
         );
         let addressed = self.known.is_addressed(origin);
         if addressed && could_link(origin) {
-            self.bring_announcement_forward(now, !was_known, rng);
+            self.bring_announcement_forward(now, !was_known);
         }
         Some(if !was_known {
             Accepted::NewPeer
@@ -239,11 +241,11 @@ impl Announcements {
         }
     }
 
-    pub(super) fn capacity_changed(&mut self, now: Time, full: bool, rng: &mut Rng) {
+    pub(super) fn capacity_changed(&mut self, now: Time, full: bool) {
         if full == self.announced_full || now < self.capacity_announce_allowed_at {
             return;
         }
-        let soon = now.plus_millis(rng.jittered(self.config.startup_interval_ms));
+        let soon = now.plus_millis(self.rng.jittered(self.config.startup_interval_ms));
         if soon < self.next_announce {
             self.next_announce = soon;
             self.capacity_announce_allowed_at = now.plus_millis(self.config.announce_interval_ms);
@@ -254,8 +256,7 @@ impl Announcements {
         &mut self,
         now: Time,
         full: bool,
-        rng: &mut Rng,
-        outputs: &mut VecDeque<DiscoveryOutput>,
+        outputs: &mut VecDeque<PeeringOutput>,
     ) {
         let due: Vec<PerAttachment> = self
             .give_back_due
@@ -266,7 +267,7 @@ impl Announcements {
         for key in due {
             self.give_back_due.remove(&key);
             if let Some(held) = self.held.get(&key) {
-                outputs.push_back(DiscoveryOutput::Announce {
+                outputs.push_back(PeeringOutput::Announce {
                     attachment: key.1,
                     bytes: held.bytes.clone(),
                 });
@@ -274,7 +275,7 @@ impl Announcements {
             self.give_back_allowed_at
                 .insert(key, now.plus_millis(self.config.announce_interval_ms));
         }
-        if now >= self.next_announce {
+        if !self.attachments.is_empty() && now >= self.next_announce {
             self.announce(now, full, outputs);
             let interval = if self.startup_left > 0 {
                 self.startup_left -= 1;
@@ -282,7 +283,7 @@ impl Announcements {
             } else {
                 self.config.announce_interval_ms
             };
-            self.next_announce = now.plus_millis(rng.jittered(interval));
+            self.next_announce = now.plus_millis(self.rng.jittered(interval));
         }
     }
 
@@ -300,7 +301,8 @@ impl Announcements {
         self.known.by_peer.len() != before
     }
 
-    pub(super) fn poll_timeout(&self, linked: impl Fn(NodeId) -> bool) -> Time {
+    pub(super) fn poll_timeout(&self, linked: impl Fn(NodeId) -> bool) -> Option<Time> {
+        let announce = (!self.attachments.is_empty()).then_some(self.next_announce);
         self.known
             .by_peer
             .iter()
@@ -308,7 +310,8 @@ impl Announcements {
             .flat_map(|(_, heard)| heard.values())
             .map(|h| h.last_heard.plus_millis(self.config.expiry_ms))
             .chain(self.give_back_due.values().copied())
-            .fold(self.next_announce, Time::min)
+            .chain(announce)
+            .min()
     }
 
     fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
@@ -325,7 +328,7 @@ impl Announcements {
         true
     }
 
-    fn on_stale(&mut self, now: Time, key: PerAttachment, identical: bool, rng: &mut Rng) {
+    fn on_stale(&mut self, now: Time, key: PerAttachment, identical: bool) {
         let interval = self.config.announce_interval_ms;
         if identical {
             if self.give_back_due.remove(&key).is_some() {
@@ -339,7 +342,7 @@ impl Announcements {
             .get(&key)
             .is_none_or(|at| now >= *at);
         if allowed && !self.give_back_due.contains_key(&key) {
-            let delay = rng.jittered(self.config.startup_interval_ms);
+            let delay = self.rng.jittered(self.config.startup_interval_ms);
             self.give_back_due.insert(key, now.plus_millis(delay));
         }
     }
@@ -373,7 +376,7 @@ impl Announcements {
         }
     }
 
-    fn bring_announcement_forward(&mut self, now: Time, new_peer: bool, rng: &mut Rng) {
+    fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
         let allowed = if new_peer {
             now >= self.jump_settles_at
         } else {
@@ -382,7 +385,7 @@ impl Announcements {
         if !allowed {
             return;
         }
-        let jittered_soon = now.plus_millis(rng.jittered(self.config.startup_interval_ms));
+        let jittered_soon = now.plus_millis(self.rng.jittered(self.config.startup_interval_ms));
         let floor = self
             .last_announced_at
             .map_or(now, |at| at.plus_millis(self.config.startup_interval_ms));
@@ -393,7 +396,7 @@ impl Announcements {
         }
     }
 
-    fn announce(&mut self, now: Time, full: bool, outputs: &mut VecDeque<DiscoveryOutput>) {
+    fn announce(&mut self, now: Time, full: bool, outputs: &mut VecDeque<PeeringOutput>) {
         self.last_announced_at = Some(now);
         for (attachment, addrs) in &self.attachments {
             let seq = self.seq.advance();
@@ -404,7 +407,7 @@ impl Announcements {
             };
             let bytes = self.key.sign_announce(seq, addrs).as_announce().encode();
             self.sent.insert(*attachment, bytes.clone());
-            outputs.push_back(DiscoveryOutput::Announce {
+            outputs.push_back(PeeringOutput::Announce {
                 attachment: *attachment,
                 bytes,
             });

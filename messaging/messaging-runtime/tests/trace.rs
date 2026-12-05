@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
+    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
-    MAX_PENDING_REQUESTS, Node, Run, Time,
+    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS, Node, Peering,
+    PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Data, Payload, Publish, PublishBody, Signature};
@@ -197,7 +197,7 @@ const QUIET_PROTO: Config = Config {
     link_publish_bytes: LINK_PUBLISH_BYTES,
 };
 
-const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const FAST_PEERING: PeeringConfig = PeeringConfig {
     announce_interval_ms: 500,
     startup_announces: 3,
     startup_interval_ms: 100,
@@ -271,13 +271,6 @@ impl Plan {
         )?)
     }
 
-    fn runtime_config() -> RuntimeConfig {
-        RuntimeConfig {
-            redial_after_ms: 200,
-            ..RuntimeConfig::default()
-        }
-    }
-
     fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
         self.plain_with(i, dial, self.config)
     }
@@ -292,36 +285,35 @@ impl Plan {
             self.node_with(i, config)?,
             self.transport(i)?,
             dial,
-            Self::runtime_config(),
+            self.peering(i, FAST_PEERING)?,
+            RuntimeConfig::default(),
         ))
     }
 
-    /// Node `i` with discovery and no beacon, so that it refuses links beyond
-    /// `max_neighbors`.
-    fn limited(
-        &self,
-        i: usize,
-        max_neighbors: usize,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+    fn peering(&self, i: usize, config: PeeringConfig) -> TestResult<Peering> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
-        let discovery = Discovery::new(
+        Ok(Peering::new(
             NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
-            DiscoveryConfig {
-                max_neighbors,
-                ..FAST_DISCOVERY
-            },
+            config,
             1,
             u64::try_from(i)?,
             Time::ZERO,
-        )?;
-        Ok(LinkRuntime::with_discovery(
+        )?)
+    }
+
+    /// Node `i`, which refuses links beyond `max_neighbors`.
+    fn limited(&self, i: usize, max_neighbors: usize) -> TestResult<LinkRuntime<MemTransport>> {
+        let config = PeeringConfig {
+            max_neighbors,
+            ..FAST_PEERING
+        };
+        Ok(LinkRuntime::new(
             self.node(i)?,
             self.transport(i)?,
             Vec::new(),
-            discovery,
-            NoBeacon::default(),
-            Self::runtime_config(),
+            self.peering(i, config)?,
+            RuntimeConfig::default(),
         ))
     }
 }

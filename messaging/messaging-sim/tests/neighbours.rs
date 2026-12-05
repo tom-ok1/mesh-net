@@ -5,12 +5,12 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, DiscoveryConfig};
+use messaging_proto::{Config, PeeringConfig};
 use messaging_sim::{Event, MediumKind, Sim, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
-const DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const DISCOVERY: PeeringConfig = PeeringConfig {
     announce_interval_ms: 5_000,
     startup_announces: 3,
     startup_interval_ms: 250,
@@ -303,7 +303,7 @@ fn churn_on_a_radio_medium(seeds: std::ops::Range<u64>) -> Result<(), String> {
         let mut rng = Rng(seed);
         let mut sim = at(
             seed,
-            Sim::with_discovery(seed, n, Config::default(), DISCOVERY),
+            Sim::with_peering(seed, n, Config::default(), DISCOVERY),
         )?;
         let air = sim.add_medium(MediumKind::Radio);
         for i in 0..n {
@@ -352,7 +352,7 @@ const NOTICED_LATE_MS: u64 = 2_000;
 fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]), String> {
     let mut sim = at(
         seed,
-        Sim::with_discovery(seed, 3, Config::default(), DISCOVERY),
+        Sim::with_peering(seed, 3, Config::default(), DISCOVERY),
     )?;
     let middle = (0..3).max_by_key(|i| sim.id(*i)).unwrap_or(0);
     let [left, right] = [(middle + 1) % 3, (middle + 2) % 3];

@@ -24,7 +24,7 @@ use coordination_node::{
 use coordination_proto::wire::{Entity, Message, TaskStatus};
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{Config, RuntimeConfig, start_with_static};
+use messaging_node::{Config, start_with_static};
 use tokio::sync::mpsc;
 use tracing::Level;
 
@@ -87,11 +87,8 @@ fn mesh_node(
         default_ttl: 16,
         ..Config::default()
     };
-    config.runtime = RuntimeConfig {
-        redial_after_ms: 200,
-        redial_max_ms: 400,
-        ..RuntimeConfig::default()
-    };
+    config.neighbours.backoff_min_ms = 200;
+    config.neighbours.backoff_max_ms = 400;
     config.dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
     Ok(start_with_static(config, transport)?.node)

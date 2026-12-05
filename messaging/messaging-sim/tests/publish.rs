@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use messaging_proto::{Config, DiscoveryConfig};
+use messaging_proto::{Config, PeeringConfig};
 use messaging_sim::Sim;
 use messaging_wire::{Frame, Pattern, Payload, Publish, PublishBody, Signature, Topic};
 
@@ -64,7 +64,7 @@ impl Mesh {
     }
 
     fn hundred(seed: u64) -> TestResult<Self> {
-        let mut sim = Sim::on_segment(seed, 100, Config::default(), DiscoveryConfig::default())?;
+        let mut sim = Sim::on_segment(seed, 100, Config::default(), PeeringConfig::default())?;
         sim.run_for(8_000)?;
         sim.check_links_maximal()?;
         Self::settled(sim, 3_000)

@@ -6,11 +6,11 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{AttachmentId, Discovery, DiscoveryOutput, LinkKind, Node, Output};
+use messaging_proto::{AttachmentId, LinkKind, Node, Output, Peering, PeeringOutput};
 pub use messaging_proto::{
-    ChannelId, Config, Counters, Diagnostic, DiscoveryConfig, Event, LINK_MESSAGE_BYTES,
-    LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PublishDrop, RequestId, ResponseToken,
-    Run, Time, Timeout, TooManySubscriptions, Unroutable,
+    ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
+    MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
+    Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
@@ -24,6 +24,7 @@ const DIAL_MS: u64 = 5;
 const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
+const PEERING_STREAM: u64 = 0x7065_6572_696e_6773;
 const ISSUER_SEED: [u8; 32] = [0xee; 32];
 const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
@@ -58,6 +59,15 @@ struct Medium {
     in_range: BTreeSet<(usize, usize)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Dialed,
+    Fixture {
+        statics: [Option<usize>; 2],
+        cut: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SimLink {
     a: usize,
@@ -66,8 +76,7 @@ struct SimLink {
     up: bool,
     epoch: u64,
     silent: bool,
-    redial_when_heard: bool,
-    dialer: Option<usize>,
+    origin: Origin,
     medium: Option<usize>,
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
@@ -87,6 +96,18 @@ impl SimLink {
             None
         }
     }
+
+    fn static_at(&self, end: usize) -> Option<usize> {
+        match self.origin {
+            Origin::Fixture {
+                statics: [at_a, _], ..
+            } if end == self.a => at_a,
+            Origin::Fixture {
+                statics: [_, at_b], ..
+            } if end == self.b => at_b,
+            Origin::Fixture { .. } | Origin::Dialed => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +122,10 @@ enum Datagram {
         to: Option<usize>,
         peer: NodeId,
         addrs: Vec<(AttachmentId, AddrList)>,
+    },
+    DialStatic {
+        from: usize,
+        index: usize,
     },
     Expire {
         link: LinkId,
@@ -195,8 +220,9 @@ pub struct Sim {
     next_link: u64,
     in_flight: BTreeMap<(Time, u64), InFlight>,
     datagrams: BTreeMap<(Time, u64), Datagram>,
-    discovery: Option<DiscoveryConfig>,
-    discoveries: Vec<Option<Discovery>>,
+    peering_config: PeeringConfig,
+    peerings: Vec<Peering>,
+    peering_rng: SplitMix64,
     media: Vec<Medium>,
     blocked: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
@@ -254,6 +280,21 @@ impl Sim {
                 )?)
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        let mut peering_rng = SplitMix64::new(seed ^ PEERING_STREAM);
+        let peering_config = PeeringConfig::default();
+        let peerings = seeds
+            .iter()
+            .map(|s| {
+                Ok(Peering::new(
+                    NodeKey::new(*s, &trusted)?,
+                    trusted.clone(),
+                    peering_config,
+                    wall_clock_ms(Time::ZERO),
+                    peering_rng.next_u64(),
+                    Time::ZERO,
+                )?)
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
         let timers = timer_of.iter().copied().zip(0..).collect();
         let index_of = ids.iter().copied().zip(0..).collect();
@@ -269,8 +310,9 @@ impl Sim {
             next_link: 0,
             in_flight: BTreeMap::new(),
             datagrams: BTreeMap::new(),
-            discovery: None,
-            discoveries: (0..n).map(|_| None).collect(),
+            peering_config,
+            peerings,
+            peering_rng,
             media: Vec::new(),
             blocked: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
@@ -299,17 +341,17 @@ impl Sim {
         })
     }
 
-    pub fn with_discovery(
+    pub fn with_peering(
         seed: u64,
         n: usize,
         config: Config,
-        discovery: DiscoveryConfig,
+        peering: PeeringConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
-        sim.discovery = Some(discovery);
+        sim.peering_config = peering;
         let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
-            sim.start_discovery(i, started_ms)?;
+            sim.start_peering(i, started_ms)?;
         }
         Ok(sim)
     }
@@ -318,9 +360,9 @@ impl Sim {
         seed: u64,
         n: usize,
         config: Config,
-        discovery: DiscoveryConfig,
+        peering: PeeringConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut sim = Self::with_discovery(seed, n, config, discovery)?;
+        let mut sim = Self::with_peering(seed, n, config, peering)?;
         let segment = sim.add_medium(MediumKind::Switched);
         for i in 0..n {
             sim.attach(i, segment);
@@ -349,12 +391,12 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(Some(d)), Some(attachment), Some(addrs)) = (
-                self.discoveries.get_mut(node),
+            if let (Some(p), Some(attachment), Some(addrs)) = (
+                self.peerings.get_mut(node),
                 attachment_of(medium),
                 node_addrs(node, medium),
             ) {
-                d.attachment_up(now, attachment, addrs);
+                p.attachment_up(now, attachment, addrs);
             }
             self.drain(node);
         }
@@ -369,10 +411,10 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(Some(d)), Some(attachment)) =
-                (self.discoveries.get_mut(node), attachment_of(medium))
+            if let (Some(p), Some(attachment)) =
+                (self.peerings.get_mut(node), attachment_of(medium))
             {
-                d.attachment_down(now, attachment);
+                p.attachment_down(now, attachment);
             }
             self.drain(node);
         }
@@ -460,8 +502,8 @@ impl Sim {
     }
 
     #[must_use]
-    pub fn discovery(&self, i: usize) -> Option<&Discovery> {
-        self.discoveries.get(i).and_then(Option::as_ref)
+    pub fn peering(&self, i: usize) -> Option<&Peering> {
+        self.peerings.get(i)
     }
 
     #[must_use]
@@ -493,7 +535,9 @@ impl Sim {
         }
         self.datagrams.retain(|_, d| match d {
             Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
-            Datagram::Dial { from, .. } | Datagram::Free { from, .. } => *from != i,
+            Datagram::Dial { from, .. }
+            | Datagram::DialStatic { from, .. }
+            | Datagram::Free { from, .. } => *from != i,
             Datagram::Expire { .. } => true,
         });
         self.refresh_timer(i);
@@ -535,7 +579,7 @@ impl Sim {
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = true;
         }
-        self.start_discovery(i, started_ms)?;
+        self.start_peering(i, started_ms)?;
         self.drain(i);
         Ok(())
     }
@@ -566,17 +610,14 @@ impl Sim {
                 if let Some(set) = peers.get_mut(end) {
                     set.insert(peer);
                 }
-                if l.dialer.is_none()
+                if matches!(l.origin, Origin::Fixture { .. })
                     && let Some(set) = static_peers.get_mut(end)
                 {
                     set.insert(peer);
                 }
             }
         }
-        let Some(config) = self.discovery else {
-            return Ok(());
-        };
-        let max = config.max_neighbors;
+        let max = self.peering_config.max_neighbors;
         let count = |i: usize| peers.get(i).map_or(0, BTreeSet::len);
         for i in (0..n).filter(|i| self.is_running(*i)) {
             let statics = static_peers.get(i).map_or(0, BTreeSet::len);
@@ -681,16 +722,20 @@ impl Sim {
     }
 
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        self.new_link(a, b, None, None)
+        let now = self.now;
+        let statics = [a, b].map(|end| self.peerings.get_mut(end).map(|p| p.add_static(now)));
+        self.new_link(
+            a,
+            b,
+            Origin::Fixture {
+                statics,
+                cut: false,
+            },
+            None,
+        )
     }
 
-    fn new_link(
-        &mut self,
-        a: usize,
-        b: usize,
-        dialer: Option<usize>,
-        medium: Option<usize>,
-    ) -> LinkId {
+    fn new_link(&mut self, a: usize, b: usize, origin: Origin, medium: Option<usize>) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
@@ -703,8 +748,7 @@ impl Sim {
                 up: false,
                 epoch: 0,
                 silent: false,
-                redial_when_heard: false,
-                dialer,
+                origin,
                 medium,
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
@@ -715,10 +759,20 @@ impl Sim {
     }
 
     pub fn disconnect(&mut self, link: LinkId) {
+        if let Some(SimLink {
+            origin: Origin::Fixture { cut, .. },
+            ..
+        }) = self.links.get_mut(&link)
+        {
+            *cut = true;
+        }
+        self.take_down(link);
+    }
+
+    fn take_down(&mut self, link: LinkId) {
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
-        l.redial_when_heard = false;
         if !l.up {
             return;
         }
@@ -731,8 +785,8 @@ impl Sim {
             if let Some(node) = self.nodes.get_mut(end) {
                 node.link_down(now, link);
             }
-            if let Some(Some(d)) = self.discoveries.get_mut(end) {
-                d.link_down(now, link);
+            if let Some(p) = self.peerings.get_mut(end) {
+                p.link_down(now, link);
             }
             self.drain(end);
         }
@@ -745,12 +799,8 @@ impl Sim {
     }
 
     pub fn unsilence(&mut self, link: LinkId) {
-        let redial = self.links.get_mut(&link).is_some_and(|l| {
+        if let Some(l) = self.links.get_mut(&link) {
             l.silent = false;
-            std::mem::take(&mut l.redial_when_heard)
-        });
-        if redial {
-            self.set_up(link);
         }
     }
 
@@ -767,11 +817,21 @@ impl Sim {
     }
 
     pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
-        let now = self.now;
-        if let Some(node) = self.nodes.get_mut(to) {
-            node.receive(now, link, bytes);
-        }
+        self.receive(to, link, bytes);
         self.drain(to);
+    }
+
+    fn receive(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
+        let now = self.now;
+        let Some(node) = self.nodes.get_mut(to) else {
+            return;
+        };
+        node.receive(now, link, bytes);
+        if node.is_adjacent(link)
+            && let Some(p) = self.peerings.get_mut(to)
+        {
+            p.link_adjacent(now, link);
+        }
     }
 
     pub fn run_until_lsa_quiet(&mut self, max_ms: u64) -> Result<(), Violation> {
@@ -792,11 +852,16 @@ impl Sim {
     }
 
     pub fn reconnect(&mut self, link: LinkId) {
-        if self
-            .links
-            .get(&link)
-            .is_some_and(|l| !l.up && l.dialer.is_none())
-        {
+        let Some(SimLink {
+            up,
+            origin: Origin::Fixture { cut, .. },
+            ..
+        }) = self.links.get_mut(&link)
+        else {
+            return;
+        };
+        *cut = false;
+        if !*up {
             self.set_up(link);
         }
     }
@@ -1263,7 +1328,8 @@ impl Sim {
         l.epoch += 1;
         l.last_arrival_at_a = self.now;
         l.last_arrival_at_b = self.now;
-        let (a, b, dialer, epoch) = (l.a, l.b, l.dialer, l.epoch);
+        let (a, b, epoch) = (l.a, l.b, l.epoch);
+        let statics = [l.static_at(a), l.static_at(b)];
         let attachment = l.medium.and_then(attachment_of);
         let now = self.now;
         if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
@@ -1274,39 +1340,18 @@ impl Sim {
             self.next_event += 1;
         }
         let ids = (self.id(b), self.id(a));
-        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+        for ((end, peer), index) in [(a, ids.0), (b, ids.1)].into_iter().zip(statics) {
             if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
                 node.link_up(now, link, peer);
             }
-            if dialer.is_none()
-                && let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer)
-                && !d.link_up(now, link, peer, attachment, LinkKind::Static)
+            if let (Some(index), Some(p), Some(peer)) = (index, self.peerings.get_mut(end), peer)
+                && !p.link_up(now, link, peer, attachment, LinkKind::Static(index))
             {
                 self.refusals += 1;
             }
         }
         for end in [a, b] {
             self.drain(end);
-        }
-    }
-
-    fn close_by_node(&mut self, link: LinkId) {
-        let Some(l) = self.links.get(&link) else {
-            return;
-        };
-        if l.dialer.is_some() {
-            self.disconnect(link);
-            return;
-        }
-        let redial_now = l.up && !l.silent;
-        let was_up = l.up;
-        let silent = l.silent;
-        self.disconnect(link);
-        if let Some(l) = self.links.get_mut(&link) {
-            l.redial_when_heard = was_up && silent;
-        }
-        if was_up && redial_now {
-            self.set_up(link);
         }
     }
 
@@ -1328,10 +1373,7 @@ impl Sim {
                 return;
             }
         }
-        let now = self.now;
-        if let Some(node) = self.nodes.get_mut(frame.to) {
-            node.receive(now, frame.link, &frame.bytes);
-        }
+        self.receive(frame.to, frame.link, &frame.bytes);
         self.drain(frame.to);
     }
 
@@ -1385,8 +1427,8 @@ impl Sim {
             if let Some(node) = self.nodes.get_mut(i) {
                 node.handle_timeout(now);
             }
-            if let Some(Some(d)) = self.discoveries.get_mut(i) {
-                d.handle_timeout(now);
+            if let Some(p) = self.peerings.get_mut(i) {
+                p.handle_timeout(now);
             }
             self.drain(i);
         }
@@ -1403,13 +1445,8 @@ impl Sim {
         for link in links {
             self.feed(i, link);
         }
-        while let Some(output) = self
-            .discoveries
-            .get_mut(i)
-            .and_then(Option::as_mut)
-            .and_then(Discovery::poll_output)
-        {
-            self.on_discovery_output(i, output);
+        while let Some(output) = self.peerings.get_mut(i).and_then(Peering::poll_output) {
+            self.on_peering_output(i, output);
         }
         self.refresh_timer(i);
     }
@@ -1417,7 +1454,7 @@ impl Sim {
     fn take_outputs(&mut self, i: usize) {
         while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
             match output {
-                Output::Close { link } => self.close_by_node(link),
+                Output::Close { link } => self.take_down(link),
                 Output::Event(event) => self.on_event(i, event),
                 Output::Diagnostic(diagnostic) => self.on_diagnostic(i, diagnostic),
             }
@@ -1493,9 +1530,9 @@ impl Sim {
         }
     }
 
-    fn on_discovery_output(&mut self, from: usize, output: DiscoveryOutput) {
+    fn on_peering_output(&mut self, from: usize, output: PeeringOutput) {
         match output {
-            DiscoveryOutput::Announce { attachment, bytes } => {
+            PeeringOutput::Announce { attachment, bytes } => {
                 let Some(medium) = medium_of(attachment) else {
                     return;
                 };
@@ -1524,7 +1561,7 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            DiscoveryOutput::Dial { peer, addrs } => {
+            PeeringOutput::Dial { peer, addrs } => {
                 let to = self.index_of.get(&peer).copied();
                 if let Some(to) = to {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
@@ -1541,7 +1578,52 @@ impl Sim {
                 );
                 self.next_event += 1;
             }
+            PeeringOutput::Close { link } => self.take_down(link),
+            PeeringOutput::DialStatic { index } => {
+                let arrival = self.now.plus_millis(DIAL_MS);
+                self.datagrams.insert(
+                    (arrival, self.next_event),
+                    Datagram::DialStatic { from, index },
+                );
+                self.next_event += 1;
+            }
         }
+    }
+
+    fn fixture_of(&self, end: usize, index: usize) -> Option<LinkId> {
+        self.links
+            .iter()
+            .find(|(_, l)| l.static_at(end) == Some(index))
+            .map(|(id, _)| *id)
+    }
+
+    fn dial_static(&mut self, from: usize, index: usize) {
+        if !self.is_running(from) {
+            return;
+        }
+        let Some((link, l)) = self
+            .fixture_of(from, index)
+            .and_then(|link| Some((link, *self.links.get(&link)?)))
+        else {
+            return;
+        };
+        if l.up {
+            return;
+        }
+        let cut = matches!(l.origin, Origin::Fixture { cut: true, .. });
+        let answered = l.other(from).is_some_and(|to| self.is_running(to))
+            && !cut
+            && !l.silent
+            && !self.blocked.contains(&pair(l.a, l.b));
+        if answered {
+            self.set_up(link);
+            return;
+        }
+        let now = self.now;
+        if let Some(p) = self.peerings.get_mut(from) {
+            p.static_dial_failed(now, index);
+        }
+        self.drain(from);
     }
 
     fn deliver_datagram(&mut self) {
@@ -1558,8 +1640,8 @@ impl Sim {
                 if !self.is_running(to) {
                     return;
                 }
-                if let Some(Some(d)) = self.discoveries.get_mut(to) {
-                    d.receive(now, attachment, &bytes);
+                if let Some(p) = self.peerings.get_mut(to) {
+                    p.receive(now, attachment, &bytes);
                 }
                 self.drain(to);
             }
@@ -1573,12 +1655,13 @@ impl Sim {
                 if let Some((to, medium)) = reached {
                     self.admit(from, to, medium);
                 } else {
-                    if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                        d.dial_failed(now, peer);
+                    if let Some(p) = self.peerings.get_mut(from) {
+                        p.dial_failed(now, peer);
                     }
                     self.drain(from);
                 }
             }
+            Datagram::DialStatic { from, index } => self.dial_static(from, index),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links
@@ -1592,9 +1675,7 @@ impl Sim {
                 let Some(link) = self.link_at(to, link).filter(|_| self.is_running(to)) else {
                     return;
                 };
-                if let Some(node) = self.nodes.get_mut(to) {
-                    node.receive(now, link, &bytes);
-                }
+                self.receive(to, link, &bytes);
                 self.drain(to);
             }
             Datagram::Free { from, link } => {
@@ -1630,58 +1711,81 @@ impl Sim {
         let link = LinkId::from_raw(self.next_link);
         let attachment = attachment_of(medium);
         let dialer_admits = self
-            .discoveries
+            .peerings
             .get_mut(from)
-            .and_then(Option::as_mut)
-            .is_none_or(|d| d.link_up(now, link, to_id, attachment, LinkKind::Dialed));
+            .is_none_or(|p| p.link_up(now, link, to_id, attachment, LinkKind::Dialed));
         if !dialer_admits {
             self.refusals += 1;
             self.drain(from);
             return;
         }
         let target_admits = self
-            .discoveries
+            .peerings
             .get_mut(to)
-            .and_then(Option::as_mut)
-            .is_none_or(|d| d.link_up(now, link, from_id, attachment, LinkKind::Accepted));
+            .is_none_or(|p| p.link_up(now, link, from_id, attachment, LinkKind::Accepted));
         if !target_admits {
             self.refusals += 1;
-            if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                d.link_down(now, link);
+            if let Some(p) = self.peerings.get_mut(from) {
+                p.link_down(now, link);
             }
             self.drain(from);
             self.drain(to);
             return;
         }
-        self.new_link(from, to, Some(from), Some(medium));
+        self.new_link(from, to, Origin::Dialed, Some(medium));
     }
 
-    fn start_discovery(
+    fn start_peering(
         &mut self,
         i: usize,
         started_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (Some(config), Some(seed)) = (self.discovery, self.seeds.get(i).copied()) else {
+        let Some(seed) = self.seeds.get(i).copied() else {
             return Ok(());
         };
-        let mut discovery = Discovery::new(
+        let now = self.now;
+        let mut peering = Peering::new(
             NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
-            config,
+            self.peering_config,
             started_ms,
-            self.rng.next_u64(),
-            self.now,
+            self.peering_rng.next_u64(),
+            now,
         )?;
+        let peer_ids: Vec<(LinkId, Option<NodeId>)> = self
+            .links
+            .iter()
+            .filter(|(_, l)| matches!(l.origin, Origin::Fixture { .. }))
+            .filter_map(|(id, l)| Some((*id, self.id(l.other(i)?))))
+            .collect();
+        for (link, peer) in peer_ids {
+            let index = peering.add_static(now);
+            let Some(l) = self.links.get_mut(&link) else {
+                continue;
+            };
+            if let Origin::Fixture { statics, .. } = &mut l.origin {
+                let end = usize::from(l.b == i);
+                if let Some(slot) = statics.get_mut(end) {
+                    *slot = Some(index);
+                }
+            }
+            if l.up
+                && let Some(peer) = peer
+                && !peering.link_up(now, link, peer, None, LinkKind::Static(index))
+            {
+                self.refusals += 1;
+            }
+        }
         for (index, medium) in self.media.iter().enumerate() {
             if medium.attached.contains(&i)
                 && let (Some(attachment), Some(addrs)) =
                     (attachment_of(index), node_addrs(i, index))
             {
-                discovery.attachment_up(self.now, attachment, addrs);
+                peering.attachment_up(self.now, attachment, addrs);
             }
         }
-        if let Some(slot) = self.discoveries.get_mut(i) {
-            *slot = Some(discovery);
+        if let Some(slot) = self.peerings.get_mut(i) {
+            *slot = peering;
         }
         self.drain(i);
         Ok(())
@@ -1692,13 +1796,9 @@ impl Sim {
             return;
         };
         let running = self.alive.get(i).copied().unwrap_or(false);
-        let discovery = self
-            .discoveries
-            .get(i)
-            .and_then(Option::as_ref)
-            .map(Discovery::poll_timeout);
+        let peering = self.peerings.get(i).and_then(Peering::poll_timeout);
         let next = if running {
-            discovery.into_iter().fold(node.poll_timeout(), Time::min)
+            peering.into_iter().fold(node.poll_timeout(), Time::min)
         } else {
             NEVER
         };

@@ -15,8 +15,8 @@ use messaging_link::{
     MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS,
-    Node, Run, Time,
+    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS, Node, Peering,
+    PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{
@@ -84,6 +84,10 @@ struct Net {
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
     /// The pairs out of range: a dial between them fails.
     apart: BTreeSet<(usize, usize)>,
+    /// How often each node dialed each address, failed dials included.
+    attempts: BTreeMap<(usize, usize), u64>,
+    /// The attachment both ends of every new link are on, if any.
+    attachment: Option<u32>,
 }
 
 struct MemTransport {
@@ -125,13 +129,15 @@ impl Transport for MemTransport {
             .net
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        *net.attempts.entry((self.me, *addr)).or_default() += 1;
         let pair = (self.me.min(*addr), self.me.max(*addr));
         if net.apart.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Transport));
         }
+        let attachment = net.attachment.map(Attachment::from_index);
         let remote = Link {
             peer: me,
-            attachment: None,
+            attachment,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -156,7 +162,7 @@ impl Transport for MemTransport {
             .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
-            attachment: None,
+            attachment,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -198,6 +204,19 @@ fn back_in_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
     let mut net = net.lock().map_err(|_| "poisoned")?;
     net.apart.remove(&(a.min(b), a.max(b)));
     Ok(())
+}
+
+fn attempts(net: &Arc<Mutex<Net>>, dialer: usize, addr: usize) -> TestResult<u64> {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    Ok(net.attempts.get(&(dialer, addr)).copied().unwrap_or(0))
+}
+
+/// How many links between `a` and `b` some end still holds.
+fn live_links(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult<usize> {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    Ok(net.cuts.get(&(a.min(b), a.max(b))).map_or(0, |cuts| {
+        cuts.iter().filter(|cut| cut.receiver_count() > 0).count()
+    }))
 }
 
 fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
@@ -438,6 +457,7 @@ struct Plan {
     keys: Vec<PeerKey>,
     trusted: Membership,
     config: Config,
+    neighbours: PeeringConfig,
     runtime: RuntimeConfig,
     dials: Vec<(usize, usize)>,
     net: Arc<Mutex<Net>>,
@@ -474,12 +494,34 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(node, transport, dial, self.runtime))
+        let peering = Peering::new(
+            NodeKey::new(seed, &self.trusted)?,
+            self.trusted.clone(),
+            self.neighbours,
+            1,
+            u64::try_from(i)?,
+            Time::ZERO,
+        )?;
+        Ok(LinkRuntime::new(
+            node,
+            transport,
+            dial,
+            peering,
+            self.runtime,
+        ))
     }
 }
 
-/// The first delay before a node of a [`Mesh`] dials a static address again.
+/// The first backoff of a node of a [`Mesh`] before it dials a lost static address
+/// again.
 const REDIAL_AFTER_MS: u64 = 200;
+
+fn mesh_peering() -> PeeringConfig {
+    PeeringConfig {
+        backoff_min_ms: REDIAL_AFTER_MS,
+        ..PeeringConfig::default()
+    }
+}
 
 const MESH_PROTO: Config = Config {
     hello_interval_ms: 100,
@@ -544,18 +586,14 @@ fn publish_len() -> TestResult<usize> {
 }
 
 fn mesh_of(n: usize, dials: &[(usize, usize)], config: Config) -> TestResult<Mesh> {
-    let runtime = RuntimeConfig {
-        redial_after_ms: REDIAL_AFTER_MS,
-        ..RuntimeConfig::default()
-    };
-    mesh_on(n, dials, config, runtime)
+    mesh_on(n, dials, config, mesh_peering())
 }
 
 fn mesh_on(
     n: usize,
     dials: &[(usize, usize)],
     config: Config,
-    runtime: RuntimeConfig,
+    neighbours: PeeringConfig,
 ) -> TestResult<Mesh> {
     let seeds: Vec<[u8; 32]> = (0..n)
         .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
@@ -572,7 +610,8 @@ fn mesh_on(
         keys,
         trusted,
         config,
-        runtime,
+        neighbours,
+        runtime: RuntimeConfig::default(),
         dials: dials.to_vec(),
         net: Arc::clone(&net),
     };
@@ -665,10 +704,8 @@ async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
         keys,
         trusted,
         config: MESH_PROTO,
-        runtime: RuntimeConfig {
-            redial_after_ms: REDIAL_AFTER_MS,
-            ..RuntimeConfig::default()
-        },
+        neighbours: mesh_peering(),
+        runtime: RuntimeConfig::default(),
         dials: vec![(0, 1)],
         net: Arc::new(Mutex::new(Net::default())),
     };
@@ -782,6 +819,90 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
     Ok(())
 }
 
+/// B: a static dial that keeps failing is tried again no sooner than the backoff
+/// allows, which doubles from the shortest to the longest, not at a fixed interval.
+#[tokio::test(start_paused = true)]
+async fn a_static_dial_that_keeps_failing_is_paced_by_the_backoff() -> TestResult {
+    let Mesh {
+        mut running,
+        net,
+        plan,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    out_of_range(&net, 0, 1).unwrap();
+    let window_ms = 60_000;
+    running.advance(window_ms).await?;
+    let made = attempts(&net, 0, 1)?;
+    let (min, max) = (
+        plan.neighbours.backoff_min_ms,
+        plan.neighbours.backoff_max_ms,
+    );
+    let doublings = u64::from((max / min).ilog2());
+    let bound = 1 + doublings + window_ms / (max / 2) + 1;
+    assert!(
+        made <= bound,
+        "{made} attempts of one static dial in {window_ms} ms (bound {bound})"
+    );
+    assert!(made > 1, "the static dial was never tried again");
+    Ok(())
+}
+
+/// C: a static link that stayed adjacent for `stable_link_ms` and is then lost is
+/// dialed again at once.
+#[tokio::test(start_paused = true)]
+async fn a_static_link_that_proved_stable_is_dialed_again_at_once() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        plan,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+            .await?
+    );
+    running
+        .advance(plan.neighbours.stable_link_ms + 1_000)
+        .await?;
+    let before = attempts(&net, 0, 1)?;
+    cut(&net, 0, 1).unwrap();
+    running.advance(10).await?;
+    assert!(
+        attempts(&net, 0, 1)? > before,
+        "a lost static link that had proved stable was not dialed again at once"
+    );
+    Ok(())
+}
+
+/// F: two static addresses that reach one peer on one attachment leave one link to
+/// it, the newer, and losing it brings one back; without an attachment both stay.
+#[tokio::test(start_paused = true)]
+async fn two_links_to_a_peer_on_one_attachment_leave_one() -> TestResult {
+    for (attachment, kept) in [(Some(1), 1), (None, 2)] {
+        let Mesh {
+            mut running,
+            ids,
+            net,
+            ..
+        } = mesh(2, &[(0, 1), (0, 1)])?;
+        net.lock().map_err(|_| "poisoned")?.attachment = attachment;
+        assert!(
+            running
+                .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[1]))
+                .await?
+        );
+        running.advance(2_000).await?;
+        assert_eq!(
+            live_links(&net, 0, 1)?,
+            kept,
+            "attachment {attachment:?}: links to one peer"
+        );
+        assert!(running.nodes[0].status().adjacent.contains(&ids[1]));
+    }
+    Ok(())
+}
+
 /// How long two nodes are in range at the start of every [`PERIOD_MS`], as on the
 /// profile `intermittent-5-30`.
 const CONTACT_MS: u64 = 5_000;
@@ -789,13 +910,16 @@ const CONTACT_MS: u64 = 5_000;
 const PERIOD_MS: u64 = 30_000;
 
 /// A static link that comes up in a contact of 5 s, becomes adjacent
-/// and is then lost to range is made again in every contact, on the default runtime,
-/// however many contacts came before.
+/// and is then lost to range is made again in every contact, on the default peering
+/// config, however many contacts came before.
 #[tokio::test(start_paused = true)]
 async fn a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each() -> TestResult
 {
-    let config = RuntimeConfig::default();
-    assert!(PERIOD_MS <= config.redial_max_ms);
+    let config = PeeringConfig::default();
+    assert!(
+        config.backoff_max_ms < CONTACT_MS,
+        "a dial that keeps failing out of range waits up to the longest backoff"
+    );
     let Mesh {
         mut running,
         ids,
@@ -1201,7 +1325,7 @@ impl Beacon for MemBeacon {
     }
 }
 
-const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const FAST_PEERING: PeeringConfig = PeeringConfig {
     announce_interval_ms: 500,
     startup_announces: 3,
     startup_interval_ms: 100,
@@ -1240,7 +1364,7 @@ impl Spec {
             start_seq,
             attachments: vec![1],
             dialable: true,
-            max_neighbors: FAST_DISCOVERY.max_neighbors,
+            max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
             interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
         }
@@ -1327,41 +1451,45 @@ impl Segment {
             bus: Arc::clone(&self.bus),
             rx: tokio::sync::Mutex::new(rx),
         };
-        let discovery = Discovery::new(
+        let peering = Peering::new(
             NodeKey::new(seed, &self.trusted)?,
             self.trusted.clone(),
-            DiscoveryConfig {
+            PeeringConfig {
                 max_neighbors: spec.max_neighbors,
-                ..FAST_DISCOVERY
+                ..FAST_PEERING
             },
             spec.start_seq,
             u64::try_from(i)?,
             Time::ZERO,
         )?;
-        Ok(LinkRuntime::with_discovery(
+        Ok(LinkRuntime::with_beacon(
             self.node(i)?,
             self.transport(i)?,
             spec.dial,
-            discovery,
+            peering,
             beacon,
             RuntimeConfig {
-                redial_after_ms: 200,
                 interface_poll_ms: spec.interface_poll_ms,
-                ..RuntimeConfig::default()
             },
         ))
     }
 
     fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        let config = RuntimeConfig {
-            redial_after_ms: 200,
-            ..RuntimeConfig::default()
-        };
+        let seed = *self.seeds.get(i).ok_or("no such node")?;
+        let peering = Peering::new(
+            NodeKey::new(seed, &self.trusted)?,
+            self.trusted.clone(),
+            PeeringConfig::default(),
+            1,
+            u64::try_from(i)?,
+            Time::ZERO,
+        )?;
         Ok(LinkRuntime::new(
             self.node(i)?,
             self.transport(i)?,
             dial,
-            config,
+            peering,
+            RuntimeConfig::default(),
         ))
     }
 
@@ -1625,6 +1753,30 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
     Ok(())
 }
 
+/// D: a runtime without a beacon keeps the neighbour limit as well; what dials it
+/// beyond the limit is refused.
+#[tokio::test(start_paused = true)]
+async fn a_runtime_without_a_beacon_refuses_inbound_links_beyond_the_default_limit() -> TestResult {
+    let limit = PeeringConfig::default().max_neighbors;
+    let n = limit + 3;
+    let segment = Segment::new(n).unwrap();
+    let mut running = Running::default();
+    running.start(segment.start_plain(0, Vec::new()).unwrap());
+    for i in 1..n {
+        running.start(segment.start_plain(i, vec![0]).unwrap());
+    }
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.links_refused > 0)
+            .await?,
+        "{} inbound links and none refused",
+        n - 1
+    );
+    running.advance(2_000).await?;
+    assert_eq!(running.nodes[0].status().adjacent.len(), limit);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -> TestResult {
     let segment = Segment::new(3).unwrap();
@@ -1657,12 +1809,9 @@ async fn a_static_dial_refused_at_the_limit_is_retried_at_a_growing_interval() -
     let window_ms = 60_000;
     running.advance(window_ms).await?;
     let refused = running.nodes[0].status().links_refused;
-    let config = RuntimeConfig {
-        redial_after_ms: 200,
-        ..RuntimeConfig::default()
-    };
-    let doublings = (config.redial_max_ms / config.redial_after_ms).ilog2();
-    let at_max = window_ms / config.redial_max_ms;
+    let config = PeeringConfig::default();
+    let doublings = (config.backoff_max_ms / config.backoff_min_ms).ilog2();
+    let at_max = window_ms / (config.backoff_max_ms / 2);
     let bound = u64::from(doublings) + at_max + 2;
     assert!(
         refused <= bound,
@@ -1833,7 +1982,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
 }
 
 /// Asserts that node `i` ended its link to `peer` for a full writer queue and made
-/// it again, no sooner than the static redial delay.
+/// it again, no sooner than the jittered first backoff allows.
 async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     running: &mut Running,
     i: usize,
@@ -1847,10 +1996,10 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
     );
     assert_eq!(status.links_ended_full_queue, 1);
     assert_eq!(status.publishes_dropped, 0);
-    running.advance(REDIAL_AFTER_MS - 10).await?;
+    running.advance(REDIAL_AFTER_MS / 2 - 10).await?;
     assert!(
         !status_of(running).is_some_and(|s| s.adjacent.contains(&peer)),
-        "the link was made again before the redial delay"
+        "the link was made again before the backoff"
     );
     assert!(
         running
@@ -1868,7 +2017,7 @@ async fn ended_for_a_full_queue_and_redialed_no_sooner_than_the_delay(
 
 /// L6, S7: 120 request copies sent at their call behind a
 /// stalled link pass a limit of 100 copies and end the link, which is dialed again
-/// no sooner than the static redial delay. The copies sent again over the new link
+/// no sooner than its backoff allows. The copies sent again over the new link
 /// leave at most `RETRY_BURST` at a time, so they do not pass its limit.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_after_the_delay()
@@ -1914,7 +2063,7 @@ const RESPONSE_LEN: usize = 200;
 
 /// L6, S4, S7: responses to one request behind a stalled link
 /// wait as one, the newest; responses to as many requests as pass the limit of the
-/// link end it, and it is dialed again no sooner than the static redial delay.
+/// link end it, and it is dialed again no sooner than its backoff allows.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_after_the_delay()
 -> TestResult {

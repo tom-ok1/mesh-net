@@ -19,7 +19,7 @@ use coordination_node::{
     TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
-use messaging_node::{Config, LinkConfig, RuntimeConfig, start_with_static};
+use messaging_node::{Config, LinkConfig, start_with_static};
 use tokio::sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -515,11 +515,8 @@ fn fast(config: &mut LinkConfig<usize>) {
         default_ttl: 16,
         ..Config::default()
     };
-    config.runtime = RuntimeConfig {
-        redial_after_ms: 200,
-        redial_max_ms: 400,
-        ..RuntimeConfig::default()
-    };
+    config.neighbours.backoff_min_ms = 200;
+    config.neighbours.backoff_max_ms = 400;
 }
 
 #[tokio::test(start_paused = true)]

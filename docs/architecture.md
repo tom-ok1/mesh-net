@@ -72,9 +72,9 @@ An application of the coordination layer depends on coordination-node only and s
 with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
 told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
 the member records, static dials, discovery) and, in one field, `tuning`, what tunes
-one: discovery's timing and the neighbour limit, the protocol's timing and limits,
-when a static address is dialed again, and the send window of a link, each at
-messaging-node's default unless changed. `Tuning::validate` says,
+one: the peering config (discovery's timing, the neighbour limit, and the one backoff
+that paces every dial, static or discovered), the protocol's timing and limits, and the
+send window of a link, each at messaging-node's default unless changed. `Tuning::validate` says,
 without starting a node, what `start` would refuse. Its own link an application
 builds with messaging-node and passes to `start_on`. coordination-node re-exports
 from messaging-node and model only the types its own signatures name, those of
@@ -203,9 +203,13 @@ without touching messaging-proto or messaging-runtime.
 - Finding neighbours follows the same split: messaging-link defines the
   `Beacon` contract (datagrams and attachment events per attachment, an attachment being
   where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
-  `Discovery` decides whom to dial and enforces the neighbour limit, messaging-runtime wires
-  them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
-  messaging-link-quinn) is chosen by messaging-node.
+  `Peering`, present on every node with a beacon or without, decides every dial (a static
+  address or a discovered peer, each a target with its own backoff), enforces the neighbour
+  limit, and keeps at most one link to a peer per attachment, closing the older; messaging-runtime
+  executes what it decides (one connect attempt per dial, refusals, closes) and reports back
+  which links came up, became adjacent, failed or went down, and the concrete beacon (IPv6
+  link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
+  executes the same decisions.
 
 An embedder can also supply its own raw channels and beacon through messaging-node's
 `start_with` and `start_with_static`. messaging-link-memory

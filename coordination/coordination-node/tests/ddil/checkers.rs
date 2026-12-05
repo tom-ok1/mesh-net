@@ -30,8 +30,8 @@ pub(crate) enum Verdict {
 }
 
 /// How long after a fault the links and routes are given before a row that needs
-/// them settled is judged: the redial backoff of messaging-runtime reaches 30 s, and
-/// routes follow within a few hello intervals.
+/// them settled is judged: well beyond the longest dial backoff of `PeeringConfig`,
+/// and routes follow within a few hello intervals.
 pub(crate) const SETTLE: Millis = 45_000;
 
 /// How much later than its promise a task's change may be seen at the other end, for
@@ -198,7 +198,7 @@ fn judge_bound(
     verdict(&instances)
 }
 
-/// The announce interval of discovery (messaging-proto's `DiscoveryConfig`), the
+/// The announce interval of discovery (messaging-proto's `PeeringConfig`), the
 /// unit of L8's bound.
 pub(crate) const ANNOUNCE_MS: Millis = 5_000;
 

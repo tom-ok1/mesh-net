@@ -21,15 +21,13 @@ const MESH: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
 const FAST: &str = "
 [discovery]
 enabled = false
+backoff_min_ms = 100
+backoff_max_ms = 200
 
 [protocol]
 hello_interval_ms = 100
 dead_interval_ms = 2000
 lsa_holddown_ms = 100
-
-[link]
-redial_after_ms = 100
-redial_max_ms = 200
 ";
 
 struct Scratch(PathBuf);

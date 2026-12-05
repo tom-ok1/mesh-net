@@ -1,17 +1,17 @@
-//! Discovery rules, checked by feeding
-//! one Discovery hand-made announcements and inspecting what it emits.
+//! The rules of the coordinator of a node's links, checked by feeding one
+//! Peering hand-made announcements and links and inspecting what it emits.
 
 mod members;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
-    AttachmentId, Discovery, DiscoveryConfig, DiscoveryOutput, LinkId, LinkKind, Time,
+    AttachmentId, LinkId, LinkKind, Peering, PeeringConfig, PeeringOutput, Time,
 };
 use messaging_wire::{AddrList, Announce, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const CONFIG: DiscoveryConfig = DiscoveryConfig {
+const CONFIG: PeeringConfig = PeeringConfig {
     announce_interval_ms: 2_000,
     startup_announces: 0,
     startup_interval_ms: 250,
@@ -52,18 +52,18 @@ fn two_seeds_low_first() -> (u8, u8) {
 fn started(
     key: NodeKey,
     trusted: Membership,
-    config: DiscoveryConfig,
+    config: PeeringConfig,
     addrs: AddrList,
     start_seq: u64,
     rng: u64,
     now: Time,
-) -> TestResult<Discovery> {
-    let mut d = Discovery::new(key, trusted, config, start_seq, rng, now)?;
+) -> TestResult<Peering> {
+    let mut d = Peering::new(key, trusted, config, start_seq, rng, now)?;
     d.attachment_up(now, ATTACHMENT, addrs);
     Ok(d)
 }
 
-fn discovery(seed: u8, trust: &[u8]) -> TestResult<Discovery> {
+fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
     let mut d = started(
         key(seed)?,
         trusted(trust)?,
@@ -84,18 +84,24 @@ fn announcement(seed: u8, seq: u64, tag: &str) -> TestResult<Vec<u8>> {
         .encode())
 }
 
-fn drain(d: &mut Discovery) -> Vec<DiscoveryOutput> {
+fn wakes_at(d: &Peering) -> Time {
+    d.poll_timeout().unwrap_or(Time::from_millis(u64::MAX))
+}
+
+fn drain(d: &mut Peering) -> Vec<PeeringOutput> {
     std::iter::from_fn(|| d.poll_output()).collect()
 }
 
-fn dials(outputs: &[DiscoveryOutput]) -> Vec<(NodeId, AddrList)> {
+fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            DiscoveryOutput::Dial { peer, addrs } => {
+            PeeringOutput::Dial { peer, addrs } => {
                 addrs.first().map(|(_, list)| (*peer, list.clone()))
             }
-            DiscoveryOutput::Announce { .. } => None,
+            PeeringOutput::Announce { .. }
+            | PeeringOutput::DialStatic { .. }
+            | PeeringOutput::Close { .. } => None,
         })
         .collect()
 }
@@ -112,7 +118,7 @@ fn first_announcement_is_sent_at_start_and_verifies() -> TestResult {
         Time::ZERO,
     )?;
     let outputs = drain(&mut d);
-    let [DiscoveryOutput::Announce { bytes, .. }] = outputs.as_slice() else {
+    let [PeeringOutput::Announce { bytes, .. }] = outputs.as_slice() else {
         return Err(format!("expected one announcement, got {outputs:?}").into());
     };
     let verified = trusted(&[1])?.verify_announce(Announce::decode(bytes)?)?;
@@ -217,7 +223,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         d.dial_failed(now, peer);
         let failed_at = now;
         let redialed_at = loop {
-            now = d.poll_timeout();
+            now = wakes_at(&d);
             d.handle_timeout(now);
             if !dials(&drain(&mut d)).is_empty() {
                 break now;
@@ -236,6 +242,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
     }
 
     assert!(d.link_up(now, link(1), peer, None, LinkKind::Dialed));
+    d.link_adjacent(now, link(1));
     now = now.plus_millis(CONFIG.stable_link_ms);
     d.link_down(now, link(1));
     assert_eq!(
@@ -244,7 +251,40 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         "lost stable link not re-dialed at once"
     );
     d.dial_failed(now, peer);
-    assert!(d.poll_timeout().millis_since(now) < CONFIG.backoff_min_ms);
+    assert!(wakes_at(&d).millis_since(now) < CONFIG.backoff_min_ms);
+    Ok(())
+}
+
+/// C: a link proves stable by being adjacent for `stable_link_ms`; one that never
+/// became adjacent backs off however long it was up.
+#[test]
+fn a_dialed_link_that_never_became_adjacent_is_short_lived_however_long_it_lasted() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
+    assert_eq!(dials(&drain(&mut d)).len(), 1);
+    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Dialed));
+    let down_at = Time::from_millis(3 * CONFIG.stable_link_ms);
+    d.link_down(down_at, link(1));
+    assert_eq!(
+        dials(&drain(&mut d)),
+        vec![],
+        "a link that never became adjacent was taken as stable"
+    );
+    let redialed_at = loop {
+        let now = wakes_at(&d);
+        d.handle_timeout(now);
+        if !dials(&drain(&mut d)).is_empty() {
+            break now;
+        }
+        assert!(now.millis_since(down_at) < CONFIG.backoff_min_ms);
+    };
+    let wait = redialed_at.millis_since(down_at);
+    assert!(
+        (CONFIG.backoff_min_ms / 2..CONFIG.backoff_min_ms).contains(&wait),
+        "re-dialed after {wait} ms"
+    );
     Ok(())
 }
 
@@ -288,6 +328,43 @@ fn no_dial_while_a_link_to_the_peer_is_up() -> TestResult {
     Ok(())
 }
 
+fn announced_at(d: &mut Peering, from: Time, to: Time) -> Vec<Time> {
+    let mut at = Vec::new();
+    let mut now = from;
+    while now <= to {
+        d.handle_timeout(now);
+        if !announces(&drain(d)).is_empty() {
+            at.push(now);
+        }
+        now = now.plus_millis(1);
+    }
+    at
+}
+
+#[test]
+fn when_a_node_announces_does_not_depend_on_how_often_its_dials_failed() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut quiet = discovery(low, &[1, 2])?;
+    let mut failing = discovery(low, &[1, 2])?;
+    for d in [&mut quiet, &mut failing] {
+        d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
+        assert_eq!(dials(&drain(d)).len(), 1);
+    }
+    for _ in 0..5 {
+        failing.dial_failed(Time::ZERO, peer);
+    }
+    let end = Time::from_millis(4 * CONFIG.announce_interval_ms);
+    let quiet_at = announced_at(&mut quiet, Time::ZERO, end);
+    assert!(quiet_at.len() >= 4, "announced only at {quiet_at:?}");
+    assert_eq!(
+        announced_at(&mut failing, Time::ZERO, end),
+        quiet_at,
+        "five failed dials moved the announcements"
+    );
+    Ok(())
+}
+
 #[test]
 fn announcements_repeat_at_the_jittered_interval_with_rising_seq() -> TestResult {
     let mut d = started(
@@ -303,13 +380,13 @@ fn announcements_repeat_at_the_jittered_interval_with_rising_seq() -> TestResult
     let mut now = Time::ZERO;
     for _ in 0..5 {
         for output in drain(&mut d) {
-            if let DiscoveryOutput::Announce { bytes, .. } = output {
+            if let PeeringOutput::Announce { bytes, .. } = output {
                 let seq = Announce::decode(&bytes)?.body.seq;
                 assert!(seq > last_seq);
                 last_seq = seq;
             }
         }
-        let next = d.poll_timeout();
+        let next = wakes_at(&d);
         let wait = next.millis_since(now);
         assert!(
             (CONFIG.announce_interval_ms / 2..CONFIG.announce_interval_ms).contains(&wait),
@@ -321,12 +398,12 @@ fn announcements_repeat_at_the_jittered_interval_with_rising_seq() -> TestResult
     Ok(())
 }
 
-const HELD: DiscoveryConfig = DiscoveryConfig {
+const HELD: PeeringConfig = PeeringConfig {
     select_hold_ms: 1_000,
     ..CONFIG
 };
 
-fn held_discovery(seed: u8, trust: &[u8]) -> TestResult<Discovery> {
+fn held_discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
     let mut d = started(
         key(seed)?,
         trusted(trust)?,
@@ -350,7 +427,7 @@ fn a_newly_chosen_peer_is_dialed_only_after_the_hold() -> TestResult {
     d.handle_timeout(almost);
     assert_eq!(dials(&drain(&mut d)), vec![]);
     let due = Time::from_millis(HELD.select_hold_ms);
-    assert!(d.poll_timeout() <= due);
+    assert!(wakes_at(&d) <= due);
     d.handle_timeout(due);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
     Ok(())
@@ -363,10 +440,10 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
     let t = Time::from_millis(100);
     higher.handle_timeout(t);
     drain(&mut higher);
-    assert!(higher.poll_timeout().millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100);
+    assert!(wakes_at(&higher).millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100);
 
     higher.receive(t, ATTACHMENT, &announcement(low, 1, "low")?);
-    let soon = higher.poll_timeout();
+    let soon = wakes_at(&higher);
     assert!(
         soon.millis_since(t) < CONFIG.startup_interval_ms,
         "next announcement still {} ms away",
@@ -375,7 +452,7 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
     higher.handle_timeout(soon);
     let announced = drain(&mut higher)
         .iter()
-        .any(|o| matches!(o, DiscoveryOutput::Announce { .. }));
+        .any(|o| matches!(o, PeeringOutput::Announce { .. }));
     assert!(announced);
 
     let mut linked = discovery(high, &[1, 2])?;
@@ -384,7 +461,7 @@ fn hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward() -> Tes
     assert!(linked.link_up(t, link(1), id(low), None, LinkKind::Accepted));
     linked.receive(t, ATTACHMENT, &announcement(low, 1, "low")?);
     assert!(
-        linked.poll_timeout().millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100,
+        wakes_at(&linked).millis_since(t) >= CONFIG.announce_interval_ms / 2 - 100,
         "announced early for a peer it is already linked to"
     );
     Ok(())
@@ -404,7 +481,7 @@ fn early_announcements_are_limited_to_one_per_interval() -> TestResult {
         higher.handle_timeout(now);
         announcements += drain(&mut higher)
             .iter()
-            .filter(|o| matches!(o, DiscoveryOutput::Announce { .. }))
+            .filter(|o| matches!(o, PeeringOutput::Announce { .. }))
             .count();
     }
     let elapsed_intervals = 4_000 / CONFIG.announce_interval_ms;
@@ -425,7 +502,7 @@ fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() ->
     drain(&mut higher);
 
     higher.receive(start, ATTACHMENT, &announcement(low, 1, "low")?);
-    let first = higher.poll_timeout();
+    let first = wakes_at(&higher);
     assert!(first.millis_since(start) < CONFIG.startup_interval_ms);
     higher.handle_timeout(first);
     assert!(!announces(&drain(&mut higher)).is_empty());
@@ -438,7 +515,7 @@ fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() ->
         ATTACHMENT2,
         &announcement(later_low, 1, "later-low")?,
     );
-    let answer = higher.poll_timeout();
+    let answer = wakes_at(&higher);
     assert!(
         answer.millis_since(heard) < CONFIG.startup_interval_ms,
         "a peer whose attachment came up after the first answer waited {} ms for one",
@@ -449,7 +526,7 @@ fn a_peer_heard_for_the_first_time_is_answered_early_after_another_peer_was() ->
     assert!(
         answered
             .iter()
-            .any(|o| matches!(o, DiscoveryOutput::Announce { attachment, .. } if *attachment == ATTACHMENT2)),
+            .any(|o| matches!(o, PeeringOutput::Announce { attachment, .. } if *attachment == ATTACHMENT2)),
         "no announcement on the attachment the peer was heard on: {answered:?}"
     );
     Ok(())
@@ -469,7 +546,7 @@ fn a_peer_heard_for_the_first_time_does_not_announce_before_a_jump_settles() -> 
         &announcement(low, 1, "newcomer")?,
     );
     let settled = jumped.plus_millis(CONFIG.startup_interval_ms);
-    assert!(higher.poll_timeout() >= settled);
+    assert!(wakes_at(&higher) >= settled);
     assert_eq!(
         own_seqs(&run(&mut higher, jumped, settled, 1))?,
         vec![5_001]
@@ -567,6 +644,7 @@ fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
         "second dial while the first runs"
     );
     assert!(d.link_up(Time::from_millis(3), link(2), peer, None, LinkKind::Dialed));
+    d.link_adjacent(Time::from_millis(3), link(2));
     d.link_down(Time::from_millis(3 + CONFIG.stable_link_ms), link(2));
     assert_eq!(
         dials(&drain(&mut d)).len(),
@@ -605,7 +683,7 @@ fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
 
 #[test]
 fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_dropped() -> TestResult {
-    let refused = Discovery::new(key(1)?, trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
+    let refused = Peering::new(key(1)?, trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
     assert!(refused.is_err());
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;
@@ -640,10 +718,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
         "dialed a peer that is linked"
     );
     assert_eq!(d.known().count(), 1);
-    assert!(
-        d.poll_timeout() > later,
-        "a linked peer keeps the timer due"
-    );
+    assert!(wakes_at(&d) > later, "a linked peer keeps the timer due");
 
     d.link_down(later, link(1));
     d.handle_timeout(later.plus_millis(CONFIG.expiry_ms - 1));
@@ -659,17 +734,19 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
 
 // Sequence numbers that heal from copies held by peers.
 
-fn announces(outputs: &[DiscoveryOutput]) -> Vec<Vec<u8>> {
+fn announces(outputs: &[PeeringOutput]) -> Vec<Vec<u8>> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            DiscoveryOutput::Announce { bytes, .. } => Some(bytes.clone()),
-            DiscoveryOutput::Dial { .. } => None,
+            PeeringOutput::Announce { bytes, .. } => Some(bytes.clone()),
+            PeeringOutput::Dial { .. }
+            | PeeringOutput::DialStatic { .. }
+            | PeeringOutput::Close { .. } => None,
         })
         .collect()
 }
 
-fn announces_of(outputs: &[DiscoveryOutput], seed: u8) -> Vec<Vec<u8>> {
+fn announces_of(outputs: &[PeeringOutput], seed: u8) -> Vec<Vec<u8>> {
     let origin = id(seed);
     announces(outputs)
         .into_iter()
@@ -677,14 +754,14 @@ fn announces_of(outputs: &[DiscoveryOutput], seed: u8) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn own_seqs(outputs: &[DiscoveryOutput]) -> TestResult<Vec<u64>> {
+fn own_seqs(outputs: &[PeeringOutput]) -> TestResult<Vec<u64>> {
     announces(outputs)
         .iter()
         .map(|bytes| Ok(Announce::decode(bytes)?.body.seq))
         .collect()
 }
 
-fn run(d: &mut Discovery, from: Time, to: Time, step_ms: u64) -> Vec<DiscoveryOutput> {
+fn run(d: &mut Peering, from: Time, to: Time, step_ms: u64) -> Vec<PeeringOutput> {
     let mut outputs = Vec::new();
     let mut now = from;
     while now <= to {
@@ -964,13 +1041,15 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
             for (i, node) in nodes.iter_mut().enumerate() {
                 for output in drain(node) {
                     match output {
-                        DiscoveryOutput::Announce { bytes, .. } => sent.push((i, bytes)),
-                        DiscoveryOutput::Dial { peer, addrs: at } if peer == r_id && i == 1 => {
+                        PeeringOutput::Announce { bytes, .. } => sent.push((i, bytes)),
+                        PeeringOutput::Dial { peer, addrs: at } if peer == r_id && i == 1 => {
                             p2_has_new_addrs |=
                                 at.first().map(|(_, a)| a) == Some(&addrs("after")?);
                             node.dial_failed(now, peer);
                         }
-                        DiscoveryOutput::Dial { peer, .. } => node.dial_failed(now, peer),
+                        PeeringOutput::Dial { peer, .. } => node.dial_failed(now, peer),
+                        PeeringOutput::DialStatic { index } => node.static_dial_failed(now, index),
+                        PeeringOutput::Close { .. } => {}
                     }
                 }
             }
@@ -1044,7 +1123,7 @@ fn a_scheduled_copy_keeps_the_timer_due() -> TestResult {
     drain(&mut d);
     let stale_at = Time::from_millis(100);
     d.receive(stale_at, ATTACHMENT, &announcement(high, 10, "y")?);
-    assert!(d.poll_timeout() <= stale_at.plus_millis(CONFIG.startup_interval_ms));
+    assert!(wakes_at(&d) <= stale_at.plus_millis(CONFIG.startup_interval_ms));
     Ok(())
 }
 
@@ -1092,8 +1171,8 @@ fn seeds_ascending(n: u8) -> Vec<u8> {
     seeds
 }
 
-fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<Discovery> {
-    let config = DiscoveryConfig {
+fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<Peering> {
+    let config = PeeringConfig {
         max_neighbors,
         ..CONFIG
     };
@@ -1110,7 +1189,7 @@ fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<Discovery
     Ok(d)
 }
 
-fn announced_addrs(outputs: &[DiscoveryOutput]) -> TestResult<Vec<AddrList>> {
+fn announced_addrs(outputs: &[PeeringOutput]) -> TestResult<Vec<AddrList>> {
     announces(outputs)
         .iter()
         .map(|bytes| Ok(Announce::decode(bytes)?.body.addrs))
@@ -1140,8 +1219,9 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
         d.link_up(now, link(5), ids[1], None, LinkKind::Accepted),
         "second link to a neighbour refused"
     );
+    let index = d.add_static(now);
     assert!(
-        d.link_up(now, link(6), ids[4], None, LinkKind::Static),
+        d.link_up(now, link(6), ids[4], None, LinkKind::Static(index)),
         "static link refused"
     );
 
@@ -1263,6 +1343,7 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
     let mut seq = 2;
     for round in 0..5u64 {
         assert!(d.link_up(now, link(round), peer, None, LinkKind::Dialed));
+        d.link_adjacent(now, link(round));
         now = now.plus_millis(CONFIG.stable_link_ms - 1);
         d.link_down(now, link(round));
         assert_eq!(
@@ -1272,9 +1353,7 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
         );
         let down_at = now;
         let redialed_at = loop {
-            now = d
-                .poll_timeout()
-                .min(now.plus_millis(CONFIG.startup_interval_ms));
+            now = wakes_at(&d).min(now.plus_millis(CONFIG.startup_interval_ms));
             d.receive(now, ATTACHMENT, &announcement(high, seq, "a")?);
             seq += 1;
             d.handle_timeout(now);
@@ -1319,12 +1398,10 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     let later = t.plus_millis(CONFIG.backoff_min_ms);
     d.handle_timeout(later);
     let out = drain(&mut d);
-    let Some(DiscoveryOutput::Dial {
+    let Some(PeeringOutput::Dial {
         peer: dialed,
         addrs: at,
-    }) = out
-        .iter()
-        .find(|o| matches!(o, DiscoveryOutput::Dial { .. }))
+    }) = out.iter().find(|o| matches!(o, PeeringOutput::Dial { .. }))
     else {
         return Err(format!("expected a re-dial, got {out:?}").into());
     };
@@ -1384,7 +1461,7 @@ fn a_copy_is_given_back_on_the_attachment_the_stale_one_arrived_on() -> TestResu
     let given: Vec<(AttachmentId, Vec<u8>)> = out
         .into_iter()
         .filter_map(|o| match o {
-            DiscoveryOutput::Announce { attachment, bytes } if bytes == held => {
+            PeeringOutput::Announce { attachment, bytes } if bytes == held => {
                 Some((attachment, bytes))
             }
             _ => None,
@@ -1401,7 +1478,7 @@ fn each_attachment_gets_its_own_addresses_and_rising_seqs() -> TestResult {
     let out = drain(&mut d);
     let mut seen = Vec::new();
     for o in &out {
-        if let DiscoveryOutput::Announce { attachment, bytes } = o {
+        if let PeeringOutput::Announce { attachment, bytes } = o {
             let a = Announce::decode(bytes)?;
             seen.push((*attachment, a.body.addrs, a.body.seq));
         }
@@ -1453,7 +1530,7 @@ fn an_attachment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     );
     assert!(
         out.iter()
-            .all(|o| !matches!(o, DiscoveryOutput::Announce { attachment, .. } if *attachment == ATTACHMENT2)),
+            .all(|o| !matches!(o, PeeringOutput::Announce { attachment, .. } if *attachment == ATTACHMENT2)),
         "announced on an attachment that is down"
     );
     Ok(())
@@ -1499,9 +1576,9 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
     d.handle_timeout(now);
     drain(&mut d);
     assert!(
-        d.poll_timeout() > now,
+        wakes_at(&d) > now,
         "a target blocked by the limit or without addresses keeps the timer at {:?}",
-        d.poll_timeout()
+        wakes_at(&d)
     );
     d.dial_failed(now.plus_millis(5), dialed[0].0);
     assert_eq!(
@@ -1512,12 +1589,162 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
     Ok(())
 }
 
+fn static_dials(outputs: &[PeeringOutput]) -> Vec<usize> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            PeeringOutput::DialStatic { index } => Some(*index),
+            PeeringOutput::Announce { .. }
+            | PeeringOutput::Dial { .. }
+            | PeeringOutput::Close { .. } => None,
+        })
+        .collect()
+}
+
+/// Steps `d` from `from` until it dials static target `index`, and returns when.
+fn static_redial(d: &mut Peering, from: Time, index: usize, within_ms: u64) -> TestResult<Time> {
+    let mut now = from;
+    loop {
+        if static_dials(&drain(d)).contains(&index) {
+            return Ok(now);
+        }
+        now = wakes_at(d);
+        if now.millis_since(from) >= within_ms {
+            return Err(format!("static target {index} not dialed within {within_ms} ms").into());
+        }
+        d.handle_timeout(now);
+    }
+}
+
+/// B, C: a static target is dialed at once, and the same backoff as a discovered
+/// peer's paces it: each failed attempt doubles it up to the limit, with jitter, and
+/// a link that proved stable resets it.
+#[test]
+fn a_static_target_is_dialed_at_once_and_backs_off_like_a_discovered_peer() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    let index = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), vec![index]);
+    let mut now = Time::ZERO;
+    let mut base = CONFIG.backoff_min_ms;
+    for _ in 0..6 {
+        d.static_dial_failed(now, index);
+        let failed_at = now;
+        now = static_redial(&mut d, now, index, base)?;
+        let wait = now.millis_since(failed_at);
+        assert!(
+            (base / 2..base).contains(&wait),
+            "dialed again after {wait} ms with base {base}"
+        );
+        base = (base * 2).min(CONFIG.backoff_max_ms);
+    }
+
+    assert!(d.link_up(now, link(1), peer, None, LinkKind::Static(index)));
+    d.link_adjacent(now, link(1));
+    now = now.plus_millis(CONFIG.stable_link_ms);
+    d.link_down(now, link(1));
+    assert_eq!(
+        static_dials(&drain(&mut d)),
+        vec![index],
+        "a lost stable static link was not dialed again at once"
+    );
+    d.static_dial_failed(now, index);
+    let wait = static_redial(&mut d, now, index, CONFIG.backoff_min_ms)?.millis_since(now);
+    assert!(wait < CONFIG.backoff_min_ms, "the backoff was not reset");
+    Ok(())
+}
+
+/// C: a static link that is lost before it proved stable backs off as a failed
+/// attempt does.
+#[test]
+fn a_short_lived_static_link_backs_off() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    let index = d.add_static(Time::ZERO);
+    drain(&mut d);
+    let mut now = Time::ZERO;
+    let mut base = CONFIG.backoff_min_ms;
+    for round in 0..4u64 {
+        assert!(d.link_up(now, link(round), peer, None, LinkKind::Static(index)));
+        d.link_adjacent(now, link(round));
+        now = now.plus_millis(CONFIG.stable_link_ms - 1);
+        d.link_down(now, link(round));
+        assert_eq!(static_dials(&drain(&mut d)), vec![], "round {round}");
+        let down_at = now;
+        now = static_redial(&mut d, now, index, base)?;
+        let wait = now.millis_since(down_at);
+        assert!(
+            (base / 2..base).contains(&wait),
+            "round {round}: dialed again after {wait} ms with base {base}"
+        );
+        base = (base * 2).min(CONFIG.backoff_max_ms);
+    }
+    Ok(())
+}
+
+/// D: static targets are dialed whatever the neighbour limit, as their links are
+/// admitted whatever it.
+#[test]
+fn a_full_node_still_dials_its_static_targets() -> TestResult {
+    let seeds = seeds_ascending(3);
+    let ids: Vec<NodeId> = seeds.iter().map(|s| id(*s)).collect();
+    let mut d = limited(seeds[0], &seeds, 1)?;
+    assert!(d.link_up(Time::ZERO, link(1), ids[1], None, LinkKind::Accepted));
+    assert!(d.is_full());
+    let index = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), vec![index]);
+    assert!(d.link_up(Time::ZERO, link(2), ids[2], None, LinkKind::Static(index)));
+    Ok(())
+}
+
+/// F: a second link to a peer on the attachment of a first replaces it, so losing
+/// the second leaves no link to the peer.
+#[test]
+fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestResult {
+    let seeds = seeds_ascending(2);
+    let peer = id(seeds[1]);
+    let mut d = limited(seeds[0], &seeds, 1)?;
+    let on = Some(ATTACHMENT);
+    assert!(d.link_up(Time::ZERO, link(1), peer, on, LinkKind::Accepted));
+    drain(&mut d);
+    assert!(d.link_up(Time::ZERO, link(2), peer, on, LinkKind::Accepted));
+    assert_eq!(drain(&mut d), vec![PeeringOutput::Close { link: link(1) }]);
+    d.link_down(Time::from_millis(1), link(1));
+    assert!(d.is_full(), "closing the replaced link ended the new one");
+    d.link_down(Time::from_millis(1), link(2));
+    assert!(!d.is_full(), "the replaced link still counts");
+    Ok(())
+}
+
+/// F: links to one peer that name no attachment, or different ones, are all kept.
+#[test]
+fn links_to_a_peer_without_an_attachment_or_on_different_ones_are_all_kept() -> TestResult {
+    let seeds = seeds_ascending(2);
+    let peer = id(seeds[1]);
+    let other = Some(AttachmentId::from_raw(2));
+    for (first, second) in [(None, None), (Some(ATTACHMENT), other)] {
+        let mut d = limited(seeds[0], &seeds, 1)?;
+        assert!(d.link_up(Time::ZERO, link(1), peer, first, LinkKind::Accepted));
+        assert!(d.link_up(Time::ZERO, link(2), peer, second, LinkKind::Accepted));
+        assert_eq!(drain(&mut d), vec![], "{first:?} then {second:?}");
+        d.link_down(Time::from_millis(1), link(2));
+        assert!(
+            d.is_full(),
+            "{first:?} then {second:?}: the first link was dropped"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
-    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Static));
+    let index = d.add_static(Time::ZERO);
+    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Static(index)));
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)), vec![]);
     d.link_down(Time::from_millis(20_000), link(1));
@@ -1541,14 +1768,14 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
         .iter()
         .rev()
         .find_map(|o| match o {
-            DiscoveryOutput::Announce { attachment, bytes } if *attachment == ATTACHMENT2 => {
+            PeeringOutput::Announce { attachment, bytes } if *attachment == ATTACHMENT2 => {
                 Some(bytes.clone())
             }
             _ => None,
         })
         .ok_or("no announcement on attachment 2")?;
     let checks = d.signature_checks();
-    let next = d.poll_timeout();
+    let next = wakes_at(&d);
     d.receive(Time::from_millis(1), ATTACHMENT, &on2);
     assert_eq!(
         d.signature_checks(),
@@ -1556,7 +1783,7 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
         "own current announcement was checked again"
     );
     assert_eq!(
-        d.poll_timeout(),
+        wakes_at(&d),
         next,
         "own current announcement moved the schedule"
     );
@@ -1565,54 +1792,54 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
 
 #[test]
 fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
-    let default = DiscoveryConfig::default();
+    let default = PeeringConfig::default();
     assert_eq!(default.validate(), Ok(()));
     assert_eq!(CONFIG.validate(), Ok(()));
     for (broken, reason) in [
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 announce_interval_ms: 0,
                 ..default
             },
             "announce_interval_ms must be positive",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 startup_interval_ms: 0,
                 ..default
             },
             "startup_interval_ms must be positive",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 expiry_ms: 2 * default.announce_interval_ms - 1,
                 ..default
             },
             "expiry_ms must be at least two announce intervals",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 backoff_min_ms: 0,
                 ..default
             },
             "backoff_min_ms must be positive",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 backoff_max_ms: default.backoff_min_ms - 1,
                 ..default
             },
             "backoff_max_ms must be at least backoff_min_ms",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 select_hold_ms: default.expiry_ms,
                 ..default
             },
             "select_hold_ms must be shorter than expiry_ms",
         ),
         (
-            DiscoveryConfig {
+            PeeringConfig {
                 max_neighbors: 0,
                 ..default
             },
@@ -1625,7 +1852,7 @@ fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
             "{broken:?}"
         );
     }
-    let at_the_limit = DiscoveryConfig {
+    let at_the_limit = PeeringConfig {
         expiry_ms: 2 * default.announce_interval_ms,
         ..default
     };
