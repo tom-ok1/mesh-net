@@ -3,7 +3,7 @@ use std::sync::Arc;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
-use super::{AttachmentId, Peering, PeeringConfig, PeeringOutput};
+use super::{AttachmentId, DialFailure, DialTarget, Peering, PeeringConfig, PeeringOutput};
 use crate::node::Links;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -90,11 +90,15 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial { peer, addrs } => {
-                addrs.first().map(|(_, list)| (*peer, list.clone()))
-            }
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(peer),
+                addrs,
+            } => addrs.first().map(|(_, list)| (*peer, list.clone())),
             PeeringOutput::Announce { .. }
-            | PeeringOutput::DialStatic { .. }
+            | PeeringOutput::Dial {
+                target: DialTarget::Static(_),
+                ..
+            }
             | PeeringOutput::Close { .. } => None,
         })
         .collect()
@@ -216,15 +220,28 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
         "the second attachment's announcement was not checked"
     );
     for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, dialed, &Links::default());
+        d.dial_failed(
+            t,
+            DialTarget::Peer(dialed),
+            DialFailure::Unreachable,
+            &Links::default(),
+        );
     }
     let later = t.plus_millis(CONFIG.backoff_min_ms);
     d.handle_timeout(later, &Links::default());
     let out = drain(&mut d);
     let Some(PeeringOutput::Dial {
-        peer: dialed,
+        target: DialTarget::Peer(dialed),
         addrs: at,
-    }) = out.iter().find(|o| matches!(o, PeeringOutput::Dial { .. }))
+    }) = out.iter().find(|o| {
+        matches!(
+            o,
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(_),
+                ..
+            }
+        )
+    })
     else {
         return Err(format!("expected a re-dial, got {out:?}").into());
     };

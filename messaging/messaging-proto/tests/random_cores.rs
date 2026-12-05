@@ -22,9 +22,9 @@ use std::ops::Range;
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Event,
-    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Refused, RequestId,
-    ResponseToken, Run, Time,
+    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, DialFailure,
+    DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
+    Refused, RequestId, ResponseToken, Run, StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
@@ -147,7 +147,7 @@ enum Target {
 struct Node {
     core: Core,
     stable_link_ms: u64,
-    statics: Vec<StaticTarget>,
+    statics: Vec<(StaticId, StaticTarget)>,
     attached: BTreeSet<AttachmentId>,
     run: u64,
 }
@@ -180,11 +180,7 @@ enum Due {
     },
     DialFailed {
         node: usize,
-        peer: NodeId,
-    },
-    StaticFailed {
-        node: usize,
-        index: usize,
+        target: DialTarget,
     },
     Connect {
         from: usize,
@@ -387,19 +383,18 @@ impl World {
             _ => StaticTarget::Node(self.rng.index(n)),
         };
         let now = self.now;
-        let index = self.core(i)?.add_static(now);
-        self.record(i, &format!("add_static {index} {target:?}"));
+        let id = self.core(i)?.add_static(now);
         let statics = &mut self.nodes.get_mut(i)?.statics;
-        if statics.len() <= index {
-            statics.resize(index + 1, StaticTarget::Nowhere);
-        }
-        *statics.get_mut(index)? = target;
+        let index = statics.len();
+        statics.push((id, target));
+        self.record(i, &format!("add_static {index} {target:?}"));
         self.drain(i)
     }
 
     fn drain(&mut self, i: usize) -> Option<()> {
         while let Some(output) = self.core(i)?.poll_output() {
-            self.record(i, &format!("{output:?}"));
+            let record = self.output_record(i, &output)?;
+            self.record(i, &record);
             match output {
                 CoreOutput::Close { link, reason } => self.closed(i, link, reason)?,
                 CoreOutput::Event(event) => self.event(i, &event),
@@ -407,8 +402,14 @@ impl World {
                 CoreOutput::Announce { attachment, bytes } => {
                     self.announce(i, attachment, &bytes)?;
                 }
-                CoreOutput::Dial { peer, addrs } => self.dial(i, peer, &addrs),
-                CoreOutput::DialStatic { index } => self.dial_static(i, index)?,
+                CoreOutput::Dial {
+                    target: DialTarget::Peer(peer),
+                    addrs,
+                } => self.dial(i, peer, &addrs),
+                CoreOutput::Dial {
+                    target: DialTarget::Static(id),
+                    ..
+                } => self.dial_static(i, id)?,
             }
         }
         Some(())
@@ -469,28 +470,29 @@ impl World {
                         from: i,
                         to: Target::Node(to),
                         attachment,
-                        kind: LinkKind::Dialed,
+                        kind: LinkKind::Dialed(DialTarget::Peer(peer)),
                     },
                 );
             }
             _ => {
                 let after = self.rng.range(0, 200);
-                self.schedule(after, Due::DialFailed { node: i, peer });
+                let target = DialTarget::Peer(peer);
+                self.schedule(after, Due::DialFailed { node: i, target });
             }
         }
     }
 
-    fn dial_static(&mut self, i: usize, index: usize) -> Option<()> {
+    fn dial_static(&mut self, i: usize, id: StaticId) -> Option<()> {
         let target = self
             .nodes
             .get(i)?
             .statics
-            .get(index)
-            .copied()
-            .unwrap_or(StaticTarget::Nowhere);
+            .iter()
+            .find(|(static_id, _)| *static_id == id)
+            .map_or(StaticTarget::Nowhere, |(_, target)| *target);
         let after = self.rng.range(0, 80);
         let attachment = self.maybe_attachment();
-        let kind = LinkKind::Static(index);
+        let kind = LinkKind::Dialed(DialTarget::Static(id));
         let due = match target {
             StaticTarget::Node(to) if !self.rng.chance(20) => Due::Connect {
                 from: i,
@@ -504,7 +506,10 @@ impl World {
                 attachment,
                 kind,
             },
-            StaticTarget::Node(_) | StaticTarget::Nowhere => Due::StaticFailed { node: i, index },
+            StaticTarget::Node(_) | StaticTarget::Nowhere => Due::DialFailed {
+                node: i,
+                target: DialTarget::Static(id),
+            },
         };
         self.schedule(after, due);
         Some(())
@@ -524,7 +529,8 @@ impl World {
     ) -> Option<LinkId> {
         let now = self.now;
         let result = self.core(i)?.link_up(now, &key, attachment, kind);
-        self.record(i, &format!("link_up {attachment:?} {kind:?} -> {result:?}"));
+        let kind = self.kind_record(i, kind)?;
+        self.record(i, &format!("link_up {attachment:?} {kind} -> {result:?}"));
         match result {
             Ok((link, _)) => Some(link),
             Err(Refused::Untrusted) => {
@@ -719,16 +725,20 @@ impl World {
                     );
                     self.drain(node)?;
                 }
-                Due::DialFailed { node, peer } => {
-                    self.tally.count("dials_failed");
-                    self.core(node)?.dial_failed(now, peer);
-                    self.record(node, &format!("dial_failed {peer:?}"));
-                    self.drain(node)?;
-                }
-                Due::StaticFailed { node, index } => {
-                    self.tally.count("statics_failed");
-                    self.core(node)?.static_dial_failed(now, index);
-                    self.record(node, &format!("static_dial_failed {index}"));
+                Due::DialFailed { node, target } => {
+                    let record = match target {
+                        DialTarget::Peer(peer) => {
+                            self.tally.count("dials_failed");
+                            format!("dial_failed {peer:?}")
+                        }
+                        DialTarget::Static(id) => {
+                            self.tally.count("statics_failed");
+                            format!("static_dial_failed {}", self.ordinal(node, id)?)
+                        }
+                    };
+                    self.core(node)?
+                        .dial_failed(now, target, DialFailure::Unreachable);
+                    self.record(node, &record);
                     self.drain(node)?;
                 }
                 Due::Connect {
@@ -847,6 +857,56 @@ impl World {
         }
     }
 
+    /// The kind of a link a node dials to reach node `to`.
+    fn dialed(&self, to: usize) -> Option<LinkKind> {
+        Some(LinkKind::Dialed(DialTarget::Peer(*self.ids.get(to)?)))
+    }
+
+    /// The number of a static target of node `i`: how many it had been given before.
+    fn ordinal(&self, i: usize, id: StaticId) -> Option<usize> {
+        self.nodes
+            .get(i)?
+            .statics
+            .iter()
+            .position(|(static_id, _)| *static_id == id)
+    }
+
+    /// An output of node `i` as the digest records it: the `Debug` form outputs had
+    /// when a dial named a peer or a static target's number in two variants, so that
+    /// the digests compare across that change.
+    fn output_record(&self, i: usize, output: &CoreOutput) -> Option<String> {
+        Some(match output {
+            CoreOutput::Dial {
+                target: DialTarget::Peer(peer),
+                addrs,
+            } => format!("Dial {{ peer: {peer:?}, addrs: {addrs:?} }}"),
+            CoreOutput::Dial {
+                target: DialTarget::Static(id),
+                addrs,
+            } => {
+                let index = self.ordinal(i, *id)?;
+                if addrs.is_empty() {
+                    format!("DialStatic {{ index: {index} }}")
+                } else {
+                    format!("DialStatic {{ index: {index}, addrs: {addrs:?} }}")
+                }
+            }
+            CoreOutput::Close { .. }
+            | CoreOutput::Event(_)
+            | CoreOutput::Diagnostic(_)
+            | CoreOutput::Announce { .. } => format!("{output:?}"),
+        })
+    }
+
+    /// The kind of a link of node `i` as the digest records it, like `output_record`.
+    fn kind_record(&self, i: usize, kind: LinkKind) -> Option<String> {
+        Some(match kind {
+            LinkKind::Dialed(DialTarget::Peer(_)) => "Dialed".to_owned(),
+            LinkKind::Dialed(DialTarget::Static(id)) => format!("Static({})", self.ordinal(i, id)?),
+            LinkKind::Accepted => "Accepted".to_owned(),
+        })
+    }
+
     fn snapshot(&mut self) {
         for i in 0..self.nodes.len() {
             let Some(node) = self.nodes.get(i) else {
@@ -906,13 +966,16 @@ impl World {
             38..=43 => {
                 let to = self.rng.index(n);
                 let attachment = self.maybe_attachment();
-                self.connect(i, Target::Node(to), attachment, LinkKind::Dialed)
+                let kind = self.dialed(to)?;
+                self.connect(i, Target::Node(to), attachment, kind)
             }
             44..=47 => {
                 let to = self.rng.index(n);
                 let attachment = self.rng.pick(&ATTACHMENTS);
-                self.connect(i, Target::Node(to), attachment, LinkKind::Dialed)?;
-                self.connect(to, Target::Node(i), attachment, LinkKind::Dialed)
+                let kind = self.dialed(to)?;
+                self.connect(i, Target::Node(to), attachment, kind)?;
+                let kind = self.dialed(i)?;
+                self.connect(to, Target::Node(i), attachment, kind)
             }
             48..=51 => match self.open_end() {
                 Some((wire, side)) => self.link_down(wire, side),
@@ -1058,7 +1121,8 @@ impl World {
             81 => self.restart(i),
             82..=83 => {
                 let attachment = self.maybe_attachment();
-                self.connect(i, Target::Node(i), attachment, LinkKind::Dialed)
+                let kind = self.dialed(i)?;
+                self.connect(i, Target::Node(i), attachment, kind)
             }
             84 => {
                 let attachment = self.maybe_attachment();

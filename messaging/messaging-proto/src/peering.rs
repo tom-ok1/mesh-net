@@ -116,11 +116,25 @@ impl AttachmentId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StaticId(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DialTarget {
+    Static(StaticId),
+    Peer(NodeId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFailure {
+    Unreachable,
+    Untrusted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    Dialed,
+    Dialed(DialTarget),
     Accepted,
-    Static(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,11 +144,8 @@ pub(crate) enum PeeringOutput {
         bytes: Vec<u8>,
     },
     Dial {
-        peer: NodeId,
+        target: DialTarget,
         addrs: Vec<(AttachmentId, AddrList)>,
-    },
-    DialStatic {
-        index: usize,
     },
     Close {
         link: LinkId,
@@ -170,10 +181,10 @@ impl Peering {
         })
     }
 
-    pub(crate) fn add_static(&mut self, now: Time, links: &Links) -> usize {
-        let index = self.connections.add_static(now);
+    pub(crate) fn add_static(&mut self, now: Time, links: &Links) -> StaticId {
+        let id = self.connections.add_static(now);
         self.dial_due(now, links);
-        index
+        id
     }
 
     pub(crate) fn attachment_up(
@@ -259,13 +270,14 @@ impl Peering {
         self.dial_due(now, links);
     }
 
-    pub(crate) fn dial_failed(&mut self, now: Time, peer: NodeId, links: &Links) {
-        self.connections.dial_failed(now, peer);
-        self.dial_due(now, links);
-    }
-
-    pub(crate) fn static_dial_failed(&mut self, now: Time, index: usize, links: &Links) {
-        self.connections.static_dial_failed(now, index);
+    pub(crate) fn dial_failed(
+        &mut self,
+        now: Time,
+        target: DialTarget,
+        why: DialFailure,
+        links: &Links,
+    ) {
+        self.connections.dial_failed(now, target, why);
         self.dial_due(now, links);
     }
 

@@ -13,7 +13,8 @@ use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
 use crate::node::{self, LinkId, Node, Run, TooManySubscriptions};
 use crate::peering::{
-    AttachmentId, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+    AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
+    PeeringOutput, StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
@@ -38,11 +39,8 @@ pub enum CoreOutput {
         bytes: Vec<u8>,
     },
     Dial {
-        peer: NodeId,
+        target: DialTarget,
         addrs: Vec<(AttachmentId, AddrList)>,
-    },
-    DialStatic {
-        index: usize,
     },
 }
 
@@ -134,10 +132,10 @@ impl Core {
         self.settle(now);
     }
 
-    pub fn add_static(&mut self, now: Time) -> usize {
-        let index = self.peering.add_static(now, self.node.links());
+    pub fn add_static(&mut self, now: Time) -> StaticId {
+        let id = self.peering.add_static(now, self.node.links());
         self.settle(now);
-        index
+        id
     }
 
     pub fn link_up(
@@ -147,10 +145,18 @@ impl Core {
         attachment: Option<AttachmentId>,
         kind: LinkKind,
     ) -> Result<(LinkId, NodeId), Refused> {
-        let Some(peer) = self.node.membership().node_of(key) else {
-            if let LinkKind::Static(index) = kind {
+        let reached = self
+            .node
+            .membership()
+            .node_of(key)
+            .filter(|peer| match kind {
+                LinkKind::Dialed(DialTarget::Peer(target)) => *peer == target,
+                LinkKind::Dialed(DialTarget::Static(_)) | LinkKind::Accepted => true,
+            });
+        let Some(peer) = reached else {
+            if let LinkKind::Dialed(target) = kind {
                 self.peering
-                    .static_dial_failed(now, index, self.node.links());
+                    .dial_failed(now, target, DialFailure::Untrusted, self.node.links());
             }
             self.settle(now);
             return Err(Refused::Untrusted);
@@ -197,14 +203,9 @@ impl Core {
         self.settle(now);
     }
 
-    pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
-        self.peering.dial_failed(now, peer, self.node.links());
-        self.settle(now);
-    }
-
-    pub fn static_dial_failed(&mut self, now: Time, index: usize) {
+    pub fn dial_failed(&mut self, now: Time, target: DialTarget, why: DialFailure) {
         self.peering
-            .static_dial_failed(now, index, self.node.links());
+            .dial_failed(now, target, why, self.node.links());
         self.settle(now);
     }
 
@@ -417,11 +418,8 @@ impl Core {
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),
-                PeeringOutput::Dial { peer, addrs } => {
-                    self.outputs.push_back(CoreOutput::Dial { peer, addrs });
-                }
-                PeeringOutput::DialStatic { index } => {
-                    self.outputs.push_back(CoreOutput::DialStatic { index });
+                PeeringOutput::Dial { target, addrs } => {
+                    self.outputs.push_back(CoreOutput::Dial { target, addrs });
                 }
             }
         }

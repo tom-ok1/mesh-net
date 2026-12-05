@@ -20,7 +20,9 @@ pub use message::{
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::Counters;
 pub use node::{LinkId, Run, TooManySubscriptions};
-pub use peering::{AttachmentId, LinkKind, PeeringConfig, PeeringConfigError};
+pub use peering::{
+    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
+};
 pub use seq::MAX_SEQ;
 pub use time::Time;
 pub use tree::DeliveryTree;

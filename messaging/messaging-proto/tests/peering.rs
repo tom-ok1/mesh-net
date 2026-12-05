@@ -5,10 +5,11 @@ mod members;
 
 use std::collections::BTreeMap;
 
-use messaging_identity::{Membership, NodeKey};
+use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, LINK_MESSAGE_BYTES,
-    LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Refused, Run, Time,
+    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, DialFailure, DialTarget,
+    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Refused, Run,
+    StaticId, Time,
 };
 use messaging_wire::{AddrList, Announce, Frame, Hello, NodeId};
 
@@ -22,11 +23,8 @@ enum PeeringOutput {
         bytes: Vec<u8>,
     },
     Dial {
-        peer: NodeId,
+        target: DialTarget,
         addrs: Vec<(AttachmentId, AddrList)>,
-    },
-    DialStatic {
-        index: usize,
     },
     Close {
         link: LinkId,
@@ -88,7 +86,7 @@ impl PeeringSide {
         })
     }
 
-    fn add_static(&mut self, now: Time) -> usize {
+    fn add_static(&mut self, now: Time) -> StaticId {
         self.core.add_static(now)
     }
 
@@ -138,12 +136,9 @@ impl PeeringSide {
         }
     }
 
-    fn dial_failed(&mut self, now: Time, peer: NodeId) {
-        self.core.dial_failed(now, peer);
-    }
-
-    fn static_dial_failed(&mut self, now: Time, index: usize) {
-        self.core.static_dial_failed(now, index);
+    /// The dial of `target` reached no one.
+    fn dial_failed(&mut self, now: Time, target: DialTarget) {
+        self.core.dial_failed(now, target, DialFailure::Unreachable);
     }
 
     fn handle_timeout(&mut self, now: Time) {
@@ -162,8 +157,7 @@ impl PeeringSide {
                 CoreOutput::Announce { attachment, bytes } => {
                     PeeringOutput::Announce { attachment, bytes }
                 }
-                CoreOutput::Dial { peer, addrs } => PeeringOutput::Dial { peer, addrs },
-                CoreOutput::DialStatic { index } => PeeringOutput::DialStatic { index },
+                CoreOutput::Dial { target, addrs } => PeeringOutput::Dial { target, addrs },
                 CoreOutput::Close { link, .. } => PeeringOutput::Close {
                     link: self
                         .named
@@ -280,11 +274,15 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial { peer, addrs } => {
-                addrs.first().map(|(_, list)| (*peer, list.clone()))
-            }
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(peer),
+                addrs,
+            } => addrs.first().map(|(_, list)| (*peer, list.clone())),
             PeeringOutput::Announce { .. }
-            | PeeringOutput::DialStatic { .. }
+            | PeeringOutput::Dial {
+                target: DialTarget::Static(_),
+                ..
+            }
             | PeeringOutput::Close { .. } => None,
         })
         .collect()
@@ -366,7 +364,7 @@ fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> T
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "first")?);
     assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("first")?)]);
-    d.dial_failed(Time::ZERO, peer);
+    d.dial_failed(Time::ZERO, DialTarget::Peer(peer));
 
     d.receive(
         Time::from_millis(200),
@@ -404,7 +402,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
 
     let mut base = CONFIG.backoff_min_ms;
     for _ in 0..6 {
-        d.dial_failed(now, peer);
+        d.dial_failed(now, DialTarget::Peer(peer));
         let failed_at = now;
         let redialed_at = loop {
             now = wakes_at(&d);
@@ -425,7 +423,13 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         base = (base * 2).min(CONFIG.backoff_max_ms);
     }
 
-    assert!(d.link_up(now, link(1), peer, None, LinkKind::Dialed));
+    assert!(d.link_up(
+        now,
+        link(1),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Peer(peer))
+    ));
     d.link_adjacent(now, link(1));
     now = now.plus_millis(CONFIG.stable_link_ms);
     d.link_down(now, link(1));
@@ -434,7 +438,7 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
         1,
         "lost stable link not re-dialed at once"
     );
-    d.dial_failed(now, peer);
+    d.dial_failed(now, DialTarget::Peer(peer));
     assert!(wakes_at(&d).millis_since(now) < CONFIG.backoff_min_ms);
     Ok(())
 }
@@ -450,7 +454,7 @@ enum Kind {
 struct Dialing {
     d: PeeringSide,
     peer: NodeId,
-    kind: LinkKind,
+    target: DialTarget,
 }
 
 impl Dialing {
@@ -458,36 +462,30 @@ impl Dialing {
     fn new(kind: Kind) -> TestResult<Self> {
         let (low, high) = two_seeds_low_first();
         let mut d = discovery(low, &[1, 2])?;
-        let kind = match kind {
+        let target = match kind {
             Kind::Discovered => {
                 d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
-                LinkKind::Dialed
+                DialTarget::Peer(id(high))
             }
-            Kind::Static => LinkKind::Static(d.add_static(Time::ZERO)),
+            Kind::Static => DialTarget::Static(d.add_static(Time::ZERO)),
         };
         let mut dialing = Self {
             d,
             peer: id(high),
-            kind,
+            target,
         };
         dialing.redialed(Time::ZERO, 1)?;
         Ok(dialing)
     }
 
     fn failed(&mut self, now: Time) {
-        match self.kind {
-            LinkKind::Static(index) => self.d.static_dial_failed(now, index),
-            LinkKind::Dialed | LinkKind::Accepted => self.d.dial_failed(now, self.peer),
-        }
+        self.d.dial_failed(now, self.target);
     }
 
     fn dials_target(&self, outputs: &[PeeringOutput]) -> bool {
-        match self.kind {
-            LinkKind::Static(index) => static_dials(outputs).contains(&index),
-            LinkKind::Dialed | LinkKind::Accepted => {
-                dials(outputs).iter().any(|(peer, _)| *peer == self.peer)
-            }
-        }
+        outputs.iter().any(
+            |output| matches!(output, PeeringOutput::Dial { target, .. } if *target == self.target),
+        )
     }
 
     /// Steps the node from `from` until it dials its target, and returns when; fails
@@ -501,7 +499,7 @@ impl Dialing {
             }
             now = wakes_at(&self.d);
             if now.millis_since(from) >= within_ms {
-                return Err(format!("{:?} not dialed within {within_ms} ms", self.kind).into());
+                return Err(format!("{:?} not dialed within {within_ms} ms", self.target).into());
             }
             self.d.handle_timeout(now);
         }
@@ -510,8 +508,9 @@ impl Dialing {
     /// Brings `link` up as the node's dial of its target at `now`, adjacent at once,
     /// and takes it down after `lasted_ms`; returns when.
     fn linked_for(&mut self, now: Time, link: LinkId, lasted_ms: u64) -> TestResult<Time> {
-        if !self.d.link_up(now, link, self.peer, None, self.kind) {
-            return Err(format!("{:?}: link refused", self.kind).into());
+        let kind = LinkKind::Dialed(self.target);
+        if !self.d.link_up(now, link, self.peer, None, kind) {
+            return Err(format!("{kind:?}: link refused").into());
         }
         self.d.link_adjacent(now, link);
         let down = now.plus_millis(lasted_ms);
@@ -564,6 +563,47 @@ fn a_failed_static_dial_resets_the_backoff_that_flapping_grew() -> TestResult {
     Ok(())
 }
 
+/// A dial that reached a key its target does not name took no link: a key no member
+/// holds, for a static address or a peer, or another member's, for a peer. The node
+/// refuses it as untrusted and dials the target again.
+#[test]
+fn a_dial_that_reaches_a_key_its_target_does_not_name_is_refused_and_dialed_again() -> TestResult {
+    let stranger = public_key([0xaa; 32]);
+    for kind in [Kind::Discovered, Kind::Static] {
+        let mut t = Dialing::new(kind)?;
+        let reached =
+            t.d.core
+                .link_up(Time::ZERO, &stranger, None, LinkKind::Dialed(t.target));
+        assert_eq!(reached, Err(Refused::Untrusted), "{kind:?}");
+        t.redialed(Time::ZERO, CONFIG.backoff_min_ms)?;
+    }
+
+    let (low, high) = two_seeds_low_first();
+    let mut d = discovery(low, &[1, 2, 3])?;
+    d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
+    assert_eq!(dials(&drain(&mut d)).len(), 1);
+    let target = DialTarget::Peer(id(high));
+    assert!(
+        !d.link_up(Time::ZERO, link(1), id(3), None, LinkKind::Dialed(target)),
+        "a dial for {high} took a link to 3"
+    );
+    let redialed = loop {
+        let now = wakes_at(&d);
+        if now.millis_since(Time::ZERO) >= CONFIG.backoff_min_ms {
+            break false;
+        }
+        d.handle_timeout(now);
+        if dials(&drain(&mut d))
+            .iter()
+            .any(|(peer, _)| *peer == id(high))
+        {
+            break true;
+        }
+    };
+    assert!(redialed, "{high} not dialed again after its dial reached 3");
+    Ok(())
+}
+
 /// C: a link that came up and was lost before it proved stable is flapping: each such
 /// loss doubles the backoff, jittered, up to the longest, for a discovered peer and a
 /// static address alike, and a link that proved stable resets it.
@@ -606,7 +646,13 @@ fn a_dialed_link_that_never_became_adjacent_is_short_lived_however_long_it_laste
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
-    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Dialed));
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Peer(peer))
+    ));
     let down_at = Time::from_millis(3 * CONFIG.stable_link_ms);
     d.link_down(down_at, link(1));
     assert_eq!(
@@ -638,7 +684,7 @@ fn an_announcement_after_a_failed_dial_retries_once_without_waiting() -> TestRes
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
     drain(&mut d);
     for _ in 0..4 {
-        d.dial_failed(Time::ZERO, peer);
+        d.dial_failed(Time::ZERO, DialTarget::Peer(peer));
     }
     d.receive(
         Time::from_millis(200),
@@ -694,7 +740,7 @@ fn when_a_node_announces_does_not_depend_on_how_often_its_dials_failed() -> Test
         assert_eq!(dials(&drain(d)).len(), 1);
     }
     for _ in 0..5 {
-        failing.dial_failed(Time::ZERO, peer);
+        failing.dial_failed(Time::ZERO, DialTarget::Peer(peer));
     }
     let end = Time::from_millis(4 * CONFIG.announce_interval_ms);
     let quiet_at = announced_at(&mut quiet, Time::ZERO, end);
@@ -985,7 +1031,13 @@ fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
         vec![],
         "second dial while the first runs"
     );
-    assert!(d.link_up(Time::from_millis(3), link(2), peer, None, LinkKind::Dialed));
+    assert!(d.link_up(
+        Time::from_millis(3),
+        link(2),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Peer(peer))
+    ));
     d.link_adjacent(Time::from_millis(3), link(2));
     d.link_down(Time::from_millis(3 + CONFIG.stable_link_ms), link(2));
     assert_eq!(
@@ -1003,7 +1055,13 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "high")?);
     drain(&mut d);
-    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Dialed));
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Peer(peer))
+    ));
     let later = Time::from_millis(3 * CONFIG.expiry_ms);
     d.handle_timeout(later);
     assert_eq!(
@@ -1033,9 +1091,7 @@ fn announces(outputs: &[PeeringOutput]) -> Vec<Vec<u8>> {
         .iter()
         .filter_map(|o| match o {
             PeeringOutput::Announce { bytes, .. } => Some(bytes.clone()),
-            PeeringOutput::Dial { .. }
-            | PeeringOutput::DialStatic { .. }
-            | PeeringOutput::Close { .. } => None,
+            PeeringOutput::Dial { .. } | PeeringOutput::Close { .. } => None,
         })
         .collect()
 }
@@ -1239,7 +1295,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         &announcement(high, 5_000, "before")?,
     );
     drain(&mut peer);
-    peer.dial_failed(Time::ZERO, id(high));
+    peer.dial_failed(Time::ZERO, DialTarget::Peer(id(high)));
 
     let mut restarted = started(
         key(high)?,
@@ -1258,7 +1314,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         }
         let out = drain(&mut peer);
         for (to, at) in dials(&out) {
-            peer.dial_failed(now, to);
+            peer.dial_failed(now, DialTarget::Peer(to));
             dialed.push((to, at));
         }
         for bytes in announces(&out) {
@@ -1336,13 +1392,15 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
                 for output in drain(node) {
                     match output {
                         PeeringOutput::Announce { bytes, .. } => sent.push((i, bytes)),
-                        PeeringOutput::Dial { peer, addrs: at } if peer == r_id && i == 1 => {
+                        PeeringOutput::Dial {
+                            target: DialTarget::Peer(peer),
+                            addrs: at,
+                        } if peer == r_id && i == 1 => {
                             p2_has_new_addrs |=
                                 at.first().map(|(_, a)| a) == Some(&addrs("after")?);
-                            node.dial_failed(now, peer);
+                            node.dial_failed(now, DialTarget::Peer(peer));
                         }
-                        PeeringOutput::Dial { peer, .. } => node.dial_failed(now, peer),
-                        PeeringOutput::DialStatic { index } => node.static_dial_failed(now, index),
+                        PeeringOutput::Dial { target, .. } => node.dial_failed(now, target),
                         PeeringOutput::Close { .. } => {}
                     }
                 }
@@ -1470,7 +1528,13 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
         "third neighbour admitted"
     );
     assert!(
-        !d.link_up(now, link(4), ids[3], None, LinkKind::Dialed),
+        !d.link_up(
+            now,
+            link(4),
+            ids[3],
+            None,
+            LinkKind::Dialed(DialTarget::Peer(ids[3]))
+        ),
         "own dial beyond the limit admitted"
     );
     assert!(
@@ -1479,7 +1543,13 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
     );
     let index = d.add_static(now);
     assert!(
-        d.link_up(now, link(6), ids[4], None, LinkKind::Static(index)),
+        d.link_up(
+            now,
+            link(6),
+            ids[4],
+            None,
+            LinkKind::Dialed(DialTarget::Static(index))
+        ),
         "static link refused"
     );
 
@@ -1507,7 +1577,13 @@ fn a_full_node_does_not_dial_and_dials_no_more_than_its_free_slots() -> TestResu
     let first = dials(&drain(&mut d));
     assert_eq!(first.len(), 2, "dialed {first:?} with two free slots");
     for (raw, (peer, _)) in (1..).zip(&first) {
-        assert!(d.link_up(Time::ZERO, link(raw), *peer, None, LinkKind::Dialed));
+        assert!(d.link_up(
+            Time::ZERO,
+            link(raw),
+            *peer,
+            None,
+            LinkKind::Dialed(DialTarget::Peer(*peer))
+        ));
     }
     let later = Time::from_millis(CONFIG.announce_interval_ms);
     d.handle_timeout(later);
@@ -1558,11 +1634,17 @@ fn a_peer_that_announces_addresses_again_is_dialed_without_waiting_for_the_backo
     let mut d = discovery(low, &[1, 2])?;
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
-    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Dialed));
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Peer(peer))
+    ));
     d.link_down(Time::from_millis(1), link(1));
     let mut now = Time::from_millis(1);
     for _ in 0..4 {
-        d.dial_failed(now, peer);
+        d.dial_failed(now, DialTarget::Peer(peer));
         now = now.plus_millis(1);
     }
     d.receive(
@@ -1599,7 +1681,13 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
     let mut base = CONFIG.backoff_min_ms;
     let mut seq = 2;
     for round in 0..5u64 {
-        assert!(d.link_up(now, link(round), peer, None, LinkKind::Dialed));
+        assert!(d.link_up(
+            now,
+            link(round),
+            peer,
+            None,
+            LinkKind::Dialed(DialTarget::Peer(peer))
+        ));
         d.link_adjacent(now, link(round));
         now = now.plus_millis(CONFIG.stable_link_ms - 1);
         d.link_down(now, link(round));
@@ -1722,7 +1810,7 @@ fn an_attachment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     d.receive(Time::ZERO, ATTACHMENT2, &announcement(seeds[1], 11, "b2")?);
     d.receive(Time::ZERO, ATTACHMENT2, &announcement(seeds[2], 10, "c2")?);
     for (peer, _) in dials(&drain(&mut d)) {
-        d.dial_failed(Time::ZERO, peer);
+        d.dial_failed(Time::ZERO, DialTarget::Peer(peer));
     }
     d.attachment_down(Time::from_millis(5), ATTACHMENT2);
     assert_eq!(d.known().copied().collect::<Vec<_>>(), vec![both]);
@@ -1795,7 +1883,7 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
         "a target blocked by the limit or without addresses keeps the timer at {:?}",
         wakes_at(&d)
     );
-    d.dial_failed(now.plus_millis(5), dialed[0].0);
+    d.dial_failed(now.plus_millis(5), DialTarget::Peer(dialed[0].0));
     assert_eq!(
         dials(&drain(&mut d)).len(),
         1,
@@ -1804,13 +1892,19 @@ fn a_due_target_that_cannot_be_dialed_does_not_keep_the_timer_due() -> TestResul
     Ok(())
 }
 
-fn static_dials(outputs: &[PeeringOutput]) -> Vec<usize> {
+fn static_dials(outputs: &[PeeringOutput]) -> Vec<StaticId> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::DialStatic { index } => Some(*index),
+            PeeringOutput::Dial {
+                target: DialTarget::Static(id),
+                ..
+            } => Some(*id),
             PeeringOutput::Announce { .. }
-            | PeeringOutput::Dial { .. }
+            | PeeringOutput::Dial {
+                target: DialTarget::Peer(_),
+                ..
+            }
             | PeeringOutput::Close { .. } => None,
         })
         .collect()
@@ -1820,7 +1914,7 @@ fn static_dials(outputs: &[PeeringOutput]) -> Vec<usize> {
 fn static_redial(
     d: &mut PeeringSide,
     from: Time,
-    index: usize,
+    index: StaticId,
     within_ms: u64,
 ) -> TestResult<Time> {
     let mut now = from;
@@ -1830,7 +1924,7 @@ fn static_redial(
         }
         now = wakes_at(d);
         if now.millis_since(from) >= within_ms {
-            return Err(format!("static target {index} not dialed within {within_ms} ms").into());
+            return Err(format!("static target {index:?} not dialed within {within_ms} ms").into());
         }
         d.handle_timeout(now);
     }
@@ -1848,7 +1942,13 @@ fn a_short_lived_static_link_backs_off() -> TestResult {
     let mut now = Time::ZERO;
     let mut base = CONFIG.backoff_min_ms;
     for round in 0..4u64 {
-        assert!(d.link_up(now, link(round), peer, None, LinkKind::Static(index)));
+        assert!(d.link_up(
+            now,
+            link(round),
+            peer,
+            None,
+            LinkKind::Dialed(DialTarget::Static(index))
+        ));
         d.link_adjacent(now, link(round));
         now = now.plus_millis(CONFIG.stable_link_ms - 1);
         d.link_down(now, link(round));
@@ -1880,7 +1980,13 @@ fn a_full_node_still_dials_its_static_targets() -> TestResult {
     );
     let index = d.add_static(Time::ZERO);
     assert_eq!(static_dials(&drain(&mut d)), vec![index]);
-    assert!(d.link_up(Time::ZERO, link(2), ids[2], None, LinkKind::Static(index)));
+    assert!(d.link_up(
+        Time::ZERO,
+        link(2),
+        ids[2],
+        None,
+        LinkKind::Dialed(DialTarget::Static(index))
+    ));
     Ok(())
 }
 
@@ -1929,11 +2035,11 @@ fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dial
                 let mut d = discovery(me, &[1, 2])?;
                 let index = d.add_static(Time::ZERO);
                 drain(&mut d);
-                let own_kind = if discovered {
-                    LinkKind::Dialed
+                let own_kind = LinkKind::Dialed(if discovered {
+                    DialTarget::Peer(id(peer))
                 } else {
-                    LinkKind::Static(index)
-                };
+                    DialTarget::Static(index)
+                });
                 let mut arrivals = [(own, own_kind), (theirs, LinkKind::Accepted)];
                 if !own_first {
                     arrivals.reverse();
@@ -1971,7 +2077,7 @@ fn a_link_given_up_for_the_one_the_peer_dialed_leaves_the_target_served_and_back
         let index = d.add_static(Time::ZERO);
         assert_eq!(static_dials(&drain(&mut d)), vec![index]);
         let mut arrivals = [
-            (mine, LinkKind::Static(index)),
+            (mine, LinkKind::Dialed(DialTarget::Static(index))),
             (theirs, LinkKind::Accepted),
         ];
         if !own_first {
@@ -2031,7 +2137,13 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
     let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
     let index = d.add_static(Time::ZERO);
-    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Static(index)));
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        None,
+        LinkKind::Dialed(DialTarget::Static(index))
+    ));
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "a")?);
     assert_eq!(dials(&drain(&mut d)), vec![]);
     d.link_down(Time::from_millis(20_000), link(1));

@@ -6,7 +6,9 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{AttachmentId, Core, CoreConfig, CoreOutput, LinkKind};
+use messaging_proto::{
+    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LinkKind, StaticId,
+};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
@@ -63,7 +65,7 @@ struct Medium {
 enum Origin {
     Dialed,
     Fixture {
-        statics: [Option<usize>; 2],
+        statics: [Option<StaticId>; 2],
         cut: bool,
     },
 }
@@ -113,7 +115,7 @@ impl SimLink {
         }
     }
 
-    fn static_at(&self, end: usize) -> Option<usize> {
+    fn static_at(&self, end: usize) -> Option<StaticId> {
         match self.origin {
             Origin::Fixture {
                 statics: [at_a, _], ..
@@ -135,13 +137,8 @@ enum Datagram {
     },
     Dial {
         from: usize,
-        to: Option<usize>,
-        peer: NodeId,
+        target: DialTarget,
         addrs: Vec<(AttachmentId, AddrList)>,
-    },
-    DialStatic {
-        from: usize,
-        index: usize,
     },
     Expire {
         link: LinkId,
@@ -552,9 +549,7 @@ impl Sim {
         }
         self.datagrams.retain(|_, d| match d {
             Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
-            Datagram::Dial { from, .. }
-            | Datagram::DialStatic { from, .. }
-            | Datagram::Free { from, .. } => *from != i,
+            Datagram::Dial { from, .. } | Datagram::Free { from, .. } => *from != i,
             Datagram::Expire { .. } => true,
         });
         self.refresh_timer(i);
@@ -1347,7 +1342,8 @@ impl Sim {
             let Some(core) = self.nodes.get_mut(end) else {
                 continue;
             };
-            match core.link_up(now, &key, attachment, LinkKind::Static(index)) {
+            let kind = LinkKind::Dialed(DialTarget::Static(index));
+            match core.link_up(now, &key, attachment, kind) {
                 Ok((local, _)) => *slot = Some(local),
                 Err(_) => self.refusals += 1,
             }
@@ -1511,9 +1507,9 @@ impl Sim {
                     });
                     self.on_diagnostic(i, diagnostic);
                 }
-                output @ (CoreOutput::Announce { .. }
-                | CoreOutput::Dial { .. }
-                | CoreOutput::DialStatic { .. }) => scheduled.push(output),
+                output @ (CoreOutput::Announce { .. } | CoreOutput::Dial { .. }) => {
+                    scheduled.push(output);
+                }
             }
         }
         progressed
@@ -1636,9 +1632,10 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            CoreOutput::Dial { peer, addrs } => {
-                let to = self.index_of.get(&peer).copied();
-                if let Some(to) = to {
+            CoreOutput::Dial { target, addrs } => {
+                if let DialTarget::Peer(peer) = target
+                    && let Some(to) = self.index_of.get(&peer).copied()
+                {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
                 }
                 let arrival = self.now.plus_millis(DIAL_MS);
@@ -1646,18 +1643,9 @@ impl Sim {
                     (arrival, self.next_event),
                     Datagram::Dial {
                         from,
-                        to,
-                        peer,
+                        target,
                         addrs,
                     },
-                );
-                self.next_event += 1;
-            }
-            CoreOutput::DialStatic { index } => {
-                let arrival = self.now.plus_millis(DIAL_MS);
-                self.datagrams.insert(
-                    (arrival, self.next_event),
-                    Datagram::DialStatic { from, index },
                 );
                 self.next_event += 1;
             }
@@ -1665,14 +1653,14 @@ impl Sim {
         }
     }
 
-    fn fixture_of(&self, end: usize, index: usize) -> Option<LinkId> {
+    fn fixture_of(&self, end: usize, index: StaticId) -> Option<LinkId> {
         self.links
             .iter()
             .find(|(_, l)| l.static_at(end) == Some(index))
             .map(|(id, _)| *id)
     }
 
-    fn dial_static(&mut self, from: usize, index: usize) {
+    fn dial_static(&mut self, from: usize, index: StaticId) {
         if !self.is_running(from) {
             return;
         }
@@ -1694,9 +1682,23 @@ impl Sim {
             self.set_up(link);
             return;
         }
+        self.dial_failed(from, DialTarget::Static(index));
+    }
+
+    fn dial_peer(&mut self, from: usize, peer: NodeId, addrs: &[(AttachmentId, AddrList)]) {
+        let to = self.index_of.get(&peer).copied();
+        let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, addrs)?)));
+        if let Some((to, medium)) = reached {
+            self.admit(from, to, peer, medium);
+        } else {
+            self.dial_failed(from, DialTarget::Peer(peer));
+        }
+    }
+
+    fn dial_failed(&mut self, from: usize, target: DialTarget) {
         let now = self.now;
         if let Some(core) = self.nodes.get_mut(from) {
-            core.static_dial_failed(now, index);
+            core.dial_failed(now, target, DialFailure::Unreachable);
         }
         self.drain(from);
     }
@@ -1722,21 +1724,14 @@ impl Sim {
             }
             Datagram::Dial {
                 from,
-                to,
-                peer,
+                target: DialTarget::Static(index),
+                ..
+            } => self.dial_static(from, index),
+            Datagram::Dial {
+                from,
+                target: DialTarget::Peer(peer),
                 addrs,
-            } => {
-                let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, &addrs)?)));
-                if let Some((to, medium)) = reached {
-                    self.admit(from, to, medium);
-                } else {
-                    if let Some(core) = self.nodes.get_mut(from) {
-                        core.dial_failed(now, peer);
-                    }
-                    self.drain(from);
-                }
-            }
-            Datagram::DialStatic { from, index } => self.dial_static(from, index),
+            } => self.dial_peer(from, peer, &addrs),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links
@@ -1778,16 +1773,17 @@ impl Sim {
         })
     }
 
-    fn admit(&mut self, from: usize, to: usize, medium: usize) {
+    fn admit(&mut self, from: usize, to: usize, peer: NodeId, medium: usize) {
         let now = self.now;
         let (Some(from_key), Some(to_key)) = (self.key_of(from), self.key_of(to)) else {
             return;
         };
         let attachment = attachment_of(medium);
+        let kind = LinkKind::Dialed(DialTarget::Peer(peer));
         let Some(Ok((at_from, _))) = self
             .nodes
             .get_mut(from)
-            .map(|core| core.link_up(now, &to_key, attachment, LinkKind::Dialed))
+            .map(|core| core.link_up(now, &to_key, attachment, kind))
         else {
             self.refusals += 1;
             self.drain(from);
@@ -1861,7 +1857,8 @@ impl Sim {
             if !up {
                 continue;
             }
-            match key.map(|key| core.link_up(now, &key, None, LinkKind::Static(index))) {
+            let kind = LinkKind::Dialed(DialTarget::Static(index));
+            match key.map(|key| core.link_up(now, &key, None, kind)) {
                 Some(Ok((local, _))) => {
                     if let Some(slot) = l.ends.get_mut(side) {
                         *slot = Some(local);
