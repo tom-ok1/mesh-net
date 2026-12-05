@@ -14,7 +14,7 @@ use messaging_proto::{
     Diagnostic, LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
     Timeout, Unroutable,
 };
-use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
+use messaging_wire::{Class, Data, Event, Frame, Hello, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
 fn stranger() -> messaging_wire::NodeId {
     messaging_wire::NodeId::from_raw(99)
@@ -356,6 +356,48 @@ fn a_copy_sent_on_a_link_that_went_down_is_sent_again_at_once() -> TestResult {
     assert_ne!(other, first);
     assert!(!events(&out).contains(&Event::Unreachable(target)));
     assert_eq!(copies(&out), vec![(other, 59_800)]);
+    Ok(())
+}
+
+/// A copy is sent again at once when the peer it was sent through stops being
+/// adjacent, though the link it left on stays up.
+#[test]
+fn a_copy_sent_through_a_peer_that_stopped_being_adjacent_is_sent_again_at_once() -> TestResult {
+    let mut h = two_routes_to_2()?;
+    let target = h.id(2);
+    let first = h.node.next_hop(&target).ok_or("no route to 2")?;
+    h.node.request(h.now, target, None, payload(b"x"), 60_000)?;
+    assert_eq!(copies(&h.drain()), vec![(first, 60_000)]);
+
+    h.advance(200);
+    let unheard = Frame::Hello(Hello { heard: false });
+    h.node.receive(h.now, first, &unheard.encode());
+    let out = h.drain();
+    assert!(!h.node.is_adjacent(first));
+    let other = h.node.next_hop(&target).ok_or("no other route to 2")?;
+    assert_ne!(other, first);
+    assert_eq!(copies(&out), vec![(other, 59_800)]);
+    assert_eq!(h.node.counters().request_retransmissions, 1);
+    Ok(())
+}
+
+/// A copy is not sent again when the link it left on ends while its peer stays
+/// adjacent over another link: the next copy is the retry, on that link.
+#[test]
+fn a_copy_whose_link_ended_while_its_peer_stays_adjacent_waits_for_its_retry() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.adjacent(4, 1);
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 60_000)?;
+    assert_eq!(copies(&h.drain()), vec![(LinkId::from_raw(1), 60_000)]);
+
+    h.advance(200);
+    let out = h.link_down(1);
+    assert_eq!(copies(&out), vec![]);
+    assert_eq!(h.node.counters().request_retransmissions, 0);
+    let retried = h.advance(800);
+    assert_eq!(copies(&retried), vec![(LinkId::from_raw(4), 59_000)]);
     Ok(())
 }
 

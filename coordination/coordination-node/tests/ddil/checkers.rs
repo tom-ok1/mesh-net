@@ -774,7 +774,7 @@ pub(crate) fn l5(transcript: &Transcript) -> Verdict {
 }
 
 /// L6: `links_ended_full_queue` rises only where a link can carry less than is
-/// queued for it, and a link so ended is made again. From a transcript that is: on
+/// queued for its peer, and a link so ended is made again. From a transcript that is: on
 /// links with no rate the counter never rises (a radio with no rate never makes a
 /// writer wait), and after a rise on a limited link the node lists every peer it
 /// listed adjacent before, still in range and running, adjacent again within

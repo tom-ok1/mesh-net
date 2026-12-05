@@ -9,6 +9,9 @@ impl Node {
         if origin == self.node_id() {
             return;
         }
+        let Some(peer) = self.adjacencies.peer(link) else {
+            return;
+        };
         let (held_seq, held_run) = self.held(origin);
         let request = LsaRequest {
             origin,
@@ -16,7 +19,7 @@ impl Node {
             held_run,
             ttl: self.config.default_ttl,
         };
-        if self.place_lsa_request(link, request) {
+        if self.place_lsa_request(peer, request) {
             self.diagnose(Diagnostic::LsaRequested {
                 origin,
                 held_seq,
@@ -38,6 +41,9 @@ impl Node {
             link,
             reason,
         };
+        let Some(asking) = self.adjacencies.peer(link) else {
+            return;
+        };
         let me = self.node_id();
         if origin != me && !self.members.contains(&origin) {
             self.diagnose(dropped(LsaRequestDrop::Untrusted));
@@ -52,7 +58,7 @@ impl Node {
         });
         if let Some(entry) = newer.cloned() {
             let seq = entry.lsa.body().seq;
-            self.queue_lsa(link, entry);
+            self.queue_lsa(asking, entry);
             self.diagnose(Diagnostic::LsaRequestAnswered {
                 origin,
                 held_seq,
@@ -65,7 +71,7 @@ impl Node {
             self.diagnose(dropped(LsaRequestDrop::NotNewer));
             return;
         }
-        let Some(to) = self.next_hop(&origin) else {
+        let Some((peer, to)) = self.next_step(origin) else {
             self.diagnose(dropped(LsaRequestDrop::NoRoute));
             return;
         };
@@ -77,7 +83,7 @@ impl Node {
             ttl: request.ttl - 1,
             ..request
         };
-        if self.place_lsa_request(to, onward) {
+        if self.place_lsa_request(peer, onward) {
             self.diagnose(Diagnostic::LsaRequestForwarded {
                 origin,
                 held_seq,
@@ -96,22 +102,22 @@ impl Node {
         })
     }
 
-    fn place_lsa_request(&mut self, link: LinkId, request: LsaRequest) -> bool {
+    fn place_lsa_request(&mut self, peer: NodeId, request: LsaRequest) -> bool {
         let now = self.latest;
         let interval_ms = self.config.hello_interval_ms;
-        let Some(state) = self.adjacencies.get_mut(link) else {
+        let Some(adjacency) = self.adjacencies.adjacency_mut(peer) else {
             return false;
         };
-        state
+        adjacency
             .asked
             .retain(|_, at| now.millis_since(*at) < interval_ms);
-        if state.asked.contains_key(&request.origin)
-            || state.schedule.has_lsa_request(request.origin)
+        if adjacency.asked.contains_key(&request.origin)
+            || adjacency.queue.has_lsa_request(request.origin)
         {
             return false;
         }
-        state.asked.insert(request.origin, now);
-        state.schedule.queue_lsa_request(request);
+        adjacency.asked.insert(request.origin, now);
+        adjacency.queue.queue_lsa_request(request);
         true
     }
 }

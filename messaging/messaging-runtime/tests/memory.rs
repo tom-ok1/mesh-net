@@ -560,7 +560,7 @@ fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
     mesh_of(n, dials, MESH_PROTO)
 }
 
-/// A mesh whose links end once the messages waiting for one pass
+/// A mesh whose links to a peer end once the messages waiting for the peer pass
 /// `link_message_bytes` (S7).
 fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> TestResult<Mesh> {
     mesh_of(
@@ -1227,7 +1227,7 @@ async fn the_65th_pattern_is_refused() -> TestResult {
 }
 
 /// S6, S8: behind a stalled link, publishes of one topic wait as one, the
-/// newest, and when the publishes of many topics pass the limit of the link the one
+/// newest, and when the publishes of many topics pass the limit for the peer the one
 /// that waited longest is dropped. Each is counted and the link stays.
 #[tokio::test(start_paused = true)]
 async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
@@ -2135,8 +2135,8 @@ async fn a_full_writer_queue_ends_the_link_for_a_request_and_it_is_redialed_afte
 const RESPONSE_LEN: usize = 200;
 
 /// L6, S4, S7: responses to one request behind a stalled link
-/// wait as one, the newest; responses to as many requests as pass the limit of the
-/// link end it, and it is dialed again no sooner than its backoff allows.
+/// wait as one, the newest; responses to as many requests as pass the limit for the
+/// peer end the link, and it is dialed again no sooner than its backoff allows.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_ends_the_link_for_a_response_and_it_is_redialed_after_the_delay()
 -> TestResult {
@@ -2251,9 +2251,9 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
     Ok(())
 }
 
-/// N5, S14: a link ended because its messages passed their
-/// limit counts the frames waiting for it, the one that passed the limit among
-/// them, and the one being handed to it.
+/// N5, S14: a link ended because the messages for its peer passed their
+/// limit counts the frames waiting for the peer, the one that passed the limit among
+/// them, and the one being handed to the link.
 #[tokio::test(start_paused = true)]
 async fn a_full_writer_queue_counts_the_frames_it_had_not_sent() -> TestResult {
     let Mesh {

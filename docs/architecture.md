@@ -166,11 +166,22 @@ and leaves as an output:
 - inputs: received frames, link up/down events, timer expiries, the current time, random values
 - outputs: frames to send, timers to arm, payloads to deliver, links to open/close,
   and a diagnostic for each message dropped, including each frame the
-  schedule of a link replaces, drops or leaves unsent
+  queue of a peer replaces, drops or leaves unsent
 
 This is what makes deterministic simulation (messaging-sim) and model checking possible.
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
 (R-016, ast-grep), and forbidden calls anywhere outside sanctioned sites (R-001..R-005, clippy).
+
+Every link to one peer belongs to one adjacency, which is up while one of its links is
+two-way. A link keeps only its Hello state and its dead interval. What waits for the
+peer (LSAs, LSA requests, requests, responses, notifications, publishes) waits once,
+in the queue of the adjacency, within the byte limits `link_message_bytes` and
+`link_publish_bytes`. Only the selected link, the lowest two-way one, takes from it,
+so a link that ends while another stays two-way leaves nothing behind. The queue ends,
+and what it held is counted unsent, when the last link to the peer ends; messages that
+pass their limit end every link to the peer. An LSA goes once to each adjacent peer but
+the one it came from, the LSDB once to a peer that becomes adjacent, and a request is
+sent again when the peer it went through is no longer adjacent.
 
 ## <a id="tracing"></a>Tracing
 

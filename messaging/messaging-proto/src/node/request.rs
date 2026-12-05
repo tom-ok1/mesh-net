@@ -4,7 +4,7 @@ use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, RequestId, ResponseToken,
 };
 
-use super::{LinkId, Node};
+use super::Node;
 use crate::diagnostic::{Diagnostic, Timeout};
 use crate::message::{
     MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, RETRY_FIRST_MS,
@@ -22,7 +22,7 @@ struct Pending {
     interval_ms: u64,
     restart_interval: bool,
     sent: bool,
-    sent_via: Option<LinkId>,
+    sent_via: Option<NodeId>,
     local: bool,
 }
 
@@ -128,10 +128,10 @@ impl Node {
     pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
-        let link = if dst == self.node_id() {
+        let peer = if dst == self.node_id() {
             None
         } else {
-            Some(self.next_hop(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.next_peer(dst)?)
         };
         let stamp = token
             .channel()
@@ -145,7 +145,7 @@ impl Node {
             channel: stamp,
             payload,
         };
-        self.dispatch(link, data);
+        self.dispatch(peer, data);
         self.settle();
         Ok(())
     }
@@ -224,14 +224,14 @@ impl Node {
             .requests
             .pending
             .get(&id)
-            .and_then(|p| self.next_hop(&p.dst));
+            .and_then(|p| self.next_step(p.dst));
         let Some(p) = self.requests.pending.get_mut(&id) else {
             return;
         };
         if p.local || p.deadline <= now {
             return;
         }
-        let Some(link) = route else {
+        let Some((peer, link)) = route else {
             p.next_attempt = None;
             p.restart_interval = true;
             p.sent_via = None;
@@ -249,7 +249,7 @@ impl Node {
         };
         p.restart_interval = false;
         p.next_attempt = Some(now.plus_millis(p.interval_ms));
-        p.sent_via = Some(link);
+        p.sent_via = Some(peer);
         let again = p.sent;
         p.sent = true;
         let deadline = p.deadline;
@@ -265,7 +265,7 @@ impl Node {
             channel: p.stamp,
             payload: p.payload.clone(),
         };
-        self.queue_message(link, data, Some(deadline));
+        self.queue_message(peer, data, Some(deadline));
         if again {
             self.diagnose(Diagnostic::Retransmitted {
                 request: id,
@@ -299,8 +299,8 @@ impl Node {
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for link in self.adjacencies.links_mut() {
-            link.schedule.remove_copy(me, id, at_deadline, &mut report);
+        for queue in self.adjacencies.queues_mut() {
+            queue.remove_copy(me, id, at_deadline, &mut report);
         }
     }
 
@@ -341,7 +341,7 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|l| !self.adjacencies.contains(l)))
+                        || p.sent_via.is_some_and(|peer| !self.adjacencies.is_up(peer)))
             })
             .map(|(id, _)| *id)
             .collect();

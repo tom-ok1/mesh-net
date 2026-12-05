@@ -173,14 +173,15 @@ message MessagingCounters {
   uint64 notices_dropped = 3;
   // Batches of discovery announcements the beacon could not send fast enough.
   uint64 announcements_dropped = 4;
-  // Frames this node took for a link and had not handed to it when the link ended.
+  // Frames not sent when a link ended: the Hello the link owed, the frames its
+  // writer held and, when it was the last link to its peer, what waited for the peer.
   uint64 frames_unsent_at_link_end = 5;
   // Links ended because the requests, responses and notifications waiting for
-  // them passed their limit in bytes.
+  // their peer passed their limit in bytes; every link to that peer ends.
   uint64 links_ended_full_queue = 6;
-  // Publishes that waited at a link and were replaced by a newer one of their
+  // Publishes that waited for a peer and were replaced by a newer one of their
   // origin and topic, were older than the one waiting, or were dropped to keep
-  // the publishes of a link under their limit.
+  // the publishes for a peer under their limit.
   uint64 publishes_dropped = 7;
   // Requests that ended at their deadline or to make room.
   uint64 requests_timed_out = 8;
@@ -204,18 +205,19 @@ message MessagingCounters {
   uint64 frames_unroutable = 17;
   // Frames that did not decode.
   uint64 frames_malformed = 18;
-  // LSAs that waited at a link and were dropped for a newer one of their origin.
+  // LSAs that waited for a peer and were dropped for a newer one of their origin.
   uint64 lsas_replaced = 19;
-  // LSAs whose lifetime was gone when their link could take them.
+  // LSAs whose lifetime was gone when a link to their peer could take them.
   uint64 lsas_expired_unsent = 20;
-  // Copies of a request that waited at a link and were replaced by a newer copy.
+  // Copies of a request that waited for a peer and were replaced by a newer copy.
   uint64 request_copies_replaced = 21;
-  // Responses that waited at a link and were replaced by a newer response to
+  // Responses that waited for a peer and were replaced by a newer response to
   // the same request.
   uint64 responses_replaced = 22;
-  // Copies of requests that had no time left when their link could take them.
+  // Copies of requests that had no time left when a link to their peer could take
+  // them.
   uint64 request_copies_expired = 23;
-  // Copies of this node's requests that waited at a link when their request
+  // Copies of this node's requests that waited for a peer when their request
   // ended other than at its deadline.
   uint64 request_copies_ended = 24;
   // Requests this node made for the LSA of a node it heard a newer run of.

@@ -7,8 +7,8 @@
 //! sockets do not follow paused time; the radio does the waiting.
 //!
 //! Each node publishes more than the link carries, on topics the other subscribes to,
-//! and notifies the other now and then, so the schedule of each end always has a frame
-//! to hand over and the Hellos of the link wait behind what the link holds. The runtime
+//! and notifies the other now and then, so the queue of each end for the other always
+//! has a frame to hand over and the Hellos of the link wait behind what the link holds. The runtime
 //! ends a link that decodes no frame from its peer for 4 s; a node that hears no
 //! publish for [`LONGEST_SILENCE`] has come within reach of that.
 //!

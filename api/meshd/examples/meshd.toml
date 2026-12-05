@@ -92,10 +92,11 @@ lsa_holddown_ms = 1000
 # mesh.
 default_ttl = 64
 # The most bytes of requests, responses and notifications that may wait for one
-# link; a link they pass it on is ended.
+# peer, whichever of its links takes them; when they pass it, every link to the
+# peer is ended.
 link_message_bytes = 4194304
-# The most bytes of publishes that may wait for one link; beyond it the one
-# that waited longest is dropped.
+# The most bytes of publishes that may wait for one peer, whichever of its links
+# takes them; beyond it the one that waited longest is dropped.
 link_publish_bytes = 1048576
 
 [link]

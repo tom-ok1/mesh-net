@@ -892,8 +892,8 @@ fn publish_len(topic: &[u8]) -> TestResult<usize> {
     .encoded_len())
 }
 
-/// S7: the messages waiting for a stalled link pass its limit in bytes,
-/// which is what `full-queue` names now.
+/// S7: the messages waiting for a peer behind a stalled link pass their limit in
+/// bytes, which is what `full-queue` names now.
 #[tokio::test(start_paused = true)]
 async fn a_link_ended_at_a_full_writer_queue_warns_and_closes_with_full_queue() -> TestResult {
     let (capture, _guard) = Capture::install();
@@ -943,11 +943,12 @@ async fn stalled_toward_a_subscriber(plan: &Plan) -> TestResult<Running> {
     Ok(running)
 }
 
-/// S6: a publish replaced at a link by a newer one of its
-/// topic is the protocol working on a thin link, one DEBUG that names it in the span
-/// of the link, and no WARN.
+/// S6: a publish replaced, while it waited for a peer, by a newer one of its
+/// topic is the protocol working on a thin link, one DEBUG in the span of the node
+/// that names it and the peer, and no WARN.
 #[tokio::test(start_paused = true)]
-async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn() -> TestResult {
+async fn a_publish_replaced_while_it_waited_for_a_peer_debugs_naming_the_peer_and_does_not_warn()
+-> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
     let ids = plan.ids.clone();
@@ -961,21 +962,24 @@ async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn()
     assert!(dropped > 0, "no publish was replaced");
 
     let seen = capture.seen();
-    let (link, _) = link_span(&seen, ids[0], ids[1], 0).ok_or("no link span")?;
     let events: Vec<_> = seen.events_saying("publish dropped").collect();
     assert_eq!(u64::try_from(events.len())?, dropped);
-    let origin = ids[0].to_string();
+    let (me, origin, peer) = (ids[0].to_string(), ids[0].to_string(), ids[1].to_string());
     for event in &events {
         assert_eq!(
             (
                 event.level,
-                event.span,
+                seen.node_of(event.span),
+                seen.ancestor_named(event.span, "link"),
+                event.field("peer"),
                 event.field("origin"),
                 event.field("reason")
             ),
             (
                 Level::DEBUG,
-                Some(link),
+                Some(me.as_str()),
+                None,
+                Some(peer.as_str()),
                 Some(origin.as_str()),
                 Some("replaced")
             ),
@@ -993,10 +997,11 @@ async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn()
 }
 
 /// S8: the publish dropped because the publishes waiting
-/// for a link passed its limit in bytes is lost with nothing newer standing for it,
-/// one WARN with the reason `full-queue` that names it, in the span of the link.
+/// for a peer passed their limit in bytes is lost with nothing newer standing for it,
+/// one WARN with the reason `full-queue` in the span of the node that names it and the
+/// peer.
 #[tokio::test(start_paused = true)]
-async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -> TestResult {
+async fn a_publish_dropped_at_the_byte_limit_for_a_peer_warns_with_full_queue() -> TestResult {
     let (capture, _guard) = Capture::install();
     let len = publish_len(b"tp0")?;
     let plan = Plan::new(
@@ -1018,17 +1023,28 @@ async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -
     assert!(status.publishes_dropped > 0, "{status:?}");
 
     let seen = capture.seen();
-    let (link, _) = link_span(&seen, ids[0], ids[1], 0).ok_or("no link span")?;
     let warned: Vec<_> = seen
         .events_saying("publish dropped")
         .filter(|e| e.level == Level::WARN)
         .collect();
     assert_eq!(u64::try_from(warned.len())?, status.publishes_dropped);
-    let origin = ids[0].to_string();
+    let (me, origin, peer) = (ids[0].to_string(), ids[0].to_string(), ids[1].to_string());
     for event in &warned {
         assert_eq!(
-            (event.span, event.field("origin"), event.field("reason")),
-            (Some(link), Some(origin.as_str()), Some("full-queue")),
+            (
+                seen.node_of(event.span),
+                seen.ancestor_named(event.span, "link"),
+                event.field("peer"),
+                event.field("origin"),
+                event.field("reason")
+            ),
+            (
+                Some(me.as_str()),
+                None,
+                Some(peer.as_str()),
+                Some(origin.as_str()),
+                Some("full-queue")
+            ),
             "{event:?}"
         );
         assert!(event.field("seq").is_some(), "{event:?}");
@@ -1036,7 +1052,7 @@ async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -
     Ok(())
 }
 
-/// S14: when a link ends, what its schedule still held is one
+/// S14: when the only link to a peer ends, what the queue of the peer still held is one
 /// WARN that counts the frames and the messages among them, and the frame its writer
 /// had taken and not sent is one WARN of the runtime, both in the span of the link.
 #[tokio::test(start_paused = true)]

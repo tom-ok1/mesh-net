@@ -1,5 +1,5 @@
-//! Links with a rate: what a node means to send waits in its schedule
-//! while the link sends, and the promises of the schedule hold under a load above
+//! Links with a rate: what a node means to send waits in the queue of its peer
+//! while the link sends, and the promises of the queue hold under a load above
 //! the rate.
 
 use std::collections::BTreeMap;
@@ -182,10 +182,11 @@ fn the_same_seed_gives_the_same_events_on_a_rated_link() -> TestResult {
 
 /// On a loaded line whose first link is cut while frames wait
 /// for it, every node still names as many messages of each kind as it counts; the
-/// publishes replaced on the way are named one by one, and what waited for the cut
-/// link is named once for the link, with every frame it counts.
+/// publishes replaced on the way are named one by one, and what waited for the peer
+/// behind the cut link, its only link, is named once for the link, with every frame
+/// it counts.
 #[test]
-fn what_the_schedule_drops_or_leaves_unsent_is_named_as_it_is_counted() -> TestResult {
+fn what_the_queue_drops_or_leaves_unsent_is_named_as_it_is_counted() -> TestResult {
     let mut sim = Sim::new(5, 3, Config::default())?;
     let near = sim.connect(0, 1);
     let far = sim.connect(1, 2);

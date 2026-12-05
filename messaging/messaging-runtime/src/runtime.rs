@@ -1173,59 +1173,46 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Diagnostic::PublishDropped {
                 origin,
                 seq,
-                link,
+                peer,
                 reason,
             } => {
-                let span = self.link_span(link);
                 let reason = publish_drop(reason);
                 if reason == Reason::FullQueue.as_str() {
-                    warn!(parent: &span, origin = %origin, seq, reason, "publish dropped");
+                    warn!(peer = %peer, origin = %origin, seq, reason, "publish dropped");
                 } else {
-                    debug!(parent: &span, origin = %origin, seq, reason, "publish dropped");
+                    debug!(peer = %peer, origin = %origin, seq, reason, "publish dropped");
                 }
             }
-            Diagnostic::LsaReplaced { origin, seq, link } => {
-                debug!(
-                    parent: &self.link_span(link),
-                    origin = %origin,
-                    seq,
-                    reason = "replaced",
-                    "lsa dropped"
-                );
+            Diagnostic::LsaReplaced { origin, seq, peer } => {
+                debug!(peer = %peer, origin = %origin, seq, reason = "replaced", "lsa dropped");
             }
-            Diagnostic::LsaExpired { origin, seq, link } => {
-                warn!(
-                    parent: &self.link_span(link),
-                    origin = %origin,
-                    seq,
-                    reason = "expired",
-                    "lsa dropped"
-                );
+            Diagnostic::LsaExpired { origin, seq, peer } => {
+                warn!(peer = %peer, origin = %origin, seq, reason = "expired", "lsa dropped");
             }
             Diagnostic::CopyReplaced {
                 src,
                 dst,
                 request,
-                link,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), link, "replaced"),
+                peer,
+            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "replaced"),
             Diagnostic::ResponseReplaced {
                 src,
                 dst,
                 request,
-                link,
-            } => self.unsent_copy(src, dst, MessageClass::Response(request), link, "replaced"),
+                peer,
+            } => self.unsent_copy(src, dst, MessageClass::Response(request), peer, "replaced"),
             Diagnostic::CopyExpired {
                 src,
                 dst,
                 request,
-                link,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), link, "expired"),
+                peer,
+            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "expired"),
             Diagnostic::CopyEnded {
                 src,
                 dst,
                 request,
-                link,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), link, "ended"),
+                peer,
+            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "ended"),
             Diagnostic::LinkFull { link } => {
                 self.full.insert(link);
             }
@@ -1273,7 +1260,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         src: NodeId,
         dst: NodeId,
         class: MessageClass,
-        link: LinkId,
+        peer: NodeId,
         reason: &'static str,
     ) {
         let own = match class {
@@ -1283,12 +1270,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             _ => None,
         };
         if let Some(span) = own {
-            debug!(parent: span, link = link.as_raw(), reason, "request copy dropped");
+            debug!(parent: span, peer = %peer, reason, "request copy dropped");
             return;
         }
         let named = Named::of(src, dst, class);
         debug!(
-            parent: &self.link_span(link),
+            peer = %peer,
             src = %named.src,
             dst = %named.dst,
             class = named.class,
