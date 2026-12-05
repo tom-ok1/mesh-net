@@ -109,6 +109,7 @@ fn fast(config: &mut LinkConfig<usize>) {
     };
     config.neighbours.backoff_min_ms = 200;
     config.neighbours.backoff_max_ms = 400;
+    config.neighbours.probe_max_ms = 400;
 }
 
 /// Starts nodes A and B, B dialing A, serves each on its own socket in a fresh

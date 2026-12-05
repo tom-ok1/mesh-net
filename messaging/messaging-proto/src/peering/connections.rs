@@ -14,7 +14,7 @@ use crate::time::Time;
 struct Schedule {
     next_attempt: Time,
     backoff_ms: u64,
-    retry_on_announce: bool,
+    failed: Option<DialFailure>,
 }
 
 #[derive(Debug)]
@@ -89,8 +89,11 @@ impl Connections {
         if !self.is_linked(links, peer) && !is_static && self.is_full(links) {
             return None;
         }
-        if let Some(DialTarget::Static(id)) = own_target {
+        if let Some(target @ DialTarget::Static(id)) = own_target {
             self.last_reached.insert(id, peer);
+            if let Some(schedule) = self.targets.get_mut(&target) {
+                schedule.failed = None;
+            }
         }
         let mut serves: BTreeSet<DialTarget> = dialed
             .into_iter()
@@ -135,20 +138,28 @@ impl Connections {
             if stable {
                 self.reset(target, now);
             } else {
-                self.back_off(now, target, false);
+                self.back_off(now, target, None);
             }
         }
         (!self.is_linked(links, link.peer)).then_some(link.peer)
     }
 
-    pub(super) fn dial_failed(&mut self, now: Time, target: DialTarget, _why: DialFailure) {
+    pub(super) fn dial_failed(&mut self, now: Time, target: DialTarget, why: DialFailure) {
         self.in_flight.remove(&target);
-        match target {
-            DialTarget::Static(_) => {
-                let soon = now.plus_millis(self.rng.jittered(self.config.backoff_min_ms));
-                self.reset(target, soon);
+        if let DialTarget::Static(id) = target {
+            self.last_reached.remove(&id);
+        }
+        self.back_off(now, target, Some(why));
+    }
+
+    pub(super) fn attachment_changed(&mut self, now: Time) {
+        let fresh = self.fresh(now);
+        for (target, schedule) in &mut self.targets {
+            if matches!(target, DialTarget::Static(_))
+                && schedule.failed == Some(DialFailure::Unreachable)
+            {
+                *schedule = fresh;
             }
-            DialTarget::Peer(_) => self.back_off(now, target, true),
         }
     }
 
@@ -160,7 +171,7 @@ impl Connections {
                 let waiting = self
                     .targets
                     .get(&DialTarget::Peer(peer))
-                    .is_some_and(|schedule| schedule.retry_on_announce);
+                    .is_some_and(|schedule| schedule.failed.is_some());
                 if waiting && known.is_addressed(peer) {
                     self.due_now(now, DialTarget::Peer(peer));
                 }
@@ -238,7 +249,7 @@ impl Connections {
         Schedule {
             next_attempt,
             backoff_ms: self.config.backoff_min_ms,
-            retry_on_announce: false,
+            failed: None,
         }
     }
 
@@ -249,14 +260,31 @@ impl Connections {
         }
     }
 
-    fn back_off(&mut self, now: Time, target: DialTarget, retry_on_announce: bool) {
-        let max = self.config.backoff_max_ms;
+    fn back_off(&mut self, now: Time, target: DialTarget, failed: Option<DialFailure>) {
+        let PeeringConfig {
+            backoff_min_ms,
+            backoff_max_ms,
+            probe_max_ms,
+            ..
+        } = self.config;
+        let (floor, cap) = match (target, failed) {
+            (DialTarget::Static(_), Some(DialFailure::Unreachable)) => {
+                (backoff_min_ms, probe_max_ms)
+            }
+            (DialTarget::Static(_), Some(DialFailure::Untrusted)) => {
+                (backoff_max_ms, backoff_max_ms)
+            }
+            (DialTarget::Static(_), None) | (DialTarget::Peer(_), _) => {
+                (backoff_min_ms, backoff_max_ms)
+            }
+        };
         if let Some(schedule) = self.targets.get_mut(&target) {
-            let delay = self.rng.jittered(schedule.backoff_ms);
+            let base = schedule.backoff_ms.max(floor).min(cap);
+            let delay = self.rng.jittered(base);
             *schedule = Schedule {
                 next_attempt: now.plus_millis(delay),
-                backoff_ms: schedule.backoff_ms.saturating_mul(2).min(max),
-                retry_on_announce,
+                backoff_ms: base.saturating_mul(2).min(cap),
+                failed,
             };
         }
     }
@@ -264,7 +292,7 @@ impl Connections {
     fn due_now(&mut self, now: Time, target: DialTarget) {
         if let Some(schedule) = self.targets.get_mut(&target) {
             schedule.next_attempt = now;
-            schedule.retry_on_announce = false;
+            schedule.failed = None;
         }
     }
 

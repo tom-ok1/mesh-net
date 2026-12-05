@@ -53,6 +53,7 @@ fn fast(config: &mut LinkConfig<usize>) {
     config.neighbours.select_hold_ms = 0;
     config.neighbours.backoff_min_ms = 100;
     config.neighbours.backoff_max_ms = 400;
+    config.neighbours.probe_max_ms = 400;
     config.neighbours.expiry_ms = 1_000;
 }
 

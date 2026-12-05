@@ -23,6 +23,7 @@ const FAST: &str = "
 enabled = false
 backoff_min_ms = 100
 backoff_max_ms = 200
+probe_max_ms = 200
 
 [protocol]
 hello_interval_ms = 100

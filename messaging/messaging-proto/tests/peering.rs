@@ -141,6 +141,11 @@ impl PeeringSide {
         self.core.dial_failed(now, target, DialFailure::Unreachable);
     }
 
+    /// The dial of `target` reached a key the link layer did not trust.
+    fn dial_untrusted(&mut self, now: Time, target: DialTarget) {
+        self.core.dial_failed(now, target, DialFailure::Untrusted);
+    }
+
     fn handle_timeout(&mut self, now: Time) {
         self.core.handle_timeout(now);
     }
@@ -196,6 +201,7 @@ const CONFIG: PeeringConfig = PeeringConfig {
     expiry_ms: 30_000,
     backoff_min_ms: 500,
     backoff_max_ms: 4_000,
+    probe_max_ms: 2_000,
     select_hold_ms: 0,
     max_neighbors: 10,
     stable_link_ms: 10_000,
@@ -519,32 +525,53 @@ impl Dialing {
     }
 }
 
-/// B: a static dial that could not connect says the address is not reachable now, not
-/// that a link to it is harmful: it is dialed again after the shortest backoff,
-/// jittered, however often it failed.
+/// B: a static address that cannot be reached costs a bounded number of dials: each
+/// failure doubles the backoff, jittered, from the shortest up to `probe_max_ms`.
 #[test]
-fn a_failed_static_dial_is_retried_after_the_shortest_backoff_however_often_it_failed() -> TestResult
-{
+fn a_static_address_that_cannot_be_reached_is_dialed_ever_more_rarely_up_to_the_probe_cap()
+-> TestResult {
+    let window_ms = 60_000;
     let mut t = Dialing::new(Kind::Static)?;
     let mut now = Time::ZERO;
+    let mut made = 1u64;
+    loop {
+        t.failed(now);
+        now = t.redialed(now, CONFIG.backoff_max_ms)?;
+        if now.millis_since(Time::ZERO) >= window_ms {
+            break;
+        }
+        made += 1;
+    }
+    let doublings = u64::from((CONFIG.probe_max_ms / CONFIG.backoff_min_ms).ilog2());
+    let most = window_ms / (CONFIG.probe_max_ms / 2) + doublings + 1;
+    assert!(
+        made <= most,
+        "{made} dials of a dead static address in {window_ms} ms, more than {most}"
+    );
+
+    let mut t = Dialing::new(Kind::Static)?;
+    let mut now = Time::ZERO;
+    let mut base = CONFIG.backoff_min_ms;
     for attempt in 0..8 {
         t.failed(now);
         let failed_at = now;
-        now = t.redialed(now, CONFIG.backoff_min_ms)?;
+        now = t.redialed(now, base)?;
         let wait = now.millis_since(failed_at);
         assert!(
-            wait >= CONFIG.backoff_min_ms / 2,
-            "attempt {attempt}: dialed again after {wait} ms"
+            (base / 2..base).contains(&wait),
+            "attempt {attempt}: dialed again after {wait} ms with base {base}"
         );
+        base = (base * 2).min(CONFIG.probe_max_ms);
     }
     Ok(())
 }
 
 /// B, C: a static dial that could not connect also says why the link before it was
-/// lost young: the address went away. It resets the backoff that flapping grew, so a
-/// link that comes and goes with range is dialed again soon in every contact.
+/// lost young: the address went away. It caps the backoff that flapping grew at
+/// `probe_max_ms`, so a link that comes and goes with range is dialed again within
+/// that in every contact.
 #[test]
-fn a_failed_static_dial_resets_the_backoff_that_flapping_grew() -> TestResult {
+fn a_failed_static_dial_caps_the_backoff_that_flapping_grew() -> TestResult {
     let short = CONFIG.stable_link_ms - 1;
     let mut t = Dialing::new(Kind::Static)?;
     let mut now = Time::ZERO;
@@ -553,30 +580,124 @@ fn a_failed_static_dial_resets_the_backoff_that_flapping_grew() -> TestResult {
         now = t.redialed(lost, CONFIG.backoff_max_ms)?;
     }
     t.failed(now);
-    now = t.redialed(now, CONFIG.backoff_min_ms)?;
+    now = t.redialed(now, CONFIG.probe_max_ms)?;
     let lost = t.linked_for(now, link(3), short)?;
-    let wait = t.redialed(lost, CONFIG.backoff_min_ms)?.millis_since(lost);
+    let wait = t.redialed(lost, CONFIG.probe_max_ms)?.millis_since(lost);
     assert!(
-        wait >= CONFIG.backoff_min_ms / 2,
+        wait >= CONFIG.probe_max_ms / 2,
         "dialed again {wait} ms after a flap that followed a failed dial"
     );
     Ok(())
 }
 
-/// A dial that reached a key its target does not name took no link: a key no member
-/// holds, for a static address or a peer, or another member's, for a peer. The node
-/// refuses it as untrusted and dials the target again.
+/// B: a static address that answered with a key the node does not trust waits the
+/// longest backoff, jittered, from the first such answer: only a change of
+/// configuration mends it, so neither repeating the dial nor an attachment does.
+#[test]
+fn a_static_address_that_answers_with_an_untrusted_key_is_dialed_again_after_the_longest_backoff()
+-> TestResult {
+    let stranger = public_key([0xaa; 32]);
+    for by_link_layer in [true, false] {
+        let mut t = Dialing::new(Kind::Static)?;
+        let mut now = Time::ZERO;
+        for attempt in 0..3 {
+            if by_link_layer {
+                t.d.dial_untrusted(now, t.target);
+            } else {
+                let reached =
+                    t.d.core
+                        .link_up(now, &stranger, None, LinkKind::Dialed(t.target));
+                assert_eq!(reached, Err(Refused::Untrusted));
+            }
+            if attempt == 1 {
+                t.d.attachment_up(now, ATTACHMENT2, addrs("another")?);
+            }
+            let answered = now;
+            now = t.redialed(now, CONFIG.backoff_max_ms)?;
+            let wait = now.millis_since(answered);
+            assert!(
+                wait >= CONFIG.backoff_max_ms / 2,
+                "link layer {by_link_layer}, attempt {attempt}: dialed again after {wait} ms"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// B: an attachment that comes up, or whose addresses change, may bring back a static
+/// address that could not be reached: it is dialed at once and its backoff starts
+/// over. An attachment announced again unchanged brings nothing.
+#[test]
+fn a_new_or_changed_attachment_dials_a_static_address_that_could_not_be_reached_at_once()
+-> TestResult {
+    let mut t = Dialing::new(Kind::Static)?;
+    let mut now = Time::ZERO;
+    for _ in 0..4 {
+        t.failed(now);
+        now = t.redialed(now, CONFIG.probe_max_ms)?;
+    }
+    let (low, _) = two_seeds_low_first();
+    for (attachment, addrs, changed) in [
+        (ATTACHMENT, addrs(&format!("addr-{low}"))?, false),
+        (ATTACHMENT2, addrs("new")?, true),
+        (ATTACHMENT, addrs("changed")?, true),
+    ] {
+        t.failed(now);
+        t.d.attachment_up(now, attachment, addrs);
+        let outputs = drain(&mut t.d);
+        assert_eq!(
+            t.dials_target(&outputs),
+            changed,
+            "{attachment:?}, changed {changed}: dialed at once"
+        );
+        if !changed {
+            now = t.redialed(now, CONFIG.probe_max_ms)?;
+            continue;
+        }
+        t.failed(now);
+        let failed_at = now;
+        now = t.redialed(now, CONFIG.backoff_min_ms)?;
+        assert!(
+            now.millis_since(failed_at) >= CONFIG.backoff_min_ms / 2,
+            "{attachment:?}: the backoff did not start over"
+        );
+    }
+    Ok(())
+}
+
+/// B: a stable link to a static address that ends may mean the address comes back
+/// soon: it is dialed at once, and the backoff its earlier failures grew starts over.
+#[test]
+fn a_stable_static_link_that_ends_starts_the_backoff_of_its_address_over() -> TestResult {
+    let mut t = Dialing::new(Kind::Static)?;
+    let mut now = Time::ZERO;
+    for _ in 0..4 {
+        t.failed(now);
+        now = t.redialed(now, CONFIG.probe_max_ms)?;
+    }
+    let lost = t.linked_for(now, link(1), CONFIG.stable_link_ms)?;
+    now = t.redialed(lost, 1)?;
+    t.failed(now);
+    let wait = t.redialed(now, CONFIG.backoff_min_ms)?.millis_since(now);
+    assert!(
+        wait >= CONFIG.backoff_min_ms / 2,
+        "dialed again after {wait} ms"
+    );
+    Ok(())
+}
+
+/// A dial of a peer that reached a key its target does not name took no link: a key
+/// no member holds, or another member's. The node refuses it as untrusted and dials
+/// the peer again, at the backoff of a peer that could not be reached.
 #[test]
 fn a_dial_that_reaches_a_key_its_target_does_not_name_is_refused_and_dialed_again() -> TestResult {
     let stranger = public_key([0xaa; 32]);
-    for kind in [Kind::Discovered, Kind::Static] {
-        let mut t = Dialing::new(kind)?;
-        let reached =
-            t.d.core
-                .link_up(Time::ZERO, &stranger, None, LinkKind::Dialed(t.target));
-        assert_eq!(reached, Err(Refused::Untrusted), "{kind:?}");
-        t.redialed(Time::ZERO, CONFIG.backoff_min_ms)?;
-    }
+    let mut t = Dialing::new(Kind::Discovered)?;
+    let reached =
+        t.d.core
+            .link_up(Time::ZERO, &stranger, None, LinkKind::Dialed(t.target));
+    assert_eq!(reached, Err(Refused::Untrusted));
+    t.redialed(Time::ZERO, CONFIG.backoff_min_ms)?;
 
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2, 3])?;
@@ -2183,6 +2304,48 @@ fn a_peer_a_static_address_no_longer_reaches_is_dialed_when_discovered() -> Test
     Ok(())
 }
 
+/// A static address that could not be reached no longer holds the peer it reached
+/// last: discovery dials that peer when it hears it. Once the address reaches the
+/// peer again it holds it again, and discovery leaves it alone.
+#[test]
+fn a_peer_a_dead_static_address_reached_is_dialed_when_discovered_until_the_address_reaches_it_again()
+-> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    let index = d.add_static(Time::ZERO);
+    let target = DialTarget::Static(index);
+    assert_eq!(static_dials(&drain(&mut d)), vec![index]);
+    assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Dialed(target)));
+    let lost = Time::from_millis(100);
+    d.link_down(lost, link(1));
+    let redialed = static_redial(&mut d, lost, index, CONFIG.backoff_min_ms)?;
+    d.dial_failed(redialed, target);
+
+    let heard = redialed.plus_millis(1);
+    d.receive(heard, ATTACHMENT, &announcement(high, 10, "a")?);
+    let out = run(&mut d, heard, heard.plus_millis(CONFIG.backoff_max_ms), 100);
+    assert_eq!(
+        dials(&out),
+        vec![(peer, addrs("a")?)],
+        "{high}, which the dead static address reached last, was not dialed"
+    );
+
+    let reached = heard.plus_millis(CONFIG.backoff_max_ms + 100);
+    d.dial_failed(reached, DialTarget::Peer(peer));
+    assert!(d.link_up(reached, link(2), peer, None, LinkKind::Dialed(target)));
+    let lost = reached.plus_millis(CONFIG.stable_link_ms);
+    d.link_down(lost, link(2));
+    d.receive(lost, ATTACHMENT, &announcement(high, 11, "a")?);
+    let out = run(&mut d, lost, lost.plus_millis(CONFIG.backoff_max_ms), 100);
+    assert_eq!(
+        dials(&out),
+        vec![],
+        "discovery dialed {high} while the static address held it again"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
     let default = PeeringConfig::default();
@@ -2226,6 +2389,20 @@ fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
         ),
         (
             PeeringConfig {
+                probe_max_ms: default.backoff_min_ms - 1,
+                ..default
+            },
+            "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+        ),
+        (
+            PeeringConfig {
+                probe_max_ms: default.backoff_max_ms + 1,
+                ..default
+            },
+            "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+        ),
+        (
+            PeeringConfig {
                 select_hold_ms: default.expiry_ms,
                 ..default
             },
@@ -2245,9 +2422,20 @@ fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
             "{broken:?}"
         );
     }
-    let at_the_limit = PeeringConfig {
-        expiry_ms: 2 * default.announce_interval_ms,
-        ..default
-    };
-    assert_eq!(at_the_limit.validate(), Ok(()));
+    for at_the_limit in [
+        PeeringConfig {
+            expiry_ms: 2 * default.announce_interval_ms,
+            ..default
+        },
+        PeeringConfig {
+            probe_max_ms: default.backoff_min_ms,
+            ..default
+        },
+        PeeringConfig {
+            probe_max_ms: default.backoff_max_ms,
+            ..default
+        },
+    ] {
+        assert_eq!(at_the_limit.validate(), Ok(()), "{at_the_limit:?}");
+    }
 }

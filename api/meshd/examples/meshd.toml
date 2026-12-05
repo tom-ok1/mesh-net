@@ -33,7 +33,7 @@ members = []
 members_files = []
 # Addresses to keep a link to whether or not discovery finds them, such as a
 # node across a router. They are dialed again at the pace of backoff_min_ms,
-# backoff_max_ms and stable_link_ms under [discovery]:
+# backoff_max_ms, probe_max_ms and stable_link_ms under [discovery]:
 #   dial = ["192.0.2.10:7300", "[2001:db8::10]:7300"]
 dial = []
 
@@ -55,13 +55,20 @@ startup_interval_ms = 250
 expiry_ms = 15000
 # The shortest and the longest delay before a neighbour or an address of `dial`
 # is dialed again. A link that goes down young doubles the delay, up to the
-# longest, so a flapping link is dialed ever more rarely. An address of `dial`
-# that could not be reached is tried again after about the shortest, which
-# resets the delay; a neighbour that could not be reached doubles it and is
-# tried again at once when it announces itself. The first must be positive and
-# the second no shorter.
+# longest, so a flapping link is dialed ever more rarely. A neighbour that could
+# not be reached doubles it and is tried again at once when it announces itself.
+# An address of `dial` whose handshake failed for a key, its own or this node's,
+# waits the longest each time. The first must be positive and the second no
+# shorter.
 backoff_min_ms = 500
 backoff_max_ms = 30000
+# The longest delay before an address of `dial` that could not be reached is
+# tried again: each failure doubles the delay up to this, so a dead address is
+# dialed about once in this long and its link is back within this long of the
+# address. An interface that comes up or changes its addresses tries it again
+# at once. At least backoff_min_ms, which probes as often as the shortest delay
+# allows, and at most backoff_max_ms.
+probe_max_ms = 2000
 # How long a neighbour heard for the first time must stay known before it is
 # dialed.
 select_hold_ms = 1000

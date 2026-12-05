@@ -493,6 +493,14 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         Err("invalid peering config: backoff_max_ms must be at least backoff_min_ms".to_owned())
     );
     config.tuning.neighbours.backoff_max_ms = 500;
+    assert_eq!(
+        config.tuning.validate().map_err(|e| e.to_string()),
+        Err(
+            "invalid peering config: probe_max_ms must lie between backoff_min_ms and backoff_max_ms"
+                .to_owned()
+        )
+    );
+    config.tuning.neighbours.probe_max_ms = 500;
     config.tuning.validate()?;
     let started = coordination_node::start(config)?;
     assert_eq!(started.node_id, node_id([67; 32]));

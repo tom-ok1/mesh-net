@@ -240,13 +240,17 @@ fn peering(rng: &mut Rng) -> PeeringConfig {
     let announce_interval_ms = rng.range(100, 1_500);
     let expiry_ms = announce_interval_ms * rng.range(2, 5);
     let backoff_min_ms = rng.range(20, 400);
+    let startup_announces = u8::try_from(rng.range(0, 3)).unwrap_or(0);
+    let startup_interval_ms = rng.range(20, 300);
+    let backoff_max_ms = backoff_min_ms * rng.range(1, 20);
     PeeringConfig {
         announce_interval_ms,
-        startup_announces: u8::try_from(rng.range(0, 3)).unwrap_or(0),
-        startup_interval_ms: rng.range(20, 300),
+        startup_announces,
+        startup_interval_ms,
         expiry_ms,
         backoff_min_ms,
-        backoff_max_ms: backoff_min_ms * rng.range(1, 20),
+        backoff_max_ms,
+        probe_max_ms: (backoff_min_ms * 4).min(backoff_max_ms),
         select_hold_ms: rng.range(0, 1_000.min(expiry_ms - 1)),
         max_neighbors: usize::try_from(rng.range(1, 4)).unwrap_or(1),
         stable_link_ms: if rng.chance(20) {

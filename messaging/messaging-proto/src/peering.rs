@@ -27,6 +27,7 @@ pub struct PeeringConfig {
     pub expiry_ms: u64,
     pub backoff_min_ms: u64,
     pub backoff_max_ms: u64,
+    pub probe_max_ms: u64,
     pub select_hold_ms: u64,
     pub max_neighbors: usize,
     pub stable_link_ms: u64,
@@ -41,6 +42,7 @@ impl Default for PeeringConfig {
             expiry_ms: 15_000,
             backoff_min_ms: 500,
             backoff_max_ms: 30_000,
+            probe_max_ms: 2_000,
             select_hold_ms: 1_000,
             max_neighbors: 10,
             stable_link_ms: 10_000,
@@ -67,6 +69,10 @@ impl PeeringConfig {
             (
                 self.backoff_max_ms >= self.backoff_min_ms,
                 "backoff_max_ms must be at least backoff_min_ms",
+            ),
+            (
+                (self.backoff_min_ms..=self.backoff_max_ms).contains(&self.probe_max_ms),
+                "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
             ),
             (
                 self.select_hold_ms < self.expiry_ms,
@@ -195,6 +201,7 @@ impl Peering {
         links: &Links,
     ) {
         if self.announcements.attachment_up(now, attachment, addrs) {
+            self.connections.attachment_changed(now);
             self.handle_timeout(now, links);
         }
     }

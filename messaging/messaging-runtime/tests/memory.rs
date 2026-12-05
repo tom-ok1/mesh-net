@@ -84,6 +84,9 @@ struct Net {
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
     /// The pairs out of range: a dial between them fails.
     apart: BTreeSet<(usize, usize)>,
+    /// The pairs whose dial the link layer refuses as untrusted, as TLS refuses a key
+    /// no member record holds.
+    untrusted: BTreeSet<(usize, usize)>,
     /// How often each node dialed each address, failed dials included.
     attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
@@ -136,6 +139,9 @@ impl Transport for MemTransport {
         let pair = (self.me.min(*addr), self.me.max(*addr));
         if net.apart.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Transport));
+        }
+        if net.untrusted.contains(&pair) {
+            return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
         let attachment = net.attachment.map(Attachment::from_index);
         let remote = Link {
@@ -831,34 +837,81 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
 }
 
 /// B: a static dial that keeps failing says the address is not reachable now, not
-/// that a link to it is harmful: it is tried again after the shortest backoff,
-/// jittered, however long it kept failing, so the link is back soon after the
-/// address is.
+/// that a link to it is harmful: it is tried again ever more rarely, jittered, up to
+/// `probe_max_ms`, however long it kept failing, so the link is back within about that
+/// of the address, after an outage of a minute as after one of ten.
 #[tokio::test(start_paused = true)]
-async fn a_static_dial_that_keeps_failing_is_tried_again_after_the_shortest_backoff() -> TestResult
-{
-    let Mesh {
-        mut running,
-        ids,
-        net,
-        plan,
-    } = mesh(2, &[(0, 1)]).unwrap();
-    out_of_range(&net, 0, 1).unwrap();
+async fn a_static_dial_that_keeps_failing_is_tried_ever_more_rarely_up_to_the_probe_cap()
+-> TestResult {
     let window_ms = 60_000;
-    running.advance(window_ms).await?;
-    let made = attempts(&net, 0, 1)?;
-    let min = plan.neighbours.backoff_min_ms;
-    let (fewest, most) = (window_ms / min, window_ms / (min / 2) + 1);
+    for outage_ms in [window_ms, 10 * window_ms] {
+        let Mesh {
+            mut running,
+            ids,
+            net,
+            plan,
+        } = mesh(2, &[(0, 1)]).unwrap();
+        out_of_range(&net, 0, 1).unwrap();
+        running.advance(window_ms).await?;
+        let made = attempts(&net, 0, 1)?;
+        let PeeringConfig {
+            backoff_min_ms: min,
+            probe_max_ms: cap,
+            ..
+        } = plan.neighbours;
+        let doublings = u64::from((cap / min).ilog2());
+        let (fewest, most) = (window_ms / cap, window_ms / (cap / 2) + doublings + 1);
+        assert!(
+            (fewest..=most).contains(&made),
+            "{made} attempts of one static dial in {window_ms} ms, not between {fewest} and {most}"
+        );
+        running.advance(outage_ms - window_ms).await?;
+        back_in_range(&net, 0, 1).unwrap();
+        assert!(
+            running
+                .advance_until(0, cap + 500, |s| s.adjacent.contains(&ids[1]))
+                .await?,
+            "after {outage_ms} ms out of range the link was not back within {cap} ms of the address"
+        );
+    }
+    Ok(())
+}
+
+/// The runtime tells its core why a dial failed by the error of the link layer: a
+/// dial it refused as untrusted waits the longest backoff, which nothing but a change
+/// of configuration mends, and one that reached no one is tried again up to
+/// `probe_max_ms`.
+#[tokio::test(start_paused = true)]
+async fn a_static_dial_refused_as_untrusted_waits_the_longest_backoff_and_one_that_reached_no_one_does_not()
+-> TestResult {
+    let window_ms = 60_000;
+    let mut made = BTreeMap::new();
+    for untrusted in [false, true] {
+        let Mesh {
+            mut running, net, ..
+        } = mesh(2, &[(0, 1)])?;
+        {
+            let mut net = net.lock().map_err(|_| "poisoned")?;
+            if untrusted {
+                net.untrusted.insert((0, 1));
+            } else {
+                net.apart.insert((0, 1));
+            }
+        }
+        running.advance(window_ms).await?;
+        made.insert(untrusted, attempts(&net, 0, 1)?);
+    }
+    let config = mesh_peering();
+    let untrusted_most = window_ms / (config.backoff_max_ms / 2) + 1;
+    let unreachable_fewest = window_ms / config.probe_max_ms;
     assert!(
-        (fewest..=most).contains(&made),
-        "{made} attempts of one static dial in {window_ms} ms, not between {fewest} and {most}"
+        made.get(&true).is_some_and(|made| *made <= untrusted_most),
+        "a static address refused as untrusted was dialed {made:?} times in {window_ms} ms, not at most {untrusted_most}"
     );
-    back_in_range(&net, 0, 1).unwrap();
     assert!(
-        running
-            .advance_until(0, min + 500, |s| s.adjacent.contains(&ids[1]))
-            .await?,
-        "the link was not back soon after the address was"
+        made.get(&false)
+            .is_some_and(|made| *made >= unreachable_fewest),
+        "a static address that reached no one was dialed {made:?} times in {window_ms} ms, not at least {unreachable_fewest}"
     );
     Ok(())
 }
@@ -974,14 +1027,17 @@ const PERIOD_MS: u64 = 30_000;
 /// A static link that comes up in a contact of 5 s, becomes adjacent
 /// and is then lost to range is made again in every contact, on the default peering
 /// config, however many contacts came before: it is lost young, which doubles the
-/// backoff, but the dials that fail out of range reset it.
+/// backoff, but the dials that fail out of range cap it at `probe_max_ms`, shorter
+/// than a contact.
 #[tokio::test(start_paused = true)]
 async fn a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each() -> TestResult
 {
     let config = PeeringConfig::default();
     assert!(
-        CONTACT_MS < config.stable_link_ms && PERIOD_MS <= config.backoff_max_ms,
-        "the link of a contact is lost young, and a backoff it kept growing would wait past a period"
+        CONTACT_MS < config.stable_link_ms
+            && PERIOD_MS <= config.backoff_max_ms
+            && config.probe_max_ms < CONTACT_MS,
+        "the link of a contact is lost young, a backoff it kept growing would wait past a period, and the cap of a probe fits in a contact"
     );
     let Mesh {
         mut running,
@@ -1395,6 +1451,7 @@ const FAST_PEERING: PeeringConfig = PeeringConfig {
     expiry_ms: 2_000,
     backoff_min_ms: 100,
     backoff_max_ms: 1_000,
+    probe_max_ms: 400,
     select_hold_ms: 200,
     max_neighbors: 10,
     stable_link_ms: 1_000,
