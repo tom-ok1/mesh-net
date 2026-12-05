@@ -88,6 +88,9 @@ struct Net {
     attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
     attachment: Option<u32>,
+    /// The inbound ends of new links, with the node each was dialed at, while they are
+    /// held back from it.
+    held: Option<Vec<(usize, MemLink)>>,
 }
 
 struct MemTransport {
@@ -149,11 +152,15 @@ impl Transport for MemTransport {
                 cut: cut.clone(),
             },
         };
-        net.inboxes
-            .get(addr)
-            .ok_or(LinkError::new(LinkErrorKind::Transport))?
-            .send(remote)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
+        match net.held.as_mut() {
+            Some(held) => held.push((*addr, remote)),
+            None => net
+                .inboxes
+                .get(addr)
+                .ok_or(LinkError::new(LinkErrorKind::Transport))?
+                .send(remote)
+                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?,
+        }
         net.cuts.entry(pair).or_default().push(cut_tx);
         net.mutes.entry(pair).or_default().push(Arc::clone(&muted));
         net.stalls
@@ -209,6 +216,20 @@ fn back_in_range(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
 fn attempts(net: &Arc<Mutex<Net>>, dialer: usize, addr: usize) -> TestResult<u64> {
     let net = net.lock().map_err(|_| "poisoned")?;
     Ok(net.attempts.get(&(dialer, addr)).copied().unwrap_or(0))
+}
+
+/// Hands every inbound end held back since `held` was set to the node it was dialed
+/// at, in the order they were dialed, and holds no more.
+fn release_inbound(net: &Arc<Mutex<Net>>) -> TestResult {
+    let mut net = net.lock().map_err(|_| "poisoned")?;
+    for (to, link) in net.held.take().unwrap_or_default() {
+        net.inboxes
+            .get(&to)
+            .ok_or("no such node")?
+            .send(link)
+            .map_err(|_| "inbox closed")?;
+    }
+    Ok(())
 }
 
 /// How many links between `a` and `b` some end still holds.
@@ -819,31 +840,36 @@ async fn peer_that_goes_silent_without_an_error_is_dropped_and_redialed() -> Tes
     Ok(())
 }
 
-/// B: a static dial that keeps failing is tried again no sooner than the backoff
-/// allows, which doubles from the shortest to the longest, not at a fixed interval.
+/// B: a static dial that keeps failing says the address is not reachable now, not
+/// that a link to it is harmful: it is tried again after the shortest backoff,
+/// jittered, however long it kept failing, so the link is back soon after the
+/// address is.
 #[tokio::test(start_paused = true)]
-async fn a_static_dial_that_keeps_failing_is_paced_by_the_backoff() -> TestResult {
+async fn a_static_dial_that_keeps_failing_is_tried_again_after_the_shortest_backoff() -> TestResult
+{
     let Mesh {
         mut running,
+        ids,
         net,
         plan,
-        ..
     } = mesh(2, &[(0, 1)]).unwrap();
     out_of_range(&net, 0, 1).unwrap();
     let window_ms = 60_000;
     running.advance(window_ms).await?;
     let made = attempts(&net, 0, 1)?;
-    let (min, max) = (
-        plan.neighbours.backoff_min_ms,
-        plan.neighbours.backoff_max_ms,
-    );
-    let doublings = u64::from((max / min).ilog2());
-    let bound = 1 + doublings + window_ms / (max / 2) + 1;
+    let min = plan.neighbours.backoff_min_ms;
+    let (fewest, most) = (window_ms / min, window_ms / (min / 2) + 1);
     assert!(
-        made <= bound,
-        "{made} attempts of one static dial in {window_ms} ms (bound {bound})"
+        (fewest..=most).contains(&made),
+        "{made} attempts of one static dial in {window_ms} ms, not between {fewest} and {most}"
     );
-    assert!(made > 1, "the static dial was never tried again");
+    back_in_range(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, min + 500, |s| s.adjacent.contains(&ids[1]))
+            .await?,
+        "the link was not back soon after the address was"
+    );
     Ok(())
 }
 
@@ -903,6 +929,52 @@ async fn two_links_to_a_peer_on_one_attachment_leave_one() -> TestResult {
     Ok(())
 }
 
+/// F: two nodes that dial each other at once on one attachment, each seeing its own
+/// dial come up before the other's, keep the same one link at both ends and dial
+/// neither again.
+#[tokio::test(start_paused = true)]
+async fn two_nodes_that_dial_each_other_at_once_on_one_attachment_keep_one_link() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1), (1, 0)])?;
+    {
+        let mut net = net.lock().map_err(|_| "poisoned")?;
+        net.attachment = Some(1);
+        net.held = Some(Vec::new());
+    }
+    running.advance(50).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 2, "each node dials the other once");
+    release_inbound(&net)?;
+    running.advance(50).await?;
+    assert_eq!(
+        live_links(&net, 0, 1)?,
+        1,
+        "links left once both ends saw both"
+    );
+    running.advance(2_000).await?;
+    assert_eq!(live_links(&net, 0, 1)?, 1);
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        let status = running.nodes[i].status();
+        assert!(
+            status.adjacent.contains(&peer),
+            "node {i} is not adjacent to the other"
+        );
+        assert_eq!(
+            status.links_refused, 0,
+            "node {i} took the link it gave up for a refusal"
+        );
+    }
+    assert_eq!(
+        (attempts(&net, 0, 1)?, attempts(&net, 1, 0)?),
+        (1, 1),
+        "a node dialed the other again"
+    );
+    Ok(())
+}
+
 /// How long two nodes are in range at the start of every [`PERIOD_MS`], as on the
 /// profile `intermittent-5-30`.
 const CONTACT_MS: u64 = 5_000;
@@ -911,14 +983,15 @@ const PERIOD_MS: u64 = 30_000;
 
 /// A static link that comes up in a contact of 5 s, becomes adjacent
 /// and is then lost to range is made again in every contact, on the default peering
-/// config, however many contacts came before.
+/// config, however many contacts came before: it is lost young, which doubles the
+/// backoff, but the dials that fail out of range reset it.
 #[tokio::test(start_paused = true)]
 async fn a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each() -> TestResult
 {
     let config = PeeringConfig::default();
     assert!(
-        config.backoff_max_ms < CONTACT_MS,
-        "a dial that keeps failing out of range waits up to the longest backoff"
+        CONTACT_MS < config.stable_link_ms && PERIOD_MS <= config.backoff_max_ms,
+        "the link of a contact is lost young, and a backoff it kept growing would wait past a period"
     );
     let Mesh {
         mut running,

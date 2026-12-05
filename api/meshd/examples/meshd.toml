@@ -53,16 +53,20 @@ startup_interval_ms = 250
 # How long a neighbour that is not linked is remembered without an announcement;
 # at least two announce intervals.
 expiry_ms = 15000
-# The first and the longest delay before a neighbour or an address of `dial`
-# whose dial failed is dialed again. Each failed dial doubles the delay, up to
-# the longest; the first must be positive and the second no shorter.
+# The shortest and the longest delay before a neighbour or an address of `dial`
+# is dialed again. A link that goes down young doubles the delay, up to the
+# longest, so a flapping link is dialed ever more rarely. An address of `dial`
+# that could not be reached is tried again after about the shortest, which
+# resets the delay; a neighbour that could not be reached doubles it and is
+# tried again at once when it announces itself. The first must be positive and
+# the second no shorter.
 backoff_min_ms = 500
-backoff_max_ms = 2000
+backoff_max_ms = 30000
 # How long a neighbour heard for the first time must stay known before it is
 # dialed.
 select_hold_ms = 1000
-# A dialed link that goes down before it has carried Hellos both ways for this
-# long counts as a failed dial; one that lasted is dialed again at once.
+# A link that goes down before it has carried Hellos both ways for this long
+# went down young; one that lasted resets the delay and is dialed again at once.
 stable_link_ms = 10000
 # How often the interfaces of the host are read again.
 interface_poll_ms = 2000

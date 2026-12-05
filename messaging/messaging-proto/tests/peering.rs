@@ -255,6 +255,164 @@ fn failed_dials_back_off_with_jitter_up_to_the_limit_and_a_link_resets_it() -> T
     Ok(())
 }
 
+/// The two kinds of target a node dials.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Discovered,
+    Static,
+}
+
+/// The node with the lower id of two, whose one target is the other, of `kind`.
+struct Dialing {
+    d: Peering,
+    peer: NodeId,
+    kind: LinkKind,
+}
+
+impl Dialing {
+    /// The node right after its first dial of the target, which it makes at once.
+    fn new(kind: Kind) -> TestResult<Self> {
+        let (low, high) = two_seeds_low_first();
+        let mut d = discovery(low, &[1, 2])?;
+        let kind = match kind {
+            Kind::Discovered => {
+                d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
+                LinkKind::Dialed
+            }
+            Kind::Static => LinkKind::Static(d.add_static(Time::ZERO)),
+        };
+        let mut dialing = Self {
+            d,
+            peer: id(high),
+            kind,
+        };
+        dialing.redialed(Time::ZERO, 1)?;
+        Ok(dialing)
+    }
+
+    fn failed(&mut self, now: Time) {
+        match self.kind {
+            LinkKind::Static(index) => self.d.static_dial_failed(now, index),
+            LinkKind::Dialed | LinkKind::Accepted => self.d.dial_failed(now, self.peer),
+        }
+    }
+
+    fn dials_target(&self, outputs: &[PeeringOutput]) -> bool {
+        match self.kind {
+            LinkKind::Static(index) => static_dials(outputs).contains(&index),
+            LinkKind::Dialed | LinkKind::Accepted => {
+                dials(outputs).iter().any(|(peer, _)| *peer == self.peer)
+            }
+        }
+    }
+
+    /// Steps the node from `from` until it dials its target, and returns when; fails
+    /// when that is not within `within_ms`.
+    fn redialed(&mut self, from: Time, within_ms: u64) -> TestResult<Time> {
+        let mut now = from;
+        loop {
+            let outputs = drain(&mut self.d);
+            if self.dials_target(&outputs) {
+                return Ok(now);
+            }
+            now = wakes_at(&self.d);
+            if now.millis_since(from) >= within_ms {
+                return Err(format!("{:?} not dialed within {within_ms} ms", self.kind).into());
+            }
+            self.d.handle_timeout(now);
+        }
+    }
+
+    /// Brings `link` up as the node's dial of its target at `now`, adjacent at once,
+    /// and takes it down after `lasted_ms`; returns when.
+    fn linked_for(&mut self, now: Time, link: LinkId, lasted_ms: u64) -> TestResult<Time> {
+        if !self.d.link_up(now, link, self.peer, None, self.kind) {
+            return Err(format!("{:?}: link refused", self.kind).into());
+        }
+        self.d.link_adjacent(now, link);
+        let down = now.plus_millis(lasted_ms);
+        self.d.link_down(down, link);
+        Ok(down)
+    }
+}
+
+/// B: a static dial that could not connect says the address is not reachable now, not
+/// that a link to it is harmful: it is dialed again after the shortest backoff,
+/// jittered, however often it failed.
+#[test]
+fn a_failed_static_dial_is_retried_after_the_shortest_backoff_however_often_it_failed() -> TestResult
+{
+    let mut t = Dialing::new(Kind::Static)?;
+    let mut now = Time::ZERO;
+    for attempt in 0..8 {
+        t.failed(now);
+        let failed_at = now;
+        now = t.redialed(now, CONFIG.backoff_min_ms)?;
+        let wait = now.millis_since(failed_at);
+        assert!(
+            wait >= CONFIG.backoff_min_ms / 2,
+            "attempt {attempt}: dialed again after {wait} ms"
+        );
+    }
+    Ok(())
+}
+
+/// B, C: a static dial that could not connect also says why the link before it was
+/// lost young: the address went away. It resets the backoff that flapping grew, so a
+/// link that comes and goes with range is dialed again soon in every contact.
+#[test]
+fn a_failed_static_dial_resets_the_backoff_that_flapping_grew() -> TestResult {
+    let short = CONFIG.stable_link_ms - 1;
+    let mut t = Dialing::new(Kind::Static)?;
+    let mut now = Time::ZERO;
+    for flap in 0..3u64 {
+        let lost = t.linked_for(now, link(flap), short)?;
+        now = t.redialed(lost, CONFIG.backoff_max_ms)?;
+    }
+    t.failed(now);
+    now = t.redialed(now, CONFIG.backoff_min_ms)?;
+    let lost = t.linked_for(now, link(3), short)?;
+    let wait = t.redialed(lost, CONFIG.backoff_min_ms)?.millis_since(lost);
+    assert!(
+        wait >= CONFIG.backoff_min_ms / 2,
+        "dialed again {wait} ms after a flap that followed a failed dial"
+    );
+    Ok(())
+}
+
+/// C: a link that came up and was lost before it proved stable is flapping: each such
+/// loss doubles the backoff, jittered, up to the longest, for a discovered peer and a
+/// static address alike, and a link that proved stable resets it.
+#[test]
+fn flapping_links_double_the_backoff_up_to_the_longest_and_a_stable_link_resets_it() -> TestResult {
+    let short = CONFIG.stable_link_ms - 1;
+    for kind in [Kind::Discovered, Kind::Static] {
+        let mut t = Dialing::new(kind)?;
+        let mut now = Time::ZERO;
+        let mut base = CONFIG.backoff_min_ms;
+        for flap in 0..6u64 {
+            let lost = t.linked_for(now, link(flap), short)?;
+            now = t.redialed(lost, base)?;
+            let wait = now.millis_since(lost);
+            assert!(
+                (base / 2..base).contains(&wait),
+                "{kind:?}, flap {flap}: dialed again after {wait} ms with base {base}"
+            );
+            base = (base * 2).min(CONFIG.backoff_max_ms);
+        }
+
+        let lost = t.linked_for(now, link(10), CONFIG.stable_link_ms)?;
+        now = t.redialed(lost, 1)?;
+        let lost = t.linked_for(now, link(11), short)?;
+        let wait = t.redialed(lost, CONFIG.backoff_min_ms)?.millis_since(lost);
+        assert!(
+            wait >= CONFIG.backoff_min_ms / 2,
+            "{kind:?}: dialed again {wait} ms after a stable link and a flap"
+        );
+    }
+    Ok(())
+}
+
 /// C: a link proves stable by being adjacent for `stable_link_ms`; one that never
 /// became adjacent backs off however long it was up.
 #[test]
@@ -1616,47 +1774,8 @@ fn static_redial(d: &mut Peering, from: Time, index: usize, within_ms: u64) -> T
     }
 }
 
-/// B, C: a static target is dialed at once, and the same backoff as a discovered
-/// peer's paces it: each failed attempt doubles it up to the limit, with jitter, and
-/// a link that proved stable resets it.
-#[test]
-fn a_static_target_is_dialed_at_once_and_backs_off_like_a_discovered_peer() -> TestResult {
-    let (low, high) = two_seeds_low_first();
-    let peer = id(high);
-    let mut d = discovery(low, &[1, 2])?;
-    let index = d.add_static(Time::ZERO);
-    assert_eq!(static_dials(&drain(&mut d)), vec![index]);
-    let mut now = Time::ZERO;
-    let mut base = CONFIG.backoff_min_ms;
-    for _ in 0..6 {
-        d.static_dial_failed(now, index);
-        let failed_at = now;
-        now = static_redial(&mut d, now, index, base)?;
-        let wait = now.millis_since(failed_at);
-        assert!(
-            (base / 2..base).contains(&wait),
-            "dialed again after {wait} ms with base {base}"
-        );
-        base = (base * 2).min(CONFIG.backoff_max_ms);
-    }
-
-    assert!(d.link_up(now, link(1), peer, None, LinkKind::Static(index)));
-    d.link_adjacent(now, link(1));
-    now = now.plus_millis(CONFIG.stable_link_ms);
-    d.link_down(now, link(1));
-    assert_eq!(
-        static_dials(&drain(&mut d)),
-        vec![index],
-        "a lost stable static link was not dialed again at once"
-    );
-    d.static_dial_failed(now, index);
-    let wait = static_redial(&mut d, now, index, CONFIG.backoff_min_ms)?.millis_since(now);
-    assert!(wait < CONFIG.backoff_min_ms, "the backoff was not reset");
-    Ok(())
-}
-
-/// C: a static link that is lost before it proved stable backs off as a failed
-/// attempt does.
+/// C: a static link that is lost before it proved stable is flapping and doubles the
+/// backoff.
 #[test]
 fn a_short_lived_static_link_backs_off() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -1715,6 +1834,99 @@ fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestRe
     assert!(d.is_full(), "closing the replaced link ended the new one");
     d.link_down(Time::from_millis(1), link(2));
     assert!(!d.is_full(), "the replaced link still counts");
+    Ok(())
+}
+
+/// F: of two links to a peer on one attachment that each end dialed, both ends keep
+/// the one the node with the lower id dialed and close the other, whichever arrived
+/// first, so they never close different links. The lower id's own dial may be a
+/// static address or a discovered peer.
+#[test]
+fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dialed() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let (by_low, by_high) = (link(1), link(2));
+    let on = Some(ATTACHMENT);
+    for (me, peer, own, theirs) in [(low, high, by_low, by_high), (high, low, by_high, by_low)] {
+        for discovered in [false, true] {
+            if discovered && me == high {
+                continue;
+            }
+            for own_first in [true, false] {
+                let mut d = discovery(me, &[1, 2])?;
+                let index = d.add_static(Time::ZERO);
+                drain(&mut d);
+                let own_kind = if discovered {
+                    LinkKind::Dialed
+                } else {
+                    LinkKind::Static(index)
+                };
+                let mut arrivals = [(own, own_kind), (theirs, LinkKind::Accepted)];
+                if !own_first {
+                    arrivals.reverse();
+                }
+                let case = format!("at {me}, discovered {discovered}, own first {own_first}");
+                for (link, kind) in arrivals {
+                    assert!(
+                        d.link_up(Time::ZERO, link, id(peer), on, kind),
+                        "{case}: {link:?} refused"
+                    );
+                }
+                assert_eq!(
+                    drain(&mut d),
+                    vec![PeeringOutput::Close { link: by_high }],
+                    "{case}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// F: when the end with the higher id gives up the link it dialed for the one the
+/// lower id dialed, the kept link serves its static target, which is not dialed while
+/// that link is up, and the link it gave up counts as no flap: losing the kept one
+/// young is the first flap.
+#[test]
+fn a_link_given_up_for_the_one_the_peer_dialed_leaves_the_target_served_and_backed_off_by_nothing()
+-> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let on = Some(ATTACHMENT);
+    let (mine, theirs) = (link(1), link(2));
+    for own_first in [true, false] {
+        let mut d = discovery(high, &[1, 2])?;
+        let index = d.add_static(Time::ZERO);
+        assert_eq!(static_dials(&drain(&mut d)), vec![index]);
+        let mut arrivals = [
+            (mine, LinkKind::Static(index)),
+            (theirs, LinkKind::Accepted),
+        ];
+        if !own_first {
+            arrivals.reverse();
+        }
+        for (link, kind) in arrivals {
+            assert!(d.link_up(Time::ZERO, link, id(low), on, kind));
+        }
+        assert_eq!(
+            drain(&mut d),
+            vec![PeeringOutput::Close { link: mine }],
+            "own first {own_first}"
+        );
+        let closed = Time::from_millis(1);
+        d.link_down(closed, mine);
+        d.link_adjacent(closed, theirs);
+        let lost = closed.plus_millis(CONFIG.stable_link_ms - 1);
+        assert_eq!(
+            static_dials(&run(&mut d, closed, lost, 50)),
+            vec![],
+            "own first {own_first}: dialed a target the kept link serves"
+        );
+        d.link_down(lost, theirs);
+        let wait = static_redial(&mut d, lost, index, CONFIG.backoff_min_ms)?.millis_since(lost);
+        assert!(
+            wait >= CONFIG.backoff_min_ms / 2,
+            "own first {own_first}: dialed again {wait} ms after the kept link was lost"
+        );
+    }
     Ok(())
 }
 

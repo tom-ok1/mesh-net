@@ -25,6 +25,7 @@ struct Schedule {
 struct Linked {
     peer: NodeId,
     attachment: Option<AttachmentId>,
+    dialed_by: NodeId,
     serves: BTreeSet<Target>,
     adjacent_at: Option<Time>,
 }
@@ -109,12 +110,13 @@ impl Connections {
         kind: LinkKind,
         outputs: &mut VecDeque<PeeringOutput>,
     ) -> bool {
-        let dialed = match kind {
-            LinkKind::Dialed => Some(Target::Peer(peer)),
-            LinkKind::Static(index) => Some(Target::Static(index)),
-            LinkKind::Accepted => None,
-        }
-        .filter(|target| self.in_flight.remove(target) || matches!(target, Target::Static(_)));
+        let (own_target, dialed_by) = match kind {
+            LinkKind::Dialed => (Some(Target::Peer(peer)), self.me),
+            LinkKind::Static(index) => (Some(Target::Static(index)), self.me),
+            LinkKind::Accepted => (None, peer),
+        };
+        let dialed = own_target
+            .filter(|target| self.in_flight.remove(target) || matches!(target, Target::Static(_)));
         let is_static = matches!(kind, LinkKind::Static(_));
         if !self.links.contains_peer(peer) && !is_static && self.is_full() {
             return false;
@@ -126,28 +128,36 @@ impl Connections {
             .into_iter()
             .filter(|target| self.targets.contains_key(target))
             .collect();
-        let replaced = attachment.and_then(|_| {
+        let rival = attachment.and_then(|_| {
             self.links
                 .by_link
                 .iter()
                 .find(|(_, linked)| linked.peer == peer && linked.attachment == attachment)
-                .map(|(old, _)| *old)
+                .map(|(old, linked)| (*old, linked.dialed_by))
         });
-        if let Some(old) = replaced
-            && let Some(linked) = self.links.by_link.remove(&old)
-        {
-            serves.extend(linked.serves);
-            outputs.push_back(PeeringOutput::Close { link: old });
+        let (kept, closed) = match rival {
+            Some((old, old_dialed_by)) if old_dialed_by < dialed_by => (old, Some(link)),
+            Some((old, _)) => (link, Some(old)),
+            None => (link, None),
+        };
+        if let Some(closed) = closed {
+            if let Some(linked) = self.links.by_link.remove(&closed) {
+                serves.extend(linked.serves);
+            }
+            outputs.push_back(PeeringOutput::Close { link: closed });
         }
-        self.links.by_link.insert(
-            link,
-            Linked {
+        self.links
+            .by_link
+            .entry(kept)
+            .or_insert_with(|| Linked {
                 peer,
                 attachment,
-                serves,
+                dialed_by,
+                serves: BTreeSet::new(),
                 adjacent_at: None,
-            },
-        );
+            })
+            .serves
+            .append(&mut serves);
         self.due_now(now, Target::Peer(peer));
         true
     }
@@ -166,7 +176,7 @@ impl Connections {
             .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms);
         for target in linked.serves {
             if stable {
-                self.reset(now, target);
+                self.reset(target, now);
             } else {
                 self.back_off(now, target, false);
             }
@@ -183,7 +193,8 @@ impl Connections {
     pub(super) fn static_dial_failed(&mut self, now: Time, index: usize) {
         let target = Target::Static(index);
         self.in_flight.remove(&target);
-        self.back_off(now, target, false);
+        let soon = now.plus_millis(self.rng.jittered(self.config.backoff_min_ms));
+        self.reset(target, soon);
     }
 
     pub(super) fn heard(&mut self, now: Time, accepted: Accepted, known: &Known) {
@@ -276,8 +287,8 @@ impl Connections {
         }
     }
 
-    fn reset(&mut self, now: Time, target: Target) {
-        let fresh = self.fresh(now);
+    fn reset(&mut self, target: Target, next_attempt: Time) {
+        let fresh = self.fresh(next_attempt);
         if let Some(schedule) = self.targets.get_mut(&target) {
             *schedule = fresh;
         }

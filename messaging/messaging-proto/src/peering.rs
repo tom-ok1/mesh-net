@@ -37,7 +37,7 @@ impl Default for PeeringConfig {
             startup_interval_ms: 250,
             expiry_ms: 15_000,
             backoff_min_ms: 500,
-            backoff_max_ms: 2_000,
+            backoff_max_ms: 30_000,
             select_hold_ms: 1_000,
             max_neighbors: 10,
             stable_link_ms: 10_000,

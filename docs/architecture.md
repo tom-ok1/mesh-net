@@ -204,9 +204,12 @@ without touching messaging-proto or messaging-runtime.
   `Beacon` contract (datagrams and attachment events per attachment, an attachment being
   where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
   `Peering`, present on every node with a beacon or without, decides every dial (a static
-  address or a discovered peer, each a target with its own backoff), enforces the neighbour
-  limit, and keeps at most one link to a peer per attachment, closing the older; messaging-runtime
-  executes what it decides (one connect attempt per dial, refusals, closes) and reports back
+  address or a discovered peer, each a target with its own backoff: a link that went down
+  young doubles it, a static address that could not be reached resets it and is tried again
+  after the shortest, a discovered peer that could not be reached doubles it and is tried
+  again at its next announcement), enforces the neighbour limit, and keeps at most one link
+  to a peer per attachment: of two the same end dialed the newer, else the one the node with
+  the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
   which links came up, became adjacent, failed or went down, and the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
   executes the same decisions.
