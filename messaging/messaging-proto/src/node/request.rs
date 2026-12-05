@@ -82,7 +82,7 @@ impl Requests {
 }
 
 impl Node {
-    pub fn request(
+    pub(crate) fn request(
         &mut self,
         now: Time,
         dst: NodeId,
@@ -125,7 +125,11 @@ impl Node {
         Ok(id)
     }
 
-    pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
+    pub(crate) fn respond(
+        &mut self,
+        token: ResponseToken,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
         let peer = if dst == self.node_id() {
@@ -150,14 +154,14 @@ impl Node {
         Ok(())
     }
 
-    pub fn abandon(&mut self, request: RequestId) {
+    pub(crate) fn abandon(&mut self, request: RequestId) {
         if self.requests.remove(request).is_some() {
             self.remove_copies(request, false);
         }
     }
 
     #[must_use]
-    pub fn pending_requests(&self) -> usize {
+    pub(crate) fn pending_requests(&self) -> usize {
         self.requests.len()
     }
 
@@ -299,7 +303,7 @@ impl Node {
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for queue in self.adjacencies.queues_mut() {
+        for queue in self.links.queues_mut() {
             queue.remove_copy(me, id, at_deadline, &mut report);
         }
     }
@@ -341,7 +345,7 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|peer| !self.adjacencies.is_up(peer)))
+                        || p.sent_via.is_some_and(|peer| !self.links.is_up(peer)))
             })
             .map(|(id, _)| *id)
             .collect();

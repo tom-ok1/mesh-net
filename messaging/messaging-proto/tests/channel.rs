@@ -3,8 +3,8 @@
 //! one node hand-made frames.
 
 mod common;
-mod lanes;
 mod members;
+pub mod node_side;
 
 use std::time::Duration;
 
@@ -198,12 +198,12 @@ fn numbers_keep_rising_after_a_channel_is_closed_and_opened_again() -> TestResul
     let (mut h, c) = with_channel()?;
     let d = channel(2);
     h.node.open_channel(h.id(1), d)?;
-    h.node.notify(h.id(1), Some(c), payload(b"a"))?;
-    h.node.notify(h.id(1), Some(d), payload(b"b"))?;
+    h.node.notify(h.now, h.id(1), Some(c), payload(b"a"))?;
+    h.node.notify(h.now, h.id(1), Some(d), payload(b"b"))?;
     h.node.close_channel(h.id(1), &c);
     assert_eq!(h.node.open_channels(), 1);
     h.node.open_channel(h.id(1), c)?;
-    h.node.notify(h.id(1), Some(c), payload(b"c"))?;
+    h.node.notify(h.now, h.id(1), Some(c), payload(b"c"))?;
     let stamps: Vec<_> = sent(&h.drain())
         .into_iter()
         .map(|(_, d)| d.channel)
@@ -312,7 +312,10 @@ fn a_request_on_a_channel_this_node_has_not_opened_fails_at_the_call() -> TestRe
             .map(|_| ()),
         refused
     );
-    assert_eq!(h.node.notify(h.id(1), Some(c), payload(b"x")), refused);
+    assert_eq!(
+        h.node.notify(h.now, h.id(1), Some(c), payload(b"x")),
+        refused
+    );
     assert_eq!(h.node.pending_requests(), 0);
     assert!(sent(&h.drain()).is_empty());
     Ok(())
@@ -344,10 +347,12 @@ fn a_response_carries_a_stamp_only_on_an_open_channel() -> TestResult {
     let (mut h, c) = with_channel()?;
     let other = channel(9);
     h.node.respond(
+        h.now,
         ResponseToken::new(h.id(1), RequestId::from_raw(1), Some(c)),
         payload(b"a"),
     )?;
     h.node.respond(
+        h.now,
         ResponseToken::new(h.id(1), RequestId::from_raw(2), Some(other)),
         payload(b"b"),
     )?;
@@ -700,7 +705,10 @@ fn a_channel_opened_toward_one_peer_cannot_carry_messages_to_another() -> TestRe
         peer: h.id(2),
         channel: c,
     });
-    assert_eq!(h.node.notify(h.id(2), Some(c), payload(b"x")), refused);
+    assert_eq!(
+        h.node.notify(h.now, h.id(2), Some(c), payload(b"x")),
+        refused
+    );
     assert_eq!(
         h.node
             .request(h.now, h.id(2), Some(c), payload(b"x"), 1_000)

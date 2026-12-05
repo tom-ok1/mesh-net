@@ -3,18 +3,19 @@
 //! feeding one node hand-made frames and taking the frames of a link only when the test
 //! says the link can send.
 
-mod lanes;
 mod members;
+pub mod node_side;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LIVENESS, LaneIndex, LinkId, Node, ORDERED, Output,
-    PublishDrop, Run, Time, Timeout,
+    Config, Counters, Diagnostic, Event, LIVENESS, LaneIndex, LinkId, ORDERED, PublishDrop, Run,
+    Time, Timeout,
 };
 use messaging_wire::{
     Class, Data, Frame, Hello, LsaRequest, NeighborList, NodeId, Pattern, Payload, Publish,
     Subscriptions, Topic,
 };
+use node_side::{NodeSide, Output};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -52,7 +53,7 @@ fn link(raw: u64) -> LinkId {
 
 /// Node 0 under test, linked to each peer `i` on link `i`.
 struct Harness {
-    node: Node,
+    node: NodeSide,
     keys: Vec<NodeKey>,
     lsa_seqs: Vec<u64>,
     now: Time,
@@ -68,7 +69,7 @@ impl Harness {
             .iter()
             .map(|s| NodeKey::new([*s; 32], &trusted))
             .collect::<Result<_, _>>()?;
-        let node = Node::new(
+        let node = NodeSide::new(
             NodeKey::new([1; 32], &trusted)?,
             trusted,
             config,
@@ -159,7 +160,7 @@ impl Harness {
     fn flush(&mut self) {
         while self.node.poll_output().is_some() {}
         for raw in 0..16 {
-            while lanes::poll_transmit(&mut self.node, self.now, link(raw)).is_some() {}
+            while self.node.poll_transmit(self.now, link(raw)).is_some() {}
         }
     }
 
@@ -169,7 +170,9 @@ impl Harness {
 
     /// The next frame link `raw` takes now.
     fn take(&mut self, raw: u64) -> TestResult<Option<Frame>> {
-        Ok(lanes::poll_transmit(&mut self.node, self.now, link(raw))
+        Ok(self
+            .node
+            .poll_transmit(self.now, link(raw))
             .map(|bytes| Frame::decode(&bytes))
             .transpose()?)
     }
@@ -186,7 +189,7 @@ impl Harness {
     /// Every frame link `raw` takes now on `lane` alone, in order.
     fn take_lane(&mut self, raw: u64, lane: LaneIndex) -> TestResult<Vec<Frame>> {
         let mut frames = Vec::new();
-        while let Some(bytes) = self.node.poll_transmit(self.now, link(raw), lane) {
+        while let Some(bytes) = self.node.poll_transmit_on(self.now, link(raw), lane) {
             frames.push(Frame::decode(&bytes)?);
         }
         Ok(frames)
@@ -226,7 +229,7 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
     let mut h = Harness::star(2, config(), &[(1, &["**"])])?;
     h.node.subscribe(h.now, pattern("mine")?)?;
     assert_eq!(
-        h.node.publish(topic("seven")?, payload(b"x")),
+        h.node.publish(h.now, topic("seven")?, payload(b"x")),
         Some(1_001),
         "no publish was made"
     );
@@ -349,7 +352,7 @@ fn a_retry_replaces_the_waiting_copy_in_its_place() -> TestResult {
     let request = h
         .node
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
-    h.node.notify(h.id(1), None, payload(b"after"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"after"))?;
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
     assert_eq!(h.counters().request_retransmissions, 1);
@@ -427,8 +430,8 @@ fn a_response_replaces_the_waiting_response() -> TestResult {
             _ => None,
         })
         .ok_or("the request was not handed over")?;
-    h.node.respond(token, payload(b"old"))?;
-    h.node.respond(token, payload(b"new"))?;
+    h.node.respond(h.now, token, payload(b"old"))?;
+    h.node.respond(h.now, token, payload(b"new"))?;
     assert_eq!(h.counters().responses_replaced, 1);
     let sent = datas(&h.take_all(1)?);
     assert_eq!(
@@ -471,13 +474,13 @@ fn passing_the_limit_of_messages_ends_the_link() -> TestResult {
         ..config()
     };
     let mut h = Harness::star(2, limited, &[])?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     assert!(
         h.outputs().is_empty(),
         "two messages under the limit ended the link"
     );
-    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     let outputs = h.outputs();
     assert!(
         outputs.contains(&Output::Close { link: link(1) }),
@@ -515,8 +518,8 @@ fn expired_copies_are_dropped_before_the_limit_ends_a_link() -> TestResult {
     h.node.request(h.now, h.id(1), None, payload(b"x"), 50)?;
     h.now = h.now.plus_millis(60);
     h.hello(1, true);
-    h.node.notify(h.id(1), None, payload(b"x"))?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     assert!(
         !h.outputs().contains(&Output::Close { link: link(1) }),
         "an expired copy ended the link"
@@ -569,8 +572,8 @@ fn an_lsa_waits_once_per_origin_with_its_lifetime_written_when_taken() -> TestRe
 #[test]
 fn what_waited_for_a_link_that_went_down_is_counted() -> TestResult {
     let mut h = Harness::star(2, config(), &[(1, &["**"])])?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
-    h.node.publish(topic("a")?, payload(b"a"));
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.publish(h.now, topic("a")?, payload(b"a"));
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
     h.node.link_down(h.now, link(1));
@@ -701,6 +704,9 @@ fn the_waiting_copy_of_an_answered_request_waits_once_for_its_peer() -> TestResu
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
     h.node.link_up(h.now, link(0), h.id(1));
     h.hello(0, true);
+    // A link that came up later is never selected over an older two-way one, so the
+    // route moves to link 0 once link 1 no longer hears this node.
+    h.hello(1, false);
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
     assert_eq!(h.node.next_hop(&h.id(1)), Some(link(0)));
@@ -875,8 +881,8 @@ fn a_replaced_response_names_its_request_and_its_peer() -> TestResult {
             _ => None,
         })
         .ok_or("the request was not handed over")?;
-    h.node.respond(token, payload(b"old"))?;
-    h.node.respond(token, payload(b"new"))?;
+    h.node.respond(h.now, token, payload(b"old"))?;
+    h.node.respond(h.now, token, payload(b"new"))?;
     assert_eq!(
         diagnostics(h.outputs()),
         [Diagnostic::ResponseReplaced {
@@ -983,7 +989,7 @@ fn a_copy_of_an_ended_request_names_its_request_and_its_peer() -> TestResult {
         .node
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
     h.outputs();
-    h.node.abandon(abandoned);
+    h.node.abandon(h.now, abandoned);
     assert_eq!(diagnostics(h.outputs()), [ended(abandoned)]);
     assert_eq!(h.counters().request_copies_ended, 2);
     Ok(())
@@ -1009,7 +1015,7 @@ fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
     };
     let mut h = Harness::star(2, limited, &[])?;
     for _ in 0..3 {
-        h.node.notify(h.id(1), None, payload(b"x"))?;
+        h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     }
     let outputs = h.outputs();
     let close = outputs
@@ -1041,8 +1047,8 @@ fn what_waited_for_a_link_that_went_down_is_named_by_kind() -> TestResult {
     let mut h = Harness::star(3, config(), &[(1, &["**"])])?;
     h.node
         .request(h.now, h.id(1), None, payload(b"ask"), 2 * HELLO_MS)?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
-    h.node.publish(topic("a")?, payload(b"a"));
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.publish(h.now, topic("a")?, payload(b"a"));
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
     let unsent = |outputs: Vec<Output>| -> Vec<Diagnostic> {
@@ -1151,9 +1157,9 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
             _ => None,
         })
         .ok_or("the request was not handed over")?;
-    h.node.respond(token, payload(b"answer"))?;
-    h.node.notify(h.id(1), None, payload(b"note"))?;
-    h.node.publish(topic("a")?, payload(b"a"));
+    h.node.respond(h.now, token, payload(b"answer"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"note"))?;
+    h.node.publish(h.now, topic("a")?, payload(b"a"));
     h.take_all(2)?;
     h.outputs();
 
@@ -1194,7 +1200,7 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
 fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[])?;
     h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
     assert_eq!(h.take_all(5)?, [Frame::Hello(Hello { heard: true })]);
@@ -1223,7 +1229,7 @@ fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
     h.node
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
     h.node
-        .publish(topic("a")?, payload(b"a"))
+        .publish(h.now, topic("a")?, payload(b"a"))
         .ok_or("no publish was made")?;
     Ok(h)
 }
@@ -1268,8 +1274,8 @@ fn asking_the_lanes_in_order_takes_the_kinds_of_frame_in_their_order() -> TestRe
 #[test]
 fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(2, config(), &[(1, &["**"])])?;
-    h.node.notify(h.id(1), None, payload(b"x"))?;
-    h.node.publish(topic("a")?, payload(b"a"));
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.publish(h.now, topic("a")?, payload(b"a"));
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
     h.outputs();
@@ -1308,7 +1314,7 @@ fn what_waits_for_a_peer_with_no_two_way_link_stays_until_one_comes_up() -> Test
     let mut h = Harness::star(2, config(), &[])?;
     h.node.link_up(h.now, link(5), h.id(1));
     h.flush();
-    h.node.notify(h.id(1), None, payload(b"x"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.node.link_down(h.now, link(1));
     let outputs = h.outputs();
     assert_eq!(unsent_at_link_end(outputs.clone()), [], "{outputs:?}");
@@ -1346,7 +1352,7 @@ fn passing_the_limit_of_messages_for_a_peer_ends_every_link_to_it() -> TestResul
     };
     let mut h = with_a_second_link_to_1(2, limited, &[])?;
     for _ in 0..3 {
-        h.node.notify(h.id(1), None, payload(b"x"))?;
+        h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     }
     let ends: Vec<Output> = h
         .outputs()

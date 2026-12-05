@@ -4,59 +4,15 @@
 use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload,
     Subscriptions,
 };
 
-use crate::lanes;
+pub(crate) use crate::node_side::{NodeSide, Output};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-/// What the node under test did: what it gave in an output, or a frame one of its
-/// links took.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Output {
-    /// A frame link `link` took.
-    Transmit { link: LinkId, bytes: Vec<u8> },
-    /// The node closed `link`.
-    Close { link: LinkId },
-    /// The node handed its owner `event`.
-    Event(Event),
-    /// The node counted what `diagnostic` names.
-    Diagnostic(Diagnostic),
-}
-
-/// The links a test may bring up, by raw id.
-pub(crate) const LINKS: u64 = 64;
-
-/// Drains the outputs of `node`, then lets every link take every frame waiting for
-/// it at `now`, as a link faster than anything the node gives it, with what taking
-/// a frame gave in an output after it.
-pub(crate) fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
-    let mut out = Vec::new();
-    drain_outputs(node, &mut out);
-    for link in (0..LINKS).map(LinkId::from_raw) {
-        loop {
-            let frame = lanes::poll_transmit(node, now, link);
-            drain_outputs(node, &mut out);
-            let Some(bytes) = frame else { break };
-            out.push(Output::Transmit { link, bytes });
-        }
-    }
-    out
-}
-
-fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
-    out.extend(
-        std::iter::from_fn(|| node.poll_output()).map(|output| match output {
-            messaging_proto::Output::Close { link } => Output::Close { link },
-            messaging_proto::Output::Event(event) => Output::Event(event),
-            messaging_proto::Output::Diagnostic(diagnostic) => Output::Diagnostic(diagnostic),
-        }),
-    );
-}
 
 pub(crate) const RUN: u64 = 1;
 pub(crate) const PEER_RUN: u64 = 500;
@@ -75,7 +31,7 @@ pub(crate) fn config() -> Config {
 }
 
 pub(crate) struct Harness {
-    pub(crate) node: Node,
+    pub(crate) node: NodeSide,
     keys: Vec<NodeKey>,
     seqs: Vec<u64>,
     pub(crate) now: Time,
@@ -95,7 +51,7 @@ impl Harness {
             .iter()
             .map(|s| NodeKey::new([*s; 32], &trusted))
             .collect::<Result<_, _>>()?;
-        let node = Node::new(
+        let node = NodeSide::new(
             NodeKey::new([1; 32], &trusted)?,
             trusted,
             config(),
@@ -201,7 +157,7 @@ impl Harness {
     }
 
     pub(crate) fn drain(&mut self) -> Vec<Output> {
-        take_all(&mut self.node, self.now)
+        self.node.take_all(self.now)
     }
 
     /// Advances time by `ms`, running every timer on the way as a runtime would,

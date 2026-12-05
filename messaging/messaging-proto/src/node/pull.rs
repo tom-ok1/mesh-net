@@ -9,7 +9,7 @@ impl Node {
         if origin == self.node_id() {
             return;
         }
-        let Some(peer) = self.adjacencies.peer(link) else {
+        let Some(peer) = self.links.peer(link) else {
             return;
         };
         let (held_seq, held_run) = self.held(origin);
@@ -41,7 +41,7 @@ impl Node {
             link,
             reason,
         };
-        let Some(asking) = self.adjacencies.peer(link) else {
+        let Some(asking) = self.links.peer(link) else {
             return;
         };
         let me = self.node_id();
@@ -105,7 +105,7 @@ impl Node {
     fn place_lsa_request(&mut self, peer: NodeId, request: LsaRequest) -> bool {
         let now = self.latest;
         let interval_ms = self.config.hello_interval_ms;
-        let Some(adjacency) = self.adjacencies.adjacency_mut(peer) else {
+        let Some(adjacency) = self.links.adjacency_mut(peer) else {
             return false;
         };
         adjacency

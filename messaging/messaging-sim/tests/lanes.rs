@@ -90,9 +90,9 @@ fn slow_pair(seed: u64, config: Config, patterns: &[Pattern]) -> TestResult<(Sim
 
 /// Node 0 notifies node 1 with [`PAYLOAD`] bytes. Runs in steps of [`STEP_MS`]
 /// until the notification arrives, at most twice its airtime, asserting after every
-/// step that both nodes hold the adjacency over `link`; gives how long it took, if
+/// step that each node, which has no other peer, is adjacent to the other; gives how long it took, if
 /// it arrived.
-fn transfer(sim: &mut Sim, link: LinkId, seed: u64) -> TestResult<Option<u64>> {
+fn transfer(sim: &mut Sim, seed: u64) -> TestResult<Option<u64>> {
     let start = sim.now();
     sim.notify(0, 1, None, &vec![7; PAYLOAD])?;
     let until = start.plus_millis(2 * airtime_ms(notification_len()?));
@@ -100,7 +100,8 @@ fn transfer(sim: &mut Sim, link: LinkId, seed: u64) -> TestResult<Option<u64>> {
         sim.run_for(STEP_MS)?;
         for i in 0..2 {
             assert!(
-                sim.node(i).is_some_and(|node| node.is_adjacent(link)),
+                sim.node(i)
+                    .is_some_and(|node| !node.adjacent_peers().is_empty()),
                 "seed {seed}: node {i} lost the adjacency at {:?}, {} ms into the transfer",
                 sim.now(),
                 sim.now().as_millis() - start.as_millis()
@@ -168,8 +169,8 @@ fn run_until_route(sim: &mut Sim, from: usize, to: usize) -> TestResult {
 #[test]
 fn a_large_notification_on_a_slow_link_arrives_and_the_adjacency_holds() -> TestResult {
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, Config::default(), &[])?;
-        let took = transfer(&mut sim, link, seed)?;
+        let (mut sim, _) = slow_pair(seed, Config::default(), &[])?;
+        let took = transfer(&mut sim, seed)?;
         assert!(
             took.is_some(),
             "seed {seed}: the notification did not arrive"
@@ -188,9 +189,9 @@ fn a_large_notification_from_a_node_with_the_largest_lsa_arrives_and_the_adjacen
 -> TestResult {
     let patterns = longest_patterns()?;
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, Config::default(), &patterns)?;
+        let (mut sim, _) = slow_pair(seed, Config::default(), &patterns)?;
         let before = sim.lsa_originations_of(0);
-        let took = transfer(&mut sim, link, seed)?;
+        let took = transfer(&mut sim, seed)?;
         assert!(
             sim.lsa_originations_of(0) > before,
             "seed {seed}: node 0 refreshed no LSA during the transfer"
@@ -326,16 +327,16 @@ fn hellos_delay_a_large_frame_by_their_own_bytes_and_no_more() -> TestResult {
     let airtime = airtime_ms(notification_len()?);
     let hello = hello_len()?;
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, quiet(), &[])?;
-        let took_alone = transfer(&mut sim, link, seed)?
+        let (mut sim, _) = slow_pair(seed, quiet(), &[])?;
+        let took_alone = transfer(&mut sim, seed)?
             .ok_or_else(|| format!("seed {seed}: the notification did not arrive alone"))?;
         assert!(
             (airtime..=airtime + LATENCY_MS + 1).contains(&took_alone),
             "seed {seed}: alone the notification took {took_alone} ms, its airtime is {airtime} ms"
         );
 
-        let (mut sim, link) = slow_pair(seed, shared, &[])?;
-        let took = transfer(&mut sim, link, seed)?
+        let (mut sim, _) = slow_pair(seed, shared, &[])?;
+        let took = transfer(&mut sim, seed)?
             .ok_or_else(|| format!("seed {seed}: the notification did not arrive shared"))?;
         let at_most = took / shared.hello_interval_ms + 1;
         let at_least = (took / shared.hello_interval_ms).saturating_sub(1);

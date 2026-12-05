@@ -1,4 +1,5 @@
 mod config;
+mod core;
 mod diagnostic;
 mod message;
 mod node;
@@ -9,6 +10,7 @@ mod time;
 mod tree;
 mod window;
 
+pub use self::core::{CloseReason, Core, CoreConfig, CoreConfigError, CoreOutput, Refused};
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{
@@ -17,11 +19,9 @@ pub use message::{
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::Counters;
-pub use node::{
-    LANES, LIVENESS, LaneIndex, LinkId, Node, ORDERED, Output, Run, TooManySubscriptions,
-};
+pub use node::{LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, TooManySubscriptions};
 pub use peering::{
-    AttachmentId, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };
 pub use seq::MAX_SEQ;
 pub use time::Time;

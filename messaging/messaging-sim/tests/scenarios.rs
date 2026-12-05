@@ -342,7 +342,7 @@ fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(),
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let id2 = sim.id(2).unwrap();
         assert_eq!(
-            sim.node(0).unwrap().next_hop(&id2),
+            sim.next_hop(0, &id2),
             Some(first),
             "seed {seed}: lowest link id"
         );
@@ -350,11 +350,7 @@ fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(),
         sim.disconnect(first);
         at(seed, sim.run_for(200))?;
         at(seed, sim.check_routes())?;
-        assert_eq!(
-            sim.node(0).unwrap().next_hop(&id2),
-            Some(second),
-            "seed {seed}"
-        );
+        assert_eq!(sim.next_hop(0, &id2), Some(second), "seed {seed}");
         at(seed, sim.notify(0, 2, None, b"x"))?;
         at(seed, sim.run_for(200))?;
         assert_eq!(delivered(&sim, 2).len(), 1, "seed {seed}");
@@ -381,17 +377,13 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         sim.connect(1, 2);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let id2 = sim.id(2).unwrap();
-        assert_eq!(sim.node(0).unwrap().next_hop(&id2), Some(first));
+        assert_eq!(sim.next_hop(0, &id2), Some(first));
         let originated = |sim: &Sim| [sim.lsa_originations_of(0), sim.lsa_originations_of(1)];
         let before = originated(&sim);
 
         sim.disconnect(first);
         at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
-        assert_eq!(
-            sim.node(0).unwrap().next_hop(&id2),
-            Some(second),
-            "seed {seed}"
-        );
+        assert_eq!(sim.next_hop(0, &id2), Some(second), "seed {seed}");
         assert_eq!(
             originated(&sim),
             before,
@@ -544,7 +536,7 @@ fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let expected = if sim.id(1) < sim.id(2) { via1 } else { via2 };
         assert_eq!(
-            sim.node(0).unwrap().next_hop(&sim.id(3).unwrap()),
+            sim.next_hop(0, &sim.id(3).unwrap()),
             Some(expected),
             "seed {seed}"
         );

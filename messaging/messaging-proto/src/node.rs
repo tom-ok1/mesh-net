@@ -1,12 +1,13 @@
-mod adjacency;
 mod channel;
 mod lane;
+mod links;
 mod pull;
 mod queue;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
@@ -17,9 +18,10 @@ use model::Counters;
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED};
 
-use self::adjacency::{Adjacencies, Ended, Peers};
 use self::channel::Channel;
 use self::lane::Rank;
+use self::links::{Ended, Peers};
+pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
@@ -61,7 +63,7 @@ impl Run {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Output {
+pub(crate) enum Output {
     Close { link: LinkId },
     Event(Event),
     Diagnostic(Diagnostic),
@@ -85,12 +87,12 @@ struct Entry {
 }
 
 #[derive(Debug)]
-pub struct Node {
-    key: NodeKey,
+pub(crate) struct Node {
+    key: Arc<NodeKey>,
     members: Membership,
     config: Config,
     run: Run,
-    adjacencies: Adjacencies,
+    links: Links,
     lsdb: BTreeMap<NodeId, Entry>,
     seq: OwnSeq,
     routes: BTreeMap<NodeId, NodeId>,
@@ -114,8 +116,8 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(
-        key: NodeKey,
+    pub(crate) fn new(
+        key: Arc<NodeKey>,
         members: Membership,
         config: Config,
         started_ms: u64,
@@ -123,12 +125,38 @@ impl Node {
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
+        Ok(Self::fresh(key, members, config, started_ms, run, now))
+    }
+
+    pub(crate) fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
+        let links = std::mem::take(&mut self.links);
+        *self = Self::fresh(
+            Arc::clone(&self.key),
+            self.members.clone(),
+            self.config,
+            started_ms,
+            run,
+            now,
+        );
+        for (id, link) in links.into_links() {
+            self.link_up(now, id, link);
+        }
+    }
+
+    fn fresh(
+        key: Arc<NodeKey>,
+        members: Membership,
+        config: Config,
+        started_ms: u64,
+        run: Run,
+        now: Time,
+    ) -> Self {
         let mut node = Self {
             key,
             members,
             config,
             run,
-            adjacencies: Adjacencies::default(),
+            links: Links::default(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
@@ -151,58 +179,62 @@ impl Node {
             overfull: BTreeSet::new(),
         };
         node.originate(now);
-        Ok(node)
+        node
     }
 
     #[must_use]
-    pub fn node_id(&self) -> NodeId {
+    pub(crate) fn node_id(&self) -> NodeId {
         self.key.node_id()
     }
 
     #[must_use]
-    pub fn run(&self) -> Run {
+    pub(crate) fn run(&self) -> Run {
         self.run
     }
 
     #[must_use]
-    pub fn membership(&self) -> &Membership {
+    pub(crate) fn membership(&self) -> &Membership {
         &self.members
     }
 
-    pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
-        if peer == self.node_id() || !self.members.contains(&peer) {
+    #[must_use]
+    pub(crate) fn links(&self) -> &Links {
+        &self.links
+    }
+
+    pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
+        if link.peer == self.node_id() || !self.members.contains(&link.peer) {
+            self.links.insert(id, link, None);
             return;
         }
         self.at(now);
         self.burst = 0;
-        if let Some((replaced, peers)) = self.adjacencies.link_up(now, link, peer) {
-            self.forget_link(replaced);
-            self.after_adjacency_change(now, peers);
-        }
+        self.links.insert(id, link, Some(now));
         self.after_input(now);
     }
 
-    pub fn link_down(&mut self, now: Time, link: LinkId) {
+    #[must_use]
+    pub(crate) fn link_down(&mut self, now: Time, id: LinkId) -> Option<Link> {
+        let (link, ended) = self.links.remove(id)?;
         self.at(now);
         self.burst = 0;
-        if let Some((removed, peers)) = self.adjacencies.remove(link) {
-            self.forget_link(removed);
+        if let Some((ended, peers)) = ended {
+            self.forget_link(ended);
             self.after_adjacency_change(now, peers);
         }
         self.after_input(now);
+        Some(link)
     }
 
-    pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
-        if !self.adjacencies.contains(link) {
+    pub(crate) fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
+        if !self.links.runs_hello(link) {
             return;
         }
         self.at(now);
         self.burst = 0;
         let frame = Frame::decode(bytes);
-        if frame.is_ok()
-            && let Some(state) = self.adjacencies.get_mut(link)
-        {
-            state.last_heard = now;
+        if frame.is_ok() {
+            self.links.heard_at(now, link);
         }
         match frame {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
@@ -213,9 +245,10 @@ impl Node {
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
+        self.links.adjacent_since(now, link);
     }
 
-    pub fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
+    pub(crate) fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
         let me = self.node_id();
         let tree = self.delivery_tree(me, &topic);
         if tree.is_empty() {
@@ -231,7 +264,11 @@ impl Node {
         Some(self.publish_seq)
     }
 
-    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+    pub(crate) fn subscribe(
+        &mut self,
+        now: Time,
+        pattern: Pattern,
+    ) -> Result<(), TooManySubscriptions> {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
             return Err(TooManySubscriptions);
         }
@@ -242,7 +279,7 @@ impl Node {
         Ok(())
     }
 
-    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+    pub(crate) fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
         self.at(now);
         if self.held.remove(pattern) {
             self.after_subscription_change(now);
@@ -250,28 +287,28 @@ impl Node {
         self.settle();
     }
 
-    pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
+    pub(crate) fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
         self.held.iter()
     }
 
     #[must_use]
-    pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
+    pub(crate) fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
         DeliveryTree::compute(origin, topic, self.lsdb())
     }
 
-    pub fn handle_timeout(&mut self, now: Time) {
+    pub(crate) fn handle_timeout(&mut self, now: Time) {
         self.at(now);
         self.burst = 0;
         let dead_ms = self.config.dead_interval_ms;
         let dead: Vec<LinkId> = self
-            .adjacencies
-            .links()
-            .filter(|(_, link)| now.millis_since(link.last_heard) >= dead_ms)
+            .links
+            .last_heard()
+            .filter(|(_, last_heard)| now.millis_since(*last_heard) >= dead_ms)
             .map(|(id, _)| id)
             .collect();
         let mut peers = Peers::Same;
         for link in dead {
-            if let Some((removed, changed)) = self.adjacencies.remove(link) {
+            if let Some((removed, changed)) = self.links.end(link) {
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
@@ -280,7 +317,7 @@ impl Node {
         self.after_adjacency_change(now, peers);
 
         if now >= self.next_hello {
-            self.adjacencies.owe_hellos();
+            self.links.owe_hellos();
             self.next_hello = now.plus_millis(self.config.hello_interval_ms);
         }
 
@@ -326,8 +363,8 @@ impl Node {
     fn end_overfull(&mut self, now: Time) {
         while let Some(peer) = self.overfull.pop_first() {
             let mut peers = Peers::Same;
-            for link in self.adjacencies.links_to(peer) {
-                let Some((ended, changed)) = self.adjacencies.remove(link) else {
+            for link in self.links.links_to(peer) {
+                let Some((ended, changed)) = self.links.end(link) else {
                     continue;
                 };
                 self.diagnose(Diagnostic::LinkFull { link });
@@ -353,11 +390,18 @@ impl Node {
         }
     }
 
-    pub fn poll_transmit(&mut self, now: Time, link: LinkId, lane: LaneIndex) -> Option<Vec<u8>> {
+    pub(crate) fn poll_transmit(
+        &mut self,
+        now: Time,
+        link: LinkId,
+        lane: LaneIndex,
+    ) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let (state, queue) = self.adjacencies.sending(link)?;
-        if lane == Rank::Hello.lane() && std::mem::take(&mut state.owes_hello) {
-            return Some(Frame::Hello(Hello { heard: state.heard }).encode());
+        let (hello, queue) = self.links.sending(link)?;
+        if lane == Rank::Hello.lane()
+            && let Some(heard) = hello.take_owed()
+        {
+            return Some(Frame::Hello(Hello { heard }).encode());
         }
         let mut report = self.tally.report(&mut self.outputs);
         let frame = queue?.take(now, hop_decrement_ms, lane, &mut report)?;
@@ -365,18 +409,18 @@ impl Node {
     }
 
     #[must_use]
-    pub fn counters(&self) -> Counters {
+    pub(crate) fn counters(&self) -> Counters {
         self.tally.counters()
     }
 
     #[must_use]
-    pub fn poll_timeout(&self) -> Time {
+    pub(crate) fn poll_timeout(&self) -> Time {
         let me = self.node_id();
         let dead_ms = self.config.dead_interval_ms;
         let dead = self
-            .adjacencies
-            .links()
-            .map(|(_, link)| link.last_heard.plus_millis(dead_ms));
+            .links
+            .last_heard()
+            .map(|(_, last_heard)| last_heard.plus_millis(dead_ms));
         let expiry = self
             .lsdb
             .iter()
@@ -391,42 +435,35 @@ impl Node {
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
-    pub fn poll_output(&mut self) -> Option<Output> {
+    pub(crate) fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
 
-    pub fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
+    pub(crate) fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
         self.lsdb.values().map(|entry| entry.lsa.body())
     }
 
     #[must_use]
-    pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
-        self.next_step(*dst).map(|(_, link)| link)
+    pub(crate) fn next_hop(&self, dst: NodeId) -> Option<LinkId> {
+        self.next_step(dst).map(|(_, link)| link)
     }
 
     fn next_step(&self, dst: NodeId) -> Option<(NodeId, LinkId)> {
         let peer = *self.routes.get(&dst)?;
-        Some((peer, self.adjacencies.link(peer)?))
+        Some((peer, self.links.link(peer)?))
     }
 
     #[must_use]
-    pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
-        self.adjacencies.up_peers().collect()
-    }
-
-    #[must_use]
-    pub fn is_adjacent(&self, link: LinkId) -> bool {
-        self.adjacencies
-            .get(link)
-            .is_some_and(|state| state.two_way)
+    pub(crate) fn adjacent_peers(&self) -> BTreeSet<NodeId> {
+        self.links.up_peers().collect()
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.adjacencies.hear(link, hello.heard) else {
+        let Some(heard) = self.links.hear(link, hello.heard) else {
             return;
         };
         if heard.came_up
-            && let Some(peer) = self.adjacencies.peer(link)
+            && let Some(peer) = self.links.peer(link)
         {
             let hop_decrement_ms = self.config.hop_decrement_ms;
             let entries: Vec<Entry> = self
@@ -478,7 +515,7 @@ impl Node {
             expires_at: now.plus_millis(u64::from(verified.lifetime_ms())),
             lsa: verified,
         };
-        self.flood(now, &entry, self.adjacencies.peer(from));
+        self.flood(now, &entry, self.links.peer(from));
         self.lsdb.insert(origin, entry);
         self.recompute_routes();
     }
@@ -508,7 +545,7 @@ impl Node {
             }));
         }
         if publish.ttl > 1 {
-            let arrived_from = self.adjacencies.peer(from);
+            let arrived_from = self.links.peer(from);
             let tree = self.delivery_tree(origin, &publish.body.topic);
             let onward = Publish {
                 ttl: publish.ttl - 1,
@@ -522,11 +559,11 @@ impl Node {
         let me = self.node_id();
         let targets: Vec<NodeId> = tree
             .children(&me)
-            .filter(|child| Some(*child) != except && self.adjacencies.is_up(*child))
+            .filter(|child| Some(*child) != except && self.links.is_up(*child))
             .collect();
         let limit = self.config.link_publish_bytes;
         for child in targets {
-            if let Some(adjacency) = self.adjacencies.adjacency_mut(child) {
+            if let Some(adjacency) = self.links.adjacency_mut(child) {
                 adjacency.queue.queue_publish(
                     publish.clone(),
                     limit,
@@ -647,7 +684,7 @@ impl Node {
             return;
         }
         let targets: Vec<NodeId> = self
-            .adjacencies
+            .links
             .up_peers()
             .filter(|peer| Some(*peer) != except)
             .collect();
@@ -657,7 +694,7 @@ impl Node {
     }
 
     fn queue_lsa(&mut self, peer: NodeId, entry: Entry) {
-        if let Some(adjacency) = self.adjacencies.adjacency_mut(peer) {
+        if let Some(adjacency) = self.links.adjacency_mut(peer) {
             adjacency
                 .queue
                 .queue_lsa(entry, &mut self.tally.report(&mut self.outputs));
@@ -666,7 +703,7 @@ impl Node {
 
     fn queue_message(&mut self, peer: NodeId, data: Data, deadline: Option<Time>) {
         let limit = self.config.link_message_bytes;
-        let Some(adjacency) = self.adjacencies.adjacency_mut(peer) else {
+        let Some(adjacency) = self.links.adjacency_mut(peer) else {
             return;
         };
         let queue = &mut adjacency.queue;
@@ -684,7 +721,7 @@ impl Node {
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
-            |peer| self.adjacencies.is_up(*peer),
+            |peer| self.links.is_up(*peer),
         );
     }
 

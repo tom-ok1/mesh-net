@@ -15,8 +15,8 @@ use messaging_link::{
     LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex, MAX_OPEN_CHANNELS, Node,
-    ORDERED, Peering, PeeringConfig, Run, Time,
+    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
+    MAX_OPEN_CHANNELS, ORDERED, PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{
@@ -600,12 +600,16 @@ impl Plan {
             inbox: tokio::sync::Mutex::new(inbox),
             net: Arc::clone(&self.net),
         };
-        let node = Node::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            self.config,
-            1,
-            Run::from_raw(run),
+        let core = Core::new(
+            CoreConfig {
+                key: NodeKey::new(seed, &self.trusted)?,
+                members: self.trusted.clone(),
+                protocol: self.config,
+                peering: self.neighbours,
+                started_ms: 1,
+                run: Run::from_raw(run),
+                rng_seed: u64::try_from(i)?,
+            },
             Time::ZERO,
         )?;
         let dial = self
@@ -614,21 +618,7 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        let peering = Peering::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            self.neighbours,
-            1,
-            u64::try_from(i)?,
-            Time::ZERO,
-        )?;
-        Ok(LinkRuntime::new(
-            node,
-            transport,
-            dial,
-            peering,
-            self.runtime,
-        ))
+        Ok(LinkRuntime::new(core, transport, dial, self.runtime))
     }
 }
 
@@ -1671,14 +1661,18 @@ impl Segment {
         })
     }
 
-    fn node(&self, i: usize) -> TestResult<Node> {
+    fn core(&self, i: usize, peering: PeeringConfig, started_ms: u64) -> TestResult<Core> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Node::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            FAST_PROTO,
-            1,
-            Run::from_raw(u64::try_from(i)?),
+        Ok(Core::new(
+            CoreConfig {
+                key: NodeKey::new(seed, &self.trusted)?,
+                members: self.trusted.clone(),
+                protocol: FAST_PROTO,
+                peering,
+                started_ms,
+                run: Run::from_raw(u64::try_from(i)?),
+                rng_seed: u64::try_from(i)?,
+            },
             Time::ZERO,
         )?)
     }
@@ -1688,7 +1682,6 @@ impl Segment {
     }
 
     fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
             i,
@@ -1706,22 +1699,14 @@ impl Segment {
             bus: Arc::clone(&self.bus),
             rx: tokio::sync::Mutex::new(rx),
         };
-        let peering = Peering::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            PeeringConfig {
-                max_neighbors: spec.max_neighbors,
-                ..FAST_PEERING
-            },
-            spec.start_seq,
-            u64::try_from(i)?,
-            Time::ZERO,
-        )?;
+        let peering = PeeringConfig {
+            max_neighbors: spec.max_neighbors,
+            ..FAST_PEERING
+        };
         Ok(LinkRuntime::with_beacon(
-            self.node(i)?,
+            self.core(i, peering, spec.start_seq)?,
             self.transport(i)?,
             spec.dial,
-            peering,
             beacon,
             RuntimeConfig {
                 interface_poll_ms: spec.interface_poll_ms,
@@ -1730,20 +1715,10 @@ impl Segment {
     }
 
     fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        let peering = Peering::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            PeeringConfig::default(),
-            1,
-            u64::try_from(i)?,
-            Time::ZERO,
-        )?;
         Ok(LinkRuntime::new(
-            self.node(i)?,
+            self.core(i, PeeringConfig::default(), 1)?,
             self.transport(i)?,
             dial,
-            peering,
             RuntimeConfig::default(),
         ))
     }

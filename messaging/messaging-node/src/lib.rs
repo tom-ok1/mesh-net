@@ -5,7 +5,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
-use messaging_proto::{Node, Peering, Run, Time};
+use messaging_proto::{Core, CoreConfig, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
 pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
@@ -258,41 +258,27 @@ where
 {
     let key = NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?;
     let me = key.node_id();
-    let started = wall_clock_ms();
-    let run = Run::from_raw(random_run().map_err(StartError::new)?);
-    let node = Node::new(
-        key,
-        settings.trusted.clone(),
-        settings.protocol,
-        started,
-        run,
-        Time::ZERO,
-    )
-    .map_err(StartError::new)?;
-    let peering = Peering::new(
-        NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?,
-        settings.trusted,
-        settings.neighbours,
-        started,
-        u64::from(me.as_raw()),
+    let core = Core::new(
+        CoreConfig {
+            key,
+            members: settings.trusted,
+            protocol: settings.protocol,
+            peering: settings.neighbours,
+            started_ms: wall_clock_ms(),
+            run: Run::from_raw(random_run().map_err(StartError::new)?),
+            rng_seed: u64::from(me.as_raw()),
+        },
         Time::ZERO,
     )
     .map_err(StartError::new)?;
     let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
         None => {
-            let mut runtime =
-                LinkRuntime::new(node, transport, settings.dial, peering, settings.runtime);
+            let mut runtime = LinkRuntime::new(core, transport, settings.dial, settings.runtime);
             (runtime.take_notices(), Box::new(runtime))
         }
         Some(beacon) => {
-            let mut runtime = LinkRuntime::with_beacon(
-                node,
-                transport,
-                settings.dial,
-                peering,
-                beacon,
-                settings.runtime,
-            );
+            let mut runtime =
+                LinkRuntime::with_beacon(core, transport, settings.dial, beacon, settings.runtime);
             (runtime.take_notices(), Box::new(runtime))
         }
     };

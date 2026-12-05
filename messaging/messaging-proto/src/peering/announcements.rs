@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
@@ -57,7 +58,7 @@ pub(super) enum Accepted {
 
 #[derive(Debug)]
 pub(super) struct Announcements {
-    key: NodeKey,
+    key: Arc<NodeKey>,
     members: Membership,
     config: PeeringConfig,
     attachments: BTreeMap<AttachmentId, AddrList>,
@@ -82,7 +83,7 @@ pub(super) struct Announcements {
 
 impl Announcements {
     pub(super) fn new(
-        key: NodeKey,
+        key: Arc<NodeKey>,
         members: Membership,
         config: PeeringConfig,
         start_seq: u64,
@@ -118,6 +119,7 @@ impl Announcements {
         &self.known
     }
 
+    #[cfg(test)]
     pub(super) fn signature_checks(&self) -> u64 {
         self.signature_checks
     }

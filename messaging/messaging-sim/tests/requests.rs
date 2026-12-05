@@ -103,10 +103,7 @@ fn request_lost_on_a_dying_link_is_answered_over_another_route() -> TestResult {
     sim.run_for(10_000)?;
     sim.check_converged()?;
     let target = sim.id(2).ok_or("no node 2")?;
-    let first = sim
-        .node(0)
-        .and_then(|n| n.next_hop(&target))
-        .ok_or("no route")?;
+    let first = sim.next_hop(0, &target).ok_or("no route")?;
     let start = sim.now();
     let id = sim.request(0, 2, None, b"q", 20_000)?;
     sim.disconnect(first);
