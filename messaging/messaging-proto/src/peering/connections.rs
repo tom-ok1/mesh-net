@@ -5,7 +5,7 @@ use messaging_wire::NodeId;
 
 use super::announcements::{Accepted, Known};
 use super::{AttachmentId, LinkKind, PeeringConfig, PeeringOutput, Rng};
-use crate::node::LinkId;
+use crate::node::{Link, LinkId, Links};
 use crate::time::Time;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,45 +21,12 @@ struct Schedule {
     retry_on_announce: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Linked {
-    peer: NodeId,
-    attachment: Option<AttachmentId>,
-    dialed_by: NodeId,
-    serves: BTreeSet<Target>,
-    adjacent_at: Option<Time>,
-}
-
-#[derive(Debug, Default)]
-struct Links {
-    by_link: BTreeMap<LinkId, Linked>,
-}
-
-impl Links {
-    fn contains_peer(&self, peer: NodeId) -> bool {
-        self.by_link.values().any(|linked| linked.peer == peer)
-    }
-
-    fn serve(&self, target: Target) -> bool {
-        self.by_link
-            .values()
-            .any(|linked| linked.serves.contains(&target))
-    }
-
-    fn neighbours(&self) -> usize {
-        self.by_link
-            .values()
-            .map(|linked| linked.peer)
-            .collect::<BTreeSet<_>>()
-            .len()
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct Connections {
     me: NodeId,
     config: PeeringConfig,
-    links: Links,
+    serves: BTreeMap<LinkId, BTreeSet<Target>>,
+    replaced: BTreeSet<LinkId>,
     static_peers: BTreeSet<NodeId>,
     statics: usize,
     targets: BTreeMap<Target, Schedule>,
@@ -72,7 +39,8 @@ impl Connections {
         Self {
             me,
             config,
-            links: Links::default(),
+            serves: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             static_peers: BTreeSet::new(),
             statics: 0,
             targets: BTreeMap::new(),
@@ -88,28 +56,34 @@ impl Connections {
         index
     }
 
-    pub(super) fn is_linked(&self, peer: NodeId) -> bool {
-        self.links.contains_peer(peer)
+    pub(super) fn is_linked(&self, links: &Links, peer: NodeId) -> bool {
+        self.linked(links).any(|(_, link)| link.peer == peer)
     }
 
-    pub(super) fn is_full(&self) -> bool {
-        self.links.neighbours() >= self.config.max_neighbors
+    pub(super) fn is_full(&self, links: &Links) -> bool {
+        self.neighbours(links).len() >= self.config.max_neighbors
     }
 
-    pub(super) fn could_link(&self, peer: NodeId) -> bool {
-        !self.is_linked(peer) && !self.is_full()
+    pub(super) fn is_full_with(&self, links: &Links, peer: NodeId) -> bool {
+        let mut neighbours = self.neighbours(links);
+        neighbours.insert(peer);
+        neighbours.len() >= self.config.max_neighbors
+    }
+
+    pub(super) fn could_link(&self, links: &Links, peer: NodeId) -> bool {
+        !self.is_linked(links, peer) && !self.is_full(links)
     }
 
     #[must_use]
     pub(super) fn link_up(
         &mut self,
         now: Time,
-        link: LinkId,
+        id: LinkId,
         peer: NodeId,
         attachment: Option<AttachmentId>,
         kind: LinkKind,
-        outputs: &mut VecDeque<PeeringOutput>,
-    ) -> bool {
+        links: &Links,
+    ) -> Option<(Link, Option<LinkId>)> {
         let (own_target, dialed_by) = match kind {
             LinkKind::Dialed => (Some(Target::Peer(peer)), self.me),
             LinkKind::Static(index) => (Some(Target::Static(index)), self.me),
@@ -118,8 +92,8 @@ impl Connections {
         let dialed = own_target
             .filter(|target| self.in_flight.remove(target) || matches!(target, Target::Static(_)));
         let is_static = matches!(kind, LinkKind::Static(_));
-        if !self.links.contains_peer(peer) && !is_static && self.is_full() {
-            return false;
+        if !self.is_linked(links, peer) && !is_static && self.is_full(links) {
+            return None;
         }
         if is_static {
             self.static_peers.insert(peer);
@@ -129,59 +103,48 @@ impl Connections {
             .filter(|target| self.targets.contains_key(target))
             .collect();
         let rival = attachment.and_then(|_| {
-            self.links
-                .by_link
-                .iter()
-                .find(|(_, linked)| linked.peer == peer && linked.attachment == attachment)
-                .map(|(old, linked)| (*old, linked.dialed_by))
+            self.linked(links)
+                .find(|(_, link)| link.peer == peer && link.attachment == attachment)
+                .map(|(old, link)| (old, link.dialed_by))
         });
         let (kept, closed) = match rival {
-            Some((old, old_dialed_by)) if old_dialed_by < dialed_by => (old, Some(link)),
-            Some((old, _)) => (link, Some(old)),
-            None => (link, None),
+            Some((old, old_dialed_by)) if old_dialed_by < dialed_by => (old, Some(id)),
+            Some((old, _)) => (id, Some(old)),
+            None => (id, None),
         };
         if let Some(closed) = closed {
-            if let Some(linked) = self.links.by_link.remove(&closed) {
-                serves.extend(linked.serves);
-            }
-            outputs.push_back(PeeringOutput::Close { link: closed });
+            serves.extend(self.serves.remove(&closed).unwrap_or_default());
+            self.replaced.insert(closed);
         }
-        self.links
-            .by_link
-            .entry(kept)
-            .or_insert_with(|| Linked {
-                peer,
-                attachment,
-                dialed_by,
-                serves: BTreeSet::new(),
-                adjacent_at: None,
-            })
-            .serves
-            .append(&mut serves);
+        if !serves.is_empty() {
+            self.serves.entry(kept).or_default().append(&mut serves);
+        }
         self.due_now(now, Target::Peer(peer));
-        true
-    }
-
-    pub(super) fn link_adjacent(&mut self, now: Time, link: LinkId) {
-        if let Some(linked) = self.links.by_link.get_mut(&link) {
-            linked.adjacent_at.get_or_insert(now);
-        }
+        Some((Link::new(peer, attachment, dialed_by), closed))
     }
 
     #[must_use]
-    pub(super) fn link_down(&mut self, now: Time, link: LinkId) -> Option<NodeId> {
-        let linked = self.links.by_link.remove(&link)?;
-        let stable = linked
+    pub(super) fn link_down(
+        &mut self,
+        now: Time,
+        id: LinkId,
+        link: &Link,
+        links: &Links,
+    ) -> Option<NodeId> {
+        if self.replaced.remove(&id) {
+            return None;
+        }
+        let stable = link
             .adjacent_at
             .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms);
-        for target in linked.serves {
+        for target in self.serves.remove(&id).unwrap_or_default() {
             if stable {
                 self.reset(target, now);
             } else {
                 self.back_off(now, target, false);
             }
         }
-        (!self.links.contains_peer(linked.peer)).then_some(linked.peer)
+        (!self.is_linked(links, link.peer)).then_some(link.peer)
     }
 
     pub(super) fn dial_failed(&mut self, now: Time, peer: NodeId) {
@@ -234,13 +197,14 @@ impl Connections {
         &mut self,
         now: Time,
         known: &Known,
+        links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
         let due: Vec<Target> = self
             .targets
             .iter()
             .filter(|(target, schedule)| {
-                schedule.next_attempt <= now && self.may_dial(**target, known)
+                schedule.next_attempt <= now && self.may_dial(**target, known, links)
             })
             .map(|(target, _)| *target)
             .collect();
@@ -248,7 +212,7 @@ impl Connections {
             match target {
                 Target::Static(index) => outputs.push_back(PeeringOutput::DialStatic { index }),
                 Target::Peer(peer) => {
-                    if !self.has_room() {
+                    if !self.has_room(links) {
                         continue;
                     }
                     let mut heard: Vec<_> = known.addresses(peer).collect();
@@ -268,12 +232,13 @@ impl Connections {
         }
     }
 
-    pub(super) fn next_dial(&self, known: &Known) -> Option<Time> {
-        let room = self.has_room();
+    pub(super) fn next_dial(&self, known: &Known, links: &Links) -> Option<Time> {
+        let room = self.has_room(links);
         self.targets
             .iter()
             .filter(|(target, _)| {
-                self.may_dial(**target, known) && (room || matches!(target, Target::Static(_)))
+                self.may_dial(**target, known, links)
+                    && (room || matches!(target, Target::Static(_)))
             })
             .map(|(_, schedule)| schedule.next_attempt)
             .min()
@@ -313,26 +278,36 @@ impl Connections {
         }
     }
 
-    fn has_room(&self) -> bool {
+    fn has_room(&self, links: &Links) -> bool {
         let dialing = self
             .in_flight
             .iter()
             .filter(|target| matches!(target, Target::Peer(_)))
             .count();
-        self.links.neighbours() + dialing < self.config.max_neighbors
+        self.neighbours(links).len() + dialing < self.config.max_neighbors
     }
 
-    fn may_dial(&self, target: Target, known: &Known) -> bool {
-        if self.in_flight.contains(&target) || self.links.serve(target) {
+    fn may_dial(&self, target: Target, known: &Known, links: &Links) -> bool {
+        if self.in_flight.contains(&target)
+            || self.serves.values().any(|serves| serves.contains(&target))
+        {
             return false;
         }
         match target {
             Target::Static(_) => true,
             Target::Peer(peer) => {
-                !self.links.contains_peer(peer)
+                !self.is_linked(links, peer)
                     && !self.static_peers.contains(&peer)
                     && known.is_addressed(peer)
             }
         }
+    }
+
+    fn linked<'a>(&'a self, links: &'a Links) -> impl Iterator<Item = (LinkId, &'a Link)> {
+        links.iter().filter(|(id, _)| !self.replaced.contains(id))
+    }
+
+    fn neighbours(&self, links: &Links) -> BTreeSet<NodeId> {
+        self.linked(links).map(|(_, link)| link.peer).collect()
     }
 }

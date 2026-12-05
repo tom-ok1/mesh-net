@@ -176,22 +176,32 @@ messaging-proto exposes one machine, `Core`, the one thing messaging-runtime and
 messaging-sim drive. It is built from what a node is told (`CoreConfig`: its key, the
 members of its mesh, the protocol and peering configs, when it started, its run and the
 seed of its randomness), and holds, out of its drivers' reach, the node's `Node`
-(adjacencies, routes, messages) and its `Peering` (whom to link to). It names each link
-as it comes up, admits or refuses it, tells each machine what the other did, and says
-which link to close and why (dead, a queue past its limit, replaced by a rival); its
-drivers turn its outputs into I/O and back. messaging-sim restarts a node in place with
-`restart`, a fresh `Node` in a new run on the links and the `Peering` it had.
+(links, adjacencies, routes, messages) and its `Peering` (whom to link to). It names each
+link as it comes up, admits or refuses it, and says which link to close and why (dead, a
+queue past its limit, replaced by a rival); its drivers turn its outputs into I/O and
+back. messaging-sim restarts a node in place with `restart`, a fresh `Node` in a new run
+on the links and the `Peering` it had.
+
+What is true of a link is held once, in the ledger `Links` that `Node` owns: its peer,
+the attachment it runs over, the node that dialed it, its Hello state (unheard, one-way
+or two-way), when it last heard the peer, and when it became adjacent, the first time it
+is two-way once a frame it carried has been handled. A link enters the ledger when
+`Peering` admits it and leaves when `Core` ends it. The node runs no Hello on a link to
+itself, nor on a link that it closed and `Core` has yet to end. `Core` lends the ledger to
+`Peering` on each call. `Peering` reads it to count neighbours, find a rival and judge
+whether a link that went down was stable, and keeps only what dialing owns: the dial
+targets each link serves, and the rivals it replaced that `Core` has yet to end.
 
 Every link to one peer belongs to one adjacency, which is up while one of its links is
-two-way. A link keeps only its Hello state and its dead interval. What waits for the
-peer (LSAs, LSA requests, requests, responses, notifications, publishes) waits once,
-in the queue of the adjacency, within the byte limits `link_message_bytes` and
-`link_publish_bytes`. Only the selected link, the lowest two-way one, takes from it,
-so a link that ends while another stays two-way leaves nothing behind. The queue ends,
-and what it held is counted unsent, when the last link to the peer ends; messages that
-pass their limit end every link to the peer. An LSA goes once to each adjacent peer but
-the one it came from, the LSDB once to a peer that becomes adjacent, and a request is
-sent again when the peer it went through is no longer adjacent.
+two-way. What waits for the peer (LSAs, LSA requests, requests, responses, notifications,
+publishes) waits once, in the queue of the adjacency, within the byte limits
+`link_message_bytes` and `link_publish_bytes`. Only the selected link, the lowest two-way
+one, takes from it, so a link that ends while another stays two-way leaves nothing
+behind. The queue ends, and what it held is counted unsent, when the last link to the
+peer ends; messages that pass their limit end every link to the peer. An LSA goes once to
+each adjacent peer but the one it came from, the LSDB once to a peer that becomes
+adjacent, and a request is sent again when the peer it went through is no longer
+adjacent.
 
 ## <a id="tracing"></a>Tracing
 
@@ -231,7 +241,7 @@ without touching messaging-proto or messaging-runtime.
   again at its next announcement), enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
   the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
-  which links came up, became adjacent, failed or went down, and the concrete beacon (IPv6
+  which links came up, failed or went down, and the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
   executes the same decisions.
 

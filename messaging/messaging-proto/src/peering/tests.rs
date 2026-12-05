@@ -4,6 +4,7 @@ use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
 use super::{AttachmentId, Peering, PeeringConfig, PeeringOutput};
+use crate::node::Links;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -59,7 +60,12 @@ fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
         u64::from(seed),
         Time::ZERO,
     )?;
-    d.attachment_up(Time::ZERO, ATTACHMENT, addrs(&format!("addr-{seed}"))?);
+    d.attachment_up(
+        Time::ZERO,
+        ATTACHMENT,
+        addrs(&format!("addr-{seed}"))?,
+        &Links::default(),
+    );
     drain(&mut d);
     Ok(d)
 }
@@ -72,7 +78,8 @@ fn announcement(seed: u8, seq: u64, tag: &str) -> TestResult<Vec<u8>> {
 }
 
 fn wakes_at(d: &Peering) -> Time {
-    d.poll_timeout().unwrap_or(Time::from_millis(u64::MAX))
+    d.poll_timeout(&Links::default())
+        .unwrap_or(Time::from_millis(u64::MAX))
 }
 
 fn drain(d: &mut Peering) -> Vec<PeeringOutput> {
@@ -106,8 +113,8 @@ fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
     let before = d.signature_checks();
     let mut now = Time::ZERO;
     for _ in 0..1_000 {
-        d.receive(now, ATTACHMENT, &forged);
-        d.receive(now, ATTACHMENT, &over);
+        d.receive(now, ATTACHMENT, &forged, &Links::default());
+        d.receive(now, ATTACHMENT, &over, &Links::default());
         now = now.plus_millis(1);
     }
     let checks = d.signature_checks() - before;
@@ -131,6 +138,7 @@ fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_droppe
         Time::ZERO,
         ATTACHMENT,
         &announcement(high, MAX_SEQ + 1, "x")?,
+        &Links::default(),
     );
     assert_eq!(d.known().count(), 0);
     assert_eq!(
@@ -149,7 +157,7 @@ fn a_flood_of_forged_own_copies_costs_few_signature_checks() -> TestResult {
     for seq in 0..1_000 {
         let mut forged = Announce::decode(&announcement(1, 9_000 + seq, "x")?)?;
         forged.body.addrs = addrs("forged")?;
-        d.receive(now, ATTACHMENT, &forged.encode());
+        d.receive(now, ATTACHMENT, &forged.encode(), &Links::default());
         now = now.plus_millis(1);
     }
     let checks = d.signature_checks() - before;
@@ -168,7 +176,7 @@ fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
     let before = d.signature_checks();
     let mut now = Time::from_millis(10);
     for _ in 0..100 {
-        d.receive(now, ATTACHMENT, &copy);
+        d.receive(now, ATTACHMENT, &copy, &Links::default());
         now = now.plus_millis(CONFIG.startup_interval_ms);
     }
     assert_eq!(d.signature_checks() - before, 1);
@@ -181,22 +189,37 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
     let mut d = discovery(low, &[1, 2])?;
-    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("mine-on-2")?);
+    d.attachment_up(
+        Time::ZERO,
+        ATTACHMENT2,
+        addrs("mine-on-2")?,
+        &Links::default(),
+    );
     drain(&mut d);
     let t = Time::from_millis(10);
     let checks = d.signature_checks();
-    d.receive(t, ATTACHMENT, &announcement(high, 20, "high-on-1")?);
-    d.receive(t, ATTACHMENT2, &announcement(high, 21, "high-on-2")?);
+    d.receive(
+        t,
+        ATTACHMENT,
+        &announcement(high, 20, "high-on-1")?,
+        &Links::default(),
+    );
+    d.receive(
+        t,
+        ATTACHMENT2,
+        &announcement(high, 21, "high-on-2")?,
+        &Links::default(),
+    );
     assert_eq!(
         d.signature_checks() - checks,
         2,
         "the second attachment's announcement was not checked"
     );
     for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, dialed);
+        d.dial_failed(t, dialed, &Links::default());
     }
     let later = t.plus_millis(CONFIG.backoff_min_ms);
-    d.handle_timeout(later);
+    d.handle_timeout(later, &Links::default());
     let out = drain(&mut d);
     let Some(PeeringOutput::Dial {
         peer: dialed,
@@ -221,7 +244,7 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
 fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_ignored() -> TestResult
 {
     let mut d = discovery(1, &[1])?;
-    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("on-2")?);
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("on-2")?, &Links::default());
     let out = drain(&mut d);
     let on2 = out
         .iter()
@@ -235,7 +258,7 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
         .ok_or("no announcement on attachment 2")?;
     let checks = d.signature_checks();
     let next = wakes_at(&d);
-    d.receive(Time::from_millis(1), ATTACHMENT, &on2);
+    d.receive(Time::from_millis(1), ATTACHMENT, &on2, &Links::default());
     assert_eq!(
         d.signature_checks(),
         checks,

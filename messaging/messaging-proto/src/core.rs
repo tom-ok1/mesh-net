@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -94,7 +94,6 @@ impl std::error::Error for CoreConfigError {
 pub struct Core {
     node: Node,
     peering: Peering,
-    links: BTreeMap<LinkId, NodeId>,
     next_link: u64,
     outputs: VecDeque<CoreOutput>,
 }
@@ -125,7 +124,6 @@ impl Core {
         Ok(Self {
             node,
             peering,
-            links: BTreeMap::new(),
             next_link: 0,
             outputs: VecDeque::new(),
         })
@@ -133,14 +131,11 @@ impl Core {
 
     pub fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
         self.node.restart(now, started_ms, run);
-        for (link, peer) in &self.links {
-            self.node.link_up(now, *link, *peer);
-        }
         self.settle(now);
     }
 
     pub fn add_static(&mut self, now: Time) -> usize {
-        let index = self.peering.add_static(now);
+        let index = self.peering.add_static(now, self.node.links());
         self.settle(now);
         index
     }
@@ -154,21 +149,24 @@ impl Core {
     ) -> Result<(LinkId, NodeId), Refused> {
         let Some(peer) = self.node.membership().node_of(key) else {
             if let LinkKind::Static(index) = kind {
-                self.peering.static_dial_failed(now, index);
+                self.peering
+                    .static_dial_failed(now, index, self.node.links());
             }
             self.settle(now);
             return Err(Refused::Untrusted);
         };
-        let link = LinkId::from_raw(self.next_link);
-        if !self.peering.link_up(now, link, peer, attachment, kind) {
+        let id = LinkId::from_raw(self.next_link);
+        let Some(link) = self
+            .peering
+            .link_up(now, id, peer, attachment, kind, self.node.links())
+        else {
             self.settle(now);
             return Err(Refused::NeighbourLimit { peer });
-        }
+        };
         self.next_link += 1;
-        self.links.insert(link, peer);
-        self.node.link_up(now, link, peer);
+        self.node.link_up(now, id, link);
         self.settle(now);
-        Ok((link, peer))
+        Ok((id, peer))
     }
 
     pub fn link_down(&mut self, now: Time, link: LinkId) {
@@ -178,40 +176,41 @@ impl Core {
 
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         self.node.receive(now, link, bytes);
-        if self.node.is_adjacent(link) {
-            self.peering.link_adjacent(now, link);
-        }
         self.settle(now);
     }
 
     pub fn receive_announcement(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
-        self.peering.receive(now, attachment, bytes);
+        self.peering
+            .receive(now, attachment, bytes, self.node.links());
         self.settle(now);
     }
 
     pub fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
-        self.peering.attachment_up(now, attachment, addrs);
+        self.peering
+            .attachment_up(now, attachment, addrs, self.node.links());
         self.settle(now);
     }
 
     pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
-        self.peering.attachment_down(now, attachment);
+        self.peering
+            .attachment_down(now, attachment, self.node.links());
         self.settle(now);
     }
 
     pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
-        self.peering.dial_failed(now, peer);
+        self.peering.dial_failed(now, peer, self.node.links());
         self.settle(now);
     }
 
     pub fn static_dial_failed(&mut self, now: Time, index: usize) {
-        self.peering.static_dial_failed(now, index);
+        self.peering
+            .static_dial_failed(now, index, self.node.links());
         self.settle(now);
     }
 
     pub fn handle_timeout(&mut self, now: Time) {
         self.node.handle_timeout(now);
-        self.peering.handle_timeout(now);
+        self.peering.handle_timeout(now, self.node.links());
         self.settle(now);
     }
 
@@ -219,7 +218,7 @@ impl Core {
     pub fn poll_timeout(&self) -> Time {
         let node = self.node.poll_timeout();
         self.peering
-            .poll_timeout()
+            .poll_timeout(self.node.links())
             .map_or(node, |peering| node.min(peering))
     }
 
@@ -356,10 +355,9 @@ impl Core {
         self.node.open_channels()
     }
 
-    fn end(&mut self, now: Time, link: LinkId) {
-        if self.links.remove(&link).is_some() {
-            self.node.link_down(now, link);
-            self.peering.link_down(now, link);
+    fn end(&mut self, now: Time, id: LinkId) {
+        if let Some(link) = self.node.link_down(now, id) {
+            self.peering.link_down(now, id, &link, self.node.links());
         }
     }
 

@@ -1,5 +1,5 @@
-mod adjacency;
 mod channel;
+mod links;
 mod pull;
 mod queue;
 mod request;
@@ -15,8 +15,9 @@ use messaging_wire::{
 };
 use model::Counters;
 
-use self::adjacency::{Adjacencies, Ended, Peers};
 use self::channel::Channel;
+use self::links::{Ended, Peers};
+pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
@@ -87,7 +88,7 @@ pub(crate) struct Node {
     members: Membership,
     config: Config,
     run: Run,
-    adjacencies: Adjacencies,
+    links: Links,
     lsdb: BTreeMap<NodeId, Entry>,
     seq: OwnSeq,
     routes: BTreeMap<NodeId, NodeId>,
@@ -124,6 +125,7 @@ impl Node {
     }
 
     pub(crate) fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
+        let links = std::mem::take(&mut self.links);
         *self = Self::fresh(
             Arc::clone(&self.key),
             self.members.clone(),
@@ -132,6 +134,9 @@ impl Node {
             run,
             now,
         );
+        for (id, link) in links.into_links() {
+            self.link_up(now, id, link);
+        }
     }
 
     fn fresh(
@@ -147,7 +152,7 @@ impl Node {
             members,
             config,
             run,
-            adjacencies: Adjacencies::default(),
+            links: Links::default(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
@@ -188,37 +193,44 @@ impl Node {
         &self.members
     }
 
-    pub(crate) fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
-        if peer == self.node_id() || !self.members.contains(&peer) {
+    #[must_use]
+    pub(crate) fn links(&self) -> &Links {
+        &self.links
+    }
+
+    pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
+        if link.peer == self.node_id() || !self.members.contains(&link.peer) {
+            self.links.insert(id, link, None);
             return;
         }
         self.at(now);
         self.burst = 0;
-        self.adjacencies.link_up(now, link, peer);
+        self.links.insert(id, link, Some(now));
         self.after_input(now);
     }
 
-    pub(crate) fn link_down(&mut self, now: Time, link: LinkId) {
+    #[must_use]
+    pub(crate) fn link_down(&mut self, now: Time, id: LinkId) -> Option<Link> {
+        let (link, ended) = self.links.remove(id)?;
         self.at(now);
         self.burst = 0;
-        if let Some((removed, peers)) = self.adjacencies.remove(link) {
-            self.forget_link(removed);
+        if let Some((ended, peers)) = ended {
+            self.forget_link(ended);
             self.after_adjacency_change(now, peers);
         }
         self.after_input(now);
+        Some(link)
     }
 
     pub(crate) fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
-        if !self.adjacencies.contains(link) {
+        if !self.links.runs_hello(link) {
             return;
         }
         self.at(now);
         self.burst = 0;
         let frame = Frame::decode(bytes);
-        if frame.is_ok()
-            && let Some(state) = self.adjacencies.get_mut(link)
-        {
-            state.last_heard = now;
+        if frame.is_ok() {
+            self.links.heard_at(now, link);
         }
         match frame {
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
@@ -229,6 +241,7 @@ impl Node {
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
         self.after_input(now);
+        self.links.adjacent_since(now, link);
     }
 
     pub(crate) fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
@@ -284,14 +297,14 @@ impl Node {
         self.burst = 0;
         let dead_ms = self.config.dead_interval_ms;
         let dead: Vec<LinkId> = self
-            .adjacencies
-            .links()
-            .filter(|(_, link)| now.millis_since(link.last_heard) >= dead_ms)
+            .links
+            .last_heard()
+            .filter(|(_, last_heard)| now.millis_since(*last_heard) >= dead_ms)
             .map(|(id, _)| id)
             .collect();
         let mut peers = Peers::Same;
         for link in dead {
-            if let Some((removed, changed)) = self.adjacencies.remove(link) {
+            if let Some((removed, changed)) = self.links.end(link) {
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
@@ -300,7 +313,7 @@ impl Node {
         self.after_adjacency_change(now, peers);
 
         if now >= self.next_hello {
-            self.adjacencies.owe_hellos();
+            self.links.owe_hellos();
             self.next_hello = now.plus_millis(self.config.hello_interval_ms);
         }
 
@@ -346,8 +359,8 @@ impl Node {
     fn end_overfull(&mut self, now: Time) {
         while let Some(peer) = self.overfull.pop_first() {
             let mut peers = Peers::Same;
-            for link in self.adjacencies.links_to(peer) {
-                let Some((ended, changed)) = self.adjacencies.remove(link) else {
+            for link in self.links.links_to(peer) {
+                let Some((ended, changed)) = self.links.end(link) else {
                     continue;
                 };
                 self.diagnose(Diagnostic::LinkFull { link });
@@ -375,9 +388,9 @@ impl Node {
 
     pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let (state, queue) = self.adjacencies.sending(link)?;
-        if std::mem::take(&mut state.owes_hello) {
-            return Some(Frame::Hello(Hello { heard: state.heard }).encode());
+        let (hello, queue) = self.links.sending(link)?;
+        if let Some(heard) = hello.take_owed() {
+            return Some(Frame::Hello(Hello { heard }).encode());
         }
         let mut report = self.tally.report(&mut self.outputs);
         let frame = queue?.take(now, hop_decrement_ms, &mut report)?;
@@ -394,9 +407,9 @@ impl Node {
         let me = self.node_id();
         let dead_ms = self.config.dead_interval_ms;
         let dead = self
-            .adjacencies
-            .links()
-            .map(|(_, link)| link.last_heard.plus_millis(dead_ms));
+            .links
+            .last_heard()
+            .map(|(_, last_heard)| last_heard.plus_millis(dead_ms));
         let expiry = self
             .lsdb
             .iter()
@@ -426,27 +439,20 @@ impl Node {
 
     fn next_step(&self, dst: NodeId) -> Option<(NodeId, LinkId)> {
         let peer = *self.routes.get(&dst)?;
-        Some((peer, self.adjacencies.link(peer)?))
+        Some((peer, self.links.link(peer)?))
     }
 
     #[must_use]
     pub(crate) fn adjacent_peers(&self) -> BTreeSet<NodeId> {
-        self.adjacencies.up_peers().collect()
-    }
-
-    #[must_use]
-    pub(crate) fn is_adjacent(&self, link: LinkId) -> bool {
-        self.adjacencies
-            .get(link)
-            .is_some_and(|state| state.two_way)
+        self.links.up_peers().collect()
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.adjacencies.hear(link, hello.heard) else {
+        let Some(heard) = self.links.hear(link, hello.heard) else {
             return;
         };
         if heard.came_up
-            && let Some(peer) = self.adjacencies.peer(link)
+            && let Some(peer) = self.links.peer(link)
         {
             let hop_decrement_ms = self.config.hop_decrement_ms;
             let entries: Vec<Entry> = self
@@ -498,7 +504,7 @@ impl Node {
             expires_at: now.plus_millis(u64::from(verified.lifetime_ms())),
             lsa: verified,
         };
-        self.flood(now, &entry, self.adjacencies.peer(from));
+        self.flood(now, &entry, self.links.peer(from));
         self.lsdb.insert(origin, entry);
         self.recompute_routes();
     }
@@ -528,7 +534,7 @@ impl Node {
             }));
         }
         if publish.ttl > 1 {
-            let arrived_from = self.adjacencies.peer(from);
+            let arrived_from = self.links.peer(from);
             let tree = self.delivery_tree(origin, &publish.body.topic);
             let onward = Publish {
                 ttl: publish.ttl - 1,
@@ -542,11 +548,11 @@ impl Node {
         let me = self.node_id();
         let targets: Vec<NodeId> = tree
             .children(&me)
-            .filter(|child| Some(*child) != except && self.adjacencies.is_up(*child))
+            .filter(|child| Some(*child) != except && self.links.is_up(*child))
             .collect();
         let limit = self.config.link_publish_bytes;
         for child in targets {
-            if let Some(adjacency) = self.adjacencies.adjacency_mut(child) {
+            if let Some(adjacency) = self.links.adjacency_mut(child) {
                 adjacency.queue.queue_publish(
                     publish.clone(),
                     limit,
@@ -667,7 +673,7 @@ impl Node {
             return;
         }
         let targets: Vec<NodeId> = self
-            .adjacencies
+            .links
             .up_peers()
             .filter(|peer| Some(*peer) != except)
             .collect();
@@ -677,7 +683,7 @@ impl Node {
     }
 
     fn queue_lsa(&mut self, peer: NodeId, entry: Entry) {
-        if let Some(adjacency) = self.adjacencies.adjacency_mut(peer) {
+        if let Some(adjacency) = self.links.adjacency_mut(peer) {
             adjacency
                 .queue
                 .queue_lsa(entry, &mut self.tally.report(&mut self.outputs));
@@ -686,7 +692,7 @@ impl Node {
 
     fn queue_message(&mut self, peer: NodeId, data: Data, deadline: Option<Time>) {
         let limit = self.config.link_message_bytes;
-        let Some(adjacency) = self.adjacencies.adjacency_mut(peer) else {
+        let Some(adjacency) = self.links.adjacency_mut(peer) else {
             return;
         };
         let queue = &mut adjacency.queue;
@@ -704,7 +710,7 @@ impl Node {
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
-            |peer| self.adjacencies.is_up(*peer),
+            |peer| self.links.is_up(*peer),
         );
     }
 

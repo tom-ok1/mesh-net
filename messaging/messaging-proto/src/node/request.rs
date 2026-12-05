@@ -303,7 +303,7 @@ impl Node {
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for queue in self.adjacencies.queues_mut() {
+        for queue in self.links.queues_mut() {
             queue.remove_copy(me, id, at_deadline, &mut report);
         }
     }
@@ -345,7 +345,7 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|peer| !self.adjacencies.is_up(peer)))
+                        || p.sent_via.is_some_and(|peer| !self.links.is_up(peer)))
             })
             .map(|(id, _)| *id)
             .collect();
