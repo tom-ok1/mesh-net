@@ -2157,6 +2157,32 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
     Ok(())
 }
 
+/// A static address leaves to its dialer only the peer it reached last: once it
+/// answers as another, discovery dials the first again when it hears it.
+#[test]
+fn a_peer_a_static_address_no_longer_reaches_is_dialed_when_discovered() -> TestResult {
+    let (me, first, second) = (1, 2, 3);
+    let mut d = discovery(me, &[me, first, second])?;
+    let index = d.add_static(Time::ZERO);
+    assert_eq!(static_dials(&drain(&mut d)), vec![index]);
+    let kind = LinkKind::Dialed(DialTarget::Static(index));
+    assert!(d.link_up(Time::ZERO, link(1), id(first), None, kind));
+    let lost = Time::from_millis(100);
+    d.link_down(lost, link(1));
+    let redialed = static_redial(&mut d, lost, index, CONFIG.backoff_min_ms)?;
+    assert!(d.link_up(redialed, link(2), id(second), None, kind));
+
+    let heard = redialed.plus_millis(1);
+    d.receive(heard, ATTACHMENT, &announcement(first, 10, "moved")?);
+    let out = run(&mut d, heard, heard.plus_millis(CONFIG.backoff_max_ms), 100);
+    assert_eq!(
+        dials(&out),
+        vec![(id(first), addrs("moved")?)],
+        "{first}, which the static address no longer reaches, was not dialed"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_config_that_cannot_work_is_refused_with_the_rule_it_breaks() {
     let default = PeeringConfig::default();

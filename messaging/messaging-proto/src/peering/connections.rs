@@ -23,7 +23,7 @@ pub(super) struct Connections {
     config: PeeringConfig,
     serves: BTreeMap<LinkId, BTreeSet<DialTarget>>,
     replaced: BTreeSet<LinkId>,
-    static_peers: BTreeSet<NodeId>,
+    last_reached: BTreeMap<StaticId, NodeId>,
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeSet<DialTarget>,
@@ -37,7 +37,7 @@ impl Connections {
             config,
             serves: BTreeMap::new(),
             replaced: BTreeSet::new(),
-            static_peers: BTreeSet::new(),
+            last_reached: BTreeMap::new(),
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeSet::new(),
@@ -89,8 +89,8 @@ impl Connections {
         if !self.is_linked(links, peer) && !is_static && self.is_full(links) {
             return None;
         }
-        if is_static {
-            self.static_peers.insert(peer);
+        if let Some(DialTarget::Static(id)) = own_target {
+            self.last_reached.insert(id, peer);
         }
         let mut serves: BTreeSet<DialTarget> = dialed
             .into_iter()
@@ -287,7 +287,7 @@ impl Connections {
             DialTarget::Static(_) => true,
             DialTarget::Peer(peer) => {
                 !self.is_linked(links, peer)
-                    && !self.static_peers.contains(&peer)
+                    && !self.last_reached.values().any(|reached| *reached == peer)
                     && known.is_addressed(peer)
             }
         }
