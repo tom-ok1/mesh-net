@@ -6,12 +6,12 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
+use messaging_proto::{AttachmentId, Discovery, DiscoveryOutput, LinkKind, Node, Output};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, DiscoveryConfig, Event, LINK_MESSAGE_BYTES,
     LINK_PUBLISH_BYTES, LinkId, MessageClass, MessageError, PublishDrop, RequestId, ResponseToken,
     Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
-use messaging_proto::{Discovery, DiscoveryOutput, LinkKind, Node, Output, SegmentId};
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
 use crate::rng::SplitMix64;
@@ -93,14 +93,14 @@ impl SimLink {
 enum Datagram {
     Announce {
         to: usize,
-        segment: SegmentId,
+        attachment: AttachmentId,
         bytes: Vec<u8>,
     },
     Dial {
         from: usize,
         to: Option<usize>,
         peer: NodeId,
-        addrs: Vec<(SegmentId, AddrList)>,
+        addrs: Vec<(AttachmentId, AddrList)>,
     },
     Expire {
         link: LinkId,
@@ -349,12 +349,12 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(Some(d)), Some(segment), Some(addrs)) = (
+            if let (Some(Some(d)), Some(attachment), Some(addrs)) = (
                 self.discoveries.get_mut(node),
-                segment_of(medium),
+                attachment_of(medium),
                 node_addrs(node, medium),
             ) {
-                d.segment_up(now, segment, addrs);
+                d.attachment_up(now, attachment, addrs);
             }
             self.drain(node);
         }
@@ -369,10 +369,10 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(Some(d)), Some(segment)) =
-                (self.discoveries.get_mut(node), segment_of(medium))
+            if let (Some(Some(d)), Some(attachment)) =
+                (self.discoveries.get_mut(node), attachment_of(medium))
             {
-                d.segment_down(now, segment);
+                d.attachment_down(now, attachment);
             }
             self.drain(node);
         }
@@ -727,13 +727,12 @@ impl Sim {
         self.in_flight.retain(|_, f| f.link != link);
         self.busy_until.retain(|(id, _), _| *id != link);
         let now = self.now;
-        let ids = (self.id(b), self.id(a));
-        for (end, peer) in [(a, ids.0), (b, ids.1)] {
+        for end in [a, b] {
             if let Some(node) = self.nodes.get_mut(end) {
                 node.link_down(now, link);
             }
-            if let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer) {
-                d.link_down(now, peer);
+            if let Some(Some(d)) = self.discoveries.get_mut(end) {
+                d.link_down(now, link);
             }
             self.drain(end);
         }
@@ -1265,6 +1264,7 @@ impl Sim {
         l.last_arrival_at_a = self.now;
         l.last_arrival_at_b = self.now;
         let (a, b, dialer, epoch) = (l.a, l.b, l.dialer, l.epoch);
+        let attachment = l.medium.and_then(attachment_of);
         let now = self.now;
         if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
             self.datagrams.insert(
@@ -1280,7 +1280,7 @@ impl Sim {
             }
             if dialer.is_none()
                 && let (Some(Some(d)), Some(peer)) = (self.discoveries.get_mut(end), peer)
-                && !d.link_up(now, peer, LinkKind::Static)
+                && !d.link_up(now, link, peer, attachment, LinkKind::Static)
             {
                 self.refusals += 1;
             }
@@ -1495,8 +1495,8 @@ impl Sim {
 
     fn on_discovery_output(&mut self, from: usize, output: DiscoveryOutput) {
         match output {
-            DiscoveryOutput::Announce { segment, bytes } => {
-                let Some(medium) = medium_of(segment) else {
+            DiscoveryOutput::Announce { attachment, bytes } => {
+                let Some(medium) = medium_of(attachment) else {
                     return;
                 };
                 let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
@@ -1515,7 +1515,11 @@ impl Sim {
                     let bytes = bytes.clone();
                     self.datagrams.insert(
                         (arrival, self.next_event),
-                        Datagram::Announce { to, segment, bytes },
+                        Datagram::Announce {
+                            to,
+                            attachment,
+                            bytes,
+                        },
                     );
                     self.next_event += 1;
                 }
@@ -1546,12 +1550,16 @@ impl Sim {
         };
         let now = self.now;
         match datagram {
-            Datagram::Announce { to, segment, bytes } => {
+            Datagram::Announce {
+                to,
+                attachment,
+                bytes,
+            } => {
                 if !self.is_running(to) {
                     return;
                 }
                 if let Some(Some(d)) = self.discoveries.get_mut(to) {
-                    d.receive(now, segment, &bytes);
+                    d.receive(now, attachment, &bytes);
                 }
                 self.drain(to);
             }
@@ -1601,14 +1609,14 @@ impl Sim {
         &self,
         from: usize,
         to: usize,
-        addrs: &[(SegmentId, AddrList)],
+        addrs: &[(AttachmentId, AddrList)],
     ) -> Option<usize> {
         if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
         {
             return None;
         }
-        addrs.iter().find_map(|(segment, signed)| {
-            let medium = medium_of(*segment)?;
+        addrs.iter().find_map(|(attachment, signed)| {
+            let medium = medium_of(*attachment)?;
             (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
                 .then_some(medium)
         })
@@ -1619,11 +1627,13 @@ impl Sim {
         let (Some(from_id), Some(to_id)) = (self.id(from), self.id(to)) else {
             return;
         };
+        let link = LinkId::from_raw(self.next_link);
+        let attachment = attachment_of(medium);
         let dialer_admits = self
             .discoveries
             .get_mut(from)
             .and_then(Option::as_mut)
-            .is_none_or(|d| d.link_up(now, to_id, LinkKind::Dialed));
+            .is_none_or(|d| d.link_up(now, link, to_id, attachment, LinkKind::Dialed));
         if !dialer_admits {
             self.refusals += 1;
             self.drain(from);
@@ -1633,11 +1643,11 @@ impl Sim {
             .discoveries
             .get_mut(to)
             .and_then(Option::as_mut)
-            .is_none_or(|d| d.link_up(now, from_id, LinkKind::Accepted));
+            .is_none_or(|d| d.link_up(now, link, from_id, attachment, LinkKind::Accepted));
         if !target_admits {
             self.refusals += 1;
             if let Some(Some(d)) = self.discoveries.get_mut(from) {
-                d.link_down(now, to_id);
+                d.link_down(now, link);
             }
             self.drain(from);
             self.drain(to);
@@ -1664,9 +1674,10 @@ impl Sim {
         )?;
         for (index, medium) in self.media.iter().enumerate() {
             if medium.attached.contains(&i)
-                && let (Some(segment), Some(addrs)) = (segment_of(index), node_addrs(i, index))
+                && let (Some(attachment), Some(addrs)) =
+                    (attachment_of(index), node_addrs(i, index))
             {
-                discovery.segment_up(self.now, segment, addrs);
+                discovery.attachment_up(self.now, attachment, addrs);
             }
         }
         if let Some(slot) = self.discoveries.get_mut(i) {
@@ -1810,12 +1821,12 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
     }
 }
 
-fn segment_of(medium: usize) -> Option<SegmentId> {
-    u32::try_from(medium).ok().map(SegmentId::from_raw)
+fn attachment_of(medium: usize) -> Option<AttachmentId> {
+    u32::try_from(medium).ok().map(AttachmentId::from_raw)
 }
 
-fn medium_of(segment: SegmentId) -> Option<usize> {
-    usize::try_from(segment.as_raw()).ok()
+fn medium_of(attachment: AttachmentId) -> Option<usize> {
+    usize::try_from(attachment.as_raw()).ok()
 }
 
 fn node_addrs(node: usize, medium: usize) -> Option<AddrList> {

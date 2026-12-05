@@ -19,7 +19,8 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
+    Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -332,6 +333,7 @@ fn link(
 ) -> Link<QuinnSender, QuinnReceiver> {
     Link {
         peer,
+        attachment: attachment_of(connection.remote_address()),
         sender: QuinnSender {
             stream: send,
             connection: connection.clone(),
@@ -341,6 +343,15 @@ fn link(
             stream: recv,
             _connection: connection,
         },
+    }
+}
+
+fn attachment_of(remote: SocketAddr) -> Option<Attachment> {
+    match remote {
+        SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() && addr.scope_id() != 0 => {
+            Some(Attachment::from_index(addr.scope_id()))
+        }
+        _ => None,
     }
 }
 

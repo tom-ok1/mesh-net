@@ -122,6 +122,7 @@ impl Transport for MemTransport {
         let mut net = self.net.lock().map_err(|_| transport())?;
         let remote = Link {
             peer: me,
+            attachment: None,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -145,6 +146,7 @@ impl Transport for MemTransport {
             .push(Arc::clone(&stalled));
         Ok(Link {
             peer,
+            attachment: None,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),

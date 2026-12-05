@@ -201,7 +201,8 @@ without touching messaging-proto or messaging-runtime.
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours follows the same split: messaging-link defines the
-  `Beacon` contract (datagrams and interface events per interface), messaging-proto's
+  `Beacon` contract (datagrams and attachment events per attachment, an attachment being
+  where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
   `Discovery` decides whom to dial and enforces the neighbour limit, messaging-runtime wires
   them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
   messaging-link-quinn) is chosen by messaging-node.
@@ -215,7 +216,9 @@ carry bytes only; messaging-node secures each one with the same TLS 1.3 as QUIC
 concrete link there.
 
 The contract: a link is one reliable, ordered, message-oriented
-channel to one peer, and exists only once that peer is authenticated and trusted.
+channel to one peer, and exists only once that peer is authenticated and trusted. It names
+the attachment it runs over when its transport knows it: QUIC does for a peer at a scoped
+IPv6 link-local address, a link secured over raw channels does not.
 
 ## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
 

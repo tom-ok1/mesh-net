@@ -7,7 +7,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 
 #[cfg(target_os = "macos")]
 use messaging_link::BeaconEvent;
-use messaging_link::{Beacon, Interface};
+use messaging_link::{Attachment, Beacon};
 use messaging_link_quinn::{
     BeaconConfig, InterfaceSelection, LinkLocalBeacon, decode_addr, encode_addr,
 };
@@ -35,19 +35,19 @@ async fn next(beacon: &LinkLocalBeacon) -> TestResult<BeaconEvent> {
 }
 
 #[cfg(target_os = "macos")]
-async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, Interface)> {
+async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, Attachment)> {
     let beacon = LinkLocalBeacon::bind(config(&["lo0"], port, quic_port))?;
     beacon.rescan().await?;
     match next(&beacon).await? {
-        BeaconEvent::InterfaceUp { interface, .. } => Ok((beacon, interface)),
+        BeaconEvent::AttachmentUp { attachment, .. } => Ok((beacon, attachment)),
         other => Err(format!("expected lo0 to come up first, got {other:?}").into()),
     }
 }
 
 #[cfg(target_os = "macos")]
-async fn next_datagram(beacon: &LinkLocalBeacon) -> TestResult<(Interface, Vec<u8>)> {
+async fn next_datagram(beacon: &LinkLocalBeacon) -> TestResult<(Attachment, Vec<u8>)> {
     match next(beacon).await? {
-        BeaconEvent::Datagram { interface, bytes } => Ok((interface, bytes)),
+        BeaconEvent::Datagram { attachment, bytes } => Ok((attachment, bytes)),
         other => Err(format!("expected a datagram, got {other:?}").into()),
     }
 }
@@ -68,29 +68,29 @@ async fn drain(beacon: &LinkLocalBeacon) -> TestResult<Vec<BeaconEvent>> {
 async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once() {
     let beacon = LinkLocalBeacon::bind(config(&["lo0"], 47_721, 7_101)).unwrap();
     beacon.rescan().await.unwrap();
-    let BeaconEvent::InterfaceUp { interface, addrs } = next(&beacon).await.unwrap() else {
-        panic!("expected InterfaceUp");
+    let BeaconEvent::AttachmentUp { attachment, addrs } = next(&beacon).await.unwrap() else {
+        panic!("expected AttachmentUp");
     };
-    assert_ne!(interface.index(), 0);
+    assert_ne!(attachment.index(), 0);
     assert_eq!(
         addrs,
         vec![encode_addr(SocketAddr::from((LO0_LINK_LOCAL, 7_101)))]
     );
     assert_eq!(
-        beacon.decode_addr(interface, &addrs[0]),
+        beacon.decode_addr(attachment, &addrs[0]),
         Some(SocketAddr::V6(SocketAddrV6::new(
             LO0_LINK_LOCAL,
             7_101,
             0,
-            interface.index()
+            attachment.index()
         )))
     );
 
     beacon.rescan().await.unwrap();
-    beacon.send(interface, b"marker".to_vec()).await.unwrap();
+    beacon.send(attachment, b"marker".to_vec()).await.unwrap();
     assert_eq!(
         next_datagram(&beacon).await.unwrap(),
-        (interface, b"marker".to_vec()),
+        (attachment, b"marker".to_vec()),
         "an unchanged interface was reported again"
     );
 }
@@ -147,7 +147,7 @@ async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
     assert!(
         all_events.iter().all(|event| matches!(
             event,
-            BeaconEvent::InterfaceUp { interface, .. } if *interface != lo0
+            BeaconEvent::AttachmentUp { attachment, .. } if *attachment != lo0
         )),
         "{all_events:?}"
     );
@@ -157,7 +157,7 @@ async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
 #[tokio::test]
 async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() {
     let beacon = LinkLocalBeacon::bind(config(&[], 47_725, 7_101)).unwrap();
-    let on = Interface::from_index(7);
+    let on = Attachment::from_index(7);
     let link_local: SocketAddr = "[fe80::abcd]:7101".parse().unwrap();
     assert_eq!(
         beacon.decode_addr(on, &encode_addr(link_local)),

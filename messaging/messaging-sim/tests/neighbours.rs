@@ -343,7 +343,7 @@ fn nodes_moving_in_and_out_of_radio_range_stay_within_the_storm_budget_then_sett
 
 /// Out of range for this long, every link has died and every peer is forgotten.
 const OUT_OF_RANGE_MS: u64 = 25_000;
-/// How much later than its neighbours a node notices that its interface is back: the
+/// How much later than its neighbours a node notices that its attachment is back: the
 /// runtime reads the interfaces every 2 s.
 const NOTICED_LATE_MS: u64 = 2_000;
 
@@ -364,7 +364,7 @@ fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]
 }
 
 #[test]
-fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
+fn a_node_that_notices_its_attachment_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
 {
     for seed in 0..20 {
         let (mut sim, [left, middle, right], [m_left, m_right]) =
@@ -400,7 +400,7 @@ fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -
             let waited = sim.now().millis_since(noticed);
             assert!(
                 waited <= bound_ms,
-                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its interface back"
+                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its attachment back"
             );
             at(seed, sim.run_for(10))?;
         }

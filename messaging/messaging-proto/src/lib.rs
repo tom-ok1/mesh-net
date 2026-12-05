@@ -12,7 +12,7 @@ mod window;
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use discovery::{
-    Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind, SegmentId,
+    AttachmentId, Discovery, DiscoveryConfig, DiscoveryConfigError, DiscoveryOutput, LinkKind,
 };
 pub use message::{
     MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,

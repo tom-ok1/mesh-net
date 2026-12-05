@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use messaging_link::{
-    Beacon, BeaconEvent, Interface, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     NoBeacon, Transport,
 };
 use messaging_proto::{
-    Diagnostic, Discovery, DiscoveryOutput, LinkId, LinkKind, LsaRequestDrop, MessageClass,
-    MessageError, Node, Output, PublishDrop, SegmentId, Timeout, Unroutable,
+    AttachmentId, Diagnostic, Discovery, DiscoveryOutput, LinkId, LinkKind, LsaRequestDrop,
+    MessageClass, MessageError, Node, Output, PublishDrop, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -247,13 +247,12 @@ struct Attached {
     unsent: Arc<AtomicU64>,
     reader: AbortHandle,
     writer: AbortHandle,
-    peer: NodeId,
     source: Source,
     adjacency: Adjacency,
     span: Span,
 }
 
-type AnnounceBatch = Vec<(Interface, Vec<u8>)>;
+type AnnounceBatch = Vec<(Attachment, Vec<u8>)>;
 
 struct Discovering<B> {
     discovery: Discovery,
@@ -261,12 +260,12 @@ struct Discovering<B> {
     announcements: Option<mpsc::Sender<AnnounceBatch>>,
 }
 
-fn segment_of(interface: Interface) -> SegmentId {
-    SegmentId::from_raw(interface.index())
+fn id_of(attachment: Attachment) -> AttachmentId {
+    AttachmentId::from_raw(attachment.index())
 }
 
-fn interface_of(segment: SegmentId) -> Interface {
-    Interface::from_index(segment.as_raw())
+fn attachment_of(id: AttachmentId) -> Attachment {
+    Attachment::from_index(id.as_raw())
 }
 
 pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
@@ -745,8 +744,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     self.refused_without_record(source);
                     return;
                 };
-                if self.admit(now, peer, source) {
-                    let id = LinkId::from_raw(self.next_link);
+                let id = LinkId::from_raw(self.next_link);
+                if self.admit(now, id, peer, link.attachment, source) {
                     self.next_link += 1;
                     let span = info_span!(
                         parent: &self.span,
@@ -777,7 +776,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                             unsent,
                             reader,
                             writer,
-                            peer,
                             source,
                             adjacency: Adjacency::Never,
                             span,
@@ -817,7 +815,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    fn admit(&mut self, now: messaging_proto::Time, peer: NodeId, source: Source) -> bool {
+    fn admit(
+        &mut self,
+        now: messaging_proto::Time,
+        link: LinkId,
+        peer: NodeId,
+        attachment: Option<Attachment>,
+        source: Source,
+    ) -> bool {
         let Some(d) = &mut self.discovering else {
             return true;
         };
@@ -826,7 +831,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Source::Static(_) => LinkKind::Static,
             Source::Discovered => LinkKind::Dialed,
         };
-        d.discovery.link_up(now, peer, kind)
+        d.discovery
+            .link_up(now, link, peer, attachment.map(id_of), kind)
     }
 
     fn refused_without_record(&mut self, source: Source) {
@@ -859,16 +865,16 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             return;
         };
         match event {
-            BeaconEvent::Datagram { interface, bytes } => {
-                d.discovery.receive(now, segment_of(interface), &bytes);
+            BeaconEvent::Datagram { attachment, bytes } => {
+                d.discovery.receive(now, id_of(attachment), &bytes);
             }
-            BeaconEvent::InterfaceUp { interface, addrs } => {
+            BeaconEvent::AttachmentUp { attachment, addrs } => {
                 if let Ok(addrs) = AddrList::new(addrs) {
-                    d.discovery.segment_up(now, segment_of(interface), addrs);
+                    d.discovery.attachment_up(now, id_of(attachment), addrs);
                 }
             }
-            BeaconEvent::InterfaceDown { interface } => {
-                d.discovery.segment_down(now, segment_of(interface));
+            BeaconEvent::AttachmentDown { attachment } => {
+                d.discovery.attachment_down(now, id_of(attachment));
             }
             _ => {}
         }
@@ -913,18 +919,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             };
             progressed = true;
             match output {
-                DiscoveryOutput::Announce { segment, bytes } => {
-                    batch.push((interface_of(segment), bytes));
+                DiscoveryOutput::Announce {
+                    attachment: id,
+                    bytes,
+                } => {
+                    batch.push((attachment_of(id), bytes));
                 }
                 DiscoveryOutput::Dial { peer, addrs } => {
                     let beacon = &d.beacon;
                     let addrs: Vec<T::Addr> = addrs
                         .iter()
-                        .flat_map(|(segment, list)| {
-                            let interface = interface_of(*segment);
+                        .flat_map(|(id, list)| {
+                            let attachment = attachment_of(*id);
                             list.as_slice()
                                 .iter()
-                                .filter_map(move |bytes| beacon.decode_addr(interface, bytes))
+                                .filter_map(move |bytes| beacon.decode_addr(attachment, bytes))
                         })
                         .collect();
                     let expected = self.node.membership().key_of(peer);
@@ -1332,7 +1341,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let now = self.clock.now();
         self.node.link_down(now, link);
         if let Some(d) = &mut self.discovering {
-            d.discovery.link_down(now, attached.peer);
+            d.discovery.link_down(now, link);
         }
         if let Source::Static(index) = attached.source {
             let delay = self.static_redial_delay(index, attached.adjacency);
@@ -1507,10 +1516,10 @@ async fn discovered_dial<T: Transport>(
 
 async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {
     while let Some(batch) = queue.recv().await {
-        for (interface, datagram) in batch {
-            if let Err(error) = beacon.send(interface, datagram).await {
+        for (attachment, datagram) in batch {
+            if let Err(error) = beacon.send(attachment, datagram).await {
                 warn!(
-                    interface = interface.index(),
+                    attachment = attachment.index(),
                     reason = Reason::Link(error.kind()).as_str(),
                     %error,
                     "beacon send failed"

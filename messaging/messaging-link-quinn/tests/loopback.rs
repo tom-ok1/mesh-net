@@ -153,3 +153,47 @@ async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
     assert_eq!(scoped.to_string(), format!("[fe80::1%{lo0}]:{port}"));
     exchange(&dialer, &listener, scoped).await.unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachment_at_both_ends() {
+    let lo0 = nix::net::if_::if_nametoindex("lo0").unwrap();
+    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let from = transport_at("[::]:0", 1, &[1, 2]).unwrap();
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+        std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        port,
+        0,
+        lo0,
+    ));
+    let (dialed, accepted) = tokio::join!(
+        tokio::time::timeout(PATIENCE, from.connect(&scoped)),
+        tokio::time::timeout(PATIENCE, listener.accept())
+    );
+    let on_lo0 = Some(messaging_link::Attachment::from_index(lo0));
+    assert_eq!(dialed.unwrap().unwrap().attachment, on_lo0, "dialer");
+    assert_eq!(accepted.unwrap().unwrap().attachment, on_lo0, "listener");
+}
+
+#[tokio::test]
+async fn a_link_to_an_address_without_a_scope_reports_no_attachment() {
+    let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let from = transport_at("[::]:0", 1, &[1, 2]).unwrap();
+    for to in [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+    ] {
+        let (dialed, accepted) = tokio::join!(
+            tokio::time::timeout(PATIENCE, from.connect(&to)),
+            tokio::time::timeout(PATIENCE, listener.accept())
+        );
+        assert_eq!(dialed.unwrap().unwrap().attachment, None, "dialer to {to}");
+        assert_eq!(
+            accepted.unwrap().unwrap().attachment,
+            None,
+            "listener from {to}"
+        );
+    }
+}
