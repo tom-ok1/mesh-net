@@ -1,3 +1,4 @@
+mod adjacency;
 mod channel;
 mod pull;
 mod request;
@@ -13,9 +14,10 @@ use messaging_wire::{
 };
 use model::Counters;
 
+use self::adjacency::{Adjacencies, LinkState, Peers};
 use self::channel::Channel;
 use self::request::Requests;
-use self::schedule::{Schedule, Taken};
+use self::schedule::Taken;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
 use crate::seq::{MAX_SEQ, OwnSeq};
@@ -73,16 +75,6 @@ impl fmt::Display for TooManySubscriptions {
 impl std::error::Error for TooManySubscriptions {}
 
 #[derive(Debug, Clone)]
-struct LinkState {
-    peer: NodeId,
-    heard: bool,
-    two_way: bool,
-    last_heard: Time,
-    schedule: Schedule,
-    asked: BTreeMap<NodeId, Time>,
-}
-
-#[derive(Debug, Clone)]
 struct Entry {
     lsa: VerifiedLsa,
     expires_at: Time,
@@ -94,10 +86,10 @@ pub struct Node {
     members: Membership,
     config: Config,
     run: Run,
-    links: BTreeMap<LinkId, LinkState>,
+    adjacencies: Adjacencies,
     lsdb: BTreeMap<NodeId, Entry>,
     seq: OwnSeq,
-    routes: BTreeMap<NodeId, LinkId>,
+    routes: BTreeMap<NodeId, NodeId>,
     next_hello: Time,
     next_refresh: Time,
     last_originated: Time,
@@ -132,7 +124,7 @@ impl Node {
             members,
             config,
             run,
-            links: BTreeMap::new(),
+            adjacencies: Adjacencies::default(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
@@ -179,44 +171,32 @@ impl Node {
         }
         self.at(now);
         self.burst = 0;
-        let before = self.two_way_links();
-        let mut schedule = Schedule::new(link);
-        schedule.owe_hello();
-        let replaced = self.links.insert(
-            link,
-            LinkState {
-                peer,
-                heard: false,
-                two_way: false,
-                last_heard: now,
-                schedule,
-                asked: BTreeMap::new(),
-            },
-        );
-        self.forget_link(replaced);
-        self.after_adjacency_change(now, &before);
+        if let Some((replaced, peers)) = self.adjacencies.link_up(now, link, peer) {
+            self.forget_link(replaced);
+            self.after_adjacency_change(now, peers);
+        }
         self.after_input(now);
     }
 
     pub fn link_down(&mut self, now: Time, link: LinkId) {
         self.at(now);
         self.burst = 0;
-        let before = self.two_way_links();
-        let removed = self.links.remove(&link);
-        self.forget_link(removed);
-        self.after_adjacency_change(now, &before);
+        if let Some((removed, peers)) = self.adjacencies.remove(link) {
+            self.forget_link(removed);
+            self.after_adjacency_change(now, peers);
+        }
         self.after_input(now);
     }
 
     pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
-        if !self.links.contains_key(&link) {
+        if !self.adjacencies.contains(link) {
             return;
         }
         self.at(now);
         self.burst = 0;
         let frame = Frame::decode(bytes);
         if frame.is_ok()
-            && let Some(state) = self.links.get_mut(&link)
+            && let Some(state) = self.adjacencies.get_mut(link)
         {
             state.last_heard = now;
         }
@@ -278,23 +258,25 @@ impl Node {
     pub fn handle_timeout(&mut self, now: Time) {
         self.at(now);
         self.burst = 0;
-        let before = self.two_way_links();
         let dead_ms = self.config.dead_interval_ms;
         let dead: Vec<LinkId> = self
-            .links
-            .iter()
+            .adjacencies
+            .links()
             .filter(|(_, link)| now.millis_since(link.last_heard) >= dead_ms)
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
             .collect();
+        let mut peers = Peers::Same;
         for link in dead {
-            let removed = self.links.remove(&link);
-            self.forget_link(removed);
+            if let Some((removed, changed)) = self.adjacencies.remove(link) {
+                self.forget_link(removed);
+                peers = peers.max(changed);
+            }
             self.outputs.push_back(Output::Close { link });
         }
-        self.after_adjacency_change(now, &before);
+        self.after_adjacency_change(now, peers);
 
         if now >= self.next_hello {
-            for link in self.links.values_mut() {
+            for link in self.adjacencies.links_mut() {
                 link.schedule.owe_hello();
             }
             self.next_hello = now.plus_millis(self.config.hello_interval_ms);
@@ -341,26 +323,23 @@ impl Node {
 
     fn end_overfull(&mut self, now: Time) {
         while let Some(link) = self.overfull.pop_first() {
-            let before = self.two_way_links();
-            let Some(state) = self.links.remove(&link) else {
+            let Some((state, peers)) = self.adjacencies.remove(link) else {
                 continue;
             };
             self.diagnose(Diagnostic::LinkFull { link });
-            self.forget_link(Some(state));
+            self.forget_link(state);
             self.outputs.push_back(Output::Close { link });
-            self.after_adjacency_change(now, &before);
+            self.after_adjacency_change(now, peers);
         }
     }
 
-    fn forget_link(&mut self, link: Option<LinkState>) {
-        if let Some(link) = link {
-            link.schedule.end(&mut self.tally.report(&mut self.outputs));
-        }
+    fn forget_link(&mut self, link: LinkState) {
+        link.schedule.end(&mut self.tally.report(&mut self.outputs));
     }
 
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let state = self.links.get_mut(&link)?;
+        let state = self.adjacencies.get_mut(link)?;
         let mut report = self.tally.report(&mut self.outputs);
         let frame = match state.schedule.take(now, hop_decrement_ms, &mut report)? {
             Taken::Hello => Frame::Hello(Hello { heard: state.heard }),
@@ -379,9 +358,9 @@ impl Node {
         let me = self.node_id();
         let dead_ms = self.config.dead_interval_ms;
         let dead = self
-            .links
-            .values()
-            .map(|link| link.last_heard.plus_millis(dead_ms));
+            .adjacencies
+            .links()
+            .map(|(_, link)| link.last_heard.plus_millis(dead_ms));
         let expiry = self
             .lsdb
             .iter()
@@ -406,38 +385,28 @@ impl Node {
 
     #[must_use]
     pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
-        self.routes.get(dst).copied()
+        self.routes
+            .get(dst)
+            .and_then(|peer| self.adjacencies.link(*peer))
     }
 
     #[must_use]
     pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
-        self.links
-            .values()
-            .filter(|link| link.two_way)
-            .map(|link| link.peer)
-            .collect()
+        self.adjacencies.up_peers().collect()
     }
 
     #[must_use]
     pub fn is_adjacent(&self, link: LinkId) -> bool {
-        self.links.get(&link).is_some_and(|state| state.two_way)
+        self.adjacencies
+            .get(link)
+            .is_some_and(|state| state.two_way)
     }
 
-    fn on_hello(&mut self, now: Time, link_id: LinkId, hello: Hello) {
-        let before = self.two_way_links();
-        let Some(link) = self.links.get_mut(&link_id) else {
+    fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
+        let Some(heard) = self.adjacencies.hear(link, hello.heard) else {
             return;
         };
-        let first_contact = !link.heard;
-        link.heard = true;
-        let was_two_way = link.two_way;
-        link.two_way = hello.heard;
-        let became_two_way = !was_two_way && link.two_way;
-
-        if first_contact {
-            link.schedule.owe_hello();
-        }
-        if became_two_way {
+        if heard.became_two_way {
             let hop_decrement_ms = self.config.hop_decrement_ms;
             let entries: Vec<Entry> = self
                 .lsdb
@@ -446,10 +415,10 @@ impl Node {
                 .cloned()
                 .collect();
             for entry in entries {
-                self.queue_lsa(link_id, entry);
+                self.queue_lsa(link, entry);
             }
         }
-        self.after_adjacency_change(now, &before);
+        self.after_adjacency_change(now, heard.peers);
     }
 
     fn on_lsa(&mut self, now: Time, from: LinkId, lsa: Lsa) {
@@ -518,7 +487,7 @@ impl Node {
             }));
         }
         if publish.ttl > 1 {
-            let arrived_from = self.links.get(&from).map(|link| link.peer);
+            let arrived_from = self.adjacencies.peer(from);
             let tree = self.delivery_tree(origin, &publish.body.topic);
             let onward = Publish {
                 ttl: publish.ttl - 1,
@@ -529,19 +498,15 @@ impl Node {
     }
 
     fn forward_publish(&mut self, tree: &DeliveryTree, publish: &Publish, except: Option<NodeId>) {
-        let mut lowest: BTreeMap<NodeId, LinkId> = BTreeMap::new();
-        for (id, link) in self.links.iter().filter(|(_, link)| link.two_way) {
-            lowest.entry(link.peer).or_insert(*id);
-        }
         let me = self.node_id();
         let targets: Vec<LinkId> = tree
             .children(&me)
             .filter(|child| Some(*child) != except)
-            .filter_map(|child| lowest.get(&child).copied())
+            .filter_map(|child| self.adjacencies.link(child))
             .collect();
         let limit = self.config.link_publish_bytes;
         for link in targets {
-            if let Some(state) = self.links.get_mut(&link) {
+            if let Some(state) = self.adjacencies.get_mut(link) {
                 state.schedule.queue_publish(
                     publish.clone(),
                     limit,
@@ -558,7 +523,7 @@ impl Node {
         }
         let (src, dst, class) = (data.src, data.dst, MessageClass::of(&data.class));
         let channel = data.channel.map(|stamp| stamp.id);
-        let route = match self.routes.get(&data.dst).copied() {
+        let route = match self.next_hop(&data.dst) {
             None => Err(Unroutable::NoRoute),
             Some(_) if data.ttl <= 1 => Err(Unroutable::NoTtl),
             Some(link) => Ok(link),
@@ -597,16 +562,11 @@ impl Node {
         });
     }
 
-    fn after_adjacency_change(&mut self, now: Time, before: &BTreeMap<LinkId, NodeId>) {
-        let after = self.two_way_links();
-        if after == *before {
+    fn after_adjacency_change(&mut self, now: Time, peers: Peers) {
+        if peers == Peers::Same {
             return;
         }
-        let peers_unchanged =
-            after.values().collect::<BTreeSet<_>>() == before.values().collect::<BTreeSet<_>>();
-        if peers_unchanged {
-            self.recompute_routes();
-        } else if now >= self.holddown_ends() {
+        if now >= self.holddown_ends() {
             self.originate(now);
         } else {
             self.origination_pending = true;
@@ -633,14 +593,6 @@ impl Node {
 
     fn advertised(&self) -> Subscriptions {
         Subscriptions::new(self.held.iter().cloned()).unwrap_or_default()
-    }
-
-    fn two_way_links(&self) -> BTreeMap<LinkId, NodeId> {
-        self.links
-            .iter()
-            .filter(|(_, link)| link.two_way)
-            .map(|(id, link)| (*id, link.peer))
-            .collect()
     }
 
     fn holddown_ends(&self) -> Time {
@@ -675,10 +627,10 @@ impl Node {
             return;
         }
         let targets: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(id, link)| link.two_way && Some(**id) != except)
-            .map(|(id, _)| *id)
+            .adjacencies
+            .links()
+            .filter(|(id, link)| link.two_way && Some(*id) != except)
+            .map(|(id, _)| id)
             .collect();
         for link in targets {
             self.queue_lsa(link, entry.clone());
@@ -686,7 +638,7 @@ impl Node {
     }
 
     fn queue_lsa(&mut self, link: LinkId, entry: Entry) {
-        if let Some(state) = self.links.get_mut(&link) {
+        if let Some(state) = self.adjacencies.get_mut(link) {
             state
                 .schedule
                 .queue_lsa(entry, &mut self.tally.report(&mut self.outputs));
@@ -695,7 +647,7 @@ impl Node {
 
     fn queue_message(&mut self, link: LinkId, data: Data, deadline: Option<Time>) {
         let limit = self.config.link_message_bytes;
-        let Some(state) = self.links.get_mut(&link) else {
+        let Some(state) = self.adjacencies.get_mut(link) else {
             return;
         };
         let mut report = self.tally.report(&mut self.outputs);
@@ -709,17 +661,10 @@ impl Node {
     }
 
     fn recompute_routes(&mut self) {
-        let adjacency: BTreeMap<NodeId, LinkId> = self
-            .links
-            .iter()
-            .rev()
-            .filter(|(_, link)| link.two_way)
-            .map(|(id, link)| (link.peer, *id))
-            .collect();
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
-            |id| adjacency.get(id).copied(),
+            |peer| self.adjacencies.is_up(*peer),
         );
     }
 
