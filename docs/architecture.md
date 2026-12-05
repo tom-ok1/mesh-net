@@ -172,11 +172,15 @@ This is what makes deterministic simulation (messaging-sim) and model checking p
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
 (R-016, ast-grep), and forbidden calls anywhere outside sanctioned sites (R-001..R-005, clippy).
 
-A node's `Node` (adjacencies, routes, messages) and its `Peering` (whom to link to) meet
-in messaging-proto's `Core`, the one thing messaging-runtime and messaging-sim drive. It
-names each link as it comes up, admits or refuses it, tells each machine what the other
-did, and says which link to close and why (dead, a queue past its limit, replaced by a
-rival); its drivers turn its outputs into I/O and back.
+messaging-proto exposes one machine, `Core`, the one thing messaging-runtime and
+messaging-sim drive. It is built from what a node is told (`CoreConfig`: its key, the
+members of its mesh, the protocol and peering configs, when it started, its run and the
+seed of its randomness), and holds, out of its drivers' reach, the node's `Node`
+(adjacencies, routes, messages) and its `Peering` (whom to link to). It names each link
+as it comes up, admits or refuses it, tells each machine what the other did, and says
+which link to close and why (dead, a queue past its limit, replaced by a rival); its
+drivers turn its outputs into I/O and back. messaging-sim restarts a node in place with
+`restart`, a fresh `Node` in a new run on the links and the `Peering` it had.
 
 Every link to one peer belongs to one adjacency, which is up while one of its links is
 two-way. A link keeps only its Hello state and its dead interval. What waits for the

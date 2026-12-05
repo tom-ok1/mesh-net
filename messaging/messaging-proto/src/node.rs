@@ -6,6 +6,7 @@ mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
@@ -57,7 +58,7 @@ impl Run {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Output {
+pub(crate) enum Output {
     Close { link: LinkId },
     Event(Event),
     Diagnostic(Diagnostic),
@@ -81,8 +82,8 @@ struct Entry {
 }
 
 #[derive(Debug)]
-pub struct Node {
-    key: NodeKey,
+pub(crate) struct Node {
+    key: Arc<NodeKey>,
     members: Membership,
     config: Config,
     run: Run,
@@ -110,8 +111,8 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(
-        key: NodeKey,
+    pub(crate) fn new(
+        key: Arc<NodeKey>,
         members: Membership,
         config: Config,
         started_ms: u64,
@@ -119,6 +120,28 @@ impl Node {
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
+        Ok(Self::fresh(key, members, config, started_ms, run, now))
+    }
+
+    pub(crate) fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
+        *self = Self::fresh(
+            Arc::clone(&self.key),
+            self.members.clone(),
+            self.config,
+            started_ms,
+            run,
+            now,
+        );
+    }
+
+    fn fresh(
+        key: Arc<NodeKey>,
+        members: Membership,
+        config: Config,
+        started_ms: u64,
+        run: Run,
+        now: Time,
+    ) -> Self {
         let mut node = Self {
             key,
             members,
@@ -147,25 +170,25 @@ impl Node {
             overfull: BTreeSet::new(),
         };
         node.originate(now);
-        Ok(node)
+        node
     }
 
     #[must_use]
-    pub fn node_id(&self) -> NodeId {
+    pub(crate) fn node_id(&self) -> NodeId {
         self.key.node_id()
     }
 
     #[must_use]
-    pub fn run(&self) -> Run {
+    pub(crate) fn run(&self) -> Run {
         self.run
     }
 
     #[must_use]
-    pub fn membership(&self) -> &Membership {
+    pub(crate) fn membership(&self) -> &Membership {
         &self.members
     }
 
-    pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
+    pub(crate) fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
         if peer == self.node_id() || !self.members.contains(&peer) {
             return;
         }
@@ -175,7 +198,7 @@ impl Node {
         self.after_input(now);
     }
 
-    pub fn link_down(&mut self, now: Time, link: LinkId) {
+    pub(crate) fn link_down(&mut self, now: Time, link: LinkId) {
         self.at(now);
         self.burst = 0;
         if let Some((removed, peers)) = self.adjacencies.remove(link) {
@@ -185,7 +208,7 @@ impl Node {
         self.after_input(now);
     }
 
-    pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
+    pub(crate) fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
         if !self.adjacencies.contains(link) {
             return;
         }
@@ -208,7 +231,7 @@ impl Node {
         self.after_input(now);
     }
 
-    pub fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
+    pub(crate) fn publish(&mut self, topic: Topic, payload: Payload) -> Option<u64> {
         let me = self.node_id();
         let tree = self.delivery_tree(me, &topic);
         if tree.is_empty() {
@@ -224,7 +247,11 @@ impl Node {
         Some(self.publish_seq)
     }
 
-    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+    pub(crate) fn subscribe(
+        &mut self,
+        now: Time,
+        pattern: Pattern,
+    ) -> Result<(), TooManySubscriptions> {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
             return Err(TooManySubscriptions);
         }
@@ -235,7 +262,7 @@ impl Node {
         Ok(())
     }
 
-    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+    pub(crate) fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
         self.at(now);
         if self.held.remove(pattern) {
             self.after_subscription_change(now);
@@ -243,16 +270,16 @@ impl Node {
         self.settle();
     }
 
-    pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
+    pub(crate) fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
         self.held.iter()
     }
 
     #[must_use]
-    pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
+    pub(crate) fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
         DeliveryTree::compute(origin, topic, self.lsdb())
     }
 
-    pub fn handle_timeout(&mut self, now: Time) {
+    pub(crate) fn handle_timeout(&mut self, now: Time) {
         self.at(now);
         self.burst = 0;
         let dead_ms = self.config.dead_interval_ms;
@@ -346,7 +373,7 @@ impl Node {
         }
     }
 
-    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+    pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let (state, queue) = self.adjacencies.sending(link)?;
         if std::mem::take(&mut state.owes_hello) {
@@ -358,12 +385,12 @@ impl Node {
     }
 
     #[must_use]
-    pub fn counters(&self) -> Counters {
+    pub(crate) fn counters(&self) -> Counters {
         self.tally.counters()
     }
 
     #[must_use]
-    pub fn poll_timeout(&self) -> Time {
+    pub(crate) fn poll_timeout(&self) -> Time {
         let me = self.node_id();
         let dead_ms = self.config.dead_interval_ms;
         let dead = self
@@ -384,17 +411,17 @@ impl Node {
             .fold(self.next_hello.min(self.next_refresh), Time::min)
     }
 
-    pub fn poll_output(&mut self) -> Option<Output> {
+    pub(crate) fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
 
-    pub fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
+    pub(crate) fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
         self.lsdb.values().map(|entry| entry.lsa.body())
     }
 
     #[must_use]
-    pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
-        self.next_step(*dst).map(|(_, link)| link)
+    pub(crate) fn next_hop(&self, dst: NodeId) -> Option<LinkId> {
+        self.next_step(dst).map(|(_, link)| link)
     }
 
     fn next_step(&self, dst: NodeId) -> Option<(NodeId, LinkId)> {
@@ -403,12 +430,12 @@ impl Node {
     }
 
     #[must_use]
-    pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
+    pub(crate) fn adjacent_peers(&self) -> BTreeSet<NodeId> {
         self.adjacencies.up_peers().collect()
     }
 
     #[must_use]
-    pub fn is_adjacent(&self, link: LinkId) -> bool {
+    pub(crate) fn is_adjacent(&self, link: LinkId) -> bool {
         self.adjacencies
             .get(link)
             .is_some_and(|state| state.two_way)

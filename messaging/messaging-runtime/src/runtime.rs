@@ -10,7 +10,7 @@ use messaging_link::{
 };
 use messaging_proto::{
     AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, LinkId, LinkKind, LsaRequestDrop,
-    MessageClass, MessageError, Node, Peering, PublishDrop, Refused, Timeout, Unroutable,
+    MessageClass, MessageError, PublishDrop, Refused, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -512,24 +512,17 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
 
 impl<T: Transport> LinkRuntime<T> {
     #[must_use]
-    pub fn new(
-        node: Node,
-        transport: T,
-        dial: Vec<T::Addr>,
-        peering: Peering,
-        config: RuntimeConfig,
-    ) -> Self {
-        Self::build(node, transport, dial, peering, None, config)
+    pub fn new(core: Core, transport: T, dial: Vec<T::Addr>, config: RuntimeConfig) -> Self {
+        Self::build(core, transport, dial, None, config)
     }
 }
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     #[must_use]
     pub fn with_beacon(
-        node: Node,
+        core: Core,
         transport: T,
         dial: Vec<T::Addr>,
-        peering: Peering,
         beacon: B,
         config: RuntimeConfig,
     ) -> Self {
@@ -537,7 +530,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             beacon: Arc::new(beacon),
             announcements: None,
         };
-        Self::build(node, transport, dial, peering, Some(beaconing), config)
+        Self::build(core, transport, dial, Some(beaconing), config)
     }
 
     pub fn take_notices(&mut self) -> Option<Notices> {
@@ -545,17 +538,15 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn build(
-        node: Node,
+        mut core: Core,
         transport: T,
         dial: Vec<T::Addr>,
-        peering: Peering,
         beaconing: Option<Beaconing<B>>,
         config: RuntimeConfig,
     ) -> Self {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let clock = Clock::start();
-        let mut core = Core::new(node, peering);
         let dial = dial
             .into_iter()
             .map(|addr| (core.add_static(clock.now()), addr))
@@ -1474,7 +1465,7 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
 mod tests {
     use messaging_identity::{Issuer, Membership, NodeKey, public_key};
     use messaging_link::{Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport};
-    use messaging_proto::{Config, Node, Peering, PeeringConfig, Run, Time};
+    use messaging_proto::{Config, Core, CoreConfig, PeeringConfig, Run, Time};
     use messaging_wire::{Event, MeshId, NodeId, Pattern, Topic};
 
     use model::Messaging;
@@ -1523,26 +1514,20 @@ mod tests {
         let trusted = Membership::new(issuer.public_key(), mesh, records).unwrap();
         let key = NodeKey::new([1; 32], &trusted).unwrap();
         let peer = NodeId::from_raw(2);
-        let node = Node::new(
-            key,
-            trusted.clone(),
-            Config::default(),
-            1,
-            Run::from_raw(1),
+        let core = Core::new(
+            CoreConfig {
+                key,
+                members: trusted,
+                protocol: Config::default(),
+                peering: PeeringConfig::default(),
+                started_ms: 1,
+                run: Run::from_raw(1),
+                rng_seed: 1,
+            },
             Time::ZERO,
         )
         .unwrap();
-        let peering = Peering::new(
-            NodeKey::new([1; 32], &trusted).unwrap(),
-            trusted.clone(),
-            PeeringConfig::default(),
-            1,
-            1,
-            Time::ZERO,
-        )
-        .unwrap();
-        let mut runtime =
-            LinkRuntime::new(node, Nowhere, Vec::new(), peering, RuntimeConfig::default());
+        let mut runtime = LinkRuntime::new(core, Nowhere, Vec::new(), RuntimeConfig::default());
         let three: Pattern = "thr**".parse().unwrap();
         runtime.subscribe(three.clone()).unwrap();
         runtime.subscribe("fo**".parse().unwrap()).unwrap();

@@ -1,8 +1,11 @@
 mod announcements;
 mod connections;
+#[cfg(test)]
+mod tests;
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
@@ -121,7 +124,7 @@ pub enum LinkKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PeeringOutput {
+pub(crate) enum PeeringOutput {
     Announce {
         attachment: AttachmentId,
         bytes: Vec<u8>,
@@ -139,15 +142,15 @@ pub enum PeeringOutput {
 }
 
 #[derive(Debug)]
-pub struct Peering {
+pub(crate) struct Peering {
     announcements: Announcements,
     connections: Connections,
     outputs: VecDeque<PeeringOutput>,
 }
 
 impl Peering {
-    pub fn new(
-        key: NodeKey,
+    pub(crate) fn new(
+        key: Arc<NodeKey>,
         members: Membership,
         config: PeeringConfig,
         start_seq: u64,
@@ -167,19 +170,19 @@ impl Peering {
         })
     }
 
-    pub fn add_static(&mut self, now: Time) -> usize {
+    pub(crate) fn add_static(&mut self, now: Time) -> usize {
         let index = self.connections.add_static(now);
         self.dial_due(now);
         index
     }
 
-    pub fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
+    pub(crate) fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
         if self.announcements.attachment_up(now, attachment, addrs) {
             self.handle_timeout(now);
         }
     }
 
-    pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
+    pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
         let connections = &self.connections;
         if self
             .announcements
@@ -190,7 +193,7 @@ impl Peering {
         }
     }
 
-    pub fn receive(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
+    pub(crate) fn receive(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
         let connections = &self.connections;
         let Some(accepted) = self
             .announcements
@@ -204,7 +207,7 @@ impl Peering {
     }
 
     #[must_use]
-    pub fn link_up(
+    pub(crate) fn link_up(
         &mut self,
         now: Time,
         link: LinkId,
@@ -224,21 +227,16 @@ impl Peering {
         true
     }
 
-    pub fn link_adjacent(&mut self, now: Time, link: LinkId) {
+    pub(crate) fn link_adjacent(&mut self, now: Time, link: LinkId) {
         self.connections.link_adjacent(now, link);
     }
 
-    #[must_use]
-    pub fn signature_checks(&self) -> u64 {
+    #[cfg(test)]
+    fn signature_checks(&self) -> u64 {
         self.announcements.signature_checks()
     }
 
-    #[must_use]
-    pub fn is_full(&self) -> bool {
-        self.connections.is_full()
-    }
-
-    pub fn link_down(&mut self, now: Time, link: LinkId) {
+    pub(crate) fn link_down(&mut self, now: Time, link: LinkId) {
         if let Some(peer) = self.connections.link_down(now, link) {
             if self.announcements.expire_unlinked(now, peer) {
                 self.connections.reselect(now, self.announcements.known());
@@ -249,17 +247,17 @@ impl Peering {
         self.dial_due(now);
     }
 
-    pub fn dial_failed(&mut self, now: Time, peer: NodeId) {
+    pub(crate) fn dial_failed(&mut self, now: Time, peer: NodeId) {
         self.connections.dial_failed(now, peer);
         self.dial_due(now);
     }
 
-    pub fn static_dial_failed(&mut self, now: Time, index: usize) {
+    pub(crate) fn static_dial_failed(&mut self, now: Time, index: usize) {
         self.connections.static_dial_failed(now, index);
         self.dial_due(now);
     }
 
-    pub fn handle_timeout(&mut self, now: Time) {
+    pub(crate) fn handle_timeout(&mut self, now: Time) {
         let connections = &self.connections;
         self.announcements
             .handle_timeout(now, connections.is_full(), &mut self.outputs);
@@ -273,7 +271,7 @@ impl Peering {
     }
 
     #[must_use]
-    pub fn poll_timeout(&self) -> Option<Time> {
+    pub(crate) fn poll_timeout(&self) -> Option<Time> {
         let announcements = self
             .announcements
             .poll_timeout(|peer| self.connections.is_linked(peer));
@@ -281,11 +279,11 @@ impl Peering {
         announcements.into_iter().chain(dials).min()
     }
 
-    pub fn poll_output(&mut self) -> Option<PeeringOutput> {
+    pub(crate) fn poll_output(&mut self) -> Option<PeeringOutput> {
         self.outputs.pop_front()
     }
 
-    pub fn known(&self) -> impl Iterator<Item = &NodeId> {
+    pub(crate) fn known(&self) -> impl Iterator<Item = &NodeId> {
         self.announcements.known().peers()
     }
 

@@ -1,15 +1,199 @@
-//! The rules of the coordinator of a node's links, checked by feeding one
-//! Peering hand-made announcements and links and inspecting what it emits.
+//! The rules of the coordinator of a node's links, checked by feeding one `Core`
+//! hand-made announcements and links and inspecting what its peering decides.
 
 mod members;
 
+use std::collections::BTreeMap;
+
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
-    AttachmentId, LinkId, LinkKind, Peering, PeeringConfig, PeeringOutput, Time,
+    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, LINK_MESSAGE_BYTES,
+    LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Refused, Run, Time,
 };
-use messaging_wire::{AddrList, Announce, NodeId};
+use messaging_wire::{AddrList, Announce, Frame, Hello, NodeId};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// What the peering of the node decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeeringOutput {
+    Announce {
+        attachment: AttachmentId,
+        bytes: Vec<u8>,
+    },
+    Dial {
+        peer: NodeId,
+        addrs: Vec<(AttachmentId, AddrList)>,
+    },
+    DialStatic {
+        index: usize,
+    },
+    Close {
+        link: LinkId,
+    },
+}
+
+/// A node side that never wakes before [`QUIET_UNTIL`]: no Hello falls due, no link
+/// dies and the node's own LSA is refreshed only then.
+const QUIET_NODE: Config = Config {
+    hello_interval_ms: 1_000_000_000_000,
+    dead_interval_ms: 2_000_000_000_000,
+    lsa_refresh_ms: 4_000_000_000,
+    lsa_lifetime_ms: u32::MAX,
+    hop_decrement_ms: 100,
+    lsa_holddown_ms: 0,
+    default_ttl: 64,
+    link_message_bytes: LINK_MESSAGE_BYTES,
+    link_publish_bytes: LINK_PUBLISH_BYTES,
+};
+
+/// The first time the node side of a [`PeeringSide`] wakes at.
+const QUIET_UNTIL: Time = Time::from_millis(4_000_000_000);
+
+/// A `Core` driven through its peering: its node side stays quiet, its links carry
+/// the numbers the test gave them, and of its outputs only what peering decided is
+/// read.
+#[derive(Debug)]
+struct PeeringSide {
+    core: Core,
+    given: BTreeMap<LinkId, LinkId>,
+    named: BTreeMap<LinkId, LinkId>,
+}
+
+impl PeeringSide {
+    fn new(
+        key: NodeKey,
+        members: Membership,
+        peering: PeeringConfig,
+        start_seq: u64,
+        rng_seed: u64,
+        now: Time,
+    ) -> Result<Self, CoreConfigError> {
+        let core = Core::new(
+            CoreConfig {
+                key,
+                members,
+                protocol: QUIET_NODE,
+                peering,
+                started_ms: start_seq,
+                run: Run::from_raw(1),
+                rng_seed,
+            },
+            now,
+        )?;
+        Ok(Self {
+            core,
+            given: BTreeMap::new(),
+            named: BTreeMap::new(),
+        })
+    }
+
+    fn add_static(&mut self, now: Time) -> usize {
+        self.core.add_static(now)
+    }
+
+    fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
+        self.core.attachment_up(now, attachment, addrs);
+    }
+
+    fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
+        self.core.attachment_down(now, attachment);
+    }
+
+    fn receive(&mut self, now: Time, attachment: AttachmentId, bytes: &[u8]) {
+        self.core.receive_announcement(now, attachment, bytes);
+    }
+
+    /// Brings up a link to `peer` and names it `link`; whether the node took it.
+    fn link_up(
+        &mut self,
+        now: Time,
+        link: LinkId,
+        peer: NodeId,
+        attachment: Option<AttachmentId>,
+        kind: LinkKind,
+    ) -> bool {
+        let Some(key) = self.core.membership().key_of(peer) else {
+            return false;
+        };
+        let Ok((given, _)) = self.core.link_up(now, &key, attachment, kind) else {
+            return false;
+        };
+        self.given.insert(link, given);
+        self.named.insert(given, link);
+        true
+    }
+
+    /// The peer hears this node on `link`, which makes the link two-way.
+    fn link_adjacent(&mut self, now: Time, link: LinkId) {
+        if let Some(given) = self.given.get(&link).copied() {
+            let hello = Frame::Hello(Hello { heard: true });
+            self.core.receive(now, given, &hello.encode());
+        }
+    }
+
+    fn link_down(&mut self, now: Time, link: LinkId) {
+        if let Some(given) = self.given.get(&link).copied() {
+            self.core.link_down(now, given);
+        }
+    }
+
+    fn dial_failed(&mut self, now: Time, peer: NodeId) {
+        self.core.dial_failed(now, peer);
+    }
+
+    fn static_dial_failed(&mut self, now: Time, index: usize) {
+        self.core.static_dial_failed(now, index);
+    }
+
+    fn handle_timeout(&mut self, now: Time) {
+        self.core.handle_timeout(now);
+    }
+
+    /// When peering wakes next, if it does before the node side.
+    fn poll_timeout(&self) -> Option<Time> {
+        let at = self.core.poll_timeout();
+        (at < QUIET_UNTIL).then_some(at)
+    }
+
+    fn poll_output(&mut self) -> Option<PeeringOutput> {
+        loop {
+            let decided = match self.core.poll_output()? {
+                CoreOutput::Announce { attachment, bytes } => {
+                    PeeringOutput::Announce { attachment, bytes }
+                }
+                CoreOutput::Dial { peer, addrs } => PeeringOutput::Dial { peer, addrs },
+                CoreOutput::DialStatic { index } => PeeringOutput::DialStatic { index },
+                CoreOutput::Close { link, .. } => PeeringOutput::Close {
+                    link: self
+                        .named
+                        .get(&link)
+                        .copied()
+                        .unwrap_or(LinkId::from_raw(u64::MAX)),
+                },
+                CoreOutput::Event(_) | CoreOutput::Diagnostic(_) => continue,
+            };
+            return Some(decided);
+        }
+    }
+
+    fn known(&self) -> impl Iterator<Item = &NodeId> {
+        self.core.known()
+    }
+
+    /// Offers the node a link from `peer`, under no number, and returns its answer.
+    /// A link it takes stays up.
+    fn offer(&mut self, now: Time, peer: NodeId) -> Result<(), Refused> {
+        let key = self
+            .core
+            .membership()
+            .key_of(peer)
+            .ok_or(Refused::Untrusted)?;
+        self.core
+            .link_up(now, &key, None, LinkKind::Accepted)
+            .map(|_| ())
+    }
+}
 
 const CONFIG: PeeringConfig = PeeringConfig {
     announce_interval_ms: 2_000,
@@ -57,13 +241,13 @@ fn started(
     start_seq: u64,
     rng: u64,
     now: Time,
-) -> TestResult<Peering> {
-    let mut d = Peering::new(key, trusted, config, start_seq, rng, now)?;
+) -> TestResult<PeeringSide> {
+    let mut d = PeeringSide::new(key, trusted, config, start_seq, rng, now)?;
     d.attachment_up(now, ATTACHMENT, addrs);
     Ok(d)
 }
 
-fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
+fn discovery(seed: u8, trust: &[u8]) -> TestResult<PeeringSide> {
     let mut d = started(
         key(seed)?,
         trusted(trust)?,
@@ -84,11 +268,11 @@ fn announcement(seed: u8, seq: u64, tag: &str) -> TestResult<Vec<u8>> {
         .encode())
 }
 
-fn wakes_at(d: &Peering) -> Time {
+fn wakes_at(d: &PeeringSide) -> Time {
     d.poll_timeout().unwrap_or(Time::from_millis(u64::MAX))
 }
 
-fn drain(d: &mut Peering) -> Vec<PeeringOutput> {
+fn drain(d: &mut PeeringSide) -> Vec<PeeringOutput> {
     std::iter::from_fn(|| d.poll_output()).collect()
 }
 
@@ -264,7 +448,7 @@ enum Kind {
 
 /// The node with the lower id of two, whose one target is the other, of `kind`.
 struct Dialing {
-    d: Peering,
+    d: PeeringSide,
     peer: NodeId,
     kind: LinkKind,
 }
@@ -486,7 +670,7 @@ fn no_dial_while_a_link_to_the_peer_is_up() -> TestResult {
     Ok(())
 }
 
-fn announced_at(d: &mut Peering, from: Time, to: Time) -> Vec<Time> {
+fn announced_at(d: &mut PeeringSide, from: Time, to: Time) -> Vec<Time> {
     let mut at = Vec::new();
     let mut now = from;
     while now <= to {
@@ -561,7 +745,7 @@ const HELD: PeeringConfig = PeeringConfig {
     ..CONFIG
 };
 
-fn held_discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
+fn held_discovery(seed: u8, trust: &[u8]) -> TestResult<PeeringSide> {
     let mut d = started(
         key(seed)?,
         trusted(trust)?,
@@ -813,54 +997,6 @@ fn an_inbound_link_during_a_dial_does_not_allow_a_second_dial() -> TestResult {
 }
 
 #[test]
-fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
-    let (low, high) = two_seeds_low_first();
-    let mut d = discovery(low, &[1, 2])?;
-    let mut forged = Announce::decode(&announcement(high, messaging_proto::MAX_SEQ, "x")?)?;
-    forged.body.addrs = addrs("y")?;
-    let forged = forged.encode();
-    let mut over = Announce::decode(&announcement(high, u64::MAX, "x")?)?;
-    over.body.addrs = addrs("y")?;
-    let over = over.encode();
-    let before = d.signature_checks();
-    let mut now = Time::ZERO;
-    for _ in 0..1_000 {
-        d.receive(now, ATTACHMENT, &forged);
-        d.receive(now, ATTACHMENT, &over);
-        now = now.plus_millis(1);
-    }
-    let checks = d.signature_checks() - before;
-    let per_gap = 1_000 / (CONFIG.startup_interval_ms / 2) + 1;
-    assert!(
-        checks <= per_gap,
-        "{checks} signature checks for 2000 forged datagrams in 1 s"
-    );
-    assert_eq!(d.known().count(), 0);
-    Ok(())
-}
-
-#[test]
-fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_dropped() -> TestResult {
-    let refused = Peering::new(key(1)?, trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
-    assert!(refused.is_err());
-    let (low, high) = two_seeds_low_first();
-    let mut d = discovery(low, &[1, 2])?;
-    let before = d.signature_checks();
-    d.receive(
-        Time::ZERO,
-        ATTACHMENT,
-        &announcement(high, messaging_proto::MAX_SEQ + 1, "x")?,
-    );
-    assert_eq!(d.known().count(), 0);
-    assert_eq!(
-        d.signature_checks(),
-        before,
-        "verified a seq above the ceiling"
-    );
-    Ok(())
-}
-
-#[test]
 fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
@@ -919,7 +1055,7 @@ fn own_seqs(outputs: &[PeeringOutput]) -> TestResult<Vec<u64>> {
         .collect()
 }
 
-fn run(d: &mut Peering, from: Time, to: Time, step_ms: u64) -> Vec<PeeringOutput> {
+fn run(d: &mut PeeringSide, from: Time, to: Time, step_ms: u64) -> Vec<PeeringOutput> {
     let mut outputs = Vec::new();
     let mut now = from;
     while now <= to {
@@ -1285,40 +1421,6 @@ fn a_scheduled_copy_keeps_the_timer_due() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_flood_of_forged_own_copies_costs_few_signature_checks() -> TestResult {
-    let mut d = discovery(1, &[1, 2])?;
-    let before = d.signature_checks();
-    let mut now = Time::ZERO;
-    for seq in 0..1_000 {
-        let mut forged = Announce::decode(&announcement(1, 9_000 + seq, "x")?)?;
-        forged.body.addrs = addrs("forged")?;
-        d.receive(now, ATTACHMENT, &forged.encode());
-        now = now.plus_millis(1);
-    }
-    let checks = d.signature_checks() - before;
-    let per_gap = 1_000 / (CONFIG.startup_interval_ms / 2) + 1;
-    assert!(
-        checks <= per_gap,
-        "{checks} checks for 1000 forged own copies in 1 s"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
-    let mut d = discovery(1, &[1, 2])?;
-    let copy = announcement(1, 5_000, "old-run")?;
-    let before = d.signature_checks();
-    let mut now = Time::from_millis(10);
-    for _ in 0..100 {
-        d.receive(now, ATTACHMENT, &copy);
-        now = now.plus_millis(CONFIG.startup_interval_ms);
-    }
-    assert_eq!(d.signature_checks() - before, 1);
-    Ok(())
-}
-
 // Neighbour limit, short-lived links and attachments.
 
 const ATTACHMENT2: AttachmentId = AttachmentId::from_raw(2);
@@ -1329,7 +1431,7 @@ fn seeds_ascending(n: u8) -> Vec<u8> {
     seeds
 }
 
-fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<Peering> {
+fn limited(seed: u8, trust: &[u8], max_neighbors: usize) -> TestResult<PeeringSide> {
     let config = PeeringConfig {
         max_neighbors,
         ..CONFIG
@@ -1362,9 +1464,7 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
     let mut d = limited(seeds[0], &seeds, 2)?;
     let now = Time::from_millis(10);
     assert!(d.link_up(now, link(1), ids[1], None, LinkKind::Accepted));
-    assert!(!d.is_full());
     assert!(d.link_up(now, link(2), ids[2], None, LinkKind::Accepted));
-    assert!(d.is_full());
     assert!(
         !d.link_up(now, link(3), ids[3], None, LinkKind::Accepted),
         "third neighbour admitted"
@@ -1385,7 +1485,6 @@ fn links_beyond_the_limit_are_refused_first_come_first_served_but_static_ones_ar
 
     d.link_down(now, link(2));
     d.link_down(now, link(6));
-    assert!(!d.is_full());
     assert!(
         d.link_up(now, link(7), ids[3], None, LinkKind::Accepted),
         "free slot not reused"
@@ -1530,48 +1629,6 @@ fn a_short_lived_dialed_link_backs_off_and_is_not_retried_on_the_next_announceme
         );
         base = (base * 2).min(CONFIG.backoff_max_ms);
     }
-    Ok(())
-}
-
-#[test]
-fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_together() -> TestResult
-{
-    let (low, high) = two_seeds_low_first();
-    let peer = id(high);
-    let mut d = discovery(low, &[1, 2])?;
-    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("mine-on-2")?);
-    drain(&mut d);
-    let t = Time::from_millis(10);
-    let checks = d.signature_checks();
-    d.receive(t, ATTACHMENT, &announcement(high, 20, "high-on-1")?);
-    d.receive(t, ATTACHMENT2, &announcement(high, 21, "high-on-2")?);
-    assert_eq!(
-        d.signature_checks() - checks,
-        2,
-        "the second attachment's announcement was not checked"
-    );
-    for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, dialed);
-    }
-    let later = t.plus_millis(CONFIG.backoff_min_ms);
-    d.handle_timeout(later);
-    let out = drain(&mut d);
-    let Some(PeeringOutput::Dial {
-        peer: dialed,
-        addrs: at,
-    }) = out.iter().find(|o| matches!(o, PeeringOutput::Dial { .. }))
-    else {
-        return Err(format!("expected a re-dial, got {out:?}").into());
-    };
-    assert_eq!(*dialed, peer);
-    assert_eq!(
-        at,
-        &vec![
-            (ATTACHMENT, addrs("high-on-1")?),
-            (ATTACHMENT2, addrs("high-on-2")?)
-        ],
-        "both attachments' addresses, most recent first then by attachment"
-    );
     Ok(())
 }
 
@@ -1760,7 +1817,12 @@ fn static_dials(outputs: &[PeeringOutput]) -> Vec<usize> {
 }
 
 /// Steps `d` from `from` until it dials static target `index`, and returns when.
-fn static_redial(d: &mut Peering, from: Time, index: usize, within_ms: u64) -> TestResult<Time> {
+fn static_redial(
+    d: &mut PeeringSide,
+    from: Time,
+    index: usize,
+    within_ms: u64,
+) -> TestResult<Time> {
     let mut now = from;
     loop {
         if static_dials(&drain(d)).contains(&index) {
@@ -1811,7 +1873,11 @@ fn a_full_node_still_dials_its_static_targets() -> TestResult {
     let ids: Vec<NodeId> = seeds.iter().map(|s| id(*s)).collect();
     let mut d = limited(seeds[0], &seeds, 1)?;
     assert!(d.link_up(Time::ZERO, link(1), ids[1], None, LinkKind::Accepted));
-    assert!(d.is_full());
+    assert_eq!(
+        d.offer(Time::ZERO, ids[2]),
+        Err(Refused::NeighbourLimit { peer: ids[2] }),
+        "not full"
+    );
     let index = d.add_static(Time::ZERO);
     assert_eq!(static_dials(&drain(&mut d)), vec![index]);
     assert!(d.link_up(Time::ZERO, link(2), ids[2], None, LinkKind::Static(index)));
@@ -1822,8 +1888,8 @@ fn a_full_node_still_dials_its_static_targets() -> TestResult {
 /// the second leaves no link to the peer.
 #[test]
 fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestResult {
-    let seeds = seeds_ascending(2);
-    let peer = id(seeds[1]);
+    let seeds = seeds_ascending(3);
+    let (peer, other) = (id(seeds[1]), id(seeds[2]));
     let mut d = limited(seeds[0], &seeds, 1)?;
     let on = Some(ATTACHMENT);
     assert!(d.link_up(Time::ZERO, link(1), peer, on, LinkKind::Accepted));
@@ -1831,9 +1897,17 @@ fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestRe
     assert!(d.link_up(Time::ZERO, link(2), peer, on, LinkKind::Accepted));
     assert_eq!(drain(&mut d), vec![PeeringOutput::Close { link: link(1) }]);
     d.link_down(Time::from_millis(1), link(1));
-    assert!(d.is_full(), "closing the replaced link ended the new one");
+    assert_eq!(
+        d.offer(Time::from_millis(1), other),
+        Err(Refused::NeighbourLimit { peer: other }),
+        "closing the replaced link ended the new one"
+    );
     d.link_down(Time::from_millis(1), link(2));
-    assert!(!d.is_full(), "the replaced link still counts");
+    assert_eq!(
+        d.offer(Time::from_millis(1), other),
+        Ok(()),
+        "the replaced link still counts"
+    );
     Ok(())
 }
 
@@ -1933,8 +2007,8 @@ fn a_link_given_up_for_the_one_the_peer_dialed_leaves_the_target_served_and_back
 /// F: links to one peer that name no attachment, or different ones, are all kept.
 #[test]
 fn links_to_a_peer_without_an_attachment_or_on_different_ones_are_all_kept() -> TestResult {
-    let seeds = seeds_ascending(2);
-    let peer = id(seeds[1]);
+    let seeds = seeds_ascending(3);
+    let (peer, stranger) = (id(seeds[1]), id(seeds[2]));
     let other = Some(AttachmentId::from_raw(2));
     for (first, second) in [(None, None), (Some(ATTACHMENT), other)] {
         let mut d = limited(seeds[0], &seeds, 1)?;
@@ -1942,8 +2016,9 @@ fn links_to_a_peer_without_an_attachment_or_on_different_ones_are_all_kept() -> 
         assert!(d.link_up(Time::ZERO, link(2), peer, second, LinkKind::Accepted));
         assert_eq!(drain(&mut d), vec![], "{first:?} then {second:?}");
         d.link_down(Time::from_millis(1), link(2));
-        assert!(
-            d.is_full(),
+        assert_eq!(
+            d.offer(Time::from_millis(1), stranger),
+            Err(Refused::NeighbourLimit { peer: stranger }),
             "{first:?} then {second:?}: the first link was dropped"
         );
     }
@@ -1966,38 +2041,6 @@ fn a_peer_linked_statically_is_left_to_the_static_dialer_when_its_link_drops() -
         dials(&out),
         vec![],
         "discovery dialed a peer the static dialer owns"
-    );
-    Ok(())
-}
-
-#[test]
-fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_ignored() -> TestResult
-{
-    let mut d = discovery(1, &[1])?;
-    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("on-2")?);
-    let out = drain(&mut d);
-    let on2 = out
-        .iter()
-        .rev()
-        .find_map(|o| match o {
-            PeeringOutput::Announce { attachment, bytes } if *attachment == ATTACHMENT2 => {
-                Some(bytes.clone())
-            }
-            _ => None,
-        })
-        .ok_or("no announcement on attachment 2")?;
-    let checks = d.signature_checks();
-    let next = wakes_at(&d);
-    d.receive(Time::from_millis(1), ATTACHMENT, &on2);
-    assert_eq!(
-        d.signature_checks(),
-        checks,
-        "own current announcement was checked again"
-    );
-    assert_eq!(
-        wakes_at(&d),
-        next,
-        "own current announcement moved the schedule"
     );
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{AttachmentId, Core, CoreOutput, LinkKind, Node, Peering};
+use messaging_proto::{AttachmentId, Core, CoreConfig, CoreOutput, LinkKind};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
@@ -296,29 +296,19 @@ impl Sim {
             .iter()
             .zip(&runs)
             .map(|(s, run)| {
-                let node = Node::new(
-                    NodeKey::new(*s, &trusted)?,
-                    trusted.clone(),
-                    config,
-                    wall_clock_ms(Time::ZERO),
-                    *run,
+                let core = Core::new(
+                    CoreConfig {
+                        key: NodeKey::new(*s, &trusted)?,
+                        members: trusted.clone(),
+                        protocol: config,
+                        peering: peering_config,
+                        started_ms: wall_clock_ms(Time::ZERO),
+                        run: *run,
+                        rng_seed: peering_rng.next_u64(),
+                    },
                     Time::ZERO,
                 )?;
-                Ok(node)
-            })
-            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?
-            .into_iter()
-            .zip(&seeds)
-            .map(|(node, s)| {
-                let peering = Peering::new(
-                    NodeKey::new(*s, &trusted)?,
-                    trusted.clone(),
-                    peering_config,
-                    wall_clock_ms(Time::ZERO),
-                    peering_rng.next_u64(),
-                    Time::ZERO,
-                )?;
-                Ok(Core::new(node, peering))
+                Ok(core)
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Core::poll_timeout).collect();
@@ -934,26 +924,6 @@ impl Sim {
         Run::from_raw(self.run_rng.next_u64())
     }
 
-    fn fresh_node(
-        &self,
-        i: usize,
-        started_ms: u64,
-        run: Run,
-    ) -> Result<Option<Node>, Box<dyn std::error::Error>> {
-        let Some(seed) = self.seeds.get(i).copied() else {
-            return Ok(None);
-        };
-        let node = Node::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            self.config,
-            started_ms,
-            run,
-            self.now,
-        )?;
-        Ok(Some(node))
-    }
-
     fn renew(&mut self, i: usize, run: Run) {
         if let Some(slot) = self.tallies.get_mut(i) {
             *slot = Counters::default();
@@ -982,13 +952,11 @@ impl Sim {
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.check_tally(i)?;
-        let Some(node) = self.fresh_node(i, started_ms, run)? else {
+        let now = self.now;
+        let Some(core) = self.nodes.get_mut(i) else {
             return Ok(());
         };
-        let now = self.now;
-        if let Some(core) = self.nodes.get_mut(i) {
-            core.restart(now, node);
-        }
+        core.restart(now, started_ms, run);
         self.renew(i, run);
         self.drain(i);
         Ok(())
@@ -1850,22 +1818,22 @@ impl Sim {
         started_ms: u64,
         run: Run,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let (Some(seed), Some(node)) = (
-            self.seeds.get(i).copied(),
-            self.fresh_node(i, started_ms, run)?,
-        ) else {
+        let Some(seed) = self.seeds.get(i).copied() else {
             return Ok(false);
         };
         let now = self.now;
-        let peering = Peering::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            self.peering_config,
-            started_ms,
-            self.peering_rng.next_u64(),
+        let mut core = Core::new(
+            CoreConfig {
+                key: NodeKey::new(seed, &self.trusted)?,
+                members: self.trusted.clone(),
+                protocol: self.config,
+                peering: self.peering_config,
+                started_ms,
+                run,
+                rng_seed: self.peering_rng.next_u64(),
+            },
             now,
         )?;
-        let mut core = Core::new(node, peering);
         self.wires.retain(|(end, _), _| *end != i);
         let fixtures: Vec<(LinkId, Option<[u8; 32]>)> = self
             .links

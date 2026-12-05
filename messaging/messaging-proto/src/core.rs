@@ -1,15 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 
-use messaging_identity::Membership;
+use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
 use model::Counters;
 
+use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
 use crate::node::{self, LinkId, Node, Run, TooManySubscriptions};
-use crate::peering::{AttachmentId, LinkKind, Peering, PeeringOutput};
+use crate::peering::{
+    AttachmentId, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+};
 use crate::time::Time;
 use crate::tree::DeliveryTree;
 
@@ -48,6 +53,44 @@ pub enum Refused {
 }
 
 #[derive(Debug)]
+pub struct CoreConfig {
+    pub key: NodeKey,
+    pub members: Membership,
+    pub protocol: Config,
+    pub peering: PeeringConfig,
+    pub started_ms: u64,
+    pub run: Run,
+    pub rng_seed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreConfigError(Invalid);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Invalid {
+    Protocol(ConfigError),
+    Peering(PeeringConfigError),
+}
+
+impl fmt::Display for CoreConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Invalid::Protocol(error) => error.fmt(f),
+            Invalid::Peering(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CoreConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.0 {
+            Invalid::Protocol(error) => Some(error),
+            Invalid::Peering(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Core {
     node: Node,
     peering: Peering,
@@ -57,19 +100,39 @@ pub struct Core {
 }
 
 impl Core {
-    #[must_use]
-    pub fn new(node: Node, peering: Peering) -> Self {
-        Self {
+    pub fn new(config: CoreConfig, now: Time) -> Result<Self, CoreConfigError> {
+        let CoreConfig {
+            key,
+            members,
+            protocol,
+            peering,
+            started_ms,
+            run,
+            rng_seed,
+        } = config;
+        let key = Arc::new(key);
+        let node = Node::new(
+            Arc::clone(&key),
+            members.clone(),
+            protocol,
+            started_ms,
+            run,
+            now,
+        )
+        .map_err(|error| CoreConfigError(Invalid::Protocol(error)))?;
+        let peering = Peering::new(key, members, peering, started_ms, rng_seed, now)
+            .map_err(|error| CoreConfigError(Invalid::Peering(error)))?;
+        Ok(Self {
             node,
             peering,
             links: BTreeMap::new(),
             next_link: 0,
             outputs: VecDeque::new(),
-        }
+        })
     }
 
-    pub fn restart(&mut self, now: Time, node: Node) {
-        self.node = node;
+    pub fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
+        self.node.restart(now, started_ms, run);
         for (link, peer) in &self.links {
             self.node.link_up(now, *link, *peer);
         }
@@ -266,7 +329,7 @@ impl Core {
 
     #[must_use]
     pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
-        self.node.next_hop(dst)
+        self.node.next_hop(*dst)
     }
 
     #[must_use]

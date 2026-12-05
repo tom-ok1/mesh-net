@@ -33,7 +33,11 @@ impl Order {
 }
 
 impl Node {
-    pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
+    pub(crate) fn open_channel(
+        &mut self,
+        peer: NodeId,
+        channel: ChannelId,
+    ) -> Result<(), MessageError> {
         self.check_trusted(peer)?;
         if self.channels.contains_key(&(peer, channel)) {
             return Ok(());
@@ -45,16 +49,16 @@ impl Node {
         Ok(())
     }
 
-    pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
+    pub(crate) fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
         self.channels.remove(&(peer, *channel));
     }
 
     #[must_use]
-    pub fn open_channels(&self) -> usize {
+    pub(crate) fn open_channels(&self) -> usize {
         self.channels.len()
     }
 
-    pub fn notify(
+    pub(crate) fn notify(
         &mut self,
         dst: NodeId,
         channel: Option<ChannelId>,

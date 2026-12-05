@@ -1,0 +1,344 @@
+//! The node side of one `Core`: its peering never announces, dials or refuses a
+//! neighbour, and its links carry the numbers the test gave them, so that a test
+//! names the links it brings up and reads those names back in what the node did.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use messaging_identity::{Membership, NodeKey};
+use messaging_proto::{
+    Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
+    LinkId, LinkKind, MessageError, PeeringConfig, Run, Time, TooManySubscriptions,
+};
+use messaging_wire::{
+    ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
+};
+
+/// What the node under test did: what it gave in an output, or a frame one of its
+/// links took, each link named by the number the test gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// A frame link `link` took.
+    Transmit { link: LinkId, bytes: Vec<u8> },
+    /// The node closed `link`.
+    Close { link: LinkId },
+    /// The node handed its owner `event`.
+    Event(Event),
+    /// The node counted what `diagnostic` names.
+    Diagnostic(Diagnostic),
+    /// The peering of the node decided something, which no test of the node side
+    /// expects.
+    Peering(CoreOutput),
+}
+
+/// The name of a link the test never brought up.
+const UNNAMED: LinkId = LinkId::from_raw(u64::MAX);
+
+/// A `Core` driven through its node side, with the links the test numbered.
+#[derive(Debug)]
+pub struct NodeSide {
+    core: Core,
+    given: BTreeMap<LinkId, LinkId>,
+    named: BTreeMap<LinkId, LinkId>,
+}
+
+impl NodeSide {
+    /// The node of `key` among `members`, started at `started_ms` in `run` at `now`,
+    /// with a peering that has no attachment, no static address and room for every
+    /// neighbour.
+    pub fn new(
+        key: NodeKey,
+        members: Membership,
+        protocol: Config,
+        started_ms: u64,
+        run: Run,
+        now: Time,
+    ) -> Result<Self, CoreConfigError> {
+        let peering = PeeringConfig {
+            max_neighbors: usize::MAX,
+            ..PeeringConfig::default()
+        };
+        let core = Core::new(
+            CoreConfig {
+                key,
+                members,
+                protocol,
+                peering,
+                started_ms,
+                run,
+                rng_seed: 0,
+            },
+            now,
+        )?;
+        Ok(Self {
+            core,
+            given: BTreeMap::new(),
+            named: BTreeMap::new(),
+        })
+    }
+
+    /// Brings up a link to `peer` and names it `link`. A peer without a member
+    /// record gets no link, and a later use of `link` does nothing.
+    pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
+        let Some(key) = self.core.membership().key_of(peer) else {
+            return;
+        };
+        if let Ok((given, _)) = self.core.link_up(now, &key, None, LinkKind::Accepted) {
+            self.given.insert(link, given);
+            self.named.insert(given, link);
+        }
+    }
+
+    pub fn link_down(&mut self, now: Time, link: LinkId) {
+        if let Some(given) = self.given.get(&link).copied() {
+            self.core.link_down(now, given);
+        }
+    }
+
+    pub fn receive(&mut self, now: Time, link: LinkId, bytes: &[u8]) {
+        if let Some(given) = self.given.get(&link).copied() {
+            self.core.receive(now, given, bytes);
+        }
+    }
+
+    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+        let given = self.given.get(&link).copied()?;
+        self.core.poll_transmit(now, given)
+    }
+
+    pub fn poll_output(&mut self) -> Option<Output> {
+        let output = self.core.poll_output()?;
+        Some(match output {
+            CoreOutput::Close { link, .. } => Output::Close {
+                link: self.name(link),
+            },
+            CoreOutput::Event(event) => Output::Event(event),
+            CoreOutput::Diagnostic(diagnostic) => Output::Diagnostic(self.renamed(diagnostic)),
+            other => Output::Peering(other),
+        })
+    }
+
+    /// Drains the outputs, then lets every link the test brought up take every frame
+    /// waiting for it at `now`, in the order of their numbers, as a link faster than
+    /// anything the node gives it, with what taking a frame gave in an output after
+    /// it.
+    pub fn take_all(&mut self, now: Time) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.drain_outputs(&mut out);
+        let links: Vec<LinkId> = self.given.keys().copied().collect();
+        for link in links {
+            loop {
+                let frame = self.poll_transmit(now, link);
+                self.drain_outputs(&mut out);
+                let Some(bytes) = frame else { break };
+                out.push(Output::Transmit { link, bytes });
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
+        self.core.next_hop(dst).map(|given| self.name(given))
+    }
+
+    pub fn handle_timeout(&mut self, now: Time) {
+        self.core.handle_timeout(now);
+    }
+
+    #[must_use]
+    pub fn poll_timeout(&self) -> Time {
+        self.core.poll_timeout()
+    }
+
+    pub fn request(
+        &mut self,
+        now: Time,
+        dst: NodeId,
+        channel: Option<ChannelId>,
+        payload: Payload,
+        deadline_ms: u64,
+    ) -> Result<RequestId, MessageError> {
+        self.core.request(now, dst, channel, payload, deadline_ms)
+    }
+
+    pub fn respond(
+        &mut self,
+        now: Time,
+        token: ResponseToken,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
+        self.core.respond(now, token, payload)
+    }
+
+    pub fn notify(
+        &mut self,
+        now: Time,
+        dst: NodeId,
+        channel: Option<ChannelId>,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
+        self.core.notify(now, dst, channel, payload)
+    }
+
+    pub fn abandon(&mut self, now: Time, request: RequestId) {
+        self.core.abandon(now, request);
+    }
+
+    pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
+        self.core.open_channel(peer, channel)
+    }
+
+    pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
+        self.core.close_channel(peer, channel);
+    }
+
+    pub fn publish(&mut self, now: Time, topic: Topic, payload: Payload) -> Option<u64> {
+        self.core.publish(now, topic, payload)
+    }
+
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+        self.core.subscribe(now, pattern)
+    }
+
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+        self.core.unsubscribe(now, pattern);
+    }
+
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.core.node_id()
+    }
+
+    #[must_use]
+    pub fn run(&self) -> Run {
+        self.core.run()
+    }
+
+    pub fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {
+        self.core.subscriptions()
+    }
+
+    pub fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
+        self.core.lsdb()
+    }
+
+    #[must_use]
+    pub fn delivery_tree(&self, origin: NodeId, topic: &Topic) -> DeliveryTree {
+        self.core.delivery_tree(origin, topic)
+    }
+
+    #[must_use]
+    pub fn adjacent_peers(&self) -> BTreeSet<NodeId> {
+        self.core.adjacent_peers()
+    }
+
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        self.core.counters()
+    }
+
+    #[must_use]
+    pub fn pending_requests(&self) -> usize {
+        self.core.pending_requests()
+    }
+
+    #[must_use]
+    pub fn open_channels(&self) -> usize {
+        self.core.open_channels()
+    }
+
+    fn drain_outputs(&mut self, out: &mut Vec<Output>) {
+        while let Some(output) = self.poll_output() {
+            out.push(output);
+        }
+    }
+
+    fn name(&self, given: LinkId) -> LinkId {
+        self.named.get(&given).copied().unwrap_or(UNNAMED)
+    }
+
+    fn renamed(&self, diagnostic: Diagnostic) -> Diagnostic {
+        match diagnostic {
+            Diagnostic::Malformed { link } => Diagnostic::Malformed {
+                link: self.name(link),
+            },
+            Diagnostic::Relayed {
+                src,
+                dst,
+                class,
+                channel,
+                link,
+            } => Diagnostic::Relayed {
+                src,
+                dst,
+                class,
+                channel,
+                link: self.name(link),
+            },
+            Diagnostic::Retransmitted { request, dst, link } => Diagnostic::Retransmitted {
+                request,
+                dst,
+                link: self.name(link),
+            },
+            Diagnostic::LinkFull { link } => Diagnostic::LinkFull {
+                link: self.name(link),
+            },
+            Diagnostic::LsaRequested {
+                origin,
+                held_seq,
+                link,
+            } => Diagnostic::LsaRequested {
+                origin,
+                held_seq,
+                link: self.name(link),
+            },
+            Diagnostic::LsaRequestAnswered {
+                origin,
+                held_seq,
+                seq,
+                link,
+            } => Diagnostic::LsaRequestAnswered {
+                origin,
+                held_seq,
+                seq,
+                link: self.name(link),
+            },
+            Diagnostic::LsaRequestForwarded {
+                origin,
+                held_seq,
+                from,
+                to,
+            } => Diagnostic::LsaRequestForwarded {
+                origin,
+                held_seq,
+                from: self.name(from),
+                to: self.name(to),
+            },
+            Diagnostic::LsaRequestDropped {
+                origin,
+                held_seq,
+                link,
+                reason,
+            } => Diagnostic::LsaRequestDropped {
+                origin,
+                held_seq,
+                link: self.name(link),
+                reason,
+            },
+            Diagnostic::UnsentAtLinkEnd {
+                link,
+                frames,
+                requests,
+                responses,
+                notifications,
+            } => Diagnostic::UnsentAtLinkEnd {
+                link: self.name(link),
+                frames,
+                requests,
+                responses,
+                notifications,
+            },
+            other => other,
+        }
+    }
+}

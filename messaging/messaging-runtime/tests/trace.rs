@@ -17,7 +17,7 @@ use messaging_link::{
     Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS, Node, Peering,
+    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS,
     PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
@@ -255,18 +255,18 @@ impl Plan {
         })
     }
 
-    fn node(&self, i: usize) -> TestResult<Node> {
-        self.node_with(i, self.config)
-    }
-
-    fn node_with(&self, i: usize, config: Config) -> TestResult<Node> {
+    fn core(&self, i: usize, config: Config, peering: PeeringConfig) -> TestResult<Core> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Node::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            config,
-            1,
-            Run::from_raw(u64::try_from(i)? + 1),
+        Ok(Core::new(
+            CoreConfig {
+                key: NodeKey::new(seed, &self.trusted)?,
+                members: self.trusted.clone(),
+                protocol: config,
+                peering,
+                started_ms: 1,
+                run: Run::from_raw(u64::try_from(i)? + 1),
+                rng_seed: u64::try_from(i)?,
+            },
             Time::ZERO,
         )?)
     }
@@ -282,24 +282,11 @@ impl Plan {
         config: Config,
     ) -> TestResult<LinkRuntime<MemTransport>> {
         Ok(LinkRuntime::new(
-            self.node_with(i, config)?,
+            self.core(i, config, FAST_PEERING)?,
             self.transport(i)?,
             dial,
-            self.peering(i, FAST_PEERING)?,
             RuntimeConfig::default(),
         ))
-    }
-
-    fn peering(&self, i: usize, config: PeeringConfig) -> TestResult<Peering> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Peering::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            config,
-            1,
-            u64::try_from(i)?,
-            Time::ZERO,
-        )?)
     }
 
     /// Node `i`, which refuses links beyond `max_neighbors`.
@@ -309,10 +296,9 @@ impl Plan {
             ..FAST_PEERING
         };
         Ok(LinkRuntime::new(
-            self.node(i)?,
+            self.core(i, self.config, config)?,
             self.transport(i)?,
             Vec::new(),
-            self.peering(i, config)?,
             RuntimeConfig::default(),
         ))
     }
