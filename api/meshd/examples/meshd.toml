@@ -100,10 +100,11 @@ link_message_bytes = 4194304
 link_publish_bytes = 1048576
 
 [link]
-# The most bytes a QUIC link holds that its peer has not acknowledged. Small
-# keeps what the link carries fresh on a slow path; large carries more on a fast
-# path with a long delay.
-send_window = 16384
+# The most bytes a QUIC link holds that its peer has not acknowledged. The
+# link's congestion window decides how much it holds on any path, up to this.
+# A link carries at most this much a round trip, so a fast path with a long
+# delay needs at least its rate times its round trip.
+send_window = 1048576
 
 [log]
 # What to log on stderr, as RUST_LOG takes it: "info", "meshd=debug,warn",
