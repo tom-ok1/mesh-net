@@ -9,8 +9,8 @@ use messaging_link::{
     LinkReceiver, LinkSender, NoBeacon, Transport,
 };
 use messaging_proto::{
-    AttachmentId, Diagnostic, LANES, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError,
-    Node, Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
+    AttachmentId, Diagnostic, LANES, LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass,
+    MessageError, Node, Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -26,9 +26,20 @@ use crate::sys::{Clock, Supervisor};
 const EVENT_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
-const EVERY_FRAME_LANE: Lane = match Lane::new(0) {
-    Some(lane) => lane,
-    None => panic!("a link has a lane 0"),
+
+const fn link_lane(lane: LaneIndex) -> Option<Lane> {
+    Lane::new(lane.index())
+}
+
+const _: () = {
+    let mut lanes = LANES.as_slice();
+    while let [lane, rest @ ..] = lanes {
+        assert!(
+            link_lane(*lane).is_some(),
+            "a lane of messaging-proto is past the last lane of a link"
+        );
+        lanes = rest;
+    }
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +232,7 @@ enum Input<S, R> {
     StaticDialFailed { index: usize },
     Beacon(BeaconEvent),
     Received { link: LinkId, bytes: Vec<u8> },
-    Sent { link: LinkId },
+    Sent { link: LinkId, lane: LaneIndex },
     Down { link: LinkId, error: LinkError },
 }
 
@@ -239,12 +250,16 @@ impl<S, R> Input<S, R> {
 }
 
 struct Attached {
-    out: mpsc::Sender<Vec<u8>>,
-    busy: bool,
+    lanes: BTreeMap<LaneIndex, Outbox>,
     unsent: Arc<AtomicU64>,
     reader: AbortHandle,
-    writer: AbortHandle,
     span: Span,
+}
+
+struct Outbox {
+    frames: mpsc::Sender<Vec<u8>>,
+    busy: bool,
+    writer: AbortHandle,
 }
 
 type AnnounceBatch = Vec<(Attachment, Vec<u8>)>;
@@ -749,26 +764,37 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                         reason = Empty,
                     );
                     info!(parent: &span, "link up");
-                    let (out, out_rx) = mpsc::channel(1);
                     let unsent = Arc::new(AtomicU64::new(0));
                     let reader =
                         self.tasks
                             .spawn(read_loop(id, link.receiver, self.events.clone()));
-                    let writer = self.tasks.spawn(write_loop(
-                        id,
-                        link.sender,
-                        out_rx,
-                        Arc::clone(&unsent),
-                        self.events.clone(),
-                    ));
+                    let lanes = LANES
+                        .into_iter()
+                        .filter_map(|lane| Some((lane, link_lane(lane)?)))
+                        .map(|(lane, on_link)| {
+                            let (frames, queue) = mpsc::channel(1);
+                            let writer = self.tasks.spawn(write_loop(
+                                id,
+                                lane,
+                                link.sender.lane(on_link),
+                                queue,
+                                Arc::clone(&unsent),
+                                self.events.clone(),
+                            ));
+                            let outbox = Outbox {
+                                frames,
+                                busy: false,
+                                writer,
+                            };
+                            (lane, outbox)
+                        })
+                        .collect();
                     self.links.insert(
                         id,
                         Attached {
-                            out,
-                            busy: false,
+                            lanes,
                             unsent,
                             reader,
-                            writer,
                             span,
                         },
                     );
@@ -790,9 +816,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     self.peering.link_adjacent(now, link);
                 }
             }
-            Input::Sent { link } => {
-                if let Some(attached) = self.links.get_mut(&link) {
-                    attached.busy = false;
+            Input::Sent { link, lane } => {
+                let outbox = self
+                    .links
+                    .get_mut(&link)
+                    .and_then(|attached| attached.lanes.get_mut(&lane));
+                if let Some(outbox) = outbox {
+                    outbox.busy = false;
                 }
             }
             Input::Down { link, error } => {
@@ -964,22 +994,28 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let mut progressed = false;
         let mut gone = Vec::new();
         for (link, attached) in &mut self.links {
-            if attached.busy {
-                continue;
-            }
-            let Some(bytes) = LANES
-                .into_iter()
-                .find_map(|lane| self.node.poll_transmit(now, *link, lane))
-            else {
-                continue;
-            };
-            progressed = true;
-            trace!(parent: &attached.span, len = bytes.len(), "frame queued");
-            attached.unsent.fetch_add(1, Ordering::SeqCst);
-            if attached.out.try_send(bytes).is_ok() {
-                attached.busy = true;
-            } else {
-                gone.push(*link);
+            let Attached {
+                lanes,
+                unsent,
+                span,
+                ..
+            } = attached;
+            for (lane, outbox) in lanes {
+                if outbox.busy {
+                    continue;
+                }
+                let Some(bytes) = self.node.poll_transmit(now, *link, *lane) else {
+                    continue;
+                };
+                progressed = true;
+                trace!(parent: &*span, len = bytes.len(), "frame queued");
+                unsent.fetch_add(1, Ordering::SeqCst);
+                if outbox.frames.try_send(bytes).is_ok() {
+                    outbox.busy = true;
+                } else {
+                    gone.push(*link);
+                    break;
+                }
             }
         }
         for link in gone {
@@ -1297,7 +1333,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             return;
         };
         attached.reader.abort();
-        attached.writer.abort();
+        for outbox in attached.lanes.values() {
+            outbox.writer.abort();
+        }
         let error = error.map(display);
         attached.span.record("reason", reason.as_str());
         if reason == Reason::FullQueue {
@@ -1411,21 +1449,21 @@ async fn read_loop<S, R: LinkReceiver>(
     drop(events.send(Input::Down { link, error }).await);
 }
 
-async fn write_loop<S: LinkSender, R>(
+async fn write_loop<L: LaneSender, S, R>(
     link: LinkId,
-    sender: S,
+    lane: LaneIndex,
+    mut sender: L,
     mut queue: mpsc::Receiver<Vec<u8>>,
     unsent: Arc<AtomicU64>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
-    let mut lane = sender.lane(EVERY_FRAME_LANE);
     while let Some(message) = queue.recv().await {
-        if let Err(error) = lane.send(message).await {
+        if let Err(error) = sender.send(message).await {
             drop(events.send(Input::Down { link, error }).await);
             return;
         }
         unsent.fetch_sub(1, Ordering::SeqCst);
-        if events.send(Input::Sent { link }).await.is_err() {
+        if events.send(Input::Sent { link, lane }).await.is_err() {
             return;
         }
     }

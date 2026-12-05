@@ -14,7 +14,8 @@
 //!
 //! The same two nodes also play a path late by 250 ms each way with no limit of rate,
 //! each publishing a body larger than a link's congestion window when it starts, once
-//! a second.
+//! a second; and the 9 600 bit/s path with no publishes, node 0 sending node 1 one
+//! notification of 60 KiB, which takes about a minute to cross (L19).
 
 mod common;
 
@@ -39,13 +40,15 @@ const LONGEST_SILENCE: Duration = Duration::from_millis(2_500);
 const WORST_PUBLISH: Duration = Duration::from_secs(6);
 const LARGE_SILENCE: Duration = Duration::from_secs(5);
 
-/// The path both directions of the link take, and what each node publishes on it.
+/// The path both directions of the link take, what each node publishes on it, and the
+/// length of a notification node 0 sends node 1 once the link is up, if any.
 #[derive(Debug, Clone, Copy)]
 struct Load {
     shape: Shape,
     topics: usize,
     body: usize,
     played: Duration,
+    notification: Option<usize>,
 }
 
 /// `limited-9k6` under its nominal load.
@@ -58,6 +61,7 @@ fn nominal_at_9k6() -> Load {
         topics: 4,
         body: 200,
         played: Duration::from_mins(1),
+        notification: None,
     }
 }
 
@@ -72,6 +76,17 @@ fn large_bodies_250_ms_away(body: usize) -> Load {
         topics: 1,
         body,
         played: Duration::from_secs(20),
+        notification: None,
+    }
+}
+
+/// `limited-9k6` with no publishes, and one notification of `len` bytes from node 0.
+fn one_notification_at_9k6(len: usize) -> Load {
+    Load {
+        topics: 0,
+        played: Duration::from_secs(75),
+        notification: Some(len),
+        ..nominal_at_9k6()
     }
 }
 
@@ -109,7 +124,8 @@ async fn off_air(
     }
 }
 
-/// What the two nodes saw once their link was first up.
+/// What the two nodes saw once their link was first up; the times of the
+/// notification, sent and arrived, are after the link was up.
 #[derive(Debug, Default)]
 struct Seen {
     up_at: Duration,
@@ -117,6 +133,8 @@ struct Seen {
     publishes: u64,
     worst_publish: Duration,
     longest_silence: Duration,
+    notified_at: Option<Duration>,
+    notification_at: Option<Duration>,
 }
 
 fn stamped(air: &Air, load: Load, node: usize, topic: usize) -> Vec<u8> {
@@ -202,7 +220,16 @@ async fn play(load: Load) -> TestResult<Seen> {
         };
         let mut step = 0u64;
         let mut last_heard = [seen.up_at; 2];
+        let mut unsent = load.notification;
         while air.elapsed() < seen.up_at + load.played {
+            if let Some(len) = unsent
+                && let Some(n) = running.nodes.first_mut()
+                && n.status().reachable.contains(&ids[1])
+            {
+                n.notify(ids[1], None, vec![7; len])?;
+                seen.notified_at = Some(air.elapsed().saturating_sub(seen.up_at));
+                unsent = None;
+            }
             if step.is_multiple_of(STEPS_PER_SECOND) {
                 for node in 0..2 {
                     for t in 0..load.topics {
@@ -228,6 +255,9 @@ async fn play(load: Load) -> TestResult<Seen> {
                         .push((node, air.elapsed().saturating_sub(seen.up_at)));
                 }
                 while let Some(delivery) = running.delivery(node, Duration::ZERO).await? {
+                    if node == 1 && Some(delivery.payload.len()) == load.notification {
+                        seen.notification_at = Some(air.elapsed().saturating_sub(seen.up_at));
+                    }
                     if let Source::Published { .. } = delivery.from {
                         let sent = delivery
                             .payload
@@ -277,6 +307,20 @@ async fn a_quic_link_at_9600_bit_per_s_loaded_both_ways_stays_up_and_keeps_publi
     assert!(seen.publishes >= 100, "{seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= WORST_PUBLISH, "{seen:?}");
+    Ok(())
+}
+
+/// L19 over QUIC: a 60 KiB notification, which takes about a minute to cross at
+/// 9 600 bit/s, arrives while both nodes stay adjacent the whole time.
+#[tokio::test(flavor = "current_thread")]
+async fn a_60_kib_notification_crosses_a_quic_link_at_9600_bit_per_s_that_stays_up() -> TestResult {
+    let seen = play(one_notification_at_9k6(60 * 1024)).await?;
+    assert!(
+        seen.adjacency_lost.is_empty(),
+        "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
+        seen.adjacency_lost
+    );
+    assert!(seen.notification_at.is_some(), "{seen:?}");
     Ok(())
 }
 

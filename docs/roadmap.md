@@ -30,9 +30,10 @@ docs/architecture.md, docs/rules.md and the code.
   entity model.
 - **Priorities an application sets.** A link orders three fixed classes; nothing
   lets an application put one topic or task before another, limit a rate or say how
-  long a publish is worth sending (D7). Lanes (L19) belong here.
+  long a publish is worth sending (D7). A link has eight lanes and messaging-proto
+  uses two; such priorities would ride the others.
 - **Entities and tasks that outlive a restart.** The stores are in memory (T8).
-- **Media.** A link is one reliable, ordered channel and a payload at most 65 363
-  bytes: no object larger than that, and nothing that may be lost, such as video.
+- **Media.** Each lane of a link is reliable and ordered, and a payload is at most
+  65 363 bytes: no object larger than that, and nothing that may be lost, such as video.
 
 Not planned yet: NAT traversal, multipath, flooding rate limits, hierarchical areas.
