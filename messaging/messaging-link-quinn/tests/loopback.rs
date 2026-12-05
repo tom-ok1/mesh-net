@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use messaging_identity::public_key;
 use messaging_link::{
-    LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_link_quinn::QuinnTransport;
 
@@ -36,14 +36,26 @@ async fn trusted_peers_authenticate_and_exchange_messages_both_ways() {
     assert_eq!(at_a.peer, key(2));
     assert_eq!(at_b.peer, key(1));
 
-    at_a.sender.send(b"ping".to_vec()).await.unwrap();
-    at_a.sender.send(vec![7; MAX_MESSAGE_LEN]).await.unwrap();
+    at_a.sender
+        .lane(Lane::new(0).unwrap())
+        .send(b"ping".to_vec())
+        .await
+        .unwrap();
+    at_a.sender
+        .lane(Lane::new(0).unwrap())
+        .send(vec![7; MAX_MESSAGE_LEN])
+        .await
+        .unwrap();
     assert_eq!(at_b.receiver.recv().await.unwrap(), b"ping");
     assert_eq!(
         at_b.receiver.recv().await.unwrap(),
         vec![7; MAX_MESSAGE_LEN]
     );
-    at_b.sender.send(b"pong".to_vec()).await.unwrap();
+    at_b.sender
+        .lane(Lane::new(0).unwrap())
+        .send(b"pong".to_vec())
+        .await
+        .unwrap();
     assert_eq!(at_a.receiver.recv().await.unwrap(), b"pong");
 }
 
@@ -83,6 +95,7 @@ async fn oversized_message_is_refused_before_sending() {
     let err = dialed
         .unwrap()
         .sender
+        .lane(Lane::new(0).unwrap())
         .send(vec![0; MAX_MESSAGE_LEN + 1])
         .await
         .unwrap_err();
@@ -101,9 +114,17 @@ async fn exchange(from: &QuinnTransport, listener: &QuinnTransport, to: SocketAd
     );
     let mut at_dialer = dialed??;
     let mut at_listener = accepted??;
-    at_dialer.sender.send(b"ping".to_vec()).await?;
+    at_dialer
+        .sender
+        .lane(Lane::new(0).ok_or("no lane 0")?)
+        .send(b"ping".to_vec())
+        .await?;
     assert_eq!(at_listener.receiver.recv().await?, b"ping", "{to}");
-    at_listener.sender.send(b"pong".to_vec()).await?;
+    at_listener
+        .sender
+        .lane(Lane::new(0).ok_or("no lane 0")?)
+        .send(b"pong".to_vec())
+        .await?;
     assert_eq!(at_dialer.receiver.recv().await?, b"pong", "{to}");
     Ok(())
 }

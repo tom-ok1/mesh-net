@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Transport,
+    Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
+    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
     Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS, Node, Peering,
@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone)]
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
@@ -43,6 +44,14 @@ struct MemReceiver {
 }
 
 impl LinkSender for MemSender {
+    type Lane = Self;
+
+    fn lane(&self, _lane: Lane) -> Self {
+        self.clone()
+    }
+}
+
+impl LaneSender for MemSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if *self.cut.borrow() {
             return Err(LinkError::new(LinkErrorKind::Closed));

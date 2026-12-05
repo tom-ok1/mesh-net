@@ -24,7 +24,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link::{LinkReceiver, LinkSender, RawTransport};
+use messaging_link::{LaneSender, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
 use tokio::net::UdpSocket;
@@ -82,7 +82,7 @@ fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Takes each datagram `socket` receives onto the air.
 async fn onto_air(
     socket: &UdpSocket,
-    to: &mut impl LinkSender,
+    to: &mut impl LaneSender,
     sender_addr: &Mutex<Option<SocketAddr>>,
 ) -> TestResult {
     let mut buffer = vec![0u8; 65_536];

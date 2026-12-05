@@ -1,25 +1,28 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, RawTransport,
-    Transport,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
+    RawTransport, Transport,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
 
 use crate::config::{TlsConfigs, peer_key, tls_configs};
 
-const ALPN: &[u8] = b"mesh-raw/1";
+const ALPN: &[u8] = b"mesh-raw/2";
 const SERVER_NAME: &str = "mesh";
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const LENGTH_PREFIX: usize = 4;
+const PIECE_HEADER: usize = 3;
+const PIECE_LEN: usize = 512;
 const READ_CHUNK: usize = 16 * 1024;
 const ACCEPTED: u8 = 0x6d;
 
@@ -110,10 +113,25 @@ impl<S> fmt::Debug for SecuredSender<S> {
     }
 }
 
+pub struct SecuredLane<S> {
+    shared: Arc<Shared<S>>,
+    lane: Lane,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<S> fmt::Debug for SecuredLane<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecuredLane")
+            .field("lane", &self.lane)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct SecuredReceiver<R: RawTransport> {
     shared: Arc<Shared<R::Sender>>,
     raw: R::Receiver,
     plaintext: Vec<u8>,
+    lanes: BTreeMap<Lane, Vec<u8>>,
 }
 
 impl<R: RawTransport> fmt::Debug for SecuredReceiver<R> {
@@ -125,15 +143,21 @@ impl<R: RawTransport> fmt::Debug for SecuredReceiver<R> {
 struct Shared<S> {
     tls: Mutex<Connection>,
     raw: tokio::sync::Mutex<S>,
+    turns: Mutex<BTreeMap<Lane, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-impl<S: LinkSender> Shared<S> {
+impl<S> Shared<S> {
     fn tls(&self) -> MutexGuard<'_, Connection> {
-        self.tls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.tls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn turn(&self, lane: Lane) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(turns.entry(lane).or_default())
+    }
+}
+
+impl<S: LaneSender> Shared<S> {
     async fn flush_with(
         &self,
         write: impl FnOnce(&mut Connection) -> Result<(), LinkError>,
@@ -148,29 +172,49 @@ impl<S: LinkSender> Shared<S> {
     }
 }
 
-impl<S: LinkSender> LinkSender for SecuredSender<S> {
+impl<S: LaneSender> LinkSender for SecuredSender<S> {
+    type Lane = SecuredLane<S>;
+
+    fn lane(&self, lane: Lane) -> SecuredLane<S> {
+        SecuredLane {
+            shared: Arc::clone(&self.shared),
+            lane,
+            turn: self.shared.turn(lane),
+        }
+    }
+}
+
+impl<S: LaneSender> LaneSender for SecuredLane<S> {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         let len = u32::try_from(message.len())
             .ok()
             .filter(|_| message.len() <= MAX_MESSAGE_LEN)
             .ok_or_else(|| LinkError::new(LinkErrorKind::MessageTooLarge))?;
-        self.shared
-            .flush_with(|tls| {
-                let mut writer = tls.writer();
-                writer
-                    .write_all(&len.to_be_bytes())
-                    .and_then(|()| writer.write_all(&message))
-                    .map_err(transport)
-            })
-            .await
+        let framed = [len.to_be_bytes().as_slice(), &message].concat();
+        let _turn = self.turn.lock().await;
+        for bytes in framed.chunks(PIECE_LEN) {
+            let piece_len = u16::try_from(bytes.len()).map_err(transport)?;
+            let piece = [&[self.lane.index()][..], &piece_len.to_be_bytes(), bytes].concat();
+            self.shared
+                .flush_with(|tls| tls.writer().write_all(&piece).map_err(transport))
+                .await?;
+        }
+        Ok(())
     }
 }
 
 impl<R: RawTransport> LinkReceiver for SecuredReceiver<R> {
     async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
         loop {
-            if let Some(message) = take_message(&mut self.plaintext)? {
-                return Ok(message);
+            while let Some((lane, piece)) = take_piece(&mut self.plaintext)? {
+                let reassembly = self.lanes.entry(lane).or_default();
+                reassembly.extend_from_slice(&piece);
+                if let Some(message) = take_message(reassembly)? {
+                    if !reassembly.is_empty() {
+                        return Err(LinkError::new(LinkErrorKind::Transport));
+                    }
+                    return Ok(message);
+                }
             }
             let bytes = self.raw.recv().await?;
             let wants_write = {
@@ -222,6 +266,7 @@ async fn handshake<R: RawTransport>(
     let shared = Arc::new(Shared {
         tls: Mutex::new(tls),
         raw: tokio::sync::Mutex::new(tx),
+        turns: Mutex::new(BTreeMap::new()),
     });
     Ok(Link {
         peer,
@@ -233,6 +278,7 @@ async fn handshake<R: RawTransport>(
             shared,
             raw: rx,
             plaintext: early,
+            lanes: BTreeMap::new(),
         },
     })
 }
@@ -245,7 +291,7 @@ fn take_records(tls: &mut Connection) -> Result<Vec<u8>, LinkError> {
     Ok(out)
 }
 
-async fn send_records<S: LinkSender>(raw: &mut S, records: Vec<u8>) -> Result<(), LinkError> {
+async fn send_records<S: LaneSender>(raw: &mut S, records: Vec<u8>) -> Result<(), LinkError> {
     for chunk in records.chunks(MAX_MESSAGE_LEN) {
         raw.send(chunk.to_vec()).await?;
     }
@@ -277,6 +323,20 @@ fn drain_plaintext(tls: &mut Connection, plaintext: &mut Vec<u8>) -> Result<(), 
             Err(e) => return Err(transport(e)),
         }
     }
+}
+
+fn take_piece(plaintext: &mut Vec<u8>) -> Result<Option<(Lane, Vec<u8>)>, LinkError> {
+    let Some((&[lane, high, low], rest)) = plaintext.split_first_chunk::<PIECE_HEADER>() else {
+        return Ok(None);
+    };
+    let lane = Lane::new(lane).ok_or_else(|| LinkError::new(LinkErrorKind::Transport))?;
+    let len = usize::from(u16::from_be_bytes([high, low]));
+    let Some(piece) = rest.get(..len) else {
+        return Ok(None);
+    };
+    let piece = piece.to_vec();
+    plaintext.drain(..PIECE_HEADER + len);
+    Ok(Some((lane, piece)))
 }
 
 fn take_message(plaintext: &mut Vec<u8>) -> Result<Option<Vec<u8>>, LinkError> {

@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use messaging_link::{LinkReceiver, LinkSender, Transport};
+use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::QuinnTransport;
 use tokio::net::UdpSocket;
 
@@ -316,13 +316,14 @@ async fn play_on(shape: Shape, warm_up: Duration, length: Duration) -> TestResul
             tokio::join!(a.connect(&relay_addr), b.accept())
         })
         .await?;
-        let (mut at_a, mut at_b) = (dialed?, accepted?);
+        let (at_a, mut at_b) = (dialed?, accepted?);
+        let mut lane = at_a.sender.lane(Lane::new(0).ok_or("no lane 0")?);
         let writer = async {
             loop {
                 let stamp = u64::try_from(clock.now().as_micros()).unwrap_or(u64::MAX);
                 let mut frame = stamp.to_be_bytes().to_vec();
                 frame.resize(FRAME, 0);
-                at_a.sender.send(frame).await?;
+                lane.send(frame).await?;
                 tokio::task::yield_now().await;
             }
         };

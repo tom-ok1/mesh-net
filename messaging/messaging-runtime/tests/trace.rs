@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
     Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS, Node, Peering,
@@ -44,6 +44,7 @@ impl Seen {
     }
 }
 
+#[derive(Clone)]
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
@@ -56,6 +57,14 @@ struct MemReceiver {
 }
 
 impl LinkSender for MemSender {
+    type Lane = Self;
+
+    fn lane(&self, _lane: Lane) -> Self {
+        self.clone()
+    }
+}
+
+impl LaneSender for MemSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if *self.cut.borrow() {
             return Err(LinkError::new(LinkErrorKind::Closed));

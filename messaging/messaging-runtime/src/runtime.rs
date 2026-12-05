@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    NoBeacon, Transport,
+    Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
+    LinkReceiver, LinkSender, NoBeacon, Transport,
 };
 use messaging_proto::{
     AttachmentId, Diagnostic, LANES, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError,
@@ -26,6 +26,10 @@ use crate::sys::{Clock, Supervisor};
 const EVENT_QUEUE: usize = 1024;
 const ANNOUNCE_QUEUE: usize = 16;
 const NOTICE_QUEUE: usize = 64;
+const EVERY_FRAME_LANE: Lane = match Lane::new(0) {
+    Some(lane) => lane,
+    None => panic!("a link has a lane 0"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -1409,13 +1413,14 @@ async fn read_loop<S, R: LinkReceiver>(
 
 async fn write_loop<S: LinkSender, R>(
     link: LinkId,
-    mut sender: S,
+    sender: S,
     mut queue: mpsc::Receiver<Vec<u8>>,
     unsent: Arc<AtomicU64>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
+    let mut lane = sender.lane(EVERY_FRAME_LANE);
     while let Some(message) = queue.recv().await {
-        if let Err(error) = sender.send(message).await {
+        if let Err(error) = lane.send(message).await {
             drop(events.send(Input::Down { link, error }).await);
             return;
         }
@@ -1509,7 +1514,9 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
 #[cfg(test)]
 mod tests {
     use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-    use messaging_link::{Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport};
+    use messaging_link::{
+        Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport,
+    };
     use messaging_proto::{Config, Node, Peering, PeeringConfig, Run, Time};
     use messaging_wire::{Event, MeshId, NodeId, Pattern, Topic};
 
@@ -1520,6 +1527,14 @@ mod tests {
     struct Silent;
 
     impl LinkSender for Silent {
+        type Lane = Self;
+
+        fn lane(&self, _: Lane) -> Self {
+            Self
+        }
+    }
+
+    impl LaneSender for Silent {
         async fn send(&mut self, _: Vec<u8>) -> Result<(), LinkError> {
             Err(LinkError::new(LinkErrorKind::Closed))
         }

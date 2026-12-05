@@ -3,17 +3,26 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use messaging_link::{
-    Attachment, Beacon, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN,
-    NoBeacon, PeerKey, RawTransport,
+    Attachment, Beacon, Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, NoBeacon, PeerKey, RawTransport,
 };
 
 struct Nowhere;
 struct Tx;
 struct Rx;
+struct Lanes;
 
-impl LinkSender for Tx {
+impl LaneSender for Tx {
     async fn send(&mut self, _message: Vec<u8>) -> Result<(), LinkError> {
         Ok(())
+    }
+}
+
+impl LinkSender for Lanes {
+    type Lane = Tx;
+
+    fn lane(&self, _lane: Lane) -> Tx {
+        Tx
     }
 }
 
@@ -46,6 +55,29 @@ fn a_peer_key_a_link_error_and_the_largest_message_hold_what_they_are_given() {
     let err = LinkError::new(LinkErrorKind::MessageTooLarge);
     assert_eq!(err.kind(), LinkErrorKind::MessageTooLarge);
     assert_eq!(MAX_MESSAGE_LEN, 65_535);
+}
+
+#[test]
+fn a_lane_is_a_number_below_the_count_of_lanes() {
+    assert_eq!(Lane::new(0).map(Lane::index), Some(0));
+    assert_eq!(
+        Lane::new(Lane::COUNT - 1).map(Lane::index),
+        Some(Lane::COUNT - 1)
+    );
+    assert_eq!(Lane::new(Lane::COUNT), None);
+    assert_eq!(Lane::new(u8::MAX), None);
+}
+
+#[test]
+fn a_link_sender_hands_out_a_sender_for_every_lane() {
+    let lanes = Lanes;
+    for lane in (0..Lane::COUNT).filter_map(Lane::new) {
+        let mut tx = lanes.lane(lane);
+        assert!(matches!(
+            poll_once(tx.send(b"x".to_vec())),
+            Poll::Ready(Ok(()))
+        ));
+    }
 }
 
 #[test]

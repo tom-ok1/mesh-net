@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    Attachment, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
     MAX_MESSAGE_LEN, RawTransport,
 };
 use tokio::sync::{Notify, mpsc};
@@ -340,7 +340,7 @@ impl Drop for RadioReceiver {
     }
 }
 
-impl LinkSender for RadioSender {
+impl LaneSender for RadioSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if message.len() > MAX_MESSAGE_LEN {
             return Err(LinkError::new(LinkErrorKind::MessageTooLarge));

@@ -19,8 +19,8 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
-    Transport,
+    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -335,9 +335,11 @@ fn link(
         peer,
         attachment: attachment_of(connection.remote_address()),
         sender: QuinnSender {
-            stream: send,
-            connection: connection.clone(),
-            gate,
+            stream: Arc::new(tokio::sync::Mutex::new(Outgoing {
+                stream: send,
+                connection: connection.clone(),
+                gate,
+            })),
         },
         receiver: QuinnReceiver {
             stream: recv,
@@ -357,12 +359,38 @@ fn attachment_of(remote: SocketAddr) -> Option<Attachment> {
 
 #[derive(Debug)]
 pub struct QuinnSender {
+    stream: Arc<tokio::sync::Mutex<Outgoing>>,
+}
+
+#[derive(Debug)]
+pub struct QuinnLane {
+    stream: Arc<tokio::sync::Mutex<Outgoing>>,
+}
+
+impl LinkSender for QuinnSender {
+    type Lane = QuinnLane;
+
+    fn lane(&self, _lane: Lane) -> QuinnLane {
+        QuinnLane {
+            stream: Arc::clone(&self.stream),
+        }
+    }
+}
+
+impl LaneSender for QuinnLane {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
+        self.stream.lock().await.send(message).await
+    }
+}
+
+#[derive(Debug)]
+struct Outgoing {
     stream: SendStream,
     connection: Connection,
     gate: Arc<Gate>,
 }
 
-impl QuinnSender {
+impl Outgoing {
     async fn until<T>(&self, ready: impl Fn(&Gate) -> Option<T>) -> Result<T, LinkError> {
         loop {
             let changed = self.gate.changed();
@@ -377,9 +405,7 @@ impl QuinnSender {
             }
         }
     }
-}
 
-impl LinkSender for QuinnSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if message.len() > MAX_MESSAGE_LEN {
             return Err(LinkError::new(LinkErrorKind::MessageTooLarge));

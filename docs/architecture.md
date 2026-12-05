@@ -35,7 +35,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
-| messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link | messaging-link, messaging-identity |
+| messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link with lanes | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed | messaging-link |
 | messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
@@ -184,7 +184,8 @@ the one it came from, the LSDB once to a peer that becomes adjacent, and a reque
 sent again when the peer it went through is no longer adjacent. messaging-proto alone
 decides the lane each frame rides: Hellos, LSA requests and LSAs ride `CONTROL`,
 messages and publishes `APPLICATION`. messaging-runtime and messaging-sim still send
-all lanes of a link through one sender, asking the lanes in `LANES` order.
+all lanes of a link through one sender, asking the lanes in `LANES` order;
+messaging-runtime sends them all on lane 0 of the link.
 
 ## <a id="tracing"></a>Tracing
 
@@ -236,10 +237,20 @@ carry bytes only; messaging-node secures each one with the same TLS 1.3 as QUIC
 (messaging-link-tls), so the embedder never handles keys, and messaging-node still names no
 concrete link there.
 
-The contract: a link is one reliable, ordered, message-oriented
-channel to one peer, and exists only once that peer is authenticated and trusted. It names
-the attachment it runs over when its transport knows it: QUIC does for a peer at a scoped
-IPv6 link-local address, a link secured over raw channels does not.
+The contract: a link is a message-oriented connection to one peer, and exists only once
+that peer is authenticated and trusted. It carries `Lane::COUNT` numbered lanes, which mean
+nothing to the link: inside a lane messages are reliable and keep their order, lanes do not
+wait for each other (a message on one lane is delivered while a long message on another is
+still crossing), and no order holds across lanes. Its sender hands out a sender for a lane
+(`LinkSender::lane`); two senders of one lane deliver whole messages, each its own in order.
+Its one receiver takes the messages of every lane and does not say which lane a message came
+on. A message is at most `MAX_MESSAGE_LEN` bytes, and the link never decodes it. A raw channel
+is one ordered pipe, a `LaneSender`; `Secured` gives it lanes: a lane cuts each message,
+behind its length, into pieces of at most 512 bytes, writes each to TLS as lane, length and
+bytes and flushes it on its own, so the pieces of the lanes that send take turns on the
+channel, and the receiver reassembles each lane apart. QUIC carries every lane on its one
+stream for now. A link names the attachment it runs over when its transport knows it: QUIC
+does for a peer at a scoped IPv6 link-local address, a link secured over raw channels does not.
 
 ## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
 

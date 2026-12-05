@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_identity::Membership;
-use messaging_link::{LinkErrorKind, LinkReceiver, LinkSender, Transport};
+use messaging_link::{Lane, LaneSender, LinkErrorKind, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::QuinnTransport;
 use messaging_link_tls::{TlsConfigs, tls_configs};
 use tokio::sync::oneshot;
@@ -73,7 +73,10 @@ async fn the_dialer_has_its_link_only_once_it_read_the_acceptors_preamble() -> T
     let mut link = linked?;
     let (_connection, mut send, mut recv) = held?;
 
-    link.sender.send(b"ping".to_vec()).await?;
+    link.sender
+        .lane(Lane::new(0).unwrap())
+        .send(b"ping".to_vec())
+        .await?;
     let mut framed = [0u8; 8];
     recv.read_exact(&mut framed).await?;
     assert_eq!(framed, [0, 0, 0, 4, b'p', b'i', b'n', b'g']);

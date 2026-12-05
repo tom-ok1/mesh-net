@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_link::{LinkReceiver, LinkSender, RawTransport, Transport};
+use messaging_link::{LaneSender, LinkReceiver, RawTransport, Transport};
 use messaging_link_memory::{Air, Shape};
 use messaging_link_quinn::QuinnTransport;
 use messaging_wire::{MeshId, NodeId};
@@ -82,7 +82,7 @@ fn transport(seed: u8) -> TestResult<QuinnTransport> {
 /// Takes each datagram `socket` receives onto the air, noting who sent it.
 async fn onto_air(
     socket: &UdpSocket,
-    to: &mut impl LinkSender,
+    to: &mut impl LaneSender,
     from: usize,
     sender_addr: &Mutex<Option<SocketAddr>>,
     air: &Air,
