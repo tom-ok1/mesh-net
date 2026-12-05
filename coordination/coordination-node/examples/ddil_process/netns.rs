@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(
             netem(&limited, false),
             Some(
-                ["rate", "64000bit", "limit", "256"]
+                ["rate", "64000bit", "limit", "16384"]
                     .map(String::from)
                     .to_vec()
             )
@@ -713,12 +713,16 @@ mod tests {
 
     #[test]
     fn the_limit_holds_the_send_window_in_the_smallest_packets_at_every_rate() {
-        assert_eq!(DEFAULT_SEND_WINDOW, 16 * 1_024);
-        assert_eq!(limit(1_200), 256, "limited-9k6: the radio holds one packet");
-        assert_eq!(limit(8_000), 256, "limited-64k");
+        assert_eq!(DEFAULT_SEND_WINDOW, 1_024 * 1_024);
         assert_eq!(
-            limit(1_500 * 1_000),
-            1_000,
+            limit(1_200),
+            16_384,
+            "limited-9k6: the radio holds one packet"
+        );
+        assert_eq!(limit(8_000), 16_384, "limited-64k");
+        assert_eq!(
+            limit(1_500 * 20_000),
+            20_000,
             "a radio that holds more keeps its own"
         );
     }
