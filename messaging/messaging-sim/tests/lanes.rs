@@ -1,11 +1,13 @@
 //! A link with a rate carries lanes that share it: a Hello does not wait behind a
-//! large frame of another lane, and the large frame loses only the time the bytes of
-//! the Hellos take.
+//! large frame of another lane, the large frame loses only the time the bytes of the
+//! Hellos take, and a message does not overtake the LSAs sent before it.
 
 use std::num::NonZeroU64;
 
-use messaging_sim::{Config, Event, LinkId, Sim};
-use messaging_wire::{Class, Data, Frame, Hello, NodeId, Payload};
+use messaging_sim::{ChannelId, Config, Event, LinkId, Sim};
+use messaging_wire::{
+    Class, Data, Frame, Hello, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern, Payload, Topic,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -21,6 +23,12 @@ const SETTLE_MS: u64 = 5_000;
 const STEP_MS: u64 = 100;
 /// An LSA refresh later than any transfer here ends, so only Hellos share the link.
 const LATE_REFRESH_MS: u64 = 100_000;
+/// The leaves of the hub, whose LSAs a node newly linked to the hub learns.
+const LEAVES: usize = 20;
+/// How long a node newly linked to the hub may take to have a route through it.
+const ROUTE_WITHIN_MS: u64 = 60_000;
+/// How long a message sent as soon as its route exists has to arrive.
+const ARRIVE_WITHIN_MS: u64 = 30_000;
 
 /// The bytes the large notification takes on the link.
 fn notification_len() -> TestResult<u64> {
@@ -58,9 +66,21 @@ fn quiet() -> Config {
     }
 }
 
-/// Two nodes, linked and converged under `config`, their link then at [`RATE`].
-fn slow_pair(seed: u64, config: Config) -> TestResult<(Sim, LinkId)> {
+/// [`MAX_SUBSCRIPTIONS`] patterns of [`MAX_TOPIC_LEN`] bytes, the most a node holds:
+/// they make its LSA about 4 KiB, more than 3 s at [`RATE`].
+fn longest_patterns() -> TestResult<Vec<Pattern>> {
+    (0..MAX_SUBSCRIPTIONS)
+        .map(|k| Ok(format!("{k:0>MAX_TOPIC_LEN$}").parse()?))
+        .collect()
+}
+
+/// Two nodes, node 0 subscribed to `patterns`, linked and converged under `config`,
+/// their link then at [`RATE`].
+fn slow_pair(seed: u64, config: Config, patterns: &[Pattern]) -> TestResult<(Sim, LinkId)> {
     let mut sim = Sim::new(seed, 2, config)?;
+    for pattern in patterns {
+        sim.subscribe(0, pattern.clone())?;
+    }
     let link = sim.connect(0, 1);
     sim.run_for(SETTLE_MS)?;
     sim.check_converged()?;
@@ -109,6 +129,38 @@ fn assert_never_unreachable(sim: &Sim, seed: u64) {
     }
 }
 
+/// `n` nodes and [`LEAVES`] more, the leaves of node 0, converged.
+fn hub(seed: u64, n: usize, setup: impl FnOnce(&mut Sim) -> TestResult) -> TestResult<Sim> {
+    let mut sim = Sim::new(seed, n + LEAVES, Config::default())?;
+    for leaf in n..n + LEAVES {
+        sim.connect(0, leaf);
+    }
+    setup(&mut sim)?;
+    sim.run_for(2 * SETTLE_MS)?;
+    sim.check_converged()?;
+    Ok(sim)
+}
+
+/// Whether node `from` has a route to node `to`.
+fn has_route(sim: &Sim, from: usize, to: usize) -> bool {
+    sim.id(to).is_some_and(|dst| {
+        sim.node(from)
+            .is_some_and(|node| node.next_hop(&dst).is_some())
+    })
+}
+
+/// Runs until node `from` has a route to node `to`, at most [`ROUTE_WITHIN_MS`].
+fn run_until_route(sim: &mut Sim, from: usize, to: usize) -> TestResult {
+    let until = sim.now().plus_millis(ROUTE_WITHIN_MS);
+    while !has_route(sim, from, to) {
+        if sim.now() >= until {
+            return Err(format!("node {from} had no route to node {to} by {until:?}").into());
+        }
+        sim.run_for(1)?;
+    }
+    Ok(())
+}
+
 /// Two nodes on a link of 1 200 bytes a second, Hellos every second and a dead
 /// interval of 4 s: node 0 sends node 1 a notification of 60 KiB, about 51 s on
 /// the link. Both nodes hold the adjacency for the whole transfer, neither sees the
@@ -116,7 +168,7 @@ fn assert_never_unreachable(sim: &Sim, seed: u64) {
 #[test]
 fn a_large_notification_on_a_slow_link_arrives_and_the_adjacency_holds() -> TestResult {
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, Config::default())?;
+        let (mut sim, link) = slow_pair(seed, Config::default(), &[])?;
         let took = transfer(&mut sim, link, seed)?;
         assert!(
             took.is_some(),
@@ -124,6 +176,100 @@ fn a_large_notification_on_a_slow_link_arrives_and_the_adjacency_holds() -> Test
         );
         assert_never_unreachable(&sim, seed);
     }
+    Ok(())
+}
+
+/// As above, with node 0 subscribed to [`longest_patterns`]: its LSA refresh, more
+/// than 3 s at [`RATE`], falls in the transfer. Both nodes still hold the adjacency
+/// for the whole transfer, neither sees the other become unreachable, and the
+/// notification arrives, over 10 seeds.
+#[test]
+fn a_large_notification_from_a_node_with_the_largest_lsa_arrives_and_the_adjacency_holds()
+-> TestResult {
+    let patterns = longest_patterns()?;
+    for seed in 0..10 {
+        let (mut sim, link) = slow_pair(seed, Config::default(), &patterns)?;
+        let before = sim.lsa_originations_of(0);
+        let took = transfer(&mut sim, link, seed)?;
+        assert!(
+            sim.lsa_originations_of(0) > before,
+            "seed {seed}: node 0 refreshed no LSA during the transfer"
+        );
+        assert_never_unreachable(&sim, seed);
+        assert!(
+            took.is_some(),
+            "seed {seed}: the notification did not arrive"
+        );
+    }
+    Ok(())
+}
+
+/// Node 0, the hub of [`LEAVES`] leaves, is linked at [`RATE`] to node 1, which it did
+/// not know, and both open a channel to the other. Node 0 notifies node 1 on it as
+/// soon as it has a route to node 1, while the LSAs it sent node 1 are still crossing:
+/// the notification arrives, over 10 seeds.
+#[test]
+fn a_channel_notification_sent_as_soon_as_the_route_exists_arrives() -> TestResult {
+    let channel = ChannelId::from_bytes([7; 16]);
+    for seed in 0..10 {
+        let mut sim = hub(seed, 2, |_| Ok(()))?;
+        let link = sim.connect(0, 1);
+        sim.set_link_rate(link, NonZeroU64::new(RATE));
+        sim.open_channel(0, 1, channel)?;
+        sim.open_channel(1, 0, channel)?;
+        run_until_route(&mut sim, 0, 1)?;
+        assert!(
+            !has_route(&sim, 1, 0),
+            "seed {seed}: node 1 held the LSA of node 0 before node 0 notified it"
+        );
+        sim.notify(0, 1, Some(channel), b"first")?;
+        sim.run_for(ARRIVE_WITHIN_MS)?;
+        let arrived = sim.events(1).iter().any(|(_, event)| {
+            matches!(event, Event::Notification { payload, .. } if payload == b"first")
+        });
+        assert!(
+            arrived,
+            "seed {seed}: the notification did not arrive; node 1 diagnosed {:?}",
+            sim.diagnostics(1)
+        );
+    }
+    Ok(())
+}
+
+/// Node 1 relays for node 2, which subscribes to `t`. Node 0, the hub of [`LEAVES`]
+/// leaves, is linked at [`RATE`] to node 1 and publishes on `t` as soon as it has a
+/// route to node 2, on some seeds while the LSAs it sent node 1 are still crossing:
+/// the publish reaches node 2, over 10 seeds.
+#[test]
+fn a_publish_sent_as_soon_as_the_route_exists_reaches_the_subscriber_behind_the_relay() -> TestResult
+{
+    let mut crossing = 0;
+    for seed in 0..10 {
+        let mut sim = hub(seed, 3, |sim| {
+            sim.connect(1, 2);
+            sim.subscribe(2, "t".parse()?)
+        })?;
+        let link = sim.connect(0, 1);
+        sim.set_link_rate(link, NonZeroU64::new(RATE));
+        run_until_route(&mut sim, 0, 2)?;
+        if !has_route(&sim, 1, 0) {
+            crossing += 1;
+        }
+        sim.publish(0, Topic::new(b"t")?, b"hello")?;
+        sim.run_for(ARRIVE_WITHIN_MS)?;
+        assert!(
+            sim.published(2)
+                .iter()
+                .any(|(_, _, payload)| payload == b"hello"),
+            "seed {seed}: node 2 got {:?}; node 1 diagnosed {:?}",
+            sim.published(2),
+            sim.diagnostics(1)
+        );
+    }
+    assert!(
+        crossing > 0,
+        "on no seed was the LSA of node 0 still crossing when node 0 published"
+    );
     Ok(())
 }
 
@@ -140,7 +286,7 @@ fn a_frame_on_the_link_when_its_rate_is_removed_crosses_at_that_rate() -> TestRe
         })
     };
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, quiet())?;
+        let (mut sim, link) = slow_pair(seed, quiet(), &[])?;
         let start = sim.now().as_millis();
         sim.notify(0, 1, None, &vec![7; PAYLOAD])?;
         sim.run_for(airtime / 2)?;
@@ -180,7 +326,7 @@ fn hellos_delay_a_large_frame_by_their_own_bytes_and_no_more() -> TestResult {
     let airtime = airtime_ms(notification_len()?);
     let hello = hello_len()?;
     for seed in 0..10 {
-        let (mut sim, link) = slow_pair(seed, quiet())?;
+        let (mut sim, link) = slow_pair(seed, quiet(), &[])?;
         let took_alone = transfer(&mut sim, link, seed)?
             .ok_or_else(|| format!("seed {seed}: the notification did not arrive alone"))?;
         assert!(
@@ -188,7 +334,7 @@ fn hellos_delay_a_large_frame_by_their_own_bytes_and_no_more() -> TestResult {
             "seed {seed}: alone the notification took {took_alone} ms, its airtime is {airtime} ms"
         );
 
-        let (mut sim, link) = slow_pair(seed, shared)?;
+        let (mut sim, link) = slow_pair(seed, shared, &[])?;
         let took = transfer(&mut sim, link, seed)?
             .ok_or_else(|| format!("seed {seed}: the notification did not arrive shared"))?;
         let at_most = took / shared.hello_interval_ms + 1;

@@ -18,7 +18,7 @@ pub use message::{
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::Counters;
 pub use node::{
-    APPLICATION, CONTROL, LANES, LaneIndex, LinkId, Node, Output, Run, TooManySubscriptions,
+    LANES, LIVENESS, LaneIndex, LinkId, Node, ORDERED, Output, Run, TooManySubscriptions,
 };
 pub use peering::{
     AttachmentId, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,

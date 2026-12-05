@@ -15,7 +15,7 @@ use messaging_wire::{
 };
 use model::Counters;
 
-pub use self::lane::{APPLICATION, CONTROL, LANES, LaneIndex};
+pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED};
 
 use self::adjacency::{Adjacencies, Ended, Peers};
 use self::channel::Channel;

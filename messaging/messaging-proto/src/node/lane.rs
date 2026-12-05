@@ -8,9 +8,9 @@ impl LaneIndex {
     }
 }
 
-pub const CONTROL: LaneIndex = LaneIndex(0);
-pub const APPLICATION: LaneIndex = LaneIndex(1);
-pub const LANES: [LaneIndex; 2] = [CONTROL, APPLICATION];
+pub const LIVENESS: LaneIndex = LaneIndex(0);
+pub const ORDERED: LaneIndex = LaneIndex(1);
+pub const LANES: [LaneIndex; 2] = [LIVENESS, ORDERED];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rank {
@@ -32,8 +32,8 @@ impl Rank {
 
     pub(super) const fn lane(self) -> LaneIndex {
         match self {
-            Self::Hello | Self::LsaRequest | Self::Lsa => CONTROL,
-            Self::Message | Self::Publish => APPLICATION,
+            Self::Hello => LIVENESS,
+            Self::LsaRequest | Self::Lsa | Self::Message | Self::Publish => ORDERED,
         }
     }
 }

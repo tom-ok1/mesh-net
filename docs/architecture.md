@@ -182,12 +182,14 @@ and what it held is counted unsent, when the last link to the peer ends; message
 pass their limit end every link to the peer. An LSA goes once to each adjacent peer but
 the one it came from, the LSDB once to a peer that becomes adjacent, and a request is
 sent again when the peer it went through is no longer adjacent. messaging-proto alone
-decides the lane each frame rides: Hellos, LSA requests and LSAs ride `CONTROL`,
-messages and publishes `APPLICATION`. messaging-runtime sends each lane on the lane
-of the link with its number, through a sender of its own, and asks a lane for its
-next frame only once that sender has written the one before, so a Hello does not
-wait behind a long message. That every lane of `LANES` is a lane of a link is checked
-when messaging-runtime is compiled. messaging-sim models a link
+decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
+messages and publishes ride `ORDERED`, and the queue offers them in that order, so a
+message or a publish never overtakes an LSA that waited for the same peer. An LSA queued
+while a long message is crossing waits until that message has crossed. messaging-runtime
+sends each lane on the lane of the link with its number, through a sender of its own,
+and asks a lane for its next frame only once that sender has written the one before, so
+a Hello does not wait behind a long message. That every lane of `LANES` is a lane of a
+link is checked when messaging-runtime is compiled. messaging-sim models a link
 with a rate as lanes that share it: each lane of each end has at most one frame on the
 link and is asked for its next frame only once that one has crossed, and the lanes with
 a frame on the link each send at an equal share of the rate. A link without a rate

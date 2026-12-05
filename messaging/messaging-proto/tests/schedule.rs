@@ -8,7 +8,7 @@ mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    APPLICATION, CONTROL, Config, Counters, Diagnostic, Event, LaneIndex, LinkId, Node, Output,
+    Config, Counters, Diagnostic, Event, LIVENESS, LaneIndex, LinkId, Node, ORDERED, Output,
     PublishDrop, Run, Time, Timeout,
 };
 use messaging_wire::{
@@ -1228,25 +1228,25 @@ fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
     Ok(h)
 }
 
-/// A link's Hello, LSA requests and LSAs ride the control lane, its messages and
-/// publishes the application lane: a lane offers its own frames in their order and
-/// none of the other lane's, which still wait.
+/// A link's Hello rides the liveness lane alone, its LSA requests, LSAs, messages and
+/// publishes the ordered lane: a lane offers its own frames in their order and none of
+/// the other lane's, which still wait.
 #[test]
 fn each_lane_offers_only_its_own_kinds_of_frame() -> TestResult {
-    let control = ["hello", "lsa-request", "lsa"];
-    let application = ["data", "publish"];
+    let liveness = ["hello"];
+    let ordered = ["lsa-request", "lsa", "data", "publish"];
 
     let mut h = every_kind_waiting_on_link_1()?;
-    let first = h.take_lane(1, APPLICATION)?;
-    let then = h.take_lane(1, CONTROL)?;
-    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), application);
-    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), control);
+    let first = h.take_lane(1, ORDERED)?;
+    let then = h.take_lane(1, LIVENESS)?;
+    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), ordered);
+    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), liveness);
 
     let mut h = every_kind_waiting_on_link_1()?;
-    let first = h.take_lane(1, CONTROL)?;
-    let then = h.take_lane(1, APPLICATION)?;
-    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), control);
-    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), application);
+    let first = h.take_lane(1, LIVENESS)?;
+    let then = h.take_lane(1, ORDERED)?;
+    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), liveness);
+    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), ordered);
     Ok(())
 }
 

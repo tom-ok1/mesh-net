@@ -15,8 +15,8 @@ use messaging_link::{
     LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
-    APPLICATION, CONTROL, Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LaneIndex,
-    MAX_OPEN_CHANNELS, Node, Peering, PeeringConfig, Run, Time,
+    Config, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex, MAX_OPEN_CHANNELS, Node,
+    ORDERED, Peering, PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{
@@ -1384,13 +1384,13 @@ async fn full_writer_queue_drops_publishes_and_keeps_the_link() -> TestResult {
     Ok(())
 }
 
-/// L19: while a large frame is being written on the APPLICATION lane of a link,
-/// Hellos still go out on its CONTROL lane, so both ends stay adjacent through five
-/// dead intervals. The APPLICATION lane is asked for nothing more until that frame is
+/// L19: while a large frame is being written on the ORDERED lane of a link,
+/// Hellos still go out on its LIVENESS lane, so both ends stay adjacent through five
+/// dead intervals. The ORDERED lane is asked for nothing more until that frame is
 /// written: of two publishes of one topic made behind it, the older waits for the
 /// peer and is replaced by the newer, which alone crosses once the lane is free.
 #[tokio::test(start_paused = true)]
-async fn hellos_go_out_on_the_control_lane_while_a_large_frame_holds_the_application_lane()
+async fn hellos_go_out_on_the_liveness_lane_while_a_large_frame_holds_the_ordered_lane()
 -> TestResult {
     let Mesh {
         mut running,
@@ -1398,7 +1398,7 @@ async fn hellos_go_out_on_the_control_lane_while_a_large_frame_holds_the_applica
         net,
         ..
     } = mesh(2, &[(0, 1)]).unwrap();
-    let (control, application) = (link_lane(CONTROL)?, link_lane(APPLICATION)?);
+    let (liveness, ordered) = (link_lane(LIVENESS)?, link_lane(ORDERED)?);
     let topic = Topic::new(b"lanes".to_vec())?;
     running.nodes[1].subscribe(pattern("lanes")?)?;
     assert!(
@@ -1422,12 +1422,12 @@ async fn hellos_go_out_on_the_control_lane_while_a_large_frame_holds_the_applica
             );
         }
     }
-    let held = begun_on(&net, 0, application)?;
+    let held = begun_on(&net, 0, ordered)?;
     assert!(
         matches!(held.as_slice(), [Frame::Data(data)] if data.payload.as_bytes() == large),
-        "the APPLICATION lane began {held:?}"
+        "the ORDERED lane began {held:?}"
     );
-    let hellos = begun_on(&net, 0, control)?
+    let hellos = begun_on(&net, 0, liveness)?
         .into_iter()
         .filter(|frame| matches!(frame, Frame::Hello(_)))
         .count();
