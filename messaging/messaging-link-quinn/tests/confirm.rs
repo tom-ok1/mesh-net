@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const ALPN: &[u8] = b"mesh/3";
+const ALPN: &[u8] = b"mesh/4";
 const PREAMBLE: u8 = 0x6d;
 const STALL: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(3);

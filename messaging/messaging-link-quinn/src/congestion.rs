@@ -1,7 +1,10 @@
 use std::any::Any;
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use messaging_link::Lane;
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
@@ -26,37 +29,84 @@ struct GateState {
     written: u64,
     sent: u64,
     held_back: bool,
+    sending: BTreeSet<Lane>,
+    last_turn: Option<Lane>,
 }
 
-impl Gate {
-    pub(crate) fn take(&self, bytes: u64, mtu: u64) -> u64 {
-        let payload = mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1);
-        let mut state = self.state();
-        let in_flight = state.in_flight.saturating_add(state.written);
-        let room = state
+impl GateState {
+    fn room_for(&self, bytes: u64, mtu: u64, payload: u64) -> u64 {
+        let in_flight = self.in_flight.saturating_add(self.written);
+        let room = self
             .window
             .saturating_sub(in_flight)
             .saturating_sub(mtu)
             .saturating_sub(DATAGRAM_OVERHEAD + 1);
         let fits = u64::try_from(u128::from(room) * u128::from(payload) / u128::from(mtu))
             .unwrap_or(u64::MAX);
-        let taken = if in_flight == 0 {
+        if in_flight == 0 {
             bytes.min(fits.max(payload))
         } else if fits >= bytes.min(payload) {
             bytes.min(fits)
         } else {
             0
-        };
-        if taken == 0 {
+        }
+    }
+
+    fn turn(&self) -> Option<Lane> {
+        let after = self.last_turn.and_then(|last| {
+            self.sending
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .next()
+        });
+        after.or_else(|| self.sending.first()).copied()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Share<'a> {
+    gate: &'a Gate,
+    lane: Lane,
+}
+
+impl Share<'_> {
+    pub(crate) fn take(&self, bytes: u64, mtu: u64) -> u64 {
+        let payload = mtu.saturating_sub(DATAGRAM_OVERHEAD).max(1);
+        let mut state = self.gate.state();
+        let shared = state.sending.len() > 1;
+        if shared && state.turn() != Some(self.lane) {
+            return 0;
+        }
+        let room = state.room_for(bytes, mtu, payload);
+        if room == 0 {
             state.held_back = true;
-        } else {
-            let datagrams = taken.div_ceil(payload);
-            state.written = state
-                .written
-                .saturating_add(taken)
-                .saturating_add(datagrams.saturating_mul(DATAGRAM_OVERHEAD));
+            return 0;
+        }
+        let taken = if shared { room.min(payload) } else { room };
+        let datagrams = taken.div_ceil(payload);
+        state.written = state
+            .written
+            .saturating_add(taken)
+            .saturating_add(datagrams.saturating_mul(DATAGRAM_OVERHEAD));
+        state.last_turn = Some(self.lane);
+        drop(state);
+        if shared {
+            self.gate.changed.notify_waiters();
         }
         taken
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        self.gate.state().sending.remove(&self.lane);
+        self.gate.changed.notify_waiters();
+    }
+}
+
+impl Gate {
+    pub(crate) fn share(&self, lane: Lane) -> Share<'_> {
+        self.state().sending.insert(lane);
+        Share { gate: self, lane }
     }
 
     pub(crate) fn sent(&self) -> u64 {
@@ -261,5 +311,79 @@ impl Controller for QueueDelay {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use messaging_link::Lane;
+
+    use super::Gate;
+
+    const MTU: u64 = 1_200;
+    const PAYLOAD: u64 = 1_136;
+    const WINDOW: u64 = 12_000;
+    const BACKLOG: u64 = 60_000;
+
+    fn lane(index: u8) -> Lane {
+        Lane::new(index).unwrap()
+    }
+
+    #[test]
+    fn a_lane_sending_alone_takes_all_the_room_the_window_has() {
+        let gate = Gate::default();
+        gate.changed_to(WINDOW, 0);
+        let alone = gate.share(lane(0));
+        assert_eq!(alone.take(BACKLOG, MTU), 10_162);
+        assert_eq!(alone.take(BACKLOG, MTU), 0);
+        gate.acked(WINDOW, 3_000);
+        assert_eq!(alone.take(BACKLOG, MTU), 7_322);
+    }
+
+    #[test]
+    fn two_lanes_with_backlogs_take_a_datagram_each_in_turn() {
+        let gate = Gate::default();
+        gate.changed_to(WINDOW, 0);
+        let one = gate.share(lane(1));
+        let two = gate.share(lane(2));
+        let mut grants = Vec::new();
+        for _ in 0..10 {
+            for (index, share) in [(2, &two), (1, &one)] {
+                let taken = share.take(BACKLOG, MTU);
+                if taken > 0 {
+                    grants.push((index, taken));
+                }
+            }
+        }
+        assert_eq!(
+            grants,
+            [1, 2, 1, 2, 1, 2, 1, 2].map(|index| (index, PAYLOAD))
+        );
+        gate.acked(WINDOW, 0);
+        assert_eq!(two.take(BACKLOG, MTU), 0);
+        assert_eq!(one.take(BACKLOG, MTU), PAYLOAD);
+        assert_eq!(two.take(BACKLOG, MTU), PAYLOAD);
+    }
+
+    #[test]
+    fn a_short_message_takes_its_turn_whole() {
+        let gate = Gate::default();
+        gate.changed_to(WINDOW, 0);
+        let long = gate.share(lane(3));
+        let short = gate.share(lane(4));
+        assert_eq!(long.take(BACKLOG, MTU), PAYLOAD);
+        assert_eq!(long.take(BACKLOG, MTU), 0);
+        assert_eq!(short.take(20, MTU), 20);
+    }
+
+    #[test]
+    fn a_lane_that_stops_sending_leaves_the_room_to_the_others() {
+        let gate = Gate::default();
+        gate.changed_to(WINDOW, 0);
+        let staying = gate.share(lane(5));
+        let leaving = gate.share(lane(6));
+        assert_eq!(staying.take(BACKLOG, MTU), PAYLOAD);
+        drop(leaving);
+        assert_eq!(staying.take(BACKLOG, MTU), 9_026);
     }
 }

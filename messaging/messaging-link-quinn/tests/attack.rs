@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messaging_identity::public_key;
-use messaging_link::{LinkErrorKind, LinkReceiver, Transport};
+use messaging_link::{Lane, LinkErrorKind, LinkReceiver, MAX_MESSAGE_LEN, Transport};
 use messaging_link_quinn::QuinnTransport;
 use messaging_link_tls::{TlsConfigs, tls_configs};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -27,6 +27,7 @@ const SPKI_PREFIX: [u8; 12] = [
 ];
 const PREAMBLE: u8 = 0x6d;
 const PATIENCE: Duration = Duration::from_secs(3);
+const STALL: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 struct TrustAnyServer;
@@ -100,7 +101,7 @@ fn raw_client_config(presented_key: [u8; 32], signing_seed: u8) -> TestResult<qu
         .with_client_cert_resolver(Arc::new(
             rustls::client::AlwaysResolvesClientRawPublicKeys::new(key),
         ));
-    config.alpn_protocols = vec![b"mesh/3".to_vec()];
+    config.alpn_protocols = vec![b"mesh/4".to_vec()];
     Ok(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)?,
     )))
@@ -253,7 +254,7 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
 #[tokio::test]
 async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
     let trusted = common::members(&[1, 2]).unwrap();
-    let TlsConfigs { server, .. } = tls_configs([2; 32], &trusted, b"mesh/3").unwrap();
+    let TlsConfigs { server, .. } = tls_configs([2; 32], &trusted, b"mesh/4").unwrap();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap(),
     ));
@@ -276,4 +277,132 @@ async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
         "the dial did not end within 20 s: {:?}",
         dialed.map(|r| r.map(|l| l.peer))
     );
+}
+
+/// Links a raw dialer to `b`: the raw end, its endpoint, and the link `b` accepted.
+async fn raw_dialer_of(
+    b: &QuinnTransport,
+) -> TestResult<(
+    RawLink,
+    quinn::Endpoint,
+    messaging_link::Link<messaging_link_quinn::QuinnSender, messaging_link_quinn::QuinnReceiver>,
+)> {
+    let peer = raw_client(public(2), 2)?;
+    let (opened, accepted) = tokio::join!(open_link(&peer, b.local_addr()?), b.accept());
+    Ok((opened?, peer, accepted?))
+}
+
+/// Opens a unidirectional stream on `connection` and writes `bytes` to it.
+async fn lane_stream(
+    connection: &quinn::Connection,
+    bytes: &[u8],
+) -> TestResult<quinn::SendStream> {
+    let mut stream = connection.open_uni().await?;
+    stream.write_all(bytes).await?;
+    Ok(stream)
+}
+
+fn on_lane(lane: u8, message: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(message.len()).unwrap_or(u32::MAX);
+    [&[lane][..], &len.to_be_bytes(), message].concat()
+}
+
+/// What `receiver` received within [`PATIENCE`] before it failed, and its error, or
+/// `None` if it did not fail.
+async fn received_until_it_fails(
+    receiver: &mut impl LinkReceiver,
+) -> Option<(Vec<Vec<u8>>, messaging_link::LinkError)> {
+    let mut heard = Vec::new();
+    timeout(PATIENCE, async {
+        loop {
+            match receiver.recv().await {
+                Ok(message) => heard.push(message),
+                Err(error) => return error,
+            }
+        }
+    })
+    .await
+    .ok()
+    .map(|error| (heard, error))
+}
+
+#[tokio::test]
+async fn a_stream_naming_a_lane_past_the_last_ends_the_link() -> TestResult {
+    let b = server(1, &[1, 2])?;
+    let ((connection, _send, _recv), _peer, mut link) = raw_dialer_of(&b).await?;
+    let _stream = lane_stream(&connection, &on_lane(Lane::COUNT, b"past the last")).await?;
+    let (heard, _) = received_until_it_fails(&mut link.receiver)
+        .await
+        .ok_or("the link took a stream for a lane past the last")?;
+    assert!(heard.is_empty(), "received {heard:?}");
+    assert!(
+        timeout(PATIENCE, connection.closed()).await.is_ok(),
+        "the link stayed open"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_stream_claiming_a_lane_already_open_ends_the_link() -> TestResult {
+    let b = server(1, &[1, 2])?;
+    for (lane, earlier_claims) in [(0u8, 0usize), (1, 1)] {
+        let ((connection, _send, _recv), _peer, mut link) = raw_dialer_of(&b).await?;
+        let mut streams = Vec::new();
+        for _ in 0..earlier_claims {
+            streams.push(lane_stream(&connection, &on_lane(lane, b"first claim")).await?);
+        }
+        streams.push(lane_stream(&connection, &on_lane(lane, b"second claim")).await?);
+        let (heard, _) = received_until_it_fails(&mut link.receiver)
+            .await
+            .ok_or(format!("lane {lane}: the link took a second stream for it"))?;
+        assert!(
+            !heard.contains(&b"second claim".to_vec()),
+            "lane {lane}: the second stream's message was delivered"
+        );
+        assert!(
+            timeout(PATIENCE, connection.closed()).await.is_ok(),
+            "lane {lane}: the link stayed open"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_length_above_the_limit_on_a_lane_stream_is_refused() -> TestResult {
+    let b = server(1, &[1, 2])?;
+    let ((connection, _send, _recv), _peer, mut link) = raw_dialer_of(&b).await?;
+    let over = u32::try_from(MAX_MESSAGE_LEN + 1)?;
+    let _stream = lane_stream(&connection, &[&[3][..], &over.to_be_bytes()].concat()).await?;
+    let received = timeout(PATIENCE, link.receiver.recv()).await;
+    assert!(
+        matches!(&received, Ok(Err(e)) if e.kind() == LinkErrorKind::MessageTooLarge),
+        "got {received:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_peer_opens_one_stream_for_each_lane_and_no_more() -> TestResult {
+    let b = server(1, &[1, 2])?;
+    let ((connection, _send, _recv), _peer, mut link) = raw_dialer_of(&b).await?;
+    let mut streams = Vec::new();
+    for index in 1..Lane::COUNT {
+        let opened = timeout(STALL, lane_stream(&connection, &on_lane(index, &[index]))).await;
+        streams.push(opened.map_err(|_| format!("could not open the stream of lane {index}"))??);
+    }
+    let mut heard = Vec::new();
+    for _ in 1..Lane::COUNT {
+        heard.push(timeout(PATIENCE, link.receiver.recv()).await??);
+    }
+    heard.sort();
+    assert_eq!(heard, (1..Lane::COUNT).map(|i| vec![i]).collect::<Vec<_>>());
+    assert!(
+        timeout(STALL, connection.open_uni()).await.is_err(),
+        "the peer opened a unidirectional stream beyond one for each lane"
+    );
+    assert!(
+        timeout(STALL, connection.open_bi()).await.is_err(),
+        "the dialer opened a bidirectional stream"
+    );
+    Ok(())
 }

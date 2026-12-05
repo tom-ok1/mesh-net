@@ -248,9 +248,17 @@ on. A message is at most `MAX_MESSAGE_LEN` bytes, and the link never decodes it.
 is one ordered pipe, a `LaneSender`; `Secured` gives it lanes: a lane cuts each message,
 behind its length, into pieces of at most 512 bytes, writes each to TLS as lane, length and
 bytes and flushes it on its own, so the pieces of the lanes that send take turns on the
-channel, and the receiver reassembles each lane apart. QUIC carries every lane on its one
-stream for now. A link names the attachment it runs over when its transport knows it: QUIC
-does for a peer at a scoped IPv6 link-local address, a link secured over raw channels does not.
+channel, and the receiver reassembles each lane apart. QUIC carries each lane on a stream of
+its own. Lane 0 rides the bidirectional stream that the acceptor opens once its handshake is
+done and whose first byte, the preamble, tells the dialer the link is up; any other lane opens
+a unidirectional stream with its first message, and the stream's first byte is the lane's
+number. A peer may open one stream for each lane and no more, the receiver holds at most one
+message of each lane, and a stream that names a lane past the last or one already open, or a
+length over the limit, ends the link. The lanes that send take turns on the congestion window:
+a lane sending alone takes all the room the window has, and while several send, each takes at
+most a datagram in its turn, in the order of their numbers. A link names the attachment it runs
+over when its transport knows it: QUIC does for a peer at a scoped IPv6 link-local address, a
+link secured over raw channels does not.
 
 ## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
 
