@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use messaging_wire::{Class, Data, Frame, LsaRequest, NodeId, Publish, RequestId, Topic};
 
+use super::lane::{LaneIndex, Rank};
 use super::{Entry, aged};
 use crate::diagnostic::{Diagnostic, PublishDrop, Report};
 use crate::time::Time;
@@ -365,11 +366,27 @@ impl Queue {
         &mut self,
         now: Time,
         hop_decrement_ms: u32,
+        lane: LaneIndex,
         report: &mut Report<'_>,
     ) -> Option<Frame> {
-        if let Some(request) = self.lsa_requests.pop_front() {
-            return Some(Frame::LsaRequest(request));
-        }
+        Rank::ALL
+            .into_iter()
+            .filter(|rank| rank.lane() == lane)
+            .find_map(|rank| match rank {
+                Rank::Hello => None,
+                Rank::LsaRequest => self.lsa_requests.pop_front().map(Frame::LsaRequest),
+                Rank::Lsa => self.take_lsa(now, hop_decrement_ms, report),
+                Rank::Message => self.take_message(now, report),
+                Rank::Publish => self.take_publish(),
+            })
+    }
+
+    fn take_lsa(
+        &mut self,
+        now: Time,
+        hop_decrement_ms: u32,
+        report: &mut Report<'_>,
+    ) -> Option<Frame> {
         while let Some(entry) = self.lsas.pop_front() {
             match aged(&entry, now, hop_decrement_ms) {
                 Some(lsa) => return Some(Frame::Lsa(lsa.into_lsa())),
@@ -380,6 +397,10 @@ impl Queue {
                 }),
             }
         }
+        None
+    }
+
+    fn take_message(&mut self, now: Time, report: &mut Report<'_>) -> Option<Frame> {
         while let Some(message) = self.messages.pop_front() {
             self.message_bytes = self.message_bytes.saturating_sub(message.len);
             let mut data = message.data;
@@ -398,6 +419,10 @@ impl Queue {
             }
             return Some(Frame::Data(data));
         }
+        None
+    }
+
+    fn take_publish(&mut self) -> Option<Frame> {
         let waiting = self.publishes.pop_front()?;
         self.publish_bytes = self.publish_bytes.saturating_sub(waiting.len);
         Some(Frame::Publish(waiting.publish))

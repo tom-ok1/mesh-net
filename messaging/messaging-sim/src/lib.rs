@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{AttachmentId, LinkKind, Node, Output, Peering, PeeringOutput};
+use messaging_proto::{AttachmentId, LANES, LinkKind, Node, Output, Peering, PeeringOutput};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
@@ -1519,10 +1519,11 @@ impl Sim {
                 }
                 return;
             }
-            let taken = self
-                .nodes
-                .get_mut(i)
-                .and_then(|node| node.poll_transmit(now, link));
+            let taken = self.nodes.get_mut(i).and_then(|node| {
+                LANES
+                    .into_iter()
+                    .find_map(|lane| node.poll_transmit(now, link, lane))
+            });
             self.take_outputs(i);
             let Some(bytes) = taken else {
                 return;

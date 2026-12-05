@@ -1,12 +1,15 @@
-//! The queue of a peer, which every link to the peer shares, and the Hellos each link
-//! owes (S1 to S9, S14, S15 and L13), checked by feeding one node hand-made frames and
-//! taking the frames of a link only when the test says the link can send.
+//! The queue of a peer, which every link to the peer shares, the Hellos each link owes
+//! (S1 to S9, S14, S15 and L13) and the lane each kind of frame rides, checked by
+//! feeding one node hand-made frames and taking the frames of a link only when the test
+//! says the link can send.
 
+mod lanes;
 mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LinkId, Node, Output, PublishDrop, Run, Time, Timeout,
+    APPLICATION, CONTROL, Config, Counters, Diagnostic, Event, LaneIndex, LinkId, Node, Output,
+    PublishDrop, Run, Time, Timeout,
 };
 use messaging_wire::{
     Class, Data, Frame, Hello, LsaRequest, NeighborList, NodeId, Pattern, Payload, Publish,
@@ -156,7 +159,7 @@ impl Harness {
     fn flush(&mut self) {
         while self.node.poll_output().is_some() {}
         for raw in 0..16 {
-            while self.node.poll_transmit(self.now, link(raw)).is_some() {}
+            while lanes::poll_transmit(&mut self.node, self.now, link(raw)).is_some() {}
         }
     }
 
@@ -166,9 +169,7 @@ impl Harness {
 
     /// The next frame link `raw` takes now.
     fn take(&mut self, raw: u64) -> TestResult<Option<Frame>> {
-        Ok(self
-            .node
-            .poll_transmit(self.now, link(raw))
+        Ok(lanes::poll_transmit(&mut self.node, self.now, link(raw))
             .map(|bytes| Frame::decode(&bytes))
             .transpose()?)
     }
@@ -178,6 +179,15 @@ impl Harness {
         let mut frames = Vec::new();
         while let Some(frame) = self.take(raw)? {
             frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    /// Every frame link `raw` takes now on `lane` alone, in order.
+    fn take_lane(&mut self, raw: u64, lane: LaneIndex) -> TestResult<Vec<Frame>> {
+        let mut frames = Vec::new();
+        while let Some(bytes) = self.node.poll_transmit(self.now, link(raw), lane) {
+            frames.push(Frame::decode(&bytes)?);
         }
         Ok(frames)
     }
@@ -1191,6 +1201,63 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "data"]
+    );
+    Ok(())
+}
+
+/// Node 0 of a star of 3 whose link 1 owes a Hello and has an LSA request, an LSA, a
+/// request and a publish waiting for peer 1.
+fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
+    let mut h = Harness::star(3, config(), &[(1, &["**"])])?;
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.node.handle_timeout(h.now);
+    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    let ask = LsaRequest {
+        origin: h.id(1),
+        held_seq: 1,
+        held_run: PEER_RUN,
+        ttl: 5,
+    };
+    h.node
+        .receive(h.now, link(2), &Frame::LsaRequest(ask).encode());
+    h.node
+        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
+    h.node
+        .publish(topic("a")?, payload(b"a"))
+        .ok_or("no publish was made")?;
+    Ok(h)
+}
+
+/// A link's Hello, LSA requests and LSAs ride the control lane, its messages and
+/// publishes the application lane: a lane offers its own frames in their order and
+/// none of the other lane's, which still wait.
+#[test]
+fn each_lane_offers_only_its_own_kinds_of_frame() -> TestResult {
+    let control = ["hello", "lsa-request", "lsa"];
+    let application = ["data", "publish"];
+
+    let mut h = every_kind_waiting_on_link_1()?;
+    let first = h.take_lane(1, APPLICATION)?;
+    let then = h.take_lane(1, CONTROL)?;
+    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), application);
+    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), control);
+
+    let mut h = every_kind_waiting_on_link_1()?;
+    let first = h.take_lane(1, CONTROL)?;
+    let then = h.take_lane(1, APPLICATION)?;
+    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), control);
+    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), application);
+    Ok(())
+}
+
+/// A link that asks the lanes in `LANES` order for each frame takes every kind of
+/// frame in the order of S1: Hello, LSA request, LSA, message, publish.
+#[test]
+fn asking_the_lanes_in_order_takes_the_kinds_of_frame_in_their_order() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    assert_eq!(
+        h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "lsa-request", "lsa", "data", "publish"]
     );
     Ok(())
 }

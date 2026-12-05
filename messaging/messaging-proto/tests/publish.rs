@@ -2,6 +2,7 @@
 //! in), checked by feeding one Node signed and forged Publish frames and
 //! LSAs, and inspecting what it emits.
 
+mod lanes;
 mod members;
 
 use std::collections::BTreeSet;
@@ -36,7 +37,7 @@ fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
     drain_outputs(node, &mut out);
     for link in (0..16).map(LinkId::from_raw) {
         loop {
-            let frame = node.poll_transmit(now, link);
+            let frame = lanes::poll_transmit(node, now, link);
             drain_outputs(node, &mut out);
             let Some(bytes) = frame else { break };
             out.push(Output::Transmit { link, bytes });

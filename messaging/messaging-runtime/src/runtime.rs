@@ -9,8 +9,8 @@ use messaging_link::{
     NoBeacon, Transport,
 };
 use messaging_proto::{
-    AttachmentId, Diagnostic, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, Node,
-    Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
+    AttachmentId, Diagnostic, LANES, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError,
+    Node, Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -963,7 +963,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             if attached.busy {
                 continue;
             }
-            let Some(bytes) = self.node.poll_transmit(now, *link) else {
+            let Some(bytes) = LANES
+                .into_iter()
+                .find_map(|lane| self.node.poll_transmit(now, *link, lane))
+            else {
                 continue;
             };
             progressed = true;

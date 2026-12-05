@@ -1,6 +1,7 @@
 //! Single-node protocol rules that are hard to provoke through messaging-sim, checked by
 //! feeding one Node hand-made frames and inspecting what it emits.
 
+mod lanes;
 mod members;
 
 use messaging_identity::NodeKey;
@@ -28,7 +29,7 @@ fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
     drain_outputs(node, &mut out);
     for link in (0..16).map(LinkId::from_raw) {
         loop {
-            let frame = node.poll_transmit(now, link);
+            let frame = lanes::poll_transmit(node, now, link);
             drain_outputs(node, &mut out);
             let Some(bytes) = frame else { break };
             out.push(Output::Transmit { link, bytes });
@@ -190,12 +191,16 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
     let link = LinkId::from_raw(1);
     let peer = h.id(1).unwrap();
     h.node.link_up(h.now, link, peer);
-    let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    let first = lanes::poll_transmit(&mut h.node, h.now, link)
+        .ok_or("no Hello")
+        .unwrap();
     assert_eq!(first, [6, 1, 0]);
 
     let hello = Frame::Hello(Hello { heard: false });
     h.node.receive(h.now, link, &hello.encode());
-    let second = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
+    let second = lanes::poll_transmit(&mut h.node, h.now, link)
+        .ok_or("no Hello")
+        .unwrap();
     assert_eq!(second, [6, 1, 1]);
 }
 

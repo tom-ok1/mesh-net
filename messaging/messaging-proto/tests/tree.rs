@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod lanes;
 mod members;
 
 use messaging_identity::NodeKey;
@@ -115,7 +116,7 @@ impl Net {
                 })
                 .collect();
             for (link, to) in ends {
-                while let Some(bytes) = self.node(i)?.poll_transmit(now, link) {
+                while let Some(bytes) = lanes::poll_transmit(self.node(i)?, now, link) {
                     any = true;
                     self.queue.push_back((i, to, link, bytes));
                 }

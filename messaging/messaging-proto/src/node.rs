@@ -1,5 +1,6 @@
 mod adjacency;
 mod channel;
+mod lane;
 mod pull;
 mod queue;
 mod request;
@@ -14,8 +15,11 @@ use messaging_wire::{
 };
 use model::Counters;
 
+pub use self::lane::{APPLICATION, CONTROL, LANES, LaneIndex};
+
 use self::adjacency::{Adjacencies, Ended, Peers};
 use self::channel::Channel;
+use self::lane::Rank;
 use self::queue::Queue;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
@@ -349,14 +353,14 @@ impl Node {
         }
     }
 
-    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+    pub fn poll_transmit(&mut self, now: Time, link: LinkId, lane: LaneIndex) -> Option<Vec<u8>> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
         let (state, queue) = self.adjacencies.sending(link)?;
-        if std::mem::take(&mut state.owes_hello) {
+        if lane == Rank::Hello.lane() && std::mem::take(&mut state.owes_hello) {
             return Some(Frame::Hello(Hello { heard: state.heard }).encode());
         }
         let mut report = self.tally.report(&mut self.outputs);
-        let frame = queue?.take(now, hop_decrement_ms, &mut report)?;
+        let frame = queue?.take(now, hop_decrement_ms, lane, &mut report)?;
         Some(frame.encode())
     }
 

@@ -10,6 +10,8 @@ use messaging_wire::{
     Subscriptions,
 };
 
+use crate::lanes;
+
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// What the node under test did: what it gave in an output, or a frame one of its
@@ -37,7 +39,7 @@ pub(crate) fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
     drain_outputs(node, &mut out);
     for link in (0..LINKS).map(LinkId::from_raw) {
         loop {
-            let frame = node.poll_transmit(now, link);
+            let frame = lanes::poll_transmit(node, now, link);
             drain_outputs(node, &mut out);
             let Some(bytes) = frame else { break };
             out.push(Output::Transmit { link, bytes });
