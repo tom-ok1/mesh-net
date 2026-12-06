@@ -999,3 +999,67 @@ fn hundred_nodes_linking_at_once_converge_within_the_storm_budget() -> Result<()
     }
     Ok(())
 }
+
+/// Nodes 0 and 1 are joined by a link at 1 200 B/s, the selected one, and by a second
+/// link that is cut and mended every 2 s and never carries a frame of the queue; node 1
+/// heads a line of 28 more nodes, so the LSDB holds 30 LSAs. A link that carried no LSA
+/// lost none, so its end sends none again: every request node 0 makes of node 1, one a
+/// second for a minute with 5 s to live, is answered.
+#[test]
+fn requests_over_the_selected_link_are_answered_while_a_second_link_to_the_peer_flaps() -> TestResult
+{
+    for seed in 0..3 {
+        let mut sim = Sim::new(seed, 30, Config::default())?;
+        let slow = sim.connect(0, 1);
+        let flapping = sim.connect(0, 1);
+        for i in 2..30 {
+            sim.connect(i - 1, i);
+        }
+        sim.run_for(10_000)?;
+        sim.check_converged()?;
+        sim.set_link_rate(slow, NonZeroU64::new(1_200));
+        let start = sim.now();
+        let answer = |sim: &mut Sim, until| -> TestResult {
+            while let Some(arrival) = sim.next_delivery(until)? {
+                if let Event::Request { token, .. } = &arrival.event {
+                    let _ = sim.respond(arrival.node, *token, b"done");
+                }
+            }
+            Ok(())
+        };
+        for step in 0..120u64 {
+            let at_ms = step * 500;
+            if at_ms % 2_000 == 0 {
+                sim.disconnect(flapping);
+            }
+            if at_ms % 2_000 == 1_000 {
+                sim.reconnect(flapping);
+            }
+            if at_ms % 1_000 == 0 {
+                sim.request(0, 1, None, b"ask", 5_000)?;
+            }
+            answer(&mut sim, start.plus_millis(at_ms + 500))?;
+        }
+        sim.disconnect(flapping);
+        let until = sim.now().plus_millis(10_000);
+        answer(&mut sim, until)?;
+        let count = |wanted: fn(&Event) -> bool| {
+            sim.events(0)
+                .iter()
+                .filter(|(_, event)| wanted(event))
+                .count()
+        };
+        let answered = count(|event| {
+            matches!(
+                event,
+                Event::Answered {
+                    payload: Some(_),
+                    ..
+                }
+            )
+        });
+        let timed_out = count(|event| matches!(event, Event::TimedOut { .. }));
+        assert_eq!((answered, timed_out), (60, 0), "seed {seed}");
+    }
+    Ok(())
+}

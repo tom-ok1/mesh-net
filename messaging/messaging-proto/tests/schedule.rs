@@ -1521,3 +1521,54 @@ fn the_lsdb_goes_to_a_peer_once_when_it_becomes_adjacent_not_for_each_link() -> 
     assert_eq!(dumped, held);
     Ok(())
 }
+
+/// L13: a link to a peer that ends while another link to the peer remains but is not
+/// two-way leaves no LSDB waiting for the peer: nothing is counted unsent when that
+/// last link ends.
+#[test]
+fn a_link_that_ends_and_leaves_the_peer_linked_but_not_adjacent_queues_no_lsdb() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    h.node.link_up(h.now, link(5), h.id(1));
+    h.flush();
+    h.node.link_down(h.now, link(1));
+    h.outputs();
+    h.node.link_down(h.now, link(5));
+    assert_eq!(unsent_at_link_end(h.outputs()), []);
+    assert_eq!(h.counters().frames_unsent_at_link_end, 0);
+    Ok(())
+}
+
+/// L13: when one timeout finds dead a link to each of two peers that both stay
+/// adjacent, and each of those links carried LSAs, the LSDB waits for both again.
+#[test]
+fn a_timeout_that_ends_a_link_to_each_of_two_peers_sends_the_lsdb_to_both() -> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    h.node.link_up(h.now, link(5), h.id(1));
+    h.node.link_up(h.now, link(6), h.id(2));
+    h.now = h.now.plus_millis(10);
+    h.hello(5, true);
+    h.hello(6, true);
+    h.flush();
+    h.now = Time::ZERO.plus_millis(config().dead_interval_ms);
+    h.node.handle_timeout(h.now);
+    let mut held: Vec<NodeId> = h.node.lsdb().map(|body| body.origin).collect();
+    held.sort_unstable();
+    assert_eq!(held.len(), 3);
+    for raw in [5, 6] {
+        let mut sent = lsa_origins(&h.take_all(raw)?);
+        sent.sort_unstable();
+        assert_eq!(sent, held, "the LSAs link {raw} took are not the LSDB");
+    }
+    Ok(())
+}
+
+/// L13: a link to a peer that carried no LSA lost none: when it ends while the peer
+/// stays adjacent, no LSA waits for the peer.
+#[test]
+fn a_link_that_carried_no_lsa_sends_none_again_when_it_ends() -> TestResult {
+    let mut h = with_a_second_link_to_1(3, config(), &[])?;
+    h.flush();
+    h.node.link_down(h.now, link(5));
+    assert_eq!(lsa_origins(&h.take_all(1)?), Vec::<NodeId>::new());
+    Ok(())
+}
