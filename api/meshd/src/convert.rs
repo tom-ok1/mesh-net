@@ -3,14 +3,23 @@ use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CancelError, Cause, Counters, CreateError, EntityId, EntityKind, EntityRecord, Error,
-    MessagingStatus, NodeId, Outcome, Pattern, PublishError, SubscribeError, TaskId, TaskKind,
-    TaskState, TaskView, UpdateError,
+    CancelError, CandidateFailure, CandidateSource, CandidateState, Cause, Counters, CreateError,
+    EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
+    MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
+    TaskId, TaskKind, TaskState, TaskView, UpdateError,
 };
 use tonic::{Code, Status};
 
 fn count(held: usize) -> u64 {
     u64::try_from(held).unwrap_or(u64::MAX)
+}
+
+fn ms(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn us(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn nodes(ids: Vec<NodeId>) -> Vec<u32> {
@@ -68,6 +77,92 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
             unsubscribed: coordination.unsubscribed,
             bodies_undecodable: coordination.bodies_undecodable,
         }),
+        link_state_digest: messaging.link_state_digest,
+    }
+}
+
+pub(crate) fn link(info: LinkInfo) -> pb::Link {
+    let origin = match info.origin {
+        LinkOrigin::Accepted => pb::LinkOrigin::Accepted,
+        LinkOrigin::DialedStatic => pb::LinkOrigin::DialedStatic,
+        LinkOrigin::DialedDiscovered => pb::LinkOrigin::DialedDiscovered,
+    };
+    pb::Link {
+        id: info.link,
+        peer: node(info.peer),
+        origin: origin.into(),
+        attachment: info.attachment,
+        heard: info.heard,
+        two_way: info.two_way,
+        up_for_ms: ms(info.up_for),
+        heard_ago_ms: info.heard_ago.map(ms),
+        queued_frames: info.queued_frames,
+        queued_bytes: info.queued_bytes,
+        transport: info.transport.map(sample),
+    }
+}
+
+fn sample(sample: LinkSample) -> pb::LinkSample {
+    pb::LinkSample {
+        rtt_us: us(sample.rtt),
+        sent_packets: sample.sent_packets,
+        lost_packets: sample.lost_packets,
+        congestion_window_bytes: sample.congestion_window,
+        mtu_bytes: sample.mtu,
+    }
+}
+
+pub(crate) fn route(route: Route) -> pb::Route {
+    pb::Route {
+        destination: node(route.dst),
+        next_hop: node(route.via),
+        link: route.link,
+    }
+}
+
+pub(crate) fn link_state_record(record: LinkStateRecord) -> pb::LinkStateRecord {
+    pb::LinkStateRecord {
+        origin: node(record.origin),
+        sequence: record.seq,
+        run: record.run,
+        neighbors: nodes(record.neighbors),
+        subscriptions: record
+            .subscriptions
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        age_ms: ms(record.age),
+    }
+}
+
+pub(crate) fn peer_candidate(candidate: PeerCandidate) -> pb::PeerCandidate {
+    let source = match candidate.source {
+        CandidateSource::Static { index } => {
+            pb::peer_candidate::Source::StaticAddress(pb::StaticAddress { index })
+        }
+        CandidateSource::Discovered { attachment } => {
+            pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer { attachment })
+        }
+    };
+    let (state, retry_in_ms) = match candidate.state {
+        CandidateState::Linked => (pb::CandidateState::Linked, None),
+        CandidateState::Dialing => (pb::CandidateState::Dialing, None),
+        CandidateState::Waiting { retry_in } => (pb::CandidateState::Waiting, Some(ms(retry_in))),
+        CandidateState::Full => (pb::CandidateState::Full, None),
+        CandidateState::NoAddress => (pb::CandidateState::NoAddress, None),
+        CandidateState::NotSelected => (pb::CandidateState::NotSelected, None),
+    };
+    let last_failure = match candidate.last_failure {
+        None => pb::DialFailure::Unspecified,
+        Some(CandidateFailure::Unreachable) => pb::DialFailure::Unreachable,
+        Some(CandidateFailure::Untrusted) => pb::DialFailure::Untrusted,
+    };
+    pb::PeerCandidate {
+        peer: candidate.peer.map(node),
+        source: Some(source),
+        state: state.into(),
+        retry_in_ms,
+        last_failure: last_failure.into(),
     }
 }
 
@@ -390,7 +485,237 @@ mod tests {
                     unsubscribed: 307,
                     bodies_undecodable: 308,
                 }),
+                link_state_digest: 111,
             }
+        );
+    }
+
+    fn id(raw: u16) -> NodeId {
+        NodeId::from_raw(raw)
+    }
+
+    #[test]
+    fn a_link_carries_its_times_in_the_units_its_names_say() {
+        let info = LinkInfo {
+            link: 9,
+            peer: id(4),
+            origin: LinkOrigin::DialedStatic,
+            attachment: Some(3),
+            heard: true,
+            two_way: true,
+            up_for: Duration::from_millis(12_345),
+            heard_ago: Some(Duration::from_micros(250_900)),
+            queued_frames: 6,
+            queued_bytes: 7_000,
+            transport: Some(LinkSample {
+                rtt: Duration::from_micros(180),
+                sent_packets: 40,
+                lost_packets: 2,
+                congestion_window: 12_000,
+                mtu: 1_200,
+            }),
+        };
+        assert_eq!(
+            link(info),
+            pb::Link {
+                id: 9,
+                peer: 4,
+                origin: pb::LinkOrigin::DialedStatic.into(),
+                attachment: Some(3),
+                heard: true,
+                two_way: true,
+                up_for_ms: 12_345,
+                heard_ago_ms: Some(250),
+                queued_frames: 6,
+                queued_bytes: 7_000,
+                transport: Some(pb::LinkSample {
+                    rtt_us: 180,
+                    sent_packets: 40,
+                    lost_packets: 2,
+                    congestion_window_bytes: 12_000,
+                    mtu_bytes: 1_200,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_link_not_yet_heard_and_unmeasured_leaves_those_fields_absent_not_zero() {
+        let info = LinkInfo {
+            link: 0,
+            peer: id(0),
+            origin: LinkOrigin::Accepted,
+            attachment: None,
+            heard: false,
+            two_way: false,
+            up_for: Duration::MAX,
+            heard_ago: None,
+            queued_frames: 0,
+            queued_bytes: 0,
+            transport: None,
+        };
+        let answered = link(info);
+        assert_eq!(answered.origin(), pb::LinkOrigin::Accepted);
+        assert_eq!(
+            (
+                answered.attachment,
+                answered.heard_ago_ms,
+                answered.transport
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            answered.up_for_ms,
+            u64::MAX,
+            "a duration past u64 saturates"
+        );
+        let discovered = LinkInfo {
+            origin: LinkOrigin::DialedDiscovered,
+            ..info
+        };
+        assert_eq!(link(discovered).origin(), pb::LinkOrigin::DialedDiscovered);
+    }
+
+    #[test]
+    fn a_route_names_its_destination_its_next_hop_and_the_link_it_goes_out_on() {
+        let route = Route {
+            dst: id(30),
+            via: id(20),
+            link: 5,
+        };
+        assert_eq!(
+            super::route(route),
+            pb::Route {
+                destination: 30,
+                next_hop: 20,
+                link: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn a_link_state_record_writes_its_patterns_as_subscribe_takes_them() -> Result<(), String> {
+        let exact: Pattern = "drone/7".parse().map_err(|e| format!("{e}"))?;
+        let prefix: Pattern = "drone/**".parse().map_err(|e| format!("{e}"))?;
+        let record = LinkStateRecord {
+            origin: id(2),
+            seq: 17,
+            run: 1_700_000,
+            neighbors: vec![id(1), id(3)],
+            subscriptions: vec![exact, prefix],
+            age: Duration::from_millis(4_500),
+        };
+        assert_eq!(
+            link_state_record(record),
+            pb::LinkStateRecord {
+                origin: 2,
+                sequence: 17,
+                run: 1_700_000,
+                neighbors: vec![1, 3],
+                subscriptions: vec!["drone/7".into(), "drone/**".into()],
+                age_ms: 4_500,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_candidate_state_maps_to_its_own_and_only_waiting_says_how_long() {
+        let cases = [
+            (CandidateState::Linked, pb::CandidateState::Linked, None),
+            (CandidateState::Dialing, pb::CandidateState::Dialing, None),
+            (
+                CandidateState::Waiting {
+                    retry_in: Duration::from_millis(350),
+                },
+                pb::CandidateState::Waiting,
+                Some(350),
+            ),
+            (
+                CandidateState::Waiting {
+                    retry_in: Duration::ZERO,
+                },
+                pb::CandidateState::Waiting,
+                Some(0),
+            ),
+            (CandidateState::Full, pb::CandidateState::Full, None),
+            (
+                CandidateState::NoAddress,
+                pb::CandidateState::NoAddress,
+                None,
+            ),
+            (
+                CandidateState::NotSelected,
+                pb::CandidateState::NotSelected,
+                None,
+            ),
+        ];
+        for (state, wanted, retry_in_ms) in cases {
+            let candidate = PeerCandidate {
+                peer: Some(id(8)),
+                source: CandidateSource::Discovered { attachment: None },
+                state,
+                last_failure: None,
+            };
+            let answered = peer_candidate(candidate);
+            assert_eq!(
+                (answered.state(), answered.retry_in_ms),
+                (wanted, retry_in_ms),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_candidate_says_where_it_came_from_whom_it_reached_and_why_its_dial_failed() {
+        let unreached = PeerCandidate {
+            peer: None,
+            source: CandidateSource::Static { index: 2 },
+            state: CandidateState::Waiting {
+                retry_in: Duration::from_millis(1_250),
+            },
+            last_failure: Some(CandidateFailure::Unreachable),
+        };
+        assert_eq!(
+            peer_candidate(unreached),
+            pb::PeerCandidate {
+                peer: None,
+                source: Some(pb::peer_candidate::Source::StaticAddress(
+                    pb::StaticAddress { index: 2 }
+                )),
+                state: pb::CandidateState::Waiting.into(),
+                retry_in_ms: Some(1_250),
+                last_failure: pb::DialFailure::Unreachable.into(),
+            }
+        );
+        let distrusted = PeerCandidate {
+            peer: Some(id(0)),
+            source: CandidateSource::Discovered {
+                attachment: Some(0),
+            },
+            state: CandidateState::Dialing,
+            last_failure: Some(CandidateFailure::Untrusted),
+        };
+        assert_eq!(
+            peer_candidate(distrusted),
+            pb::PeerCandidate {
+                peer: Some(0),
+                source: Some(pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer {
+                    attachment: Some(0)
+                })),
+                state: pb::CandidateState::Dialing.into(),
+                retry_in_ms: None,
+                last_failure: pb::DialFailure::Untrusted.into(),
+            }
+        );
+        let linked = PeerCandidate {
+            last_failure: None,
+            state: CandidateState::Linked,
+            ..distrusted
+        };
+        assert_eq!(
+            peer_candidate(linked).last_failure(),
+            pb::DialFailure::Unspecified
         );
     }
 

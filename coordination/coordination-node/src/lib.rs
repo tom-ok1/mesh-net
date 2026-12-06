@@ -25,7 +25,9 @@ pub use messaging_node::{
 };
 use messaging_node::{Discovery, NodeConfig};
 pub use model::{
-    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
+    CandidateFailure, CandidateSource, CandidateState, Counters as MessagingCounters, LinkInfo,
+    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
+    Status as MessagingStatus,
 };
 use model::{Event as MessagingEvent, RequestId};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -565,6 +567,22 @@ impl CoordinationHandle {
         self.ask(|reply| Command::MessagingStatus { reply }).await
     }
 
+    pub async fn links(&self) -> Result<Vec<LinkInfo>, Error> {
+        self.ask(|reply| Command::Links { reply }).await
+    }
+
+    pub async fn routes(&self) -> Result<Vec<Route>, Error> {
+        self.ask(|reply| Command::Routes { reply }).await
+    }
+
+    pub async fn link_state(&self) -> Result<Vec<LinkStateRecord>, Error> {
+        self.ask(|reply| Command::LinkState { reply }).await
+    }
+
+    pub async fn peering(&self) -> Result<Vec<PeerCandidate>, Error> {
+        self.ask(|reply| Command::Peering { reply }).await
+    }
+
     pub async fn publish_entity<E: EntityType + Clone>(
         &self,
         id: &EntityId,
@@ -702,6 +720,18 @@ enum Command {
     MessagingStatus {
         reply: Reply<MessagingStatus>,
     },
+    Links {
+        reply: Reply<Vec<LinkInfo>>,
+    },
+    Routes {
+        reply: Reply<Vec<Route>>,
+    },
+    LinkState {
+        reply: Reply<Vec<LinkStateRecord>>,
+    },
+    Peering {
+        reply: Reply<Vec<PeerCandidate>>,
+    },
     Cancel {
         id: TaskId,
         reply: Reply<Result<TaskView, CancelError>>,
@@ -765,6 +795,10 @@ impl fmt::Debug for Command {
             Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
             Command::MessagingStatus { .. } => "MessagingStatus",
+            Command::Links { .. } => "Links",
+            Command::Routes { .. } => "Routes",
+            Command::LinkState { .. } => "LinkState",
+            Command::Peering { .. } => "Peering",
             Command::Cancel { .. } => "Cancel",
             Command::Task { .. } => "Task",
             Command::Events { .. } => "Events",
@@ -1081,6 +1115,10 @@ impl Driver {
             } => drop(reply.send(self.engine.update_task(now, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
             Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
+            Command::Links { reply } => drop(reply.send(self.messaging.links())),
+            Command::Routes { reply } => drop(reply.send(self.messaging.routes())),
+            Command::LinkState { reply } => drop(reply.send(self.messaging.link_state())),
+            Command::Peering { reply } => drop(reply.send(self.messaging.peering())),
             Command::Cancel { id, reply } => drop(reply.send(self.engine.cancel_task(now, id))),
             Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),

@@ -12,8 +12,8 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::convert::{
-    Names, entity_event, entity_id, millis, node, node_status, pattern, refused, requested_state,
-    serve_event, status, task_id, type_name,
+    Names, entity_event, entity_id, link, link_state_record, millis, node, node_status, pattern,
+    peer_candidate, refused, requested_state, route, serve_event, status, task_id, type_name,
 };
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -74,6 +74,46 @@ impl Mesh for MeshService {
         let messaging = self.node.messaging_status().await.map_err(|e| status(&e))?;
         let coordination = self.node.counters().await.map_err(|e| status(&e))?;
         Ok(Response::new(node_status(messaging, coordination)))
+    }
+
+    async fn list_links(
+        &self,
+        _request: Request<pb::ListLinksRequest>,
+    ) -> Result<Response<pb::ListLinksResponse>, Status> {
+        let links = self.node.links().await.map_err(|e| status(&e))?;
+        Ok(Response::new(pb::ListLinksResponse {
+            links: links.into_iter().map(link).collect(),
+        }))
+    }
+
+    async fn list_routes(
+        &self,
+        _request: Request<pb::ListRoutesRequest>,
+    ) -> Result<Response<pb::ListRoutesResponse>, Status> {
+        let routes = self.node.routes().await.map_err(|e| status(&e))?;
+        Ok(Response::new(pb::ListRoutesResponse {
+            routes: routes.into_iter().map(route).collect(),
+        }))
+    }
+
+    async fn get_link_state(
+        &self,
+        _request: Request<pb::GetLinkStateRequest>,
+    ) -> Result<Response<pb::LinkState>, Status> {
+        let records = self.node.link_state().await.map_err(|e| status(&e))?;
+        Ok(Response::new(pb::LinkState {
+            records: records.into_iter().map(link_state_record).collect(),
+        }))
+    }
+
+    async fn list_peer_candidates(
+        &self,
+        _request: Request<pb::ListPeerCandidatesRequest>,
+    ) -> Result<Response<pb::ListPeerCandidatesResponse>, Status> {
+        let candidates = self.node.peering().await.map_err(|e| status(&e))?;
+        Ok(Response::new(pb::ListPeerCandidatesResponse {
+            candidates: candidates.into_iter().map(peer_candidate).collect(),
+        }))
     }
 
     async fn publish_entity(

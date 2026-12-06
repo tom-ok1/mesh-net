@@ -57,7 +57,7 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
 
 ```
 model           ← coordination-proto ← coordination-sim
@@ -125,8 +125,11 @@ whose kind is one the client declared. It maps each call to the raw interface of
 coordination-node (`publish_entity_raw`, `entities_raw`, `subscribe`,
 `task_client_raw`, `cancel_task`, `serve_raw`) and never decodes a body. `GetStatus`
 is `messaging_status` and `counters` as they are: the nodes adjacent, reachable,
-known and discovered, and each count of what the two layers dropped, timed out or
-sent again since the node started. Its streams
+known and discovered, each count of what the two layers dropped, timed out or
+sent again since the node started, and the digest of the LSDB's versions.
+`ListLinks`, `ListRoutes`, `GetLinkState` and `ListPeerCandidates` are `links`,
+`routes`, `link_state` and `peering` as they are, each elapsed time in milliseconds
+but a link's round trip, in microseconds. Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
 contract, not the clients. meshd is the one product crate that installs a tracing

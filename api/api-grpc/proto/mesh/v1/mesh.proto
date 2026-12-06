@@ -84,6 +84,25 @@ service Mesh {
   // linked, and where messages are lost. `meshd status` prints it.
   rpc GetStatus(GetStatusRequest) returns (NodeStatus);
 
+  // The links of this node, each with how it came up, whether its peer hears
+  // this node, and what waits to be sent on it: what an operator reads to tell
+  // whom the node is linked to and whether a link carries its traffic.
+  rpc ListLinks(ListLinksRequest) returns (ListLinksResponse);
+
+  // The first hop and the link toward each node this node has a route to: where
+  // it believes a message to that node should go.
+  rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+
+  // The link state this node holds: one record per node of the mesh, as that
+  // node last advertised itself. Two nodes whose `link_state_digest` (GetStatus)
+  // differ hold different versions of some record; their records say which.
+  rpc GetLinkState(GetLinkStateRequest) returns (LinkState);
+
+  // The peers this node may link to, from its static addresses and from
+  // discovery, each with what holds its dial back or how long until it is dialed:
+  // what an operator reads to tell why a node does not link.
+  rpc ListPeerCandidates(ListPeerCandidatesRequest) returns (ListPeerCandidatesResponse);
+
   // Publishes an entity that accepts no task, or deletes it. An entity that takes
   // tasks is published through Serve.
   rpc PublishEntity(PublishEntityRequest) returns (EntityRecord);
@@ -161,6 +180,11 @@ message NodeStatus {
   MessagingCounters messaging = 9;
   // What the coordination layer dropped.
   CoordinationCounters coordination = 10;
+  // A digest of the versions of the link state this node holds: the origin,
+  // sequence and run of each record (GetLinkState). Nodes that hold the same
+  // versions report the same digest, so comparing it across nodes tells whether
+  // their link state agrees without reading it.
+  fixed64 link_state_digest = 11;
 }
 
 // Counts of the messaging layer: links, routes and the messages between nodes.
@@ -250,6 +274,189 @@ message CoordinationCounters {
   // Entity bodies a typed reader in this process could not decode. meshd decodes
   // none, so it counts none.
   uint64 bodies_undecodable = 8;
+}
+
+message ListLinksRequest {}
+
+message ListLinksResponse {
+  repeated Link links = 1;
+}
+
+// How a link came up.
+enum LinkOrigin {
+  LINK_ORIGIN_UNSPECIFIED = 0;
+  // The peer dialed this node.
+  LINK_ORIGIN_ACCEPTED = 1;
+  // This node dialed one of its static addresses.
+  LINK_ORIGIN_DIALED_STATIC = 2;
+  // This node dialed a peer that discovery found.
+  LINK_ORIGIN_DIALED_DISCOVERED = 3;
+}
+
+// A link of this node: a connection to one neighbouring node, which exists only
+// once that node is authenticated and trusted. What waits for a peer rides one of
+// the links to it, the lowest two-way one.
+message Link {
+  // The number this node gave the link, unique among its links since it
+  // started. A Route names its link by it.
+  uint64 id = 1;
+  // The node at the other end.
+  uint32 peer = 2;
+  // How it came up.
+  LinkOrigin origin = 3;
+  // The attachment it runs over, where the node attaches to a network (for QUIC,
+  // the index of a network interface), when its transport knows it.
+  optional uint32 attachment = 4;
+  // This node has heard the peer's Hello on it.
+  bool heard = 5;
+  // The peer has heard this node's Hello too, so the link may carry what waits
+  // for the peer.
+  bool two_way = 6;
+  // How long it has been up, in milliseconds.
+  uint64 up_for_ms = 7;
+  // How long since this node last heard the peer's Hello on it, in milliseconds;
+  // absent until it has heard one.
+  optional uint64 heard_ago_ms = 8;
+  // The frames that wait to be sent on it: what waits for the peer, counted on
+  // the link that carries it, and what the link's writers hold and have not
+  // written yet.
+  uint64 queued_frames = 9;
+  // The bytes of those frames.
+  uint64 queued_bytes = 10;
+  // What its transport measured of it, when the transport measures it.
+  LinkSample transport = 11;
+}
+
+// What a link's transport measured of it when it was asked.
+message LinkSample {
+  // The round-trip time it estimates, in microseconds.
+  uint64 rtt_us = 1;
+  // The packets it has sent.
+  uint64 sent_packets = 2;
+  // Of those, the packets it judged lost.
+  uint64 lost_packets = 3;
+  // The bytes it may have in flight now.
+  uint64 congestion_window_bytes = 4;
+  // The largest datagram the path carries now, in bytes.
+  uint64 mtu_bytes = 5;
+}
+
+message ListRoutesRequest {}
+
+message ListRoutesResponse {
+  repeated Route routes = 1;
+}
+
+// The first hop toward one node, on the shortest path the link state gives.
+message Route {
+  // The node the route leads to; never this node.
+  uint32 destination = 1;
+  // The adjacent node a message to `destination` goes to first.
+  uint32 next_hop = 2;
+  // The `id` of the link to `next_hop` it goes out on.
+  uint64 link = 3;
+}
+
+message GetLinkStateRequest {}
+
+// The link state database of this node.
+message LinkState {
+  // One record per node, this node's own among them.
+  repeated LinkStateRecord records = 1;
+}
+
+// What one node advertised of itself: the nodes it is adjacent to and the
+// patterns it subscribes to.
+message LinkStateRecord {
+  // The node that advertised it.
+  uint32 origin = 1;
+  // The number of the advertisement; a higher one replaces it.
+  uint64 sequence = 2;
+  // The run of `origin` that advertised it: a node starts a new run each time it
+  // starts.
+  uint64 run = 3;
+  // The nodes `origin` had an up, two-way link to.
+  repeated uint32 neighbors = 4;
+  // The patterns `origin` subscribes to, written as a SubscribeRequest's
+  // `pattern` is ("drone/7", "drone/**"); a byte that is not UTF-8 reads as
+  // U+FFFD.
+  repeated string subscriptions = 5;
+  // How long ago this node took the record in, or made it if it is its own, in
+  // milliseconds.
+  uint64 age_ms = 6;
+}
+
+message ListPeerCandidatesRequest {}
+
+message ListPeerCandidatesResponse {
+  repeated PeerCandidate candidates = 1;
+}
+
+// Whether this node links to a candidate, and if not, why, or when it dials it
+// next.
+enum CandidateState {
+  CANDIDATE_STATE_UNSPECIFIED = 0;
+  // A link to it is up.
+  CANDIDATE_STATE_LINKED = 1;
+  // A dial of it is under way.
+  CANDIDATE_STATE_DIALING = 2;
+  // It is dialed once `retry_in_ms` has passed.
+  CANDIDATE_STATE_WAITING = 3;
+  // This node is at its neighbour limit, so it dials no discovered peer until a
+  // link ends.
+  CANDIDATE_STATE_FULL = 4;
+  // Discovery heard of it but heard no address this node can dial.
+  CANDIDATE_STATE_NO_ADDRESS = 5;
+  // This node leaves the link to another dial: the peer's, since of two nodes
+  // that discover each other the one with the lower id dials, or that of a
+  // static address that reached the peer.
+  CANDIDATE_STATE_NOT_SELECTED = 6;
+}
+
+// Why a dial failed.
+enum DialFailure {
+  // None has failed since the candidate was last reached, or since something it
+  // waited for (an address, an attachment) made it due again.
+  DIAL_FAILURE_UNSPECIFIED = 0;
+  // It reached no node.
+  DIAL_FAILURE_UNREACHABLE = 1;
+  // Its handshake failed because one end does not trust the other's key.
+  DIAL_FAILURE_UNTRUSTED = 2;
+}
+
+// A peer this node may link to: one of its static addresses, or a peer that
+// discovery found.
+message PeerCandidate {
+  // The node it is, when this node knows: the peer discovery found, or the node
+  // a static address last reached. Absent for a static address that has reached
+  // no node.
+  optional uint32 peer = 1;
+  // Where this node learnt of it.
+  oneof source {
+    // One of this node's static addresses.
+    StaticAddress static_address = 2;
+    // A peer discovery found.
+    DiscoveredPeer discovered = 3;
+  }
+  // Whether this node links to it.
+  CandidateState state = 4;
+  // With CANDIDATE_STATE_WAITING only: how long until it is dialed, in
+  // milliseconds; 0 when it is due.
+  optional uint64 retry_in_ms = 5;
+  // Why its last dial failed.
+  DialFailure last_failure = 6;
+}
+
+// A static address of this node.
+message StaticAddress {
+  // Its place, from 0, in the list of static addresses the node was given.
+  uint32 index = 1;
+}
+
+// A peer discovery found.
+message DiscoveredPeer {
+  // The attachment on which discovery heard it most recently, when known.
+  optional uint32 attachment = 1;
 }
 
 message PublishEntityRequest {
