@@ -213,8 +213,9 @@ publishes) waits once, in the queue of the adjacency, within the byte limits
 one, takes from it, so a link that ends while another stays two-way leaves nothing
 behind. The queue ends, and what it held is counted unsent, when the last link to the
 peer ends; messages that pass their limit end every link to the peer. An LSA goes once to
-each adjacent peer but the one it came from, the LSDB once to a peer that becomes
-adjacent, and a request is sent again when the peer it went through is no longer
+each adjacent peer but the one it came from, the LSDB to a peer that becomes adjacent and
+again when a link that carried an LSA to it ends while it stays adjacent, since what that
+link took may not have arrived, and a request is sent again when the peer it went through is no longer
 adjacent.
 
 messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
@@ -272,7 +273,8 @@ without touching messaging-proto or messaging-runtime.
   the lower id dialed, so both ends close the same one. A dial of a discovered peer names
   one address, the most recently heard attachment's first; when it fails, or reaches
   another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
-  address at once and backs off only once it has tried them all.
+  address at once if it would still start a dial of the peer then, and backs off once it
+  has tried them all or would not.
   messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
   which links came up, failed or went down, and why a dial failed: it reached no one,
   an address it cannot decode included, or its handshake failed for a key one end does
