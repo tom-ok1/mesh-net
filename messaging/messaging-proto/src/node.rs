@@ -230,10 +230,12 @@ impl Node {
         self.at(now);
         self.burst = 0;
         if let Some((ended, peers)) = ended {
-            let peer = ended.peer;
+            let resend = ended.carried_lsa.then_some(ended.peer);
             self.forget_link(ended);
             self.after_adjacency_change(now, peers);
-            self.send_lsdb(now, peer);
+            if let Some(peer) = resend {
+                self.send_lsdb(now, peer);
+            }
         }
         self.after_input(now);
         Some(link)
@@ -324,7 +326,9 @@ impl Node {
         let mut ended_peers = BTreeSet::new();
         for link in dead {
             if let Some((removed, changed)) = self.links.end(link) {
-                ended_peers.insert(removed.peer);
+                if removed.carried_lsa {
+                    ended_peers.insert(removed.peer);
+                }
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
@@ -437,6 +441,7 @@ impl Node {
             })
             .map(|(lane, frame)| {
                 sender.busy.insert(lane);
+                *sender.carried_lsa |= matches!(frame, Frame::Lsa(_));
                 (Sending::new(link, lane), frame.encode())
             })
     }
