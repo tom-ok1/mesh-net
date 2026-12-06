@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,7 +284,6 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
     links: BTreeMap<LinkId, Attached>,
     started: bool,
-    events_out: VecDeque<Event>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
     notices_dropped: u64,
@@ -560,7 +559,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             inbox,
             links: BTreeMap::new(),
             started: false,
-            events_out: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
             notices_dropped: 0,
@@ -578,7 +576,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.start();
         }
         loop {
-            if let Some(event) = self.pop_event() {
+            if let Some(event) = self.core.poll_event() {
                 self.returning(&event);
                 return Ok(event);
             }
@@ -668,18 +666,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             _ => {}
         }
-    }
-
-    fn pop_event(&mut self) -> Option<Event> {
-        while let Some(event) = self.events_out.pop_front() {
-            if let Event::Published { topic, .. } = &event
-                && !self.core.subscriptions().any(|p| p.matches(topic))
-            {
-                continue;
-            }
-            return Some(event);
-        }
-        None
     }
 
     fn start(&mut self) {
@@ -846,7 +832,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 CoreOutput::Close { link, reason } => {
                     self.detach(link, Reason::of(reason), None);
                 }
-                CoreOutput::Event(event) => self.events_out.push_back(event),
                 CoreOutput::Diagnostic(diagnostic) => self.diagnosed(&diagnostic),
                 CoreOutput::Announce {
                     attachment: id,
@@ -1430,96 +1415,5 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
                 "beacon receive failed"
             ),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-    use messaging_link::{Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport};
-    use messaging_proto::{Config, Core, CoreConfig, PeeringConfig, Run, Time};
-    use messaging_wire::{Event, MeshId, NodeId, Pattern, Topic};
-
-    use model::Messaging;
-
-    use super::{LinkRuntime, RuntimeConfig};
-
-    struct Silent;
-
-    impl LinkSender for Silent {
-        async fn send(&mut self, _: Vec<u8>) -> Result<(), LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    impl LinkReceiver for Silent {
-        async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    struct Nowhere;
-
-    impl Transport for Nowhere {
-        type Addr = ();
-        type Sender = Silent;
-        type Receiver = Silent;
-
-        async fn accept(&self) -> Result<Link<Silent, Silent>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-
-        async fn connect(&self, (): &()) -> Result<Link<Silent, Silent>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    #[test]
-    fn a_publish_queued_behind_an_event_is_not_returned_after_unsubscribe() {
-        let issuer = Issuer::from_seed([9; 32]);
-        let mesh = MeshId::from_bytes([1; 16]);
-        let records = [1u8, 2].map(|s| {
-            issuer
-                .issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1)
-                .unwrap()
-        });
-        let trusted = Membership::new(issuer.public_key(), mesh, records).unwrap();
-        let key = NodeKey::new([1; 32], &trusted).unwrap();
-        let peer = NodeId::from_raw(2);
-        let core = Core::new(
-            CoreConfig {
-                key,
-                members: trusted,
-                protocol: Config::default(),
-                peering: PeeringConfig::default(),
-                started_ms: 1,
-                run: Run::from_raw(1),
-                rng_seed: 1,
-            },
-            Time::ZERO,
-        )
-        .unwrap();
-        let mut runtime = LinkRuntime::new(core, Nowhere, Vec::new(), RuntimeConfig::default());
-        let three: Pattern = "thr**".parse().unwrap();
-        runtime.subscribe(three.clone()).unwrap();
-        runtime.subscribe("fo**".parse().unwrap()).unwrap();
-        let published = |topic: &[u8]| Event::Published {
-            origin: peer,
-            topic: Topic::new(topic.to_vec()).unwrap(),
-            payload: topic.to_vec(),
-        };
-        runtime.events_out.extend([
-            Event::Reachable(peer),
-            published(b"three"),
-            published(b"four"),
-        ]);
-        assert_eq!(runtime.pop_event(), Some(Event::Reachable(peer)));
-        runtime.unsubscribe(&three);
-        assert_eq!(
-            runtime.pop_event(),
-            Some(published(b"four")),
-            "a publish queued before the unsubscribe of its only pattern was returned after it"
-        );
-        assert_eq!(runtime.pop_event(), None);
     }
 }

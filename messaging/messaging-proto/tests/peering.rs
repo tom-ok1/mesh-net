@@ -170,7 +170,7 @@ impl PeeringSide {
                         .copied()
                         .unwrap_or(LinkId::from_raw(u64::MAX)),
                 },
-                CoreOutput::Event(_) | CoreOutput::Diagnostic(_) => continue,
+                CoreOutput::Diagnostic(_) => continue,
             };
             return Some(decided);
         }

@@ -25,7 +25,6 @@ pub enum CoreOutput {
         link: LinkId,
         reason: CloseReason,
     },
-    Event(Event),
     Diagnostic(Diagnostic),
     Announce {
         attachment: AttachmentId,
@@ -87,6 +86,7 @@ pub struct Core {
     peering: Peering,
     next_link: u64,
     outputs: VecDeque<CoreOutput>,
+    events: VecDeque<Event>,
 }
 
 impl Core {
@@ -117,6 +117,7 @@ impl Core {
             peering,
             next_link: 0,
             outputs: VecDeque::new(),
+            events: VecDeque::new(),
         })
     }
 
@@ -227,6 +228,14 @@ impl Core {
         self.outputs.pop_front()
     }
 
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.iter()
+    }
+
     pub fn request(
         &mut self,
         now: Time,
@@ -289,9 +298,16 @@ impl Core {
         result
     }
 
-    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> usize {
         self.node.unsubscribe(now, pattern);
         self.settle(now);
+        let queued = self.events.len();
+        let node = &self.node;
+        self.events.retain(|event| match event {
+            Event::Published { topic, .. } => node.subscriptions().any(|held| held.matches(topic)),
+            _ => true,
+        });
+        queued - self.events.len()
     }
 
     #[must_use]
@@ -381,15 +397,16 @@ impl Core {
         let mut ended = Vec::new();
         while let Some(output) = self.node.poll_output() {
             drained = true;
-            let output = match output {
+            match output {
                 node::Output::Close { link, reason } => {
                     ended.push(link);
-                    CoreOutput::Close { link, reason }
+                    self.outputs.push_back(CoreOutput::Close { link, reason });
                 }
-                node::Output::Event(event) => CoreOutput::Event(event),
-                node::Output::Diagnostic(diagnostic) => CoreOutput::Diagnostic(diagnostic),
-            };
-            self.outputs.push_back(output);
+                node::Output::Event(event) => self.events.push_back(event),
+                node::Output::Diagnostic(diagnostic) => {
+                    self.outputs.push_back(CoreOutput::Diagnostic(diagnostic));
+                }
+            }
         }
         (drained, ended)
     }
