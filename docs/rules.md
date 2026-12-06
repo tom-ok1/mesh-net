@@ -29,7 +29,11 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 | <a id="r-020"></a>R-020 | No comments in product code, doc comments included: no `//`, `///`, `//!`, `/* */`, `/** */` or `/*! */` in any `.rs` file under `model/`, `messaging/`, `coordination/` and `api/` but tests and benches (the stubs api-grpc generates are written to the build directory, not the tree). The published API is mesh.proto, documented there; an example of Rust use is a test | ast-grep (harness/ast-grep/rules) | ast-grep rule tests |
 | <a id="r-021"></a>R-021 | `unsafe` is forbidden | rustc `unsafe_code = "forbid"` | — |
 | R-100 | Prefer making mistakes impossible over runtime checks | prose (AGENTS.md) | — |
-| R-101 | Never weaken a check to get green | prose + CODEOWNERS on harness files | — |
+| R-101 | Never weaken a check to get green: no fewer tests and no more ignored tests than the base of a pull request has, unless a human labels it `weakening-approved`; a harness file changes only with its owner's review. A test that asserts less is still prose | `xtask guard` (the workflow `guard`); CODEOWNERS on harness files; prose (AGENTS.md) | xtask guard unit tests `fewer_tests_are_rejected_under_r101`, `a_test_newly_ignored_is_rejected_although_none_was_removed` |
+| R-102 | Write a failing test before fixing a bug | prose (AGENTS.md) | — |
+| R-103 | Done means `cargo xtask check` passes and there is evidence the behaviour works; a change that depends on the size of the mesh also needs the 100-node simulations | prose (AGENTS.md); CI runs `cargo xtask ci` on every pull request | — |
+| R-104 | Design rationale goes in the commit message or the pull request, not in a document of its own: the prose documents of the repository are those `harness/documents.toml` lists, and those under `.claude/agents/` and `.claude/skills/` | `xtask documents` (in `xtask lint`) | xtask documents unit tests `a_document_nobody_listed_is_rejected_under_r104`, `the_extension_is_read_whatever_its_case_or_markup` |
+| R-105 | The types of a particular application stay out of this repository; bodies and payloads are opaque bytes | prose (AGENTS.md) | — |
 
 ## Why R-020 bans comments
 
@@ -43,6 +47,7 @@ are the only API documentation, and what a doctest showed is a test.
 
 1. Enforce it at the highest level that works (see `/correct`).
 2. Add a deliberate violation to `harness/canary` (clippy rules) or a rule test in
-   `harness/ast-grep/rule-tests` (ast-grep rules) or a unit test in xtask (arch rules).
+   `harness/ast-grep/rule-tests` (ast-grep rules) or a unit test in xtask (arch rules
+   and xtask's own checks).
 3. Make the error message name the rule ID and the fix.
 4. Add the row above.

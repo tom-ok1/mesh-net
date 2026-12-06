@@ -1,0 +1,19 @@
+# The prose documents the repository keeps (R-104). `cargo xtask documents` fails
+# when a tracked or new Markdown, reStructuredText or AsciiDoc file is not listed
+# here, and when a listed file is gone. Design rationale goes in the commit message
+# or the pull request; what is true now goes in one of these files or in the code.
+# Adding a document is a human decision (CODEOWNERS).
+
+files = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "clients/python/README.md",
+    "docs/architecture.md",
+    "docs/roadmap.md",
+    "docs/rules.md",
+    ".github/pull_request_template.md",
+]
+
+# Directories whose documents are instructions to tools, not documents of the project.
+tool-dirs = [".claude/agents/", ".claude/skills/"]
