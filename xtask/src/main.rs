@@ -5,6 +5,8 @@
 mod arch;
 mod ddil;
 mod dist;
+mod documents;
+mod guard;
 mod hooks;
 mod ratchet;
 mod run;
@@ -17,7 +19,7 @@ const USAGE: &str = "\
 cargo xtask <command>
 
 Gates:
-  lint             static gate: fmt, ast-grep, arch-check, ratchet, clippy (agent Stop hook)
+  lint             static gate: fmt, ast-grep, arch-check, ratchet, documents, clippy (agent Stop hook)
   check            fast gate: lint + tests but the 100-node simulations (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
                    (CI, on every pull request and push to main)
@@ -55,6 +57,9 @@ Individual steps:
   ratchet          enforce lint-exception budget from harness/expect-baseline.toml
   lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
   comments         ast-grep scan (R-020)
+  documents        refuse a prose document harness/documents.toml does not list (R-104)
+  guard --base REV refuse fewer tests or more ignored tests than REV has (R-101; the CI
+                   job `guard`, on pull requests)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
@@ -76,6 +81,8 @@ fn main() -> ExitCode {
         ["ratchet"] => ratchet::run(&root),
         ["lint-selftest"] => selftest::run(&root),
         ["comments"] => run::comments(&root, &[]),
+        ["documents"] => documents::run(&root),
+        ["guard", rest @ ..] => guard::run(&root, rest),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),
