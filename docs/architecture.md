@@ -150,7 +150,12 @@ the last 1024 events at INFO and above, and each `WatchLog` stream adds its own
 filter while it is open and takes it away when it ends, rebuilding tracing's interest
 in each callsite both times, so that with no stream open nothing below INFO is
 evaluated, and a client slower than the node is told how many events it missed
-rather than slowing it. The node holds no log level of its own. Its library, the
+rather than slowing it. The tap takes no event or span of the gRPC stack that
+carries the streams, h2, hyper, hyper_util, tonic and tower, so that no stream
+watches its own transport, each frame of which would be an event the stream sends
+as another frame: it keeps none of them, a bare level in a filter means every other
+target, their callsites stay disabled for it, and a filter that names one is
+refused. The node holds no log level of its own. Its library, the
 service, installs nothing.
 
 ## The messaging contract

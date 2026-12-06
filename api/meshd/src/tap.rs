@@ -23,6 +23,8 @@ pub const KEPT: usize = 1024;
 
 pub const QUEUED: usize = 1024;
 
+const CARRIERS: [&str; 5] = ["h2", "hyper", "hyper_util", "tonic", "tower"];
+
 #[derive(Debug, Clone, Default)]
 pub struct Tap {
     shared: Arc<Shared>,
@@ -187,11 +189,17 @@ fn parse(text: &str) -> Result<Targets, Failure> {
                 "the directive {directive:?} names no target before ="
             )));
         }
-        directive.parse::<Targets>().map_err(|e| {
+        let targets = directive.parse::<Targets>().map_err(|e| {
             Failure::new(format!(
                 "the directive {directive:?} is not target=level, a level or a target: {e}"
             ))
         })?;
+        if let Some((target, _)) = targets.iter().find(|(target, _)| carries(target)) {
+            return Err(Failure::new(format!(
+                "the directive {directive:?} names {target}, of the gRPC stack that carries the stream: \
+                 no stream watches its own transport"
+            )));
+        }
     }
     directives
         .join(",")
@@ -205,12 +213,13 @@ impl Shared {
     }
 
     fn wants(&self, metadata: &Metadata<'_>) -> bool {
-        keeps(*metadata.level())
-            || self
-                .state()
-                .streams
-                .iter()
-                .any(|stream| stream.matches(metadata.target(), *metadata.level()))
+        !carries(metadata.target())
+            && (keeps(*metadata.level())
+                || self
+                    .state()
+                    .streams
+                    .iter()
+                    .any(|stream| stream.matches(metadata.target(), *metadata.level())))
     }
 
     fn most_detailed(&self) -> LevelFilter {
@@ -243,6 +252,14 @@ impl Shared {
 
 fn keeps(level: Level) -> bool {
     level <= Level::INFO
+}
+
+fn carries(target: &str) -> bool {
+    CARRIERS.iter().any(|krate| {
+        target
+            .strip_prefix(krate)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
 }
 
 impl Stream {

@@ -479,14 +479,18 @@ message WatchLogRequest {
   // lists every event they emit). Of the directives whose target starts the
   // event's target, the longest decides; a bare level decides for every other
   // target, the crates meshd is built from among them. The event matches if its
-  // level is that level or more severe. Empty is "info". A directive that does
-  // not parse, or that names a span or a field ("[...]", "{...}"), is refused with
-  // INVALID_ARGUMENT, and the message names it: every event carries its spans
-  // instead.
+  // level is that level or more severe. Empty is "info". No directive matches an
+  // event of the gRPC stack that carries the stream, the crates h2, hyper,
+  // hyper_util, tonic and tower: each frame the stream sent would be one, sent as
+  // another frame. A directive that does not parse or that names one of those
+  // crates is refused with INVALID_ARGUMENT, and the message names it; so is one
+  // that names a span or a field ("[...]", "{...}"): every event carries its
+  // spans instead.
   string filter = 1;
   // How many of the events the node kept to send first, oldest first. The node
-  // keeps the last 1024 events it emitted at INFO and above, whether a stream is
-  // open or not, and sends the last `recent` of them that `filter` matches.
+  // keeps the last 1024 events it emitted at INFO and above, but none of the gRPC
+  // stack's, whether a stream is open or not, and sends the last `recent` of them
+  // that `filter` matches.
   uint32 recent = 2;
 }
 

@@ -1,5 +1,8 @@
+use std::fmt::Display;
 use std::net::SocketAddr;
+use std::num::{IntErrorKind, ParseIntError};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
@@ -101,7 +104,10 @@ the other commands are. A reader slower than the node misses events, and a
 line (skipped) says where and how many. logs connects within 5 s; the node
 refuses a filter it cannot read and names the directive; that, a node it
 cannot reach and a node that stops while logs prints are failures, each one
-line on stderr and a failing status.
+line on stderr and a failing status. No filter prints what the gRPC stack that
+carries the stream emits (h2, hyper, hyper_util, tonic, tower), each frame of
+which would be another event: a bare level such as debug means every other
+target, and a directive that names one of those crates is refused.
 `meshd public-key` prints the hex public key of the seed in the file, a node's or
 an issuer's. `meshd issue` prints the record on stdout and appends it to the
 ledger. For a node the ledger shows, it issues without --rotate only a record the
@@ -472,13 +478,23 @@ fn lasting(text: &str) -> Result<Duration, Failure> {
 }
 
 fn recent(text: &str) -> Result<u32, Failure> {
-    text.parse()
-        .map_err(|_| usage(&format!("--recent {text:?} is not a number")))
+    count("--recent", text, u32::MAX)
 }
 
 fn revision(text: &str) -> Result<u64, Failure> {
-    text.parse()
-        .map_err(|_| usage(&format!("--revision {text:?} is not a number")))
+    count("--revision", text, u64::MAX)
+}
+
+fn count<T>(flag: &str, text: &str, most: T) -> Result<T, Failure>
+where
+    T: FromStr<Err = ParseIntError> + Display + Copy,
+{
+    text.parse().map_err(|e: ParseIntError| {
+        usage(&match e.kind() {
+            IntErrorKind::PosOverflow => format!("{flag} {text:?} is more than {most}"),
+            _ => format!("{flag} {text:?} is not a number"),
+        })
+    })
 }
 
 #[must_use]
@@ -836,6 +852,36 @@ mod tests {
         }
         assert_eq!(parse(args("--help")), Ok(Command::Help));
         assert_eq!(parse(args("run -h")), Ok(Command::Help));
+    }
+
+    #[test]
+    fn a_count_too_large_is_refused_as_too_large_and_a_word_as_no_number() {
+        let mesh = "4d".repeat(16);
+        let key = "ab".repeat(32);
+        let issue =
+            format!("issue --issuer-seed-file i --mesh {mesh} --node 1 --key {key} --ledger l");
+        for (line, said) in [
+            (
+                "logs --socket m --recent 4294967296".to_owned(),
+                "--recent \"4294967296\" is more than 4294967295",
+            ),
+            (
+                format!("{issue} --revision 18446744073709551616"),
+                "--revision \"18446744073709551616\" is more than 18446744073709551615",
+            ),
+            (
+                "logs --socket m --recent many".to_owned(),
+                "--recent \"many\" is not a number",
+            ),
+            (
+                format!("{issue} --revision first"),
+                "--revision \"first\" is not a number",
+            ),
+        ] {
+            let failure = parse(args(&line)).expect_err(&line).to_string();
+            assert!(failure.starts_with(said), "{line}: {failure}");
+            assert!(failure.ends_with(USAGE), "{line}: {failure}");
+        }
     }
 
     #[test]

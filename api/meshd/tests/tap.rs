@@ -262,11 +262,27 @@ async fn a_stream_that_reads_too_slowly_is_told_where_and_how_many_events_it_mis
 async fn the_node_keeps_its_last_events_at_info_and_above_and_recent_replays_those_the_filter_matches()
  {
     let Installed { tap, _guard, .. } = installed();
+    let _debugging = tap.watch("tap_ring=debug", 0).unwrap();
     for n in 0..KEPT + 10 {
         tracing::info!(target: "tap_ring", n, "kept");
         tracing::debug!(target: "tap_ring", n, "not kept");
     }
     tracing::warn!(target: "tap_warned", "warned");
+
+    let mut at_debug = tap.watch("tap_ring=debug", KEPT).unwrap();
+    let below_info: Vec<_> = drained(&mut at_debug)
+        .await
+        .into_iter()
+        .filter(|event| {
+            !matches!(&event.event, Some(Logged::Record(record)) if record.level() == pb::LogLevel::Info)
+        })
+        .collect();
+    assert!(
+        below_info.is_empty(),
+        "a stream at debug was open while they were emitted, and still the node keeps nothing below INFO: {} replayed, the first {:?}",
+        below_info.len(),
+        below_info.first()
+    );
 
     let mut all = tap
         .watch("tap_ring=info,tap_warned=warn", KEPT * 2)
@@ -382,6 +398,52 @@ async fn a_filter_that_does_not_parse_or_names_a_span_is_refused_naming_the_dire
         assert!(refused.contains(said), "{filter}: {refused}");
     }
     for filter in ["", " ", "tap_ok", "warn", "tap_ok=trace, info ,"] {
+        assert!(tap.watch(filter, 0).is_ok(), "{filter}");
+    }
+}
+
+/// `h` and `to` match, by their start, every target of `h2`, `hyper`, `hyper_util`,
+/// `tonic` and `tower`, the gRPC stack a stream is sent over, and no other test's
+/// target: a bare level would match those too, and tracing caches interest per
+/// callsite for the whole process.
+#[tokio::test]
+async fn no_stream_matches_the_grpc_stack_that_carries_it_and_a_filter_naming_it_is_refused() {
+    let Installed { tap, _guard, .. } = installed();
+    let mut watch = tap.watch("h=trace,to=trace,tap_carried=debug", 0).unwrap();
+    let evaluations = AtomicUsize::new(0);
+    tracing::debug!(target: "h2::codec::framed_write", n = counted(&evaluations), "send");
+    tracing::trace!(target: "h2::proto::streams::prioritize", n = counted(&evaluations), "schedule_send");
+    tracing::debug!(target: "hyper::proto::h2", n = counted(&evaluations), "frame");
+    tracing::debug!(target: "hyper_util::server::conn::auto", n = counted(&evaluations), "conn");
+    tracing::debug!(target: "tonic::transport::server", n = counted(&evaluations), "accepted");
+    tracing::info!(target: "tonic::transport::server", "serving");
+    tracing::warn!(target: "tower::buffer::worker", "closed");
+    tracing::debug!(target: "tap_carried", "after");
+    assert_eq!(record(&mut watch).await.unwrap().name, "after");
+    assert!(drained(&mut watch).await.is_empty());
+    assert_eq!(
+        evaluations.load(Ordering::SeqCst),
+        0,
+        "a callsite of the stack stays disabled while a stream that would match it is open"
+    );
+    assert!(!tracing::enabled!(target: "h2::codec::framed_write", tracing::Level::DEBUG));
+    let kept = drained(&mut tap.watch("h=trace,to=trace", KEPT).unwrap()).await;
+    assert!(kept.is_empty(), "the node keeps none of them: {kept:?}");
+
+    for (filter, said) in [
+        ("h2=debug", "\"h2=debug\""),
+        ("info,tonic::transport=trace", "\"tonic::transport=trace\""),
+        ("tower", "\"tower\""),
+        ("hyper=error", "\"hyper=error\""),
+        ("tap_carried=debug, hyper_util=warn", "\"hyper_util=warn\""),
+    ] {
+        let refused = tap.watch(filter, 0).unwrap_err().to_string();
+        assert!(
+            refused.contains(said) && refused.contains("carries"),
+            "{filter}: {refused}"
+        );
+    }
+    for filter in ["h2x=debug", "h=trace", "towers", "tap_carried::h2=debug"] {
         assert!(tap.watch(filter, 0).is_ok(), "{filter}");
     }
 }

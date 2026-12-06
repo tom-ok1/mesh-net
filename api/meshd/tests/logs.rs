@@ -587,6 +587,71 @@ async fn a_logs_client_killed_mid_stream_takes_its_filter_with_it() -> TestResul
     Ok(())
 }
 
+/// The crates of the gRPC stack a `WatchLog` stream is sent over.
+const CARRIERS: [&str; 5] = ["h2", "hyper", "hyper_util", "tonic", "tower"];
+
+fn carried(target: &str) -> bool {
+    CARRIERS.iter().any(|krate| {
+        target
+            .strip_prefix(krate)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
+}
+
+/// The most lines an idle node may print at a bare level in 2 s: the stream's own
+/// `stream opened` and what the node's timers emit. A stream that matched the events
+/// of its own transport printed hundreds of thousands, one for each frame it sent.
+const IDLE_AT_MOST: usize = 50;
+
+/// What an agent runs first to see everything a node says: a bare level. On an idle
+/// node it prints a handful of lines and none from the gRPC stack it is carried over,
+/// and the node keeps serving.
+#[tokio::test]
+async fn logs_at_a_bare_level_on_an_idle_node_prints_a_few_lines_and_none_of_the_stack_carrying_it()
+-> TestResult {
+    let mut daemon = Daemon::start("bare-level", None, &[])?;
+    let socket = path(&daemon.socket);
+    daemon.line_with(&["serving", &socket]).await?;
+    for level in ["debug", "trace"] {
+        let output = tokio::time::timeout(
+            DEADLINE,
+            logs(&[
+                "--socket", &socket, "--filter", level, "--for", "2s", "--json",
+            ])?
+            .wait_with_output(),
+        )
+        .await
+        .map_err(|_| format!("meshd logs --filter {level} --for 2s did not end"))??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        let carriers = lines
+            .iter()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                    event
+                        .pointer("/record/target")
+                        .and_then(Value::as_str)
+                        .is_some_and(carried)
+                })
+            })
+            .count();
+        let first: Vec<&&str> = lines.iter().take(5).collect();
+        assert!(
+            lines.len() <= IDLE_AT_MOST && carriers == 0,
+            "{level}: {} lines, {carriers} of them from the gRPC stack; the first: {first:#?}",
+            lines.len()
+        );
+        let events = printed(&output)?;
+        assert_eq!(
+            named(&events, "stream opened").len(),
+            1,
+            "{level}: {events:?}"
+        );
+    }
+    daemon.terminate().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn logs_with_a_filter_the_node_cannot_read_fails_with_one_line_naming_the_directive()
 -> TestResult {
