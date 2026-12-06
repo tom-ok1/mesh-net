@@ -150,21 +150,22 @@ impl Connections {
         now: Time,
         target: DialTarget,
         why: DialFailure,
+        known: &Known,
+        links: &Links,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let next = self
-            .in_flight
-            .get_mut(&target)
-            .and_then(VecDeque::pop_front);
-        if let Some((attachment, addr)) = next {
+        let rest = self.in_flight.remove(&target);
+        if let Some(mut addrs) = rest.filter(|_| self.can_dial(target, known, links))
+            && let Some((attachment, addr)) = addrs.pop_front()
+        {
             outputs.push_back(PeeringOutput::Dial {
                 target,
                 attachment: Some(attachment),
                 addr: Some(addr),
             });
+            self.in_flight.insert(target, addrs);
             return;
         }
-        self.in_flight.remove(&target);
         if let DialTarget::Static(id) = target {
             self.last_reached.remove(&id);
         }
@@ -225,12 +226,13 @@ impl Connections {
         let due: Vec<DialTarget> = self
             .targets
             .iter()
-            .filter(|(target, schedule)| {
-                schedule.next_attempt <= now && self.may_dial(**target, known, links)
-            })
+            .filter(|(_, schedule)| schedule.next_attempt <= now)
             .map(|(target, _)| *target)
             .collect();
         for target in due {
+            if !self.can_dial(target, known, links) {
+                continue;
+            }
             let DialTarget::Peer(peer) = target else {
                 outputs.push_back(PeeringOutput::Dial {
                     target,
@@ -240,9 +242,6 @@ impl Connections {
                 self.in_flight.insert(target, VecDeque::new());
                 continue;
             };
-            if !self.has_room(links) {
-                continue;
-            }
             let mut heard: Vec<_> = known.addresses(peer).collect();
             heard.sort_by_key(|(attachment, _, last_heard)| (Reverse(*last_heard), *attachment));
             let mut addrs: VecDeque<(AttachmentId, Vec<u8>)> = heard
@@ -267,13 +266,9 @@ impl Connections {
     }
 
     pub(super) fn next_dial(&self, known: &Known, links: &Links) -> Option<Time> {
-        let room = self.has_room(links);
         self.targets
             .iter()
-            .filter(|(target, _)| {
-                self.may_dial(**target, known, links)
-                    && (room || matches!(target, DialTarget::Static(_)))
-            })
+            .filter(|(target, _)| self.can_dial(**target, known, links))
             .map(|(_, schedule)| schedule.next_attempt)
             .min()
     }
@@ -336,6 +331,11 @@ impl Connections {
             .filter(|target| matches!(target, DialTarget::Peer(_)))
             .count();
         self.neighbours(links).len() + dialing < self.config.max_neighbors
+    }
+
+    fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
+        self.may_dial(target, known, links)
+            && (matches!(target, DialTarget::Static(_)) || self.has_room(links))
     }
 
     fn may_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {

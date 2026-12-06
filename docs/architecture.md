@@ -273,7 +273,8 @@ without touching messaging-proto or messaging-runtime.
   the lower id dialed, so both ends close the same one. A dial of a discovered peer names
   one address, the most recently heard attachment's first; when it fails, or reaches
   another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
-  address at once and backs off only once it has tried them all.
+  address at once if it would still start a dial of the peer then, and backs off once it
+  has tried them all or would not.
   messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
   which links came up, failed or went down, and why a dial failed: it reached no one,
   an address it cannot decode included, or its handshake failed for a key one end does
