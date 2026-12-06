@@ -16,7 +16,7 @@ use messaging_wire::{
 };
 use model::Counters;
 
-pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED};
+pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
 
 use self::channel::Channel;
 use self::lane::Rank;
@@ -390,22 +390,35 @@ impl Node {
         }
     }
 
-    pub(crate) fn poll_transmit(
-        &mut self,
-        now: Time,
-        link: LinkId,
-        lane: LaneIndex,
-    ) -> Option<Vec<u8>> {
+    pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let (hello, queue) = self.links.sending(link)?;
-        if lane == Rank::Hello.lane()
-            && let Some(heard) = hello.take_owed()
-        {
-            return Some(Frame::Hello(Hello { heard }).encode());
-        }
+        let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
-        let frame = queue?.take(now, hop_decrement_ms, lane, &mut report)?;
-        Some(frame.encode())
+        LANES
+            .into_iter()
+            .filter(|lane| !sender.busy.contains(lane))
+            .find_map(|lane| {
+                let hello = (lane == Rank::Hello.lane())
+                    .then(|| sender.hello.take_owed())
+                    .flatten()
+                    .map(|heard| Frame::Hello(Hello { heard }));
+                let frame = hello.or_else(|| {
+                    sender
+                        .queue
+                        .as_deref_mut()?
+                        .take(now, hop_decrement_ms, lane, &mut report)
+                })?;
+                Some((lane, frame))
+            })
+            .map(|(lane, frame)| {
+                sender.busy.insert(lane);
+                (Sending::new(link, lane), frame.encode())
+            })
+    }
+
+    pub(crate) fn sent(&mut self, sending: Sending) {
+        let (link, lane) = sending.into_parts();
+        self.links.sent(link, lane);
     }
 
     #[must_use]

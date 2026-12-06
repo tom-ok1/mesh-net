@@ -8,7 +8,7 @@ pub mod node_side;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LIVENESS, LaneIndex, LinkId, ORDERED, PublishDrop, Run,
+    Config, Counters, Diagnostic, Event, LIVENESS, LinkId, ORDERED, PublishDrop, Run, Sending,
     Time, Timeout,
 };
 use messaging_wire::{
@@ -186,13 +186,18 @@ impl Harness {
         Ok(frames)
     }
 
-    /// Every frame link `raw` takes now on `lane` alone, in order.
-    fn take_lane(&mut self, raw: u64, lane: LaneIndex) -> TestResult<Vec<Frame>> {
-        let mut frames = Vec::new();
-        while let Some(bytes) = self.node.poll_transmit_on(self.now, link(raw), lane) {
-            frames.push(Frame::decode(&bytes)?);
-        }
-        Ok(frames)
+    /// The next frame link `raw` takes now, which it is still sending: its kind, and
+    /// the lane that sends nothing more until the test gives it back in `sent`.
+    fn start(&mut self, raw: u64) -> TestResult<Option<(Sending, &'static str)>> {
+        let Some((sending, bytes)) = self.node.poll_sending(self.now, link(raw)) else {
+            return Ok(None);
+        };
+        Ok(Some((sending, kind(&Frame::decode(&bytes)?))))
+    }
+
+    /// Link `raw` wrote the frame it took with `sending`.
+    fn sent(&mut self, sending: Sending) {
+        self.node.sent(self.now, sending);
     }
 
     fn counters(&self) -> Counters {
@@ -1235,31 +1240,82 @@ fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
 }
 
 /// A link's Hello rides the liveness lane alone, its LSA requests, LSAs, messages and
-/// publishes the ordered lane: a lane offers its own frames in their order and none of
-/// the other lane's, which still wait.
+/// publishes the ordered lane. A lane that is sending a frame offers no other until
+/// the link says that frame is sent: with a Hello and an LSA request on the link, the
+/// link takes nothing more, though an LSA, a request and a publish wait.
 #[test]
-fn each_lane_offers_only_its_own_kinds_of_frame() -> TestResult {
-    let liveness = ["hello"];
-    let ordered = ["lsa-request", "lsa", "data", "publish"];
-
+fn a_lane_that_is_sending_offers_nothing_until_its_frame_is_sent() -> TestResult {
     let mut h = every_kind_waiting_on_link_1()?;
-    let first = h.take_lane(1, ORDERED)?;
-    let then = h.take_lane(1, LIVENESS)?;
-    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), ordered);
-    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), liveness);
-
-    let mut h = every_kind_waiting_on_link_1()?;
-    let first = h.take_lane(1, LIVENESS)?;
-    let then = h.take_lane(1, ORDERED)?;
-    assert_eq!(first.iter().map(kind).collect::<Vec<_>>(), liveness);
-    assert_eq!(then.iter().map(kind).collect::<Vec<_>>(), ordered);
+    let (hello, first) = h.start(1)?.ok_or("no first frame")?;
+    let (asking, second) = h.start(1)?.ok_or("no second frame")?;
+    assert_eq!((hello.lane(), first), (LIVENESS, "hello"));
+    assert_eq!((asking.lane(), second), (ORDERED, "lsa-request"));
+    assert_eq!(h.start(1)?, None);
+    h.sent(hello);
+    h.sent(asking);
     Ok(())
 }
 
-/// A link that asks the lanes in `LANES` order for each frame takes every kind of
+/// While the ordered lane sends one long frame, the liveness lane sends every Hello
+/// the link comes to owe; the ordered lane's next frame, the LSA that waited behind
+/// it, follows only once the long one is sent.
+#[test]
+fn hellos_leave_while_the_ordered_lane_is_still_sending() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    let (long, _) = h.start(1)?.ok_or("no LSA request")?;
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.hello(1, true);
+    h.node.handle_timeout(h.now);
+    let (hello, next) = h.start(1)?.ok_or("no second Hello")?;
+    assert_eq!((hello.lane(), next), (LIVENESS, "hello"));
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+
+    h.sent(long);
+    let mut rest = Vec::new();
+    while let Some((sending, kind)) = h.start(1)? {
+        assert_eq!(sending.lane(), ORDERED);
+        h.sent(sending);
+        rest.push(kind);
+    }
+    assert_eq!(rest.first(), Some(&"lsa"), "{rest:?}");
+    Ok(())
+}
+
+/// A lane of one link that is sending does not hold back another link, nor the same
+/// lane of a link that comes up later.
+#[test]
+fn a_lane_that_is_sending_holds_back_its_own_link_only() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    let (other, kind) = h.start(2)?.ok_or("link 2 took nothing")?;
+    assert_eq!((other.lane(), kind), (LIVENESS, "hello"));
+    h.sent(hello);
+    h.sent(other);
+    Ok(())
+}
+
+/// Saying twice that a lane is sent is not possible, and saying it of a link that
+/// has ended changes nothing: the links that remain send as before.
+#[test]
+fn a_frame_sent_on_a_link_that_ended_changes_nothing() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    h.node.link_down(h.now, link(1));
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+    assert_eq!(h.start(2)?.map(|(_, kind)| kind), Some("hello"));
+    Ok(())
+}
+
+/// A link that has sent each frame before it takes the next takes every kind of
 /// frame in the order of S1: Hello, LSA request, LSA, message, publish.
 #[test]
-fn asking_the_lanes_in_order_takes_the_kinds_of_frame_in_their_order() -> TestResult {
+fn a_link_that_sends_each_frame_at_once_takes_the_kinds_of_frame_in_their_order() -> TestResult {
     let mut h = every_kind_waiting_on_link_1()?;
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),

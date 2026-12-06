@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_proto::{
-    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LANES, LaneIndex,
-    LinkKind, StaticId,
+    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LaneIndex, LinkKind,
+    Sending, StaticId,
 };
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
@@ -199,14 +199,15 @@ struct InFlight {
     application: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OnAir {
     seq: u64,
     micro_bytes_left: u64,
     frame: Option<InFlight>,
+    sending: Sending,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct Sender {
     since_us: u64,
     on_air: BTreeMap<LaneIndex, OnAir>,
@@ -1611,11 +1612,9 @@ impl Sim {
         let now = self.now;
         let mut fed = false;
         let Some(rate) = self.rates.get(&link).copied() else {
-            while let Some(on_air) = self.transmit(i, link, local, LANES) {
+            while let Some(on_air) = self.transmit(i, link, local) {
                 fed = true;
-                if let Some(frame) = on_air.frame {
-                    self.launch(on_air.seq, frame, now);
-                }
+                self.crossed(i, on_air, now);
             }
             return fed;
         };
@@ -1623,7 +1622,11 @@ impl Sim {
         let tick_end_us = now_us.saturating_add(1_000);
         self.cross(i, link, rate, now_us);
         loop {
-            fed |= self.fill_idle_lanes(i, link, local);
+            while let Some(on_air) = self.transmit(i, link, local) {
+                fed = true;
+                let sender = self.senders.entry((link, i)).or_default();
+                sender.on_air.insert(on_air.sending.lane(), on_air);
+            }
             match self
                 .senders
                 .get(&(link, i))
@@ -1637,26 +1640,20 @@ impl Sim {
         fed
     }
 
-    fn fill_idle_lanes(&mut self, i: usize, link: LinkId, local: LinkId) -> bool {
-        let mut filled = false;
-        for lane in LANES {
-            let idle = self
-                .senders
-                .get(&(link, i))
-                .is_some_and(|s| !s.on_air.contains_key(&lane));
-            if !idle {
-                continue;
-            }
-            let Some(on_air) = self.transmit(i, link, local, [lane]) else {
-                continue;
-            };
-            filled = true;
-            let Some(sender) = self.senders.get_mut(&(link, i)) else {
-                return filled;
-            };
-            sender.on_air.insert(lane, on_air);
+    fn crossed(&mut self, i: usize, on_air: OnAir, sent: Time) {
+        let OnAir {
+            seq,
+            frame,
+            sending,
+            ..
+        } = on_air;
+        if let Some(frame) = frame {
+            self.launch(seq, frame, sent);
         }
-        filled
+        let now = self.now;
+        if let Some(core) = self.nodes.get_mut(i) {
+            core.sent(now, sending);
+        }
     }
 
     fn wake_when_next_done(&mut self, i: usize, link: LinkId, rate: NonZeroU64) {
@@ -1687,9 +1684,7 @@ impl Sim {
             let done = sender.advance(at_us, rate);
             let sent = Time::from_millis(at_us.div_ceil(1_000));
             for on_air in done {
-                if let Some(frame) = on_air.frame {
-                    self.launch(on_air.seq, frame, sent);
-                }
+                self.crossed(i, on_air, sent);
             }
             if due_us.is_none() {
                 return;
@@ -1697,19 +1692,12 @@ impl Sim {
         }
     }
 
-    fn transmit(
-        &mut self,
-        i: usize,
-        link: LinkId,
-        local: LinkId,
-        lanes: impl IntoIterator<Item = LaneIndex>,
-    ) -> Option<OnAir> {
+    fn transmit(&mut self, i: usize, link: LinkId, local: LinkId) -> Option<OnAir> {
         let now = self.now;
-        let bytes = self.nodes.get_mut(i).and_then(|core| {
-            lanes
-                .into_iter()
-                .find_map(|lane| core.poll_transmit(now, local, lane))
-        })?;
+        let (sending, bytes) = self
+            .nodes
+            .get_mut(i)
+            .and_then(|core| core.poll_transmit(now, local))?;
         let frame = Frame::decode(&bytes).ok();
         if let Some(Frame::Lsa(lsa)) = &frame {
             self.count_origination(i, lsa.body.origin, lsa.body.seq);
@@ -1730,6 +1718,7 @@ impl Sim {
             seq,
             micro_bytes_left,
             frame: self.carry(i, link, bytes, cargo),
+            sending,
         })
     }
 

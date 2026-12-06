@@ -206,15 +206,20 @@ adjacent.
 messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
 messages and publishes ride `ORDERED`, and the queue offers them in that order, so a
 message or a publish never overtakes an LSA that waited for the same peer. An LSA queued
-while a long message is crossing waits until that message has crossed. messaging-runtime
-sends each lane on the lane of the link with its number, through a sender of its own,
-and asks a lane for its next frame only once that sender has written the one before, so
-a Hello does not wait behind a long message. That every lane of `LANES` is a lane of a
-link is checked when messaging-runtime is compiled. messaging-sim models a link
-with a rate as lanes that share it: each lane of each end has at most one frame on the
-link and is asked for its next frame only once that one has crossed, and the lanes with
-a frame on the link each send at an equal share of the rate. A link without a rate
-sends every frame at once, asking the lanes in `LANES` order.
+while a long message is crossing waits until that message has crossed. A lane of a link
+sends one frame at a time, and `Core` holds which lanes are sending, in the ledger with
+the rest of what is true of the link: `poll_transmit` gives the next frame of a lane that
+is not sending together with a `Sending`, the lane sends nothing more until its driver
+gives that `Sending` back in `sent`, and so a Hello does not wait behind a long message.
+A `Sending` is made only by `Core` and cannot be copied, so a driver can neither free a
+lane it did not send on nor free one twice; a restart keeps the lanes that were sending,
+whose frames are still on their links. messaging-runtime hands each frame, with its
+`Sending`, to the writer of the lane of the link with that number, which gives the
+`Sending` back once it has written the frame. That every lane of `LANES` is a lane of a
+link is checked when messaging-runtime is compiled. messaging-sim models a link with a
+rate as lanes that share it: the lanes with a frame on the link each send at an equal
+share of the rate, and a frame's `Sending` goes back once the frame has crossed. On a
+link without a rate every frame crosses at once.
 
 ## <a id="tracing"></a>Tracing
 

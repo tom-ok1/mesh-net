@@ -11,7 +11,7 @@ use model::Counters;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
-use crate::node::{self, LaneIndex, LinkId, Node, Run, TooManySubscriptions};
+use crate::node::{self, LinkId, Node, Run, Sending, TooManySubscriptions};
 use crate::peering::{
     AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
     PeeringOutput, StaticId,
@@ -223,10 +223,15 @@ impl Core {
             .map_or(node, |peering| node.min(peering))
     }
 
-    pub fn poll_transmit(&mut self, now: Time, link: LinkId, lane: LaneIndex) -> Option<Vec<u8>> {
-        let bytes = self.node.poll_transmit(now, link, lane);
+    pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
+        let taken = self.node.poll_transmit(now, link);
         self.settle(now);
-        bytes
+        taken
+    }
+
+    pub fn sent(&mut self, now: Time, sending: Sending) {
+        self.node.sent(sending);
+        self.settle(now);
     }
 
     pub fn poll_output(&mut self) -> Option<CoreOutput> {

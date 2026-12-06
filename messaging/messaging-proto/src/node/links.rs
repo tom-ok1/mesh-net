@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::NodeId;
 
 use super::LinkId;
+use super::lane::LaneIndex;
 use super::queue::Queue;
 use crate::peering::AttachmentId;
 use crate::time::Time;
@@ -14,6 +15,7 @@ pub(crate) struct Link {
     pub(crate) dialed_by: NodeId,
     pub(crate) adjacent_at: Option<Time>,
     hello: Option<Hello>,
+    sending: BTreeSet<LaneIndex>,
 }
 
 impl Link {
@@ -24,6 +26,7 @@ impl Link {
             dialed_by,
             adjacent_at: None,
             hello: None,
+            sending: BTreeSet::new(),
         }
     }
 
@@ -60,6 +63,13 @@ impl Hello {
     pub(super) fn take_owed(&mut self) -> Option<bool> {
         std::mem::take(&mut self.owed).then_some(self.state != HelloState::Unheard)
     }
+}
+
+#[derive(Debug)]
+pub(super) struct Sender<'a> {
+    pub(super) hello: &'a mut Hello,
+    pub(super) busy: &'a mut BTreeSet<LaneIndex>,
+    pub(super) queue: Option<&'a mut Queue>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,16 +195,26 @@ impl Links {
         }
     }
 
-    pub(super) fn sending(&mut self, id: LinkId) -> Option<(&mut Hello, Option<&mut Queue>)> {
+    pub(super) fn sending(&mut self, id: LinkId) -> Option<Sender<'_>> {
         let peer = self.peer(id)?;
         let selected = self.link(peer) == Some(id);
         let Self { by_id, adjacencies } = self;
-        let hello = by_id.get_mut(&id)?.hello.as_mut()?;
+        let link = by_id.get_mut(&id)?;
         let queue = adjacencies
             .get_mut(&peer)
             .filter(|_| selected)
             .map(|adjacency| &mut adjacency.queue);
-        Some((hello, queue))
+        Some(Sender {
+            hello: link.hello.as_mut()?,
+            busy: &mut link.sending,
+            queue,
+        })
+    }
+
+    pub(super) fn sent(&mut self, id: LinkId, lane: LaneIndex) {
+        if let Some(link) = self.by_id.get_mut(&id) {
+            link.sending.remove(&lane);
+        }
     }
 
     pub(super) fn runs_hello(&self, id: LinkId) -> bool {

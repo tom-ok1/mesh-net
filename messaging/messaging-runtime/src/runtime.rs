@@ -12,7 +12,7 @@ use messaging_link::{
 use messaging_proto::{
     AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, DialFailure, DialTarget, LANES,
     LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, PublishDrop, Refused,
-    StaticId, Timeout, Unroutable,
+    Sending, StaticId, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -242,8 +242,7 @@ enum Input<S, R> {
         bytes: Vec<u8>,
     },
     Sent {
-        link: LinkId,
-        lane: LaneIndex,
+        sending: Sending,
     },
     Down {
         link: LinkId,
@@ -272,8 +271,7 @@ struct Attached {
 }
 
 struct Outbox {
-    frames: mpsc::Sender<Vec<u8>>,
-    busy: bool,
+    frames: mpsc::Sender<(Sending, Vec<u8>)>,
     writer: AbortHandle,
 }
 
@@ -774,15 +772,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 }
                 self.core.receive(now, link, &bytes);
             }
-            Input::Sent { link, lane } => {
-                let outbox = self
-                    .links
-                    .get_mut(&link)
-                    .and_then(|attached| attached.lanes.get_mut(&lane));
-                if let Some(outbox) = outbox {
-                    outbox.busy = false;
-                }
-            }
+            Input::Sent { sending } => self.core.sent(now, sending),
             Input::Down { link, error } => {
                 self.link_failed(link, Reason::Link(error.kind()), Some(&error));
             }
@@ -816,17 +806,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 let (frames, queue) = mpsc::channel(1);
                 let writer = self.tasks.spawn(write_loop(
                     id,
-                    lane,
                     link.sender.lane(on_link),
                     queue,
                     Arc::clone(&unsent),
                     self.events.clone(),
                 ));
-                let outbox = Outbox {
-                    frames,
-                    busy: false,
-                    writer,
-                };
+                let outbox = Outbox { frames, writer };
                 (lane, outbox)
             })
             .collect();
@@ -964,19 +949,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 span,
                 ..
             } = attached;
-            for (lane, outbox) in lanes {
-                if outbox.busy {
-                    continue;
-                }
-                let Some(bytes) = self.core.poll_transmit(now, *link, *lane) else {
-                    continue;
-                };
+            while let Some((sending, bytes)) = self.core.poll_transmit(now, *link) {
                 progressed = true;
                 trace!(parent: &*span, len = bytes.len(), "frame queued");
                 unsent.fetch_add(1, Ordering::SeqCst);
-                if outbox.frames.try_send(bytes).is_ok() {
-                    outbox.busy = true;
-                } else {
+                let queued = lanes
+                    .get(&sending.lane())
+                    .is_some_and(|outbox| outbox.frames.try_send((sending, bytes)).is_ok());
+                if !queued {
                     gone.push(*link);
                     break;
                 }
@@ -1379,19 +1359,18 @@ async fn read_loop<S, R: LinkReceiver>(
 
 async fn write_loop<L: LaneSender, S, R>(
     link: LinkId,
-    lane: LaneIndex,
     mut sender: L,
-    mut queue: mpsc::Receiver<Vec<u8>>,
+    mut queue: mpsc::Receiver<(Sending, Vec<u8>)>,
     unsent: Arc<AtomicU64>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
-    while let Some(message) = queue.recv().await {
+    while let Some((sending, message)) = queue.recv().await {
         if let Err(error) = sender.send(message).await {
             drop(events.send(Input::Down { link, error }).await);
             return;
         }
         unsent.fetch_sub(1, Ordering::SeqCst);
-        if events.send(Input::Sent { link, lane }).await.is_err() {
+        if events.send(Input::Sent { sending }).await.is_err() {
             return;
         }
     }

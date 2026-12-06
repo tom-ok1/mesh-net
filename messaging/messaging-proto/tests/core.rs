@@ -3,7 +3,7 @@ mod members;
 use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, public_key};
-use messaging_proto::{Config, Core, CoreConfig, LinkKind, PeeringConfig, Run, Time};
+use messaging_proto::{Config, Core, CoreConfig, LIVENESS, LinkKind, PeeringConfig, Run, Time};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -62,5 +62,37 @@ fn a_link_id_is_never_given_twice() -> TestResult {
         while core.poll_output().is_some() {}
     }
     assert!(given.len() > 1);
+    Ok(())
+}
+
+#[test]
+fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestResult {
+    let trusted = members::members(&[1, 2])?;
+    let mut core = Core::new(
+        CoreConfig {
+            key: NodeKey::new([1; 32], &trusted)?,
+            members: trusted,
+            protocol: TIGHT,
+            peering: PEERING,
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?;
+    let (link, _) = core
+        .link_up(Time::ZERO, &public_key([2; 32]), None, LinkKind::Accepted)
+        .map_err(|refused| format!("{refused:?}"))?;
+    let (hello, _) = core.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
+    assert_eq!(hello.lane(), LIVENESS);
+
+    core.restart(Time::ZERO, 2, Run::from_raw(2));
+    assert_eq!(core.poll_transmit(Time::ZERO, link), None);
+    core.sent(Time::ZERO, hello);
+    let (again, _) = core
+        .poll_transmit(Time::ZERO, link)
+        .ok_or("no Hello after the restart")?;
+    assert_eq!(again.lane(), LIVENESS);
+    core.sent(Time::ZERO, again);
     Ok(())
 }
