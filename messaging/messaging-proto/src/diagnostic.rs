@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use messaging_wire::{ChannelId, NodeId, RequestId};
+use messaging_wire::{ChannelId, NodeId, RequestId, Topic};
 use model::Counters;
 
 use crate::node::{LinkId, Output};
@@ -187,6 +187,12 @@ pub enum Diagnostic {
         responses: u64,
         notifications: u64,
     },
+    NoSubscriber {
+        topic: Topic,
+    },
+    LinkRefused {
+        peer: NodeId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -231,6 +237,8 @@ impl Tally {
             Diagnostic::LsaRequestAnswered { .. } => counters.lsa_requests_answered += 1,
             Diagnostic::LsaRequestForwarded { .. } => counters.lsa_requests_forwarded += 1,
             Diagnostic::LsaRequestDropped { .. } => counters.lsa_requests_dropped += 1,
+            Diagnostic::NoSubscriber { .. } => counters.publishes_without_subscriber += 1,
+            Diagnostic::LinkRefused { .. } => counters.links_refused += 1,
         }
         outputs.push_back(Output::Diagnostic(diagnostic));
     }

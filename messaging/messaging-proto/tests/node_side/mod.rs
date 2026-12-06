@@ -141,6 +141,11 @@ impl NodeSide {
         self.core.next_hop(dst).map(|given| self.name(given))
     }
 
+    #[must_use]
+    pub fn reachable(&self) -> BTreeSet<NodeId> {
+        self.core.reachable().collect()
+    }
+
     pub fn handle_timeout(&mut self, now: Time) {
         self.core.handle_timeout(now);
     }
@@ -180,8 +185,8 @@ impl NodeSide {
         self.core.notify(now, dst, channel, payload)
     }
 
-    pub fn abandon(&mut self, now: Time, request: RequestId) {
-        self.core.abandon(now, request);
+    pub fn abandon(&mut self, now: Time, request: RequestId) -> bool {
+        self.core.abandon(now, request)
     }
 
     pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {

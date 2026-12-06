@@ -159,6 +159,7 @@ impl Core {
             .peering
             .link_up(now, id, peer, attachment, kind, self.node.links())
         else {
+            self.node.refused(peer);
             self.settle(now);
             return Err(Refused::NeighbourLimit { peer });
         };
@@ -262,9 +263,10 @@ impl Core {
         result
     }
 
-    pub fn abandon(&mut self, now: Time, request: RequestId) {
-        self.node.abandon(request);
+    pub fn abandon(&mut self, now: Time, request: RequestId) -> bool {
+        let pending = self.node.abandon(request);
         self.settle(now);
+        pending
     }
 
     pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
@@ -323,6 +325,13 @@ impl Core {
     #[must_use]
     pub fn next_hop(&self, dst: &NodeId) -> Option<LinkId> {
         self.node.next_hop(*dst)
+    }
+
+    pub fn reachable(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.node
+            .lsdb()
+            .map(|body| body.origin)
+            .filter(|origin| self.node.next_hop(*origin).is_some())
     }
 
     #[must_use]
