@@ -3,7 +3,9 @@ mod members;
 use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, public_key};
-use messaging_proto::{Config, Core, CoreConfig, LinkKind, PeeringConfig, Run, Time};
+use messaging_proto::{
+    Config, Core, CoreConfig, CoreOutput, Diagnostic, LinkKind, PeeringConfig, Refused, Run, Time,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -62,5 +64,52 @@ fn a_link_id_is_never_given_twice() -> TestResult {
         while core.poll_output().is_some() {}
     }
     assert!(given.len() > 1);
+    Ok(())
+}
+
+#[test]
+fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_is_not_counted()
+-> TestResult {
+    let trusted = members::members(&[1, 2, 3, 4])?;
+    let mut core = Core::new(
+        CoreConfig {
+            key: NodeKey::new([1; 32], &trusted)?,
+            members: trusted,
+            protocol: TIGHT,
+            peering: PEERING,
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?;
+    for seed in [2, 3] {
+        assert!(
+            core.link_up(
+                Time::ZERO,
+                &public_key([seed; 32]),
+                None,
+                LinkKind::Accepted
+            )
+            .is_ok()
+        );
+    }
+    while core.poll_output().is_some() {}
+    let third = public_key([4; 32]);
+    let peer = core.membership().node_of(&third).ok_or("4 is no member")?;
+
+    assert_eq!(
+        core.link_up(Time::ZERO, &third, None, LinkKind::Accepted),
+        Err(Refused::NeighbourLimit { peer })
+    );
+    let outputs: Vec<CoreOutput> = std::iter::from_fn(|| core.poll_output()).collect();
+    assert!(outputs.contains(&CoreOutput::Diagnostic(Diagnostic::LinkRefused { peer })));
+    assert_eq!(core.counters().links_refused, 1);
+
+    assert_eq!(
+        core.link_up(Time::ZERO, &public_key([9; 32]), None, LinkKind::Accepted),
+        Err(Refused::Untrusted)
+    );
+    assert_eq!(core.counters().links_refused, 1);
     Ok(())
 }

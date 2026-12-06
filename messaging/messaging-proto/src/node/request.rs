@@ -154,10 +154,12 @@ impl Node {
         Ok(())
     }
 
-    pub(crate) fn abandon(&mut self, request: RequestId) {
-        if self.requests.remove(request).is_some() {
+    pub(crate) fn abandon(&mut self, request: RequestId) -> bool {
+        let pending = self.requests.remove(request).is_some();
+        if pending {
             self.remove_copies(request, false);
         }
+        pending
     }
 
     #[must_use]

@@ -216,6 +216,10 @@ impl Node {
         self.after_input(now);
     }
 
+    pub(crate) fn refused(&mut self, peer: NodeId) {
+        self.diagnose(Diagnostic::LinkRefused { peer });
+    }
+
     #[must_use]
     pub(crate) fn link_down(&mut self, now: Time, id: LinkId) -> Option<Link> {
         let (link, ended) = self.links.remove(id)?;
@@ -255,6 +259,7 @@ impl Node {
         let me = self.node_id();
         let tree = self.delivery_tree(me, &topic);
         if tree.is_empty() {
+            self.diagnose(Diagnostic::NoSubscriber { topic });
             return None;
         }
         self.publish_seq = self.publish_seq.saturating_add(1);

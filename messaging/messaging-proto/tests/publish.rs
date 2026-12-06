@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
+    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
 };
 use messaging_wire::{
@@ -251,10 +251,14 @@ fn publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq()
             .publish(h.now, topic()?, Payload::new(b"x".to_vec())?),
         None
     );
-    assert!(
-        h.drain().is_empty(),
-        "a publish nobody subscribes to went out"
+    assert_eq!(
+        h.drain(),
+        [Output::Diagnostic(Diagnostic::NoSubscriber {
+            topic: topic()?
+        })],
+        "a publish nobody subscribes to went out or went uncounted"
     );
+    assert_eq!(h.node.counters().publishes_without_subscriber, 1);
 
     h.lsa(2, 2, &[0], &["seven"])?;
     h.drain();

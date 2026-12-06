@@ -910,7 +910,14 @@ fn an_abandoned_request_gives_no_result_and_sends_no_further_copy() -> TestResul
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
-    h.node.abandon(h.now, id);
+    assert!(
+        h.node.abandon(h.now, id),
+        "a pending request was not abandoned"
+    );
+    assert!(
+        !h.node.abandon(h.now, id),
+        "a request abandoned twice was pending the second time"
+    );
     assert_eq!(h.node.pending_requests(), 0);
     let at_once = h.drain();
     assert!(copies(&at_once).is_empty(), "the waiting copy was sent");

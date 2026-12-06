@@ -287,8 +287,6 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     events_out: VecDeque<Event>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
-    publishes_without_subscriber: u64,
-    links_refused: u64,
     notices_dropped: u64,
     announcements_dropped: u64,
     frames_handed_at_link_end: u64,
@@ -345,9 +343,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn abandon(&mut self, request: RequestId) {
         let _node = self.span.clone().entered();
-        let pending = self.core.pending_requests();
-        self.core.abandon(self.clock.now(), request);
-        let abandoned = self.core.pending_requests() < pending;
+        let abandoned = self.core.abandon(self.clock.now(), request);
         self.flush();
         if abandoned && let Some(span) = self.requests.remove(&request) {
             debug!(parent: &span, "request abandoned");
@@ -417,9 +413,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let len = payload.as_bytes().len();
         let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| topic.clone());
         let seq = self.core.publish(self.clock.now(), topic, payload);
-        if seq.is_none() {
-            self.publishes_without_subscriber += 1;
-        }
         match (seq, traced) {
             (Some(seq), Some(topic)) => debug!(
                 origin = %self.core.node_id(),
@@ -461,24 +454,17 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     }
 
     fn status(&self) -> Status {
-        let known: Vec<NodeId> = self.core.lsdb().map(|body| body.origin).collect();
-        let reachable = known
-            .iter()
-            .copied()
-            .filter(|id| self.core.next_hop(id).is_some())
-            .collect();
-        let discovered = self.core.known().copied().collect();
         let counters = self.core.counters();
         Status {
             node_id: self.core.node_id(),
             adjacent: self.core.adjacent_peers().into_iter().collect(),
-            reachable,
-            known,
-            discovered,
+            reachable: self.core.reachable().collect(),
+            known: self.core.lsdb().map(|body| body.origin).collect(),
+            discovered: self.core.known().copied().collect(),
             subscriptions: self.core.subscriptions().count(),
-            publishes_without_subscriber: self.publishes_without_subscriber,
+            publishes_without_subscriber: counters.publishes_without_subscriber,
             publishes_dropped: counters.publishes_dropped,
-            links_refused: self.links_refused,
+            links_refused: counters.links_refused,
             notices_dropped: self.notices_dropped,
             announcements_dropped: self.announcements_dropped,
             links_ended_full_queue: counters.links_ended_full_queue,
@@ -577,8 +563,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             events_out: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
-            publishes_without_subscriber: 0,
-            links_refused: 0,
             notices_dropped: 0,
             announcements_dropped: 0,
             frames_handed_at_link_end: 0,
@@ -807,7 +791,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn refused(&mut self, peer: NodeId, kind: LinkKind) {
-        self.links_refused += 1;
         warn!(
             peer = %peer,
             source = source(kind),
@@ -1054,6 +1037,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::LsaRequestAnswered { .. }
             | Diagnostic::LsaRequestForwarded { .. }
             | Diagnostic::LsaRequestDropped { .. } => self.pulled(diagnostic),
+            Diagnostic::NoSubscriber { .. } | Diagnostic::LinkRefused { .. } => {}
         }
     }
 
@@ -1127,7 +1111,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::CopyExpired { .. }
             | Diagnostic::CopyEnded { .. }
             | Diagnostic::LinkFull { .. }
-            | Diagnostic::UnsentAtLinkEnd { .. } => {}
+            | Diagnostic::UnsentAtLinkEnd { .. }
+            | Diagnostic::NoSubscriber { .. }
+            | Diagnostic::LinkRefused { .. } => {}
         }
     }
 
@@ -1212,7 +1198,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::LsaRequestAnswered { .. }
             | Diagnostic::LsaRequestForwarded { .. }
             | Diagnostic::LsaRequestDropped { .. }
-            | Diagnostic::LinkFull { .. } => {}
+            | Diagnostic::LinkFull { .. }
+            | Diagnostic::NoSubscriber { .. }
+            | Diagnostic::LinkRefused { .. } => {}
         }
     }
 

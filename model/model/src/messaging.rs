@@ -54,6 +54,8 @@ pub struct Counters {
     pub lsa_requests_answered: u64,
     pub lsa_requests_forwarded: u64,
     pub lsa_requests_dropped: u64,
+    pub publishes_without_subscriber: u64,
+    pub links_refused: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

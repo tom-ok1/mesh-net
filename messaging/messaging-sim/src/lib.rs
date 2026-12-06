@@ -2014,6 +2014,8 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::LsaRequestAnswered { .. } => tally.lsa_requests_answered += 1,
         Diagnostic::LsaRequestForwarded { .. } => tally.lsa_requests_forwarded += 1,
         Diagnostic::LsaRequestDropped { .. } => tally.lsa_requests_dropped += 1,
+        Diagnostic::NoSubscriber { .. } => tally.publishes_without_subscriber += 1,
+        Diagnostic::LinkRefused { .. } => tally.links_refused += 1,
     }
 }
 
@@ -2045,7 +2047,9 @@ fn on_wire(mut diagnostic: Diagnostic, wire: impl Fn(LinkId) -> LinkId) -> Diagn
         | Diagnostic::CopyReplaced { .. }
         | Diagnostic::ResponseReplaced { .. }
         | Diagnostic::CopyExpired { .. }
-        | Diagnostic::CopyEnded { .. } => {}
+        | Diagnostic::CopyEnded { .. }
+        | Diagnostic::NoSubscriber { .. }
+        | Diagnostic::LinkRefused { .. } => {}
     }
     diagnostic
 }
