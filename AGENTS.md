@@ -42,6 +42,11 @@ Read docs/architecture.md before adding a dependency or crossing a crate boundar
 
 - messaging-proto and coordination-proto never touch time, randomness, sockets or tasks; they are inputs and outputs.
 - messaging-runtime is generic over the messaging-link contract. Only messaging-node picks a concrete link.
+- messaging-runtime and messaging-sim decide nothing. Each drives one `messaging_proto::Machine` per node: it turns
+  what happened (a link came up or went down, bytes arrived, a timer fired) into one call, and carries out what the
+  machine gives back. What one part of the protocol must tell another (`Node`, `Peering`) is said inside messaging-proto,
+  so the simulator replays the decisions the runtime runs. If a driver needs state or an `if` to decide what to tell
+  the machine, that state and that decision belong in messaging-proto.
 - model is pure: no workspace dependency, no tokio, no frame. Its trait `Messaging` is the port: messaging-runtime's
   `LinkRuntime` implements it, messaging-node hands a started node out as `Box<dyn Messaging>`.
 - Dependencies point downward only, and any crate may depend on model. Coordination reaches the messaging layer

@@ -33,13 +33,13 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 |-------|------|---------------------------|
 | messaging-wire | Frame encoding/decoding, `MeshId` and the encoding of a `MemberRecord`. Pure. | model |
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs. Pure. | messaging-wire |
-| messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
+| messaging-proto | Protocol state machines. Sans-IO. `Machine` is one node's protocol whole, the only one a driver drives: it holds `Node` (routing, requests, publish) and `Peering` (which links to have) and says to each what the other must hear | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed | messaging-link |
-| messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
-| messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
+| messaging-runtime | Drives one `Machine` of messaging-proto over any messaging-link, and decides nothing itself: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
+| messaging-sim | Deterministic simulator driving one `Machine` of messaging-proto per node, the calls the runtime makes | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable | model and all product crates of the messaging layer except messaging-sim |
 
 ```
@@ -221,7 +221,8 @@ without touching messaging-proto or messaging-runtime.
   again at its next announcement), enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
   the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
-  which links came up, became adjacent, failed or went down, and the concrete beacon (IPv6
+  to `Machine` which links came up, failed or went down; `Machine` admits a link with `Peering` before `Node` hears of it
+  and tells `Peering` when `Node` found it adjacent, and the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
   executes the same decisions.
 
