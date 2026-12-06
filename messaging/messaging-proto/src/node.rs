@@ -8,13 +8,14 @@ mod request;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, VerifiedLsa};
 use messaging_wire::{
     ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList,
     NodeId, Pattern, Payload, Publish, Subscriptions, Topic,
 };
-use model::Counters;
+use model::{Counters, LinkStateRecord, Route};
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
 
@@ -31,6 +32,9 @@ use crate::spf;
 use crate::time::Time;
 use crate::tree::DeliveryTree;
 use crate::window::SeenWindow;
+
+const DIGEST_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(u64);
@@ -472,6 +476,42 @@ impl Node {
 
     pub(crate) fn lsdb(&self) -> impl Iterator<Item = &LsaBody> {
         self.lsdb.values().map(|entry| entry.lsa.body())
+    }
+
+    pub(crate) fn routes(&self) -> impl Iterator<Item = Route> {
+        self.routes.iter().filter_map(|(dst, via)| {
+            Some(Route {
+                dst: *dst,
+                via: *via,
+                link: self.links.link(*via)?.as_raw(),
+            })
+        })
+    }
+
+    pub(crate) fn link_state(&self, now: Time) -> impl Iterator<Item = LinkStateRecord> {
+        self.lsdb.values().map(move |entry| {
+            let body = entry.lsa.body();
+            let left_ms = entry.expires_at.millis_since(now);
+            LinkStateRecord {
+                origin: body.origin,
+                seq: body.seq,
+                run: body.run,
+                neighbors: body.neighbors.as_slice().to_vec(),
+                subscriptions: body.subscriptions.as_slice().to_vec(),
+                age: Duration::from_millis(
+                    u64::from(entry.lsa.lifetime_ms()).saturating_sub(left_ms),
+                ),
+            }
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn link_state_digest(&self) -> u64 {
+        self.lsdb()
+            .flat_map(|body| [u64::from(body.origin.as_raw()), body.seq, body.run])
+            .fold(DIGEST_BASIS, |digest, word| {
+                (digest ^ word).wrapping_mul(DIGEST_PRIME)
+            })
     }
 
     #[must_use]

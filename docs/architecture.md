@@ -25,7 +25,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| model | The plain values of the messaging contract: `NodeId`, a node's assigned number, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError`. Pure, no encoding, no async runtime | — |
+| model | The plain values of the messaging contract: `NodeId`, a node's assigned number, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. What a node tells about itself: `LinkInfo`, `Route`, `LinkStateRecord` and `PeerCandidate`, with durations, never a time of day. The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError`. Pure, no encoding, no async runtime | — |
 
 ## Messaging crates (`messaging/`)
 
@@ -194,12 +194,18 @@ the writer of the link took the frame before, the simulator while the link is no
 sending past the current millisecond. The nodes reachable, whether an `abandon` ended a
 request, and every count `Status` reports are the core's, but for the notices and
 announcements the runtime could not queue and the frames the writer of a link still held
-when the link ended.
+when the link ended. `Core` also answers reads that change nothing, in model's plain values:
+its links, each with what waits for it (`links`), its routes (`routes`), its LSDB
+(`link_state`) and a digest of the versions the LSDB holds, the same on every node that
+holds the same versions (`link_state_digest`), and the peers it means to link to, each
+with what holds its dial back (`peering`). What says why a dial is held back is what
+decides whether to dial.
 
 What is true of a link is held once, in the ledger `Links` that `Node` owns: its peer,
-the attachment it runs over, the node that dialed it, its Hello state (unheard, one-way
-or two-way), when it last heard the peer, and when it became adjacent, the first time it
-is two-way once a frame it carried has been handled. A link enters the ledger when
+the attachment it runs over, how it came up (accepted, or dialed for a static address or
+for a discovered peer, which says which end dialed it) and when, its Hello state
+(unheard, one-way or two-way), when it last heard the peer, and when it became adjacent,
+the first time it is two-way once a frame it carried has been handled. A link enters the ledger when
 `Peering` admits it and leaves when `Core` ends it. The node runs no Hello on a link to
 itself, nor on a link that it closed and `Core` has yet to end. `Core` lends the ledger to
 `Peering` on each call. `Peering` reads it to count neighbours, find a rival and judge

@@ -7,7 +7,11 @@ mod topic;
 
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
-pub use messaging::{Counters, Messaging, NextEvent, RequestError, RuntimeError, Status};
+pub use messaging::{
+    CandidateFailure, CandidateSource, CandidateState, Counters, LinkInfo, LinkOrigin, LinkSample,
+    LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route, RuntimeError,
+    Status,
+};
 pub use topic::{MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Pattern, PatternKind, Subscriptions, Topic};
 
 pub const MAX_PAYLOAD_LEN: usize = 65_393;

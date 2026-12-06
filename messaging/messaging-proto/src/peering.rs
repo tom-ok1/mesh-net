@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
+use model::PeerCandidate;
 
 use self::announcements::Announcements;
 use self::connections::Connections;
@@ -320,6 +321,11 @@ impl Peering {
 
     pub(crate) fn known(&self) -> impl Iterator<Item = &NodeId> {
         self.announcements.known().peers()
+    }
+
+    pub(crate) fn candidates(&self, now: Time, links: &Links) -> Vec<PeerCandidate> {
+        self.connections
+            .candidates(now, self.announcements.known(), links)
     }
 
     fn dial_due(&mut self, now: Time, links: &Links) {

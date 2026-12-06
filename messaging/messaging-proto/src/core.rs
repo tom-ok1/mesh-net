@@ -6,7 +6,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::Counters;
+use model::{Counters, LinkInfo, LinkStateRecord, PeerCandidate, Route};
 
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
@@ -378,6 +378,31 @@ impl Core {
     #[must_use]
     pub fn open_channels(&self) -> usize {
         self.node.open_channels()
+    }
+
+    #[must_use]
+    pub fn links(&self, now: Time) -> Vec<LinkInfo> {
+        self.node.links().infos(now).collect()
+    }
+
+    #[must_use]
+    pub fn routes(&self) -> Vec<Route> {
+        self.node.routes().collect()
+    }
+
+    #[must_use]
+    pub fn link_state(&self, now: Time) -> Vec<LinkStateRecord> {
+        self.node.link_state(now).collect()
+    }
+
+    #[must_use]
+    pub fn peering(&self, now: Time) -> Vec<PeerCandidate> {
+        self.peering.candidates(now, self.node.links())
+    }
+
+    #[must_use]
+    pub fn link_state_digest(&self) -> u64 {
+        self.node.link_state_digest()
     }
 
     fn end(&mut self, now: Time, id: LinkId) {
