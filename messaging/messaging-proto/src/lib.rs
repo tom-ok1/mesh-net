@@ -10,7 +10,7 @@ mod time;
 mod tree;
 mod window;
 
-pub use self::core::{CloseReason, Core, CoreConfig, CoreConfigError, CoreOutput, Refused};
+pub use self::core::{Core, CoreConfig, CoreConfigError, CoreOutput, Refused};
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{
@@ -19,7 +19,7 @@ pub use message::{
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::Counters;
-pub use node::{LinkId, Run, TooManySubscriptions};
+pub use node::{CloseReason, LinkId, Run, TooManySubscriptions};
 pub use peering::{
     AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };

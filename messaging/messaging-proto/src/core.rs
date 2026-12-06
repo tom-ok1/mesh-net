@@ -11,20 +11,13 @@ use model::Counters;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
-use crate::node::{self, LinkId, Node, Run, TooManySubscriptions};
+use crate::node::{self, CloseReason, LinkId, Node, Run, TooManySubscriptions};
 use crate::peering::{
     AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
     PeeringOutput, StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseReason {
-    Dead,
-    FullQueue,
-    Replaced,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreOutput {
@@ -376,27 +369,16 @@ impl Core {
 
     fn take_node_outputs(&mut self) -> (bool, Vec<LinkId>) {
         let mut drained = false;
-        let mut full = BTreeSet::new();
         let mut ended = Vec::new();
         while let Some(output) = self.node.poll_output() {
             drained = true;
             let output = match output {
-                node::Output::Close { link } => {
-                    let reason = if full.remove(&link) {
-                        CloseReason::FullQueue
-                    } else {
-                        CloseReason::Dead
-                    };
+                node::Output::Close { link, reason } => {
                     ended.push(link);
                     CoreOutput::Close { link, reason }
                 }
                 node::Output::Event(event) => CoreOutput::Event(event),
-                node::Output::Diagnostic(diagnostic) => {
-                    if let Diagnostic::LinkFull { link } = diagnostic {
-                        full.insert(link);
-                    }
-                    CoreOutput::Diagnostic(diagnostic)
-                }
+                node::Output::Diagnostic(diagnostic) => CoreOutput::Diagnostic(diagnostic),
             };
             self.outputs.push_back(output);
         }

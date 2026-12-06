@@ -58,9 +58,16 @@ impl Run {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Dead,
+    FullQueue,
+    Replaced,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
-    Close { link: LinkId },
+    Close { link: LinkId, reason: CloseReason },
     Event(Event),
     Diagnostic(Diagnostic),
 }
@@ -308,7 +315,10 @@ impl Node {
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
-            self.outputs.push_back(Output::Close { link });
+            self.outputs.push_back(Output::Close {
+                link,
+                reason: CloseReason::Dead,
+            });
         }
         self.after_adjacency_change(now, peers);
 
@@ -365,7 +375,10 @@ impl Node {
                 };
                 self.diagnose(Diagnostic::LinkFull { link });
                 self.forget_link(ended);
-                self.outputs.push_back(Output::Close { link });
+                self.outputs.push_back(Output::Close {
+                    link,
+                    reason: CloseReason::FullQueue,
+                });
                 peers = peers.max(changed);
             }
             self.after_adjacency_change(now, peers);
