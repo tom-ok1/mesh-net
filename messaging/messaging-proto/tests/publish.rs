@@ -243,6 +243,45 @@ fn link_set(raw: &[u64]) -> BTreeSet<LinkId> {
     raw.iter().copied().map(LinkId::from_raw).collect()
 }
 
+/// An unsubscribe drops each publish waiting for the owner that no pattern it still
+/// holds matches; the other publishes and every other event wait on, in order.
+#[test]
+fn an_unsubscribe_drops_the_waiting_publishes_no_remaining_pattern_matches() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1)?;
+    h.settle();
+    h.drain();
+    let three = pattern("thr**")?;
+    h.node.subscribe(h.now, three.clone())?;
+    h.node.subscribe(h.now, pattern("fo**")?)?;
+    h.lsa(1, 1, &[0], &[])?;
+    let origin = h.id(1)?;
+    let published = |name: &str| -> TestResult<Event> {
+        Ok(Event::Published {
+            origin,
+            topic: Topic::new(name.as_bytes())?,
+            payload: name.as_bytes().to_vec(),
+        })
+    };
+    for (seq, name) in [(1, "three"), (2, "four"), (3, "thrice")] {
+        let publish = h
+            .key(1)?
+            .sign_publish(
+                seq,
+                Topic::new(name.as_bytes())?,
+                Payload::new(name.as_bytes().to_vec())?,
+                8,
+            )
+            .into_publish();
+        h.receive(1, publish);
+    }
+
+    assert_eq!(h.node.unsubscribe(h.now, &three), 2);
+    let waiting: Vec<Event> = std::iter::from_fn(|| h.node.poll_event()).collect();
+    assert_eq!(waiting, [Event::Reachable(origin), published("four")?]);
+    Ok(())
+}
+
 #[test]
 fn publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq() -> TestResult {
     let mut h = Harness::star(3, &[])?;

@@ -105,16 +105,23 @@ impl NodeSide {
         self.core.poll_transmit(now, given)
     }
 
+    /// The next output of the node, and once none is left the next event it holds
+    /// for its owner.
     pub fn poll_output(&mut self) -> Option<Output> {
-        let output = self.core.poll_output()?;
+        let Some(output) = self.core.poll_output() else {
+            return self.core.poll_event().map(Output::Event);
+        };
         Some(match output {
             CoreOutput::Close { link, .. } => Output::Close {
                 link: self.name(link),
             },
-            CoreOutput::Event(event) => Output::Event(event),
             CoreOutput::Diagnostic(diagnostic) => Output::Diagnostic(self.renamed(diagnostic)),
             other => Output::Peering(other),
         })
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.core.poll_event()
     }
 
     /// Drains the outputs, then lets every link the test brought up take every frame
@@ -205,8 +212,8 @@ impl NodeSide {
         self.core.subscribe(now, pattern)
     }
 
-    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
-        self.core.unsubscribe(now, pattern);
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> usize {
+        self.core.unsubscribe(now, pattern)
     }
 
     #[must_use]

@@ -266,7 +266,7 @@ pub struct Sim {
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
     rng: SplitMix64,
-    arrivals: VecDeque<Arrival>,
+    waiting: Vec<usize>,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
     busy_until_us: BTreeMap<(LinkId, usize), u64>,
@@ -349,7 +349,7 @@ impl Sim {
             timers,
             timer_of,
             rng,
-            arrivals: VecDeque::new(),
+            waiting: vec![0; n],
             data_fault: None,
             rates: BTreeMap::new(),
             busy_until_us: BTreeMap::new(),
@@ -1112,10 +1112,19 @@ impl Sim {
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
-        if let Some(core) = self.nodes.get_mut(i) {
-            core.unsubscribe(now, pattern);
+        if let (Some(core), Some(waiting)) = (self.nodes.get_mut(i), self.waiting.get_mut(i)) {
+            let dropped = core.unsubscribe(now, pattern);
+            *waiting = waiting.saturating_sub(dropped);
         }
         self.drain(i);
+    }
+
+    pub fn poll_event(&mut self, i: usize) -> Option<Event> {
+        let event = self.nodes.get_mut(i)?.poll_event()?;
+        if let Some(waiting) = self.waiting.get_mut(i) {
+            *waiting = waiting.saturating_sub(1);
+        }
+        Some(event)
     }
 
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
@@ -1126,16 +1135,21 @@ impl Sim {
     }
 
     pub fn next_delivery(&mut self, until: Time) -> Result<Option<Arrival>, Violation> {
-        if let Some(arrival) = self.arrivals.pop_front() {
+        if let Some(arrival) = self.take_event() {
             return Ok(Some(arrival));
         }
         let ms = until.as_millis().saturating_sub(self.now.as_millis());
         self.advance(until, ms, true)?;
-        if let Some(arrival) = self.arrivals.pop_front() {
+        if let Some(arrival) = self.take_event() {
             return Ok(Some(arrival));
         }
         self.now = self.now.max(until);
         Ok(None)
+    }
+
+    fn take_event(&mut self) -> Option<Arrival> {
+        (0..self.nodes.len())
+            .find_map(|node| self.poll_event(node).map(|event| Arrival { node, event }))
     }
 
     fn advance(&mut self, target: Time, ms: u64, stop_at_event: bool) -> Result<(), Violation> {
@@ -1218,7 +1232,7 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
-            if stop_at_event && !self.arrivals.is_empty() {
+            if stop_at_event && self.waiting.iter().any(|waiting| *waiting > 0) {
                 break;
             }
         }
@@ -1491,6 +1505,7 @@ impl Sim {
                 break;
             }
         }
+        self.log_events(i);
         self.refresh_timer(i);
     }
 
@@ -1500,7 +1515,6 @@ impl Sim {
             progressed = true;
             match output {
                 CoreOutput::Close { link, .. } => self.close(i, link),
-                CoreOutput::Event(event) => self.on_event(i, event),
                 CoreOutput::Diagnostic(diagnostic) => {
                     let diagnostic = on_wire(diagnostic, |local| {
                         self.wires.get(&(i, local)).copied().unwrap_or(local)
@@ -1515,20 +1529,25 @@ impl Sim {
         progressed
     }
 
-    fn on_event(&mut self, node: usize, event: Event) {
-        if let Event::Published {
-            origin,
-            topic,
-            payload,
-        } = &event
-            && let Some(log) = self.published.get_mut(node)
-        {
-            log.push((*origin, topic.clone(), payload.clone()));
+    fn log_events(&mut self, node: usize) {
+        let (Some(core), Some(waiting)) = (self.nodes.get(node), self.waiting.get_mut(node)) else {
+            return;
+        };
+        for event in core.events().skip(*waiting) {
+            *waiting += 1;
+            if let Event::Published {
+                origin,
+                topic,
+                payload,
+            } = event
+                && let Some(log) = self.published.get_mut(node)
+            {
+                log.push((*origin, topic.clone(), payload.clone()));
+            }
+            if let Some(log) = self.events.get_mut(node) {
+                log.push((self.now, event.clone()));
+            }
         }
-        if let Some(log) = self.events.get_mut(node) {
-            log.push((self.now, event.clone()));
-        }
-        self.arrivals.push_back(Arrival { node, event });
     }
 
     fn feed(&mut self, i: usize, link: LinkId) -> bool {
@@ -1649,7 +1668,7 @@ impl Sim {
                 );
                 self.next_event += 1;
             }
-            CoreOutput::Close { .. } | CoreOutput::Event(_) | CoreOutput::Diagnostic(_) => {}
+            CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) => {}
         }
     }
 
@@ -1878,6 +1897,9 @@ impl Sim {
         }
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = core;
+        }
+        if let Some(waiting) = self.waiting.get_mut(i) {
+            *waiting = 0;
         }
         Ok(true)
     }

@@ -401,7 +401,6 @@ impl World {
             self.record(i, &record);
             match output {
                 CoreOutput::Close { link, reason } => self.closed(i, link, reason)?,
-                CoreOutput::Event(event) => self.event(i, &event),
                 CoreOutput::Diagnostic(_) => {}
                 CoreOutput::Announce { attachment, bytes } => {
                     self.announce(i, attachment, &bytes)?;
@@ -415,6 +414,10 @@ impl World {
                     ..
                 } => self.dial_static(i, id)?,
             }
+        }
+        while let Some(event) = self.core(i)?.poll_event() {
+            self.record(i, &format!("Event({event:?})"));
+            self.event(i, &event);
         }
         Some(())
     }
@@ -895,10 +898,9 @@ impl World {
                     format!("DialStatic {{ index: {index}, addrs: {addrs:?} }}")
                 }
             }
-            CoreOutput::Close { .. }
-            | CoreOutput::Event(_)
-            | CoreOutput::Diagnostic(_)
-            | CoreOutput::Announce { .. } => format!("{output:?}"),
+            CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) | CoreOutput::Announce { .. } => {
+                format!("{output:?}")
+            }
         })
     }
 
