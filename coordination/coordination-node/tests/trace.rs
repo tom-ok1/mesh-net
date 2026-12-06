@@ -89,6 +89,7 @@ fn mesh_node(
     };
     config.neighbours.backoff_min_ms = 200;
     config.neighbours.backoff_max_ms = 400;
+    config.neighbours.probe_max_ms = 400;
     config.dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
     Ok(start_with_static(config, transport)?.node)

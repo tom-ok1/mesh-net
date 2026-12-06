@@ -247,16 +247,24 @@ without touching messaging-proto or messaging-runtime.
 - Finding neighbours follows the same split: messaging-link defines the
   `Beacon` contract (datagrams and attachment events per attachment, an attachment being
   where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
-  `Peering`, present on every node with a beacon or without, decides every dial (a static
-  address or a discovered peer, each a target with its own backoff: a link that went down
-  young doubles it, a static address that could not be reached resets it and is tried again
-  after the shortest, a discovered peer that could not be reached doubles it and is tried
-  again at its next announcement), enforces the neighbour limit, and keeps at most one link
+  `Peering`, present on every node with a beacon or without, decides every dial, of a static
+  address or a discovered peer, enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
   the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
-  which links came up, failed or went down, and the concrete beacon (IPv6
+  which links came up, failed or went down, and why a dial failed: it reached no one, or
+  its handshake failed for a key one end does not trust; the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
   executes the same decisions.
+- Each dial target has its own backoff, jittered, from `backoff_min_ms` up to
+  `backoff_max_ms`. A link that went down young doubles it; one that stayed adjacent for
+  `stable_link_ms` starts it over and is dialed again at once. A discovered peer that could
+  not be reached doubles it and is tried again at its next announcement. A static address
+  that could not be reached doubles it only up to `probe_max_ms`, so it is probed at least
+  that often and its link comes back within about that of the address, and it leaves the
+  peer it reached last to discovery until it reaches that peer again; an attachment that
+  comes up or changes its addresses dials it at once and starts its backoff over. A static
+  address whose handshake failed for a key waits `backoff_max_ms` each time: only a change
+  of configuration mends it.
 
 An embedder can also supply its own raw channels and beacon through messaging-node's
 `start_with` and `start_with_static`. messaging-link-memory

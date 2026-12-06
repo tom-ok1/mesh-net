@@ -44,6 +44,7 @@ const LINK_ENDED: VarInt = VarInt::from_u32(1);
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
+const TLS_ALERTS: std::ops::RangeInclusive<u64> = 0x100..=0x1ff;
 const INITIAL_RTT: Duration = Duration::from_secs(1);
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
@@ -229,6 +230,19 @@ fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> Lin
     LinkError::with_source(LinkErrorKind::Transport, error)
 }
 
+fn handshake_error(error: quinn::ConnectionError) -> LinkError {
+    let code = match &error {
+        quinn::ConnectionError::TransportError(error) => Some(error.code),
+        quinn::ConnectionError::ConnectionClosed(close) => Some(close.error_code),
+        _ => None,
+    };
+    if code.is_some_and(|code| TLS_ALERTS.contains(&u64::from(code))) {
+        LinkError::with_source(LinkErrorKind::Untrusted, error)
+    } else {
+        transport_error(error)
+    }
+}
+
 fn authenticated_peer(connection: &Connection) -> Result<PeerKey, LinkError> {
     connection
         .peer_identity()
@@ -269,7 +283,7 @@ impl Transport for QuinnTransport {
             .connect_with(client, *addr, SERVER_NAME)
             .map_err(transport_error)?
             .await
-            .map_err(transport_error)?;
+            .map_err(handshake_error)?;
         let peer = authenticated_peer(&connection)?;
         let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
         Ok(link(peer, connection, send, recv, gate))
@@ -302,7 +316,7 @@ async fn while_quinn_keeps<T>(
 }
 
 async fn take_stream(connection: &Connection) -> Result<(SendStream, RecvStream), LinkError> {
-    let (send, mut recv) = connection.accept_bi().await.map_err(transport_error)?;
+    let (send, mut recv) = connection.accept_bi().await.map_err(handshake_error)?;
     let mut preamble = [0u8; 1];
     recv.read_exact(&mut preamble)
         .await

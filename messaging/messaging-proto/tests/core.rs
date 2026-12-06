@@ -26,6 +26,7 @@ const PEERING: PeeringConfig = PeeringConfig {
     expiry_ms: 6_000,
     backoff_min_ms: 300,
     backoff_max_ms: 4_000,
+    probe_max_ms: 2_000,
     select_hold_ms: 200,
     max_neighbors: 2,
     stable_link_ms: 3_000,

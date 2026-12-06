@@ -74,16 +74,28 @@ async fn server_refuses_an_untrusted_dialer() {
     );
 }
 
+/// A dial whose handshake one end refuses for the other's key fails as untrusted,
+/// whichever end refused: the dialer tells it from an address that reached no one.
 #[tokio::test]
-async fn dialer_refuses_an_untrusted_server() {
-    let a = transport(1, &[1, 2]).unwrap();
-    let stranger = transport(9, &[1, 9]).unwrap();
-    let addr = stranger.local_addr().unwrap();
-    let (dialed, _accepted) = tokio::join!(
-        a.connect(&addr),
-        tokio::time::timeout(PATIENCE, stranger.accept())
-    );
-    assert!(dialed.is_err(), "dialer accepted an untrusted server");
+async fn a_dial_refused_for_a_key_fails_as_untrusted_at_either_end() -> TestResult {
+    for (dialer, server) in [((1, [1, 2]), (9, [1, 9])), ((1, [1, 9]), (9, [9, 2]))] {
+        let a = transport(dialer.0, &dialer.1)?;
+        let b = transport(server.0, &server.1)?;
+        let addr = b.local_addr()?;
+        let (dialed, _accepted) = tokio::join!(
+            tokio::time::timeout(PATIENCE, a.connect(&addr)),
+            tokio::time::timeout(PATIENCE, b.accept())
+        );
+        let refused = dialed?
+            .err()
+            .ok_or("a dial whose handshake an end refused took a link")?;
+        assert_eq!(
+            refused.kind(),
+            LinkErrorKind::Untrusted,
+            "dialer {dialer:?}, server {server:?}: {refused}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
