@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::time::Duration;
 
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
@@ -108,10 +109,23 @@ impl Lane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkSample {
+    pub rtt: Duration,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_window: u64,
+    pub mtu: u64,
+}
+
 pub trait LinkSender: Send + 'static {
     type Lane: LaneSender;
 
     fn lane(&self, lane: Lane) -> Self::Lane;
+
+    fn sample(&self) -> Option<LinkSample> {
+        None
+    }
 }
 
 pub trait LaneSender: Send + 'static {

@@ -12,7 +12,7 @@ use std::time::Duration;
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
@@ -35,6 +35,7 @@ struct MemSender {
     stalled: Arc<AtomicBool>,
     lane: Option<Lane>,
     lanes: Arc<LaneLog>,
+    sample: Arc<Mutex<Option<LinkSample>>>,
 }
 
 /// What the lanes of one end of a link began to send, each message with the lane
@@ -69,6 +70,10 @@ impl LinkSender for MemSender {
             lane: Some(lane),
             ..self.clone()
         }
+    }
+
+    fn sample(&self) -> Option<LinkSample> {
+        *self.sample.lock().ok()?
     }
 }
 
@@ -131,6 +136,9 @@ struct Net {
     attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
     attachment: Option<u32>,
+    /// What the transport of every link samples when asked, `None` while it measures
+    /// nothing.
+    sample: Arc<Mutex<Option<LinkSample>>>,
 }
 
 struct MemTransport {
@@ -190,6 +198,7 @@ impl Transport for MemTransport {
                 stalled: Arc::new(AtomicBool::new(false)),
                 lane: None,
                 lanes: Arc::new(LaneLog::default()),
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -219,6 +228,7 @@ impl Transport for MemTransport {
                 stalled,
                 lane: None,
                 lanes,
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -888,6 +898,76 @@ async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one
         "the survivor still lists {:?} {bound_ms} ms after its peer stopped",
         running.nodes[0].links()
     );
+    Ok(())
+}
+
+/// A link each runtime lists carries what the transport of the link samples at the
+/// moment the owner asks, and no sample while the transport measures nothing.
+#[tokio::test(start_paused = true)]
+async fn a_listed_link_carries_what_its_transport_samples_when_the_owner_asks() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let sample = Arc::clone(&net.lock().map_err(|_| "poisoned")?.sample);
+    let measure = |measured: Option<LinkSample>| -> TestResult {
+        *sample.lock().map_err(|_| "poisoned")? = measured;
+        Ok(())
+    };
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(7),
+        sent_packets: 11,
+        lost_packets: 2,
+        congestion_window: 4_800,
+        mtu: 1_200,
+    }))?;
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        assert!(
+            running
+                .advance_until(i, 2_000, |s| s.adjacent.contains(&peer))
+                .await?
+        );
+    }
+    let transport_of = |running: &Running, i: usize| -> TestResult<Option<model::LinkSample>> {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        Ok(link.transport)
+    };
+    for i in [0, 1] {
+        assert_eq!(
+            transport_of(&running, i)?,
+            Some(model::LinkSample {
+                rtt: Duration::from_millis(7),
+                sent_packets: 11,
+                lost_packets: 2,
+                congestion_window: 4_800,
+                mtu: 1_200,
+            }),
+            "node {i}"
+        );
+    }
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(9),
+        sent_packets: 30,
+        lost_packets: 3,
+        congestion_window: 2_400,
+        mtu: 1_280,
+    }))?;
+    assert_eq!(
+        transport_of(&running, 0)?,
+        Some(model::LinkSample {
+            rtt: Duration::from_millis(9),
+            sent_packets: 30,
+            lost_packets: 3,
+            congestion_window: 2_400,
+            mtu: 1_280,
+        })
+    );
+    measure(None)?;
+    assert_eq!(transport_of(&running, 0)?, None);
     Ok(())
 }
 

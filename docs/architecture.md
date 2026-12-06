@@ -152,7 +152,8 @@ from several tasks puts its own channel in front.
 Its owner reads what the node holds, each read paid for only when asked: `status`, the
 counts and the digest of the LSDB's versions, and `links`, `routes`, `link_state` and
 `peering`, the values `Core` gives, to which `LinkRuntime` adds, on each link, the frames
-and bytes its writers hold and have not written yet.
+and bytes its writers hold and have not written yet, and what its transport measures on
+it at that moment (`LinkSender::sample`), none from a transport that measures nothing.
 An event says how what it carries arrived and how far its node can be trusted: a
 notification names the sender it claims, a publish its verified origin and topic. The same values, without any frame, and the port are model, which
 every layer may name; a crate above the messaging layer names no other messaging
@@ -314,6 +315,10 @@ nothing to the link: inside a lane messages are reliable and keep their order, l
 wait for each other (a message on one lane is delivered while a long message on another is
 still crossing), and no order holds across lanes. Its sender hands out a sender for a lane
 (`LinkSender::lane`); two senders of one lane deliver whole messages, each its own in order.
+Its sender also samples, when asked, what the transport measures on the link
+(`LinkSender::sample`): the round-trip time, the packets sent and lost, the congestion
+window and the largest datagram. QUIC gives quinn's; a link secured over raw channels gives
+none, as a raw channel gives none.
 Its one receiver takes the messages of every lane and does not say which lane a message came
 on. A message is at most `MAX_MESSAGE_LEN` bytes, and the link never decodes it. A raw channel
 is one ordered pipe, a `LaneSender`; `Secured` gives it lanes: a lane cuts each message,

@@ -264,7 +264,8 @@ impl<S, R> Input<S, R> {
     }
 }
 
-struct Attached {
+struct Attached<S> {
+    sender: S,
     lanes: BTreeMap<LaneIndex, Outbox>,
     unwritten: Arc<Unwritten>,
     reader: AbortHandle,
@@ -291,6 +292,16 @@ impl Unwritten {
 
 fn byte_count(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+fn transport_sample(sample: messaging_link::LinkSample) -> model::LinkSample {
+    model::LinkSample {
+        rtt: sample.rtt,
+        sent_packets: sample.sent_packets,
+        lost_packets: sample.lost_packets,
+        congestion_window: sample.congestion_window,
+        mtu: sample.mtu,
+    }
 }
 
 struct Outbox {
@@ -323,7 +334,7 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     tasks: Supervisor<()>,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
     inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
-    links: BTreeMap<LinkId, Attached>,
+    links: BTreeMap<LinkId, Attached<T::Sender>>,
     started: bool,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
@@ -529,6 +540,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
                 info.queued_bytes = info
                     .queued_bytes
                     .saturating_add(unwritten.bytes.load(Ordering::SeqCst));
+                info.transport = attached.sender.sample().map(transport_sample);
             }
         }
         links
@@ -840,6 +852,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         self.links.insert(
             id,
             Attached {
+                sender: link.sender,
                 lanes,
                 unwritten,
                 reader,
