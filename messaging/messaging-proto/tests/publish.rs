@@ -1,59 +1,25 @@
 //! Publish rules (acceptance and window as
-//! in), checked by feeding one Node signed and forged Publish frames and
+//! in), checked by feeding the node side of one `Core` signed and forged Publish frames and
 //! LSAs, and inspecting what it emits.
 
 mod members;
+pub mod node_side;
 
 use std::collections::BTreeSet;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LinkId, Node, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
+    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, Run, Time,
     TooManySubscriptions,
 };
 use messaging_wire::{
     Frame, Hello, LsaBody, MAX_SUBSCRIPTIONS, NeighborList, NodeId, Pattern, Payload, Publish,
     Signature, Subscriptions, Topic,
 };
+use node_side::{NodeSide, Output};
 use proptest::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-/// What the node under test did: what it gave in an output, or a frame one of its
-/// links took.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Output {
-    Transmit { link: LinkId, bytes: Vec<u8> },
-    Close { link: LinkId },
-    Event(Event),
-    Diagnostic(Diagnostic),
-}
-
-/// Drains the outputs of `node`, then lets each of links `0..16` take every frame
-/// waiting for it at `now`, with what taking a frame gave in an output after it.
-fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
-    let mut out = Vec::new();
-    drain_outputs(node, &mut out);
-    for link in (0..16).map(LinkId::from_raw) {
-        loop {
-            let frame = node.poll_transmit(now, link);
-            drain_outputs(node, &mut out);
-            let Some(bytes) = frame else { break };
-            out.push(Output::Transmit { link, bytes });
-        }
-    }
-    out
-}
-
-fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
-    out.extend(
-        std::iter::from_fn(|| node.poll_output()).map(|output| match output {
-            messaging_proto::Output::Close { link } => Output::Close { link },
-            messaging_proto::Output::Event(event) => Output::Event(event),
-            messaging_proto::Output::Diagnostic(diagnostic) => Output::Diagnostic(diagnostic),
-        }),
-    );
-}
 
 const HOLDDOWN_MS: u64 = 1_000;
 
@@ -66,7 +32,7 @@ fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
 }
 
 struct Harness {
-    node: Node,
+    node: NodeSide,
     keys: Vec<NodeKey>,
     now: Time,
     lsa_seq: u64,
@@ -83,7 +49,7 @@ impl Harness {
             .map(|s| NodeKey::new([*s; 32], &trusted))
             .collect::<Result<_, _>>()?;
         let me = NodeKey::new([1; 32], &trusted)?;
-        let node = Node::new(
+        let node = NodeSide::new(
             me,
             trusted,
             Config::default(),
@@ -198,7 +164,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Vec<Output> {
-        take_all(&mut self.node, self.now)
+        self.node.take_all(self.now)
     }
 }
 
@@ -277,19 +243,67 @@ fn link_set(raw: &[u64]) -> BTreeSet<LinkId> {
     raw.iter().copied().map(LinkId::from_raw).collect()
 }
 
+/// An unsubscribe drops each publish waiting for the owner that no pattern it still
+/// holds matches; the other publishes and every other event wait on, in order.
+#[test]
+fn an_unsubscribe_drops_the_waiting_publishes_no_remaining_pattern_matches() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.adjacent(1, 1)?;
+    h.settle();
+    h.drain();
+    let three = pattern("thr**")?;
+    h.node.subscribe(h.now, three.clone())?;
+    h.node.subscribe(h.now, pattern("fo**")?)?;
+    h.lsa(1, 1, &[0], &[])?;
+    let origin = h.id(1)?;
+    let published = |name: &str| -> TestResult<Event> {
+        Ok(Event::Published {
+            origin,
+            topic: Topic::new(name.as_bytes())?,
+            payload: name.as_bytes().to_vec(),
+        })
+    };
+    for (seq, name) in [(1, "three"), (2, "four"), (3, "thrice")] {
+        let publish = h
+            .key(1)?
+            .sign_publish(
+                seq,
+                Topic::new(name.as_bytes())?,
+                Payload::new(name.as_bytes().to_vec())?,
+                8,
+            )
+            .into_publish();
+        h.receive(1, publish);
+    }
+
+    assert_eq!(h.node.unsubscribe(h.now, &three), 2);
+    let waiting: Vec<Event> = std::iter::from_fn(|| h.node.poll_event()).collect();
+    assert_eq!(waiting, [Event::Reachable(origin), published("four")?]);
+    Ok(())
+}
+
 #[test]
 fn publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq() -> TestResult {
     let mut h = Harness::star(3, &[])?;
-    assert_eq!(h.node.publish(topic()?, Payload::new(b"x".to_vec())?), None);
-    assert!(
-        h.drain().is_empty(),
-        "a publish nobody subscribes to went out"
+    assert_eq!(
+        h.node
+            .publish(h.now, topic()?, Payload::new(b"x".to_vec())?),
+        None
     );
+    assert_eq!(
+        h.drain(),
+        [Output::Diagnostic(Diagnostic::NoSubscriber {
+            topic: topic()?
+        })],
+        "a publish nobody subscribes to went out or went uncounted"
+    );
+    assert_eq!(h.node.counters().publishes_without_subscriber, 1);
 
     h.lsa(2, 2, &[0], &["seven"])?;
     h.drain();
     assert_eq!(
-        h.node.publish(topic()?, Payload::new(b"x".to_vec())?),
+        h.node
+            .publish(h.now, topic()?, Payload::new(b"x".to_vec())?),
         Some(1_000 * 1_000 + 1)
     );
     assert_eq!(links(&sent_publishes(&h.drain())), link_set(&[2]));
@@ -299,8 +313,8 @@ fn publish_without_a_known_subscriber_signs_and_sends_nothing_and_takes_no_seq()
 #[test]
 fn publish_goes_once_to_each_subscribing_neighbour_and_is_not_delivered_here() -> TestResult {
     let mut h = Harness::new(4)?;
-    h.adjacent(5, 1)?;
     h.adjacent(2, 1)?;
+    h.adjacent(5, 1)?;
     h.adjacent(9, 2)?;
     h.adjacent(3, 3)?;
     h.node.subscribe(h.now, pattern("seven")?)?;
@@ -310,7 +324,8 @@ fn publish_goes_once_to_each_subscribing_neighbour_and_is_not_delivered_here() -
     h.lsa(3, 3, &[0], &["other"])?;
     h.drain();
 
-    h.node.publish(topic()?, Payload::new(b"state".to_vec())?);
+    h.node
+        .publish(h.now, topic()?, Payload::new(b"state".to_vec())?);
     let outputs = h.drain();
     assert!(delivered(&outputs).is_empty(), "publish delivered locally");
     let sent = sent_publishes(&outputs);
@@ -330,7 +345,7 @@ fn publishes_take_increasing_seqs_from_the_start_time() -> TestResult {
     let mut h = Harness::star(2, &[(1, &["**"])])?;
     let mut sent = Vec::new();
     for _ in 0..3 {
-        h.node.publish(topic()?, Payload::default());
+        h.node.publish(h.now, topic()?, Payload::default());
         sent.extend(sent_publishes(&h.drain()));
     }
     let seqs: Vec<u64> = sent.iter().map(|(_, p)| p.body.seq).collect();
@@ -412,8 +427,8 @@ fn a_publish_from_a_neighbour_that_is_not_the_parent_is_accepted_and_not_sent_ba
 fn a_child_on_parallel_links_gets_one_copy_on_the_lowest() -> TestResult {
     let mut h = Harness::new(3)?;
     h.adjacent(1, 1)?;
-    h.adjacent(7, 2)?;
     h.adjacent(4, 2)?;
+    h.adjacent(7, 2)?;
     h.settle();
     h.lsa(1, 1, &[0], &[])?;
     h.lsa(4, 2, &[0], &["**"])?;

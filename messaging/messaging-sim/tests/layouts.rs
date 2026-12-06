@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, DiscoveryConfig};
+use messaging_proto::{Config, PeeringConfig};
 use messaging_sim::{Event, MediumKind, Sim};
 use messaging_wire::NodeId;
 use proptest::prelude::*;
@@ -122,7 +122,7 @@ fn switched(
     segments: usize,
     homes: &[(usize, Option<usize>)],
 ) -> Result<Sim, String> {
-    let mut sim = Sim::with_discovery(seed, n, SHORT_LIVED_LSAS, DiscoveryConfig::default())
+    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, PeeringConfig::default())
         .map_err(|e| e.to_string())?;
     for _ in 0..segments {
         sim.add_medium(MediumKind::Switched);
@@ -137,7 +137,7 @@ fn switched(
 }
 
 fn radio(seed: u64, n: usize, in_range: &BTreeSet<(usize, usize)>) -> Result<Sim, String> {
-    let mut sim = Sim::with_discovery(seed, n, SHORT_LIVED_LSAS, DiscoveryConfig::default())
+    let mut sim = Sim::with_peering(seed, n, SHORT_LIVED_LSAS, PeeringConfig::default())
         .map_err(|e| e.to_string())?;
     let air = sim.add_medium(MediumKind::Radio);
     for i in 0..n {

@@ -32,7 +32,8 @@ issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 members = []
 members_files = []
 # Addresses to keep a link to whether or not discovery finds them, such as a
-# node across a router:
+# node across a router. They are dialed again at the pace of backoff_min_ms,
+# backoff_max_ms, probe_max_ms and stable_link_ms under [discovery]:
 #   dial = ["192.0.2.10:7300", "[2001:db8::10]:7300"]
 dial = []
 
@@ -40,8 +41,9 @@ dial = []
 # Find neighbours on every interface but loopback, by IPv6 link-local multicast.
 # With false the node links only to `dial` and to whoever dials it.
 enabled = true
-# The most nodes this one keeps a link to. Links beyond it are refused, first
-# come first served; the addresses of `dial` are counted and never refused.
+# The most nodes this one keeps a link to, whether or not discovery is enabled.
+# Links beyond it are refused, first come first served; the addresses of `dial`
+# are counted and never refused.
 max_neighbors = 10
 # How often the node announces itself on each interface.
 announce_interval_ms = 5000
@@ -51,15 +53,27 @@ startup_interval_ms = 250
 # How long a neighbour that is not linked is remembered without an announcement;
 # at least two announce intervals.
 expiry_ms = 15000
-# The first and the longest delay before a neighbour whose link failed is dialed
-# again.
+# The shortest and the longest delay before a neighbour or an address of `dial`
+# is dialed again. A link that goes down young doubles the delay, up to the
+# longest, so a flapping link is dialed ever more rarely. A neighbour that could
+# not be reached doubles it and is tried again at once when it announces itself.
+# An address of `dial` whose handshake failed for a key, its own or this node's,
+# waits the longest each time. The first must be positive and the second no
+# shorter.
 backoff_min_ms = 500
 backoff_max_ms = 30000
+# The longest delay before an address of `dial` that could not be reached is
+# tried again: each failure doubles the delay up to this, so a dead address is
+# dialed about once in this long and its link is back within this long of the
+# address. An interface that comes up or changes its addresses tries it again
+# at once. At least backoff_min_ms, which probes as often as the shortest delay
+# allows, and at most backoff_max_ms.
+probe_max_ms = 2000
 # How long a neighbour heard for the first time must stay known before it is
 # dialed.
 select_hold_ms = 1000
-# A link that goes down sooner than this after it came up counts as a failed
-# dial.
+# A link that goes down before it has carried Hellos both ways for this long
+# went down young; one that lasted resets the delay and is dialed again at once.
 stable_link_ms = 10000
 # How often the interfaces of the host are read again.
 interface_poll_ms = 2000
@@ -85,10 +99,11 @@ lsa_holddown_ms = 1000
 # mesh.
 default_ttl = 64
 # The most bytes of requests, responses and notifications that may wait for one
-# link; a link they pass it on is ended.
+# peer, whichever of its links takes them; when they pass it, every link to the
+# peer is ended.
 link_message_bytes = 4194304
-# The most bytes of publishes that may wait for one link; beyond it the one
-# that waited longest is dropped.
+# The most bytes of publishes that may wait for one peer, whichever of its links
+# takes them; beyond it the one that waited longest is dropped.
 link_publish_bytes = 1048576
 
 [link]
@@ -97,11 +112,6 @@ link_publish_bytes = 1048576
 # A link carries at most this much a round trip, so a fast path with a long
 # delay needs at least its rate times its round trip.
 send_window = 1048576
-# The delay before an address of `dial` whose link ended is dialed again, and
-# the longest delay when its links keep ending before they are of use. The first
-# must be positive and the second no shorter.
-redial_after_ms = 1000
-redial_max_ms = 30000
 
 [log]
 # What to log on stderr, as RUST_LOG takes it: "info", "meshd=debug,warn",

@@ -34,6 +34,7 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 | R-103 | Done means `cargo xtask check` passes and there is evidence the behaviour works; a change that depends on the size of the mesh also needs the 100-node simulations | prose (AGENTS.md); CI runs `cargo xtask ci` on every pull request | — |
 | R-104 | Design rationale goes in the commit message or the pull request, not in a document of its own: the prose documents of the repository are those `harness/documents.toml` lists, and those under `.claude/agents/` and `.claude/skills/` | `xtask documents` (in `xtask lint`) | xtask documents unit tests `a_document_nobody_listed_is_rejected_under_r104`, `the_extension_is_read_whatever_its_case_or_markup` |
 | R-105 | The types of a particular application stay out of this repository; bodies and payloads are opaque bytes | prose (AGENTS.md) | — |
+| R-106 | messaging-runtime and messaging-sim decide nothing: each drives one `messaging_proto::Core` per node, and state or a branch that decides what to tell the core belongs in messaging-proto | prose (AGENTS.md) | — |
 
 ## Why R-020 bans comments
 

@@ -7,18 +7,18 @@ mod capture;
 mod members;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey, Transport,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Discovery, DiscoveryConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
-    MAX_PENDING_REQUESTS, Node, Run, Time,
+    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS,
+    PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Data, Payload, Publish, PublishBody, Signature};
@@ -44,10 +44,12 @@ impl Seen {
     }
 }
 
+#[derive(Clone)]
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
     stalled: Arc<AtomicBool>,
+    fail_over: Arc<AtomicUsize>,
 }
 
 struct MemReceiver {
@@ -56,12 +58,23 @@ struct MemReceiver {
 }
 
 impl LinkSender for MemSender {
+    type Lane = Self;
+
+    fn lane(&self, _lane: Lane) -> Self {
+        self.clone()
+    }
+}
+
+impl LaneSender for MemSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if *self.cut.borrow() {
             return Err(LinkError::new(LinkErrorKind::Closed));
         }
         if self.stalled.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        if message.len() > self.fail_over.load(Ordering::SeqCst) {
+            return Err(LinkError::new(LinkErrorKind::Transport));
         }
         self.tx
             .send(message)
@@ -88,6 +101,7 @@ struct Net {
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
+    fail_overs: BTreeMap<usize, Vec<Arc<AtomicUsize>>>,
 }
 
 struct MemTransport {
@@ -119,13 +133,16 @@ impl Transport for MemTransport {
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
         let stalled = Arc::new(AtomicBool::new(false));
+        let fail_over = Arc::new(AtomicUsize::new(usize::MAX));
         let mut net = self.net.lock().map_err(|_| transport())?;
         let remote = Link {
             peer: me,
+            attachment: None,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
                 stalled: Arc::new(AtomicBool::new(false)),
+                fail_over: Arc::new(AtomicUsize::new(usize::MAX)),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -143,12 +160,18 @@ impl Transport for MemTransport {
             .entry(self.me)
             .or_default()
             .push(Arc::clone(&stalled));
+        net.fail_overs
+            .entry(self.me)
+            .or_default()
+            .push(Arc::clone(&fail_over));
         Ok(Link {
             peer,
+            attachment: None,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
                 stalled,
+                fail_over,
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -167,6 +190,16 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
     let mut net = net.lock().map_err(|_| "poisoned")?;
     for flag in net.stalls.remove(&dialer).unwrap_or_default() {
         flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// From now on, every lane of the links `dialer` dialed fails to send a message longer
+/// than `over` bytes, with a transport error.
+fn fail_dialed_sends_over(net: &Arc<Mutex<Net>>, dialer: usize, over: usize) -> TestResult {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    for limit in net.fail_overs.get(&dialer).into_iter().flatten() {
+        limit.store(over, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -195,13 +228,14 @@ const QUIET_PROTO: Config = Config {
     link_publish_bytes: LINK_PUBLISH_BYTES,
 };
 
-const FAST_DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const FAST_PEERING: PeeringConfig = PeeringConfig {
     announce_interval_ms: 500,
     startup_announces: 3,
     startup_interval_ms: 100,
     expiry_ms: 2_000,
     backoff_min_ms: 100,
     backoff_max_ms: 1_000,
+    probe_max_ms: 400,
     select_hold_ms: 200,
     max_neighbors: 10,
     stable_link_ms: 1_000,
@@ -253,27 +287,20 @@ impl Plan {
         })
     }
 
-    fn node(&self, i: usize) -> TestResult<Node> {
-        self.node_with(i, self.config)
-    }
-
-    fn node_with(&self, i: usize, config: Config) -> TestResult<Node> {
+    fn core(&self, i: usize, config: Config, peering: PeeringConfig) -> TestResult<Core> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Node::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            config,
-            1,
-            Run::from_raw(u64::try_from(i)? + 1),
+        Ok(Core::new(
+            CoreConfig {
+                key: NodeKey::new(seed, &self.trusted)?,
+                members: self.trusted.clone(),
+                protocol: config,
+                peering,
+                started_ms: 1,
+                run: Run::from_raw(u64::try_from(i)? + 1),
+                rng_seed: u64::try_from(i)?,
+            },
             Time::ZERO,
         )?)
-    }
-
-    fn runtime_config() -> RuntimeConfig {
-        RuntimeConfig {
-            redial_after_ms: 200,
-            ..RuntimeConfig::default()
-        }
     }
 
     fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
@@ -287,39 +314,24 @@ impl Plan {
         config: Config,
     ) -> TestResult<LinkRuntime<MemTransport>> {
         Ok(LinkRuntime::new(
-            self.node_with(i, config)?,
+            self.core(i, config, FAST_PEERING)?,
             self.transport(i)?,
             dial,
-            Self::runtime_config(),
+            RuntimeConfig::default(),
         ))
     }
 
-    /// Node `i` with discovery and no beacon, so that it refuses links beyond
-    /// `max_neighbors`.
-    fn limited(
-        &self,
-        i: usize,
-        max_neighbors: usize,
-    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        let discovery = Discovery::new(
-            NodeKey::new(seed, &self.trusted)?,
-            self.trusted.clone(),
-            DiscoveryConfig {
-                max_neighbors,
-                ..FAST_DISCOVERY
-            },
-            1,
-            u64::try_from(i)?,
-            Time::ZERO,
-        )?;
-        Ok(LinkRuntime::with_discovery(
-            self.node(i)?,
+    /// Node `i`, which refuses links beyond `max_neighbors`.
+    fn limited(&self, i: usize, max_neighbors: usize) -> TestResult<LinkRuntime<MemTransport>> {
+        let config = PeeringConfig {
+            max_neighbors,
+            ..FAST_PEERING
+        };
+        Ok(LinkRuntime::new(
+            self.core(i, self.config, config)?,
             self.transport(i)?,
             Vec::new(),
-            discovery,
-            NoBeacon::default(),
-            Self::runtime_config(),
+            RuntimeConfig::default(),
         ))
     }
 }
@@ -870,6 +882,77 @@ async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResu
     Ok(())
 }
 
+/// A lane whose send fails ends its link once: one "link down" at the sender, with
+/// the failure as its reason, and the link's other lane and its reader stop with it,
+/// so the peer sees the link closed at once, not at its dead interval.
+#[tokio::test(start_paused = true)]
+async fn a_lane_whose_send_fails_ends_its_link_once_and_the_peer_sees_it_closed() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, MESH_PROTO)?;
+    let ids = plan.ids.clone();
+    let mut running = linked(&plan, &[(0, 1)]).await?;
+    fail_dialed_sends_over(&plan.net, 0, 1_024)?;
+    running.nodes[0]
+        .notify(ids[1], None, vec![7; 4_096])
+        .unwrap();
+    running.run(20).await?;
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        let status = running.status(i).ok_or("no node")?;
+        assert!(
+            !status.adjacent.contains(&peer),
+            "node {i} kept the link 20 ms on, with a dead interval of 400 ms"
+        );
+    }
+    let seen = capture.seen();
+    for (of, peer, reason) in [(ids[0], ids[1], "transport"), (ids[1], ids[0], "closed")] {
+        let (at, span) = link_span(&seen, of, peer, 0).ok_or("no link span")?;
+        assert!(span.closed, "{span:?}");
+        assert_eq!(span.field("reason"), Some(reason), "{span:?}");
+        let down: Vec<_> = seen
+            .events_saying("link down")
+            .filter(|e| e.span == Some(at))
+            .collect();
+        assert_eq!(down.len(), 1, "{down:?}");
+    }
+    Ok(())
+}
+
+/// A link that ends stops the loops of all its lanes, one stalled in the middle of a
+/// send among them: when node 0 ends its link behind a stall because the messages for
+/// node 1 passed their limit, node 1 sees the link closed at once, not at its dead
+/// interval.
+#[tokio::test(start_paused = true)]
+async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(
+        2,
+        Config {
+            link_message_bytes: 4 * data_len(Class::Notification, 1),
+            ..MESH_PROTO
+        },
+    )?;
+    let ids = plan.ids.clone();
+    let mut running = linked(&plan, &[(0, 1)]).await?;
+    stall_dialed_links_of(&plan.net, 0)?;
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
+    }
+    assert_eq!(
+        running.status(0).ok_or("no node")?.links_ended_full_queue,
+        1
+    );
+    running.run(20).await?;
+    let status = running.status(1).ok_or("no node")?;
+    assert!(
+        !status.adjacent.contains(&ids[0]),
+        "node 1 kept the link 20 ms on, with a dead interval of 400 ms"
+    );
+    let seen = capture.seen();
+    let (_, span) = link_span(&seen, ids[1], ids[0], 0).ok_or("no link span on 1")?;
+    assert_eq!(span.field("reason"), Some("closed"), "{span:?}");
+    Ok(())
+}
+
 /// The length of a Data frame of `class` with `payload` bytes and no channel.
 fn data_len(class: Class, payload: usize) -> usize {
     Data {
@@ -898,8 +981,8 @@ fn publish_len(topic: &[u8]) -> TestResult<usize> {
     .encoded_len())
 }
 
-/// S7: the messages waiting for a stalled link pass its limit in bytes,
-/// which is what `full-queue` names now.
+/// S7: the messages waiting for a peer behind a stalled link pass their limit in
+/// bytes, which is what `full-queue` names now.
 #[tokio::test(start_paused = true)]
 async fn a_link_ended_at_a_full_writer_queue_warns_and_closes_with_full_queue() -> TestResult {
     let (capture, _guard) = Capture::install();
@@ -949,11 +1032,12 @@ async fn stalled_toward_a_subscriber(plan: &Plan) -> TestResult<Running> {
     Ok(running)
 }
 
-/// S6: a publish replaced at a link by a newer one of its
-/// topic is the protocol working on a thin link, one DEBUG that names it in the span
-/// of the link, and no WARN.
+/// S6: a publish replaced, while it waited for a peer, by a newer one of its
+/// topic is the protocol working on a thin link, one DEBUG in the span of the node
+/// that names it and the peer, and no WARN.
 #[tokio::test(start_paused = true)]
-async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn() -> TestResult {
+async fn a_publish_replaced_while_it_waited_for_a_peer_debugs_naming_the_peer_and_does_not_warn()
+-> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
     let ids = plan.ids.clone();
@@ -967,21 +1051,24 @@ async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn()
     assert!(dropped > 0, "no publish was replaced");
 
     let seen = capture.seen();
-    let (link, _) = link_span(&seen, ids[0], ids[1], 0).ok_or("no link span")?;
     let events: Vec<_> = seen.events_saying("publish dropped").collect();
     assert_eq!(u64::try_from(events.len())?, dropped);
-    let origin = ids[0].to_string();
+    let (me, origin, peer) = (ids[0].to_string(), ids[0].to_string(), ids[1].to_string());
     for event in &events {
         assert_eq!(
             (
                 event.level,
-                event.span,
+                seen.node_of(event.span),
+                seen.ancestor_named(event.span, "link"),
+                event.field("peer"),
                 event.field("origin"),
                 event.field("reason")
             ),
             (
                 Level::DEBUG,
-                Some(link),
+                Some(me.as_str()),
+                None,
+                Some(peer.as_str()),
                 Some(origin.as_str()),
                 Some("replaced")
             ),
@@ -999,10 +1086,11 @@ async fn a_publish_replaced_at_a_link_debugs_inside_its_span_and_does_not_warn()
 }
 
 /// S8: the publish dropped because the publishes waiting
-/// for a link passed its limit in bytes is lost with nothing newer standing for it,
-/// one WARN with the reason `full-queue` that names it, in the span of the link.
+/// for a peer passed their limit in bytes is lost with nothing newer standing for it,
+/// one WARN with the reason `full-queue` in the span of the node that names it and the
+/// peer.
 #[tokio::test(start_paused = true)]
-async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -> TestResult {
+async fn a_publish_dropped_at_the_byte_limit_for_a_peer_warns_with_full_queue() -> TestResult {
     let (capture, _guard) = Capture::install();
     let len = publish_len(b"tp0")?;
     let plan = Plan::new(
@@ -1024,17 +1112,28 @@ async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -
     assert!(status.publishes_dropped > 0, "{status:?}");
 
     let seen = capture.seen();
-    let (link, _) = link_span(&seen, ids[0], ids[1], 0).ok_or("no link span")?;
     let warned: Vec<_> = seen
         .events_saying("publish dropped")
         .filter(|e| e.level == Level::WARN)
         .collect();
     assert_eq!(u64::try_from(warned.len())?, status.publishes_dropped);
-    let origin = ids[0].to_string();
+    let (me, origin, peer) = (ids[0].to_string(), ids[0].to_string(), ids[1].to_string());
     for event in &warned {
         assert_eq!(
-            (event.span, event.field("origin"), event.field("reason")),
-            (Some(link), Some(origin.as_str()), Some("full-queue")),
+            (
+                seen.node_of(event.span),
+                seen.ancestor_named(event.span, "link"),
+                event.field("peer"),
+                event.field("origin"),
+                event.field("reason")
+            ),
+            (
+                Some(me.as_str()),
+                None,
+                Some(peer.as_str()),
+                Some(origin.as_str()),
+                Some("full-queue")
+            ),
             "{event:?}"
         );
         assert!(event.field("seq").is_some(), "{event:?}");
@@ -1042,7 +1141,7 @@ async fn a_publish_dropped_at_the_byte_limit_of_a_link_warns_with_full_queue() -
     Ok(())
 }
 
-/// S14: when a link ends, what its schedule still held is one
+/// S14: when the only link to a peer ends, what the queue of the peer still held is one
 /// WARN that counts the frames and the messages among them, and the frame its writer
 /// had taken and not sent is one WARN of the runtime, both in the span of the link.
 #[tokio::test(start_paused = true)]

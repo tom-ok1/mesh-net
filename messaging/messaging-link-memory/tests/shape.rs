@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use messaging_link::{
-    Beacon, BeaconEvent, LinkError, LinkErrorKind, LinkReceiver, LinkSender, RawTransport,
+    Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver, RawTransport,
 };
 use messaging_link_memory::{Air, RADIO, RadioReceiver, RadioSender, Shape};
 

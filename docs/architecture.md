@@ -35,7 +35,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
 | messaging-link | Link contract (traits/types) every transport implements | — |
-| messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link | messaging-link, messaging-identity |
+| messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link with lanes | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed | messaging-link |
 | messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
@@ -72,9 +72,9 @@ An application of the coordination layer depends on coordination-node only and s
 with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
 told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
 the member records, static dials, discovery) and, in one field, `tuning`, what tunes
-one: discovery's timing and the neighbour limit, the protocol's timing and limits,
-when a static address is dialed again, and the send window of a link, each at
-messaging-node's default unless changed. `Tuning::validate` says,
+one: the peering config (discovery's timing, the neighbour limit, and the one backoff
+that paces every dial, static or discovered), the protocol's timing and limits, and the
+send window of a link, each at messaging-node's default unless changed. `Tuning::validate` says,
 without starting a node, what `start` would refuse. Its own link an application
 builds with messaging-node and passes to `start_on`. coordination-node re-exports
 from messaging-node and model only the types its own signatures name, those of
@@ -156,7 +156,9 @@ crate but messaging-node and messaging-sim.
 
 messaging-runtime's `LinkRuntime` is the one implementation of `Messaging`.
 coordination-node's `start_on` takes any `Box<dyn Messaging>`, so the promises
-of a node and of the delivery of a publish bind every implementation; nothing but the tests of `LinkRuntime` checks them.
+of a node and of the delivery of a publish bind every implementation; no test checks them on the port itself.
+The tests of messaging-proto and messaging-sim check the decisions behind them, and the
+tests of `LinkRuntime` check that it carries those decisions into I/O and back.
 
 ## <a id="sans-io"></a>Sans-IO
 
@@ -166,11 +168,72 @@ and leaves as an output:
 - inputs: received frames, link up/down events, timer expiries, the current time, random values
 - outputs: frames to send, timers to arm, payloads to deliver, links to open/close,
   and a diagnostic for each message dropped, including each frame the
-  schedule of a link replaces, drops or leaves unsent
+  queue of a peer replaces, drops or leaves unsent
 
 This is what makes deterministic simulation (messaging-sim) and model checking possible.
 Enforced at three levels: dependencies (R-011, arch-check), std APIs named in pure crates
 (R-016, ast-grep), and forbidden calls anywhere outside sanctioned sites (R-001..R-005, clippy).
+
+messaging-proto exposes one machine, `Core`, the one thing messaging-runtime and
+messaging-sim drive. It is built from what a node is told (`CoreConfig`: its key, the
+members of its mesh, the protocol and peering configs, when it started, its run and the
+seed of its randomness), and holds, out of its drivers' reach, the node's `Node`
+(links, adjacencies, routes, messages) and its `Peering` (whom to link to). It names each
+link as it comes up, admits or refuses it, and says which link to close and why (dead, a
+queue past its limit, replaced by a rival); its drivers turn its outputs into I/O and
+back. messaging-sim restarts a node in place with `restart`, a fresh `Node` in a new run
+on the links and the `Peering` it had.
+
+What `Core` says leaves it three ways. `poll_output` gives what its drivers carry out:
+dials, closes with their reason, announcements and diagnostics. `poll_event` gives what
+the owner of the node is handed, in the order the node produced it; the queue is the
+core's, so an `unsubscribe` drops from it each publish that no pattern still held
+matches, and no driver keeps an event of its own. `poll_transmit` gives the next frame a
+link takes, and a driver asks for one when the link has room for it: the runtime once
+the writer of the link took the frame before, the simulator while the link is not busy
+sending past the current millisecond. The nodes reachable, whether an `abandon` ended a
+request, and every count `Status` reports are the core's, but for the notices and
+announcements the runtime could not queue and the frames the writer of a link still held
+when the link ended.
+
+What is true of a link is held once, in the ledger `Links` that `Node` owns: its peer,
+the attachment it runs over, the node that dialed it, its Hello state (unheard, one-way
+or two-way), when it last heard the peer, and when it became adjacent, the first time it
+is two-way once a frame it carried has been handled. A link enters the ledger when
+`Peering` admits it and leaves when `Core` ends it. The node runs no Hello on a link to
+itself, nor on a link that it closed and `Core` has yet to end. `Core` lends the ledger to
+`Peering` on each call. `Peering` reads it to count neighbours, find a rival and judge
+whether a link that went down was stable, and keeps only what dialing owns: the dial
+targets each link serves, and the rivals it replaced that `Core` has yet to end.
+
+Every link to one peer belongs to one adjacency, which is up while one of its links is
+two-way. What waits for the peer (LSAs, LSA requests, requests, responses, notifications,
+publishes) waits once, in the queue of the adjacency, within the byte limits
+`link_message_bytes` and `link_publish_bytes`. Only the selected link, the lowest two-way
+one, takes from it, so a link that ends while another stays two-way leaves nothing
+behind. The queue ends, and what it held is counted unsent, when the last link to the
+peer ends; messages that pass their limit end every link to the peer. An LSA goes once to
+each adjacent peer but the one it came from, the LSDB once to a peer that becomes
+adjacent, and a request is sent again when the peer it went through is no longer
+adjacent.
+
+messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
+messages and publishes ride `ORDERED`, and the queue offers them in that order, so a
+message or a publish never overtakes an LSA that waited for the same peer. An LSA queued
+while a long message is crossing waits until that message has crossed. A lane of a link
+sends one frame at a time, and `Core` holds which lanes are sending, in the ledger with
+the rest of what is true of the link: `poll_transmit` gives the next frame of a lane that
+is not sending together with a `Sending`, the lane sends nothing more until its driver
+gives that `Sending` back in `sent`, and so a Hello does not wait behind a long message.
+A `Sending` is made only by `Core` and cannot be copied, so a driver can neither free a
+lane it did not send on nor free one twice; a restart keeps the lanes that were sending,
+whose frames are still on their links. messaging-runtime hands each frame, with its
+`Sending`, to the writer of the lane of the link with that number, which gives the
+`Sending` back once it has written the frame. That every lane of `LANES` is a lane of a
+link is checked when messaging-runtime is compiled. messaging-sim models a link with a
+rate as lanes that share it: the lanes with a frame on the link each send at an equal
+share of the rate, and a frame's `Sending` goes back once the frame has crossed. On a
+link without a rate every frame crosses at once.
 
 ## <a id="tracing"></a>Tracing
 
@@ -201,10 +264,31 @@ without touching messaging-proto or messaging-runtime.
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
 - Finding neighbours follows the same split: messaging-link defines the
-  `Beacon` contract (datagrams and interface events per interface), messaging-proto's
-  `Discovery` decides whom to dial and enforces the neighbour limit, messaging-runtime wires
-  them and executes refusals, and the concrete beacon (IPv6 link-local multicast in
-  messaging-link-quinn) is chosen by messaging-node.
+  `Beacon` contract (datagrams and attachment events per attachment, an attachment being
+  where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
+  `Peering`, present on every node with a beacon or without, decides every dial, of a static
+  address or of one address of a discovered peer, enforces the neighbour limit, and keeps at most one link
+  to a peer per attachment: of two the same end dialed the newer, else the one the node with
+  the lower id dialed, so both ends close the same one. A dial of a discovered peer names
+  one address, the most recently heard attachment's first; when it fails, or reaches
+  another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
+  address at once and backs off only once it has tried them all.
+  messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
+  which links came up, failed or went down, and why a dial failed: it reached no one,
+  an address it cannot decode included, or its handshake failed for a key one end does
+  not trust; the concrete beacon (IPv6
+  link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
+  executes the same decisions, and answers a dial as reaching no one or as refused for a key.
+- Each dial target has its own backoff, jittered, from `backoff_min_ms` up to
+  `backoff_max_ms`. A link that went down young doubles it; one that stayed adjacent for
+  `stable_link_ms` starts it over and is dialed again at once. A discovered peer that could
+  not be reached doubles it and is tried again at its next announcement. A static address
+  that could not be reached doubles it only up to `probe_max_ms`, so it is probed at least
+  that often and its link comes back within about that of the address, and it leaves the
+  peer it reached last to discovery until it reaches that peer again; an attachment that
+  comes up or changes its addresses dials it at once and starts its backoff over. A static
+  address whose handshake failed for a key waits `backoff_max_ms` each time: only a change
+  of configuration mends it.
 
 An embedder can also supply its own raw channels and beacon through messaging-node's
 `start_with` and `start_with_static`. messaging-link-memory
@@ -214,8 +298,28 @@ carry bytes only; messaging-node secures each one with the same TLS 1.3 as QUIC
 (messaging-link-tls), so the embedder never handles keys, and messaging-node still names no
 concrete link there.
 
-The contract: a link is one reliable, ordered, message-oriented
-channel to one peer, and exists only once that peer is authenticated and trusted.
+The contract: a link is a message-oriented connection to one peer, and exists only once
+that peer is authenticated and trusted. It carries `Lane::COUNT` numbered lanes, which mean
+nothing to the link: inside a lane messages are reliable and keep their order, lanes do not
+wait for each other (a message on one lane is delivered while a long message on another is
+still crossing), and no order holds across lanes. Its sender hands out a sender for a lane
+(`LinkSender::lane`); two senders of one lane deliver whole messages, each its own in order.
+Its one receiver takes the messages of every lane and does not say which lane a message came
+on. A message is at most `MAX_MESSAGE_LEN` bytes, and the link never decodes it. A raw channel
+is one ordered pipe, a `LaneSender`; `Secured` gives it lanes: a lane cuts each message,
+behind its length, into pieces of at most 512 bytes, writes each to TLS as lane, length and
+bytes and flushes it on its own, so the pieces of the lanes that send take turns on the
+channel, and the receiver reassembles each lane apart. QUIC carries each lane on a stream of
+its own. Lane 0 rides the bidirectional stream that the acceptor opens once its handshake is
+done and whose first byte, the preamble, tells the dialer the link is up; any other lane opens
+a unidirectional stream with its first message, and the stream's first byte is the lane's
+number. A peer may open one stream for each lane and no more, the receiver holds at most one
+message of each lane, and a stream that names a lane past the last or one already open, or a
+length over the limit, ends the link. The lanes that send take turns on the congestion window:
+a lane sending alone takes all the room the window has, and while several send, each takes at
+most a datagram in its turn, in the order of their numbers. A link names the attachment it runs
+over when its transport knows it: QUIC does for a peer at a scoped IPv6 link-local address, a
+link secured over raw channels does not.
 
 ## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
 

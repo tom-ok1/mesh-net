@@ -5,18 +5,19 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, DiscoveryConfig};
+use messaging_proto::{Config, PeeringConfig};
 use messaging_sim::{Event, MediumKind, Sim, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
-const DISCOVERY: DiscoveryConfig = DiscoveryConfig {
+const DISCOVERY: PeeringConfig = PeeringConfig {
     announce_interval_ms: 5_000,
     startup_announces: 3,
     startup_interval_ms: 250,
     expiry_ms: 15_000,
     backoff_min_ms: 500,
     backoff_max_ms: 30_000,
+    probe_max_ms: 2_000,
     select_hold_ms: 1_000,
     max_neighbors: 10,
     stable_link_ms: 10_000,
@@ -303,7 +304,7 @@ fn churn_on_a_radio_medium(seeds: std::ops::Range<u64>) -> Result<(), String> {
         let mut rng = Rng(seed);
         let mut sim = at(
             seed,
-            Sim::with_discovery(seed, n, Config::default(), DISCOVERY),
+            Sim::with_peering(seed, n, Config::default(), DISCOVERY),
         )?;
         let air = sim.add_medium(MediumKind::Radio);
         for i in 0..n {
@@ -343,7 +344,7 @@ fn nodes_moving_in_and_out_of_radio_range_stay_within_the_storm_budget_then_sett
 
 /// Out of range for this long, every link has died and every peer is forgotten.
 const OUT_OF_RANGE_MS: u64 = 25_000;
-/// How much later than its neighbours a node notices that its interface is back: the
+/// How much later than its neighbours a node notices that its attachment is back: the
 /// runtime reads the interfaces every 2 s.
 const NOTICED_LATE_MS: u64 = 2_000;
 
@@ -352,7 +353,7 @@ const NOTICED_LATE_MS: u64 = 2_000;
 fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]), String> {
     let mut sim = at(
         seed,
-        Sim::with_discovery(seed, 3, Config::default(), DISCOVERY),
+        Sim::with_peering(seed, 3, Config::default(), DISCOVERY),
     )?;
     let middle = (0..3).max_by_key(|i| sim.id(*i)).unwrap_or(0);
     let [left, right] = [(middle + 1) % 3, (middle + 2) % 3];
@@ -364,7 +365,7 @@ fn line_whose_middle_is_dialed(seed: u64) -> Result<(Sim, [usize; 3], [usize; 2]
 }
 
 #[test]
-fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
+fn a_node_that_notices_its_attachment_back_late_is_linked_within_a_fresh_dial() -> Result<(), String>
 {
     for seed in 0..20 {
         let (mut sim, [left, middle, right], [m_left, m_right]) =
@@ -400,11 +401,61 @@ fn a_node_that_notices_its_interface_back_late_is_linked_within_a_fresh_dial() -
             let waited = sim.now().millis_since(noticed);
             assert!(
                 waited <= bound_ms,
-                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its interface back"
+                "seed {seed}: no link {right}-{middle} {waited} ms after {right} noticed its attachment back"
             );
             at(seed, sim.run_for(10))?;
         }
         assert!(sim.linked_peers(left).contains(&middle), "seed {seed}");
+    }
+    Ok(())
+}
+
+/// A static address whose handshake fails for a key one end does not trust is dialed
+/// again, from either end, no sooner than half the longest backoff, where one that
+/// reaches no one is probed within `probe_max_ms`; once the key is trusted again the
+/// link comes back within the longest backoff.
+#[test]
+fn a_static_link_refused_for_its_key_is_redialed_only_at_the_longest_backoff() -> Result<(), String>
+{
+    let peering = PeeringConfig {
+        backoff_max_ms: 8_000,
+        probe_max_ms: 1_000,
+        ..DISCOVERY
+    };
+    let config = Config::default();
+    let window_ms = 40_000;
+    let bound = 2 * (window_ms / (peering.backoff_max_ms / 2) + 2);
+    for seed in 0..20 {
+        let mut sim = at(seed, Sim::with_peering(seed, 2, config, peering))?;
+        let link = sim.connect(0, 1);
+        at(seed, sim.run_for(2_000))?;
+        sim.silence(link);
+        at(seed, sim.run_for(2 * config.dead_interval_ms))?;
+        assert!(
+            !sim.linked_peers(0).contains(&1),
+            "seed {seed}: a silent link outlived the dead interval"
+        );
+
+        sim.distrust(0, 1);
+        sim.unsilence(link);
+        let before = sim.dial_attempts(0, 1);
+        at(seed, sim.run_for(window_ms))?;
+        let attempts = sim.dial_attempts(0, 1) - before;
+        assert!(
+            attempts <= bound,
+            "seed {seed}: {attempts} dials of an untrusted static address in {window_ms} ms, bound {bound}"
+        );
+        assert!(
+            !sim.linked_peers(0).contains(&1),
+            "seed {seed}: linked over a handshake that failed"
+        );
+
+        sim.trust(0, 1);
+        at(seed, sim.run_for(peering.backoff_max_ms + 1_000))?;
+        assert!(
+            sim.linked_peers(0).contains(&1),
+            "seed {seed}: the link did not come back within the longest backoff"
+        );
     }
     Ok(())
 }

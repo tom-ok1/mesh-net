@@ -3,6 +3,7 @@
 
 mod common;
 mod members;
+pub mod node_side;
 
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use messaging_proto::{
     Diagnostic, LinkId, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, Time,
     Timeout, Unroutable,
 };
-use messaging_wire::{Class, Data, Event, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
+use messaging_wire::{Class, Data, Event, Frame, Hello, MAX_PAYLOAD_LEN, RequestId, ResponseToken};
 
 fn stranger() -> messaging_wire::NodeId {
     messaging_wire::NodeId::from_raw(99)
@@ -69,7 +70,7 @@ fn request_to_an_untrusted_node_fails_not_found() -> TestResult {
 fn notify_to_an_untrusted_node_fails_not_found() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
-    let result = h.node.notify(stranger(), None, payload(b"x"));
+    let result = h.node.notify(h.now, stranger(), None, payload(b"x"));
     assert_eq!(result, Err(MessageError::NotFound(stranger())));
     assert!(h.drain().is_empty());
     Ok(())
@@ -78,7 +79,7 @@ fn notify_to_an_untrusted_node_fails_not_found() -> TestResult {
 #[test]
 fn notify_without_a_route_fails_no_route() -> TestResult {
     let mut h = Harness::new(2)?;
-    let result = h.node.notify(h.id(1), None, payload(b"x"));
+    let result = h.node.notify(h.now, h.id(1), None, payload(b"x"));
     assert_eq!(result, Err(MessageError::NoRoute(h.id(1))));
     assert!(h.drain().is_empty());
     Ok(())
@@ -359,6 +360,50 @@ fn a_copy_sent_on_a_link_that_went_down_is_sent_again_at_once() -> TestResult {
     Ok(())
 }
 
+/// A copy is sent again at once when the peer it was sent through stops being
+/// adjacent, though the link it left on stays up.
+#[test]
+fn a_copy_sent_through_a_peer_that_stopped_being_adjacent_is_sent_again_at_once() -> TestResult {
+    let mut h = two_routes_to_2()?;
+    let target = h.id(2);
+    let first = h.node.next_hop(&target).ok_or("no route to 2")?;
+    h.node.request(h.now, target, None, payload(b"x"), 60_000)?;
+    assert_eq!(copies(&h.drain()), vec![(first, 60_000)]);
+
+    h.advance(200);
+    let unheard = Frame::Hello(Hello { heard: false });
+    h.node.receive(h.now, first, &unheard.encode());
+    let out = h.drain();
+    // Link `n` goes to peer `n`, its only link.
+    let unheard = h.id(usize::try_from(first.as_raw())?);
+    assert!(!h.node.adjacent_peers().contains(&unheard));
+    let other = h.node.next_hop(&target).ok_or("no other route to 2")?;
+    assert_ne!(other, first);
+    assert_eq!(copies(&out), vec![(other, 59_800)]);
+    assert_eq!(h.node.counters().request_retransmissions, 1);
+    Ok(())
+}
+
+/// A copy is not sent again when the link it left on ends while its peer stays
+/// adjacent over another link: the next copy is the retry, on that link.
+#[test]
+fn a_copy_whose_link_ended_while_its_peer_stays_adjacent_waits_for_its_retry() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    h.adjacent(4, 1);
+    h.node
+        .request(h.now, h.id(1), None, payload(b"x"), 60_000)?;
+    assert_eq!(copies(&h.drain()), vec![(LinkId::from_raw(1), 60_000)]);
+
+    h.advance(200);
+    let out = h.link_down(1);
+    assert_eq!(copies(&out), vec![]);
+    assert_eq!(h.node.counters().request_retransmissions, 0);
+    let retried = h.advance(800);
+    assert_eq!(copies(&retried), vec![(LinkId::from_raw(4), 59_000)]);
+    Ok(())
+}
+
 #[test]
 fn poll_timeout_covers_retries_and_deadlines() -> TestResult {
     let mut h = Harness::new(3)?;
@@ -621,7 +666,7 @@ fn a_request_to_itself_is_handed_over_once_and_answered_locally() -> TestResult 
 
     let later = h.advance(4_000);
     assert!(events(&later).is_empty(), "handed over again: {later:?}");
-    h.node.respond(token, payload(b"mine"))?;
+    h.node.respond(h.now, token, payload(b"mine"))?;
     let out = h.drain();
     assert_eq!(
         events(&out),
@@ -641,12 +686,12 @@ fn respond_without_a_route_fails_no_route() -> TestResult {
     h.connect(1, 1);
     let token = ResponseToken::new(h.id(2), RequestId::from_raw(4), None);
     assert_eq!(
-        h.node.respond(token, payload(b"x")),
+        h.node.respond(h.now, token, payload(b"x")),
         Err(MessageError::NoRoute(h.id(2)))
     );
     let untrusted = ResponseToken::new(stranger(), RequestId::from_raw(4), None);
     assert_eq!(
-        h.node.respond(untrusted, payload(b"x")),
+        h.node.respond(h.now, untrusted, payload(b"x")),
         Err(MessageError::NotFound(stranger()))
     );
     Ok(())
@@ -865,7 +910,14 @@ fn an_abandoned_request_gives_no_result_and_sends_no_further_copy() -> TestResul
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     let id = h.node.request(h.now, h.id(1), None, payload(b"x"), 5_000)?;
-    h.node.abandon(id);
+    assert!(
+        h.node.abandon(h.now, id),
+        "a pending request was not abandoned"
+    );
+    assert!(
+        !h.node.abandon(h.now, id),
+        "a request abandoned twice was pending the second time"
+    );
     assert_eq!(h.node.pending_requests(), 0);
     let at_once = h.drain();
     assert!(copies(&at_once).is_empty(), "the waiting copy was sent");
@@ -900,9 +952,9 @@ fn abandoning_an_ended_or_unknown_request_does_nothing() -> TestResult {
     let reply = response(&h, 1, answered, b"done");
     h.deliver(1, reply);
     let before = h.node.counters();
-    h.node.abandon(answered);
-    h.node.abandon(answered);
-    h.node.abandon(RequestId::from_raw(9_999));
+    h.node.abandon(h.now, answered);
+    h.node.abandon(h.now, answered);
+    h.node.abandon(h.now, RequestId::from_raw(9_999));
     assert!(h.drain().is_empty());
     assert_eq!(h.node.counters(), before);
     assert_eq!(h.node.pending_requests(), 1);

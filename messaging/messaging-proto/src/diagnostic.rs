@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use messaging_wire::{ChannelId, NodeId, RequestId};
+use messaging_wire::{ChannelId, NodeId, RequestId, Topic};
 use model::Counters;
 
 use crate::node::{LinkId, Output};
@@ -117,42 +117,42 @@ pub enum Diagnostic {
     PublishDropped {
         origin: NodeId,
         seq: u64,
-        link: LinkId,
+        peer: NodeId,
         reason: PublishDrop,
     },
     LsaReplaced {
         origin: NodeId,
         seq: u64,
-        link: LinkId,
+        peer: NodeId,
     },
     LsaExpired {
         origin: NodeId,
         seq: u64,
-        link: LinkId,
+        peer: NodeId,
     },
     CopyReplaced {
         src: NodeId,
         dst: NodeId,
         request: RequestId,
-        link: LinkId,
+        peer: NodeId,
     },
     ResponseReplaced {
         src: NodeId,
         dst: NodeId,
         request: RequestId,
-        link: LinkId,
+        peer: NodeId,
     },
     CopyExpired {
         src: NodeId,
         dst: NodeId,
         request: RequestId,
-        link: LinkId,
+        peer: NodeId,
     },
     CopyEnded {
         src: NodeId,
         dst: NodeId,
         request: RequestId,
-        link: LinkId,
+        peer: NodeId,
     },
     LinkFull {
         link: LinkId,
@@ -186,6 +186,12 @@ pub enum Diagnostic {
         requests: u64,
         responses: u64,
         notifications: u64,
+    },
+    NoSubscriber {
+        topic: Topic,
+    },
+    LinkRefused {
+        peer: NodeId,
     },
 }
 
@@ -231,6 +237,8 @@ impl Tally {
             Diagnostic::LsaRequestAnswered { .. } => counters.lsa_requests_answered += 1,
             Diagnostic::LsaRequestForwarded { .. } => counters.lsa_requests_forwarded += 1,
             Diagnostic::LsaRequestDropped { .. } => counters.lsa_requests_dropped += 1,
+            Diagnostic::NoSubscriber { .. } => counters.publishes_without_subscriber += 1,
+            Diagnostic::LinkRefused { .. } => counters.links_refused += 1,
         }
         outputs.push_back(Output::Diagnostic(diagnostic));
     }

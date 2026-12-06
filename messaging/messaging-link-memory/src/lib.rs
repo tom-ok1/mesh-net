@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use messaging_link::{
-    Beacon, BeaconEvent, Interface, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    Attachment, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
     MAX_MESSAGE_LEN, RawTransport,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-pub const RADIO: Interface = Interface::from_index(1);
+pub const RADIO: Attachment = Attachment::from_index(1);
 
 const DEFAULT_SEED: u64 = 0x6d65_7368_2d6e_6574;
 
@@ -340,7 +340,7 @@ impl Drop for RadioReceiver {
     }
 }
 
-impl LinkSender for RadioSender {
+impl LaneSender for RadioSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if message.len() > MAX_MESSAGE_LEN {
             return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
@@ -466,15 +466,15 @@ pub struct RadioBeacon {
 impl Beacon for RadioBeacon {
     type Addr = usize;
 
-    fn decode_addr(&self, interface: Interface, bytes: &[u8]) -> Option<usize> {
-        if interface != RADIO {
+    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
+        if attachment != RADIO {
             return None;
         }
         Some(usize::from_be_bytes(bytes.try_into().ok()?))
     }
 
-    async fn send(&self, interface: Interface, datagram: Vec<u8>) -> Result<(), LinkError> {
-        if interface != RADIO {
+    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
+        if attachment != RADIO {
             return Ok(());
         }
         let mut state = self.air.state();
@@ -490,7 +490,7 @@ impl Beacon for RadioBeacon {
             }
             if let Some(events) = state.beacons.get(&other) {
                 drop(events.send(BeaconEvent::Datagram {
-                    interface,
+                    attachment,
                     bytes: datagram.clone(),
                 }));
             }
@@ -503,8 +503,8 @@ impl Beacon for RadioBeacon {
         if !*up {
             *up = true;
             if let Some(events) = self.air.state().beacons.get(&self.me) {
-                drop(events.send(BeaconEvent::InterfaceUp {
-                    interface: RADIO,
+                drop(events.send(BeaconEvent::AttachmentUp {
+                    attachment: RADIO,
                     addrs: vec![self.me.to_be_bytes().to_vec()],
                 }));
             }

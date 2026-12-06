@@ -1,13 +1,16 @@
 //! The delivery tree: its properties over
 //! random connected graphs, and that the nodes forward a publish along exactly that
-//! tree, checked on a network of Nodes wired together in this test.
+//! tree, checked on a network of `Core`s wired together in this test.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod lanes;
 mod members;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, DeliveryTree, LinkId, Node, Output, Run, Time};
+use messaging_proto::{
+    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run, Time,
+};
 use messaging_wire::{
     Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
 };
@@ -38,9 +41,11 @@ fn topic() -> Result<Topic, messaging_wire::CapacityError> {
 
 /// Nodes wired by links that deliver every frame at once, in FIFO order.
 struct Net {
-    nodes: Vec<Node>,
+    nodes: Vec<Core>,
     index: BTreeMap<NodeId, usize>,
-    ends: BTreeMap<LinkId, (usize, usize)>,
+    /// The far end of each link of a node: the link of node `i` named by `i`'s own
+    /// `Core`, to the peer node and the link the peer's `Core` named.
+    ends: BTreeMap<(usize, LinkId), (usize, LinkId)>,
     now: Time,
     queue: VecDeque<(usize, usize, LinkId, Vec<u8>)>,
     publishes: Vec<(usize, usize)>,
@@ -57,9 +62,26 @@ impl Net {
             .map(|s| NodeKey::new([*s; 32], &trusted))
             .collect::<Result<Vec<_>, _>>()?;
         let index = keys.iter().map(NodeKey::node_id).zip(0..).collect();
+        let peering = PeeringConfig {
+            max_neighbors: usize::MAX,
+            ..PeeringConfig::default()
+        };
         let nodes = keys
             .into_iter()
-            .map(|key| Node::new(key, trusted.clone(), FAST, 1, Run::from_raw(1), Time::ZERO))
+            .map(|key| {
+                Core::new(
+                    CoreConfig {
+                        key,
+                        members: trusted.clone(),
+                        protocol: FAST,
+                        peering,
+                        started_ms: 1,
+                        run: Run::from_raw(1),
+                        rng_seed: 0,
+                    },
+                    Time::ZERO,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut net = Self {
             nodes,
@@ -70,54 +92,63 @@ impl Net {
             publishes: Vec::new(),
             delivered: Vec::new(),
         };
-        for (i, &(a, b)) in edges.iter().enumerate() {
-            let link = LinkId::from_raw(u64::try_from(i)?);
-            net.ends.insert(link, (a, b));
-            for (end, peer) in [(a, b), (b, a)] {
-                let peer_id = net.id(peer)?;
-                net.node(end)?.link_up(Time::ZERO, link, peer_id);
-            }
+        for &(a, b) in edges {
+            let at_a = net.link_up(a, b)?;
+            let at_b = net.link_up(b, a)?;
+            net.ends.insert((a, at_a), (b, at_b));
+            net.ends.insert((b, at_b), (a, at_a));
         }
         net.pump()?;
         Ok(net)
+    }
+
+    /// Brings up at node `end` a link to node `peer`, and returns the link `end`
+    /// named.
+    fn link_up(&mut self, end: usize, peer: usize) -> TestResult<LinkId> {
+        let peer = self.id(peer)?;
+        let node = self.node(end)?;
+        let key = node.membership().key_of(peer).ok_or("no member record")?;
+        let (link, _) = node
+            .link_up(Time::ZERO, &key, None, LinkKind::Accepted)
+            .map_err(|refused| format!("{refused:?}"))?;
+        Ok(link)
     }
 
     fn id(&self, i: usize) -> TestResult<NodeId> {
         Ok(self.nodes.get(i).ok_or("no such node")?.node_id())
     }
 
-    fn node(&mut self, i: usize) -> TestResult<&mut Node> {
+    fn node(&mut self, i: usize) -> TestResult<&mut Core> {
         Ok(self.nodes.get_mut(i).ok_or("no such node")?)
     }
 
     fn collect(&mut self) -> TestResult<bool> {
         let mut any = false;
         for i in 0..self.nodes.len() {
-            while let Some(out) = self.node(i)?.poll_output() {
+            while self.node(i)?.poll_output().is_some() {
                 any = true;
-                match out {
-                    Output::Event(Event::Published {
-                        origin,
-                        topic,
-                        payload,
-                    }) => self.delivered.push((i, origin, topic, payload)),
-                    Output::Event(_) | Output::Close { .. } | Output::Diagnostic(_) => {}
+            }
+            while let Some(event) = self.node(i)?.poll_event() {
+                any = true;
+                if let Event::Published {
+                    origin,
+                    topic,
+                    payload,
+                } = event
+                {
+                    self.delivered.push((i, origin, topic, payload));
                 }
             }
             let now = self.now;
-            let ends: Vec<(LinkId, usize)> = self
+            let ends: Vec<(LinkId, (usize, LinkId))> = self
                 .ends
-                .iter()
-                .filter_map(|(link, &(a, b))| match i {
-                    _ if i == a => Some((*link, b)),
-                    _ if i == b => Some((*link, a)),
-                    _ => None,
-                })
+                .range((i, LinkId::from_raw(0))..=(i, LinkId::from_raw(u64::MAX)))
+                .map(|((_, link), far)| (*link, *far))
                 .collect();
-            for (link, to) in ends {
-                while let Some(bytes) = self.node(i)?.poll_transmit(now, link) {
+            for (link, (to, at_to)) in ends {
+                while let Some(bytes) = lanes::poll_transmit(self.node(i)?, now, link) {
                     any = true;
-                    self.queue.push_back((i, to, link, bytes));
+                    self.queue.push_back((i, to, at_to, bytes));
                 }
             }
         }
@@ -164,8 +195,9 @@ impl Net {
     fn publish(&mut self, origin: usize, topic: &Topic) -> TestResult<Outcome> {
         self.publishes.clear();
         self.delivered.clear();
+        let now = self.now;
         self.node(origin)?
-            .publish(topic.clone(), Payload::new(b"p".to_vec())?);
+            .publish(now, topic.clone(), Payload::new(b"p".to_vec())?);
         self.pump()?;
         let delivered = self.delivered.iter().map(|(i, ..)| *i).collect();
         Ok((self.publishes.clone(), delivered))

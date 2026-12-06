@@ -1,0 +1,286 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use messaging_wire::NodeId;
+
+use super::LinkId;
+use super::lane::LaneIndex;
+use super::queue::Queue;
+use crate::peering::AttachmentId;
+use crate::time::Time;
+
+#[derive(Debug)]
+pub(crate) struct Link {
+    pub(crate) peer: NodeId,
+    pub(crate) attachment: Option<AttachmentId>,
+    pub(crate) dialed_by: NodeId,
+    pub(crate) adjacent_at: Option<Time>,
+    hello: Option<Hello>,
+    sending: BTreeSet<LaneIndex>,
+}
+
+impl Link {
+    pub(crate) fn new(peer: NodeId, attachment: Option<AttachmentId>, dialed_by: NodeId) -> Self {
+        Self {
+            peer,
+            attachment,
+            dialed_by,
+            adjacent_at: None,
+            hello: None,
+            sending: BTreeSet::new(),
+        }
+    }
+
+    fn is_two_way(&self) -> bool {
+        self.hello
+            .as_ref()
+            .is_some_and(|hello| hello.state == HelloState::TwoWay)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloState {
+    Unheard,
+    OneWay,
+    TwoWay,
+}
+
+#[derive(Debug)]
+pub(super) struct Hello {
+    state: HelloState,
+    owed: bool,
+    last_heard: Time,
+}
+
+impl Hello {
+    fn new(now: Time) -> Self {
+        Self {
+            state: HelloState::Unheard,
+            owed: true,
+            last_heard: now,
+        }
+    }
+
+    pub(super) fn take_owed(&mut self) -> Option<bool> {
+        std::mem::take(&mut self.owed).then_some(self.state != HelloState::Unheard)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Sender<'a> {
+    pub(super) hello: &'a mut Hello,
+    pub(super) busy: &'a mut BTreeSet<LaneIndex>,
+    pub(super) queue: Option<&'a mut Queue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Peers {
+    Same,
+    Changed,
+}
+
+impl Peers {
+    fn between(was_up: bool, is_up: bool) -> Self {
+        if was_up == is_up {
+            Self::Same
+        } else {
+            Self::Changed
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Ended {
+    pub(super) link: LinkId,
+    pub(super) owed_hello: bool,
+    pub(super) queue: Option<Queue>,
+}
+
+#[derive(Debug)]
+pub(super) struct Heard {
+    pub(super) came_up: bool,
+    pub(super) peers: Peers,
+}
+
+#[derive(Debug)]
+pub(super) struct Adjacency {
+    pub(super) queue: Queue,
+    pub(super) asked: BTreeMap<NodeId, Time>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Links {
+    by_id: BTreeMap<LinkId, Link>,
+    adjacencies: BTreeMap<NodeId, Adjacency>,
+}
+
+impl Links {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (LinkId, &Link)> {
+        self.by_id.iter().map(|(id, link)| (*id, link))
+    }
+
+    pub(super) fn into_links(self) -> impl Iterator<Item = (LinkId, Link)> {
+        self.by_id.into_iter()
+    }
+
+    pub(super) fn insert(&mut self, id: LinkId, mut link: Link, hello_from: Option<Time>) {
+        link.hello = hello_from.map(Hello::new);
+        if link.hello.is_some() {
+            self.adjacencies
+                .entry(link.peer)
+                .or_insert_with(|| Adjacency {
+                    queue: Queue::new(link.peer),
+                    asked: BTreeMap::new(),
+                });
+        }
+        self.by_id.insert(id, link);
+    }
+
+    #[must_use]
+    pub(super) fn remove(&mut self, id: LinkId) -> Option<(Link, Option<(Ended, Peers)>)> {
+        let ended = self.end(id);
+        let link = self.by_id.remove(&id)?;
+        Some((link, ended))
+    }
+
+    #[must_use]
+    pub(super) fn end(&mut self, id: LinkId) -> Option<(Ended, Peers)> {
+        let peer = self.peer(id)?;
+        let was_up = self.is_up(peer);
+        let hello = self.by_id.get_mut(&id)?.hello.take()?;
+        let peers = Peers::between(was_up, self.is_up(peer));
+        let queue = if self.links_to(peer).is_empty() {
+            self.adjacencies
+                .remove(&peer)
+                .map(|adjacency| adjacency.queue)
+        } else {
+            None
+        };
+        let ended = Ended {
+            link: id,
+            owed_hello: hello.owed,
+            queue,
+        };
+        Some((ended, peers))
+    }
+
+    #[must_use]
+    pub(super) fn hear(&mut self, id: LinkId, two_way: bool) -> Option<Heard> {
+        let peer = self.peer(id)?;
+        let was_up = self.is_up(peer);
+        let hello = self.hello_mut(id)?;
+        if hello.state == HelloState::Unheard {
+            hello.owed = true;
+        }
+        hello.state = if two_way {
+            HelloState::TwoWay
+        } else {
+            HelloState::OneWay
+        };
+        let is_up = self.is_up(peer);
+        Some(Heard {
+            came_up: !was_up && is_up,
+            peers: Peers::between(was_up, is_up),
+        })
+    }
+
+    pub(super) fn adjacent_since(&mut self, now: Time, id: LinkId) {
+        if let Some(link) = self.by_id.get_mut(&id).filter(|link| link.is_two_way()) {
+            link.adjacent_at.get_or_insert(now);
+        }
+    }
+
+    pub(super) fn heard_at(&mut self, now: Time, id: LinkId) {
+        if let Some(hello) = self.hello_mut(id) {
+            hello.last_heard = now;
+        }
+    }
+
+    pub(super) fn sending(&mut self, id: LinkId) -> Option<Sender<'_>> {
+        let peer = self.peer(id)?;
+        let selected = self.link(peer) == Some(id);
+        let Self { by_id, adjacencies } = self;
+        let link = by_id.get_mut(&id)?;
+        let queue = adjacencies
+            .get_mut(&peer)
+            .filter(|_| selected)
+            .map(|adjacency| &mut adjacency.queue);
+        Some(Sender {
+            hello: link.hello.as_mut()?,
+            busy: &mut link.sending,
+            queue,
+        })
+    }
+
+    pub(super) fn sent(&mut self, id: LinkId, lane: LaneIndex) {
+        if let Some(link) = self.by_id.get_mut(&id) {
+            link.sending.remove(&lane);
+        }
+    }
+
+    pub(super) fn runs_hello(&self, id: LinkId) -> bool {
+        self.peer(id).is_some()
+    }
+
+    pub(super) fn peer(&self, id: LinkId) -> Option<NodeId> {
+        self.by_id
+            .get(&id)
+            .filter(|link| link.hello.is_some())
+            .map(|link| link.peer)
+    }
+
+    pub(super) fn last_heard(&self) -> impl Iterator<Item = (LinkId, Time)> {
+        self.by_id
+            .iter()
+            .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (*id, hello.last_heard)))
+    }
+
+    pub(super) fn owe_hellos(&mut self) {
+        for hello in self
+            .by_id
+            .values_mut()
+            .filter_map(|link| link.hello.as_mut())
+        {
+            hello.owed = true;
+        }
+    }
+
+    pub(super) fn adjacency_mut(&mut self, peer: NodeId) -> Option<&mut Adjacency> {
+        self.adjacencies.get_mut(&peer)
+    }
+
+    pub(super) fn is_up(&self, peer: NodeId) -> bool {
+        self.link(peer).is_some()
+    }
+
+    pub(super) fn link(&self, peer: NodeId) -> Option<LinkId> {
+        self.by_id
+            .iter()
+            .find(|(_, link)| link.peer == peer && link.is_two_way())
+            .map(|(id, _)| *id)
+    }
+
+    pub(super) fn links_to(&self, peer: NodeId) -> Vec<LinkId> {
+        self.by_id
+            .iter()
+            .filter(|(_, link)| link.peer == peer && link.hello.is_some())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub(super) fn up_peers(&self) -> impl Iterator<Item = NodeId> {
+        self.adjacencies
+            .keys()
+            .copied()
+            .filter(|peer| self.is_up(*peer))
+    }
+
+    pub(super) fn queues_mut(&mut self) -> impl Iterator<Item = &mut Queue> {
+        self.adjacencies
+            .values_mut()
+            .map(|adjacency| &mut adjacency.queue)
+    }
+
+    fn hello_mut(&mut self, id: LinkId) -> Option<&mut Hello> {
+        self.by_id.get_mut(&id)?.hello.as_mut()
+    }
+}

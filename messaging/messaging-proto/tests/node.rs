@@ -1,54 +1,22 @@
 //! Single-node protocol rules that are hard to provoke through messaging-sim, checked by
-//! feeding one Node hand-made frames and inspecting what it emits.
+//! feeding the node side of one `Core` hand-made frames and inspecting what it emits.
 
 mod members;
+pub mod node_side;
+
+use std::collections::BTreeSet;
 
 use messaging_identity::NodeKey;
-use messaging_proto::{Config, Diagnostic, LinkId, Node, Run, Time};
+use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
     Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
 };
+use node_side::{NodeSide, Output};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// What the node under test did: what it gave in an output, or a frame one of its
-/// links took.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Output {
-    Transmit { link: LinkId, bytes: Vec<u8> },
-    Close { link: LinkId },
-    Event(Event),
-    Diagnostic(Diagnostic),
-}
-
-/// Drains the outputs of `node`, then lets each of links `0..16` take every frame
-/// waiting for it at `now`, with what taking a frame gave in an output after it.
-fn take_all(node: &mut Node, now: Time) -> Vec<Output> {
-    let mut out = Vec::new();
-    drain_outputs(node, &mut out);
-    for link in (0..16).map(LinkId::from_raw) {
-        loop {
-            let frame = node.poll_transmit(now, link);
-            drain_outputs(node, &mut out);
-            let Some(bytes) = frame else { break };
-            out.push(Output::Transmit { link, bytes });
-        }
-    }
-    out
-}
-
-fn drain_outputs(node: &mut Node, out: &mut Vec<Output>) {
-    out.extend(
-        std::iter::from_fn(|| node.poll_output()).map(|output| match output {
-            messaging_proto::Output::Close { link } => Output::Close { link },
-            messaging_proto::Output::Event(event) => Output::Event(event),
-            messaging_proto::Output::Diagnostic(diagnostic) => Output::Diagnostic(diagnostic),
-        }),
-    );
-}
-
 struct Harness {
-    node: Node,
+    node: NodeSide,
     keys: Vec<NodeKey>,
     now: Time,
 }
@@ -62,7 +30,7 @@ impl Harness {
             .map(|s| NodeKey::new([*s; 32], &trusted))
             .collect::<Result<_, _>>()?;
         let me = NodeKey::new([1; 32], &trusted)?;
-        let node = Node::new(
+        let node = NodeSide::new(
             me,
             trusted,
             Config::default(),
@@ -118,7 +86,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Vec<Output> {
-        take_all(&mut self.node, self.now)
+        self.node.take_all(self.now)
     }
 }
 
@@ -161,6 +129,25 @@ fn edge_listed_by_only_one_end_is_not_routed() {
 
     h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
     assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
+}
+
+#[test]
+fn reachable_names_each_origin_held_that_has_a_next_hop() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
+    h.adjacent(1, 1)?;
+    h.drain();
+    let near = h.id(1)?;
+    let far = h.id(2)?;
+
+    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000)?;
+    h.deliver_lsa(1, 2, 50, &[], 50_000)?;
+    assert!(h.node.lsdb().any(|body| body.origin == far));
+    assert_eq!(h.node.reachable(), BTreeSet::from([near]));
+
+    h.deliver_lsa(1, 2, 51, &[1], 50_000)?;
+    assert_eq!(h.node.reachable(), BTreeSet::from([near, far]));
+    Ok(())
 }
 
 #[test]
@@ -271,7 +258,7 @@ fn a_link_that_hears_only_other_frames_than_hello_is_not_dead_until_they_stop() 
         h.deliver_lsa(1, 1, seq, &[0], 50_000).unwrap();
         seq += 1;
     }
-    assert!(h.node.is_adjacent(link));
+    assert!(h.node.adjacent_peers().contains(&h.id(1).unwrap()));
 
     h.now = Time::from_millis(at + dead_interval_ms);
     h.node.handle_timeout(h.now);
@@ -369,7 +356,7 @@ fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
     h.deliver_lsa(1, 1, 1, &[0], 60_000)?;
     h.drain();
     h.node
-        .notify(h.id(1)?, None, Payload::new(b"out".to_vec())?)?;
+        .notify(h.now, h.id(1)?, None, Payload::new(b"out".to_vec())?)?;
     let sent: Vec<Data> = h
         .drain()
         .into_iter()
@@ -386,7 +373,8 @@ fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
     assert_eq!(sent[0].channel, None);
 
     let me = h.node.node_id();
-    h.node.notify(me, None, Payload::new(b"self".to_vec())?)?;
+    h.node
+        .notify(h.now, me, None, Payload::new(b"self".to_vec())?)?;
     assert_eq!(
         h.drain(),
         vec![Output::Event(Event::Notification {

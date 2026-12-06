@@ -18,7 +18,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use messaging_link::{LinkReceiver, LinkSender, Transport};
+use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::QuinnTransport;
 use tokio::net::UdpSocket;
 
@@ -117,8 +117,16 @@ async fn a_dial_whose_first_1rtt_packets_the_acceptor_drops_still_links_both_end
     let exchange = async {
         let (outbound, inbound) = tokio::join!(dialer.connect(&relay_addr), acceptor.accept());
         let (mut at_dialer, mut at_acceptor) = (outbound?, inbound?);
-        at_dialer.sender.send(b"to the acceptor".to_vec()).await?;
-        at_acceptor.sender.send(b"to the dialer".to_vec()).await?;
+        at_dialer
+            .sender
+            .lane(Lane::new(0).unwrap())
+            .send(b"to the acceptor".to_vec())
+            .await?;
+        at_acceptor
+            .sender
+            .lane(Lane::new(0).unwrap())
+            .send(b"to the dialer".to_vec())
+            .await?;
         let heard = (
             at_acceptor.receiver.recv().await?,
             at_dialer.receiver.recv().await?,

@@ -4,7 +4,7 @@ use messaging_wire::{
     ChannelId, ChannelStamp, Class, Data, Event, NodeId, Payload, RequestId, ResponseToken,
 };
 
-use super::{LinkId, Node};
+use super::Node;
 use crate::diagnostic::{Diagnostic, Timeout};
 use crate::message::{
     MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST, RETRY_FIRST_MS,
@@ -22,7 +22,7 @@ struct Pending {
     interval_ms: u64,
     restart_interval: bool,
     sent: bool,
-    sent_via: Option<LinkId>,
+    sent_via: Option<NodeId>,
     local: bool,
 }
 
@@ -82,7 +82,7 @@ impl Requests {
 }
 
 impl Node {
-    pub fn request(
+    pub(crate) fn request(
         &mut self,
         now: Time,
         dst: NodeId,
@@ -125,13 +125,17 @@ impl Node {
         Ok(id)
     }
 
-    pub fn respond(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
+    pub(crate) fn respond(
+        &mut self,
+        token: ResponseToken,
+        payload: Payload,
+    ) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
-        let link = if dst == self.node_id() {
+        let peer = if dst == self.node_id() {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.next_peer(dst)?)
         };
         let stamp = token
             .channel()
@@ -145,19 +149,21 @@ impl Node {
             channel: stamp,
             payload,
         };
-        self.dispatch(link, data);
+        self.dispatch(peer, data);
         self.settle();
         Ok(())
     }
 
-    pub fn abandon(&mut self, request: RequestId) {
-        if self.requests.remove(request).is_some() {
+    pub(crate) fn abandon(&mut self, request: RequestId) -> bool {
+        let pending = self.requests.remove(request).is_some();
+        if pending {
             self.remove_copies(request, false);
         }
+        pending
     }
 
     #[must_use]
-    pub fn pending_requests(&self) -> usize {
+    pub(crate) fn pending_requests(&self) -> usize {
         self.requests.len()
     }
 
@@ -220,13 +226,18 @@ impl Node {
 
     fn send_copy(&mut self, id: RequestId, now: Time) {
         let me = self.node_id();
+        let route = self
+            .requests
+            .pending
+            .get(&id)
+            .and_then(|p| self.next_step(p.dst));
         let Some(p) = self.requests.pending.get_mut(&id) else {
             return;
         };
         if p.local || p.deadline <= now {
             return;
         }
-        let Some(link) = self.routes.get(&p.dst).copied() else {
+        let Some((peer, link)) = route else {
             p.next_attempt = None;
             p.restart_interval = true;
             p.sent_via = None;
@@ -244,7 +255,7 @@ impl Node {
         };
         p.restart_interval = false;
         p.next_attempt = Some(now.plus_millis(p.interval_ms));
-        p.sent_via = Some(link);
+        p.sent_via = Some(peer);
         let again = p.sent;
         p.sent = true;
         let deadline = p.deadline;
@@ -260,7 +271,7 @@ impl Node {
             channel: p.stamp,
             payload: p.payload.clone(),
         };
-        self.queue_message(link, data, Some(deadline));
+        self.queue_message(peer, data, Some(deadline));
         if again {
             self.diagnose(Diagnostic::Retransmitted {
                 request: id,
@@ -294,8 +305,8 @@ impl Node {
     fn remove_copies(&mut self, id: RequestId, at_deadline: bool) {
         let me = self.node_id();
         let mut report = self.tally.report(&mut self.outputs);
-        for link in self.links.values_mut() {
-            link.schedule.remove_copy(me, id, at_deadline, &mut report);
+        for queue in self.links.queues_mut() {
+            queue.remove_copy(me, id, at_deadline, &mut report);
         }
     }
 
@@ -336,7 +347,7 @@ impl Node {
                 !p.local
                     && (joined.contains(&p.dst)
                         || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|l| !self.links.contains_key(&l)))
+                        || p.sent_via.is_some_and(|peer| !self.links.is_up(peer)))
             })
             .map(|(id, _)| *id)
             .collect();

@@ -18,9 +18,7 @@ use coordination_node::{
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{
-    Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, RuntimeConfig, start_with_static,
-};
+use messaging_node::{Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, start_with_static};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -64,11 +62,9 @@ fn fast(config: &mut LinkConfig<usize>) {
         default_ttl: 16,
         ..Config::default()
     };
-    config.runtime = RuntimeConfig {
-        redial_after_ms: 200,
-        redial_max_ms: 400,
-        ..RuntimeConfig::default()
-    };
+    config.neighbours.backoff_min_ms = 200;
+    config.neighbours.backoff_max_ms = 400;
+    config.neighbours.probe_max_ms = 400;
 }
 
 fn station(seed: [u8; 32]) -> usize {

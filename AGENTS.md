@@ -11,6 +11,11 @@ enforcer. When a check fails, its message names the rule and the fix. Follow it.
 
 - Scope: the types of a particular application (what a drone is, what GoTo means) stay in
   the application, out of this repository. Bodies and payloads are opaque bytes here.
+- Drivers decide nothing: messaging-runtime and messaging-sim each drive one
+  `messaging_proto::Core` per node, turn what happened (a link came up or went down, bytes
+  arrived, a timer fired) into one call, and carry out what the core gives back. If a
+  driver needs state or an `if` to decide what to tell the core, that state and that
+  decision belong in messaging-proto, so the simulator replays what the runtime runs.
 - Prefer making a mistake impossible (types, crate boundaries) over adding a runtime check.
 - Never weaken a lint, rule, test or arch entry to get green: a test that asserts less is
   weaker though no tool sees it. If a check looks wrong, stop and say why.

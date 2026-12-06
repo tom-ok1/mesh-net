@@ -47,6 +47,7 @@ struct DiscoverySection {
     expiry_ms: Option<u64>,
     backoff_min_ms: Option<u64>,
     backoff_max_ms: Option<u64>,
+    probe_max_ms: Option<u64>,
     select_hold_ms: Option<u64>,
     stable_link_ms: Option<u64>,
     interface_poll_ms: Option<u64>,
@@ -70,8 +71,6 @@ struct ProtocolSection {
 #[serde(deny_unknown_fields, default)]
 struct LinkSection {
     send_window: Option<u64>,
-    redial_after_ms: Option<u64>,
-    redial_max_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -148,6 +147,7 @@ impl File {
         set(&mut neighbours.expiry_ms, discovery.expiry_ms);
         set(&mut neighbours.backoff_min_ms, discovery.backoff_min_ms);
         set(&mut neighbours.backoff_max_ms, discovery.backoff_max_ms);
+        set(&mut neighbours.probe_max_ms, discovery.probe_max_ms);
         set(&mut neighbours.select_hold_ms, discovery.select_hold_ms);
         set(&mut neighbours.stable_link_ms, discovery.stable_link_ms);
         let protocol = &mut tuning.protocol;
@@ -163,8 +163,6 @@ impl File {
         set(&mut protocol.link_publish_bytes, file.link_publish_bytes);
         let runtime = &mut tuning.runtime;
         set(&mut runtime.interface_poll_ms, discovery.interface_poll_ms);
-        set(&mut runtime.redial_after_ms, self.link.redial_after_ms);
-        set(&mut runtime.redial_max_ms, self.link.redial_max_ms);
         set(&mut tuning.link_send_window, self.link.send_window);
         tuning
     }
@@ -329,8 +327,9 @@ mod tests {
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\nmax_neighbors = 3\nexpiry_ms = 20000\ninterface_poll_ms = 500\n\
+             backoff_min_ms = 250\nbackoff_max_ms = 9000\nprobe_max_ms = 1000\n\
              [protocol]\nhello_interval_ms = 200\ndead_interval_ms = 900\nlsa_refresh_ms = 20000\n\
-             [link]\nsend_window = 4096\nredial_after_ms = 250\nredial_max_ms = 9000\n\
+             [link]\nsend_window = 4096\n\
              [log]\nfilter = \"meshd=debug,warn\"\nformat = \"json\"\n"
         );
         let run = resolved(RunArgs::default(), &text).unwrap();
@@ -353,10 +352,11 @@ mod tests {
         tuning.protocol.hello_interval_ms = 200;
         tuning.protocol.dead_interval_ms = 900;
         tuning.link_send_window = 4096;
-        tuning.runtime.redial_after_ms = 250;
+        tuning.neighbours.backoff_min_ms = 250;
         tuning.neighbours.expiry_ms = 20_000;
         tuning.protocol.lsa_refresh_ms = 20_000;
-        tuning.runtime.redial_max_ms = 9_000;
+        tuning.neighbours.backoff_max_ms = 9_000;
+        tuning.neighbours.probe_max_ms = 1_000;
         assert_eq!(run.tuning, tuning);
     }
 
@@ -427,6 +427,7 @@ mod tests {
             ("[discovery]\nmax_neighbours = 4\n", "max_neighbours"),
             ("[protocol]\nhello_interval = 200\n", "hello_interval"),
             ("[link]\nwindow = 1\n", "window"),
+            ("[link]\nredial_after_ms = 1000\n", "redial_after_ms"),
             ("[log]\nlevel = \"info\"\n", "level"),
             ("[runtime]\nredial_after_ms = 1\n", "runtime"),
             ("listen = \"[::]:7300\"\n", "listen"),

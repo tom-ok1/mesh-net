@@ -1,8 +1,10 @@
+mod lanes;
+
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
-    Config, DeliveryTree, Diagnostic, DiscoveryConfig, LinkId, LsaRequestDrop, MessageClass,
-    MessageError, Node, Output, PublishDrop, RequestId, Run, SegmentId, Time, Timeout,
-    TooManySubscriptions, Unroutable,
+    AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
+    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, Run, Time,
+    Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{
     CapacityError, Frame, LsaBody, MeshId, NeighborList, NodeId, Pattern, Subscriptions, Topic,
@@ -21,18 +23,24 @@ fn a_node_sends_on_a_link_that_came_up_and_nothing_on_a_link_it_does_not_know()
         records.into_iter().collect::<Result<Vec<_>, _>>()?,
     )?;
     let key = NodeKey::new([1; 32], &trusted)?;
-    let peer = NodeId::from_raw(2);
-    let started_ms = 1_795_000_000_000;
-    let run = Run::from_raw(0x5eed);
-    let mut node = Node::new(key, trusted, Config::default(), started_ms, run, Time::ZERO)?;
+    let mut node = Core::new(
+        CoreConfig {
+            key,
+            members: trusted,
+            protocol: Config::default(),
+            peering: PeeringConfig::default(),
+            started_ms: 1_795_000_000_000,
+            run: Run::from_raw(0x5eed),
+            rng_seed: 0x5eed,
+        },
+        Time::ZERO,
+    )?;
 
-    let link = LinkId::from_raw(7);
-    node.link_up(Time::ZERO, link, peer);
-    assert!(node.poll_transmit(Time::ZERO, link).is_some());
-    assert!(
-        node.poll_transmit(Time::ZERO, LinkId::from_raw(8))
-            .is_none()
-    );
+    let (link, peer) = accept(&mut node, 2)?;
+    assert_eq!(peer, NodeId::from_raw(2));
+    assert!(lanes::poll_transmit(&mut node, Time::ZERO, link).is_some());
+    let unknown = LinkId::from_raw(link.as_raw() + 1);
+    assert!(lanes::poll_transmit(&mut node, Time::ZERO, unknown).is_none());
     Ok(())
 }
 
@@ -60,19 +68,19 @@ fn a_config_with_fast_hellos_is_valid_and_one_refreshing_lsas_too_slowly_is_not(
 }
 
 #[test]
-fn the_default_discovery_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
-    assert!(DiscoveryConfig::default().validate().is_ok());
-    assert_eq!(DiscoveryConfig::default().max_neighbors, 10);
-    let broken = DiscoveryConfig {
+fn the_default_peering_config_is_valid_with_ten_neighbors_and_a_one_ms_expiry_is_not() {
+    assert!(PeeringConfig::default().validate().is_ok());
+    assert_eq!(PeeringConfig::default().max_neighbors, 10);
+    let broken = PeeringConfig {
         expiry_ms: 1,
-        ..DiscoveryConfig::default()
+        ..PeeringConfig::default()
     };
     assert!(broken.validate().is_err());
 }
 
 #[test]
-fn a_segment_id_gives_back_its_raw_value() {
-    assert_eq!(SegmentId::from_raw(3).as_raw(), 3);
+fn an_attachment_id_gives_back_its_raw_value() {
+    assert_eq!(AttachmentId::from_raw(3).as_raw(), 3);
 }
 
 #[test]
@@ -138,21 +146,11 @@ fn a_link_that_came_up_takes_one_hello_and_then_nothing() -> Result<(), Box<dyn 
         mesh,
         records.into_iter().collect::<Result<Vec<_>, _>>()?,
     )?;
-    let key = NodeKey::new([1; 32], &trusted)?;
-    let peer = NodeId::from_raw(2);
-    let mut node = Node::new(
-        key,
-        trusted,
-        Config::default(),
-        1,
-        Run::from_raw(1),
-        Time::ZERO,
-    )?;
-    let link = LinkId::from_raw(7);
-    node.link_up(Time::ZERO, link, peer);
-    let hello = node.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
+    let mut node = one_node(trusted)?;
+    let (link, _) = accept(&mut node, 2)?;
+    let hello = lanes::poll_transmit(&mut node, Time::ZERO, link).ok_or("no Hello")?;
     assert!(matches!(Frame::decode(&hello)?, Frame::Hello(_)));
-    assert_eq!(node.poll_transmit(Time::ZERO, link), None);
+    assert_eq!(lanes::poll_transmit(&mut node, Time::ZERO, link), None);
     Ok(())
 }
 
@@ -168,36 +166,36 @@ fn two_nodes_become_adjacent_once_they_exchange_hellos_and_a_link_down_ends_it()
         mesh,
         records.into_iter().collect::<Result<Vec<_>, _>>()?,
     )?;
-    let (a_key, b_key) = (
-        NodeKey::new([1; 32], &trusted)?,
-        NodeKey::new([2; 32], &trusted)?,
-    );
-    let (a_id, b_id) = (a_key.node_id(), b_key.node_id());
-    let config = Config::default();
-    let mut a = Node::new(
-        a_key,
-        trusted.clone(),
-        config,
-        1,
-        Run::from_raw(1),
-        Time::ZERO,
-    )?;
-    let mut b = Node::new(b_key, trusted, config, 1, Run::from_raw(2), Time::ZERO)?;
-    let link = LinkId::from_raw(0);
-    a.link_up(Time::ZERO, link, b_id);
-    b.link_up(Time::ZERO, link, a_id);
-    assert!(!a.is_adjacent(link));
+    let node = |seed: u8, run: u64| {
+        Core::new(
+            CoreConfig {
+                key: NodeKey::new([seed; 32], &trusted)?,
+                members: trusted.clone(),
+                protocol: Config::default(),
+                peering: PeeringConfig::default(),
+                started_ms: 1,
+                run: Run::from_raw(run),
+                rng_seed: run,
+            },
+            Time::ZERO,
+        )
+        .map_err(Box::<dyn std::error::Error>::from)
+    };
+    let (mut a, mut b) = (node(1, 1)?, node(2, 2)?);
+    let (at_a, b_id) = accept(&mut a, 2)?;
+    let (at_b, a_id) = accept(&mut b, 1)?;
+    assert!(!a.adjacent_peers().contains(&b_id));
     for _ in 0..2 {
-        while let Some(frame) = a.poll_transmit(Time::ZERO, link) {
-            b.receive(Time::ZERO, link, &frame);
+        while let Some(frame) = lanes::poll_transmit(&mut a, Time::ZERO, at_a) {
+            b.receive(Time::ZERO, at_b, &frame);
         }
-        while let Some(frame) = b.poll_transmit(Time::ZERO, link) {
-            a.receive(Time::ZERO, link, &frame);
+        while let Some(frame) = lanes::poll_transmit(&mut b, Time::ZERO, at_b) {
+            a.receive(Time::ZERO, at_a, &frame);
         }
     }
-    assert!(a.is_adjacent(link) && b.is_adjacent(link));
-    a.link_down(Time::ZERO, link);
-    assert!(!a.is_adjacent(link));
+    assert!(a.adjacent_peers().contains(&b_id) && b.adjacent_peers().contains(&a_id));
+    a.link_down(Time::ZERO, at_a);
+    assert!(!a.adjacent_peers().contains(&b_id));
     Ok(())
 }
 
@@ -241,25 +239,43 @@ fn a_malformed_frame_is_reported_as_malformed_on_its_link_and_counted()
         mesh,
         records.into_iter().collect::<Result<Vec<_>, _>>()?,
     )?;
-    let key = NodeKey::new([1; 32], &trusted)?;
-    let peer = NodeId::from_raw(2);
-    let mut node = Node::new(
-        key,
-        trusted,
-        Config::default(),
-        1,
-        Run::from_raw(1),
-        Time::ZERO,
-    )?;
-    let link = LinkId::from_raw(7);
-    node.link_up(Time::ZERO, link, peer);
+    let mut node = one_node(trusted)?;
+    let (link, _) = accept(&mut node, 2)?;
     while node.poll_output().is_some() {}
 
     node.receive(Time::ZERO, link, &[0xff]);
     assert_eq!(
         node.poll_output(),
-        Some(Output::Diagnostic(Diagnostic::Malformed { link }))
+        Some(CoreOutput::Diagnostic(Diagnostic::Malformed { link }))
     );
     assert_eq!(node.counters().frames_malformed, 1);
     Ok(())
+}
+
+/// Node 1 of `trusted`, at the default configs, started at 1 ms in run 1.
+fn one_node(trusted: Membership) -> Result<Core, Box<dyn std::error::Error>> {
+    Ok(Core::new(
+        CoreConfig {
+            key: NodeKey::new([1; 32], &trusted)?,
+            members: trusted,
+            protocol: Config::default(),
+            peering: PeeringConfig::default(),
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?)
+}
+
+/// Brings up at `node` a link from the node of seed `[seed; 32]`, and returns the
+/// link and the peer `node` named.
+fn accept(node: &mut Core, seed: u8) -> Result<(LinkId, NodeId), Box<dyn std::error::Error>> {
+    node.link_up(
+        Time::ZERO,
+        &public_key([seed; 32]),
+        None,
+        LinkKind::Accepted,
+    )
+    .map_err(|refused| format!("link refused: {refused:?}").into())
 }

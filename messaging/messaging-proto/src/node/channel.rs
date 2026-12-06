@@ -33,7 +33,11 @@ impl Order {
 }
 
 impl Node {
-    pub fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), MessageError> {
+    pub(crate) fn open_channel(
+        &mut self,
+        peer: NodeId,
+        channel: ChannelId,
+    ) -> Result<(), MessageError> {
         self.check_trusted(peer)?;
         if self.channels.contains_key(&(peer, channel)) {
             return Ok(());
@@ -45,16 +49,16 @@ impl Node {
         Ok(())
     }
 
-    pub fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
+    pub(crate) fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
         self.channels.remove(&(peer, *channel));
     }
 
     #[must_use]
-    pub fn open_channels(&self) -> usize {
+    pub(crate) fn open_channels(&self) -> usize {
         self.channels.len()
     }
 
-    pub fn notify(
+    pub(crate) fn notify(
         &mut self,
         dst: NodeId,
         channel: Option<ChannelId>,
@@ -63,10 +67,10 @@ impl Node {
         self.check_trusted(dst)?;
         self.check_open(dst, channel)?;
         let me = self.node_id();
-        let link = if dst == me {
+        let peer = if dst == me {
             None
         } else {
-            Some(*self.routes.get(&dst).ok_or(MessageError::NoRoute(dst))?)
+            Some(self.next_peer(dst)?)
         };
         let data = Data {
             src: me,
@@ -76,9 +80,15 @@ impl Node {
             channel: channel.map(|id| self.next_stamp(id)),
             payload,
         };
-        self.dispatch(link, data);
+        self.dispatch(peer, data);
         self.settle();
         Ok(())
+    }
+
+    pub(super) fn next_peer(&self, dst: NodeId) -> Result<NodeId, MessageError> {
+        self.next_step(dst)
+            .map(|(peer, _)| peer)
+            .ok_or(MessageError::NoRoute(dst))
     }
 
     pub(super) fn check_trusted(&self, node: NodeId) -> Result<(), MessageError> {
@@ -116,9 +126,9 @@ impl Node {
         }
     }
 
-    pub(super) fn dispatch(&mut self, link: Option<super::LinkId>, data: Data) {
-        match link {
-            Some(link) => self.queue_message(link, data, None),
+    pub(super) fn dispatch(&mut self, peer: Option<NodeId>, data: Data) {
+        match peer {
+            Some(peer) => self.queue_message(peer, data, None),
             None => self.deliver_here(data, None),
         }
     }

@@ -14,8 +14,9 @@ tokio = { workspace = true, features = ["sync", "macros"] }
 futures-util.workspace = true
 
 [dev-dependencies]
+messaging-link-memory.workspace = true
 messaging-wire.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true
