@@ -13,7 +13,7 @@ pub mod status;
 pub mod tap;
 mod text;
 
-pub const TARGET: &str = "meshd";
+const TARGET: &str = "meshd";
 
 pub use crate::failure::Failure;
 pub use crate::service::MeshService;

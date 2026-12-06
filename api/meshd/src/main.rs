@@ -6,12 +6,14 @@ use coordination_node::Config;
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
 use meshd::tap::Tap;
-use meshd::{Failure, Socket, TARGET, config, inspect, keys, logs, serve};
+use meshd::{Failure, Socket, config, inspect, keys, logs, serve};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+
+const TARGET: &str = "meshd";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
