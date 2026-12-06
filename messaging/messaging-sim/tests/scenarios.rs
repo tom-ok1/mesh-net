@@ -1,10 +1,13 @@
 //! Phase 1 done criteria, as seeded simulations.
 //! A failure message names the seed; rerun that seed alone to reproduce it exactly.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
 use messaging_sim::{Event, Sim, Violation};
-use messaging_wire::{Frame, NeighborList, NodeId, Subscriptions};
+use messaging_wire::{Frame, NeighborList, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -391,6 +394,337 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         );
     }
     Ok(())
+}
+
+#[test]
+fn an_lsa_the_first_of_two_parallel_links_took_reaches_the_peer_when_that_link_is_cut()
+-> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 2, NO_REFRESH))?;
+        let first = sim.connect(0, 1);
+        sim.connect(0, 1);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+
+        at(seed, sim.subscribe(0, "t".parse().unwrap()))?;
+        sim.disconnect(first);
+        at(seed, sim.run_for(NO_REFRESH.lsa_holddown_ms))?;
+        at(seed, sim.check_converged())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_lsa_the_first_of_two_parallel_links_took_reaches_the_peer_once_that_link_is_found_dead()
+-> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 2, NO_REFRESH))?;
+        let first = sim.connect(0, 1);
+        sim.connect(0, 1);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+
+        sim.silence(first);
+        at(seed, sim.subscribe(0, "t".parse().unwrap()))?;
+        at(
+            seed,
+            sim.run_for(NO_REFRESH.dead_interval_ms + 2 * NO_REFRESH.hello_interval_ms),
+        )?;
+        at(seed, sim.check_converged())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_peer_that_restarts_and_links_again_before_its_old_link_is_found_dead_learns_the_lsdb()
+-> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 3, NO_REFRESH))?;
+        sim.connect(0, 2);
+        let old = sim.connect(0, 1);
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+
+        sim.silence(old);
+        at(seed, sim.restart(1))?;
+        at(seed, sim.run_for(NO_REFRESH.hello_interval_ms))?;
+        sim.connect(0, 1);
+        at(
+            seed,
+            settled_ok(
+                &mut sim,
+                NO_REFRESH.dead_interval_ms + 2 * NO_REFRESH.hello_interval_ms,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// How long a silenced link can stay up: until an end has gone a dead interval
+/// without hearing the other, which it finds within two hellos.
+const FOUND_DEAD_MS: u64 = NO_REFRESH.dead_interval_ms + 2 * NO_REFRESH.hello_interval_ms;
+
+/// How long after the last fault of [`faults_on_parallel_links`] every node holds
+/// the newest LSA of every node of its component. The last link to end, a silenced
+/// one, ends within [`FOUND_DEAD_MS`]; the LSA that each change of an adjacency
+/// calls for waits out the hold-down; and that LSA crosses the at most four hops of
+/// five nodes, of at most 10 ms each, within a hello interval. A refresh comes only
+/// after 60 s, so none hides an LSA a link lost.
+const HEALED_MS: u64 = FOUND_DEAD_MS + NO_REFRESH.lsa_holddown_ms + NO_REFRESH.hello_interval_ms;
+
+const FAULT_SEEDS: u64 = 500;
+const FAULTS: usize = 12;
+
+/// A seeded draw for [`faults_on_parallel_links`].
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        usize::try_from(z % u64::try_from(bound.max(1)).unwrap_or(1)).unwrap_or(0)
+    }
+
+    fn pair(&mut self, n: usize) -> (usize, usize) {
+        let a = self.below(n);
+        (a, (a + 1 + self.below(n - 1)) % n)
+    }
+}
+
+fn lsa_of(sim: &Sim, at: usize, of: usize) -> Option<(u64, u64)> {
+    let id = sim.id(of)?;
+    let body = sim.node(at)?.lsdb().find(|body| body.origin == id)?;
+    Some((body.seq, body.run))
+}
+
+/// Which node of `nodes` misses the LSA another of them holds of itself, if any.
+fn missing_lsa(sim: &Sim, nodes: &BTreeSet<usize>) -> Option<String> {
+    for &of in nodes {
+        let own = lsa_of(sim, of, of);
+        for &at in nodes {
+            let held = lsa_of(sim, at, of);
+            if own.is_none() || held != own {
+                return Some(format!(
+                    "node {at} holds {held:?} of node {of}, which holds {own:?} of itself"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Every node holds, of every node of its component, the LSA that node holds of
+/// itself, and reaches every peer it is adjacent to.
+fn holds_the_newest_lsas(sim: &Sim) -> Result<(), String> {
+    if let Some(missing) = sim
+        .components()
+        .iter()
+        .find_map(|component| missing_lsa(sim, component))
+    {
+        return Err(missing);
+    }
+    for i in (0..sim.len()).filter(|i| sim.is_running(*i)) {
+        let Some(core) = sim.node(i) else {
+            continue;
+        };
+        let reachable: BTreeSet<NodeId> = core.reachable().collect();
+        let unreached: Vec<NodeId> = core
+            .adjacent_peers()
+            .difference(&reachable)
+            .copied()
+            .collect();
+        if !unreached.is_empty() {
+            return Err(format!(
+                "node {i} is adjacent to {unreached:?} and does not reach them"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A run of [`faults_on_parallel_links`]: its simulator, each link it made with the
+/// two nodes the link joins, and when each silenced link has surely been found dead.
+struct Faulted {
+    seed: u64,
+    sim: Sim,
+    links: Vec<(LinkId, usize, usize)>,
+    silenced: BTreeMap<LinkId, u64>,
+    topic: Pattern,
+}
+
+impl Faulted {
+    fn fault(&mut self, draw: &mut Draw) -> Result<String, String> {
+        let n = self.sim.len();
+        let now = self.sim.now().as_millis();
+        let (link, ..) = self
+            .links
+            .get(draw.below(self.links.len()))
+            .copied()
+            .ok_or("no link")?;
+        let i = draw.below(n);
+        Ok(match draw.below(10) {
+            0 | 1 => {
+                let (a, b) = draw.pair(n);
+                self.links.push((self.sim.connect(a, b), a, b));
+                format!("connect {a} {b}")
+            }
+            2 => {
+                self.sim.disconnect(link);
+                format!("cut {link:?}")
+            }
+            3 => {
+                self.sim.reconnect(link);
+                if let Some(dead_by) = self.silenced.get_mut(&link) {
+                    *dead_by = now + FOUND_DEAD_MS;
+                }
+                format!("mend {link:?}")
+            }
+            4 => {
+                self.sim.silence(link);
+                self.silenced.entry(link).or_insert(now + FOUND_DEAD_MS);
+                format!("silence {link:?}")
+            }
+            5 => self.hear_again(link, now),
+            6 => {
+                let rates = [None, NonZeroU64::new(1_200), NonZeroU64::new(20_000)];
+                let rate = rates.get(draw.below(rates.len())).copied().flatten();
+                self.sim.set_link_rate(link, rate);
+                format!("rate {link:?} {rate:?}")
+            }
+            7 => self.restart(i, now)?,
+            8 => self.change_subscription(i)?,
+            _ => {
+                let (a, b) = draw.pair(n);
+                let len = 1 + draw.below(900);
+                let sent = self.sim.notify(a, b, None, &vec![7; len]).is_ok();
+                format!("notify {a} -> {b}, {len} bytes, sent: {sent}")
+            }
+        })
+    }
+
+    fn hear_again(&mut self, link: LinkId, now: u64) -> String {
+        if self
+            .silenced
+            .get(&link)
+            .is_none_or(|dead_by| *dead_by > now)
+        {
+            return format!("leave {link:?}");
+        }
+        self.sim.unsilence(link);
+        self.silenced.remove(&link);
+        format!("hear {link:?} again")
+    }
+
+    fn restart(&mut self, i: usize, now: u64) -> Result<String, String> {
+        if let Some(missing) = missing_lsa(&self.sim, &(0..self.sim.len()).collect()) {
+            return Ok(format!("no restart while {missing}"));
+        }
+        for (end, ..) in self.links.iter().filter(|(_, a, b)| *a == i || *b == i) {
+            self.sim.silence(*end);
+            self.silenced.insert(*end, now + FOUND_DEAD_MS);
+        }
+        at(self.seed, self.sim.restart(i))?;
+        Ok(format!("restart {i}, its links silenced"))
+    }
+
+    fn change_subscription(&mut self, i: usize) -> Result<String, String> {
+        let subscribed = self
+            .sim
+            .node(i)
+            .is_some_and(|core| core.subscriptions().next().is_some());
+        if subscribed {
+            self.sim.unsubscribe(i, &self.topic);
+        } else {
+            at(self.seed, self.sim.subscribe(i, self.topic.clone()))?;
+        }
+        Ok(format!("node {i} subscribed: {}", !subscribed))
+    }
+
+    fn last_fault(&mut self) {
+        for (link, ..) in &self.links {
+            self.sim.set_link_rate(*link, None);
+        }
+        let up: BTreeSet<LinkId> = self
+            .sim
+            .up_links()
+            .into_iter()
+            .map(|(link, ..)| link)
+            .collect();
+        for (link, ..) in &self.links {
+            if !up.contains(link) && !self.silenced.contains_key(link) {
+                self.sim.disconnect(*link);
+            }
+        }
+    }
+}
+
+/// One run of seed `seed`: two to five nodes on fixture links, often several between
+/// one pair, then `faults` faults, each followed by a pause from none to past the dead
+/// interval: a link added, cut, mended, silenced, heard again or slowed, a node
+/// restarted, a subscription changed, a notification sent. A link stays silenced until
+/// it has surely been found dead, since a link that loses what it took and carries on
+/// breaks the contract of a link. A node restarts as a process does, its old links
+/// falling silent, and only while every node holds the newest LSA of every node, so
+/// that no LSA of an earlier run that part of the mesh still holds can share its seq
+/// with one of the new run. The last fault puts every link back at full rate and keeps
+/// down each link that is down, so that no link comes back after it; then every node
+/// must hold the newest LSAs within [`HEALED_MS`].
+fn faults_on_parallel_links(seed: u64, faults: usize) -> Result<(), String> {
+    let mut draw = Draw(seed);
+    let n = 2 + draw.below(4);
+    let mut sim = at(seed, Sim::new(seed, n, NO_REFRESH))?;
+    let mut links: Vec<(LinkId, usize, usize)> =
+        (1..n).map(|b| (sim.connect(b - 1, b), b - 1, b)).collect();
+    for _ in 0..=draw.below(n) {
+        let (a, b) = draw.pair(n);
+        links.push((sim.connect(a, b), a, b));
+    }
+    at(seed, sim.run_for(SETTLE_MS))?;
+    let topic = "t".parse().map_err(|e| format!("{e:?}"))?;
+    let mut run = Faulted {
+        seed,
+        sim,
+        links,
+        silenced: BTreeMap::new(),
+        topic,
+    };
+    let mut log = Vec::new();
+    for _ in 0..faults {
+        let now = run.sim.now().as_millis();
+        let what = run.fault(&mut draw)?;
+        log.push(format!("{now} ms: {what}"));
+        let pauses = [0, 5, 50, 200, 700, 2_000];
+        let pause = pauses.get(draw.below(pauses.len())).copied().unwrap_or(0);
+        at(seed, run.sim.run_for(pause))?;
+    }
+    run.last_fault();
+    log.push(format!("{} ms: the last fault", run.sim.now().as_millis()));
+    at(seed, run.sim.run_for(HEALED_MS))?;
+    holds_the_newest_lsas(&run.sim).map_err(|e| {
+        format!(
+            "seed {seed}: {e} at {:?}, after\n{}",
+            run.sim.now(),
+            log.join("\n")
+        )
+    })
+}
+
+/// Within [`HEALED_MS`] of the last of random faults on parallel links, every node
+/// holds the newest LSA of every node of its component and reaches every peer it is
+/// adjacent to: what a link took before it ended reaches the peer over the links that
+/// stay, and a peer that restarted learns the LSDB.
+#[test]
+fn soon_after_faults_on_parallel_links_every_node_holds_the_newest_lsas() -> Result<(), String> {
+    let failed: Vec<String> = (0..FAULT_SEEDS)
+        .filter_map(|seed| faults_on_parallel_links(seed, FAULTS).err())
+        .collect();
+    match failed.first() {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "{} of {FAULT_SEEDS} seeds failed, the first {first}",
+            failed.len()
+        )),
+    }
 }
 
 /// L12: two links between each pair of a line are one adjacency, so a

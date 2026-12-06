@@ -475,6 +475,57 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_max_ms_the_file_leaves_out_is_its_default_brought_within_the_backoffs_it_writes() {
+        for (discovery, probe_max_ms) in [
+            ("backoff_max_ms = 1000\n", 1_000),
+            ("backoff_min_ms = 3000\n", 3_000),
+            ("backoff_min_ms = 100\nbackoff_max_ms = 900\n", 900),
+            ("backoff_max_ms = 5000\n", 2_000),
+        ] {
+            let run = resolved(
+                RunArgs::default(),
+                &format!("{NODE}[discovery]\n{discovery}"),
+            );
+            assert_eq!(
+                run.map(|run| run.tuning.neighbours.probe_max_ms)
+                    .map_err(|e| e.to_string()),
+                Ok(probe_max_ms),
+                "{discovery}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_probe_max_ms_the_file_writes_outside_its_backoffs_is_refused() {
+        for (discovery, reason) in [
+            (
+                "backoff_max_ms = 1000\nprobe_max_ms = 2000\n",
+                "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+            ),
+            (
+                "backoff_min_ms = 3000\nprobe_max_ms = 2000\n",
+                "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+            ),
+            (
+                "backoff_min_ms = 3000\nbackoff_max_ms = 1000\n",
+                "backoff_max_ms must be at least backoff_min_ms",
+            ),
+        ] {
+            let refused = resolved(
+                RunArgs::default(),
+                &format!("{NODE}[discovery]\n{discovery}"),
+            );
+            assert_eq!(
+                refused.map_err(|e| e.to_string()),
+                Err(format!(
+                    "/etc/meshd/meshd.toml: invalid peering config: {reason}"
+                )),
+                "{discovery}"
+            );
+        }
+    }
+
+    #[test]
     fn flags_alone_make_a_run_with_every_default() {
         let a = issued(1, 1);
         let args = RunArgs {

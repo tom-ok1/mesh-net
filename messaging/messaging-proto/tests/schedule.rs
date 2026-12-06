@@ -1123,7 +1123,8 @@ fn own_seq(h: &Harness) -> Option<u64> {
 
 /// L13: of two links to one peer, when the one that carries the traffic ends, the
 /// other takes over every frame that waited for the peer, of every kind and in its
-/// order: nothing is counted unsent and no LSA is originated.
+/// order, and the LSDB again, since what the link that ended took may not have arrived:
+/// nothing is counted unsent and no LSA is originated.
 #[test]
 fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[(1, &["**"])])?;
@@ -1175,7 +1176,16 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
     let frames = h.take_all(5)?;
     assert_eq!(
         frames.iter().map(kind).collect::<Vec<_>>(),
-        ["lsa-request", "lsa", "data", "data", "data", "publish"]
+        [
+            "lsa-request",
+            "lsa",
+            "lsa",
+            "lsa",
+            "data",
+            "data",
+            "data",
+            "publish"
+        ]
     );
     assert_eq!(
         datas(&frames).iter().map(|d| d.class).collect::<Vec<_>>(),
@@ -1188,13 +1198,17 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
             Class::Notification
         ]
     );
-    let me = h.me();
-    assert!(
-        !frames
-            .iter()
-            .any(|frame| matches!(frame, Frame::Lsa(lsa) if lsa.body.origin == me)),
-        "an LSA of node 0 left"
-    );
+    let mut sent: Vec<(NodeId, u64)> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Lsa(lsa) => Some((lsa.body.origin, lsa.body.seq)),
+            _ => None,
+        })
+        .collect();
+    sent.sort_unstable();
+    let mut held: Vec<(NodeId, u64)> = h.node.lsdb().map(|body| (body.origin, body.seq)).collect();
+    held.sort_unstable();
+    assert_eq!(sent, held, "the LSAs that left are not the LSDB");
     assert_eq!(own_seq(&h), originated, "node 0 originated an LSA");
     Ok(())
 }
@@ -1326,7 +1340,8 @@ fn a_link_that_sends_each_frame_at_once_takes_the_kinds_of_frame_in_their_order(
 
 /// S14: what waited for a peer is counted unsent once, when the last link to the peer
 /// ends, named by that link with the Hello it owed; a link to the peer that ends
-/// before it counts only the Hello it owed.
+/// before it counts only the Hello it owed, and leaves the LSDB waiting for the peer
+/// again.
 #[test]
 fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(2, config(), &[(1, &["**"])])?;
@@ -1351,14 +1366,14 @@ fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResul
             }],
             vec![Diagnostic::UnsentAtLinkEnd {
                 link: link(5),
-                frames: 3,
+                frames: 5,
                 requests: 0,
                 responses: 0,
                 notifications: 1,
             }]
         )
     );
-    assert_eq!(h.counters().frames_unsent_at_link_end, 4);
+    assert_eq!(h.counters().frames_unsent_at_link_end, 6);
     Ok(())
 }
 
