@@ -149,6 +149,10 @@ owns it, a `Box<dyn Messaging>`: the requests return at once, and the node runs 
 its owner awaits `next`, which returns the next `Event`. There is no
 handle to clone and no queue between the node and its owner; an embedder that sends
 from several tasks puts its own channel in front.
+Its owner reads what the node holds, each read paid for only when asked: `status`, the
+counts and the digest of the LSDB's versions, and `links`, `routes`, `link_state` and
+`peering`, the values `Core` gives, to which `LinkRuntime` adds, on each link, the frames
+and bytes its writers hold and have not written yet.
 An event says how what it carries arrived and how far its node can be trusted: a
 notification names the sender it claims, a publish its verified origin and topic. The same values, without any frame, and the port are model, which
 every layer may name; a crate above the messaging layer names no other messaging

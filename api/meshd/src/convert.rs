@@ -294,6 +294,7 @@ mod tests {
             counters: coordination_node::MessagingCounters::default(),
             pending_requests: 107,
             open_channels: 108,
+            link_state_digest: 111,
         };
         let c = &mut messaging.counters;
         c.links_ended_full_queue = 201;

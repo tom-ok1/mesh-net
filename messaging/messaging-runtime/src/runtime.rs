@@ -17,7 +17,10 @@ use messaging_proto::{
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::{Messaging, NextEvent, RequestError, RuntimeError, Status};
+use model::{
+    LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
+    RuntimeError, Status,
+};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tracing::field::{Empty, display};
@@ -263,9 +266,31 @@ impl<S, R> Input<S, R> {
 
 struct Attached {
     lanes: BTreeMap<LaneIndex, Outbox>,
-    unsent: Arc<AtomicU64>,
+    unwritten: Arc<Unwritten>,
     reader: AbortHandle,
     span: Span,
+}
+
+#[derive(Default)]
+struct Unwritten {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Unwritten {
+    fn handed(&self, len: usize) {
+        self.frames.fetch_add(1, Ordering::SeqCst);
+        self.bytes.fetch_add(byte_count(len), Ordering::SeqCst);
+    }
+
+    fn written(&self, len: usize) {
+        self.frames.fetch_sub(1, Ordering::SeqCst);
+        self.bytes.fetch_sub(byte_count(len), Ordering::SeqCst);
+    }
+}
+
+fn byte_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 struct Outbox {
@@ -489,7 +514,36 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             counters,
             pending_requests: self.core.pending_requests(),
             open_channels: self.core.open_channels(),
+            link_state_digest: self.core.link_state_digest(),
         }
+    }
+
+    fn links(&self) -> Vec<LinkInfo> {
+        let mut links = self.core.links(self.clock.now());
+        for info in &mut links {
+            if let Some(attached) = self.links.get(&LinkId::from_raw(info.link)) {
+                let unwritten = &attached.unwritten;
+                info.queued_frames = info
+                    .queued_frames
+                    .saturating_add(unwritten.frames.load(Ordering::SeqCst));
+                info.queued_bytes = info
+                    .queued_bytes
+                    .saturating_add(unwritten.bytes.load(Ordering::SeqCst));
+            }
+        }
+        links
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        self.core.routes()
+    }
+
+    fn link_state(&self) -> Vec<LinkStateRecord> {
+        self.core.link_state(self.clock.now())
+    }
+
+    fn peering(&self) -> Vec<PeerCandidate> {
+        self.core.peering(self.clock.now())
     }
 
     fn next(&mut self) -> NextEvent<'_> {
@@ -763,7 +817,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             reason = Empty,
         );
         info!(parent: &span, "link up");
-        let unsent = Arc::new(AtomicU64::new(0));
+        let unwritten = Arc::new(Unwritten::default());
         let reader = self
             .tasks
             .spawn(read_loop(id, link.receiver, self.events.clone()));
@@ -776,7 +830,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     id,
                     link.sender.lane(on_link),
                     queue,
-                    Arc::clone(&unsent),
+                    Arc::clone(&unwritten),
                     self.events.clone(),
                 ));
                 let outbox = Outbox { frames, writer };
@@ -787,7 +841,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             id,
             Attached {
                 lanes,
-                unsent,
+                unwritten,
                 reader,
                 span,
             },
@@ -913,14 +967,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         for (link, attached) in &mut self.links {
             let Attached {
                 lanes,
-                unsent,
+                unwritten,
                 span,
                 ..
             } = attached;
             while let Some((sending, bytes)) = self.core.poll_transmit(now, *link) {
                 progressed = true;
                 trace!(parent: &*span, len = bytes.len(), "frame queued");
-                unsent.fetch_add(1, Ordering::SeqCst);
+                unwritten.handed(bytes.len());
                 let queued = lanes
                     .get(&sending.lane())
                     .is_some_and(|outbox| outbox.frames.try_send((sending, bytes)).is_ok());
@@ -1264,7 +1318,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         } else {
             info!(parent: &attached.span, reason = reason.as_str(), error, "link down");
         }
-        let handed = attached.unsent.swap(0, Ordering::SeqCst);
+        let handed = attached.unwritten.frames.swap(0, Ordering::SeqCst);
         if handed > 0 {
             self.frames_handed_at_link_end += handed;
             warn!(
@@ -1334,15 +1388,16 @@ async fn write_loop<L: LaneSender, S, R>(
     link: LinkId,
     mut sender: L,
     mut queue: mpsc::Receiver<(Sending, Vec<u8>)>,
-    unsent: Arc<AtomicU64>,
+    unwritten: Arc<Unwritten>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
     while let Some((sending, message)) = queue.recv().await {
+        let len = message.len();
         if let Err(error) = sender.send(message).await {
             drop(events.send(Input::Down { link, error }).await);
             return;
         }
-        unsent.fetch_sub(1, Ordering::SeqCst);
+        unwritten.written(len);
         if events.send(Input::Sent { sending }).await.is_err() {
             return;
         }

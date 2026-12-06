@@ -25,6 +25,7 @@ pub struct Status {
     pub counters: Counters,
     pub pending_requests: usize,
     pub open_channels: usize,
+    pub link_state_digest: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +226,14 @@ pub trait Messaging: Send {
     fn unsubscribe(&mut self, pattern: &Pattern);
 
     fn status(&self) -> Status;
+
+    fn links(&self) -> Vec<LinkInfo>;
+
+    fn routes(&self) -> Vec<Route>;
+
+    fn link_state(&self) -> Vec<LinkStateRecord>;
+
+    fn peering(&self) -> Vec<PeerCandidate>;
 
     fn next(&mut self) -> NextEvent<'_>;
 }

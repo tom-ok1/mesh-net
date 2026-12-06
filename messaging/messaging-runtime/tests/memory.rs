@@ -21,8 +21,8 @@ use messaging_proto::{
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
 use model::{
-    ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
-    Topic,
+    CandidateSource, CandidateState, ChannelId, Event, LinkOrigin, Messaging, NextEvent, Pattern,
+    PeerCandidate, RequestError, RequestId, Route, RuntimeError, Status, Topic,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -797,6 +797,96 @@ async fn a_dropped_runtime_stops_its_tasks_and_is_seen_as_gone() -> TestResult {
             .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
             .await?,
         "the dropped runtime stayed adjacent"
+    );
+    Ok(())
+}
+
+/// Two runtimes read back, through the port, the link between them, the route over
+/// it, one digest of their LSDBs and the static address that made it; once one
+/// stops, the other lists no link within the dead interval.
+#[tokio::test(start_paused = true)]
+async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one_stops()
+-> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (dialer, acceptor) = (ids[0], ids[1]);
+    assert!(
+        running
+            .advance_until(1, 2_000, |s| s.reachable.contains(&dialer))
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&acceptor))
+            .await?
+    );
+    for (i, peer, origin) in [
+        (0, acceptor, LinkOrigin::DialedStatic),
+        (1, dialer, LinkOrigin::Accepted),
+    ] {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        assert_eq!((link.peer, link.origin), (peer, origin), "{link:?}");
+        assert!(link.heard && link.two_way, "{link:?}");
+        assert_eq!(link.transport, None);
+        assert_eq!(
+            running.nodes[i].routes(),
+            vec![Route {
+                dst: peer,
+                via: peer,
+                link: link.link
+            }]
+        );
+    }
+    assert_eq!(
+        running.nodes[0].peering(),
+        vec![PeerCandidate {
+            peer: Some(acceptor),
+            source: CandidateSource::Static { index: 0 },
+            state: CandidateState::Linked,
+            last_failure: None,
+        }]
+    );
+    let mut agreed = false;
+    for _ in 0..40 {
+        let digests = [0, 1].map(|i| running.nodes[i].status().link_state_digest);
+        let versions = [0, 1].map(|i| {
+            running.nodes[i]
+                .link_state()
+                .iter()
+                .map(|r| (r.origin, r.seq, r.run))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            digests[0] == digests[1],
+            versions[0] == versions[1],
+            "digests {digests:?} disagree with the versions {versions:?}"
+        );
+        if versions[0] == versions[1] && versions[0].len() == 2 {
+            agreed = true;
+            break;
+        }
+        running.advance(50).await?;
+    }
+    assert!(agreed, "the two LSDBs never held the same versions");
+
+    running.stop_last();
+    let bound_ms = MESH_PROTO.dead_interval_ms;
+    let mut emptied = false;
+    for _ in 0..bound_ms / 50 {
+        running.advance(50).await?;
+        if running.nodes[0].links().is_empty() {
+            emptied = true;
+            break;
+        }
+    }
+    assert!(
+        emptied,
+        "the survivor still lists {:?} {bound_ms} ms after its peer stopped",
+        running.nodes[0].links()
     );
     Ok(())
 }
@@ -1746,6 +1836,40 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
     let status = running.nodes[0].status();
     assert_eq!(status.frames_unsent_at_link_end, 3, "{status:?}");
     assert_eq!(status.links_ended_full_queue, 0);
+    Ok(())
+}
+
+/// Of three notifications for a stalled link, the writer of the link holds one and the
+/// queue of the peer the two others: the link reports the three, and their bytes.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_link_reports_what_its_writers_hold_with_what_waits_for_its_peer() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..3 {
+        running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    }
+    running.advance(10).await?;
+    let links = running.nodes[0].links();
+    let [link] = links.as_slice() else {
+        return Err(format!("node 0 lists {links:?}").into());
+    };
+    assert!(link.queued_frames >= 3, "{link:?}");
+    assert!(
+        link.queued_bytes >= u64::try_from(3 * note_len())?,
+        "{link:?}"
+    );
     Ok(())
 }
 
