@@ -156,7 +156,9 @@ crate but messaging-node and messaging-sim.
 
 messaging-runtime's `LinkRuntime` is the one implementation of `Messaging`.
 coordination-node's `start_on` takes any `Box<dyn Messaging>`, so the promises
-of a node and of the delivery of a publish bind every implementation; nothing but the tests of `LinkRuntime` checks them.
+of a node and of the delivery of a publish bind every implementation; no test checks them on the port itself.
+The tests of messaging-proto and messaging-sim check the decisions behind them, and the
+tests of `LinkRuntime` check that it carries those decisions into I/O and back.
 
 ## <a id="sans-io"></a>Sans-IO
 
@@ -181,6 +183,18 @@ link as it comes up, admits or refuses it, and says which link to close and why 
 queue past its limit, replaced by a rival); its drivers turn its outputs into I/O and
 back. messaging-sim restarts a node in place with `restart`, a fresh `Node` in a new run
 on the links and the `Peering` it had.
+
+What `Core` says leaves it three ways. `poll_output` gives what its drivers carry out:
+dials, closes with their reason, announcements and diagnostics. `poll_event` gives what
+the owner of the node is handed, in the order the node produced it; the queue is the
+core's, so an `unsubscribe` drops from it each publish that no pattern still held
+matches, and no driver keeps an event of its own. `poll_transmit` gives the next frame a
+link takes, and a driver asks for one when the link has room for it: the runtime once
+the writer of the link took the frame before, the simulator while the link is not busy
+sending past the current millisecond. The nodes reachable, whether an `abandon` ended a
+request, and every count `Status` reports are the core's, but for the notices and
+announcements the runtime could not queue and the frames the writer of a link still held
+when the link ended.
 
 What is true of a link is held once, in the ledger `Links` that `Node` owns: its peer,
 the attachment it runs over, the node that dialed it, its Hello state (unheard, one-way
