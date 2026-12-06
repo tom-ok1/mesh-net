@@ -235,13 +235,18 @@ without touching messaging-proto or messaging-runtime.
   `Beacon` contract (datagrams and attachment events per attachment, an attachment being
   where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
   `Peering`, present on every node with a beacon or without, decides every dial, of a static
-  address or a discovered peer, enforces the neighbour limit, and keeps at most one link
+  address or of one address of a discovered peer, enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
-  the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
-  which links came up, failed or went down, and why a dial failed: it reached no one, or
-  its handshake failed for a key one end does not trust; the concrete beacon (IPv6
+  the lower id dialed, so both ends close the same one. A dial of a discovered peer names
+  one address, the most recently heard attachment's first; when it fails, or reaches
+  another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
+  address at once and backs off only once it has tried them all.
+  messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
+  which links came up, failed or went down, and why a dial failed: it reached no one,
+  an address it cannot decode included, or its handshake failed for a key one end does
+  not trust; the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
-  executes the same decisions.
+  executes the same decisions, and answers a dial as reaching no one or as refused for a key.
 - Each dial target has its own backoff, jittered, from `backoff_min_ms` up to
   `backoff_max_ms`. A link that went down young doubles it; one that stayed adjacent for
   `stable_link_ms` starts it over and is dialed again at once. A discovered peer that could

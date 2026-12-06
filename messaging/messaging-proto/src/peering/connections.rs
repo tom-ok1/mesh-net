@@ -26,7 +26,7 @@ pub(super) struct Connections {
     last_reached: BTreeMap<StaticId, NodeId>,
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
-    in_flight: BTreeSet<DialTarget>,
+    in_flight: BTreeMap<DialTarget, VecDeque<(AttachmentId, Vec<u8>)>>,
     rng: Rng,
 }
 
@@ -40,7 +40,7 @@ impl Connections {
             last_reached: BTreeMap::new(),
             statics: 0,
             targets: BTreeMap::new(),
-            in_flight: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
             rng,
         }
     }
@@ -85,7 +85,8 @@ impl Connections {
             LinkKind::Accepted => (None, peer),
         };
         let is_static = matches!(own_target, Some(DialTarget::Static(_)));
-        let dialed = own_target.filter(|target| self.in_flight.remove(target) || is_static);
+        let dialed =
+            own_target.filter(|target| self.in_flight.remove(target).is_some() || is_static);
         if !self.is_linked(links, peer) && !is_static && self.is_full(links) {
             return None;
         }
@@ -144,7 +145,25 @@ impl Connections {
         (!self.is_linked(links, link.peer)).then_some(link.peer)
     }
 
-    pub(super) fn dial_failed(&mut self, now: Time, target: DialTarget, why: DialFailure) {
+    pub(super) fn dial_failed(
+        &mut self,
+        now: Time,
+        target: DialTarget,
+        why: DialFailure,
+        outputs: &mut VecDeque<PeeringOutput>,
+    ) {
+        let next = self
+            .in_flight
+            .get_mut(&target)
+            .and_then(VecDeque::pop_front);
+        if let Some((attachment, addr)) = next {
+            outputs.push_back(PeeringOutput::Dial {
+                target,
+                attachment: Some(attachment),
+                addr: Some(addr),
+            });
+            return;
+        }
         self.in_flight.remove(&target);
         if let DialTarget::Static(id) = target {
             self.last_reached.remove(&id);
@@ -212,24 +231,38 @@ impl Connections {
             .map(|(target, _)| *target)
             .collect();
         for target in due {
-            let addrs = match target {
-                DialTarget::Static(_) => Vec::new(),
-                DialTarget::Peer(peer) => {
-                    if !self.has_room(links) {
-                        continue;
-                    }
-                    let mut heard: Vec<_> = known.addresses(peer).collect();
-                    heard.sort_by_key(|(attachment, _, last_heard)| {
-                        (Reverse(*last_heard), *attachment)
-                    });
-                    heard
-                        .into_iter()
-                        .map(|(attachment, addrs, _)| (attachment, addrs.clone()))
-                        .collect()
-                }
+            let DialTarget::Peer(peer) = target else {
+                outputs.push_back(PeeringOutput::Dial {
+                    target,
+                    attachment: None,
+                    addr: None,
+                });
+                self.in_flight.insert(target, VecDeque::new());
+                continue;
             };
-            outputs.push_back(PeeringOutput::Dial { target, addrs });
-            self.in_flight.insert(target);
+            if !self.has_room(links) {
+                continue;
+            }
+            let mut heard: Vec<_> = known.addresses(peer).collect();
+            heard.sort_by_key(|(attachment, _, last_heard)| (Reverse(*last_heard), *attachment));
+            let mut addrs: VecDeque<(AttachmentId, Vec<u8>)> = heard
+                .into_iter()
+                .flat_map(|(attachment, addrs, _)| {
+                    addrs
+                        .as_slice()
+                        .iter()
+                        .map(move |addr| (attachment, addr.clone()))
+                })
+                .collect();
+            let Some((attachment, addr)) = addrs.pop_front() else {
+                continue;
+            };
+            outputs.push_back(PeeringOutput::Dial {
+                target,
+                attachment: Some(attachment),
+                addr: Some(addr),
+            });
+            self.in_flight.insert(target, addrs);
         }
     }
 
@@ -299,14 +332,14 @@ impl Connections {
     fn has_room(&self, links: &Links) -> bool {
         let dialing = self
             .in_flight
-            .iter()
+            .keys()
             .filter(|target| matches!(target, DialTarget::Peer(_)))
             .count();
         self.neighbours(links).len() + dialing < self.config.max_neighbors
     }
 
     fn may_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
-        if self.in_flight.contains(&target)
+        if self.in_flight.contains_key(&target)
             || self.serves.values().any(|serves| serves.contains(&target))
         {
             return false;

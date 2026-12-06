@@ -24,7 +24,8 @@ enum PeeringOutput {
     },
     Dial {
         target: DialTarget,
-        addrs: Vec<(AttachmentId, AddrList)>,
+        attachment: Option<AttachmentId>,
+        addr: Option<Vec<u8>>,
     },
     Close {
         link: LinkId,
@@ -162,7 +163,15 @@ impl PeeringSide {
                 CoreOutput::Announce { attachment, bytes } => {
                     PeeringOutput::Announce { attachment, bytes }
                 }
-                CoreOutput::Dial { target, addrs } => PeeringOutput::Dial { target, addrs },
+                CoreOutput::Dial {
+                    target,
+                    attachment,
+                    addr,
+                } => PeeringOutput::Dial {
+                    target,
+                    attachment,
+                    addr,
+                },
                 CoreOutput::Close { link, .. } => PeeringOutput::Close {
                     link: self
                         .named
@@ -282,8 +291,12 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
         .filter_map(|o| match o {
             PeeringOutput::Dial {
                 target: DialTarget::Peer(peer),
-                addrs,
-            } => addrs.first().map(|(_, list)| (*peer, list.clone())),
+                addr,
+                ..
+            } => addr
+                .clone()
+                .and_then(|addr| AddrList::new([addr]).ok())
+                .map(|list| (*peer, list)),
             PeeringOutput::Announce { .. }
             | PeeringOutput::Dial {
                 target: DialTarget::Static(_),
@@ -337,6 +350,94 @@ fn lower_id_dials_the_higher_at_its_signed_addresses_and_the_higher_never_dials(
         vec![(id(high), addrs("where-high-is")?)]
     );
     assert_eq!(dials(&drain(&mut higher)), vec![]);
+    Ok(())
+}
+
+/// The dials of `peer` in `outputs`, each as the attachment and address it names.
+fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(Option<AttachmentId>, Vec<u8>)> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(dialed),
+                attachment,
+                addr: Some(addr),
+            } if *dialed == peer => Some((*attachment, addr.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn announcement_at(seed: u8, seq: u64, at: &[&str]) -> TestResult<Vec<u8>> {
+    let addrs = AddrList::new(at.iter().map(|addr| addr.as_bytes().to_vec()))?;
+    Ok(key(seed)?.sign_announce(seq, addrs).as_announce().encode())
+}
+
+#[test]
+fn a_dial_names_one_address_and_a_failed_one_moves_on_to_the_next_at_once() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    let now = Time::ZERO;
+    d.receive(
+        now,
+        ATTACHMENT,
+        &announcement_at(high, 5, &["first", "second"])?,
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"first".to_vec())]
+    );
+
+    d.dial_failed(now, DialTarget::Peer(peer));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"second".to_vec())],
+        "the next address waited"
+    );
+
+    d.dial_failed(now, DialTarget::Peer(peer));
+    assert_eq!(dialed_at(&drain(&mut d), peer), []);
+    assert!(
+        wakes_at(&d) >= now.plus_millis(CONFIG.backoff_min_ms / 2),
+        "the dial of the peer came round again without a backoff"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dial_that_reaches_another_peer_is_refused_and_the_next_address_is_dialed_at_once() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2, 3])?;
+    let now = Time::ZERO;
+    d.receive(
+        now,
+        ATTACHMENT,
+        &announcement_at(high, 5, &["stale", "fresh"])?,
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"stale".to_vec())]
+    );
+
+    let taken = d.link_up(
+        now,
+        link(1),
+        id(3),
+        Some(ATTACHMENT),
+        LinkKind::Dialed(DialTarget::Peer(peer)),
+    );
+    assert!(
+        !taken,
+        "a link to another peer was taken for the dial of {peer:?}"
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"fresh".to_vec())],
+        "the next address waited"
+    );
     Ok(())
 }
 
@@ -1515,10 +1616,10 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
                         PeeringOutput::Announce { bytes, .. } => sent.push((i, bytes)),
                         PeeringOutput::Dial {
                             target: DialTarget::Peer(peer),
-                            addrs: at,
+                            addr,
+                            ..
                         } if peer == r_id && i == 1 => {
-                            p2_has_new_addrs |=
-                                at.first().map(|(_, a)| a) == Some(&addrs("after")?);
+                            p2_has_new_addrs |= addr.as_deref() == Some(&b"after"[..]);
                             node.dial_failed(now, DialTarget::Peer(peer));
                         }
                         PeeringOutput::Dial { target, .. } => node.dial_failed(now, target),

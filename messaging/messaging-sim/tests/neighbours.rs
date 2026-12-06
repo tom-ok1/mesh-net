@@ -409,3 +409,53 @@ fn a_node_that_notices_its_attachment_back_late_is_linked_within_a_fresh_dial() 
     }
     Ok(())
 }
+
+/// A static address whose handshake fails for a key one end does not trust is dialed
+/// again, from either end, no sooner than half the longest backoff, where one that
+/// reaches no one is probed within `probe_max_ms`; once the key is trusted again the
+/// link comes back within the longest backoff.
+#[test]
+fn a_static_link_refused_for_its_key_is_redialed_only_at_the_longest_backoff() -> Result<(), String>
+{
+    let peering = PeeringConfig {
+        backoff_max_ms: 8_000,
+        probe_max_ms: 1_000,
+        ..DISCOVERY
+    };
+    let config = Config::default();
+    let window_ms = 40_000;
+    let bound = 2 * (window_ms / (peering.backoff_max_ms / 2) + 2);
+    for seed in 0..20 {
+        let mut sim = at(seed, Sim::with_peering(seed, 2, config, peering))?;
+        let link = sim.connect(0, 1);
+        at(seed, sim.run_for(2_000))?;
+        sim.silence(link);
+        at(seed, sim.run_for(2 * config.dead_interval_ms))?;
+        assert!(
+            !sim.linked_peers(0).contains(&1),
+            "seed {seed}: a silent link outlived the dead interval"
+        );
+
+        sim.distrust(0, 1);
+        sim.unsilence(link);
+        let before = sim.dial_attempts(0, 1);
+        at(seed, sim.run_for(window_ms))?;
+        let attempts = sim.dial_attempts(0, 1) - before;
+        assert!(
+            attempts <= bound,
+            "seed {seed}: {attempts} dials of an untrusted static address in {window_ms} ms, bound {bound}"
+        );
+        assert!(
+            !sim.linked_peers(0).contains(&1),
+            "seed {seed}: linked over a handshake that failed"
+        );
+
+        sim.trust(0, 1);
+        at(seed, sim.run_for(peering.backoff_max_ms + 1_000))?;
+        assert!(
+            sim.linked_peers(0).contains(&1),
+            "seed {seed}: the link did not come back within the longest backoff"
+        );
+    }
+    Ok(())
+}
