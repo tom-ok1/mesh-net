@@ -30,6 +30,10 @@ Enforcement levels, strongest first: architecture/types → lint/CI → tests �
 | <a id="r-021"></a>R-021 | `unsafe` is forbidden | rustc `unsafe_code = "forbid"` | — |
 | R-100 | Prefer making mistakes impossible over runtime checks | prose (AGENTS.md) | — |
 | R-101 | Never weaken a check to get green | prose + CODEOWNERS on harness files | — |
+| R-102 | Write a failing test before fixing a bug | prose (AGENTS.md) | — |
+| R-103 | Done means `cargo xtask check` passes and there is evidence the behaviour works; a change that depends on the size of the mesh also needs the 100-node simulations | prose (AGENTS.md); CI runs `cargo xtask ci` on every pull request | — |
+| R-104 | Design rationale goes in the commit message or the pull request, not in a document of its own | prose (AGENTS.md) | — |
+| R-105 | The types of a particular application stay out of this repository; bodies and payloads are opaque bytes | prose (AGENTS.md) | — |
 
 ## Why R-020 bans comments
 
