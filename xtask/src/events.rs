@@ -22,9 +22,9 @@ use crate::{Failure, Outcome};
 
 const CATALOG: &str = "docs/architecture.md";
 
-/// The layer directories whose crates the catalog covers. meshd, under `api/`, emits
-/// under the targets of its modules and is not covered yet.
-const COVERED: [&str; 3] = ["model", "messaging", "coordination"];
+/// The layer directories whose crates the catalog covers: every layer that holds a
+/// product crate.
+const COVERED: [&str; 4] = ["model", "messaging", "coordination", "api"];
 
 /// The header row of the catalog's table, which is how the check finds it.
 const HEADER: &str = "| Target | Kind | Name | Level | Fields | Meaning |";

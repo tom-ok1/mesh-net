@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
 
@@ -20,6 +21,8 @@ usage:
   meshd keygen --out <file>
   meshd status|links|routes|lsdb|peers (--socket <path> | --config <file>) [--json]
   meshd dump (--socket <path> | --config <file>)
+  meshd logs (--socket <path> | --config <file>) [--filter <directives>]
+             [--for <duration>] [--recent <n>] [--json]
   meshd public-key --seed-file <path>
   meshd issue --issuer-seed-file <path> --mesh <mesh id> --node <number>
               --key <public key> --ledger <path> [--revision <n>] [--rotate]
@@ -31,9 +34,10 @@ usage:
   --seed-file         a file holding a 32-byte key seed as 64 hex digits
   --listen            the QUIC listen address, such as [::]:7300
   --socket            the Unix domain socket of gRPC: run serves on it, and it must
-                      not exist; status, links, routes, lsdb, peers and dump ask
-                      the meshd that serves on it
-  --json              print one JSON value, for a program, instead of text
+                      not exist; status, links, routes, lsdb, peers, dump and
+                      logs ask the meshd that serves on it
+  --json              print JSON, for a program, instead of text: one value, and
+                      for logs one value a line
   --mesh              the mesh's id, 32 hex digits
   --issuer            the issuer's public key, 64 hex digits (`meshd public-key`)
   --member           a member record in hex (`meshd issue`), this node's own or
@@ -45,6 +49,12 @@ usage:
   --log-filter        what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
                       without it RUST_LOG, then the file, and without those info
   --log-format        text (the default) or json, one object a line
+  --filter            the events logs prints, as directives target=level separated
+                      by commas, such as messaging_runtime=debug,info; info
+                      without it
+  --for               how long logs prints, such as 30s, 500ms or 2m, from when
+                      the node took the call; without it, until interrupted
+  --recent            how many of the events the node kept logs prints first
   --out               the seed file to create; it must not exist
   --issuer-seed-file  a file holding the issuer's key seed as 64 hex digits
   --node              the number the record gives the node, 0 to 65535
@@ -78,6 +88,20 @@ Each of them answers or fails within 5 s, asks nothing and pages nothing; when
 it fails it prints one line on stderr, nothing on stdout, and exits with a
 failing status. A command line meshd does not take is a failure too, but, as
 for every command, the line saying what is wrong is followed by this usage.
+`meshd logs` prints a running meshd's log as it happens (WatchLog): first the
+last --recent events that --filter matches of those the node kept, its last
+1024 at INFO and above, then each event it emits that --filter matches, DEBUG
+and TRACE included. Nothing restarts and nothing is left on: the filter holds
+only while logs runs, what the node writes on stderr does not change, and when
+logs ends, killed or not, the node stops evaluating what it asked for. An agent
+always gives --for, or logs never ends; with it, logs exits with success once
+that time has passed. Each event is a line: text like the log of meshd run, or
+with --json the LogEvent of WatchLog in mesh.proto, written as the answers of
+the other commands are. A reader slower than the node misses events, and a
+line (skipped) says where and how many. logs connects within 5 s; the node
+refuses a filter it cannot read and names the directive; that, a node it
+cannot reach and a node that stops while logs prints are failures, each one
+line on stderr and a failing status.
 `meshd public-key` prints the hex public key of the seed in the file, a node's or
 an issuer's. `meshd issue` prints the record on stdout and appends it to the
 ledger. For a node the ledger shows, it issues without --rotate only a record the
@@ -92,6 +116,7 @@ pub enum Command {
     CheckConfig(RunArgs),
     Keygen { out: PathBuf },
     Inspect { target: Target, view: View },
+    Logs(Logs),
     PublicKey { seed_file: PathBuf },
     Issue(Issue),
     Help,
@@ -112,6 +137,15 @@ impl Target {
             }),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logs {
+    pub target: Target,
+    pub filter: String,
+    pub lasting: Option<Duration>,
+    pub recent: u32,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,6 +197,9 @@ struct Flags {
     revision: Option<u64>,
     rotate: bool,
     json: bool,
+    filter: Option<String>,
+    lasting: Option<Duration>,
+    recent: Option<u32>,
     given: Vec<String>,
 }
 
@@ -224,6 +261,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             "--revision" => flags.revision = Some(revision(&value()?)?),
             "--rotate" => flags.rotate = true,
             "--json" => flags.json = true,
+            "--filter" => flags.filter = Some(value()?),
+            "--for" => flags.lasting = Some(lasting(&value()?)?),
+            "--recent" => flags.recent = Some(recent(&value()?)?),
             "-h" | "--help" => return Ok(Command::Help),
             other => return Err(usage(&format!("unknown argument {other:?}"))),
         }
@@ -239,6 +279,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             })
         }
         Some("dump") => inspect("dump", flags, View::Dump),
+        Some("logs") => logs(flags),
         Some("public-key") => {
             flags.only("public-key", &["--seed-file"])?;
             Ok(Command::PublicKey {
@@ -312,12 +353,36 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
 
 fn inspect(command: &str, flags: Flags, view: View) -> Result<Command, Failure> {
     flags.only(command, &["--socket", "--config", "--json"])?;
-    let target = match (flags.socket, flags.config) {
-        (Some(socket), _) => Target::Socket(socket),
-        (None, Some(config)) => Target::Config(config),
-        (None, None) => return Err(usage(&format!("{command} needs --socket or --config"))),
-    };
+    let target = target(command, flags.socket, flags.config)?;
     Ok(Command::Inspect { target, view })
+}
+
+fn logs(flags: Flags) -> Result<Command, Failure> {
+    flags.only(
+        "logs",
+        &[
+            "--socket", "--config", "--filter", "--for", "--recent", "--json",
+        ],
+    )?;
+    Ok(Command::Logs(Logs {
+        target: target("logs", flags.socket, flags.config)?,
+        filter: flags.filter.unwrap_or_default(),
+        lasting: flags.lasting,
+        recent: flags.recent.unwrap_or(0),
+        json: flags.json,
+    }))
+}
+
+fn target(
+    command: &str,
+    socket: Option<PathBuf>,
+    config: Option<PathBuf>,
+) -> Result<Target, Failure> {
+    match (socket, config) {
+        (Some(socket), _) => Ok(Target::Socket(socket)),
+        (None, Some(config)) => Ok(Target::Config(config)),
+        (None, None) => Err(usage(&format!("{command} needs --socket or --config"))),
+    }
 }
 
 fn issue(flags: Flags) -> Result<Command, Failure> {
@@ -380,6 +445,35 @@ fn node(text: &str) -> Result<NodeId, Failure> {
     text.parse::<u16>()
         .map(NodeId::from_raw)
         .map_err(|_| usage(&format!("--node {text:?} is not a number from 0 to 65535")))
+}
+
+fn lasting(text: &str) -> Result<Duration, Failure> {
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let unit = match unit {
+        "ms" => Duration::from_millis(1),
+        "s" => Duration::from_secs(1),
+        "m" => Duration::from_mins(1),
+        "h" => Duration::from_hours(1),
+        _ => Duration::ZERO,
+    };
+    number
+        .parse::<u32>()
+        .ok()
+        .filter(|_| !unit.is_zero())
+        .and_then(|count| unit.checked_mul(count))
+        .ok_or_else(|| {
+            usage(&format!(
+                "--for {text:?} is not a duration: a number and ms, s, m or h, such as 30s"
+            ))
+        })
+}
+
+fn recent(text: &str) -> Result<u32, Failure> {
+    text.parse()
+        .map_err(|_| usage(&format!("--recent {text:?} is not a number")))
 }
 
 fn revision(text: &str) -> Result<u64, Failure> {
@@ -632,6 +726,44 @@ mod tests {
     }
 
     #[test]
+    fn logs_takes_a_socket_or_a_config_file_a_filter_a_duration_a_count_and_json() {
+        assert_eq!(
+            parse(args("logs --socket /m.sock")),
+            Ok(Command::Logs(Logs {
+                target: Target::Socket("/m.sock".into()),
+                filter: String::new(),
+                lasting: None,
+                recent: 0,
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse(args(
+                "logs --config /m.toml --filter messaging_runtime=debug,info --for 30s --recent 50 --json"
+            )),
+            Ok(Command::Logs(Logs {
+                target: Target::Config("/m.toml".into()),
+                filter: "messaging_runtime=debug,info".into(),
+                lasting: Some(Duration::from_secs(30)),
+                recent: 50,
+                json: true,
+            }))
+        );
+        for (text, lasting) in [
+            ("500ms", Duration::from_millis(500)),
+            ("2m", Duration::from_mins(2)),
+            ("1h", Duration::from_hours(1)),
+            ("0s", Duration::ZERO),
+        ] {
+            let Ok(Command::Logs(logs)) = parse(args(&format!("logs --socket m --for {text}")))
+            else {
+                panic!("{text}");
+            };
+            assert_eq!(logs.lasting, Some(lasting), "{text}");
+        }
+    }
+
+    #[test]
     fn a_missing_or_malformed_argument_is_a_failure_that_shows_the_usage() {
         let mesh = "4d".repeat(16);
         let key = "ab".repeat(32);
@@ -681,6 +813,22 @@ mod tests {
             "public-key --seed-file s --json".to_owned(),
             format!("{run} --json"),
             "keygen --out k --json".to_owned(),
+            "logs".to_owned(),
+            "logs --filter info --for 1s".to_owned(),
+            "logs --socket m --for 10".to_owned(),
+            "logs --socket m --for soon".to_owned(),
+            "logs --socket m --for 10 s".to_owned(),
+            "logs --socket m --for -1s".to_owned(),
+            "logs --socket m --for 1.5s".to_owned(),
+            "logs --socket m --for 1d".to_owned(),
+            "logs --socket m --recent -1".to_owned(),
+            "logs --socket m --recent many".to_owned(),
+            "logs --socket m --filter".to_owned(),
+            "logs --socket m --listen [::]:1".to_owned(),
+            "status --socket m --for 10s".to_owned(),
+            "links --socket m --filter info".to_owned(),
+            "dump --socket m --recent 5".to_owned(),
+            format!("{run} --filter info"),
         ];
         for line in bad {
             let failure = parse(args(&line)).expect_err(&line);
@@ -717,6 +865,11 @@ mod tests {
             ),
             ("keygen --out a --out b".to_owned(), "--out"),
             ("status --socket a --socket b".to_owned(), "--socket"),
+            ("logs --socket a --for 1s --for 2s".to_owned(), "--for"),
+            (
+                "logs --socket a --filter info --filter warn".to_owned(),
+                "--filter",
+            ),
             ("links --socket a --json --json".to_owned(), "--json"),
             (
                 "dump --config a.toml --config b.toml".to_owned(),

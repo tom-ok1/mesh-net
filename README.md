@@ -88,7 +88,19 @@ file. It logs on stderr: its node id, listen address and
 socket once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
 `info`) chooses what, in `RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and
-`--log-format json` writes one JSON object a line.
+`--log-format json` writes one JSON object a line. To read a running node's DEBUG
+without restarting it or changing its file, ask it for a while:
+
+    meshd logs --config /etc/meshd/meshd.toml --filter messaging_runtime=debug --for 30s
+    meshd logs --config /etc/meshd/meshd.toml --recent 200 --for 1s --json
+
+`meshd logs` prints the events `--filter` matches (`info` without it), DEBUG and
+TRACE included, until `--for` has passed or it is interrupted; `--recent <n>` first
+prints the last `n` of the 1024 events at `info` and above the node keeps. The filter
+lasts as long as the command: the node's stderr does not change, and when the command
+ends, killed or not, the node stops evaluating what it asked for. `--json` prints each
+event as the `LogEvent` of the rpc `WatchLog`, one JSON value a line. The targets a
+filter names, and every event they emit, are listed in docs/architecture.md.
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it

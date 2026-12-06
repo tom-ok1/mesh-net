@@ -156,10 +156,10 @@ where
         tokio::select! {
             r = a.runner.run() => Err(format!("A stopped: {r:?}").into()),
             r = b.runner.run() => Err(format!("B stopped: {r:?}").into()),
-            r = meshd::serve(a.handle, a_socket, std::future::pending()) => {
+            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_socket, std::future::pending()) => {
                 Err(format!("A's server stopped: {r:?}").into())
             }
-            r = meshd::serve(b.handle, b_socket, std::future::pending()) => {
+            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_socket, std::future::pending()) => {
                 Err(format!("B's server stopped: {r:?}").into())
             }
             r = body(mesh) => r,

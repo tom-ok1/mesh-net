@@ -109,7 +109,7 @@ async fn answered(target: Target, view: View) -> Result<String, Failure> {
     })?
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -131,21 +131,41 @@ struct Session<'a> {
     service: ServiceDescriptor,
 }
 
+pub(crate) async fn connect(socket: &Path) -> Result<MeshClient<Channel>, Failure> {
+    let cannot = |what: &str, e: &dyn std::fmt::Display| {
+        Failure::new(format!("{what} {}: {e}", socket.display()))
+    };
+    let path = std::path::absolute(socket).map_err(|e| cannot("cannot find", &e))?;
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .map_err(|e| cannot("cannot name", &e))?
+        .connect()
+        .await
+        .map_err(|e| cannot("no meshd answers on", &caused(&e)))?;
+    Ok(MeshClient::new(channel))
+}
+
+pub(crate) fn said(status: &tonic::Status) -> String {
+    match status.message() {
+        "" => status.code().description().to_owned(),
+        message => format!("{}: {message}", status.code().description()),
+    }
+}
+
+pub(crate) fn refused(rpc: &str, socket: &Path, status: &tonic::Status) -> Failure {
+    Failure::new(format!(
+        "meshd refused {rpc} on {}: {}",
+        socket.display(),
+        said(status)
+    ))
+}
+
 impl<'a> Session<'a> {
     async fn open(socket: &'a Path) -> Result<Self, Failure> {
         let service = service()?;
-        let cannot = |what: &str, e: &dyn std::fmt::Display| {
-            Failure::new(format!("{what} {}: {e}", socket.display()))
-        };
-        let path = std::path::absolute(socket).map_err(|e| cannot("cannot find", &e))?;
-        let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
-            .map_err(|e| cannot("cannot name", &e))?
-            .connect()
-            .await
-            .map_err(|e| cannot("no meshd answers on", &caused(&e)))?;
+        let client = connect(socket).await?;
         Ok(Self {
             socket,
-            client: MeshClient::new(channel),
+            client,
             service,
         })
     }
@@ -174,22 +194,12 @@ impl<'a> Session<'a> {
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
         };
-        let answer = asked.map_err(|refused| {
-            let said = match refused.message() {
-                "" => refused.code().description().to_owned(),
-                message => format!("{}: {message}", refused.code().description()),
-            };
-            Failure::new(format!(
-                "meshd refused {} on {}: {said}",
-                question.rpc(),
-                self.socket.display()
-            ))
-        })?;
+        let answer = asked.map_err(|status| refused(question.rpc(), self.socket, &status))?;
         decode(&self.service, question, &answer)
     }
 }
 
-fn service() -> Result<ServiceDescriptor, Failure> {
+pub(crate) fn service() -> Result<ServiceDescriptor, Failure> {
     DescriptorPool::decode(api_grpc::FILE_DESCRIPTOR_SET)
         .ok()
         .and_then(|pool| pool.get_service_by_name(SERVICE))
@@ -232,7 +242,7 @@ fn fields(message: &DynamicMessage) -> Vec<(FieldDescriptor, Option<Cow<'_, Fiel
         .collect()
 }
 
-struct JsonMessage<'a>(&'a DynamicMessage);
+pub(crate) struct JsonMessage<'a>(pub(crate) &'a DynamicMessage);
 
 impl Serialize for JsonMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

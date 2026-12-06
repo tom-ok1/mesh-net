@@ -58,7 +58,8 @@
 //     INVALID_ARGUMENT     a malformed request: an entity id or pattern out of
 //                          range, an id of the wrong length, a DONE without an
 //                          outcome, a body, spec or detail too large for one
-//                          message of the mesh, or a Serve stream used out of order
+//                          message of the mesh, a Serve stream used out of order,
+//                          or a WatchLog filter meshd cannot read
 //     NOT_FOUND            a task this node did not author (CancelTask), one it
 //                          does not hold (WatchTask), or one of another entity
 //                          than the Serve stream's (Update)
@@ -102,6 +103,16 @@ service Mesh {
   // discovery, each with what holds its dial back or how long until it is dialed:
   // what an operator reads to tell why a node does not link.
   rpc ListPeerCandidates(ListPeerCandidatesRequest) returns (ListPeerCandidatesResponse);
+
+  // This node's log as it happens, for as long as the stream is open: first up to
+  // `recent` of the events the node kept, then each event it emits that `filter`
+  // matches, DEBUG and TRACE included. The filter belongs to the stream; the node
+  // holds no log level of its own. While no stream is open it evaluates no event
+  // below INFO, and when a stream ends, for any reason, the client killed
+  // included, what it asked for ends with it. What meshd writes on stderr does not
+  // change. The node never waits for a stream: one that reads slower than the node
+  // emits misses events and is told how many. `meshd logs` prints it.
+  rpc WatchLog(WatchLogRequest) returns (stream LogEvent);
 
   // Publishes an entity that accepts no task, or deletes it. An entity that takes
   // tasks is published through Serve.
@@ -457,6 +468,85 @@ message StaticAddress {
 message DiscoveredPeer {
   // The attachment on which discovery heard it most recently, when known.
   optional uint32 attachment = 1;
+}
+
+message WatchLogRequest {
+  // The events to send, as directives separated by commas, each `target=level`,
+  // a bare level, or a bare target, which means every level of it: such as
+  // "messaging_runtime=debug,coordination_node=trace,warn". An event's target is
+  // the crate that emitted it, its name written with underscores
+  // ("messaging_runtime", "coordination_node", "meshd"; docs/architecture.md
+  // lists every event they emit). Of the directives whose target starts the
+  // event's target, the longest decides; a bare level decides for every other
+  // target, the crates meshd is built from among them. The event matches if its
+  // level is that level or more severe. Empty is "info". A directive that does
+  // not parse, or that names a span or a field ("[...]", "{...}"), is refused with
+  // INVALID_ARGUMENT, and the message names it: every event carries its spans
+  // instead.
+  string filter = 1;
+  // How many of the events the node kept to send first, oldest first. The node
+  // keeps the last 1024 events it emitted at INFO and above, whether a stream is
+  // open or not, and sends the last `recent` of them that `filter` matches.
+  uint32 recent = 2;
+}
+
+// What meshd sends a WatchLog client.
+message LogEvent {
+  oneof event {
+    // An event the node emitted.
+    LogRecord record = 1;
+    // This stream fell behind and `count` events it matched were dropped here,
+    // after the record before and before the record after.
+    Skipped skipped = 2;
+  }
+}
+
+// How much an event matters, from the most detailed to the most severe.
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+
+// One event of the node's log.
+message LogRecord {
+  // When the node emitted it, by its clock: RFC 3339 in UTC to the microsecond,
+  // such as "2026-12-06T09:30:00.123456Z", as meshd's log on stderr writes it.
+  string time = 1;
+  LogLevel level = 2;
+  // The crate that emitted it, its name written with underscores.
+  string target = 3;
+  // What happened: the event's name, such as "link up".
+  string name = 4;
+  // What it carries, in the order it recorded them.
+  repeated LogField fields = 5;
+  // The spans it was emitted inside, outermost first, such as the node's and then
+  // a link's: those at INFO and above, and those below INFO that the filter of an
+  // open stream matched when they opened.
+  repeated LogSpan spans = 6;
+}
+
+// A value an event or a span carries. Every value is text: a number in decimal, a
+// boolean as true or false, a string as it is, without quotes, and any other
+// value as the node formats it.
+message LogField {
+  string name = 1;
+  string value = 2;
+}
+
+// A span an event was emitted inside: a stretch of the node's work, such as a link
+// from up to down, or one request.
+message LogSpan {
+  // The crate that opened it, its name written with underscores.
+  string target = 1;
+  // Its name, such as "link".
+  string name = 2;
+  // What it carried when the event was emitted, in the order it recorded them; a
+  // span may record a field after it opened, such as why a link went down.
+  repeated LogField fields = 3;
 }
 
 message PublishEntityRequest {

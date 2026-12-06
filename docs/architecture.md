@@ -98,7 +98,7 @@ does in its own, for the task ids and for `generate_seed`, which is where meshd'
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
 | api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and, made from it when the crate is built by protox, a protobuf compiler written in Rust, so no build needs `protoc`, the tonic client and server stubs and the encoded descriptor set (`FILE_DESCRIPTOR_SET`). No logic | — |
-| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and the tap of its log and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds and its log | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
 
 ```
 api-grpc ← meshd → coordination-node
@@ -123,7 +123,9 @@ one bound of 5 s, and print the answer as text for a person or, with `--json`,
 as one JSON value for a program, and `meshd dump` prints the five in one JSON
 object; the JSON names each field as mesh.proto does, from the descriptor set of
 api-grpc, gives an enum by the name of its value and a uint64 as a plain number,
-and holds an absent optional, message or member of a oneof as null. `meshd run`
+and holds an absent optional, message or member of a oneof as null. `meshd logs`
+calls `WatchLog` and prints each event as it comes, as text or as one such JSON value a
+line, until `--for` has passed or it is interrupted. `meshd run`
 warns when others than its owner can read its seed file. Who may open the socket may use the node; there is no TCP
 listener. meshd holds no type: a request names a type by its protobuf full name,
 meshd hashes it into the kind, and a reading call fills in the name of each record
@@ -135,14 +137,20 @@ known and discovered, each count of what the two layers dropped, timed out or
 sent again since the node started, and the digest of the LSDB's versions.
 `ListLinks`, `ListRoutes`, `GetLinkState` and `ListPeerCandidates` are `links`,
 `routes`, `link_state` and `peering` as they are, each elapsed time in milliseconds
-but a link's round trip, in microseconds. Its streams
+but a link's round trip, in microseconds. `WatchLog` is not the node's: it reads the
+tap of meshd's subscriber, which `serve` is handed. Its streams
 are built inside each call; nothing is spawned. A client in another language is
 generated from mesh.proto by that language's own tools; the repository ships the
 contract, not the clients. meshd is the one product crate that installs a tracing
 subscriber (R-019): `meshd run` logs on stderr what it and the
 crates below it emit, filtered by `--log-filter`, else `RUST_LOG`, else the file's
 `filter` under `[log]`, else `info`, as text or, with `--log-format json`, one JSON
-object a line. Its library, the
+object a line. Beside that layer, with a filter of its own, sits the tap: it keeps
+the last 1024 events at INFO and above, and each `WatchLog` stream adds its own
+filter while it is open and takes it away when it ends, rebuilding tracing's interest
+in each callsite both times, so that with no stream open nothing below INFO is
+evaluated, and a client slower than the node is told how many events it missed
+rather than slowing it. The node holds no log level of its own. Its library, the
 service, installs nothing.
 
 ## The messaging contract
@@ -265,14 +273,17 @@ why, in an `Output::Diagnostic`; a count grows only with one, and the simulators
 keep them per node (`diagnostics(i)`). The crates that emit are the ones that drive
 them or do I/O:
 messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing`,
-without its proc macros. Each names one target in every event and span it emits, its
+without its proc macros, and so does meshd. Each names one target in every event and span it emits, its
 own name with underscores, by the constant `TARGET` of its root, never the path of a
 module, so a filter such as `messaging_runtime=debug` matches the same events wherever
 a module goes. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
 one through a dev dependency. The one exemption is meshd, an application itself,
-which installs a `fmt` subscriber on stderr. The worked example is the node process,
+which installs a subscriber of two layers, each with a filter of its own: a `fmt` layer
+on stderr, and the tap behind `WatchLog` (`api/meshd/src/tap.rs`), which keeps the last
+1024 events at INFO and above and hands each open stream what its filter matches.
+The worked example is the node process,
 `coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
 an event on stderr.
 
@@ -281,10 +292,9 @@ name of an event is its message. A row lists every field its calls record, and a
 leaves out one it has no value for. A subscriber shows an event with the spans it is
 inside, so `link up` names its link and its peer through its `link` span. `cargo xtask
 events`, a step of `cargo xtask lint`, reads the table and every `tracing` call in the
-crates of the model, messaging and coordination layers, and fails when a call names
+crates of the model, messaging, coordination and API layers, and fails when a call names
 another target than `TARGET` or none, when a call has no row or carries other fields
-than its row lists, and when a row has no call (R-022). The events meshd itself emits
-are not in the table.
+than its row lists, and when a row has no call (R-022).
 
 | Target | Kind | Name | Level | Fields | Meaning |
 |--------|------|------|-------|--------|---------|
@@ -309,6 +319,12 @@ are not in the table.
 | `coordination_node` | event | `task request made` | DEBUG | `purpose`, `request`, `src` | The node sent a request for the task: `create`, `cancel` or `done`; `src` and `request` find it in messaging_runtime |
 | `coordination_node` | event | `task request refused` | WARN | `error`, `purpose` | The messaging node refused a request for the task, which then counts as timed out |
 | `coordination_node` | event | `task state changed` | INFO | `cause`, `len`, `outcome`, `state` | The task's state changed: `pending`, `running` or `done`, a done one with its `outcome` and a failed one with its `cause` |
+| `meshd` | event | `meshd is serving` | INFO | `discover`, `listen`, `node_id`, `socket` | meshd started its node and serves it: `node_id` is its id, `listen` the QUIC address it listens on, `socket` the socket of gRPC, `discover` whether discovery is on |
+| `meshd` | event | `meshd is stopping` | INFO | `reason` | meshd stops: `reason` is the signal it caught, `SIGINT` or `SIGTERM`, or that the node or the gRPC server stopped |
+| `meshd` | event | `meshd is stopping` | ERROR | `failure` | meshd stops because the node or the gRPC server failed; `failure` says what failed |
+| `meshd` | event | `others than its owner can read the node's key` | WARN | `mode`, `seed_file` | The seed file `seed_file` has the mode `mode`, which lets others than its owner read it; the node starts anyway |
+| `meshd` | event | `stream closed` | DEBUG | `call`, `on` | A stream of the call `call` (`Subscribe`, `RunTask`, `Serve` or `WatchLog`) ended, for any reason, its client gone included; `on` is what it was opened on: the pattern, the assignee, the entity or the filter |
+| `meshd` | event | `stream opened` | DEBUG | `call`, `on` | A client opened a stream of the call `call` on `on` |
 | `messaging_link_quinn` | event | `beacon cannot join the multicast group` | WARN | `error`, `interface` | The beacon could not join its IPv6 multicast group on the interface of index `interface`, and skips it until a rescan |
 | `messaging_runtime` | span | `dial` | INFO | `peer`, `source` | One dial: `source` is `static` or `discovered`; `peer` is the peer it names, or the node a static address reached |
 | `messaging_runtime` | span | `link` | INFO | `link`, `peer`, `reason`, `source` | One link from up to down: `source` is `accepted`, `static` or `discovered`; `reason` is why it went down |

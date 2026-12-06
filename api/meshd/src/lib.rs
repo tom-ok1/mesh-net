@@ -4,12 +4,16 @@ mod convert;
 mod failure;
 pub mod inspect;
 pub mod keys;
+pub mod logs;
 pub mod members;
 mod service;
 pub mod settings;
 mod socket;
 pub mod status;
+pub mod tap;
 mod text;
+
+pub const TARGET: &str = "meshd";
 
 pub use crate::failure::Failure;
 pub use crate::service::MeshService;

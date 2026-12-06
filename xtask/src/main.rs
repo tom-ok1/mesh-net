@@ -61,7 +61,7 @@ Individual steps:
   comments         ast-grep scan (R-020)
   documents        refuse a prose document harness/documents.toml does not list (R-104)
   events           check the event catalog in docs/architecture.md against every tracing
-                   call of the messaging and coordination crates (R-022)
+                   call of the product crates (R-022)
   guard --base REV refuse fewer tests or more ignored tests than REV has (R-101; the CI
                    job `guard`, on pull requests)
 
