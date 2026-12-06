@@ -91,6 +91,7 @@ impl Peers {
 #[derive(Debug)]
 pub(super) struct Ended {
     pub(super) link: LinkId,
+    pub(super) peer: NodeId,
     pub(super) owed_hello: bool,
     pub(super) queue: Option<Queue>,
 }
@@ -157,6 +158,7 @@ impl Links {
         };
         let ended = Ended {
             link: id,
+            peer,
             owed_hello: hello.owed,
             queue,
         };

@@ -213,8 +213,9 @@ publishes) waits once, in the queue of the adjacency, within the byte limits
 one, takes from it, so a link that ends while another stays two-way leaves nothing
 behind. The queue ends, and what it held is counted unsent, when the last link to the
 peer ends; messages that pass their limit end every link to the peer. An LSA goes once to
-each adjacent peer but the one it came from, the LSDB once to a peer that becomes
-adjacent, and a request is sent again when the peer it went through is no longer
+each adjacent peer but the one it came from, the LSDB to a peer that becomes adjacent and
+again when a link to it ends while it stays adjacent, since what that link took may not
+have arrived, and a request is sent again when the peer it went through is no longer
 adjacent.
 
 messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
