@@ -93,14 +93,32 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
         .filter_map(|o| match o {
             PeeringOutput::Dial {
                 target: DialTarget::Peer(peer),
-                addrs,
-            } => addrs.first().map(|(_, list)| (*peer, list.clone())),
+                addr,
+                ..
+            } => addr
+                .clone()
+                .and_then(|addr| AddrList::new([addr]).ok())
+                .map(|list| (*peer, list)),
             PeeringOutput::Announce { .. }
             | PeeringOutput::Dial {
                 target: DialTarget::Static(_),
                 ..
             }
             | PeeringOutput::Close { .. } => None,
+        })
+        .collect()
+}
+
+fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(AttachmentId, Vec<u8>)> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(dialed),
+                attachment: Some(attachment),
+                addr: Some(addr),
+            } if *dialed == peer => Some((*attachment, addr.clone())),
+            _ => None,
         })
         .collect()
 }
@@ -230,30 +248,21 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     }
     let later = t.plus_millis(CONFIG.backoff_min_ms);
     d.handle_timeout(later, &Links::default());
-    let out = drain(&mut d);
-    let Some(PeeringOutput::Dial {
-        target: DialTarget::Peer(dialed),
-        addrs: at,
-    }) = out.iter().find(|o| {
-        matches!(
-            o,
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(_),
-                ..
-            }
-        )
-    })
-    else {
-        return Err(format!("expected a re-dial, got {out:?}").into());
-    };
-    assert_eq!(*dialed, peer);
     assert_eq!(
-        at,
-        &vec![
-            (ATTACHMENT, addrs("high-on-1")?),
-            (ATTACHMENT2, addrs("high-on-2")?)
-        ],
-        "both attachments' addresses, most recent first then by attachment"
+        dialed_at(&drain(&mut d), peer),
+        [(ATTACHMENT, b"high-on-1".to_vec())],
+        "the address heard most recently first, then by attachment"
+    );
+    d.dial_failed(
+        later,
+        DialTarget::Peer(peer),
+        DialFailure::Unreachable,
+        &Links::default(),
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(ATTACHMENT2, b"high-on-2".to_vec())],
+        "the other attachment's address at once"
     );
     Ok(())
 }

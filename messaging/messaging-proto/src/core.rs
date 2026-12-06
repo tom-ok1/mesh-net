@@ -32,7 +32,8 @@ pub enum CoreOutput {
     },
     Dial {
         target: DialTarget,
-        addrs: Vec<(AttachmentId, AddrList)>,
+        attachment: Option<AttachmentId>,
+        addr: Option<Vec<u8>>,
     },
 }
 
@@ -426,8 +427,16 @@ impl Core {
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),
-                PeeringOutput::Dial { target, addrs } => {
-                    self.outputs.push_back(CoreOutput::Dial { target, addrs });
+                PeeringOutput::Dial {
+                    target,
+                    attachment,
+                    addr,
+                } => {
+                    self.outputs.push_back(CoreOutput::Dial {
+                        target,
+                        attachment,
+                        addr,
+                    });
                 }
             }
         }

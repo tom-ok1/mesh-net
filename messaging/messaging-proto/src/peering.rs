@@ -151,7 +151,8 @@ pub(crate) enum PeeringOutput {
     },
     Dial {
         target: DialTarget,
-        addrs: Vec<(AttachmentId, AddrList)>,
+        attachment: Option<AttachmentId>,
+        addr: Option<Vec<u8>>,
     },
     Close {
         link: LinkId,
@@ -284,7 +285,8 @@ impl Peering {
         why: DialFailure,
         links: &Links,
     ) {
-        self.connections.dial_failed(now, target, why);
+        self.connections
+            .dial_failed(now, target, why, &mut self.outputs);
         self.dial_due(now, links);
     }
 

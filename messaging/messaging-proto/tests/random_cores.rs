@@ -407,8 +407,9 @@ impl World {
                 }
                 CoreOutput::Dial {
                     target: DialTarget::Peer(peer),
-                    addrs,
-                } => self.dial(i, peer, &addrs),
+                    attachment,
+                    ..
+                } => self.dial(i, peer, attachment),
                 CoreOutput::Dial {
                     target: DialTarget::Static(id),
                     ..
@@ -464,12 +465,10 @@ impl World {
         Some(())
     }
 
-    fn dial(&mut self, i: usize, peer: NodeId, addrs: &[(AttachmentId, AddrList)]) {
+    fn dial(&mut self, i: usize, peer: NodeId, attachment: Option<AttachmentId>) {
         let to = self.ids.iter().position(|id| *id == peer);
         match to {
-            Some(to) if !addrs.is_empty() && !self.rng.chance(25) => {
-                let k = self.rng.index(addrs.len());
-                let attachment = addrs.get(k).map(|(attachment, _)| *attachment);
+            Some(to) if attachment.is_some() && !self.rng.chance(25) => {
                 let after = self.rng.range(0, 50);
                 self.schedule(
                     after,
@@ -885,18 +884,18 @@ impl World {
         Some(match output {
             CoreOutput::Dial {
                 target: DialTarget::Peer(peer),
-                addrs,
-            } => format!("Dial {{ peer: {peer:?}, addrs: {addrs:?} }}"),
+                attachment,
+                addr,
+            } => format!("Dial {{ peer: {peer:?}, attachment: {attachment:?}, addr: {addr:?} }}"),
             CoreOutput::Dial {
                 target: DialTarget::Static(id),
-                addrs,
+                attachment,
+                addr,
             } => {
                 let index = self.ordinal(i, *id)?;
-                if addrs.is_empty() {
-                    format!("DialStatic {{ index: {index} }}")
-                } else {
-                    format!("DialStatic {{ index: {index}, addrs: {addrs:?} }}")
-                }
+                format!(
+                    "DialStatic {{ index: {index}, attachment: {attachment:?}, addr: {addr:?} }}"
+                )
             }
             CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) | CoreOutput::Announce { .. } => {
                 format!("{output:?}")

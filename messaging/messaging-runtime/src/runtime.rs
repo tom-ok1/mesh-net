@@ -95,7 +95,6 @@ enum Reason {
     WriterGone,
     Stopped,
     NeighbourLimit,
-    OtherPeer,
     NoAddress,
     Replaced,
 }
@@ -121,7 +120,6 @@ impl Reason {
             Reason::WriterGone => "writer-gone",
             Reason::Stopped => "stopped",
             Reason::NeighbourLimit => "neighbour-limit",
-            Reason::OtherPeer => "other-peer",
             Reason::NoAddress => "no-address",
             Reason::Replaced => "replaced",
         }
@@ -837,7 +835,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     attachment: id,
                     bytes,
                 } => batch.push((attachment_of(id), bytes)),
-                CoreOutput::Dial { target, addrs } => self.dial(target, &addrs),
+                CoreOutput::Dial {
+                    target,
+                    attachment,
+                    addr,
+                } => self.dial(target, attachment, addr.as_deref()),
             }
         }
         let queue = self
@@ -853,34 +855,32 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         progressed
     }
 
-    fn dial(&mut self, target: DialTarget, addrs: &[(AttachmentId, AddrList)]) {
-        let addrs: Vec<T::Addr> = match target {
-            DialTarget::Static(id) => {
-                let Some(addr) = self.dial.get(&id).cloned() else {
-                    return;
-                };
-                vec![addr]
-            }
-            DialTarget::Peer(_) => self
-                .beaconing
-                .as_ref()
-                .map(|beaconing| {
-                    addrs
-                        .iter()
-                        .flat_map(|(id, list)| {
-                            let attachment = attachment_of(*id);
-                            list.as_slice().iter().filter_map(move |bytes| {
-                                beaconing.beacon.decode_addr(attachment, bytes)
-                            })
-                        })
-                        .collect()
+    fn dial(&mut self, target: DialTarget, attachment: Option<AttachmentId>, addr: Option<&[u8]>) {
+        let decoded = match (target, attachment, addr) {
+            (DialTarget::Static(id), _, _) => self.dial.get(&id).cloned(),
+            (DialTarget::Peer(_), Some(attachment), Some(bytes)) => {
+                self.beaconing.as_ref().and_then(|beaconing| {
+                    beaconing
+                        .beacon
+                        .decode_addr(attachment_of(attachment), bytes)
                 })
-                .unwrap_or_default(),
+            }
+            (DialTarget::Peer(_), _, _) => None,
+        };
+        let Some(addr) = decoded else {
+            warn!(
+                parent: &dial_span(target),
+                reason = Reason::NoAddress.as_str(),
+                "dial failed"
+            );
+            self.core
+                .dial_failed(self.clock.now(), target, DialFailure::Unreachable);
+            return;
         };
         self.tasks.spawn(dial_target(
             Arc::clone(&self.transport),
             target,
-            addrs,
+            addr,
             self.core.membership().clone(),
             self.events.clone(),
         ));
@@ -1323,53 +1323,49 @@ async fn write_loop<S: LinkSender, R>(
     }
 }
 
+fn dial_span(target: DialTarget) -> Span {
+    let kind = LinkKind::Dialed(target);
+    match target {
+        DialTarget::Peer(peer) => info_span!("dial", peer = %peer, source = source(kind)),
+        DialTarget::Static(_) => info_span!("dial", peer = Empty, source = source(kind)),
+    }
+}
+
 async fn dial_target<T: Transport>(
     transport: Arc<T>,
     target: DialTarget,
-    addrs: Vec<T::Addr>,
+    addr: T::Addr,
     members: Membership,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
-    let kind = LinkKind::Dialed(target);
-    let dial = match target {
-        DialTarget::Peer(peer) => info_span!("dial", peer = %peer, source = source(kind)),
-        DialTarget::Static(_) => info_span!("dial", peer = Empty, source = source(kind)),
-    };
-    let mut failure = (Reason::NoAddress, None);
-    for addr in &addrs {
-        match transport.connect(addr).instrument(dial.clone()).await {
-            Ok(link) => {
-                let reached = members.node_of(link.peer.as_bytes());
-                match (target, reached) {
-                    (DialTarget::Peer(peer), _) if reached != Some(peer) => {
-                        failure = (Reason::OtherPeer, None);
-                        continue;
-                    }
-                    (DialTarget::Static(_), Some(reached)) => {
-                        dial.record("peer", display(reached));
-                    }
-                    _ => {}
-                }
-                drop(dial);
-                drop(events.send(Input::Up { link, kind }).await);
-                return;
+    let dial = dial_span(target);
+    match transport.connect(&addr).instrument(dial.clone()).await {
+        Ok(link) => {
+            if let (DialTarget::Static(_), Some(reached)) =
+                (target, members.node_of(link.peer.as_bytes()))
+            {
+                dial.record("peer", display(reached));
             }
-            Err(error) => failure = (Reason::Link(error.kind()), Some(error)),
+            drop(dial);
+            let kind = LinkKind::Dialed(target);
+            drop(events.send(Input::Up { link, kind }).await);
+        }
+        Err(error) => {
+            warn!(
+                parent: &dial,
+                reason = Reason::Link(error.kind()).as_str(),
+                error = %error,
+                "dial failed"
+            );
+            drop(dial);
+            let why = if error.kind() == LinkErrorKind::Untrusted {
+                DialFailure::Untrusted
+            } else {
+                DialFailure::Unreachable
+            };
+            drop(events.send(Input::DialFailed { target, why }).await);
         }
     }
-    let (reason, error) = failure;
-    warn!(
-        parent: &dial,
-        reason = reason.as_str(),
-        error = error.as_ref().map(display),
-        "dial failed"
-    );
-    drop(dial);
-    let why = match reason {
-        Reason::OtherPeer | Reason::Link(LinkErrorKind::Untrusted) => DialFailure::Untrusted,
-        _ => DialFailure::Unreachable,
-    };
-    drop(events.send(Input::DialFailed { target, why }).await);
 }
 
 async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {

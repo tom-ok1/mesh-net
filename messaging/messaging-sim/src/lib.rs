@@ -138,7 +138,8 @@ enum Datagram {
     Dial {
         from: usize,
         target: DialTarget,
-        addrs: Vec<(AttachmentId, AddrList)>,
+        attachment: Option<AttachmentId>,
+        addr: Option<Vec<u8>>,
     },
     Expire {
         link: LinkId,
@@ -245,6 +246,7 @@ pub struct Sim {
     peering_rng: SplitMix64,
     media: Vec<Medium>,
     blocked: BTreeSet<(usize, usize)>,
+    distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
     dial_attempts: BTreeMap<(usize, usize), u64>,
     refusals: u64,
@@ -328,6 +330,7 @@ impl Sim {
             peering_rng,
             media: Vec::new(),
             blocked: BTreeSet::new(),
+            distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
             dial_attempts: BTreeMap::new(),
             refusals: 0,
@@ -475,6 +478,14 @@ impl Sim {
 
     pub fn unblock_unicast(&mut self, a: usize, b: usize) {
         self.blocked.remove(&pair(a, b));
+    }
+
+    pub fn distrust(&mut self, a: usize, b: usize) {
+        self.distrusted.insert(pair(a, b));
+    }
+
+    pub fn trust(&mut self, a: usize, b: usize) {
+        self.distrusted.remove(&pair(a, b));
     }
 
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
@@ -1651,10 +1662,18 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            CoreOutput::Dial { target, addrs } => {
-                if let DialTarget::Peer(peer) = target
-                    && let Some(to) = self.index_of.get(&peer).copied()
-                {
+            CoreOutput::Dial {
+                target,
+                attachment,
+                addr,
+            } => {
+                let to = match target {
+                    DialTarget::Peer(peer) => self.index_of.get(&peer).copied(),
+                    DialTarget::Static(index) => self
+                        .fixture_of(from, index)
+                        .and_then(|link| self.links.get(&link)?.other(from)),
+                };
+                if let Some(to) = to {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
                 }
                 let arrival = self.now.plus_millis(DIAL_MS);
@@ -1663,7 +1682,8 @@ impl Sim {
                     Datagram::Dial {
                         from,
                         target,
-                        addrs,
+                        attachment,
+                        addr,
                     },
                 );
                 self.next_event += 1;
@@ -1697,27 +1717,54 @@ impl Sim {
             && !cut
             && !l.silent
             && !self.blocked.contains(&pair(l.a, l.b));
-        if answered {
-            self.set_up(link);
-            return;
-        }
-        self.dial_failed(from, DialTarget::Static(index));
-    }
-
-    fn dial_peer(&mut self, from: usize, peer: NodeId, addrs: &[(AttachmentId, AddrList)]) {
-        let to = self.index_of.get(&peer).copied();
-        let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, addrs)?)));
-        if let Some((to, medium)) = reached {
-            self.admit(from, to, peer, medium);
+        let target = DialTarget::Static(index);
+        if !answered {
+            self.dial_failed(from, target, DialFailure::Unreachable);
+        } else if self.distrusted.contains(&pair(l.a, l.b)) {
+            self.dial_failed(from, target, DialFailure::Untrusted);
         } else {
-            self.dial_failed(from, DialTarget::Peer(peer));
+            self.set_up(link);
         }
     }
 
-    fn dial_failed(&mut self, from: usize, target: DialTarget) {
+    fn dial_peer(
+        &mut self,
+        from: usize,
+        peer: NodeId,
+        attachment: Option<AttachmentId>,
+        addr: Option<&[u8]>,
+    ) {
+        let target = DialTarget::Peer(peer);
+        let reached = attachment
+            .and_then(medium_of)
+            .zip(addr)
+            .and_then(|(medium, addr)| Some((self.node_at(medium, addr)?, medium)))
+            .filter(|(to, medium)| {
+                self.is_running(from)
+                    && self.is_running(*to)
+                    && !self.blocked.contains(&pair(from, *to))
+                    && self.hears(*medium, from, *to)
+            });
+        match reached {
+            None => self.dial_failed(from, target, DialFailure::Unreachable),
+            Some((to, _)) if self.distrusted.contains(&pair(from, to)) => {
+                self.dial_failed(from, target, DialFailure::Untrusted);
+            }
+            Some((to, medium)) => self.admit(from, to, peer, medium),
+        }
+    }
+
+    fn node_at(&self, medium: usize, addr: &[u8]) -> Option<usize> {
+        (0..self.nodes.len()).find(|node| {
+            node_addrs(*node, medium)
+                .is_some_and(|addrs| addrs.as_slice().iter().any(|own| own.as_slice() == addr))
+        })
+    }
+
+    fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
         let now = self.now;
         if let Some(core) = self.nodes.get_mut(from) {
-            core.dial_failed(now, target, DialFailure::Unreachable);
+            core.dial_failed(now, target, why);
         }
         self.drain(from);
     }
@@ -1749,8 +1796,9 @@ impl Sim {
             Datagram::Dial {
                 from,
                 target: DialTarget::Peer(peer),
-                addrs,
-            } => self.dial_peer(from, peer, &addrs),
+                attachment,
+                addr,
+            } => self.dial_peer(from, peer, attachment, addr.as_deref()),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links
@@ -1773,23 +1821,6 @@ impl Sim {
                 }
             }
         }
-    }
-
-    fn dial_medium(
-        &self,
-        from: usize,
-        to: usize,
-        addrs: &[(AttachmentId, AddrList)],
-    ) -> Option<usize> {
-        if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
-        {
-            return None;
-        }
-        addrs.iter().find_map(|(attachment, signed)| {
-            let medium = medium_of(*attachment)?;
-            (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
-                .then_some(medium)
-        })
     }
 
     fn admit(&mut self, from: usize, to: usize, peer: NodeId, medium: usize) {
