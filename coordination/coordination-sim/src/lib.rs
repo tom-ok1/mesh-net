@@ -82,7 +82,6 @@ pub struct CoordinationSim {
     clock_back: Vec<u64>,
     starts: Vec<u64>,
     index_of: BTreeMap<NodeId, usize>,
-    read: Vec<usize>,
     requests: Vec<BTreeMap<RequestId, RequestTag>>,
     events: Vec<Vec<Event>>,
     diagnostics: Vec<Vec<(MessagingTime, Diagnostic)>>,
@@ -111,7 +110,6 @@ impl CoordinationSim {
         let offsets: Vec<u64> = (0..n).map(|_| rng.next() % MAX_OFFSET_MS).collect();
         let ids: Vec<NodeId> = (0..n).filter_map(|i| mesh.id(i)).collect();
         let index_of = ids.iter().copied().zip(0..).collect();
-        let read = (0..n).map(|i| mesh.events(i).len()).collect();
         let mut sim = Self {
             mesh,
             seed,
@@ -120,7 +118,6 @@ impl CoordinationSim {
             clock_back: vec![0; n],
             starts: vec![0; n],
             index_of,
-            read,
             requests: vec![BTreeMap::new(); n],
             events: vec![Vec::new(); n],
             diagnostics: vec![Vec::new(); n],
@@ -410,7 +407,11 @@ impl CoordinationSim {
                 continue;
             }
             let limit = due.map_or(target, |t| t.min(target));
-            let arrived = self.mesh.next_delivery(limit)?.is_some();
+            let arrival = self.mesh.next_delivery(limit)?;
+            let arrived = arrival.is_some();
+            if let Some(arrival) = arrival {
+                self.on_event(arrival.node, arrival.event);
+            }
             self.catch_up();
             if !arrived && limit >= target && self.next_due().is_none_or(|t| t > target) {
                 return self.check_diagnostics();
@@ -473,7 +474,7 @@ impl CoordinationSim {
         loop {
             let mut progressed = false;
             for i in 0..self.engines.len() {
-                while let Some(event) = self.unread(i) {
+                while let Some(event) = self.mesh.poll_event(i) {
                     progressed = true;
                     self.on_event(i, event);
                 }
@@ -482,13 +483,6 @@ impl CoordinationSim {
                 return;
             }
         }
-    }
-
-    fn unread(&mut self, i: usize) -> Option<MessagingEvent> {
-        let read = self.read.get_mut(i)?;
-        let (_, event) = self.mesh.events(i).get(*read)?;
-        *read += 1;
-        Some(event.clone())
     }
 
     fn on_event(&mut self, i: usize, event: MessagingEvent) {

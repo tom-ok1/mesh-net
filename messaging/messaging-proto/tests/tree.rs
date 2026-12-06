@@ -9,7 +9,7 @@ mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run, Time,
+    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run, Time,
 };
 use messaging_wire::{
     Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
@@ -125,13 +125,16 @@ impl Net {
     fn collect(&mut self) -> TestResult<bool> {
         let mut any = false;
         for i in 0..self.nodes.len() {
-            while let Some(out) = self.node(i)?.poll_output() {
+            while self.node(i)?.poll_output().is_some() {
                 any = true;
-                if let CoreOutput::Event(Event::Published {
+            }
+            while let Some(event) = self.node(i)?.poll_event() {
+                any = true;
+                if let Event::Published {
                     origin,
                     topic,
                     payload,
-                }) = out
+                } = event
                 {
                     self.delivered.push((i, origin, topic, payload));
                 }

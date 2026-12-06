@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,7 +110,6 @@ enum Reason {
     WriterGone,
     Stopped,
     NeighbourLimit,
-    OtherPeer,
     NoAddress,
     Replaced,
 }
@@ -136,7 +135,6 @@ impl Reason {
             Reason::WriterGone => "writer-gone",
             Reason::Stopped => "stopped",
             Reason::NeighbourLimit => "neighbour-limit",
-            Reason::OtherPeer => "other-peer",
             Reason::NoAddress => "no-address",
             Reason::Replaced => "replaced",
         }
@@ -302,11 +300,8 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
     inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
     links: BTreeMap<LinkId, Attached>,
     started: bool,
-    events_out: VecDeque<Event>,
     notices: mpsc::Sender<Notice>,
     notices_rx: Option<Notices>,
-    publishes_without_subscriber: u64,
-    links_refused: u64,
     notices_dropped: u64,
     announcements_dropped: u64,
     frames_handed_at_link_end: u64,
@@ -363,9 +358,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn abandon(&mut self, request: RequestId) {
         let _node = self.span.clone().entered();
-        let pending = self.core.pending_requests();
-        self.core.abandon(self.clock.now(), request);
-        let abandoned = self.core.pending_requests() < pending;
+        let abandoned = self.core.abandon(self.clock.now(), request);
         self.flush();
         if abandoned && let Some(span) = self.requests.remove(&request) {
             debug!(parent: &span, "request abandoned");
@@ -435,9 +428,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let len = payload.as_bytes().len();
         let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| topic.clone());
         let seq = self.core.publish(self.clock.now(), topic, payload);
-        if seq.is_none() {
-            self.publishes_without_subscriber += 1;
-        }
         match (seq, traced) {
             (Some(seq), Some(topic)) => debug!(
                 origin = %self.core.node_id(),
@@ -479,24 +469,17 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     }
 
     fn status(&self) -> Status {
-        let known: Vec<NodeId> = self.core.lsdb().map(|body| body.origin).collect();
-        let reachable = known
-            .iter()
-            .copied()
-            .filter(|id| self.core.next_hop(id).is_some())
-            .collect();
-        let discovered = self.core.known().copied().collect();
         let counters = self.core.counters();
         Status {
             node_id: self.core.node_id(),
             adjacent: self.core.adjacent_peers().into_iter().collect(),
-            reachable,
-            known,
-            discovered,
+            reachable: self.core.reachable().collect(),
+            known: self.core.lsdb().map(|body| body.origin).collect(),
+            discovered: self.core.known().copied().collect(),
             subscriptions: self.core.subscriptions().count(),
-            publishes_without_subscriber: self.publishes_without_subscriber,
+            publishes_without_subscriber: counters.publishes_without_subscriber,
             publishes_dropped: counters.publishes_dropped,
-            links_refused: self.links_refused,
+            links_refused: counters.links_refused,
             notices_dropped: self.notices_dropped,
             announcements_dropped: self.announcements_dropped,
             links_ended_full_queue: counters.links_ended_full_queue,
@@ -592,11 +575,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             inbox,
             links: BTreeMap::new(),
             started: false,
-            events_out: VecDeque::new(),
             notices,
             notices_rx: Some(Notices { inner: notices_rx }),
-            publishes_without_subscriber: 0,
-            links_refused: 0,
             notices_dropped: 0,
             announcements_dropped: 0,
             frames_handed_at_link_end: 0,
@@ -612,7 +592,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             self.start();
         }
         loop {
-            if let Some(event) = self.pop_event() {
+            if let Some(event) = self.core.poll_event() {
                 self.returning(&event);
                 return Ok(event);
             }
@@ -702,18 +682,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             _ => {}
         }
-    }
-
-    fn pop_event(&mut self) -> Option<Event> {
-        while let Some(event) = self.events_out.pop_front() {
-            if let Event::Published { topic, .. } = &event
-                && !self.core.subscriptions().any(|p| p.matches(topic))
-            {
-                continue;
-            }
-            return Some(event);
-        }
-        None
     }
 
     fn start(&mut self) {
@@ -827,7 +795,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn refused(&mut self, peer: NodeId, kind: LinkKind) {
-        self.links_refused += 1;
         warn!(
             peer = %peer,
             source = source(kind),
@@ -883,13 +850,16 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 CoreOutput::Close { link, reason } => {
                     self.detach(link, Reason::of(reason), None);
                 }
-                CoreOutput::Event(event) => self.events_out.push_back(event),
                 CoreOutput::Diagnostic(diagnostic) => self.diagnosed(&diagnostic),
                 CoreOutput::Announce {
                     attachment: id,
                     bytes,
                 } => batch.push((attachment_of(id), bytes)),
-                CoreOutput::Dial { target, addrs } => self.dial(target, &addrs),
+                CoreOutput::Dial {
+                    target,
+                    attachment,
+                    addr,
+                } => self.dial(target, attachment, addr.as_deref()),
             }
         }
         let queue = self
@@ -905,34 +875,32 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         progressed
     }
 
-    fn dial(&mut self, target: DialTarget, addrs: &[(AttachmentId, AddrList)]) {
-        let addrs: Vec<T::Addr> = match target {
-            DialTarget::Static(id) => {
-                let Some(addr) = self.dial.get(&id).cloned() else {
-                    return;
-                };
-                vec![addr]
-            }
-            DialTarget::Peer(_) => self
-                .beaconing
-                .as_ref()
-                .map(|beaconing| {
-                    addrs
-                        .iter()
-                        .flat_map(|(id, list)| {
-                            let attachment = attachment_of(*id);
-                            list.as_slice().iter().filter_map(move |bytes| {
-                                beaconing.beacon.decode_addr(attachment, bytes)
-                            })
-                        })
-                        .collect()
+    fn dial(&mut self, target: DialTarget, attachment: Option<AttachmentId>, addr: Option<&[u8]>) {
+        let decoded = match (target, attachment, addr) {
+            (DialTarget::Static(id), _, _) => self.dial.get(&id).cloned(),
+            (DialTarget::Peer(_), Some(attachment), Some(bytes)) => {
+                self.beaconing.as_ref().and_then(|beaconing| {
+                    beaconing
+                        .beacon
+                        .decode_addr(attachment_of(attachment), bytes)
                 })
-                .unwrap_or_default(),
+            }
+            (DialTarget::Peer(_), _, _) => None,
+        };
+        let Some(addr) = decoded else {
+            warn!(
+                parent: &dial_span(target),
+                reason = Reason::NoAddress.as_str(),
+                "dial failed"
+            );
+            self.core
+                .dial_failed(self.clock.now(), target, DialFailure::Unreachable);
+            return;
         };
         self.tasks.spawn(dial_target(
             Arc::clone(&self.transport),
             target,
-            addrs,
+            addr,
             self.core.membership().clone(),
             self.events.clone(),
         ));
@@ -1078,6 +1046,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::LsaRequestAnswered { .. }
             | Diagnostic::LsaRequestForwarded { .. }
             | Diagnostic::LsaRequestDropped { .. } => self.pulled(diagnostic),
+            Diagnostic::NoSubscriber { .. } | Diagnostic::LinkRefused { .. } => {}
         }
     }
 
@@ -1151,7 +1120,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::CopyExpired { .. }
             | Diagnostic::CopyEnded { .. }
             | Diagnostic::LinkFull { .. }
-            | Diagnostic::UnsentAtLinkEnd { .. } => {}
+            | Diagnostic::UnsentAtLinkEnd { .. }
+            | Diagnostic::NoSubscriber { .. }
+            | Diagnostic::LinkRefused { .. } => {}
         }
     }
 
@@ -1236,7 +1207,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             | Diagnostic::LsaRequestAnswered { .. }
             | Diagnostic::LsaRequestForwarded { .. }
             | Diagnostic::LsaRequestDropped { .. }
-            | Diagnostic::LinkFull { .. } => {}
+            | Diagnostic::LinkFull { .. }
+            | Diagnostic::NoSubscriber { .. }
+            | Diagnostic::LinkRefused { .. } => {}
         }
     }
 
@@ -1376,53 +1349,49 @@ async fn write_loop<L: LaneSender, S, R>(
     }
 }
 
+fn dial_span(target: DialTarget) -> Span {
+    let kind = LinkKind::Dialed(target);
+    match target {
+        DialTarget::Peer(peer) => info_span!("dial", peer = %peer, source = source(kind)),
+        DialTarget::Static(_) => info_span!("dial", peer = Empty, source = source(kind)),
+    }
+}
+
 async fn dial_target<T: Transport>(
     transport: Arc<T>,
     target: DialTarget,
-    addrs: Vec<T::Addr>,
+    addr: T::Addr,
     members: Membership,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
 ) {
-    let kind = LinkKind::Dialed(target);
-    let dial = match target {
-        DialTarget::Peer(peer) => info_span!("dial", peer = %peer, source = source(kind)),
-        DialTarget::Static(_) => info_span!("dial", peer = Empty, source = source(kind)),
-    };
-    let mut failure = (Reason::NoAddress, None);
-    for addr in &addrs {
-        match transport.connect(addr).instrument(dial.clone()).await {
-            Ok(link) => {
-                let reached = members.node_of(link.peer.as_bytes());
-                match (target, reached) {
-                    (DialTarget::Peer(peer), _) if reached != Some(peer) => {
-                        failure = (Reason::OtherPeer, None);
-                        continue;
-                    }
-                    (DialTarget::Static(_), Some(reached)) => {
-                        dial.record("peer", display(reached));
-                    }
-                    _ => {}
-                }
-                drop(dial);
-                drop(events.send(Input::Up { link, kind }).await);
-                return;
+    let dial = dial_span(target);
+    match transport.connect(&addr).instrument(dial.clone()).await {
+        Ok(link) => {
+            if let (DialTarget::Static(_), Some(reached)) =
+                (target, members.node_of(link.peer.as_bytes()))
+            {
+                dial.record("peer", display(reached));
             }
-            Err(error) => failure = (Reason::Link(error.kind()), Some(error)),
+            drop(dial);
+            let kind = LinkKind::Dialed(target);
+            drop(events.send(Input::Up { link, kind }).await);
+        }
+        Err(error) => {
+            warn!(
+                parent: &dial,
+                reason = Reason::Link(error.kind()).as_str(),
+                error = %error,
+                "dial failed"
+            );
+            drop(dial);
+            let why = if error.kind() == LinkErrorKind::Untrusted {
+                DialFailure::Untrusted
+            } else {
+                DialFailure::Unreachable
+            };
+            drop(events.send(Input::DialFailed { target, why }).await);
         }
     }
-    let (reason, error) = failure;
-    warn!(
-        parent: &dial,
-        reason = reason.as_str(),
-        error = error.as_ref().map(display),
-        "dial failed"
-    );
-    drop(dial);
-    let why = match reason {
-        Reason::OtherPeer | Reason::Link(LinkErrorKind::Untrusted) => DialFailure::Untrusted,
-        _ => DialFailure::Unreachable,
-    };
-    drop(events.send(Input::DialFailed { target, why }).await);
 }
 
 async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {
@@ -1468,106 +1437,5 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
                 "beacon receive failed"
             ),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-    use messaging_link::{
-        Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, Transport,
-    };
-    use messaging_proto::{Config, Core, CoreConfig, PeeringConfig, Run, Time};
-    use messaging_wire::{Event, MeshId, NodeId, Pattern, Topic};
-
-    use model::Messaging;
-
-    use super::{LinkRuntime, RuntimeConfig};
-
-    struct Silent;
-
-    impl LinkSender for Silent {
-        type Lane = Self;
-
-        fn lane(&self, _: Lane) -> Self {
-            Self
-        }
-    }
-
-    impl LaneSender for Silent {
-        async fn send(&mut self, _: Vec<u8>) -> Result<(), LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    impl LinkReceiver for Silent {
-        async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    struct Nowhere;
-
-    impl Transport for Nowhere {
-        type Addr = ();
-        type Sender = Silent;
-        type Receiver = Silent;
-
-        async fn accept(&self) -> Result<Link<Silent, Silent>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-
-        async fn connect(&self, (): &()) -> Result<Link<Silent, Silent>, LinkError> {
-            Err(LinkError::new(LinkErrorKind::Closed))
-        }
-    }
-
-    #[test]
-    fn a_publish_queued_behind_an_event_is_not_returned_after_unsubscribe() {
-        let issuer = Issuer::from_seed([9; 32]);
-        let mesh = MeshId::from_bytes([1; 16]);
-        let records = [1u8, 2].map(|s| {
-            issuer
-                .issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1)
-                .unwrap()
-        });
-        let trusted = Membership::new(issuer.public_key(), mesh, records).unwrap();
-        let key = NodeKey::new([1; 32], &trusted).unwrap();
-        let peer = NodeId::from_raw(2);
-        let core = Core::new(
-            CoreConfig {
-                key,
-                members: trusted,
-                protocol: Config::default(),
-                peering: PeeringConfig::default(),
-                started_ms: 1,
-                run: Run::from_raw(1),
-                rng_seed: 1,
-            },
-            Time::ZERO,
-        )
-        .unwrap();
-        let mut runtime = LinkRuntime::new(core, Nowhere, Vec::new(), RuntimeConfig::default());
-        let three: Pattern = "thr**".parse().unwrap();
-        runtime.subscribe(three.clone()).unwrap();
-        runtime.subscribe("fo**".parse().unwrap()).unwrap();
-        let published = |topic: &[u8]| Event::Published {
-            origin: peer,
-            topic: Topic::new(topic.to_vec()).unwrap(),
-            payload: topic.to_vec(),
-        };
-        runtime.events_out.extend([
-            Event::Reachable(peer),
-            published(b"three"),
-            published(b"four"),
-        ]);
-        assert_eq!(runtime.pop_event(), Some(Event::Reachable(peer)));
-        runtime.unsubscribe(&three);
-        assert_eq!(
-            runtime.pop_event(),
-            Some(published(b"four")),
-            "a publish queued before the unsubscribe of its only pattern was returned after it"
-        );
-        assert_eq!(runtime.pop_event(), None);
     }
 }

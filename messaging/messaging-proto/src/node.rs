@@ -62,9 +62,16 @@ impl Run {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Dead,
+    FullQueue,
+    Replaced,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
-    Close { link: LinkId },
+    Close { link: LinkId, reason: CloseReason },
     Event(Event),
     Diagnostic(Diagnostic),
 }
@@ -213,6 +220,10 @@ impl Node {
         self.after_input(now);
     }
 
+    pub(crate) fn refused(&mut self, peer: NodeId) {
+        self.diagnose(Diagnostic::LinkRefused { peer });
+    }
+
     #[must_use]
     pub(crate) fn link_down(&mut self, now: Time, id: LinkId) -> Option<Link> {
         let (link, ended) = self.links.remove(id)?;
@@ -252,6 +263,7 @@ impl Node {
         let me = self.node_id();
         let tree = self.delivery_tree(me, &topic);
         if tree.is_empty() {
+            self.diagnose(Diagnostic::NoSubscriber { topic });
             return None;
         }
         self.publish_seq = self.publish_seq.saturating_add(1);
@@ -312,7 +324,10 @@ impl Node {
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
-            self.outputs.push_back(Output::Close { link });
+            self.outputs.push_back(Output::Close {
+                link,
+                reason: CloseReason::Dead,
+            });
         }
         self.after_adjacency_change(now, peers);
 
@@ -369,7 +384,10 @@ impl Node {
                 };
                 self.diagnose(Diagnostic::LinkFull { link });
                 self.forget_link(ended);
-                self.outputs.push_back(Output::Close { link });
+                self.outputs.push_back(Output::Close {
+                    link,
+                    reason: CloseReason::FullQueue,
+                });
                 peers = peers.max(changed);
             }
             self.after_adjacency_change(now, peers);

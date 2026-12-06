@@ -156,7 +156,9 @@ crate but messaging-node and messaging-sim.
 
 messaging-runtime's `LinkRuntime` is the one implementation of `Messaging`.
 coordination-node's `start_on` takes any `Box<dyn Messaging>`, so the promises
-of a node and of the delivery of a publish bind every implementation; nothing but the tests of `LinkRuntime` checks them.
+of a node and of the delivery of a publish bind every implementation; no test checks them on the port itself.
+The tests of messaging-proto and messaging-sim check the decisions behind them, and the
+tests of `LinkRuntime` check that it carries those decisions into I/O and back.
 
 ## <a id="sans-io"></a>Sans-IO
 
@@ -181,6 +183,18 @@ link as it comes up, admits or refuses it, and says which link to close and why 
 queue past its limit, replaced by a rival); its drivers turn its outputs into I/O and
 back. messaging-sim restarts a node in place with `restart`, a fresh `Node` in a new run
 on the links and the `Peering` it had.
+
+What `Core` says leaves it three ways. `poll_output` gives what its drivers carry out:
+dials, closes with their reason, announcements and diagnostics. `poll_event` gives what
+the owner of the node is handed, in the order the node produced it; the queue is the
+core's, so an `unsubscribe` drops from it each publish that no pattern still held
+matches, and no driver keeps an event of its own. `poll_transmit` gives the next frame a
+link takes, and a driver asks for one when the link has room for it: the runtime once
+the writer of the link took the frame before, the simulator while the link is not busy
+sending past the current millisecond. The nodes reachable, whether an `abandon` ended a
+request, and every count `Status` reports are the core's, but for the notices and
+announcements the runtime could not queue and the frames the writer of a link still held
+when the link ended.
 
 What is true of a link is held once, in the ledger `Links` that `Node` owns: its peer,
 the attachment it runs over, the node that dialed it, its Hello state (unheard, one-way
@@ -253,13 +267,18 @@ without touching messaging-proto or messaging-runtime.
   `Beacon` contract (datagrams and attachment events per attachment, an attachment being
   where the node attaches to a network: an OS interface for the QUIC beacon), messaging-proto's
   `Peering`, present on every node with a beacon or without, decides every dial, of a static
-  address or a discovered peer, enforces the neighbour limit, and keeps at most one link
+  address or of one address of a discovered peer, enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
-  the lower id dialed, so both ends close the same one; messaging-runtime executes what it decides (one connect attempt per dial, refusals, closes) and reports back
-  which links came up, failed or went down, and why a dial failed: it reached no one, or
-  its handshake failed for a key one end does not trust; the concrete beacon (IPv6
+  the lower id dialed, so both ends close the same one. A dial of a discovered peer names
+  one address, the most recently heard attachment's first; when it fails, or reaches
+  another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
+  address at once and backs off only once it has tried them all.
+  messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
+  which links came up, failed or went down, and why a dial failed: it reached no one,
+  an address it cannot decode included, or its handshake failed for a key one end does
+  not trust; the concrete beacon (IPv6
   link-local multicast in messaging-link-quinn) is chosen by messaging-node. messaging-sim
-  executes the same decisions.
+  executes the same decisions, and answers a dial as reaching no one or as refused for a key.
 - Each dial target has its own backoff, jittered, from `backoff_min_ms` up to
   `backoff_max_ms`. A link that went down young doubles it; one that stayed adjacent for
   `stable_link_ms` starts it over and is dialed again at once. A discovered peer that could

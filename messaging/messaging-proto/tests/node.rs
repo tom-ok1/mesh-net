@@ -4,6 +4,8 @@
 mod members;
 pub mod node_side;
 
+use std::collections::BTreeSet;
+
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
@@ -127,6 +129,25 @@ fn edge_listed_by_only_one_end_is_not_routed() {
 
     h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
     assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
+}
+
+#[test]
+fn reachable_names_each_origin_held_that_has_a_next_hop() -> TestResult {
+    let mut h = Harness::new(3)?;
+    h.now = Time::from_millis(Config::default().lsa_holddown_ms);
+    h.adjacent(1, 1)?;
+    h.drain();
+    let near = h.id(1)?;
+    let far = h.id(2)?;
+
+    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000)?;
+    h.deliver_lsa(1, 2, 50, &[], 50_000)?;
+    assert!(h.node.lsdb().any(|body| body.origin == far));
+    assert_eq!(h.node.reachable(), BTreeSet::from([near]));
+
+    h.deliver_lsa(1, 2, 51, &[1], 50_000)?;
+    assert_eq!(h.node.reachable(), BTreeSet::from([near, far]));
+    Ok(())
 }
 
 #[test]

@@ -139,7 +139,8 @@ enum Datagram {
     Dial {
         from: usize,
         target: DialTarget,
-        addrs: Vec<(AttachmentId, AddrList)>,
+        attachment: Option<AttachmentId>,
+        addr: Option<Vec<u8>>,
     },
     Expire {
         link: LinkId,
@@ -295,6 +296,7 @@ pub struct Sim {
     peering_rng: SplitMix64,
     media: Vec<Medium>,
     blocked: BTreeSet<(usize, usize)>,
+    distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
     dial_attempts: BTreeMap<(usize, usize), u64>,
     refusals: u64,
@@ -316,7 +318,7 @@ pub struct Sim {
     timers: BTreeSet<(Time, usize)>,
     timer_of: Vec<Time>,
     rng: SplitMix64,
-    arrivals: VecDeque<Arrival>,
+    waiting: Vec<usize>,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
     senders: BTreeMap<(LinkId, usize), Sender>,
@@ -378,6 +380,7 @@ impl Sim {
             peering_rng,
             media: Vec::new(),
             blocked: BTreeSet::new(),
+            distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
             dial_attempts: BTreeMap::new(),
             refusals: 0,
@@ -399,7 +402,7 @@ impl Sim {
             timers,
             timer_of,
             rng,
-            arrivals: VecDeque::new(),
+            waiting: vec![0; n],
             data_fault: None,
             rates: BTreeMap::new(),
             senders: BTreeMap::new(),
@@ -525,6 +528,14 @@ impl Sim {
 
     pub fn unblock_unicast(&mut self, a: usize, b: usize) {
         self.blocked.remove(&pair(a, b));
+    }
+
+    pub fn distrust(&mut self, a: usize, b: usize) {
+        self.distrusted.insert(pair(a, b));
+    }
+
+    pub fn trust(&mut self, a: usize, b: usize) {
+        self.distrusted.remove(&pair(a, b));
     }
 
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
@@ -1186,10 +1197,19 @@ impl Sim {
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
-        if let Some(core) = self.nodes.get_mut(i) {
-            core.unsubscribe(now, pattern);
+        if let (Some(core), Some(waiting)) = (self.nodes.get_mut(i), self.waiting.get_mut(i)) {
+            let dropped = core.unsubscribe(now, pattern);
+            *waiting = waiting.saturating_sub(dropped);
         }
         self.drain(i);
+    }
+
+    pub fn poll_event(&mut self, i: usize) -> Option<Event> {
+        let event = self.nodes.get_mut(i)?.poll_event()?;
+        if let Some(waiting) = self.waiting.get_mut(i) {
+            *waiting = waiting.saturating_sub(1);
+        }
+        Some(event)
     }
 
     pub fn run_for(&mut self, ms: u64) -> Result<(), Violation> {
@@ -1200,16 +1220,21 @@ impl Sim {
     }
 
     pub fn next_delivery(&mut self, until: Time) -> Result<Option<Arrival>, Violation> {
-        if let Some(arrival) = self.arrivals.pop_front() {
+        if let Some(arrival) = self.take_event() {
             return Ok(Some(arrival));
         }
         let ms = until.as_millis().saturating_sub(self.now.as_millis());
         self.advance(until, ms, true)?;
-        if let Some(arrival) = self.arrivals.pop_front() {
+        if let Some(arrival) = self.take_event() {
             return Ok(Some(arrival));
         }
         self.now = self.now.max(until);
         Ok(None)
+    }
+
+    fn take_event(&mut self) -> Option<Arrival> {
+        (0..self.nodes.len())
+            .find_map(|node| self.poll_event(node).map(|event| Arrival { node, event }))
     }
 
     fn advance(&mut self, target: Time, ms: u64, stop_at_event: bool) -> Result<(), Violation> {
@@ -1292,7 +1317,7 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
-            if stop_at_event && !self.arrivals.is_empty() {
+            if stop_at_event && self.waiting.iter().any(|waiting| *waiting > 0) {
                 break;
             }
         }
@@ -1565,6 +1590,7 @@ impl Sim {
                 break;
             }
         }
+        self.log_events(i);
         self.refresh_timer(i);
     }
 
@@ -1574,7 +1600,6 @@ impl Sim {
             progressed = true;
             match output {
                 CoreOutput::Close { link, .. } => self.close(i, link),
-                CoreOutput::Event(event) => self.on_event(i, event),
                 CoreOutput::Diagnostic(diagnostic) => {
                     let diagnostic = on_wire(diagnostic, |local| {
                         self.wires.get(&(i, local)).copied().unwrap_or(local)
@@ -1589,20 +1614,25 @@ impl Sim {
         progressed
     }
 
-    fn on_event(&mut self, node: usize, event: Event) {
-        if let Event::Published {
-            origin,
-            topic,
-            payload,
-        } = &event
-            && let Some(log) = self.published.get_mut(node)
-        {
-            log.push((*origin, topic.clone(), payload.clone()));
+    fn log_events(&mut self, node: usize) {
+        let (Some(core), Some(waiting)) = (self.nodes.get(node), self.waiting.get_mut(node)) else {
+            return;
+        };
+        for event in core.events().skip(*waiting) {
+            *waiting += 1;
+            if let Event::Published {
+                origin,
+                topic,
+                payload,
+            } = event
+                && let Some(log) = self.published.get_mut(node)
+            {
+                log.push((*origin, topic.clone(), payload.clone()));
+            }
+            if let Some(log) = self.events.get_mut(node) {
+                log.push((self.now, event.clone()));
+            }
         }
-        if let Some(log) = self.events.get_mut(node) {
-            log.push((self.now, event.clone()));
-        }
-        self.arrivals.push_back(Arrival { node, event });
     }
 
     fn feed(&mut self, i: usize, link: LinkId) -> bool {
@@ -1768,10 +1798,18 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            CoreOutput::Dial { target, addrs } => {
-                if let DialTarget::Peer(peer) = target
-                    && let Some(to) = self.index_of.get(&peer).copied()
-                {
+            CoreOutput::Dial {
+                target,
+                attachment,
+                addr,
+            } => {
+                let to = match target {
+                    DialTarget::Peer(peer) => self.index_of.get(&peer).copied(),
+                    DialTarget::Static(index) => self
+                        .fixture_of(from, index)
+                        .and_then(|link| self.links.get(&link)?.other(from)),
+                };
+                if let Some(to) = to {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
                 }
                 let arrival = self.now.plus_millis(DIAL_MS);
@@ -1780,12 +1818,13 @@ impl Sim {
                     Datagram::Dial {
                         from,
                         target,
-                        addrs,
+                        attachment,
+                        addr,
                     },
                 );
                 self.next_event += 1;
             }
-            CoreOutput::Close { .. } | CoreOutput::Event(_) | CoreOutput::Diagnostic(_) => {}
+            CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) => {}
         }
     }
 
@@ -1814,27 +1853,54 @@ impl Sim {
             && !cut
             && !l.silent
             && !self.blocked.contains(&pair(l.a, l.b));
-        if answered {
-            self.set_up(link);
-            return;
-        }
-        self.dial_failed(from, DialTarget::Static(index));
-    }
-
-    fn dial_peer(&mut self, from: usize, peer: NodeId, addrs: &[(AttachmentId, AddrList)]) {
-        let to = self.index_of.get(&peer).copied();
-        let reached = to.and_then(|to| Some((to, self.dial_medium(from, to, addrs)?)));
-        if let Some((to, medium)) = reached {
-            self.admit(from, to, peer, medium);
+        let target = DialTarget::Static(index);
+        if !answered {
+            self.dial_failed(from, target, DialFailure::Unreachable);
+        } else if self.distrusted.contains(&pair(l.a, l.b)) {
+            self.dial_failed(from, target, DialFailure::Untrusted);
         } else {
-            self.dial_failed(from, DialTarget::Peer(peer));
+            self.set_up(link);
         }
     }
 
-    fn dial_failed(&mut self, from: usize, target: DialTarget) {
+    fn dial_peer(
+        &mut self,
+        from: usize,
+        peer: NodeId,
+        attachment: Option<AttachmentId>,
+        addr: Option<&[u8]>,
+    ) {
+        let target = DialTarget::Peer(peer);
+        let reached = attachment
+            .and_then(medium_of)
+            .zip(addr)
+            .and_then(|(medium, addr)| Some((self.node_at(medium, addr)?, medium)))
+            .filter(|(to, medium)| {
+                self.is_running(from)
+                    && self.is_running(*to)
+                    && !self.blocked.contains(&pair(from, *to))
+                    && self.hears(*medium, from, *to)
+            });
+        match reached {
+            None => self.dial_failed(from, target, DialFailure::Unreachable),
+            Some((to, _)) if self.distrusted.contains(&pair(from, to)) => {
+                self.dial_failed(from, target, DialFailure::Untrusted);
+            }
+            Some((to, medium)) => self.admit(from, to, peer, medium),
+        }
+    }
+
+    fn node_at(&self, medium: usize, addr: &[u8]) -> Option<usize> {
+        (0..self.nodes.len()).find(|node| {
+            node_addrs(*node, medium)
+                .is_some_and(|addrs| addrs.as_slice().iter().any(|own| own.as_slice() == addr))
+        })
+    }
+
+    fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
         let now = self.now;
         if let Some(core) = self.nodes.get_mut(from) {
-            core.dial_failed(now, target, DialFailure::Unreachable);
+            core.dial_failed(now, target, why);
         }
         self.drain(from);
     }
@@ -1866,8 +1932,9 @@ impl Sim {
             Datagram::Dial {
                 from,
                 target: DialTarget::Peer(peer),
-                addrs,
-            } => self.dial_peer(from, peer, &addrs),
+                attachment,
+                addr,
+            } => self.dial_peer(from, peer, attachment, addr.as_deref()),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links
@@ -1898,23 +1965,6 @@ impl Sim {
                 }
             }
         }
-    }
-
-    fn dial_medium(
-        &self,
-        from: usize,
-        to: usize,
-        addrs: &[(AttachmentId, AddrList)],
-    ) -> Option<usize> {
-        if !self.is_running(from) || !self.is_running(to) || self.blocked.contains(&pair(from, to))
-        {
-            return None;
-        }
-        addrs.iter().find_map(|(attachment, signed)| {
-            let medium = medium_of(*attachment)?;
-            (node_addrs(to, medium).as_ref() == Some(signed) && self.hears(medium, from, to))
-                .then_some(medium)
-        })
     }
 
     fn admit(&mut self, from: usize, to: usize, peer: NodeId, medium: usize) {
@@ -2022,6 +2072,9 @@ impl Sim {
         }
         if let Some(slot) = self.nodes.get_mut(i) {
             *slot = core;
+        }
+        if let Some(waiting) = self.waiting.get_mut(i) {
+            *waiting = 0;
         }
         Ok(true)
     }
@@ -2156,6 +2209,8 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::LsaRequestAnswered { .. } => tally.lsa_requests_answered += 1,
         Diagnostic::LsaRequestForwarded { .. } => tally.lsa_requests_forwarded += 1,
         Diagnostic::LsaRequestDropped { .. } => tally.lsa_requests_dropped += 1,
+        Diagnostic::NoSubscriber { .. } => tally.publishes_without_subscriber += 1,
+        Diagnostic::LinkRefused { .. } => tally.links_refused += 1,
     }
 }
 
@@ -2187,7 +2242,9 @@ fn on_wire(mut diagnostic: Diagnostic, wire: impl Fn(LinkId) -> LinkId) -> Diagn
         | Diagnostic::CopyReplaced { .. }
         | Diagnostic::ResponseReplaced { .. }
         | Diagnostic::CopyExpired { .. }
-        | Diagnostic::CopyEnded { .. } => {}
+        | Diagnostic::CopyEnded { .. }
+        | Diagnostic::NoSubscriber { .. }
+        | Diagnostic::LinkRefused { .. } => {}
     }
     diagnostic
 }

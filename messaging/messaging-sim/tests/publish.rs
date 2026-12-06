@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use messaging_proto::{Config, PeeringConfig};
-use messaging_sim::Sim;
+use messaging_sim::{Event, Sim};
 use messaging_wire::{Frame, Pattern, Payload, Publish, PublishBody, Signature, Topic};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -545,6 +545,45 @@ fn a_new_subscription_takes_effect_within_one_holddown_and_the_crossing_of_its_l
             .map(|(_, _, payload)| payload.as_slice())
             .collect();
         assert_eq!(got, vec![&b"late"[..]], "seed {seed}");
+    }
+    Ok(())
+}
+
+/// An owner that takes one of two publishes waiting for it and then drops the
+/// pattern they matched is not handed the second.
+#[test]
+fn a_publish_waiting_behind_a_delivery_is_not_handed_over_after_an_unsubscribe() -> TestResult {
+    let mut sim = Sim::new(3, 2, FAST)?;
+    sim.connect(0, 1);
+    let all = pattern("a**")?;
+    sim.subscribe(1, all.clone())?;
+    sim.run_for(2_000)?;
+    while sim.next_delivery(sim.now())?.is_some() {}
+
+    let origin = sim.id(0).ok_or("no node 0")?;
+    assert!(sim.publish(0, topic("a1")?, b"first")?.is_some());
+    assert!(sim.publish(0, topic("a2")?, b"second")?.is_some());
+    sim.run_for(PUBLISH_MS)?;
+    let until = sim.now().plus_millis(PUBLISH_MS);
+    let first = sim.next_delivery(until)?.ok_or("nothing handed over")?;
+    assert_eq!(
+        (first.node, first.event),
+        (
+            1,
+            Event::Published {
+                origin,
+                topic: topic("a1")?,
+                payload: b"first".to_vec(),
+            }
+        )
+    );
+
+    sim.unsubscribe(1, &all);
+    while let Some(arrival) = sim.next_delivery(until)? {
+        assert!(
+            !matches!(arrival.event, Event::Published { .. }),
+            "{arrival:?} was handed over after its pattern was dropped"
+        );
     }
     Ok(())
 }
