@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{Failure, Outcome, arch, ratchet, selftest};
+use crate::{Failure, Outcome, arch, documents, ratchet, selftest};
 
 const CANARY: &str = "harness-canary";
 
@@ -44,6 +44,7 @@ fn static_steps(root: &Path) -> Outcome {
     step("comments (R-020)", || comments(root, &[]))?;
     step("arch-check", || arch::run(root))?;
     step("ratchet", || ratchet::run(root))?;
+    step("documents (R-104)", || documents::run(root))?;
     step("clippy", || {
         cargo(
             root,
