@@ -4,7 +4,7 @@
 //! tests of messaging-runtime and of coordination-node share this module, the latter
 //! by `#[path]`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -63,6 +63,15 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// The target of every span and event captured, each once.
+    pub(crate) fn targets(&self) -> BTreeSet<&'static str> {
+        self.spans
+            .iter()
+            .map(|span| span.target)
+            .chain(self.events.iter().map(|event| event.target))
+            .collect()
+    }
+
     pub(crate) fn spans_named<'a>(
         &'a self,
         name: &'a str,

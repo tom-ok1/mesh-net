@@ -41,6 +41,7 @@ pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
 
+const TARGET: &str = "coordination_node";
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
@@ -857,7 +858,7 @@ impl Driver {
             match input {
                 Input::Command(Some(command)) => {
                     commands_first = false;
-                    trace_span!("turn", input = "command").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
                         self.close_dropped(&mut dropped);
                         self.flush();
                         self.command(command);
@@ -865,22 +866,25 @@ impl Driver {
                     });
                 }
                 Input::Command(None) => return Ok(()),
-                Input::Dropped(closed) => trace_span!("turn", input = "dropped").in_scope(|| {
-                    self.close(closed);
-                    self.flush();
-                }),
+                Input::Dropped(closed) => trace_span!(target: TARGET, "turn", input = "dropped")
+                    .in_scope(|| {
+                        self.close(closed);
+                        self.flush();
+                    }),
                 Input::Mesh(event) => {
                     commands_first = true;
                     let event = event?;
-                    trace_span!("turn", input = "mesh").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "mesh").in_scope(|| {
                         self.handle(event);
                         self.flush();
                     });
                 }
-                Input::Timer => trace_span!("turn", input = "timer").in_scope(|| {
-                    self.engine.handle_timeout(self.clock.now());
-                    self.flush();
-                }),
+                Input::Timer => {
+                    trace_span!(target: TARGET, "turn", input = "timer").in_scope(|| {
+                        self.engine.handle_timeout(self.clock.now());
+                        self.flush();
+                    });
+                }
             }
         }
     }

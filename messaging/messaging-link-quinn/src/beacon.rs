@@ -12,8 +12,8 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-use crate::SetupError;
 use crate::interfaces;
+use crate::{SetupError, TARGET};
 
 pub const GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x114);
 
@@ -204,6 +204,7 @@ impl Beacon for LinkLocalBeacon {
                 None => {
                     if let Err(error) = self.receiver.join_multicast_v6(&GROUP, index) {
                         tracing::warn!(
+                            target: TARGET,
                             interface = index,
                             %error,
                             "beacon cannot join the multicast group"

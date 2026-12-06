@@ -6,6 +6,7 @@ mod arch;
 mod ddil;
 mod dist;
 mod documents;
+mod events;
 mod guard;
 mod hooks;
 mod ratchet;
@@ -19,7 +20,8 @@ const USAGE: &str = "\
 cargo xtask <command>
 
 Gates:
-  lint             static gate: fmt, ast-grep, arch-check, ratchet, documents, clippy (agent Stop hook)
+  lint             static gate: fmt, ast-grep, arch-check, ratchet, documents, events, clippy
+                   (agent Stop hook)
   check            fast gate: lint + tests but the 100-node simulations (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
                    (CI, on every pull request and push to main)
@@ -58,6 +60,8 @@ Individual steps:
   lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
   comments         ast-grep scan (R-020)
   documents        refuse a prose document harness/documents.toml does not list (R-104)
+  events           check the event catalog in docs/architecture.md against every tracing
+                   call of the messaging and coordination crates (R-022)
   guard --base REV refuse fewer tests or more ignored tests than REV has (R-101; the CI
                    job `guard`, on pull requests)
 
@@ -82,6 +86,7 @@ fn main() -> ExitCode {
         ["lint-selftest"] => selftest::run(&root),
         ["comments"] => run::comments(&root, &[]),
         ["documents"] => documents::run(&root),
+        ["events"] => events::run(&root),
         ["guard", rest @ ..] => guard::run(&root, rest),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),

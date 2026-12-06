@@ -265,13 +265,102 @@ why, in an `Output::Diagnostic`; a count grows only with one, and the simulators
 keep them per node (`diagnostics(i)`). The crates that emit are the ones that drive
 them or do I/O:
 messaging-runtime, messaging-link-quinn and coordination-node depend on `tracing`,
-without its proc macros. The subscriber stamps
+without its proc macros. Each names one target in every event and span it emits, its
+own name with underscores, by the constant `TARGET` of its root, never the path of a
+module, so a filter such as `messaging_runtime=debug` matches the same events wherever
+a module goes. The subscriber stamps
 and times what they emit; no crate reads a clock for it. No product crate installs a
 subscriber or an exporter (R-019): the application chooses one, and tests may install
 one through a dev dependency. The one exemption is meshd, an application itself,
 which installs a `fmt` subscriber on stderr. The worked example is the node process,
 `coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
 an event on stderr.
+
+What they emit is the table below, a row for each target, kind, name and level; the
+name of an event is its message. A row lists every field its calls record, and a call
+leaves out one it has no value for. A subscriber shows an event with the spans it is
+inside, so `link up` names its link and its peer through its `link` span. `cargo xtask
+events`, a step of `cargo xtask lint`, reads the table and every `tracing` call in the
+crates of the model, messaging and coordination layers, and fails when a call names
+another target than `TARGET` or none, when a call has no row or carries other fields
+than its row lists, and when a row has no call (R-022). The events meshd itself emits
+are not in the table.
+
+| Target | Kind | Name | Level | Fields | Meaning |
+|--------|------|------|-------|--------|---------|
+| `coordination_node` | span | `coordination` | INFO | `node` | Holds everything a coordination node emits; `node` is its id |
+| `coordination_node` | span | `task` | INFO | `assignee`, `author`, `kind`, `owner`, `task` | One task, on its author and on its owner, open until the task ends there; the requests made for it are its children |
+| `coordination_node` | span | `turn` | TRACE | `input` | One turn of the node's loop, on `input`: `command`, `dropped`, `mesh` or `timer` |
+| `coordination_node` | event | `answer dropped` | WARN | `purpose`, `reason`, `task` | An answer to a task request was dropped: `not-waiting` (no request waits for it) or `not-an-answer` |
+| `coordination_node` | event | `cancel dropped` | WARN | `reason`, `src`, `task` | A cancel from `src` was dropped: `invalid`, `other-author` or `other-owner` |
+| `coordination_node` | event | `create dropped` | WARN | `reason`, `src`, `task` | A create from `src` was dropped: `invalid`, `other-author` or `not-published` |
+| `coordination_node` | event | `entity applied` | DEBUG | `entity`, `len`, `live`, `origin`, `version` | An entity another node owns changed here |
+| `coordination_node` | event | `entity body undecodable` | WARN | `entity`, `origin` | A typed subscription could not decode the entity's body as its type |
+| `coordination_node` | event | `entity dropped` | WARN | `entity`, `held_version`, `origin`, `reason`, `version` | An entity was dropped: `not-newer` than `held_version`, `owned-elsewhere`, or `unsubscribed`, no subscription holding it |
+| `coordination_node` | event | `entity expired` | DEBUG | `entity`, `origin` | An entity reached its expiry without a newer version and left the store |
+| `coordination_node` | event | `entity published` | DEBUG | `entity`, `len`, `live`, `origin`, `version` | An entity this node owns changed |
+| `coordination_node` | event | `message dropped` | WARN | `class`, `origin`, `reason`, `src` | A publish of `origin`, or a request or notification of `src`, that did not decode as an envelope: `undecodable` |
+| `coordination_node` | event | `status dropped` | WARN | `reason`, `src`, `task` | A task's status was dropped: `not-owner`, `unknown-task`, `inconsistent`, `behind` or `after-done` |
+| `coordination_node` | event | `task cancel requested` | INFO | — | The task's cancel was requested |
+| `coordination_node` | event | `task detail changed` | DEBUG | `len` | The task changed in its detail only |
+| `coordination_node` | event | `task found` | INFO | — | A task that was lost is followed again |
+| `coordination_node` | event | `task lost` | WARN | — | Its author can no longer follow the task: its owner restarted, does not know it, or stayed silent past its grace |
+| `coordination_node` | event | `task offered` | INFO | `len` | A task became pending on its owner, which offers it to the application to run; `len` is its spec's |
+| `coordination_node` | event | `task request made` | DEBUG | `purpose`, `request`, `src` | The node sent a request for the task: `create`, `cancel` or `done`; `src` and `request` find it in messaging_runtime |
+| `coordination_node` | event | `task request refused` | WARN | `error`, `purpose` | The messaging node refused a request for the task, which then counts as timed out |
+| `coordination_node` | event | `task state changed` | INFO | `cause`, `len`, `outcome`, `state` | The task's state changed: `pending`, `running` or `done`, a done one with its `outcome` and a failed one with its `cause` |
+| `messaging_link_quinn` | event | `beacon cannot join the multicast group` | WARN | `error`, `interface` | The beacon could not join its IPv6 multicast group on the interface of index `interface`, and skips it until a rescan |
+| `messaging_runtime` | span | `dial` | INFO | `peer`, `source` | One dial: `source` is `static` or `discovered`; `peer` is the peer it names, or the node a static address reached |
+| `messaging_runtime` | span | `link` | INFO | `link`, `peer`, `reason`, `source` | One link from up to down: `source` is `accepted`, `static` or `discovered`; `reason` is why it went down |
+| `messaging_runtime` | span | `node` | INFO | `node`, `run` | Holds everything a messaging node emits; `node` is its id and `run` its run |
+| `messaging_runtime` | span | `request` | INFO | `channel`, `dst`, `request`, `src` | One request the node made, from the call until `next` returns its answer or timeout or it is abandoned; a child of the caller's span, else of the node's |
+| `messaging_runtime` | span | `turn` | TRACE | `input` | One turn of the node's loop, on `input`: `up`, `dial-failed`, `beacon`, `received`, `sent`, `down` or `timer` |
+| `messaging_runtime` | event | `accept failed` | WARN | `error`, `reason` | The transport failed to accept a link; the node keeps accepting |
+| `messaging_runtime` | event | `beacon receive failed` | WARN | `error`, `reason` | Receiving from the beacon failed |
+| `messaging_runtime` | event | `beacon rescan failed` | WARN | `error`, `reason` | Rescanning the attachments failed; the next rescan is `interface_poll_ms` later |
+| `messaging_runtime` | event | `beacon send failed` | WARN | `attachment`, `error`, `reason` | Sending an announcement on the attachment failed |
+| `messaging_runtime` | event | `channel peer restarted` | INFO | `channel`, `origin` | The peer of an open channel restarted |
+| `messaging_runtime` | event | `dial failed` | WARN | `error`, `reason` | A dial failed: `no-address`, none to dial, or the link's error, such as `transport` or `untrusted` |
+| `messaging_runtime` | event | `frame dropped` | WARN | `reason` | A frame the link carried did not decode: `malformed` |
+| `messaging_runtime` | event | `frame queued` | TRACE | `len` | A frame was handed to a writer of the link |
+| `messaging_runtime` | event | `frame received` | TRACE | `len` | The link carried a frame in |
+| `messaging_runtime` | event | `frames handed to the link unsent at link end` | WARN | `frames` | The link's writers held frames they had not written when it ended |
+| `messaging_runtime` | event | `frames unsent at link end` | DEBUG | `frames` | Frames waited for the peer when its last link ended, none a request, response or notification |
+| `messaging_runtime` | event | `frames unsent at link end` | WARN | `frames`, `notifications`, `requests`, `responses` | Frames waited for the peer when its last link ended, the requests, responses and notifications among them counted |
+| `messaging_runtime` | event | `link down` | INFO | `error`, `reason` | A link ended: `dead`, `replaced`, `writer-gone`, `stopped` or the link's error, such as `closed` or `transport`, with its text |
+| `messaging_runtime` | event | `link down` | WARN | `error`, `reason` | A link ended because what waited for its peer passed its limit: `full-queue` |
+| `messaging_runtime` | event | `link refused` | WARN | `peer`, `reason`, `source` | A link that came up was refused: `untrusted`, its key in no member record, or `neighbour-limit` |
+| `messaging_runtime` | event | `link up` | INFO | — | A link came up and was admitted |
+| `messaging_runtime` | event | `lsa dropped` | DEBUG | `origin`, `peer`, `reason`, `seq` | An LSA waiting for `peer` was replaced by a newer one: `replaced` |
+| `messaging_runtime` | event | `lsa dropped` | WARN | `origin`, `peer`, `reason`, `seq` | An LSA waiting for `peer` expired before it was sent: `expired` |
+| `messaging_runtime` | event | `lsa request answered` | DEBUG | `held_seq`, `origin`, `seq` | The node answered a request for the LSA of `origin` newer than `held_seq` with the one at `seq` |
+| `messaging_runtime` | event | `lsa request dropped` | DEBUG | `held_seq`, `origin`, `reason` | The node dropped a request for an LSA: `untrusted`, `no-route`, `no-ttl`, `not-newer` or `pending` |
+| `messaging_runtime` | event | `lsa request forwarded` | DEBUG | `held_seq`, `origin`, `to` | The node passed a request for the LSA of `origin` on toward it, on link `to` |
+| `messaging_runtime` | event | `lsa requested` | DEBUG | `held_seq`, `origin` | The node asked the peer of the link for the LSA of `origin` newer than `held_seq` |
+| `messaging_runtime` | event | `message dropped` | DEBUG | `class`, `dst`, `peer`, `reason`, `request`, `src` | A request the node relays, or a response, waiting for `peer` was dropped unsent: `replaced`, `expired` or `ended` |
+| `messaging_runtime` | event | `message dropped` | WARN | `channel`, `class`, `dst`, `number`, `reason`, `request`, `src`, `stamp_run` | A request, response or notification was dropped: `no-route`, `no-ttl`, `untrusted`, `unmatched`, `unopened`, `old-run` (stamped `stamp_run`) or `stale` (`number` came before); a response names its request's `src` and `dst` |
+| `messaging_runtime` | event | `message relayed` | DEBUG | `channel`, `class`, `dst`, `link`, `request`, `src` | The node relayed a request, response or notification toward `dst` on `link` |
+| `messaging_runtime` | event | `node reachable` | INFO | `origin` | A node became reachable |
+| `messaging_runtime` | event | `node restarted` | INFO | `origin` | A node came back in a new run |
+| `messaging_runtime` | event | `node unreachable` | INFO | `origin` | A node stopped being reachable |
+| `messaging_runtime` | event | `notification received` | DEBUG | `channel`, `len`, `src` | `next` returned a notification from `src`, the sender it claims |
+| `messaging_runtime` | event | `notification sent` | DEBUG | `channel`, `dst`, `len` | The owner sent a notification |
+| `messaging_runtime` | event | `pattern subscribed` | INFO | `pattern` | The owner subscribed to a pattern it did not hold |
+| `messaging_runtime` | event | `pattern unsubscribed` | INFO | `pattern` | The owner dropped a pattern it held |
+| `messaging_runtime` | event | `publish dropped` | DEBUG | `origin`, `peer`, `reason`, `seq` | A publish waiting for `peer` was dropped: `replaced` by a newer one, or `not-newer` |
+| `messaging_runtime` | event | `publish dropped` | WARN | `origin`, `peer`, `reason`, `seq` | A publish waiting for `peer` was dropped at the byte limit: `full-queue` |
+| `messaging_runtime` | event | `publish handed over` | DEBUG | `len`, `origin`, `topic` | `next` returned a publish of `origin` on `topic` |
+| `messaging_runtime` | event | `publish sent` | DEBUG | `len`, `origin`, `seq`, `topic` | The owner published on a topic some node subscribes to |
+| `messaging_runtime` | event | `publish without subscriber` | DEBUG | `len`, `topic` | The owner published on a topic no node subscribes to, so nothing was sent |
+| `messaging_runtime` | event | `request abandoned` | DEBUG | — | The owner abandoned the request |
+| `messaging_runtime` | event | `request answered` | DEBUG | `len` | `next` returned the request's answer |
+| `messaging_runtime` | event | `request copy dropped` | DEBUG | `peer`, `reason` | A copy of the node's own request waiting for `peer` was dropped unsent: `replaced`, `expired` or `ended` |
+| `messaging_runtime` | event | `request made` | DEBUG | `len` | The owner made the request |
+| `messaging_runtime` | event | `request received` | DEBUG | `channel`, `len`, `request`, `src` | `next` returned a request from `src`, the sender it claims |
+| `messaging_runtime` | event | `request sent again` | DEBUG | `dst`, `link`, `request`, `src` | The request went out again, on `link` |
+| `messaging_runtime` | event | `request timed out` | WARN | `reason` | `next` returned the request's timeout: `deadline`, or `make-room`, ended to make room for another |
+| `messaging_runtime` | event | `response sent` | DEBUG | `channel`, `len`, `request`, `src` | The owner answered the request of `src` |
+| `messaging_runtime` | event | `the node cannot go on` | ERROR | `error` | The node stopped, its event queue closed or a task it supervises panicked; `next` returns the error |
 
 ## <a id="links"></a>Links are swappable
 

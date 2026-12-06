@@ -6,7 +6,7 @@
 mod capture;
 mod members;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -1369,16 +1369,17 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
     Ok(())
 }
 
-/// Asserts that of the two nodes `zero` and `one`, each span and event is inside
-/// the `node` span of the node that emitted it, and that each kind of event was seen.
+/// Asserts that of the two nodes `zero` and `one`, each span and event names the
+/// target `messaging_runtime` and is inside the `node` span of the node that emitted
+/// it, and that each kind of event was seen.
 fn assert_each_inside_the_node_that_emitted_it(seen: &Seen, zero: &str, one: &str) {
+    assert_eq!(seen.targets(), BTreeSet::from(["messaging_runtime"]));
     let nodes: Vec<_> = seen
         .spans_named("node")
         .map(|(_, span)| (span.field("node"), span.field("run")))
         .collect();
     assert_eq!(nodes, vec![(Some(zero), Some("1")), (Some(one), Some("2"))]);
     for (at, span) in seen.spans.iter().enumerate() {
-        assert!(span.target.starts_with("messaging_runtime"), "{span:?}");
         if span.name == "node" {
             continue;
         }
@@ -1396,7 +1397,6 @@ fn assert_each_inside_the_node_that_emitted_it(seen: &Seen, zero: &str, one: &st
         }
     }
     for event in &seen.events {
-        assert!(event.target.starts_with("messaging_runtime"), "{event:?}");
         let node = seen.node_of(event.span);
         assert!(
             node.is_some(),
@@ -1517,6 +1517,7 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
         seen.events.len() > 50,
         "too little was captured to mean anything"
     );
+    assert_eq!(seen.targets(), BTreeSet::from(["messaging_runtime"]));
     let relayed = seen.events_saying("message relayed").count();
     assert!(relayed >= 6, "only {relayed} frames were said relayed");
     let dropped: Vec<_> = seen.events_saying("message dropped").collect();

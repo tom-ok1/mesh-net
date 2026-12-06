@@ -32,6 +32,7 @@ use rustls::pki_types::CertificateDer;
 
 use congestion::{Gate, QueueDelayFactory};
 
+const TARGET: &str = "messaging_link_quinn";
 const SERVER_NAME: &str = "mesh";
 const ALPN: &[u8] = b"mesh/4";
 const STREAM_PREAMBLE: u8 = 0x6d;
