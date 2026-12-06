@@ -9,8 +9,8 @@ use messaging_link::{
     NoBeacon, Transport,
 };
 use messaging_proto::{
-    AttachmentId, Diagnostic, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, Node,
-    Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
+    AttachmentId, Diagnostic, LinkId, LinkKind, LsaRequestDrop, Machine, MessageClass,
+    MessageError, Node, Output, Peering, PeeringOutput, PublishDrop, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -259,10 +259,9 @@ fn attachment_of(id: AttachmentId) -> Attachment {
 }
 
 pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
-    node: Node,
+    machine: Machine,
     transport: Arc<T>,
     dial: BTreeMap<usize, T::Addr>,
-    peering: Peering,
     beaconing: Option<Beaconing<B>>,
     config: RuntimeConfig,
     clock: Clock,
@@ -289,7 +288,7 @@ pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
 
 impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     fn node_id(&self) -> NodeId {
-        self.node.node_id()
+        self.machine.node().node_id()
     }
 
     fn request(
@@ -305,7 +304,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let len = payload.as_bytes().len();
         let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
         let result = self
-            .node
+            .machine
             .request(self.clock.now(), dst, channel, payload, deadline_ms)
             .map_err(|e| request_error(e, dst));
         if let Ok(id) = result {
@@ -317,7 +316,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             let span = info_span!(
                 parent: &parent,
                 "request",
-                src = %self.node.node_id(),
+                src = %self.machine.node().node_id(),
                 request = id.as_raw(),
                 dst = %dst,
                 channel = Empty,
@@ -334,9 +333,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn abandon(&mut self, request: RequestId) {
         let _node = self.span.clone().entered();
-        let pending = self.node.pending_requests();
-        self.node.abandon(request);
-        let abandoned = self.node.pending_requests() < pending;
+        let pending = self.machine.node().pending_requests();
+        self.machine.abandon(request);
+        let abandoned = self.machine.node().pending_requests() < pending;
         self.flush();
         if abandoned && let Some(span) = self.requests.remove(&request) {
             debug!(parent: &span, "request abandoned");
@@ -353,7 +352,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
         let len = payload.as_bytes().len();
         let result = self
-            .node
+            .machine
             .notify(dst, channel, payload)
             .map_err(|e| request_error(e, dst));
         if result.is_ok() {
@@ -368,7 +367,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
         let len = payload.as_bytes().len();
         let result = self
-            .node
+            .machine
             .respond(token, payload)
             .map_err(|e| request_error(e, token.claimed()));
         if result.is_ok() {
@@ -387,7 +386,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), RequestError> {
         let _node = self.span.clone().entered();
         let result = self
-            .node
+            .machine
             .open_channel(peer, channel)
             .map_err(|e| request_error(e, peer));
         self.flush();
@@ -396,7 +395,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn close_channel(&mut self, peer: NodeId, channel: &ChannelId) {
         let _node = self.span.clone().entered();
-        self.node.close_channel(peer, channel);
+        self.machine.close_channel(peer, channel);
         self.flush();
     }
 
@@ -405,13 +404,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
         let len = payload.as_bytes().len();
         let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| topic.clone());
-        let seq = self.node.publish(topic, payload);
+        let seq = self.machine.publish(topic, payload);
         if seq.is_none() {
             self.publishes_without_subscriber += 1;
         }
         match (seq, traced) {
             (Some(seq), Some(topic)) => debug!(
-                origin = %self.node.node_id(),
+                origin = %self.machine.node().node_id(),
                 seq,
                 topic = %topic,
                 len,
@@ -426,10 +425,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError> {
         let _node = self.span.clone().entered();
-        let new =
-            (!self.node.subscriptions().any(|held| *held == pattern)).then(|| pattern.clone());
+        let new = (!self
+            .machine
+            .node()
+            .subscriptions()
+            .any(|held| *held == pattern))
+        .then(|| pattern.clone());
         let result = self
-            .node
+            .machine
             .subscribe(self.clock.now(), pattern)
             .map_err(|_| RequestError::TooManySubscriptions);
         if let (Ok(()), Some(pattern)) = (&result, new) {
@@ -441,8 +444,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn unsubscribe(&mut self, pattern: &Pattern) {
         let _node = self.span.clone().entered();
-        let held = self.node.subscriptions().any(|p| p == pattern);
-        self.node.unsubscribe(self.clock.now(), pattern);
+        let held = self.machine.node().subscriptions().any(|p| p == pattern);
+        self.machine.unsubscribe(self.clock.now(), pattern);
         if held {
             info!(pattern = %pattern, "pattern unsubscribed");
         }
@@ -450,21 +453,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     }
 
     fn status(&self) -> Status {
-        let known: Vec<NodeId> = self.node.lsdb().map(|body| body.origin).collect();
+        let known: Vec<NodeId> = self.machine.node().lsdb().map(|body| body.origin).collect();
         let reachable = known
             .iter()
             .copied()
-            .filter(|id| self.node.next_hop(id).is_some())
+            .filter(|id| self.machine.node().next_hop(id).is_some())
             .collect();
-        let discovered = self.peering.known().copied().collect();
-        let counters = self.node.counters();
+        let discovered = self.machine.peering().known().copied().collect();
+        let counters = self.machine.node().counters();
         Status {
-            node_id: self.node.node_id(),
-            adjacent: self.node.adjacent_peers().into_iter().collect(),
+            node_id: self.machine.node().node_id(),
+            adjacent: self.machine.node().adjacent_peers().into_iter().collect(),
             reachable,
             known,
             discovered,
-            subscriptions: self.node.subscriptions().count(),
+            subscriptions: self.machine.node().subscriptions().count(),
             publishes_without_subscriber: self.publishes_without_subscriber,
             publishes_dropped: counters.publishes_dropped,
             links_refused: self.links_refused,
@@ -475,8 +478,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
                 .frames_unsent_at_link_end
                 .saturating_add(self.frames_handed_at_link_end),
             counters,
-            pending_requests: self.node.pending_requests(),
-            open_channels: self.node.open_channels(),
+            pending_requests: self.machine.node().pending_requests(),
+            open_channels: self.machine.node().open_channels(),
         }
     }
 
@@ -499,7 +502,7 @@ impl<T: Transport, B> Drop for LinkRuntime<T, B> {
 impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkRuntime")
-            .field("node", &self.node.node_id())
+            .field("node", &self.machine.node().node_id())
             .field("dial", &self.dial)
             .finish_non_exhaustive()
     }
@@ -560,10 +563,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             run = node.run().as_raw(),
         );
         Self {
-            node,
+            machine: Machine::new(node, peering),
             transport: Arc::new(transport),
             dial,
-            peering,
             beaconing,
             config,
             clock,
@@ -618,8 +620,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 },
                 () = clock.sleep_until(wake) => trace_span!("turn", input = "timer").in_scope(|| {
                     let now = self.clock.now();
-                    self.node.handle_timeout(now);
-                    self.peering.handle_timeout(now);
+                    self.machine.handle_timeout(now);
                     self.flush();
                 }),
             }
@@ -691,7 +692,11 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn pop_event(&mut self) -> Option<Event> {
         while let Some(event) = self.events_out.pop_front() {
             if let Event::Published { topic, .. } = &event
-                && !self.node.subscriptions().any(|p| p.matches(topic))
+                && !self
+                    .machine
+                    .node()
+                    .subscriptions()
+                    .any(|p| p.matches(topic))
             {
                 continue;
             }
@@ -728,7 +733,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let now = self.clock.now();
         match event {
             Input::Up { link, source } => {
-                let Some(peer) = self.node.membership().node_of(link.peer.as_bytes()) else {
+                let Some(peer) = self
+                    .machine
+                    .node()
+                    .membership()
+                    .node_of(link.peer.as_bytes())
+                else {
                     drop(link);
                     self.refused_without_record(now, source);
                     return;
@@ -768,23 +778,19 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                             span,
                         },
                     );
-                    self.node.link_up(now, id, peer);
                 } else {
                     drop(link);
                     self.refused(peer, source);
                 }
             }
-            Input::DialFailed { peer } => self.peering.dial_failed(now, peer),
-            Input::StaticDialFailed { index } => self.peering.static_dial_failed(now, index),
+            Input::DialFailed { peer } => self.machine.dial_failed(now, peer),
+            Input::StaticDialFailed { index } => self.machine.static_dial_failed(now, index),
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => {
                 if let Some(attached) = self.links.get(&link) {
                     trace!(parent: &attached.span, len = bytes.len(), "frame received");
                 }
-                self.node.receive(now, link, &bytes);
-                if self.node.is_adjacent(link) {
-                    self.peering.link_adjacent(now, link);
-                }
+                self.machine.receive(now, link, &bytes);
             }
             Input::Sent { link } => {
                 if let Some(attached) = self.links.get_mut(&link) {
@@ -810,7 +816,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Source::Static(index) => LinkKind::Static(index),
             Source::Discovered => LinkKind::Dialed,
         };
-        self.peering
+        self.machine
             .link_up(now, link, peer, attachment.map(id_of), kind)
     }
 
@@ -821,7 +827,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             "link refused"
         );
         if let Source::Static(index) = source {
-            self.peering.static_dial_failed(now, index);
+            self.machine.static_dial_failed(now, index);
         }
     }
 
@@ -841,15 +847,16 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn on_beacon(&mut self, now: messaging_proto::Time, event: BeaconEvent) {
         match event {
             BeaconEvent::Datagram { attachment, bytes } => {
-                self.peering.receive(now, id_of(attachment), &bytes);
+                self.machine
+                    .receive_announcement(now, id_of(attachment), &bytes);
             }
             BeaconEvent::AttachmentUp { attachment, addrs } => {
                 if let Ok(addrs) = AddrList::new(addrs) {
-                    self.peering.attachment_up(now, id_of(attachment), addrs);
+                    self.machine.attachment_up(now, id_of(attachment), addrs);
                 }
             }
             BeaconEvent::AttachmentDown { attachment } => {
-                self.peering.attachment_down(now, id_of(attachment));
+                self.machine.attachment_down(now, id_of(attachment));
             }
             _ => {}
         }
@@ -870,16 +877,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn poll_timeout(&self) -> messaging_proto::Time {
-        let node = self.node.poll_timeout();
-        self.peering
-            .poll_timeout()
-            .map_or(node, |peering| node.min(peering))
+        self.machine.poll_timeout()
     }
 
     fn flush_peering(&mut self) -> bool {
         let mut progressed = false;
         let mut batch = Vec::new();
-        while let Some(output) = self.peering.poll_output() {
+        while let Some(output) = self.machine.poll_peering_output() {
             progressed = true;
             match output {
                 PeeringOutput::Announce {
@@ -922,7 +926,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     .collect()
             })
             .unwrap_or_default();
-        let expected = self.node.membership().key_of(peer);
+        let expected = self.machine.node().membership().key_of(peer);
         self.tasks.spawn(discovered_dial(
             Arc::clone(&self.transport),
             (peer, expected),
@@ -934,7 +938,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn flush_node(&mut self) -> bool {
         let mut progressed = false;
         let mut closed = Vec::new();
-        while let Some(output) = self.node.poll_output() {
+        while let Some(output) = self.machine.poll_output() {
             progressed = true;
             match output {
                 Output::Close { link } => {
@@ -963,7 +967,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             if attached.busy {
                 continue;
             }
-            let Some(bytes) = self.node.poll_transmit(now, *link) else {
+            let Some(bytes) = self.machine.poll_transmit(now, *link) else {
                 continue;
             };
             progressed = true;
@@ -1070,7 +1074,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     debug!(parent: span, link = link.as_raw(), "request sent again");
                 } else {
                     debug!(
-                        src = %self.node.node_id(),
+                        src = %self.machine.node().node_id(),
                         request = request.as_raw(),
                         dst = %dst,
                         link = link.as_raw(),
@@ -1264,7 +1268,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         reason: &'static str,
     ) {
         let own = match class {
-            MessageClass::Request(request) if src == self.node.node_id() => {
+            MessageClass::Request(request) if src == self.machine.node().node_id() => {
                 self.request_span(request)
             }
             _ => None,
@@ -1309,8 +1313,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
         self.ending.insert(link, attached.span.clone());
         let now = self.clock.now();
-        self.node.link_down(now, link);
-        self.peering.link_down(now, link);
+        self.machine.link_down(now, link);
     }
 
     fn dial_static(&mut self, index: usize) {
@@ -1319,7 +1322,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         };
         let transport = Arc::clone(&self.transport);
         let events = self.events.clone();
-        let members = self.node.membership().clone();
+        let members = self.machine.node().membership().clone();
         self.tasks.spawn(async move {
             let dial = info_span!(
                 "dial",

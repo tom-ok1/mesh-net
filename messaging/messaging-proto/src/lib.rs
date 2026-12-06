@@ -1,5 +1,6 @@
 mod config;
 mod diagnostic;
+mod machine;
 mod message;
 mod node;
 mod peering;
@@ -11,6 +12,7 @@ mod window;
 
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
+pub use machine::Machine;
 pub use message::{
     MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,
     RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,

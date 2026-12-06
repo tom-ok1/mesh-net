@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_proto::{AttachmentId, LinkKind, Node, Output, Peering, PeeringOutput};
+use messaging_proto::{AttachmentId, LinkKind, Machine, Node, Output, Peering, PeeringOutput};
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
@@ -62,10 +62,7 @@ struct Medium {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Dialed,
-    Fixture {
-        statics: [Option<usize>; 2],
-        cut: bool,
-    },
+    Fixture { statics: [usize; 2], cut: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,10 +98,10 @@ impl SimLink {
         match self.origin {
             Origin::Fixture {
                 statics: [at_a, _], ..
-            } if end == self.a => at_a,
+            } if end == self.a => Some(at_a),
             Origin::Fixture {
                 statics: [_, at_b], ..
-            } if end == self.b => at_b,
+            } if end == self.b => Some(at_b),
             Origin::Fixture { .. } | Origin::Dialed => None,
         }
     }
@@ -222,13 +219,12 @@ pub struct Sim {
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     index_of: BTreeMap<NodeId, usize>,
-    nodes: Vec<Node>,
+    machines: Vec<Machine>,
     links: BTreeMap<LinkId, SimLink>,
     next_link: u64,
     in_flight: BTreeMap<(Time, u64), InFlight>,
     datagrams: BTreeMap<(Time, u64), Datagram>,
     peering_config: PeeringConfig,
-    peerings: Vec<Peering>,
     peering_rng: SplitMix64,
     media: Vec<Medium>,
     blocked: BTreeSet<(usize, usize)>,
@@ -261,6 +257,15 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::build(seed, n, config, None)
+    }
+
+    fn build(
+        seed: u64,
+        n: usize,
+        config: Config,
+        peering: Option<PeeringConfig>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut rng = SplitMix64::new(seed);
         let seeds: Vec<[u8; 32]> = (0..n).map(|_| rng.seed32()).collect();
         let issuer = Issuer::from_seed(ISSUER_SEED);
@@ -290,7 +295,12 @@ impl Sim {
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let mut peering_rng = SplitMix64::new(seed ^ PEERING_STREAM);
-        let peering_config = PeeringConfig::default();
+        if peering.is_some() {
+            for _ in 0..n {
+                peering_rng.next_u64();
+            }
+        }
+        let peering_config = peering.unwrap_or_default();
         let peerings = seeds
             .iter()
             .map(|s| {
@@ -305,6 +315,11 @@ impl Sim {
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let timer_of: Vec<Time> = nodes.iter().map(Node::poll_timeout).collect();
+        let machines = nodes
+            .into_iter()
+            .zip(peerings)
+            .map(|(node, peering)| Machine::new(node, peering))
+            .collect();
         let timers = timer_of.iter().copied().zip(0..).collect();
         let index_of = ids.iter().copied().zip(0..).collect();
         Ok(Self {
@@ -314,13 +329,12 @@ impl Sim {
             seeds,
             ids,
             index_of,
-            nodes,
+            machines,
             links: BTreeMap::new(),
             next_link: 0,
             in_flight: BTreeMap::new(),
             datagrams: BTreeMap::new(),
             peering_config,
-            peerings,
             peering_rng,
             media: Vec::new(),
             blocked: BTreeSet::new(),
@@ -358,11 +372,9 @@ impl Sim {
         config: Config,
         peering: PeeringConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut sim = Self::new(seed, n, config)?;
-        sim.peering_config = peering;
-        let started_ms = wall_clock_ms(sim.now);
+        let mut sim = Self::build(seed, n, config, Some(peering))?;
         for i in 0..n {
-            sim.start_peering(i, started_ms)?;
+            sim.drain(i);
         }
         Ok(sim)
     }
@@ -391,7 +403,7 @@ impl Sim {
     }
 
     pub fn attach(&mut self, node: usize, medium: usize) {
-        if node >= self.nodes.len() {
+        if node >= self.machines.len() {
             return;
         }
         let Some(m) = self.media.get_mut(medium) else {
@@ -402,12 +414,12 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(p), Some(attachment), Some(addrs)) = (
-                self.peerings.get_mut(node),
+            if let (Some(machine), Some(attachment), Some(addrs)) = (
+                self.machines.get_mut(node),
                 attachment_of(medium),
                 node_addrs(node, medium),
             ) {
-                p.attachment_up(now, attachment, addrs);
+                machine.attachment_up(now, attachment, addrs);
             }
             self.drain(node);
         }
@@ -422,10 +434,10 @@ impl Sim {
         }
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(p), Some(attachment)) =
-                (self.peerings.get_mut(node), attachment_of(medium))
+            if let (Some(machine), Some(attachment)) =
+                (self.machines.get_mut(node), attachment_of(medium))
             {
-                p.attachment_down(now, attachment);
+                machine.attachment_down(now, attachment);
             }
             self.drain(node);
         }
@@ -514,7 +526,7 @@ impl Sim {
 
     #[must_use]
     pub fn peering(&self, i: usize) -> Option<&Peering> {
-        self.peerings.get(i)
+        self.machines.get(i).map(Machine::peering)
     }
 
     #[must_use]
@@ -581,22 +593,28 @@ impl Sim {
         started_ms: u64,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.replace_node(i, started_ms, run)? {
+        let Some(fresh) = self.fresh_node(i, started_ms, run)? else {
             return Ok(());
-        }
+        };
         if let Some(last) = self.last_own_lsa.get_mut(i) {
             *last = None;
         }
         if let Some(alive) = self.alive.get_mut(i) {
             *alive = true;
         }
-        self.start_peering(i, started_ms)?;
+        let Some(peering) = self.fresh_peering(i, started_ms)? else {
+            return Ok(());
+        };
+        if let Some(slot) = self.machines.get_mut(i) {
+            *slot = Machine::new(fresh, peering);
+        }
+        self.drain(i);
         self.drain(i);
         Ok(())
     }
 
     pub fn check_links_maximal(&self) -> Result<(), Violation> {
-        let n = self.nodes.len();
+        let n = self.machines.len();
         let mut pairs = BTreeSet::new();
         let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         let mut static_peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -667,12 +685,12 @@ impl Sim {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.machines.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.machines.is_empty()
     }
 
     #[must_use]
@@ -682,7 +700,7 @@ impl Sim {
 
     #[must_use]
     pub fn node(&self, i: usize) -> Option<&Node> {
-        self.nodes.get(i)
+        self.machines.get(i).map(Machine::node)
     }
 
     #[must_use]
@@ -709,7 +727,7 @@ impl Sim {
 
     #[must_use]
     pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
-        let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
+        let (Some(node), Some(origin)) = (self.node(at), self.id(origin)) else {
             return Vec::new();
         };
         node.delivery_tree(origin, topic)
@@ -734,7 +752,11 @@ impl Sim {
 
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
         let now = self.now;
-        let statics = [a, b].map(|end| self.peerings.get_mut(end).map(|p| p.add_static(now)));
+        let statics = [a, b].map(|end| {
+            self.machines
+                .get_mut(end)
+                .map_or(0, |machine| machine.add_static(now))
+        });
         self.new_link(
             a,
             b,
@@ -793,11 +815,8 @@ impl Sim {
         self.busy_until_us.retain(|(id, _), _| *id != link);
         let now = self.now;
         for end in [a, b] {
-            if let Some(node) = self.nodes.get_mut(end) {
-                node.link_down(now, link);
-            }
-            if let Some(p) = self.peerings.get_mut(end) {
-                p.link_down(now, link);
+            if let Some(machine) = self.machines.get_mut(end) {
+                machine.link_down(now, link);
             }
             self.drain(end);
         }
@@ -837,14 +856,8 @@ impl Sim {
 
     fn receive(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
         let now = self.now;
-        let Some(node) = self.nodes.get_mut(to) else {
-            return;
-        };
-        node.receive(now, link, bytes);
-        if node.is_adjacent(link)
-            && let Some(p) = self.peerings.get_mut(to)
-        {
-            p.link_adjacent(now, link);
+        if let Some(machine) = self.machines.get_mut(to) {
+            machine.receive(now, link, bytes);
         }
     }
 
@@ -901,14 +914,14 @@ impl Sim {
         Run::from_raw(self.run_rng.next_u64())
     }
 
-    fn replace_node(
+    fn fresh_node(
         &mut self,
         i: usize,
         started_ms: u64,
         run: Run,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<Option<Node>, Box<dyn std::error::Error>> {
         let Some(seed) = self.seeds.get(i).copied() else {
-            return Ok(false);
+            return Ok(None);
         };
         self.check_tally(i)?;
         let fresh = Node::new(
@@ -919,16 +932,13 @@ impl Sim {
             run,
             self.now,
         )?;
-        if let Some(slot) = self.nodes.get_mut(i) {
-            *slot = fresh;
-        }
         if let Some(slot) = self.tallies.get_mut(i) {
             *slot = Counters::default();
         }
         if let Some(slot) = self.runs.get_mut(i) {
             *slot = run;
         }
-        Ok(true)
+        Ok(Some(fresh))
     }
 
     pub fn restart_with_clock(
@@ -946,9 +956,9 @@ impl Sim {
         started_ms: u64,
         run: Run,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.replace_node(i, started_ms, run)? {
+        let Some(mut fresh) = self.fresh_node(i, started_ms, run)? else {
             return Ok(());
-        }
+        };
         if let Some(last) = self.last_own_lsa.get_mut(i) {
             *last = None;
         }
@@ -960,9 +970,12 @@ impl Sim {
             .collect();
         let now = self.now;
         for (link, peer) in attached {
-            if let (Some(node), Some(peer)) = (self.nodes.get_mut(i), peer) {
-                node.link_up(now, link, peer);
+            if let Some(peer) = peer {
+                fresh.link_up(now, link, peer);
             }
+        }
+        if let Some(machine) = self.machines.get_mut(i) {
+            machine.replace_node(fresh);
         }
         self.drain(i);
         Ok(())
@@ -980,15 +993,15 @@ impl Sim {
         let payload = Payload::new(payload.to_vec())?;
         let now = self.now;
         let id = self
-            .node_mut(from)?
+            .machine_mut(from)?
             .request(now, dst, channel, payload, deadline_ms)?;
         self.drain(from);
         Ok(id)
     }
 
     pub fn abandon(&mut self, i: usize, request: RequestId) {
-        if let Some(node) = self.nodes.get_mut(i) {
-            node.abandon(request);
+        if let Some(machine) = self.machines.get_mut(i) {
+            machine.abandon(request);
         }
     }
 
@@ -1001,7 +1014,7 @@ impl Sim {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dst = self.index_id(to)?;
         let payload = Payload::new(payload.to_vec())?;
-        self.node_mut(from)?.notify(dst, channel, payload)?;
+        self.machine_mut(from)?.notify(dst, channel, payload)?;
         self.drain(from);
         Ok(())
     }
@@ -1013,7 +1026,7 @@ impl Sim {
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        self.node_mut(at)?.respond(token, payload)?;
+        self.machine_mut(at)?.respond(token, payload)?;
         self.drain(at);
         Ok(())
     }
@@ -1025,19 +1038,19 @@ impl Sim {
         channel: ChannelId,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let peer = self.index_id(peer)?;
-        self.node_mut(i)?.open_channel(peer, channel)?;
+        self.machine_mut(i)?.open_channel(peer, channel)?;
         Ok(())
     }
 
     pub fn close_channel(&mut self, i: usize, peer: usize, channel: &ChannelId) {
-        if let (Some(peer), Some(node)) = (self.id(peer), self.nodes.get_mut(i)) {
-            node.close_channel(peer, channel);
+        if let (Some(peer), Some(machine)) = (self.id(peer), self.machines.get_mut(i)) {
+            machine.close_channel(peer, channel);
         }
     }
 
     #[must_use]
     pub fn counters(&self, i: usize) -> Counters {
-        self.nodes.get(i).map(Node::counters).unwrap_or_default()
+        self.node(i).map(Node::counters).unwrap_or_default()
     }
 
     #[must_use]
@@ -1046,7 +1059,7 @@ impl Sim {
     }
 
     pub fn check_diagnostics(&self) -> Result<(), Violation> {
-        (0..self.nodes.len()).try_for_each(|i| self.check_tally(i))
+        (0..self.machines.len()).try_for_each(|i| self.check_tally(i))
     }
 
     fn check_tally(&self, i: usize) -> Result<(), Violation> {
@@ -1071,7 +1084,7 @@ impl Sim {
 
     #[must_use]
     pub fn pending_requests(&self, i: usize) -> usize {
-        self.nodes.get(i).map_or(0, Node::pending_requests)
+        self.node(i).map_or(0, Node::pending_requests)
     }
 
     pub fn set_data_fault(&mut self, hook: impl FnMut(&DataArrival) -> DataFault + 'static) {
@@ -1086,8 +1099,8 @@ impl Sim {
         self.id(i).ok_or_else(|| Violation(format!("no node {i}")))
     }
 
-    fn node_mut(&mut self, i: usize) -> Result<&mut Node, Violation> {
-        self.nodes
+    fn machine_mut(&mut self, i: usize) -> Result<&mut Machine, Violation> {
+        self.machines
             .get_mut(i)
             .ok_or_else(|| Violation(format!("no node {i}")))
     }
@@ -1099,11 +1112,11 @@ impl Sim {
         payload: &[u8],
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
-        let node = self
-            .nodes
+        let machine = self
+            .machines
             .get_mut(from)
             .ok_or_else(|| Violation(format!("no node {from}")))?;
-        let seq = node.publish(topic, payload);
+        let seq = machine.publish(topic, payload);
         self.publishes += 1;
         self.drain(from);
         Ok(seq)
@@ -1115,19 +1128,19 @@ impl Sim {
         pattern: Pattern,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = self.now;
-        let node = self
-            .nodes
+        let machine = self
+            .machines
             .get_mut(i)
             .ok_or_else(|| Violation(format!("no node {i}")))?;
-        node.subscribe(now, pattern)?;
+        machine.subscribe(now, pattern)?;
         self.drain(i);
         Ok(())
     }
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
-        if let Some(node) = self.nodes.get_mut(i) {
-            node.unsubscribe(now, pattern);
+        if let Some(machine) = self.machines.get_mut(i) {
+            machine.unsubscribe(now, pattern);
         }
         self.drain(i);
     }
@@ -1154,7 +1167,7 @@ impl Sim {
 
     fn advance(&mut self, target: Time, ms: u64, stop_at_event: bool) -> Result<(), Violation> {
         let mut at_instant = 0u64;
-        let budget = u64::try_from(self.nodes.len())
+        let budget = u64::try_from(self.machines.len())
             .unwrap_or(u64::MAX)
             .saturating_mul(ms.saturating_add(EVENT_BUDGET_SLACK_MS))
             .saturating_mul(EVENTS_PER_NODE_MS);
@@ -1172,13 +1185,13 @@ impl Sim {
             }
             let data_bound = self
                 .data_originations
-                .saturating_mul(u64::try_from(self.nodes.len()).unwrap_or(u64::MAX));
+                .saturating_mul(u64::try_from(self.machines.len()).unwrap_or(u64::MAX));
             if self.data_transmissions > data_bound {
                 return Err(Violation(format!(
                     "{} data transmissions for {} data frames originated among {} nodes by {:?}: loop",
                     self.data_transmissions,
                     self.data_originations,
-                    self.nodes.len(),
+                    self.machines.len(),
                     self.now
                 )));
             }
@@ -1244,7 +1257,7 @@ impl Sim {
             let expected: BTreeSet<NodeId> = component.iter().filter_map(|i| self.id(*i)).collect();
             let mut reference: Option<(usize, BTreeMap<NodeId, u64>)> = None;
             for &i in &component {
-                let Some(node) = self.nodes.get(i) else {
+                let Some(node) = self.node(i) else {
                     continue;
                 };
                 let view: BTreeMap<NodeId, u64> =
@@ -1274,7 +1287,7 @@ impl Sim {
     }
 
     pub fn check_routes(&self) -> Result<(), Violation> {
-        let n = self.nodes.len();
+        let n = self.machines.len();
         for src in (0..n).filter(|i| self.is_running(*i)) {
             let distances = self.hop_distances(src);
             for dst in (0..n).filter(|d| *d != src && self.is_running(*d)) {
@@ -1282,12 +1295,7 @@ impl Sim {
                     continue;
                 };
                 let Some(&expected) = distances.get(&dst) else {
-                    if self
-                        .nodes
-                        .get(src)
-                        .and_then(|s| s.next_hop(&dst_id))
-                        .is_some()
-                    {
+                    if self.node(src).and_then(|s| s.next_hop(&dst_id)).is_some() {
                         return Err(Violation(format!("{src} has a route to unreachable {dst}")));
                     }
                     continue;
@@ -1299,8 +1307,7 @@ impl Sim {
                         return Err(Violation(format!("loop routing {src} -> {dst}")));
                     }
                     let link = self
-                        .nodes
-                        .get(at)
+                        .node(at)
                         .and_then(|node| node.next_hop(&dst_id))
                         .ok_or_else(|| {
                             Violation(format!("{at} has no route to {dst} (from {src})"))
@@ -1327,7 +1334,7 @@ impl Sim {
     pub fn components(&self) -> Vec<BTreeSet<usize>> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
+        for start in (0..self.machines.len()).filter(|i| self.is_running(*i)) {
             if seen.contains(&start) {
                 continue;
             }
@@ -1367,11 +1374,9 @@ impl Sim {
         }
         let ids = (self.id(b), self.id(a));
         for ((end, peer), index) in [(a, ids.0), (b, ids.1)].into_iter().zip(statics) {
-            if let (Some(node), Some(peer)) = (self.nodes.get_mut(end), peer) {
-                node.link_up(now, link, peer);
-            }
-            if let (Some(index), Some(p), Some(peer)) = (index, self.peerings.get_mut(end), peer)
-                && !p.link_up(now, link, peer, attachment, LinkKind::Static(index))
+            if let (Some(index), Some(machine), Some(peer)) =
+                (index, self.machines.get_mut(end), peer)
+                && !machine.link_up(now, link, peer, attachment, LinkKind::Static(index))
             {
                 self.refusals += 1;
             }
@@ -1450,11 +1455,8 @@ impl Sim {
             .map(|(_, i)| *i)
             .collect();
         for i in due {
-            if let Some(node) = self.nodes.get_mut(i) {
-                node.handle_timeout(now);
-            }
-            if let Some(p) = self.peerings.get_mut(i) {
-                p.handle_timeout(now);
+            if let Some(machine) = self.machines.get_mut(i) {
+                machine.handle_timeout(now);
             }
             self.drain(i);
         }
@@ -1471,14 +1473,18 @@ impl Sim {
         for link in links {
             self.feed(i, link);
         }
-        while let Some(output) = self.peerings.get_mut(i).and_then(Peering::poll_output) {
+        while let Some(output) = self
+            .machines
+            .get_mut(i)
+            .and_then(Machine::poll_peering_output)
+        {
             self.on_peering_output(i, output);
         }
         self.refresh_timer(i);
     }
 
     fn take_outputs(&mut self, i: usize) {
-        while let Some(output) = self.nodes.get_mut(i).and_then(Node::poll_output) {
+        while let Some(output) = self.machines.get_mut(i).and_then(Machine::poll_output) {
             match output {
                 Output::Close { link } => self.take_down(link),
                 Output::Event(event) => self.on_event(i, event),
@@ -1520,9 +1526,9 @@ impl Sim {
                 return;
             }
             let taken = self
-                .nodes
+                .machines
                 .get_mut(i)
-                .and_then(|node| node.poll_transmit(now, link));
+                .and_then(|machine| machine.poll_transmit(now, link));
             self.take_outputs(i);
             let Some(bytes) = taken else {
                 return;
@@ -1659,8 +1665,8 @@ impl Sim {
             return;
         }
         let now = self.now;
-        if let Some(p) = self.peerings.get_mut(from) {
-            p.static_dial_failed(now, index);
+        if let Some(machine) = self.machines.get_mut(from) {
+            machine.static_dial_failed(now, index);
         }
         self.drain(from);
     }
@@ -1679,8 +1685,8 @@ impl Sim {
                 if !self.is_running(to) {
                     return;
                 }
-                if let Some(p) = self.peerings.get_mut(to) {
-                    p.receive(now, attachment, &bytes);
+                if let Some(machine) = self.machines.get_mut(to) {
+                    machine.receive_announcement(now, attachment, &bytes);
                 }
                 self.drain(to);
             }
@@ -1694,8 +1700,8 @@ impl Sim {
                 if let Some((to, medium)) = reached {
                     self.admit(from, to, medium);
                 } else {
-                    if let Some(p) = self.peerings.get_mut(from) {
-                        p.dial_failed(now, peer);
+                    if let Some(machine) = self.machines.get_mut(from) {
+                        machine.dial_failed(now, peer);
                     }
                     self.drain(from);
                 }
@@ -1750,22 +1756,21 @@ impl Sim {
         let link = LinkId::from_raw(self.next_link);
         let attachment = attachment_of(medium);
         let dialer_admits = self
-            .peerings
+            .machines
             .get_mut(from)
-            .is_none_or(|p| p.link_up(now, link, to_id, attachment, LinkKind::Dialed));
+            .is_none_or(|machine| machine.link_up(now, link, to_id, attachment, LinkKind::Dialed));
         if !dialer_admits {
             self.refusals += 1;
             self.drain(from);
             return;
         }
-        let target_admits = self
-            .peerings
-            .get_mut(to)
-            .is_none_or(|p| p.link_up(now, link, from_id, attachment, LinkKind::Accepted));
+        let target_admits = self.machines.get_mut(to).is_none_or(|machine| {
+            machine.link_up(now, link, from_id, attachment, LinkKind::Accepted)
+        });
         if !target_admits {
             self.refusals += 1;
-            if let Some(p) = self.peerings.get_mut(from) {
-                p.link_down(now, link);
+            if let Some(machine) = self.machines.get_mut(from) {
+                machine.link_down(now, link);
             }
             self.drain(from);
             self.drain(to);
@@ -1774,13 +1779,13 @@ impl Sim {
         self.new_link(from, to, Origin::Dialed, Some(medium));
     }
 
-    fn start_peering(
+    fn fresh_peering(
         &mut self,
         i: usize,
         started_ms: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Option<Peering>, Box<dyn std::error::Error>> {
         let Some(seed) = self.seeds.get(i).copied() else {
-            return Ok(());
+            return Ok(None);
         };
         let now = self.now;
         let mut peering = Peering::new(
@@ -1805,7 +1810,7 @@ impl Sim {
             if let Origin::Fixture { statics, .. } = &mut l.origin {
                 let end = usize::from(l.b == i);
                 if let Some(slot) = statics.get_mut(end) {
-                    *slot = Some(index);
+                    *slot = index;
                 }
             }
             if l.up
@@ -1823,21 +1828,16 @@ impl Sim {
                 peering.attachment_up(self.now, attachment, addrs);
             }
         }
-        if let Some(slot) = self.peerings.get_mut(i) {
-            *slot = peering;
-        }
-        self.drain(i);
-        Ok(())
+        Ok(Some(peering))
     }
 
     fn refresh_timer(&mut self, i: usize) {
-        let (Some(node), Some(slot)) = (self.nodes.get(i), self.timer_of.get_mut(i)) else {
+        let (Some(machine), Some(slot)) = (self.machines.get(i), self.timer_of.get_mut(i)) else {
             return;
         };
         let running = self.alive.get(i).copied().unwrap_or(false);
-        let peering = self.peerings.get(i).and_then(Peering::poll_timeout);
         let next = if running {
-            peering.into_iter().fold(node.poll_timeout(), Time::min)
+            machine.poll_timeout()
         } else {
             NEVER
         };
