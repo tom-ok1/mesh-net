@@ -2,13 +2,15 @@
 //! makes each node's seed and the issuer's, `meshd issue` admits each node to the
 //! mesh, a TOML file says what `meshd run` is told and how the node
 //! is tuned, `meshd check-config` says whether run would take it, and
-//! `meshd status` prints what a running meshd sees.
+//! `meshd status`, `links`, `routes`, `lsdb`, `peers` and `dump` print what a
+//! running meshd holds, as text or as JSON.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
 
@@ -632,6 +634,334 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     assert!(
         text(&nobody.stderr).contains("no meshd answers on"),
         "{nobody:?}"
+    );
+    Ok(())
+}
+
+/// Timing for two nodes whose link is to be lost: a link that goes down is always
+/// young, so the address that reached the lost node waits a backoff of seconds
+/// before it is dialed again, long enough for a probe to see it waiting.
+const PAIRED: &str = "
+[discovery]
+enabled = false
+backoff_min_ms = 2000
+backoff_max_ms = 8000
+probe_max_ms = 4000
+stable_link_ms = 600000
+
+[protocol]
+hello_interval_ms = 100
+dead_interval_ms = 2000
+lsa_holddown_ms = 100
+";
+
+/// `meshd <args>`, which must succeed with one JSON value on one line of stdout
+/// and nothing on stderr; the value.
+async fn answer(args: &[&str]) -> TestResult<Value> {
+    let asked = meshd(args).await?;
+    assert!(asked.status.success(), "{args:?}: {asked:?}");
+    assert!(asked.stderr.is_empty(), "{args:?}: {asked:?}");
+    let printed = text(&asked.stdout);
+    assert!(
+        printed.ends_with('\n') && printed.lines().count() == 1,
+        "{args:?} printed more than one line: {printed}"
+    );
+    Ok(serde_json::from_str(&printed)?)
+}
+
+/// Asks `meshd <args>` until its answer satisfies `holds`, and returns that answer.
+async fn answer_once(
+    args: &[&str],
+    what: &str,
+    holds: impl Fn(&Value) -> bool,
+) -> TestResult<Value> {
+    let mut probe = tokio::time::interval(Duration::from_millis(50));
+    let mut last = Value::Null;
+    let found = tokio::time::timeout(DEADLINE, async {
+        loop {
+            last = answer(args).await?;
+            if holds(&last) {
+                return TestResult::Ok(last.clone());
+            }
+            probe.tick().await;
+        }
+    })
+    .await;
+    match found {
+        Ok(answered) => answered,
+        Err(_) => Err(format!("never {what}; the last answer: {last}").into()),
+    }
+}
+
+fn entries<'a>(answer: &'a Value, list: &str) -> &'a [Value] {
+    answer[list].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Two meshd started from their files alone, B dialing A, once B lists its link
+/// to A as two-way: the two daemons and B's `meshd links --json`.
+struct Pair {
+    a: Daemon,
+    _b: Daemon,
+    a_socket: String,
+    b_socket: String,
+    b_config: String,
+    links: Value,
+}
+
+impl Pair {
+    async fn start(dir: &Scratch) -> TestResult<Self> {
+        dir.admit("a", 1).await?;
+        dir.admit("b", 2).await?;
+        let a_config = dir.config("a", "", PAIRED)?;
+        let mut a = Daemon::run(&["--config", &a_config], None)?;
+        let a_listens = a.listen().await?;
+        let b_config = dir.config("b", &format!("dial = [\"{a_listens}\"]"), PAIRED)?;
+        let mut b = Daemon::run(&["--config", &b_config], None)?;
+        b.listen().await?;
+        let links = answer_once(
+            &["links", "--json", "--config", &b_config],
+            "a two-way link of B to A",
+            |links| {
+                entries(links, "links")
+                    .iter()
+                    .any(|link| link["peer"] == 1 && link["two_way"] == true)
+            },
+        )
+        .await?;
+        Ok(Self {
+            a,
+            _b: b,
+            a_socket: dir.path("a.sock"),
+            b_socket: dir.path("b.sock"),
+            b_config,
+            links,
+        })
+    }
+
+    /// `meshd status --json` of A and of B once their digests agree and B knows both.
+    async fn agreeing_statuses(&self) -> TestResult<(Value, Value)> {
+        let mut probe = tokio::time::interval(Duration::from_millis(50));
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let a = answer(&["status", "--json", "--socket", &self.a_socket]).await?;
+                let b = answer(&["status", "--json", "--socket", &self.b_socket]).await?;
+                if a.get("link_state_digest") == b.get("link_state_digest")
+                    && entries(&b, "known").len() == 2
+                {
+                    return TestResult::Ok((a, b));
+                }
+                probe.tick().await;
+            }
+        })
+        .await
+        .map_err(|_| "the digests of A and B never agreed")?
+    }
+}
+
+/// Each question asked of B through the real binary, as an agent asks it: its link
+/// to A, two-way and measured by QUIC; its route to A over that link; the link
+/// state, whose digest A's agrees with; its static address, linked; all five in one
+/// dump; and the links again as text.
+#[tokio::test]
+async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult {
+    let dir = Scratch::new("inspect")?;
+    let pair = Pair::start(&dir).await?;
+    let [link] = entries(&pair.links, "links") else {
+        return Err(format!("not one link: {}", pair.links).into());
+    };
+    assert_eq!(link["origin"], "LINK_ORIGIN_DIALED_STATIC", "{link}");
+    assert_eq!(link["heard"], true, "{link}");
+    let rtt_us = link["transport"]["rtt_us"]
+        .as_u64()
+        .ok_or_else(|| format!("QUIC measured no round trip: {link}"))?;
+    assert!(rtt_us > 0, "{link}");
+
+    let b_socket = pair.b_socket.as_str();
+    let routes = answer_once(
+        &["routes", "--json", "--socket", b_socket],
+        "a route of B",
+        |routes| !entries(routes, "routes").is_empty(),
+    )
+    .await?;
+    assert_eq!(
+        routes,
+        json!({"routes": [{"destination": 1, "next_hop": 1, "link": link["id"]}]})
+    );
+
+    let (a_status, b_status) = pair.agreeing_statuses().await?;
+    assert_eq!((&a_status["id"], &b_status["id"]), (&json!(1), &json!(2)));
+    assert!(b_status["link_state_digest"].is_u64(), "{b_status}");
+    assert_eq!(b_status["adjacent"], json!([1]), "{b_status}");
+    let lsdb = answer(&["lsdb", "--json", "--socket", b_socket]).await?;
+    let mut origins: Vec<_> = entries(&lsdb, "records")
+        .iter()
+        .filter_map(|record| record["origin"].as_u64())
+        .collect();
+    origins.sort_unstable();
+    assert_eq!(origins, [1, 2], "{lsdb}");
+
+    let peers = answer(&["peers", "--json", "--socket", b_socket]).await?;
+    assert_eq!(
+        peers,
+        json!({"candidates": [{
+            "peer": 1,
+            "static_address": {"index": 0},
+            "discovered": null,
+            "state": "CANDIDATE_STATE_LINKED",
+            "retry_in_ms": null,
+            "last_failure": "DIAL_FAILURE_UNSPECIFIED"
+        }]})
+    );
+
+    let dumped = meshd(&["dump", "--config", &pair.b_config]).await?;
+    assert!(
+        dumped.status.success() && dumped.stderr.is_empty(),
+        "{dumped:?}"
+    );
+    let dump: Value = serde_json::from_slice(&dumped.stdout)?;
+    let sections: Vec<_> = dump
+        .as_object()
+        .ok_or("the dump is not an object")?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(sections, ["links", "lsdb", "peers", "routes", "status"]);
+    assert_eq!(dump["status"]["id"], 2, "{dump}");
+    assert_eq!(entries(&dump["links"], "links").len(), 1, "{dump}");
+    assert_eq!(dump["routes"], routes, "{dump}");
+    assert_eq!(entries(&dump["lsdb"], "records").len(), 2, "{dump}");
+    assert_eq!(dump["peers"], peers, "{dump}");
+
+    let shown = meshd(&["links", "--socket", b_socket]).await?;
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = text(&shown.stdout);
+    assert!(
+        shown.starts_with("links 1\n") && shown.contains(" peer=1 "),
+        "{shown}"
+    );
+    Ok(())
+}
+
+/// A is killed while B is linked to it: B's `meshd routes --json` loses the route
+/// to A, and its `meshd peers --json` shows the address that reached A waiting,
+/// with how long until it is dialed again.
+#[tokio::test]
+async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -> TestResult {
+    let dir = Scratch::new("inspect-stop")?;
+    let pair = Pair::start(&dir).await?;
+    let b_socket = pair.b_socket.as_str();
+    answer_once(
+        &["routes", "--json", "--socket", b_socket],
+        "a route of B",
+        |routes| !entries(routes, "routes").is_empty(),
+    )
+    .await?;
+
+    drop(pair.a);
+    let routes = answer_once(
+        &["routes", "--json", "--socket", b_socket],
+        "B without a route to A",
+        |routes| {
+            entries(routes, "routes")
+                .iter()
+                .all(|route| route["destination"] != 1)
+        },
+    )
+    .await?;
+    assert_eq!(routes, json!({"routes": []}));
+    let waiting = answer_once(
+        &["peers", "--json", "--socket", b_socket],
+        "B's address of A waiting",
+        |peers| {
+            entries(peers, "candidates")
+                .iter()
+                .any(|candidate| candidate["state"] == "CANDIDATE_STATE_WAITING")
+        },
+    )
+    .await?;
+    let [candidate] = entries(&waiting, "candidates") else {
+        return Err(format!("not one candidate: {waiting}").into());
+    };
+    assert_eq!(candidate["peer"], 1, "{candidate}");
+    assert_eq!(
+        candidate["static_address"],
+        json!({"index": 0}),
+        "{candidate}"
+    );
+    let retry_in_ms = candidate["retry_in_ms"]
+        .as_u64()
+        .ok_or_else(|| format!("waiting without retry_in_ms: {candidate}"))?;
+    assert!(retry_in_ms <= 8_000, "{candidate}");
+    Ok(())
+}
+
+/// What an agent sees when a question cannot be answered: a failing status, an
+/// empty stdout and one line on stderr that says why, whatever the command, and
+/// whether the socket named does not exist or nobody listens on it any more, or
+/// the file names none or does not parse. The line tells a wrong path from a
+/// node that stopped.
+#[tokio::test]
+async fn a_question_meshd_cannot_answer_fails_with_one_line_on_stderr_and_nothing_on_stdout()
+-> TestResult {
+    let dir = Scratch::new("inspect-nobody")?;
+    let nobody = dir.path("nobody.sock");
+    let stopped = dir.path("stopped.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stopped)?);
+    let without = dir.write("without.toml", "[node]\nlisten = \"127.0.0.1:0\"\n")?;
+    let broken = dir.write("broken.toml", "[node]\nsocket =\n")?;
+    let mut asked = Vec::new();
+    for command in ["status", "links", "routes", "lsdb", "peers", "dump"] {
+        for json in [false, true] {
+            let mut args = vec![command, "--socket", &nobody];
+            if json {
+                args.push("--json");
+            }
+            asked.push((args, "no meshd answers on"));
+        }
+    }
+    asked.push((
+        vec!["status", "--socket", &nobody],
+        "No such file or directory",
+    ));
+    asked.push((
+        vec!["links", "--json", "--socket", &stopped],
+        "Connection refused",
+    ));
+    asked.push((
+        vec!["links", "--json", "--config", &without],
+        "no socket under [node]",
+    ));
+    asked.push((vec!["dump", "--config", &broken], &broken));
+    for (args, reason) in asked {
+        let failed = meshd(&args).await?;
+        assert!(!failed.status.success(), "{args:?}: {failed:?}");
+        assert!(failed.stdout.is_empty(), "{args:?}: {failed:?}");
+        let said = text(&failed.stderr);
+        assert!(
+            said.ends_with('\n') && said.lines().count() == 1,
+            "{args:?} said more than one line: {said}"
+        );
+        assert!(said.contains(reason), "{args:?}: {said}");
+    }
+    Ok(())
+}
+
+/// `meshd dump` gives up, as `meshd status` does, on a socket that takes the
+/// call and never answers, saying it had no answer within the bound.
+#[tokio::test]
+async fn dump_gives_up_on_a_socket_that_takes_the_call_and_never_answers() -> TestResult {
+    let dir = Scratch::new("dump-silent")?;
+    let socket = dir.path("silent.sock");
+    let silent = std::os::unix::net::UnixListener::bind(&socket)?;
+    let asked = tokio::time::timeout(DEADLINE, meshd(&["dump", "--socket", &socket])).await;
+    drop(silent);
+    let asked = asked.map_err(|_| "meshd dump still waits for a socket that never answers")??;
+    assert!(!asked.status.success(), "{asked:?}");
+    assert!(asked.stdout.is_empty(), "{asked:?}");
+    let reason = text(&asked.stderr);
+    assert!(
+        reason.contains(&socket) && reason.contains("within 5 s"),
+        "{reason}"
     );
     Ok(())
 }

@@ -97,8 +97,8 @@ does in its own, for the task ids and for `generate_seed`, which is where meshd'
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
-| api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and the tonic client and server stubs generated from it when the crate is built, by protox, a protobuf compiler written in Rust, so no build needs `protoc`. No logic | — |
-| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints the status of a running meshd | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+| api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and, made from it when the crate is built by protox, a protobuf compiler written in Rust, so no build needs `protoc`, the tonic client and server stubs and the encoded descriptor set (`FILE_DESCRIPTOR_SET`). No logic | — |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
 
 ```
 api-grpc ← meshd → coordination-node
@@ -116,8 +116,14 @@ reads what `run` would, says which number the records give the node and whether
 `meshd keygen` writes a fresh seed in a file of mode 0600 that must not exist, and
 prints its public key; `meshd public-key` prints the public key of a seed, and
 `meshd issue` signs a member record and keeps it in a ledger, which refuses a number
-for a second key and a key for a second number; `meshd status`
-calls `GetStatus` on a running meshd's socket and prints the answer. `meshd run`
+for a second key and a key for a second number; `meshd status`, `links`,
+`routes`, `lsdb` and `peers` call `GetStatus`, `ListLinks`, `ListRoutes`,
+`GetLinkState` and `ListPeerCandidates` on a running meshd's socket, each within
+one bound of 5 s, and print the answer as text for a person or, with `--json`,
+as one JSON value for a program, and `meshd dump` prints the five in one JSON
+object; the JSON names each field as mesh.proto does, from the descriptor set of
+api-grpc, gives an enum by the name of its value and a uint64 as a plain number,
+and holds an absent optional, message or member of a oneof as null. `meshd run`
 warns when others than its owner can read its seed file. Who may open the socket may use the node; there is no TCP
 listener. meshd holds no type: a request names a type by its protobuf full name,
 meshd hashes it into the kind, and a reading call fills in the name of each record

@@ -5,7 +5,7 @@ use std::io::Write as _;
 use coordination_node::Config;
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
-use meshd::{Failure, Socket, config, keys, serve, status};
+use meshd::{Failure, Socket, config, inspect, keys, serve};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -26,18 +26,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             writeln!(std::io::stdout().lock(), "{key}")?;
         }
         Command::CheckConfig(args) => check(&config::load(args)?)?,
-        Command::Status { socket, config } => {
-            let socket = match (socket, config) {
-                (Some(socket), _) => socket,
-                (None, Some(file)) => config::read(&file)?.socket().ok_or_else(|| {
-                    Failure::new(format!("no socket under [node] in {}", file.display()))
-                })?,
-                (None, None) => {
-                    return Err(Failure::new("status needs --socket or --config").into());
-                }
-            };
-            let status = status::fetch(&socket).await?;
-            write!(std::io::stdout().lock(), "{}", status::render(&status))?;
+        Command::Inspect { target, view } => {
+            let answer = inspect::answer(target, view).await?;
+            write!(std::io::stdout().lock(), "{answer}")?;
         }
         Command::Run(args) => self::run(config::load(args)?, Stop::catch()?).await?,
     }

@@ -75,7 +75,12 @@ to its lists. A key meshd does not know, or timing that cannot work, ends `run` 
 the records give the node, or that none holds its key. `meshd status` prints what the node sees: each other
 node with whether it is adjacent and reachable, and every count of what was
 dropped, timed out or sent again that is not zero; a program reads the same from the
-rpc `GetStatus`.
+rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
+first hop toward each node, the link state it holds and the peers it may link to,
+with what holds each dial back. These four and `status` take `--json`, and then print
+the answer of their rpc as one JSON value, its fields named as in mesh.proto, for a
+program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
+report.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
 interrupted or terminated. It warns when others than its owner can read the seed
