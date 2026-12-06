@@ -1,0 +1,33 @@
+name: guard
+
+# R-101: a pull request that removes or ignores tests fails here until a human
+# labels it `weakening-approved`. A workflow of its own, so that a label runs
+# this job again and not the whole of ci.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  guard:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'weakening-approved') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo xtask guard
+        run: cargo xtask guard --base ${{ github.event.pull_request.base.sha }}
