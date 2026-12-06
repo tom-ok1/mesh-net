@@ -1,4 +1,5 @@
 mod channel;
+mod lane;
 mod links;
 mod pull;
 mod queue;
@@ -15,7 +16,10 @@ use messaging_wire::{
 };
 use model::Counters;
 
+pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
+
 use self::channel::Channel;
+use self::lane::Rank;
 use self::links::{Ended, Peers};
 pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
@@ -404,15 +408,35 @@ impl Node {
         }
     }
 
-    pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+    pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
-        let (hello, queue) = self.links.sending(link)?;
-        if let Some(heard) = hello.take_owed() {
-            return Some(Frame::Hello(Hello { heard }).encode());
-        }
+        let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
-        let frame = queue?.take(now, hop_decrement_ms, &mut report)?;
-        Some(frame.encode())
+        LANES
+            .into_iter()
+            .filter(|lane| !sender.busy.contains(lane))
+            .find_map(|lane| {
+                let hello = (lane == Rank::Hello.lane())
+                    .then(|| sender.hello.take_owed())
+                    .flatten()
+                    .map(|heard| Frame::Hello(Hello { heard }));
+                let frame = hello.or_else(|| {
+                    sender
+                        .queue
+                        .as_deref_mut()?
+                        .take(now, hop_decrement_ms, lane, &mut report)
+                })?;
+                Some((lane, frame))
+            })
+            .map(|(lane, frame)| {
+                sender.busy.insert(lane);
+                (Sending::new(link, lane), frame.encode())
+            })
+    }
+
+    pub(crate) fn sent(&mut self, sending: Sending) {
+        let (link, lane) = sending.into_parts();
+        self.links.sent(link, lane);
     }
 
     #[must_use]

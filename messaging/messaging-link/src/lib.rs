@@ -87,7 +87,34 @@ impl Error for LinkError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lane(u8);
+
+impl Lane {
+    pub const COUNT: u8 = 8;
+
+    #[must_use]
+    pub const fn new(index: u8) -> Option<Self> {
+        if index < Self::COUNT {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+}
+
 pub trait LinkSender: Send + 'static {
+    type Lane: LaneSender;
+
+    fn lane(&self, lane: Lane) -> Self::Lane;
+}
+
+pub trait LaneSender: Send + 'static {
     fn send(&mut self, message: Vec<u8>) -> impl Future<Output = Result<(), LinkError>> + Send;
 }
 
@@ -127,7 +154,7 @@ pub trait Transport: Send + Sync + 'static {
 
 pub trait RawTransport: Send + Sync + 'static {
     type Addr: Clone + fmt::Debug + Send + Sync + 'static;
-    type Sender: LinkSender;
+    type Sender: LaneSender;
     type Receiver: LinkReceiver;
 
     fn accept(

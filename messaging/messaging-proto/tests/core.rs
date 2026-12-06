@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, Diagnostic, LinkKind, PeeringConfig, Refused, Run, Time,
+    Config, Core, CoreConfig, CoreOutput, Diagnostic, LIVENESS, LinkKind, PeeringConfig, Refused,
+    Run, Time,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -111,5 +112,37 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
         Err(Refused::Untrusted)
     );
     assert_eq!(core.counters().links_refused, 1);
+    Ok(())
+}
+
+#[test]
+fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestResult {
+    let trusted = members::members(&[1, 2])?;
+    let mut core = Core::new(
+        CoreConfig {
+            key: NodeKey::new([1; 32], &trusted)?,
+            members: trusted,
+            protocol: TIGHT,
+            peering: PEERING,
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?;
+    let (link, _) = core
+        .link_up(Time::ZERO, &public_key([2; 32]), None, LinkKind::Accepted)
+        .map_err(|refused| format!("{refused:?}"))?;
+    let (hello, _) = core.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
+    assert_eq!(hello.lane(), LIVENESS);
+
+    core.restart(Time::ZERO, 2, Run::from_raw(2));
+    assert_eq!(core.poll_transmit(Time::ZERO, link), None);
+    core.sent(Time::ZERO, hello);
+    let (again, _) = core
+        .poll_transmit(Time::ZERO, link)
+        .ok_or("no Hello after the restart")?;
+    assert_eq!(again.lane(), LIVENESS);
+    core.sent(Time::ZERO, again);
     Ok(())
 }

@@ -1,3 +1,5 @@
+mod lanes;
+
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
@@ -36,9 +38,9 @@ fn a_node_sends_on_a_link_that_came_up_and_nothing_on_a_link_it_does_not_know()
 
     let (link, peer) = accept(&mut node, 2)?;
     assert_eq!(peer, NodeId::from_raw(2));
-    assert!(node.poll_transmit(Time::ZERO, link).is_some());
+    assert!(lanes::poll_transmit(&mut node, Time::ZERO, link).is_some());
     let unknown = LinkId::from_raw(link.as_raw() + 1);
-    assert!(node.poll_transmit(Time::ZERO, unknown).is_none());
+    assert!(lanes::poll_transmit(&mut node, Time::ZERO, unknown).is_none());
     Ok(())
 }
 
@@ -146,9 +148,9 @@ fn a_link_that_came_up_takes_one_hello_and_then_nothing() -> Result<(), Box<dyn 
     )?;
     let mut node = one_node(trusted)?;
     let (link, _) = accept(&mut node, 2)?;
-    let hello = node.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
+    let hello = lanes::poll_transmit(&mut node, Time::ZERO, link).ok_or("no Hello")?;
     assert!(matches!(Frame::decode(&hello)?, Frame::Hello(_)));
-    assert_eq!(node.poll_transmit(Time::ZERO, link), None);
+    assert_eq!(lanes::poll_transmit(&mut node, Time::ZERO, link), None);
     Ok(())
 }
 
@@ -184,10 +186,10 @@ fn two_nodes_become_adjacent_once_they_exchange_hellos_and_a_link_down_ends_it()
     let (at_b, a_id) = accept(&mut b, 1)?;
     assert!(!a.adjacent_peers().contains(&b_id));
     for _ in 0..2 {
-        while let Some(frame) = a.poll_transmit(Time::ZERO, at_a) {
+        while let Some(frame) = lanes::poll_transmit(&mut a, Time::ZERO, at_a) {
             b.receive(Time::ZERO, at_b, &frame);
         }
-        while let Some(frame) = b.poll_transmit(Time::ZERO, at_b) {
+        while let Some(frame) = lanes::poll_transmit(&mut b, Time::ZERO, at_b) {
             a.receive(Time::ZERO, at_a, &frame);
         }
     }

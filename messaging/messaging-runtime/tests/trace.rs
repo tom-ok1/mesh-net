@@ -7,14 +7,14 @@ mod capture;
 mod members;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS,
@@ -44,10 +44,12 @@ impl Seen {
     }
 }
 
+#[derive(Clone)]
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
     stalled: Arc<AtomicBool>,
+    fail_over: Arc<AtomicUsize>,
 }
 
 struct MemReceiver {
@@ -56,12 +58,23 @@ struct MemReceiver {
 }
 
 impl LinkSender for MemSender {
+    type Lane = Self;
+
+    fn lane(&self, _lane: Lane) -> Self {
+        self.clone()
+    }
+}
+
+impl LaneSender for MemSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if *self.cut.borrow() {
             return Err(LinkError::new(LinkErrorKind::Closed));
         }
         if self.stalled.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        if message.len() > self.fail_over.load(Ordering::SeqCst) {
+            return Err(LinkError::new(LinkErrorKind::Transport));
         }
         self.tx
             .send(message)
@@ -88,6 +101,7 @@ struct Net {
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
+    fail_overs: BTreeMap<usize, Vec<Arc<AtomicUsize>>>,
 }
 
 struct MemTransport {
@@ -119,6 +133,7 @@ impl Transport for MemTransport {
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
         let stalled = Arc::new(AtomicBool::new(false));
+        let fail_over = Arc::new(AtomicUsize::new(usize::MAX));
         let mut net = self.net.lock().map_err(|_| transport())?;
         let remote = Link {
             peer: me,
@@ -127,6 +142,7 @@ impl Transport for MemTransport {
                 tx: to_me,
                 cut: cut.clone(),
                 stalled: Arc::new(AtomicBool::new(false)),
+                fail_over: Arc::new(AtomicUsize::new(usize::MAX)),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -144,6 +160,10 @@ impl Transport for MemTransport {
             .entry(self.me)
             .or_default()
             .push(Arc::clone(&stalled));
+        net.fail_overs
+            .entry(self.me)
+            .or_default()
+            .push(Arc::clone(&fail_over));
         Ok(Link {
             peer,
             attachment: None,
@@ -151,6 +171,7 @@ impl Transport for MemTransport {
                 tx: to_peer,
                 cut: cut.clone(),
                 stalled,
+                fail_over,
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -169,6 +190,16 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
     let mut net = net.lock().map_err(|_| "poisoned")?;
     for flag in net.stalls.remove(&dialer).unwrap_or_default() {
         flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// From now on, every lane of the links `dialer` dialed fails to send a message longer
+/// than `over` bytes, with a transport error.
+fn fail_dialed_sends_over(net: &Arc<Mutex<Net>>, dialer: usize, over: usize) -> TestResult {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    for limit in net.fail_overs.get(&dialer).into_iter().flatten() {
+        limit.store(over, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -848,6 +879,77 @@ async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResu
             (Level::INFO, Some("closed"))
         );
     }
+    Ok(())
+}
+
+/// A lane whose send fails ends its link once: one "link down" at the sender, with
+/// the failure as its reason, and the link's other lane and its reader stop with it,
+/// so the peer sees the link closed at once, not at its dead interval.
+#[tokio::test(start_paused = true)]
+async fn a_lane_whose_send_fails_ends_its_link_once_and_the_peer_sees_it_closed() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, MESH_PROTO)?;
+    let ids = plan.ids.clone();
+    let mut running = linked(&plan, &[(0, 1)]).await?;
+    fail_dialed_sends_over(&plan.net, 0, 1_024)?;
+    running.nodes[0]
+        .notify(ids[1], None, vec![7; 4_096])
+        .unwrap();
+    running.run(20).await?;
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        let status = running.status(i).ok_or("no node")?;
+        assert!(
+            !status.adjacent.contains(&peer),
+            "node {i} kept the link 20 ms on, with a dead interval of 400 ms"
+        );
+    }
+    let seen = capture.seen();
+    for (of, peer, reason) in [(ids[0], ids[1], "transport"), (ids[1], ids[0], "closed")] {
+        let (at, span) = link_span(&seen, of, peer, 0).ok_or("no link span")?;
+        assert!(span.closed, "{span:?}");
+        assert_eq!(span.field("reason"), Some(reason), "{span:?}");
+        let down: Vec<_> = seen
+            .events_saying("link down")
+            .filter(|e| e.span == Some(at))
+            .collect();
+        assert_eq!(down.len(), 1, "{down:?}");
+    }
+    Ok(())
+}
+
+/// A link that ends stops the loops of all its lanes, one stalled in the middle of a
+/// send among them: when node 0 ends its link behind a stall because the messages for
+/// node 1 passed their limit, node 1 sees the link closed at once, not at its dead
+/// interval.
+#[tokio::test(start_paused = true)]
+async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(
+        2,
+        Config {
+            link_message_bytes: 4 * data_len(Class::Notification, 1),
+            ..MESH_PROTO
+        },
+    )?;
+    let ids = plan.ids.clone();
+    let mut running = linked(&plan, &[(0, 1)]).await?;
+    stall_dialed_links_of(&plan.net, 0)?;
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
+    }
+    assert_eq!(
+        running.status(0).ok_or("no node")?.links_ended_full_queue,
+        1
+    );
+    running.run(20).await?;
+    let status = running.status(1).ok_or("no node")?;
+    assert!(
+        !status.adjacent.contains(&ids[0]),
+        "node 1 kept the link 20 ms on, with a dead interval of 400 ms"
+    );
+    let seen = capture.seen();
+    let (_, span) = link_span(&seen, ids[1], ids[0], 0).ok_or("no link span on 1")?;
+    assert_eq!(span.field("reason"), Some("closed"), "{span:?}");
     Ok(())
 }
 

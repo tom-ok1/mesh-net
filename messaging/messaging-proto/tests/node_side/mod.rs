@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
-    LinkId, LinkKind, MessageError, PeeringConfig, Run, Time, TooManySubscriptions,
+    LinkId, LinkKind, MessageError, PeeringConfig, Run, Sending, Time, TooManySubscriptions,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -100,9 +100,24 @@ impl NodeSide {
         }
     }
 
+    /// The frame link `link` takes at `now`, which is sent before the next is asked
+    /// for, as on a link faster than anything the node gives it.
     pub fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<Vec<u8>> {
+        let (sending, bytes) = self.poll_sending(now, link)?;
+        self.sent(now, sending);
+        Some(bytes)
+    }
+
+    /// The frame link `link` takes at `now`, with the lane it is sending on until
+    /// the test gives that back in [`sent`](Self::sent).
+    pub fn poll_sending(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let given = self.given.get(&link).copied()?;
         self.core.poll_transmit(now, given)
+    }
+
+    /// The link wrote the frame it took with `sending`.
+    pub fn sent(&mut self, now: Time, sending: Sending) {
+        self.core.sent(now, sending);
     }
 
     /// The next output of the node, and once none is left the next event it holds

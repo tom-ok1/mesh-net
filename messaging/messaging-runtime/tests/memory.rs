@@ -4,22 +4,22 @@
 mod members;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Transport,
+    Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
+    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_proto::{
-    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_OPEN_CHANNELS,
-    PeeringConfig, Run, Time,
+    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
+    MAX_OPEN_CHANNELS, ORDERED, PeeringConfig, Run, Time,
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
-use messaging_wire::{Class, Data, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
+use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
 use model::{
     ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
     Topic,
@@ -28,10 +28,32 @@ use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone)]
 struct MemSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     cut: watch::Receiver<bool>,
     stalled: Arc<AtomicBool>,
+    lane: Option<Lane>,
+    lanes: Arc<LaneLog>,
+}
+
+/// What the lanes of one end of a link began to send, each message with the lane
+/// it began on, and how long a message may be before its lane, once it has begun
+/// to send it, waits until the test releases it.
+struct LaneLog {
+    begun: Mutex<Vec<(Option<Lane>, Vec<u8>)>>,
+    hold_over: AtomicUsize,
+    released: watch::Sender<bool>,
+}
+
+impl Default for LaneLog {
+    fn default() -> Self {
+        Self {
+            begun: Mutex::default(),
+            hold_over: AtomicUsize::new(usize::MAX),
+            released: watch::channel(false).0,
+        }
+    }
 }
 
 struct MemReceiver {
@@ -40,6 +62,17 @@ struct MemReceiver {
 }
 
 impl LinkSender for MemSender {
+    type Lane = Self;
+
+    fn lane(&self, lane: Lane) -> Self {
+        Self {
+            lane: Some(lane),
+            ..self.clone()
+        }
+    }
+}
+
+impl LaneSender for MemSender {
     async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
         if *self.cut.borrow() {
             return Err(LinkError::new(LinkErrorKind::Closed));
@@ -49,6 +82,18 @@ impl LinkSender for MemSender {
         }
         if self.stalled.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        self.lanes
+            .begun
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
+            .push((self.lane, message.clone()));
+        if message.len() > self.lanes.hold_over.load(Ordering::SeqCst) {
+            let mut released = self.lanes.released.subscribe();
+            released
+                .wait_for(|released| *released)
+                .await
+                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
         }
         self.tx
             .send(message)
@@ -75,6 +120,8 @@ struct Net {
     inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
     cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
     stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
+    /// The lanes of the links each node dialed, at its end.
+    lane_logs: BTreeMap<usize, Vec<Arc<LaneLog>>>,
     /// The pairs out of range: a dial between them fails.
     apart: BTreeSet<(usize, usize)>,
     /// The pairs whose dial the link layer refuses as untrusted, as TLS refuses a key
@@ -120,6 +167,7 @@ impl Transport for MemTransport {
         let (to_me, from_peer) = mpsc::unbounded_channel();
         let (cut_tx, cut) = watch::channel(false);
         let stalled = Arc::new(AtomicBool::new(false));
+        let lanes = Arc::new(LaneLog::default());
         let mut net = self
             .net
             .lock()
@@ -140,6 +188,8 @@ impl Transport for MemTransport {
                 tx: to_me,
                 cut: cut.clone(),
                 stalled: Arc::new(AtomicBool::new(false)),
+                lane: None,
+                lanes: Arc::new(LaneLog::default()),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -156,6 +206,10 @@ impl Transport for MemTransport {
             .entry(self.me)
             .or_default()
             .push(Arc::clone(&stalled));
+        net.lane_logs
+            .entry(self.me)
+            .or_default()
+            .push(Arc::clone(&lanes));
         Ok(Link {
             peer,
             attachment,
@@ -163,6 +217,8 @@ impl Transport for MemTransport {
                 tx: to_peer,
                 cut: cut.clone(),
                 stalled,
+                lane: None,
+                lanes,
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -196,6 +252,48 @@ fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
         flag.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+fn lane_logs_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult<Vec<Arc<LaneLog>>> {
+    let net = net.lock().map_err(|_| "poisoned")?;
+    Ok(net.lane_logs.get(&dialer).cloned().unwrap_or_default())
+}
+
+/// From now on, a lane of a link `dialer` dialed that begins to send a message longer
+/// than `over` bytes waits until [`release_held`]; what the lanes began before is
+/// forgotten.
+fn hold_messages_over(net: &Arc<Mutex<Net>>, dialer: usize, over: usize) -> TestResult {
+    for log in lane_logs_of(net, dialer)? {
+        log.begun.lock().map_err(|_| "poisoned")?.clear();
+        log.hold_over.store(over, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+fn release_held(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
+    for log in lane_logs_of(net, dialer)? {
+        log.hold_over.store(usize::MAX, Ordering::SeqCst);
+        log.released.send_replace(true);
+    }
+    Ok(())
+}
+
+/// The frames the lane `lane` of the links `dialer` dialed began to send.
+fn begun_on(net: &Arc<Mutex<Net>>, dialer: usize, lane: Lane) -> TestResult<Vec<Frame>> {
+    let mut frames = Vec::new();
+    for log in lane_logs_of(net, dialer)? {
+        for (on, bytes) in log.begun.lock().map_err(|_| "poisoned")?.iter() {
+            if *on == Some(lane) {
+                frames.push(Frame::decode(bytes)?);
+            }
+        }
+    }
+    Ok(frames)
+}
+
+/// The link lane a lane of messaging-proto rides.
+fn link_lane(lane: LaneIndex) -> TestResult<Lane> {
+    Ok(Lane::new(lane.index()).ok_or("a lane past the link's last")?)
 }
 
 /// How a notification or a publish an owner was handed arrived.
@@ -891,6 +989,89 @@ async fn the_65th_pattern_is_refused() -> TestResult {
         .subscribe(pattern("one-more").unwrap())
         .unwrap();
     assert_eq!(running.nodes[0].status().subscriptions, MAX_SUBSCRIPTIONS);
+    Ok(())
+}
+
+/// L19: while a large frame is being written on the ORDERED lane of a link,
+/// Hellos still go out on its LIVENESS lane, so both ends stay adjacent through five
+/// dead intervals. The ORDERED lane is asked for nothing more until that frame is
+/// written: of two publishes of one topic made behind it, the older waits for the
+/// peer and is replaced by the newer, which alone crosses once the lane is free.
+#[tokio::test(start_paused = true)]
+async fn hellos_go_out_on_the_liveness_lane_while_a_large_frame_holds_the_ordered_lane()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (liveness, ordered) = (link_lane(LIVENESS)?, link_lane(ORDERED)?);
+    let topic = Topic::new(b"lanes".to_vec())?;
+    running.nodes[1].subscribe(pattern("lanes")?)?;
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&ids[1]))
+            .await?
+    );
+    running.advance(1_000).await?;
+    hold_messages_over(&net, 0, 1_024)?;
+    let large = vec![7; 4_096];
+    running.nodes[0].notify(ids[1], None, large.clone())?;
+    running.nodes[0].publish(topic.clone(), b"older".to_vec())?;
+    running.nodes[0].publish(topic.clone(), b"newer".to_vec())?;
+    for step in 1..=20 {
+        running.advance(100).await?;
+        for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+            assert!(
+                running.nodes[i].status().adjacent.contains(&peer),
+                "node {i} lost its adjacency {} ms into the hold",
+                step * 100
+            );
+        }
+    }
+    let held = begun_on(&net, 0, ordered)?;
+    assert!(
+        matches!(held.as_slice(), [Frame::Data(data)] if data.payload.as_bytes() == large),
+        "the ORDERED lane began {held:?}"
+    );
+    let hellos = begun_on(&net, 0, liveness)?
+        .into_iter()
+        .filter(|frame| matches!(frame, Frame::Hello(_)))
+        .count();
+    assert!(hellos >= 10, "{hellos} Hellos in 2 s at one every 100 ms");
+    let status = running.nodes[0].status();
+    assert_eq!(
+        (
+            status.publishes_without_subscriber,
+            status.publishes_dropped
+        ),
+        (0, 1),
+        "{status:?}"
+    );
+    assert!(running.delivered.get(1).is_none_or(VecDeque::is_empty));
+
+    release_held(&net, 0)?;
+    assert_eq!(
+        running.next_delivery(1).await?,
+        Delivery {
+            from: Source::Notified { claimed: ids[0] },
+            payload: large,
+        }
+    );
+    assert_eq!(
+        running.next_delivery(1).await?,
+        Delivery {
+            from: published(ids[0], &topic),
+            payload: b"newer".to_vec(),
+        }
+    );
+    running.advance(1_000).await?;
+    assert_eq!(
+        running.delivered.get(1).and_then(VecDeque::front),
+        None,
+        "the older publish crossed too"
+    );
     Ok(())
 }
 

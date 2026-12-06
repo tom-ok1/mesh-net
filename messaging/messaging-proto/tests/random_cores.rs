@@ -14,6 +14,7 @@
 //! `cargo test --release -p messaging-proto --test random_cores -- --ignored --nocapture`.
 //! When a seed differs, diff the trace of that seed between the two builds.
 
+mod lanes;
 mod members;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -664,7 +665,7 @@ impl World {
         let other = 1 - side;
         for _ in 0..frames {
             let now = self.now;
-            let taken = self.core(node)?.poll_transmit(now, link);
+            let taken = lanes::poll_transmit(self.core(node)?, now, link);
             self.record(
                 node,
                 &format!("transmit {link:?} {:?}", taken.as_deref().map(fnv)),
@@ -1172,7 +1173,7 @@ impl World {
         };
         let now = self.now;
         let core = self.core(node)?;
-        let taken = core.poll_transmit(now, link);
+        let taken = lanes::poll_transmit(core, now, link);
         core.link_down(now, link);
         core.receive(now, link, &[0, 1, 2]);
         self.record(

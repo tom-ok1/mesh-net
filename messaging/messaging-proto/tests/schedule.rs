@@ -1,13 +1,15 @@
-//! The queue of a peer, which every link to the peer shares, and the Hellos each link
-//! owes (S1 to S9, S14, S15 and L13), checked by feeding one node hand-made frames and
-//! taking the frames of a link only when the test says the link can send.
+//! The queue of a peer, which every link to the peer shares, the Hellos each link owes
+//! (S1 to S9, S14, S15 and L13) and the lane each kind of frame rides, checked by
+//! feeding one node hand-made frames and taking the frames of a link only when the test
+//! says the link can send.
 
 mod members;
 pub mod node_side;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LinkId, PublishDrop, Run, Time, Timeout,
+    Config, Counters, Diagnostic, Event, LIVENESS, LinkId, ORDERED, PublishDrop, Run, Sending,
+    Time, Timeout,
 };
 use messaging_wire::{
     Class, Data, Frame, Hello, LsaRequest, NeighborList, NodeId, Pattern, Payload, Publish,
@@ -182,6 +184,20 @@ impl Harness {
             frames.push(frame);
         }
         Ok(frames)
+    }
+
+    /// The next frame link `raw` takes now, which it is still sending: its kind, and
+    /// the lane that sends nothing more until the test gives it back in `sent`.
+    fn start(&mut self, raw: u64) -> TestResult<Option<(Sending, &'static str)>> {
+        let Some((sending, bytes)) = self.node.poll_sending(self.now, link(raw)) else {
+            return Ok(None);
+        };
+        Ok(Some((sending, kind(&Frame::decode(&bytes)?))))
+    }
+
+    /// Link `raw` wrote the frame it took with `sending`.
+    fn sent(&mut self, sending: Sending) {
+        self.node.sent(self.now, sending);
     }
 
     fn counters(&self) -> Counters {
@@ -1196,6 +1212,114 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "data"]
+    );
+    Ok(())
+}
+
+/// Node 0 of a star of 3 whose link 1 owes a Hello and has an LSA request, an LSA, a
+/// request and a publish waiting for peer 1.
+fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
+    let mut h = Harness::star(3, config(), &[(1, &["**"])])?;
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.node.handle_timeout(h.now);
+    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    let ask = LsaRequest {
+        origin: h.id(1),
+        held_seq: 1,
+        held_run: PEER_RUN,
+        ttl: 5,
+    };
+    h.node
+        .receive(h.now, link(2), &Frame::LsaRequest(ask).encode());
+    h.node
+        .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
+    h.node
+        .publish(h.now, topic("a")?, payload(b"a"))
+        .ok_or("no publish was made")?;
+    Ok(h)
+}
+
+/// A link's Hello rides the liveness lane alone, its LSA requests, LSAs, messages and
+/// publishes the ordered lane. A lane that is sending a frame offers no other until
+/// the link says that frame is sent: with a Hello and an LSA request on the link, the
+/// link takes nothing more, though an LSA, a request and a publish wait.
+#[test]
+fn a_lane_that_is_sending_offers_nothing_until_its_frame_is_sent() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, first) = h.start(1)?.ok_or("no first frame")?;
+    let (asking, second) = h.start(1)?.ok_or("no second frame")?;
+    assert_eq!((hello.lane(), first), (LIVENESS, "hello"));
+    assert_eq!((asking.lane(), second), (ORDERED, "lsa-request"));
+    assert_eq!(h.start(1)?, None);
+    h.sent(hello);
+    h.sent(asking);
+    Ok(())
+}
+
+/// While the ordered lane sends one long frame, the liveness lane sends every Hello
+/// the link comes to owe; the ordered lane's next frame, the LSA that waited behind
+/// it, follows only once the long one is sent.
+#[test]
+fn hellos_leave_while_the_ordered_lane_is_still_sending() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    let (long, _) = h.start(1)?.ok_or("no LSA request")?;
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.hello(1, true);
+    h.node.handle_timeout(h.now);
+    let (hello, next) = h.start(1)?.ok_or("no second Hello")?;
+    assert_eq!((hello.lane(), next), (LIVENESS, "hello"));
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+
+    h.sent(long);
+    let mut rest = Vec::new();
+    while let Some((sending, kind)) = h.start(1)? {
+        assert_eq!(sending.lane(), ORDERED);
+        h.sent(sending);
+        rest.push(kind);
+    }
+    assert_eq!(rest.first(), Some(&"lsa"), "{rest:?}");
+    Ok(())
+}
+
+/// A lane of one link that is sending does not hold back another link, nor the same
+/// lane of a link that comes up later.
+#[test]
+fn a_lane_that_is_sending_holds_back_its_own_link_only() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    let (other, kind) = h.start(2)?.ok_or("link 2 took nothing")?;
+    assert_eq!((other.lane(), kind), (LIVENESS, "hello"));
+    h.sent(hello);
+    h.sent(other);
+    Ok(())
+}
+
+/// Saying twice that a lane is sent is not possible, and saying it of a link that
+/// has ended changes nothing: the links that remain send as before.
+#[test]
+fn a_frame_sent_on_a_link_that_ended_changes_nothing() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    let (hello, _) = h.start(1)?.ok_or("no Hello")?;
+    h.node.link_down(h.now, link(1));
+    h.sent(hello);
+    assert_eq!(h.start(1)?, None);
+    assert_eq!(h.start(2)?.map(|(_, kind)| kind), Some("hello"));
+    Ok(())
+}
+
+/// A link that has sent each frame before it takes the next takes every kind of
+/// frame in the order of S1: Hello, LSA request, LSA, message, publish.
+#[test]
+fn a_link_that_sends_each_frame_at_once_takes_the_kinds_of_frame_in_their_order() -> TestResult {
+    let mut h = every_kind_waiting_on_link_1()?;
+    assert_eq!(
+        h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "lsa-request", "lsa", "data", "publish"]
     );
     Ok(())
 }

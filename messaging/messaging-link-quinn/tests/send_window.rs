@@ -9,7 +9,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use messaging_link::{LinkReceiver, LinkSender, Transport};
+use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::{
     DEFAULT_SEND_WINDOW, INITIAL_UNACKNOWLEDGED, QuinnConfig, QuinnTransport,
 };
@@ -63,13 +63,20 @@ fn taken_while_unacknowledged(send_window: Option<u64>) -> TestResult<usize> {
             tokio::time::timeout(PATIENCE, b.accept())
         )
     });
-    let mut at_a = dialed??;
+    let at_a = dialed??;
     let at_b = accepted??;
     silent.shutdown_background();
     let taken = sending.block_on(async {
         let mut taken = 0;
         while taken < CEILING {
-            match tokio::time::timeout(STALL, at_a.sender.send(vec![0; MESSAGE])).await {
+            match tokio::time::timeout(
+                STALL,
+                at_a.sender
+                    .lane(Lane::new(0).ok_or("no lane 0")?)
+                    .send(vec![0; MESSAGE]),
+            )
+            .await
+            {
                 Ok(sent) => sent?,
                 Err(_) => break,
             }
@@ -110,7 +117,7 @@ fn a_link_whose_peer_acknowledges_nothing_holds_no_more_than_a_send_window_below
     Ok(())
 }
 
-async fn carry(sender: &mut impl LinkSender) -> Result<(), messaging_link::LinkError> {
+async fn carry(sender: &mut impl LaneSender) -> Result<(), messaging_link::LinkError> {
     loop {
         sender.send(vec![0; MESSAGE]).await?;
     }
@@ -149,11 +156,12 @@ fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
             tokio::time::timeout(PATIENCE, b.accept())
         )
     });
-    let mut at_a = dialed??;
+    let at_a = dialed??;
     let mut at_b = accepted??;
+    let mut lane = at_a.sender.lane(Lane::new(0).ok_or("no lane 0")?);
     sending.block_on(async {
         let carried = tokio::time::timeout(WARM_UP, async {
-            tokio::try_join!(carry(&mut at_a.sender), read(&mut at_b.receiver))
+            tokio::try_join!(carry(&mut lane), read(&mut at_b.receiver))
         })
         .await;
         match carried {
@@ -165,7 +173,14 @@ fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
     let taken = sending.block_on(async {
         let mut taken = 0;
         while taken < CEILING {
-            match tokio::time::timeout(STALL, at_a.sender.send(vec![0; MESSAGE])).await {
+            match tokio::time::timeout(
+                STALL,
+                at_a.sender
+                    .lane(Lane::new(0).ok_or("no lane 0")?)
+                    .send(vec![0; MESSAGE]),
+            )
+            .await
+            {
                 Ok(sent) => sent?,
                 Err(_) => break,
             }

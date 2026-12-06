@@ -7,7 +7,8 @@ use std::num::NonZeroU64;
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_proto::{
-    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LinkKind, StaticId,
+    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LaneIndex, LinkKind,
+    Sending, StaticId,
 };
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
@@ -199,6 +200,55 @@ struct InFlight {
     application: bool,
 }
 
+#[derive(Debug)]
+struct OnAir {
+    seq: u64,
+    micro_bytes_left: u64,
+    frame: Option<InFlight>,
+    sending: Sending,
+}
+
+#[derive(Debug, Default)]
+struct Sender {
+    since_us: u64,
+    on_air: BTreeMap<LaneIndex, OnAir>,
+    wake: Option<Time>,
+}
+
+impl Sender {
+    fn next_done_us(&self, rate: NonZeroU64) -> Option<u64> {
+        let sharing = u64::try_from(self.on_air.len()).unwrap_or(u64::MAX);
+        self.on_air
+            .values()
+            .map(|f| {
+                f.micro_bytes_left
+                    .saturating_mul(sharing)
+                    .div_ceil(rate.get())
+            })
+            .min()
+            .map(|us| self.since_us.saturating_add(us))
+    }
+
+    fn advance(&mut self, to_us: u64, rate: NonZeroU64) -> Vec<OnAir> {
+        let elapsed_us = u128::from(to_us.saturating_sub(self.since_us));
+        let sharing = u128::try_from(self.on_air.len()).unwrap_or(u128::MAX);
+        let crossed = (elapsed_us.saturating_mul(u128::from(rate.get())))
+            .checked_div(sharing)
+            .map_or(0, |micro_bytes| {
+                u64::try_from(micro_bytes).unwrap_or(u64::MAX)
+            });
+        for f in self.on_air.values_mut() {
+            f.micro_bytes_left = f.micro_bytes_left.saturating_sub(crossed);
+        }
+        self.since_us = self.since_us.max(to_us);
+        let (done, on_air): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.on_air)
+            .into_iter()
+            .partition(|(_, f)| f.micro_bytes_left == 0);
+        self.on_air = on_air;
+        done.into_values().collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Cargo {
     Control,
@@ -271,7 +321,7 @@ pub struct Sim {
     waiting: Vec<usize>,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
-    busy_until_us: BTreeMap<(LinkId, usize), u64>,
+    senders: BTreeMap<(LinkId, usize), Sender>,
 }
 
 impl Sim {
@@ -355,7 +405,7 @@ impl Sim {
             waiting: vec![0; n],
             data_fault: None,
             rates: BTreeMap::new(),
-            busy_until_us: BTreeMap::new(),
+            senders: BTreeMap::new(),
         })
     }
 
@@ -489,12 +539,31 @@ impl Sim {
     }
 
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
+        let ends: Vec<usize> = self
+            .senders
+            .keys()
+            .filter(|(id, _)| *id == link)
+            .map(|(_, end)| *end)
+            .collect();
+        if let Some(old) = self.rates.get(&link).copied() {
+            let until_us = if bytes_per_second.is_some() {
+                self.now.as_millis().saturating_mul(1_000)
+            } else {
+                u64::MAX
+            };
+            for end in &ends {
+                self.cross(*end, link, old, until_us);
+            }
+        }
         if let Some(rate) = bytes_per_second {
             self.rates.insert(link, rate);
+            for end in ends {
+                self.drain(end);
+            }
             return;
         }
         self.rates.remove(&link);
-        self.busy_until_us.retain(|(id, _), _| *id != link);
+        self.senders.retain(|(id, _), _| *id != link);
         if let Some(l) = self.links.get(&link).copied() {
             for end in [l.a, l.b] {
                 self.drain(end);
@@ -809,7 +878,7 @@ impl Sim {
         let (a, b) = (l.a, l.b);
         let ends = std::mem::take(&mut l.ends);
         self.in_flight.retain(|_, f| f.link != link);
-        self.busy_until_us.retain(|(id, _), _| *id != link);
+        self.senders.retain(|(id, _), _| *id != link);
         let now = self.now;
         for (end, local) in [a, b].into_iter().zip(ends) {
             if closed_by == Some(end) {
@@ -879,9 +948,14 @@ impl Sim {
 
     pub fn run_until_lsa_quiet(&mut self, max_ms: u64) -> Result<(), Violation> {
         for _ in 0..=max_ms {
+            let on_air = self
+                .senders
+                .values()
+                .flat_map(|s| s.on_air.values().filter_map(|f| f.frame.as_ref()));
             let lsa_in_flight = self
                 .in_flight
                 .values()
+                .chain(on_air)
                 .any(|f| matches!(Frame::decode(&f.bytes), Ok(Frame::Lsa(_))));
             if !lsa_in_flight {
                 return Ok(());
@@ -1566,54 +1640,116 @@ impl Sim {
             return false;
         };
         let now = self.now;
+        let mut fed = false;
+        let Some(rate) = self.rates.get(&link).copied() else {
+            while let Some(on_air) = self.transmit(i, link, local) {
+                fed = true;
+                self.crossed(i, on_air, now);
+            }
+            return fed;
+        };
         let now_us = now.as_millis().saturating_mul(1_000);
         let tick_end_us = now_us.saturating_add(1_000);
-        let mut fed = false;
-        let mut sent = false;
+        self.cross(i, link, rate, now_us);
         loop {
-            let busy_us = self.busy_until_us.get(&(link, i)).copied().unwrap_or(0);
-            if busy_us >= tick_end_us {
-                if sent {
-                    let free = Time::from_millis(busy_us / 1_000);
-                    self.datagrams
-                        .insert((free, self.next_event), Datagram::Free { from: i, link });
-                    self.next_event += 1;
-                }
-                return fed;
+            while let Some(on_air) = self.transmit(i, link, local) {
+                fed = true;
+                let sender = self.senders.entry((link, i)).or_default();
+                sender.on_air.insert(on_air.sending.lane(), on_air);
             }
-            let taken = self
-                .nodes
-                .get_mut(i)
-                .and_then(|core| core.poll_transmit(now, local));
-            let Some(bytes) = taken else {
-                return fed;
-            };
-            fed = true;
-            let frame = Frame::decode(&bytes).ok();
-            if let Some(Frame::Lsa(lsa)) = &frame {
-                self.count_origination(i, lsa.body.origin, lsa.body.seq);
+            match self
+                .senders
+                .get(&(link, i))
+                .and_then(|s| s.next_done_us(rate))
+            {
+                Some(done_us) if done_us < tick_end_us => self.cross(i, link, rate, done_us),
+                _ => break,
             }
-            let cargo = match &frame {
-                Some(Frame::Publish(publish)) => {
-                    Cargo::Publish(publish.body.origin, publish.body.seq)
-                }
-                Some(Frame::Data(data)) => Cargo::Data {
-                    originated: self.id(i) == Some(data.src),
-                },
-                _ => Cargo::Control,
-            };
-            let Some(rate) = self.rates.get(&link).copied() else {
-                self.enqueue(i, link, bytes, cargo, 0);
-                continue;
-            };
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let airtime_us = len.saturating_mul(1_000_000).div_ceil(rate.get());
-            let done_us = busy_us.max(now_us).saturating_add(airtime_us);
-            let sent_in_ms = done_us.div_ceil(1_000).saturating_sub(now.as_millis());
-            self.enqueue(i, link, bytes, cargo, sent_in_ms);
-            self.busy_until_us.insert((link, i), done_us);
-            sent = true;
         }
+        self.wake_when_next_done(i, link, rate);
+        fed
+    }
+
+    fn crossed(&mut self, i: usize, on_air: OnAir, sent: Time) {
+        let OnAir {
+            seq,
+            frame,
+            sending,
+            ..
+        } = on_air;
+        if let Some(frame) = frame {
+            self.launch(seq, frame, sent);
+        }
+        let now = self.now;
+        if let Some(core) = self.nodes.get_mut(i) {
+            core.sent(now, sending);
+        }
+    }
+
+    fn wake_when_next_done(&mut self, i: usize, link: LinkId, rate: NonZeroU64) {
+        let Some(sender) = self.senders.get_mut(&(link, i)) else {
+            return;
+        };
+        let wake = sender
+            .next_done_us(rate)
+            .map(|done_us| Time::from_millis(done_us / 1_000));
+        if sender.wake == wake {
+            return;
+        }
+        sender.wake = wake;
+        if let Some(at) = wake {
+            self.datagrams
+                .insert((at, self.next_event), Datagram::Free { from: i, link });
+            self.next_event += 1;
+        }
+    }
+
+    fn cross(&mut self, i: usize, link: LinkId, rate: NonZeroU64, to_us: u64) {
+        loop {
+            let sender = self.senders.entry((link, i)).or_default();
+            let due_us = sender
+                .next_done_us(rate)
+                .filter(|done_us| *done_us <= to_us);
+            let at_us = due_us.unwrap_or(to_us);
+            let done = sender.advance(at_us, rate);
+            let sent = Time::from_millis(at_us.div_ceil(1_000));
+            for on_air in done {
+                self.crossed(i, on_air, sent);
+            }
+            if due_us.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn transmit(&mut self, i: usize, link: LinkId, local: LinkId) -> Option<OnAir> {
+        let now = self.now;
+        let (sending, bytes) = self
+            .nodes
+            .get_mut(i)
+            .and_then(|core| core.poll_transmit(now, local))?;
+        let frame = Frame::decode(&bytes).ok();
+        if let Some(Frame::Lsa(lsa)) = &frame {
+            self.count_origination(i, lsa.body.origin, lsa.body.seq);
+        }
+        let cargo = match &frame {
+            Some(Frame::Publish(publish)) => Cargo::Publish(publish.body.origin, publish.body.seq),
+            Some(Frame::Data(data)) => Cargo::Data {
+                originated: self.id(i) == Some(data.src),
+            },
+            _ => Cargo::Control,
+        };
+        let seq = self.next_event;
+        self.next_event += 1;
+        let micro_bytes_left = u64::try_from(bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1_000_000);
+        Some(OnAir {
+            seq,
+            micro_bytes_left,
+            frame: self.carry(i, link, bytes, cargo),
+            sending,
+        })
     }
 
     fn count_origination(&mut self, i: usize, origin: NodeId, seq: u64) {
@@ -1816,6 +1952,14 @@ impl Sim {
                 self.drain(to);
             }
             Datagram::Free { from, link } => {
+                let Some(sender) = self
+                    .senders
+                    .get_mut(&(link, from))
+                    .filter(|s| s.wake == Some(now))
+                else {
+                    return;
+                };
+                sender.wake = None;
                 if self.is_running(from) && self.links.get(&link).is_some_and(|l| l.up) {
                     self.drain(from);
                 }
@@ -1946,23 +2090,18 @@ impl Sim {
         self.timers.insert((next, i));
     }
 
-    fn enqueue(
+    fn carry(
         &mut self,
         from: usize,
         link: LinkId,
         bytes: Vec<u8>,
         cargo: Cargo,
-        sending_ms: u64,
-    ) {
-        if !self.links.get(&link).is_some_and(|l| self.carries(l)) {
-            return;
-        }
-        let Some(l) = self.links.get_mut(&link) else {
-            return;
-        };
-        let Some(to) = l.other(from) else {
-            return;
-        };
+    ) -> Option<InFlight> {
+        let to = self
+            .links
+            .get(&link)
+            .filter(|l| self.carries(l))?
+            .other(from)?;
         match cargo {
             Cargo::Publish(origin, seq) => {
                 self.publish_transmissions += 1;
@@ -1977,24 +2116,27 @@ impl Sim {
             }
             Cargo::Control => {}
         }
-        let earliest = self.now.plus_millis(sending_ms).plus_millis(l.latency_ms);
-        let last = if to == l.a {
+        Some(InFlight {
+            to,
+            link,
+            bytes,
+            application: !matches!(cargo, Cargo::Control),
+        })
+    }
+
+    fn launch(&mut self, seq: u64, frame: InFlight, sent: Time) {
+        let Some(l) = self.links.get_mut(&frame.link) else {
+            return;
+        };
+        let earliest = sent.plus_millis(l.latency_ms);
+        let last = if frame.to == l.a {
             &mut l.last_arrival_at_a
         } else {
             &mut l.last_arrival_at_b
         };
         let arrival = earliest.max(*last);
         *last = arrival;
-        self.in_flight.insert(
-            (arrival, self.next_event),
-            InFlight {
-                to,
-                link,
-                bytes,
-                application: !matches!(cargo, Cargo::Control),
-            },
-        );
-        self.next_event += 1;
+        self.in_flight.insert((arrival, seq), frame);
     }
 
     fn hop_distances(&self, start: usize) -> BTreeMap<usize, usize> {

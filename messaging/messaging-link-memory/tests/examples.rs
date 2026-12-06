@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use messaging_link::{LinkError, LinkReceiver, LinkSender, RawTransport};
+use messaging_link::{LaneSender, LinkError, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
 
 #[tokio::test(flavor = "current_thread")]

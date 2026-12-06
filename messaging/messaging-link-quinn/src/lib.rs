@@ -7,11 +7,13 @@ pub use beacon::{
     encode_addr,
 };
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -19,20 +21,26 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Attachment, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
-    Transport,
+    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    MAX_MESSAGE_LEN, PeerKey, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
 
 use congestion::{Gate, QueueDelayFactory};
 
 const SERVER_NAME: &str = "mesh";
-const ALPN: &[u8] = b"mesh/3";
+const ALPN: &[u8] = b"mesh/4";
 const STREAM_PREAMBLE: u8 = 0x6d;
+const HANDSHAKE_LANE: Lane = match Lane::new(0) {
+    Some(lane) => lane,
+    None => panic!("a link has a lane 0"),
+};
+const LENGTH_PREFIX: usize = 4;
+const LINK_ENDED: VarInt = VarInt::from_u32(1);
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
@@ -172,8 +180,14 @@ struct Links {
 }
 
 impl Links {
-    fn transport(&self, factory: QueueDelayFactory) -> Arc<quinn::TransportConfig> {
+    fn transport(
+        &self,
+        factory: QueueDelayFactory,
+        handshake_streams_from_peer: u8,
+    ) -> Arc<quinn::TransportConfig> {
         let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(handshake_streams_from_peer.into());
+        transport.max_concurrent_uni_streams((Lane::COUNT - 1).into());
         transport.max_idle_timeout(Some(self.idle_timeout));
         transport.send_window(self.send_window);
         transport.mtu_discovery_config(None);
@@ -189,7 +203,7 @@ impl Links {
         let factory = QueueDelayFactory::default();
         let gate = factory.gate();
         let mut server = quinn::ServerConfig::with_crypto(self.server_crypto.clone());
-        server.transport_config(self.transport(factory));
+        server.transport_config(self.transport(factory, 0));
         (gate, server)
     }
 
@@ -197,7 +211,7 @@ impl Links {
         let factory = QueueDelayFactory::default();
         let gate = factory.gate();
         let mut client = quinn::ClientConfig::new(self.client_crypto.clone());
-        client.transport_config(self.transport(factory));
+        client.transport_config(self.transport(factory, 1));
         (gate, client)
     }
 }
@@ -345,17 +359,25 @@ fn link(
     recv: RecvStream,
     gate: Arc<Gate>,
 ) -> Link<QuinnSender, QuinnReceiver> {
+    let handshake_lane = Arc::new(tokio::sync::Mutex::new(Some(send)));
     Link {
         peer,
         attachment: attachment_of(connection.remote_address()),
         sender: QuinnSender {
-            stream: send,
-            connection: connection.clone(),
-            gate,
+            outgoing: Arc::new(Outgoing {
+                connection: connection.clone(),
+                gate,
+                lanes: Mutex::new(BTreeMap::from([(HANDSHAKE_LANE, handshake_lane)])),
+            }),
         },
         receiver: QuinnReceiver {
-            stream: recv,
-            _connection: connection,
+            connection,
+            streams: vec![Incoming {
+                stream: recv,
+                reading: Reading::length(),
+            }],
+            lanes: BTreeSet::from([HANDSHAKE_LANE]),
+            first: 0,
         },
     }
 }
@@ -369,14 +391,75 @@ fn attachment_of(remote: SocketAddr) -> Option<Attachment> {
     }
 }
 
+type LaneStream = Arc<tokio::sync::Mutex<Option<SendStream>>>;
+
 #[derive(Debug)]
 pub struct QuinnSender {
-    stream: SendStream,
-    connection: Connection,
-    gate: Arc<Gate>,
+    outgoing: Arc<Outgoing>,
 }
 
-impl QuinnSender {
+#[derive(Debug)]
+pub struct QuinnLane {
+    lane: Lane,
+    stream: LaneStream,
+    outgoing: Arc<Outgoing>,
+}
+
+impl LinkSender for QuinnSender {
+    type Lane = QuinnLane;
+
+    fn lane(&self, lane: Lane) -> QuinnLane {
+        let stream = {
+            let mut lanes = self
+                .outgoing
+                .lanes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(lanes.entry(lane).or_default())
+        };
+        QuinnLane {
+            lane,
+            stream,
+            outgoing: Arc::clone(&self.outgoing),
+        }
+    }
+}
+
+impl LaneSender for QuinnLane {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
+        let len = u32::try_from(message.len())
+            .ok()
+            .filter(|_| message.len() <= MAX_MESSAGE_LEN)
+            .ok_or_else(|| LinkError::new(LinkErrorKind::MessageTooLarge))?;
+        let mut stream = self.stream.lock().await;
+        let (stream, announce) = if let Some(open) = &mut *stream {
+            (open, None)
+        } else {
+            let opened = self
+                .outgoing
+                .connection
+                .open_uni()
+                .await
+                .map_err(transport_error)?;
+            (stream.insert(opened), Some(self.lane.index()))
+        };
+        let framed: Vec<u8> = announce
+            .into_iter()
+            .chain(len.to_be_bytes())
+            .chain(message)
+            .collect();
+        self.outgoing.write(self.lane, stream, &framed).await
+    }
+}
+
+#[derive(Debug)]
+struct Outgoing {
+    connection: Connection,
+    gate: Arc<Gate>,
+    lanes: Mutex<BTreeMap<Lane, LaneStream>>,
+}
+
+impl Outgoing {
     async fn until<T>(&self, ready: impl Fn(&Gate) -> Option<T>) -> Result<T, LinkError> {
         loop {
             let changed = self.gate.changed();
@@ -391,31 +474,24 @@ impl QuinnSender {
             }
         }
     }
-}
 
-impl LinkSender for QuinnSender {
-    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
-        if message.len() > MAX_MESSAGE_LEN {
-            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
-        }
-        let len = u32::try_from(message.len())
-            .map_err(|_| LinkError::new(LinkErrorKind::MessageTooLarge))?;
-        let mut framed = Vec::with_capacity(message.len() + 4);
-        framed.extend_from_slice(&len.to_be_bytes());
-        framed.extend_from_slice(&message);
+    async fn write(
+        &self,
+        lane: Lane,
+        stream: &mut SendStream,
+        framed: &[u8],
+    ) -> Result<(), LinkError> {
+        let share = self.gate.share(lane);
         let mtu = u64::from(self.connection.stats().path.current_mtu);
-        let mut rest = framed.as_slice();
+        let mut rest = framed;
         while !rest.is_empty() {
             let wanted = u64::try_from(rest.len()).unwrap_or(u64::MAX);
             let taken = self
-                .until(|gate| Some(gate.take(wanted, mtu)).filter(|&taken| taken > 0))
+                .until(|_| Some(share.take(wanted, mtu)).filter(|&taken| taken > 0))
                 .await?;
             let (piece, after) = rest.split_at(usize::try_from(taken).unwrap_or(rest.len()));
             let sent = self.gate.sent();
-            self.stream
-                .write_all(piece)
-                .await
-                .map_err(transport_error)?;
+            stream.write_all(piece).await.map_err(transport_error)?;
             self.until(|gate| (gate.sent() >= sent.saturating_add(taken)).then_some(()))
                 .await?;
             rest = after;
@@ -426,28 +502,138 @@ impl LinkSender for QuinnSender {
 
 #[derive(Debug)]
 pub struct QuinnReceiver {
+    connection: Connection,
+    streams: Vec<Incoming>,
+    lanes: BTreeSet<Lane>,
+    first: usize,
+}
+
+#[derive(Debug)]
+struct Incoming {
     stream: RecvStream,
-    _connection: Connection,
+    reading: Reading,
+}
+
+#[derive(Debug)]
+enum Reading {
+    Lane,
+    Length {
+        prefix: [u8; LENGTH_PREFIX],
+        filled: usize,
+    },
+    Message {
+        message: Vec<u8>,
+        filled: usize,
+    },
+}
+
+impl Reading {
+    fn length() -> Self {
+        Self::Length {
+            prefix: [0; LENGTH_PREFIX],
+            filled: 0,
+        }
+    }
+}
+
+impl Incoming {
+    fn poll_message(
+        &mut self,
+        cx: &mut Context<'_>,
+        lanes: &mut BTreeSet<Lane>,
+    ) -> Poll<Result<Vec<u8>, LinkError>> {
+        loop {
+            let next = match &mut self.reading {
+                Reading::Lane => {
+                    let mut index = [0u8];
+                    ready!(poll_fill(&mut self.stream, cx, &mut index, &mut 0))?;
+                    let [index] = index;
+                    if !Lane::new(index).is_some_and(|lane| lanes.insert(lane)) {
+                        return Poll::Ready(Err(LinkError::new(LinkErrorKind::Transport)));
+                    }
+                    Reading::length()
+                }
+                Reading::Length { prefix, filled } => {
+                    ready!(poll_fill(&mut self.stream, cx, prefix, filled))?;
+                    let len = usize::try_from(u32::from_be_bytes(*prefix))
+                        .ok()
+                        .filter(|&len| len <= MAX_MESSAGE_LEN)
+                        .ok_or_else(|| LinkError::new(LinkErrorKind::MessageTooLarge))?;
+                    Reading::Message {
+                        message: vec![0; len],
+                        filled: 0,
+                    }
+                }
+                Reading::Message { message, filled } => {
+                    ready!(poll_fill(&mut self.stream, cx, message, filled))?;
+                    let message = std::mem::take(message);
+                    self.reading = Reading::length();
+                    return Poll::Ready(Ok(message));
+                }
+            };
+            self.reading = next;
+        }
+    }
+}
+
+fn poll_fill(
+    stream: &mut RecvStream,
+    cx: &mut Context<'_>,
+    buffer: &mut [u8],
+    filled: &mut usize,
+) -> Poll<Result<(), LinkError>> {
+    while let Some(rest) = buffer.get_mut(*filled..).filter(|rest| !rest.is_empty()) {
+        match ready!(stream.poll_read(cx, rest)) {
+            Ok(0) => return Poll::Ready(Err(LinkError::new(LinkErrorKind::Transport))),
+            Ok(read) => *filled = filled.saturating_add(read),
+            Err(error) => return Poll::Ready(Err(transport_error(error))),
+        }
+    }
+    Poll::Ready(Ok(()))
+}
+
+impl QuinnReceiver {
+    async fn receive(&mut self) -> Result<Vec<u8>, LinkError> {
+        let Self {
+            connection,
+            streams,
+            lanes,
+            first,
+        } = self;
+        let accepting = connection.accept_uni();
+        tokio::pin!(accepting);
+        std::future::poll_fn(|cx| {
+            while let Poll::Ready(accepted) = accepting.as_mut().poll(cx) {
+                streams.push(Incoming {
+                    stream: accepted.map_err(transport_error)?,
+                    reading: Reading::Lane,
+                });
+                accepting.set(connection.accept_uni());
+            }
+            let count = streams.len();
+            for offset in 0..count {
+                let index = first.wrapping_add(offset) % count;
+                let Some(incoming) = streams.get_mut(index) else {
+                    continue;
+                };
+                if let Poll::Ready(message) = incoming.poll_message(cx, lanes) {
+                    *first = index.wrapping_add(1);
+                    return Poll::Ready(message);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 impl LinkReceiver for QuinnReceiver {
     async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-        let mut len = [0u8; 4];
-        self.stream
-            .read_exact(&mut len)
-            .await
-            .map_err(transport_error)?;
-        let len = usize::try_from(u32::from_be_bytes(len))
-            .map_err(|_| LinkError::new(LinkErrorKind::MessageTooLarge))?;
-        if len > MAX_MESSAGE_LEN {
-            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
+        let received = self.receive().await;
+        if received.is_err() {
+            self.connection.close(LINK_ENDED, b"link ended");
         }
-        let mut message = vec![0u8; len];
-        self.stream
-            .read_exact(&mut message)
-            .await
-            .map_err(transport_error)?;
-        Ok(message)
+        received
     }
 }
 
