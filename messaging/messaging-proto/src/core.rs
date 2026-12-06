@@ -81,6 +81,12 @@ impl std::error::Error for CoreConfigError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unsubscribed {
+    pub held: bool,
+    pub dropped: usize,
+}
+
 #[derive(Debug)]
 pub struct Core {
     node: Node,
@@ -293,14 +299,14 @@ impl Core {
         seq
     }
 
-    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<bool, TooManySubscriptions> {
         let result = self.node.subscribe(now, pattern);
         self.settle(now);
         result
     }
 
-    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> usize {
-        self.node.unsubscribe(now, pattern);
+    pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> Unsubscribed {
+        let held = self.node.unsubscribe(now, pattern);
         self.settle(now);
         let queued = self.events.len();
         let node = &self.node;
@@ -308,7 +314,10 @@ impl Core {
             Event::Published { topic, .. } => node.subscriptions().any(|held| held.matches(topic)),
             _ => true,
         });
-        queued - self.events.len()
+        Unsubscribed {
+            held,
+            dropped: queued - self.events.len(),
+        }
     }
 
     #[must_use]

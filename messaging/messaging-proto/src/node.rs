@@ -276,23 +276,25 @@ impl Node {
         &mut self,
         now: Time,
         pattern: Pattern,
-    ) -> Result<(), TooManySubscriptions> {
+    ) -> Result<bool, TooManySubscriptions> {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
             return Err(TooManySubscriptions);
         }
         self.at(now);
-        self.held.insert(pattern);
+        let new = self.held.insert(pattern);
         self.after_subscription_change(now);
         self.settle();
-        Ok(())
+        Ok(new)
     }
 
-    pub(crate) fn unsubscribe(&mut self, now: Time, pattern: &Pattern) {
+    pub(crate) fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> bool {
         self.at(now);
-        if self.held.remove(pattern) {
+        let held = self.held.remove(pattern);
+        if held {
             self.after_subscription_change(now);
         }
         self.settle();
+        held
     }
 
     pub(crate) fn subscriptions(&self) -> impl Iterator<Item = &Pattern> {

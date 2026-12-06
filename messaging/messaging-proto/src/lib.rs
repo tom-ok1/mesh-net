@@ -10,7 +10,7 @@ mod time;
 mod tree;
 mod window;
 
-pub use self::core::{Core, CoreConfig, CoreConfigError, CoreOutput, Refused};
+pub use self::core::{Core, CoreConfig, CoreConfigError, CoreOutput, Refused, Unsubscribed};
 pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{

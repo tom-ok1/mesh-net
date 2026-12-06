@@ -427,24 +427,20 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
 
     fn subscribe(&mut self, pattern: Pattern) -> Result<(), RequestError> {
         let _node = self.span.clone().entered();
-        let new =
-            (!self.core.subscriptions().any(|held| *held == pattern)).then(|| pattern.clone());
-        let result = self
+        let new = self
             .core
-            .subscribe(self.clock.now(), pattern)
-            .map_err(|_| RequestError::TooManySubscriptions);
-        if let (Ok(()), Some(pattern)) = (&result, new) {
+            .subscribe(self.clock.now(), pattern.clone())
+            .map_err(|_| RequestError::TooManySubscriptions)?;
+        if new {
             info!(pattern = %pattern, "pattern subscribed");
         }
         self.flush();
-        result
+        Ok(())
     }
 
     fn unsubscribe(&mut self, pattern: &Pattern) {
         let _node = self.span.clone().entered();
-        let held = self.core.subscriptions().any(|p| p == pattern);
-        self.core.unsubscribe(self.clock.now(), pattern);
-        if held {
+        if self.core.unsubscribe(self.clock.now(), pattern).held {
             info!(pattern = %pattern, "pattern unsubscribed");
         }
         self.flush();

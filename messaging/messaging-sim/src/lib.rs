@@ -1124,7 +1124,7 @@ impl Sim {
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
         if let (Some(core), Some(waiting)) = (self.nodes.get_mut(i), self.waiting.get_mut(i)) {
-            let dropped = core.unsubscribe(now, pattern);
+            let dropped = core.unsubscribe(now, pattern).dropped;
             *waiting = waiting.saturating_sub(dropped);
         }
         self.drain(i);

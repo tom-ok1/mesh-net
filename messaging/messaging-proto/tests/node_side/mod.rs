@@ -209,11 +209,11 @@ impl NodeSide {
     }
 
     pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
-        self.core.subscribe(now, pattern)
+        self.core.subscribe(now, pattern).map(|_| ())
     }
 
     pub fn unsubscribe(&mut self, now: Time, pattern: &Pattern) -> usize {
-        self.core.unsubscribe(now, pattern)
+        self.core.unsubscribe(now, pattern).dropped
     }
 
     #[must_use]

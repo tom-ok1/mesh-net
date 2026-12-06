@@ -113,3 +113,47 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
     assert_eq!(core.counters().links_refused, 1);
     Ok(())
 }
+
+fn alone() -> TestResult<Core> {
+    let trusted = members::members(&[1, 2])?;
+    Ok(Core::new(
+        CoreConfig {
+            key: NodeKey::new([1; 32], &trusted)?,
+            members: trusted,
+            protocol: TIGHT,
+            peering: PEERING,
+            started_ms: 1,
+            run: Run::from_raw(1),
+            rng_seed: 1,
+        },
+        Time::ZERO,
+    )?)
+}
+
+#[test]
+fn a_subscribe_says_whether_the_pattern_is_newly_held() -> TestResult {
+    let mut core = alone()?;
+    let pattern: messaging_wire::Pattern = "a/**".parse()?;
+
+    assert!(core.subscribe(Time::ZERO, pattern.clone())?);
+    assert!(
+        !core.subscribe(Time::ZERO, pattern)?,
+        "a pattern already held was reported as new"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unsubscribe_says_whether_the_pattern_was_held() -> TestResult {
+    let mut core = alone()?;
+    let pattern: messaging_wire::Pattern = "a/**".parse()?;
+
+    assert!(!core.unsubscribe(Time::ZERO, &pattern).held);
+    core.subscribe(Time::ZERO, pattern.clone())?;
+    assert!(core.unsubscribe(Time::ZERO, &pattern).held);
+    assert!(
+        !core.unsubscribe(Time::ZERO, &pattern).held,
+        "a pattern already dropped was reported as held"
+    );
+    Ok(())
+}
