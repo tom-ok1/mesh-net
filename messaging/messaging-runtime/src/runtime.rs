@@ -7,7 +7,7 @@ use std::time::Duration;
 use messaging_identity::Membership;
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, NoBeacon, Transport,
+    LinkReceiver, LinkSender, NoBeacon, Preference, Transport,
 };
 use messaging_proto::{
     AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, DialFailure, DialTarget, LANES,
@@ -286,6 +286,10 @@ fn id_of(attachment: Attachment) -> AttachmentId {
 
 fn attachment_of(id: AttachmentId) -> Attachment {
     Attachment::from_index(id.as_raw())
+}
+
+fn preference_of(preference: Preference) -> messaging_proto::Preference {
+    messaging_proto::Preference::from_raw(preference.value())
 }
 
 pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
@@ -713,9 +717,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         match event {
             Input::Up { link, kind } => {
                 let attachment = link.attachment.map(id_of);
+                let preference = preference_of(link.preference);
                 match self
                     .core
-                    .link_up(now, link.peer.as_bytes(), attachment, kind)
+                    .link_up(now, link.peer.as_bytes(), attachment, preference, kind)
                 {
                     Ok((id, peer)) => self.attach(id, peer, link, kind),
                     Err(Refused::Untrusted) => {
@@ -760,6 +765,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             peer = %peer,
             link = id.as_raw(),
             source = source(kind),
+            preference = link.preference.value(),
             reason = Empty,
         );
         info!(parent: &span, "link up");
@@ -812,9 +818,18 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 self.core
                     .receive_announcement(now, id_of(attachment), &bytes);
             }
-            BeaconEvent::AttachmentUp { attachment, addrs } => {
+            BeaconEvent::AttachmentUp {
+                attachment,
+                addrs,
+                preference,
+            } => {
                 if let Ok(addrs) = AddrList::new(addrs) {
-                    self.core.attachment_up(now, id_of(attachment), addrs);
+                    self.core.attachment_up(
+                        now,
+                        id_of(attachment),
+                        preference_of(preference),
+                        addrs,
+                    );
                 }
             }
             BeaconEvent::AttachmentDown { attachment } => {

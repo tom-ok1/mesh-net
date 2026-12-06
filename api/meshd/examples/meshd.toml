@@ -112,6 +112,20 @@ link_publish_bytes = 1048576
 # A link carries at most this much a round trip, so a fast path with a long
 # delay needs at least its rate times its round trip.
 send_window = 1048576
+# A preference for each interface, by name, higher first: of the links to one
+# neighbour, the one over the interface of the highest preference carries what
+# waits for the neighbour. Each end picks for what it sends from its own list.
+# An interface not listed has 0, so a negative number ranks below it. Only a
+# link between IPv6 link-local addresses, as discovery makes, knows its
+# interface; a link to an IPv4, a global or a loopback address has 0 whatever
+# is listed. Discovery dials a neighbour again over an interface it hears the
+# neighbour on when its own list ranks that interface above every link it has
+# to the neighbour, and keeps those links to fall back on. A publish the old
+# link was still carrying when the new one takes over arrives late and out of
+# order. A name is looked up as each interface and each link comes up, so an
+# interface that is made again keeps its preference:
+#   interface_preference = { eth0 = 10, wlan0 = 1 }
+interface_preference = {}
 
 [log]
 # What to log on stderr, as RUST_LOG takes it: "info", "meshd=debug,warn",

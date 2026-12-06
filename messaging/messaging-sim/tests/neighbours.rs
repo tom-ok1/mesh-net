@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use messaging_proto::{Config, PeeringConfig};
-use messaging_sim::{Event, MediumKind, Sim, Violation};
+use messaging_proto::{Config, LinkId, PeeringConfig};
+use messaging_sim::{Event, MediumKind, Preference, Sim, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
@@ -455,6 +455,203 @@ fn a_static_link_refused_for_its_key_is_redialed_only_at_the_longest_backoff() -
         assert!(
             sim.linked_peers(0).contains(&1),
             "seed {seed}: the link did not come back within the longest backoff"
+        );
+    }
+    Ok(())
+}
+
+/// The preference of medium eth0 at a node that ranks it above wlan0, whose
+/// preference is the default.
+const ETH0: Preference = Preference::from_raw(10);
+
+/// Two nodes on medium wlan0 alone, linked over it; then attached to medium eth0 too,
+/// at the preference `ranks` gives each, and settled again. Gives the sim, wlan0, eth0
+/// and how many dials the attachment to eth0 led to.
+fn heard_on_eth0_last(
+    seed: u64,
+    ranks: [Preference; 2],
+) -> Result<(Sim, usize, usize, u64), String> {
+    let mut sim = at(
+        seed,
+        Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
+    )?;
+    let wlan0 = sim.add_medium(MediumKind::Switched);
+    let eth0 = sim.add_medium(MediumKind::Switched);
+    sim.attach(0, wlan0);
+    sim.attach(1, wlan0);
+    at(seed, settled(&mut sim, SETTLE_MS))?;
+    let media: Vec<Option<usize>> = sim.links_between(0, 1).iter().map(|(_, m)| *m).collect();
+    assert_eq!(media, [Some(wlan0)], "seed {seed}: linked over wlan0 alone");
+    let before = sim.dial_attempts(0, 1);
+    for (node, rank) in ranks.into_iter().enumerate() {
+        sim.attach_with_preference(node, eth0, rank);
+    }
+    at(seed, settled(&mut sim, SETTLE_MS))?;
+    let dials = sim.dial_attempts(0, 1) - before;
+    Ok((sim, wlan0, eth0, dials))
+}
+
+/// The link between nodes 0 and 1 over `medium`, if one is up.
+fn link_over(sim: &Sim, medium: usize) -> Option<LinkId> {
+    sim.links_between(0, 1)
+        .into_iter()
+        .find(|(_, on)| *on == Some(medium))
+        .map(|(link, _)| link)
+}
+
+/// The links each of nodes 0 and 1 sends the other what waits for it over.
+fn next_hops(sim: &Sim) -> [Option<LinkId>; 2] {
+    [(0, 1), (1, 0)].map(|(from, to)| sim.id(to).and_then(|to| sim.next_hop(from, &to)))
+}
+
+/// The most dials of a peer whose every dial fails in `window_ms`, each waiting at
+/// least half its base, the base doubling from `backoff_min_ms` up to
+/// `backoff_max_ms`, with one dial at once besides.
+fn backed_off_dial_bound(window_ms: u64) -> u64 {
+    let mut base = DISCOVERY.backoff_min_ms;
+    let (mut waited, mut dials) = (0, 1);
+    while waited + base / 2 <= window_ms {
+        waited += base / 2;
+        dials += 1;
+        base = (base * 2).min(DISCOVERY.backoff_max_ms);
+    }
+    dials
+}
+
+/// Two nodes linked over wlan0 that both rank eth0 above it, attached to eth0 at the
+/// same moment: the first to hear the other there dials it, and they end with one link
+/// over each medium, eth0's the next hop both ways. Once eth0 is cut at node 1,
+/// the next hop both ways is the link over wlan0 after the dead interval, delivery goes
+/// on, and node 0's dials of node 1 over eth0, which it still holds for its linked
+/// peer, back off: over 20 seeds.
+#[test]
+fn two_nodes_heard_on_a_more_preferred_medium_last_link_over_it_and_fall_back_when_it_is_cut()
+-> Result<(), String> {
+    let window_ms = 60_000;
+    for seed in 0..20 {
+        let (mut sim, wlan0, eth0, _) = heard_on_eth0_last(seed, [ETH0, ETH0])?;
+        let over_eth0 = link_over(&sim, eth0);
+        assert!(over_eth0.is_some(), "seed {seed}: no link over eth0");
+        assert_eq!(sim.links_between(0, 1).len(), 2, "seed {seed}");
+        assert_eq!(next_hops(&sim), [over_eth0; 2], "seed {seed}");
+
+        sim.detach(1, eth0);
+        let before = sim.dial_attempts(0, 1);
+        at(seed, sim.run_for(2 * Config::default().dead_interval_ms))?;
+        let over_wlan0 = link_over(&sim, wlan0);
+        assert!(
+            over_wlan0.is_some(),
+            "seed {seed}: the link over wlan0 was lost"
+        );
+        assert_eq!(sim.links_between(0, 1).len(), 1, "seed {seed}");
+        assert_eq!(next_hops(&sim), [over_wlan0; 2], "seed {seed}");
+        at(seed, delivers(&mut sim, 0, 1))?;
+        at(seed, delivers(&mut sim, 1, 0))?;
+        at(seed, sim.run_for(window_ms))?;
+        let redials = sim.dial_attempts(0, 1) - before;
+        let bound = backed_off_dial_bound(window_ms + 2 * Config::default().dead_interval_ms);
+        assert!(
+            redials <= bound,
+            "seed {seed}: {redials} dials over a cut eth0, bound {bound}"
+        );
+        at(seed, sim.check_links_maximal())?;
+    }
+    Ok(())
+}
+
+/// Of two nodes linked over wlan0 only one ranks eth0 above it, the one with the lower
+/// id or the one with the higher: that one dials the other over eth0 when it hears it
+/// there, whichever its id, and sends over the new link, while the other, to which
+/// both links have one preference, keeps sending over wlan0, the link selected first:
+/// over 20 seeds.
+#[test]
+fn of_two_nodes_only_the_one_that_ranks_a_medium_higher_dials_over_it_and_sends_over_it()
+-> Result<(), String> {
+    for seed in 0..20 {
+        for ranking_lower in [true, false] {
+            let probe = at(
+                seed,
+                Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
+            )?;
+            let lower = usize::from(probe.id(1) < probe.id(0));
+            let ranking = if ranking_lower { lower } else { 1 - lower };
+            let mut ranks = [Preference::default(); 2];
+            if let Some(rank) = ranks.get_mut(ranking) {
+                *rank = ETH0;
+            }
+            let (sim, wlan0, eth0, dials) = heard_on_eth0_last(seed, ranks)?;
+            let case = format!("seed {seed}, node {ranking} ranks eth0, lower id {lower}");
+            assert_eq!(dials, 1, "{case}");
+            let mut expected = [link_over(&sim, wlan0); 2];
+            if let Some(hop) = expected.get_mut(ranking) {
+                *hop = link_over(&sim, eth0);
+            }
+            assert!(expected.iter().all(Option::is_some), "{case}: {expected:?}");
+            assert_eq!(next_hops(&sim), expected, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A node that alone ranks eth0, crashed, forgotten and revived, is attached to both
+/// media again at their preferences: it ends linked over eth0 and sending over it,
+/// whichever medium its first link after the restart took: over 20 seeds, the ranking
+/// node the lower id and the higher.
+#[test]
+fn a_node_that_ranks_a_medium_higher_links_over_it_again_after_a_restart() -> Result<(), String> {
+    for seed in 0..20 {
+        for ranking in [0, 1] {
+            let mut ranks = [Preference::default(); 2];
+            if let Some(rank) = ranks.get_mut(ranking) {
+                *rank = ETH0;
+            }
+            let (mut sim, _, eth0, _) = heard_on_eth0_last(seed, ranks)?;
+            sim.crash(ranking);
+            at(seed, sim.run_for(DISCOVERY.expiry_ms + SETTLE_MS))?;
+            at(seed, sim.revive(ranking))?;
+            at(seed, settled(&mut sim, SETTLE_MS))?;
+            let case = format!("seed {seed}, node {ranking} ranks eth0");
+            let over_eth0 = link_over(&sim, eth0);
+            assert!(over_eth0.is_some(), "{case}: no link over eth0");
+            let hops = next_hops(&sim);
+            assert_eq!(hops.get(ranking).copied().flatten(), over_eth0, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The check that links are maximal flags two links between a pair over one medium, or
+/// over two of which neither end prefers one, as with one preference everywhere it
+/// flags any two links between a pair; a static link both ends prefer beside a
+/// discovered one is no violation.
+#[test]
+fn two_links_between_a_pair_violate_the_check_unless_an_end_prefers_one() -> Result<(), String> {
+    let seed = 0;
+    for (fixtures, preference, flagged) in [
+        (false, Preference::default(), true),
+        (false, ETH0, false),
+        (true, ETH0, true),
+    ] {
+        let mut sim = at(
+            seed,
+            Sim::with_peering(seed, 2, Config::default(), DISCOVERY),
+        )?;
+        if fixtures {
+            sim.connect(0, 1);
+        } else {
+            let wlan0 = sim.add_medium(MediumKind::Switched);
+            sim.attach(0, wlan0);
+            sim.attach(1, wlan0);
+            at(seed, settled(&mut sim, SETTLE_MS))?;
+        }
+        sim.connect_with_preference(0, 1, preference);
+        at(seed, sim.run_for(1_000))?;
+        assert_eq!(sim.links_between(0, 1).len(), 2);
+        assert_eq!(
+            sim.check_links_maximal().is_err(),
+            flagged,
+            "a static link of {preference:?} beside a {} one",
+            if fixtures { "static" } else { "discovered" }
         );
     }
     Ok(())

@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use coordination_node::{MemberRecord, MeshId, Tuning};
+use coordination_node::{MemberRecord, MeshId, Preference, Tuning};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
@@ -71,6 +72,8 @@ struct ProtocolSection {
 #[serde(deny_unknown_fields, default)]
 struct LinkSection {
     send_window: Option<u64>,
+    #[serde(deserialize_with = "interface_preference")]
+    interface_preference: Option<BTreeMap<String, Preference>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -109,6 +112,34 @@ fn records<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<MemberRecor
                 .map_err(|e| D::Error::custom(format!("{text:?} is not a member record: {e}")))
         })
         .collect()
+}
+
+const LONGEST_INTERFACE_NAME: usize = 15;
+
+fn interface_preference<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, Preference>>, D::Error> {
+    BTreeMap::<String, i32>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(name, preference)| {
+            if can_name_an_interface(&name) {
+                Ok((name, Preference::new(preference)))
+            } else {
+                Err(D::Error::custom(format!(
+                    "{name:?} cannot name an interface: 1 to {LONGEST_INTERFACE_NAME} bytes, \
+                     without spaces, '/' or ':'"
+                )))
+            }
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+fn can_name_an_interface(name: &str) -> bool {
+    (1..=LONGEST_INTERFACE_NAME).contains(&name.len())
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == ':')
 }
 
 fn set<T>(slot: &mut T, value: Option<T>) {
@@ -164,6 +195,10 @@ impl File {
         let runtime = &mut tuning.runtime;
         set(&mut runtime.interface_poll_ms, discovery.interface_poll_ms);
         set(&mut tuning.link_send_window, self.link.send_window);
+        set(
+            &mut tuning.interface_preference,
+            self.link.interface_preference.clone(),
+        );
         tuning
     }
 }
@@ -358,6 +393,46 @@ mod tests {
         tuning.neighbours.backoff_max_ms = 9_000;
         tuning.neighbours.probe_max_ms = 1_000;
         assert_eq!(run.tuning, tuning);
+    }
+
+    #[test]
+    fn the_interface_preference_under_link_gives_each_interface_it_names_its_preference() {
+        let inline = format!(
+            "{NODE}[link]\ninterface_preference = {{ eth0 = 10, wlan0 = -5, \"eth0.100\" = 3 }}\n"
+        );
+        let header =
+            format!("{NODE}[link.interface_preference]\neth0 = 10\nwlan0 = -5\n\"eth0.100\" = 3\n");
+        let expected = BTreeMap::from([
+            ("eth0".to_owned(), Preference::new(10)),
+            ("eth0.100".to_owned(), Preference::new(3)),
+            ("wlan0".to_owned(), Preference::new(-5)),
+        ]);
+        for text in [inline, header] {
+            let run = resolved(RunArgs::default(), &text).unwrap();
+            assert_eq!(run.tuning.interface_preference, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_interface_preference_that_is_no_integer_or_names_no_possible_interface_is_refused() {
+        for (entry, needle) in [
+            ("eth0 = \"fast\"", "line 2"),
+            ("eth0 = 2147483648", "line 2"),
+            ("eth0 = 1.5", "line 2"),
+            ("\"\" = 1", "\"\" cannot name an interface"),
+            ("\"eth0 \" = 1", "\"eth0 \" cannot name an interface"),
+            ("\"en0:1\" = 1", "\"en0:1\" cannot name an interface"),
+            ("\"wl/an0\" = 1", "\"wl/an0\" cannot name an interface"),
+            (
+                "sixteen_bytes_00 = 1",
+                "\"sixteen_bytes_00\" cannot name an interface",
+            ),
+        ] {
+            let text = format!("[link]\ninterface_preference = {{ {entry} }}\n");
+            let reason = File::parse(&text).expect_err(&text).to_string();
+            assert!(reason.contains(needle), "{text}: {reason}");
+        }
+        assert!(File::parse("[link]\ninterface_preference = { fifteen_bytes_0 = 1 }\n").is_ok());
     }
 
     #[test]

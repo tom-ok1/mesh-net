@@ -11,7 +11,9 @@ use model::Counters;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
-use crate::node::{self, CloseReason, LinkId, Node, Run, Sending, TooManySubscriptions};
+use crate::node::{
+    self, CloseReason, LinkId, Node, Preference, Run, Sending, TooManySubscriptions,
+};
 use crate::peering::{
     AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
     PeeringOutput, StaticId,
@@ -138,6 +140,7 @@ impl Core {
         now: Time,
         key: &[u8; 32],
         attachment: Option<AttachmentId>,
+        preference: Preference,
         kind: LinkKind,
     ) -> Result<(LinkId, NodeId), Refused> {
         let reached = self
@@ -166,7 +169,7 @@ impl Core {
             return Err(Refused::NeighbourLimit { peer });
         };
         self.next_link += 1;
-        self.node.link_up(now, id, link);
+        self.node.link_up(now, id, link.with_preference(preference));
         self.settle(now);
         Ok((id, peer))
     }
@@ -187,9 +190,15 @@ impl Core {
         self.settle(now);
     }
 
-    pub fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
+    pub fn attachment_up(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        preference: Preference,
+        addrs: AddrList,
+    ) {
         self.peering
-            .attachment_up(now, attachment, addrs, self.node.links());
+            .attachment_up(now, attachment, preference, addrs, self.node.links());
         self.settle(now);
     }
 

@@ -4,7 +4,7 @@ use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
 use super::{AttachmentId, DialFailure, DialTarget, Peering, PeeringConfig, PeeringOutput};
-use crate::node::Links;
+use crate::node::{Links, Preference};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -64,6 +64,7 @@ fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
     d.attachment_up(
         Time::ZERO,
         ATTACHMENT,
+        Preference::default(),
         addrs(&format!("addr-{seed}"))?,
         &Links::default(),
     );
@@ -215,6 +216,7 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     d.attachment_up(
         Time::ZERO,
         ATTACHMENT2,
+        Preference::default(),
         addrs("mine-on-2")?,
         &Links::default(),
     );
@@ -271,7 +273,13 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
 fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_ignored() -> TestResult
 {
     let mut d = discovery(1, &[1])?;
-    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("on-2")?, &Links::default());
+    d.attachment_up(
+        Time::ZERO,
+        ATTACHMENT2,
+        Preference::default(),
+        addrs("on-2")?,
+        &Links::default(),
+    );
     let out = drain(&mut d);
     let on2 = out
         .iter()

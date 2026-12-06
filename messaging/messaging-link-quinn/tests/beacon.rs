@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 use std::net::{Ipv6Addr, SocketAddrV6};
 
-#[cfg(target_os = "macos")]
-use messaging_link::BeaconEvent;
 use messaging_link::{Attachment, Beacon};
+#[cfg(target_os = "macos")]
+use messaging_link::{BeaconEvent, Preference};
 use messaging_link_quinn::{
     BeaconConfig, InterfaceSelection, LinkLocalBeacon, decode_addr, encode_addr,
 };
@@ -22,7 +22,7 @@ fn config(interfaces: &[&str], port: u16, quic_port: u16) -> BeaconConfig {
     BeaconConfig {
         interfaces: InterfaceSelection::Named(interfaces.iter().map(|s| (*s).to_owned()).collect()),
         port,
-        quic_port,
+        ..BeaconConfig::new(quic_port)
     }
 }
 
@@ -68,10 +68,16 @@ async fn drain(beacon: &LinkLocalBeacon) -> TestResult<Vec<BeaconEvent>> {
 async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once() {
     let beacon = LinkLocalBeacon::bind(config(&["lo0"], 47_721, 7_101)).unwrap();
     beacon.rescan().await.unwrap();
-    let BeaconEvent::AttachmentUp { attachment, addrs } = next(&beacon).await.unwrap() else {
+    let BeaconEvent::AttachmentUp {
+        attachment,
+        addrs,
+        preference,
+    } = next(&beacon).await.unwrap()
+    else {
         panic!("expected AttachmentUp");
     };
     assert_ne!(attachment.index(), 0);
+    assert_eq!(preference, Preference::default());
     assert_eq!(
         addrs,
         vec![encode_addr(SocketAddr::from((LO0_LINK_LOCAL, 7_101)))]
@@ -93,6 +99,32 @@ async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once()
         (attachment, b"marker".to_vec()),
         "an unchanged interface was reported again"
     );
+}
+
+/// The preference an attachment comes up with is the one the beacon's table gives
+/// its interface by name, as a link over it gets, else the default.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rescan_reports_lo0_with_the_preference_the_table_gives_it_by_name() -> TestResult<()> {
+    for (table, expected) in [
+        (&[("lo0", 7), ("en0", 3)][..], Preference::new(7)),
+        (&[("en0", 3)][..], Preference::default()),
+    ] {
+        let beacon = LinkLocalBeacon::bind(BeaconConfig {
+            interface_preference: table
+                .iter()
+                .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
+                .collect(),
+            ..config(&["lo0"], 47_726, 7_101)
+        })?;
+        beacon.rescan().await?;
+        let event = next(&beacon).await?;
+        let BeaconEvent::AttachmentUp { preference, .. } = event else {
+            return Err(format!("expected AttachmentUp, got {event:?}").into());
+        };
+        assert_eq!(preference, expected, "table {table:?}");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

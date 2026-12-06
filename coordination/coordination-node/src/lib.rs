@@ -20,8 +20,8 @@ pub use coordination_proto::{
 use coordination_proto::{Engine, Output, RequestTag};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, Issuer, MemberRecord, MeshId, Notice,
-    Notices, PeeringConfig, RecordTextError, RuntimeConfig, StartError as MessagingStartError,
-    public_key,
+    Notices, PeeringConfig, Preference, RecordTextError, RuntimeConfig,
+    StartError as MessagingStartError, public_key,
 };
 use messaging_node::{Discovery, NodeConfig};
 pub use model::{
@@ -95,13 +95,14 @@ impl std::error::Error for StartError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Tuning {
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
     pub link_send_window: u64,
+    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl Default for Tuning {
@@ -111,6 +112,7 @@ impl Default for Tuning {
             protocol: ProtocolConfig::default(),
             runtime: RuntimeConfig::default(),
             link_send_window: DEFAULT_SEND_WINDOW,
+            interface_preference: BTreeMap::new(),
         }
     }
 }
@@ -248,6 +250,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     node.protocol = config.tuning.protocol;
     node.runtime = config.tuning.runtime;
     node.link_send_window = config.tuning.link_send_window;
+    node.interface_preference = config.tuning.interface_preference;
     if !config.discover {
         node.discovery = Discovery::Off;
     }

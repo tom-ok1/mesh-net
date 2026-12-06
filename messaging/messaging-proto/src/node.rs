@@ -17,6 +17,7 @@ use messaging_wire::{
 use model::Counters;
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
+pub use self::links::Preference;
 
 use self::channel::Channel;
 use self::lane::Rank;

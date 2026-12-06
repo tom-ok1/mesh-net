@@ -25,7 +25,7 @@ use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, DialFailure,
     DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
-    Refused, RequestId, ResponseToken, Run, StaticId, Time,
+    Preference, Refused, RequestId, ResponseToken, Run, StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
@@ -364,7 +364,7 @@ impl World {
         let now = self.now;
         let node = self.nodes.get_mut(i)?;
         node.core
-            .attachment_up(now, attachment, addrs(i, attachment));
+            .attachment_up(now, attachment, Preference::default(), addrs(i, attachment));
         node.attached.insert(attachment);
         self.record(i, &format!("attachment_up {attachment:?}"));
         self.drain(i)
@@ -535,7 +535,9 @@ impl World {
         kind: LinkKind,
     ) -> Option<LinkId> {
         let now = self.now;
-        let result = self.core(i)?.link_up(now, &key, attachment, kind);
+        let result = self
+            .core(i)?
+            .link_up(now, &key, attachment, Preference::default(), kind);
         let kind = self.kind_record(i, kind)?;
         self.record(i, &format!("link_up {attachment:?} {kind} -> {result:?}"));
         match result {

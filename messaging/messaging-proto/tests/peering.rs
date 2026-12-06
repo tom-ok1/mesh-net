@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, DialFailure, DialTarget,
-    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Refused, Run,
-    StaticId, Time,
+    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Preference, Refused,
+    Run, StaticId, Time,
 };
 use messaging_wire::{AddrList, Announce, Frame, Hello, NodeId};
 
@@ -92,7 +92,17 @@ impl PeeringSide {
     }
 
     fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
-        self.core.attachment_up(now, attachment, addrs);
+        self.attachment_up_with(now, attachment, Preference::default(), addrs);
+    }
+
+    fn attachment_up_with(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        preference: Preference,
+        addrs: AddrList,
+    ) {
+        self.core.attachment_up(now, attachment, preference, addrs);
     }
 
     fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
@@ -112,10 +122,23 @@ impl PeeringSide {
         attachment: Option<AttachmentId>,
         kind: LinkKind,
     ) -> bool {
+        self.link_up_with(now, link, peer, attachment, Preference::default(), kind)
+    }
+
+    /// Like [`link_up`](Self::link_up), for a link of `preference`.
+    fn link_up_with(
+        &mut self,
+        now: Time,
+        link: LinkId,
+        peer: NodeId,
+        attachment: Option<AttachmentId>,
+        preference: Preference,
+        kind: LinkKind,
+    ) -> bool {
         let Some(key) = self.core.membership().key_of(peer) else {
             return false;
         };
-        let Ok((given, _)) = self.core.link_up(now, &key, attachment, kind) else {
+        let Ok((given, _)) = self.core.link_up(now, &key, attachment, preference, kind) else {
             return false;
         };
         self.given.insert(link, given);
@@ -198,7 +221,7 @@ impl PeeringSide {
             .key_of(peer)
             .ok_or(Refused::Untrusted)?;
         self.core
-            .link_up(now, &key, None, LinkKind::Accepted)
+            .link_up(now, &key, None, Preference::default(), LinkKind::Accepted)
             .map(|_| ())
     }
 }
@@ -705,9 +728,13 @@ fn a_static_address_that_answers_with_an_untrusted_key_is_dialed_again_after_the
             if by_link_layer {
                 t.d.dial_untrusted(now, t.target);
             } else {
-                let reached =
-                    t.d.core
-                        .link_up(now, &stranger, None, LinkKind::Dialed(t.target));
+                let reached = t.d.core.link_up(
+                    now,
+                    &stranger,
+                    None,
+                    Preference::default(),
+                    LinkKind::Dialed(t.target),
+                );
                 assert_eq!(reached, Err(Refused::Untrusted));
             }
             if attempt == 1 {
@@ -794,9 +821,13 @@ fn a_stable_static_link_that_ends_starts_the_backoff_of_its_address_over() -> Te
 fn a_dial_that_reaches_a_key_its_target_does_not_name_is_refused_and_dialed_again() -> TestResult {
     let stranger = public_key([0xaa; 32]);
     let mut t = Dialing::new(Kind::Discovered)?;
-    let reached =
-        t.d.core
-            .link_up(Time::ZERO, &stranger, None, LinkKind::Dialed(t.target));
+    let reached = t.d.core.link_up(
+        Time::ZERO,
+        &stranger,
+        None,
+        Preference::default(),
+        LinkKind::Dialed(t.target),
+    );
     assert_eq!(reached, Err(Refused::Untrusted));
     t.redialed(Time::ZERO, CONFIG.backoff_min_ms)?;
 
@@ -935,6 +966,417 @@ fn no_dial_while_a_link_to_the_peer_is_up() -> TestResult {
     assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Accepted));
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "a")?);
     assert_eq!(dials(&drain(&mut d)), vec![]);
+    Ok(())
+}
+
+// A more preferred attachment of a peer a link is up to.
+
+/// The preference of ATTACHMENT, eth0 in these tests, over ATTACHMENT2, wlan0, whose
+/// preference is the default.
+const ETH0: Preference = Preference::from_raw(10);
+
+/// The node of `seed` on ATTACHMENT at `eth0` and on ATTACHMENT2 at the default.
+fn two_attachments(
+    seed: u8,
+    trust: &[u8],
+    config: PeeringConfig,
+    eth0: Preference,
+) -> TestResult<PeeringSide> {
+    let mut d = PeeringSide::new(
+        key(seed)?,
+        trusted(trust)?,
+        config,
+        1_000,
+        u64::from(seed),
+        Time::ZERO,
+    )?;
+    d.attachment_up_with(
+        Time::ZERO,
+        ATTACHMENT,
+        eth0,
+        addrs(&format!("eth0-{seed}"))?,
+    );
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs(&format!("wlan0-{seed}"))?);
+    drain(&mut d);
+    Ok(d)
+}
+
+/// The node of the lower of two ids, of [`two_attachments`], that heard the other on
+/// ATTACHMENT2 only, dialed it there, and whose link 1 to it there is two-way.
+fn linked_on_attachment2(eth0: Preference) -> TestResult<(PeeringSide, NodeId, u8)> {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = two_attachments(low, &[1, 2], CONFIG, eth0)?;
+    d.receive(Time::ZERO, ATTACHMENT2, &announcement(high, 1, "wlan0")?);
+    let dialed = dialed_at(&drain(&mut d), peer);
+    if dialed != [(Some(ATTACHMENT2), b"wlan0".to_vec())] {
+        return Err(format!("the first dial named {dialed:?}").into());
+    }
+    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+    if !d.link_up(Time::ZERO, link(1), peer, Some(ATTACHMENT2), kind) {
+        return Err("the first link was refused".into());
+    }
+    d.link_adjacent(Time::ZERO, link(1));
+    drain(&mut d);
+    Ok((d, peer, high))
+}
+
+/// Runs `d` from `from` to `to` a startup interval at a time, hearing `seed` at each
+/// step on each attachment of `on` with the address beside it; what `d` decided.
+fn hearing(
+    d: &mut PeeringSide,
+    seed: u8,
+    on: &[(AttachmentId, &str)],
+    from: Time,
+    to: Time,
+) -> TestResult<Vec<PeeringOutput>> {
+    let mut outputs = Vec::new();
+    let mut now = from;
+    while now <= to {
+        let seq = 1_000_000 + now.as_millis();
+        for (attachment, addr) in on {
+            d.receive(now, *attachment, &announcement(seed, seq, addr)?);
+        }
+        d.handle_timeout(now);
+        outputs.extend(drain(d));
+        now = now.plus_millis(CONFIG.startup_interval_ms);
+    }
+    Ok(outputs)
+}
+
+const TWO_MINUTES: u64 = 120_000;
+
+/// A peer linked over a less preferred attachment and then heard on a more preferred
+/// one is dialed there at once, though a link to it is up; once that link is up too
+/// it is dialed no more, and the link over the less preferred attachment stays.
+#[test]
+fn a_linked_peer_heard_on_a_more_preferred_attachment_is_dialed_there_once() -> TestResult {
+    let (mut d, peer, high) = linked_on_attachment2(ETH0)?;
+    let heard = Time::from_millis(100);
+    d.receive(heard, ATTACHMENT, &announcement(high, 2, "eth0")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"eth0".to_vec())],
+        "the peer was not dialed on the preferred attachment"
+    );
+
+    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+    assert!(d.link_up_with(heard, link(2), peer, Some(ATTACHMENT), ETH0, kind));
+    d.link_adjacent(heard, link(2));
+    let both = [(ATTACHMENT, "eth0"), (ATTACHMENT2, "wlan0")];
+    let later = hearing(&mut d, high, &both, heard, heard.plus_millis(TWO_MINUTES))?;
+    assert_eq!(
+        dialed_at(&later, peer),
+        [],
+        "dialed again with both links up"
+    );
+    assert!(
+        !later
+            .iter()
+            .any(|o| matches!(o, PeeringOutput::Close { .. })),
+        "a link was closed: {later:?}"
+    );
+    Ok(())
+}
+
+/// A peer linked over one attachment is not dialed on another heard for two minutes
+/// whose preference is no higher than that of the link: equal, lower, or below the
+/// link's own preference, which wins over that of the attachment it runs over.
+#[test]
+fn a_linked_peer_is_not_dialed_on_an_attachment_of_no_higher_preference() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    for (link_preference, eth0) in [
+        (Preference::default(), Preference::default()),
+        (Preference::default(), Preference::from_raw(-5)),
+        (ETH0, ETH0),
+    ] {
+        let mut d = two_attachments(low, &[1, 2], CONFIG, eth0)?;
+        assert!(d.link_up_with(
+            Time::ZERO,
+            link(1),
+            peer,
+            Some(ATTACHMENT2),
+            link_preference,
+            LinkKind::Accepted
+        ));
+        let both = [(ATTACHMENT, "eth0"), (ATTACHMENT2, "wlan0")];
+        let out = hearing(
+            &mut d,
+            high,
+            &both,
+            Time::ZERO,
+            Time::from_millis(TWO_MINUTES),
+        )?;
+        assert_eq!(
+            dialed_at(&out, peer),
+            [],
+            "a link of {link_preference:?}, ATTACHMENT at {eth0:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A dial of a more preferred attachment that fails backs off as every dial does:
+/// the peer's announcements, heard every startup interval on both attachments, do
+/// not bring it forward, and each failure doubles the wait.
+#[test]
+fn a_failed_dial_of_a_more_preferred_attachment_backs_off_through_announcements() -> TestResult {
+    let (mut d, peer, high) = linked_on_attachment2(ETH0)?;
+    let mut now = Time::from_millis(100);
+    d.receive(now, ATTACHMENT, &announcement(high, 2, "eth0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    let mut base = CONFIG.backoff_min_ms;
+    let mut seq = 3;
+    for round in 0..4 {
+        d.dial_failed(now, DialTarget::Peer(peer));
+        assert_eq!(
+            dialed_at(&drain(&mut d), peer),
+            [],
+            "round {round}: dialed again at once"
+        );
+        let failed_at = now;
+        let redialed_at = loop {
+            now = wakes_at(&d).min(now.plus_millis(CONFIG.startup_interval_ms));
+            d.receive(now, ATTACHMENT, &announcement(high, seq, "eth0")?);
+            d.receive(now, ATTACHMENT2, &announcement(high, seq, "wlan0")?);
+            seq += 1;
+            d.handle_timeout(now);
+            let dialed = dialed_at(&drain(&mut d), peer);
+            if !dialed.is_empty() {
+                assert_eq!(dialed, [(Some(ATTACHMENT), b"eth0".to_vec())]);
+                break now;
+            }
+            assert!(
+                now.millis_since(failed_at) < base,
+                "round {round}: not dialed again within {base} ms"
+            );
+        };
+        let wait = redialed_at.millis_since(failed_at);
+        assert!(
+            (base / 2..base).contains(&wait),
+            "round {round}: dialed again after {wait} ms with base {base}"
+        );
+        base = (base * 2).min(CONFIG.backoff_max_ms);
+    }
+    Ok(())
+}
+
+/// A node at its neighbour limit still dials a more preferred attachment of a peer it
+/// is linked to, admits the link, and closes none: links count by peer, so the two
+/// links to that peer take one slot. A stranger is refused while another peer holds
+/// the second slot, and admitted once it has gone, both links to the first peer up.
+#[test]
+fn a_node_at_its_neighbour_limit_dials_and_admits_a_more_preferred_link_to_a_linked_peer()
+-> TestResult {
+    let seeds = seeds_ascending(4);
+    let ids: Vec<NodeId> = seeds.iter().map(|s| id(*s)).collect();
+    let (peer, other, stranger) = (ids[1], ids[2], ids[3]);
+    let config = PeeringConfig {
+        max_neighbors: 2,
+        ..CONFIG
+    };
+    let mut d = two_attachments(seeds[0], &seeds, config, ETH0)?;
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        Some(ATTACHMENT2),
+        LinkKind::Accepted
+    ));
+    assert!(d.link_up(Time::ZERO, link(2), other, None, LinkKind::Accepted));
+    drain(&mut d);
+
+    let heard = Time::from_millis(100);
+    d.receive(heard, ATTACHMENT, &announcement(seeds[1], 2, "eth0")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"eth0".to_vec())],
+        "a full node did not dial the more preferred attachment"
+    );
+    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+    assert!(
+        d.link_up_with(heard, link(3), peer, Some(ATTACHMENT), ETH0, kind),
+        "the more preferred link was refused at the limit"
+    );
+    let out = drain(&mut d);
+    assert!(
+        !out.iter().any(|o| matches!(o, PeeringOutput::Close { .. })),
+        "a link was closed: {out:?}"
+    );
+    assert_eq!(
+        d.offer(heard, stranger),
+        Err(Refused::NeighbourLimit { peer: stranger })
+    );
+    d.link_down(heard, link(2));
+    assert_eq!(
+        d.offer(heard, stranger),
+        Ok(()),
+        "the second link to {peer:?} took a slot"
+    );
+    Ok(())
+}
+
+/// A dial of a more preferred attachment of a linked peer, while it is in flight,
+/// takes no slot from a peer not linked yet: with one slot free, a new peer is
+/// dialed beside it.
+#[test]
+fn a_dial_of_a_more_preferred_attachment_in_flight_takes_no_slot_from_a_new_peer() -> TestResult {
+    let seeds = seeds_ascending(3);
+    let (peer, newcomer) = (id(seeds[1]), id(seeds[2]));
+    let config = PeeringConfig {
+        max_neighbors: 2,
+        ..CONFIG
+    };
+    let mut d = two_attachments(seeds[0], &seeds, config, ETH0)?;
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        Some(ATTACHMENT2),
+        LinkKind::Accepted
+    ));
+    let heard = Time::from_millis(100);
+    d.receive(heard, ATTACHMENT, &announcement(seeds[1], 2, "eth0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    d.receive(heard, ATTACHMENT2, &announcement(seeds[2], 1, "new")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), newcomer),
+        [(Some(ATTACHMENT2), b"new".to_vec())],
+        "the dial in flight to {peer:?} took the free slot"
+    );
+    Ok(())
+}
+
+/// A node at its neighbour limit whose dial of a more preferred attachment failed
+/// dials it again when its backoff ends, woken by its timer alone.
+#[test]
+fn a_full_node_dials_a_more_preferred_attachment_again_when_its_backoff_ends() -> TestResult {
+    let seeds = seeds_ascending(2);
+    let peer = id(seeds[1]);
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let mut d = two_attachments(seeds[0], &seeds, config, ETH0)?;
+    assert!(d.link_up(
+        Time::ZERO,
+        link(1),
+        peer,
+        Some(ATTACHMENT2),
+        LinkKind::Accepted
+    ));
+    let failed = Time::from_millis(100);
+    d.receive(failed, ATTACHMENT, &announcement(seeds[1], 2, "eth0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    d.dial_failed(failed, DialTarget::Peer(peer));
+    drain(&mut d);
+    let redialed = loop {
+        let now = wakes_at(&d);
+        if now.millis_since(failed) >= CONFIG.backoff_min_ms {
+            return Err(format!("not dialed again {now:?}, past the backoff").into());
+        }
+        d.handle_timeout(now);
+        if !dialed_at(&drain(&mut d), peer).is_empty() {
+            break now;
+        }
+    };
+    assert!(redialed.millis_since(failed) >= CONFIG.backoff_min_ms / 2);
+    Ok(())
+}
+
+/// The node with the higher id dials no peer it is not linked to, but once the lower
+/// id's link is up it dials, as soon as its timer fires, which is at once, a more
+/// preferred attachment its own table names, as the lower id would.
+#[test]
+fn the_higher_id_dials_a_more_preferred_attachment_of_a_peer_that_linked_to_it() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(low);
+    let mut d = two_attachments(high, &[1, 2], CONFIG, ETH0)?;
+    let both = [(ATTACHMENT, "eth0"), (ATTACHMENT2, "wlan0")];
+    let out = hearing(
+        &mut d,
+        low,
+        &both,
+        Time::ZERO,
+        Time::from_millis(TWO_MINUTES),
+    )?;
+    assert_eq!(dialed_at(&out, peer), [], "dialed the lower id");
+
+    let up = Time::from_millis(TWO_MINUTES + 1);
+    assert!(d.link_up(up, link(1), peer, Some(ATTACHMENT2), LinkKind::Accepted));
+    assert!(wakes_at(&d) <= up, "the dial waits for a later timer");
+    d.handle_timeout(up);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"eth0".to_vec())]
+    );
+    Ok(())
+}
+
+/// A peer heard on attachments of different preferences is dialed on the most
+/// preferred first, though it was heard on the others since; when that dial fails,
+/// on the next most preferred. With one preference, it is dialed where it was heard
+/// last.
+#[test]
+fn an_unlinked_peer_is_dialed_on_its_most_preferred_attachment_first() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    for (eth0, first, second) in [
+        (ETH0, (ATTACHMENT, "eth0"), (ATTACHMENT2, "wlan0")),
+        (
+            Preference::default(),
+            (ATTACHMENT2, "wlan0"),
+            (ATTACHMENT, "eth0"),
+        ),
+    ] {
+        let mut d = two_attachments(low, &[1, 2], HELD, eth0)?;
+        d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "eth0")?);
+        d.receive(
+            Time::from_millis(10),
+            ATTACHMENT2,
+            &announcement(high, 1, "wlan0")?,
+        );
+        let due = Time::from_millis(HELD.select_hold_ms);
+        d.handle_timeout(due);
+        assert_eq!(
+            dialed_at(&drain(&mut d), peer),
+            [(Some(first.0), first.1.as_bytes().to_vec())],
+            "ATTACHMENT at {eth0:?}"
+        );
+        d.dial_failed(due, DialTarget::Peer(peer));
+        assert_eq!(
+            dialed_at(&drain(&mut d), peer),
+            [(Some(second.0), second.1.as_bytes().to_vec())],
+            "ATTACHMENT at {eth0:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A link that a dial of a discovered address brings up runs over the attachment the
+/// address was heard on, when its transport names none: such a link over ATTACHMENT
+/// keeps a node from dialing the peer there again, though the link has the default
+/// preference.
+#[test]
+fn a_dialed_link_whose_transport_names_no_attachment_runs_over_the_one_dialed() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = two_attachments(low, &[1, 2], CONFIG, ETH0)?;
+    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+    d.receive(Time::ZERO, ATTACHMENT2, &announcement(high, 1, "wlan0")?);
+    assert_eq!(dialed_at(&drain(&mut d), peer).len(), 1);
+    assert!(d.link_up(Time::ZERO, link(1), peer, None, kind));
+    let heard = Time::from_millis(100);
+    d.receive(heard, ATTACHMENT, &announcement(high, 2, "eth0")?);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"eth0".to_vec())]
+    );
+    assert!(d.link_up(heard, link(2), peer, None, kind));
+    let both = [(ATTACHMENT, "eth0"), (ATTACHMENT2, "wlan0")];
+    let later = hearing(&mut d, high, &both, heard, heard.plus_millis(TWO_MINUTES))?;
+    assert_eq!(dialed_at(&later, peer), [], "dialed ATTACHMENT again");
     Ok(())
 }
 
@@ -2241,8 +2683,9 @@ fn a_second_link_to_a_peer_on_the_same_attachment_replaces_the_first() -> TestRe
 
 /// F: of two links to a peer on one attachment that each end dialed, both ends keep
 /// the one the node with the lower id dialed and close the other, whichever arrived
-/// first, so they never close different links. The lower id's own dial may be a
-/// static address or a discovered peer.
+/// first, so they never close different links. Either end's own dial may be a static
+/// address or a discovered peer, as the higher id dials one it is linked to on a more
+/// preferred attachment.
 #[test]
 fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dialed() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -2250,9 +2693,6 @@ fn links_dialed_from_both_ends_on_one_attachment_leave_the_one_the_lower_id_dial
     let on = Some(ATTACHMENT);
     for (me, peer, own, theirs) in [(low, high, by_low, by_high), (high, low, by_high, by_low)] {
         for discovered in [false, true] {
-            if discovered && me == high {
-                continue;
-            }
             for own_first in [true, false] {
                 let mut d = discovery(me, &[1, 2])?;
                 let index = d.add_static(Time::ZERO);

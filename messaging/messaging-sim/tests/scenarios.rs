@@ -3,7 +3,7 @@
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Event, Sim, Violation};
+use messaging_sim::{Event, Preference, Sim, Violation};
 use messaging_wire::{Frame, NeighborList, NodeId, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -332,6 +332,24 @@ fn settled_mesh_does_not_reoriginate_between_refreshes() -> Result<(), String> {
     Ok(())
 }
 
+/// Of two links of one preference from node 0, the one its route to `dst` goes over,
+/// the one of the two that became two-way first, and the other.
+fn carrying_and_other(
+    sim: &Sim,
+    seed: u64,
+    dst: NodeId,
+    first: LinkId,
+    second: LinkId,
+) -> Result<(LinkId, LinkId), String> {
+    match sim.next_hop(0, &dst) {
+        Some(link) if link == first => Ok((first, second)),
+        Some(link) if link == second => Ok((second, first)),
+        hop => Err(format!(
+            "seed {seed}: the route goes over {hop:?}, neither link"
+        )),
+    }
+}
+
 #[test]
 fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(), String> {
     for seed in SEEDS {
@@ -341,16 +359,12 @@ fn losing_one_of_two_parallel_links_moves_the_route_to_the_other() -> Result<(),
         sim.connect(1, 2);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let id2 = sim.id(2).unwrap();
-        assert_eq!(
-            sim.next_hop(0, &id2),
-            Some(first),
-            "seed {seed}: lowest link id"
-        );
+        let (carrying, other) = carrying_and_other(&sim, seed, id2, first, second)?;
 
-        sim.disconnect(first);
+        sim.disconnect(carrying);
         at(seed, sim.run_for(200))?;
         at(seed, sim.check_routes())?;
-        assert_eq!(sim.next_hop(0, &id2), Some(second), "seed {seed}");
+        assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         at(seed, sim.notify(0, 2, None, b"x"))?;
         at(seed, sim.run_for(200))?;
         assert_eq!(delivered(&sim, 2).len(), 1, "seed {seed}");
@@ -377,13 +391,13 @@ fn losing_the_parallel_link_that_carries_traffic_originates_no_lsa() -> Result<(
         sim.connect(1, 2);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let id2 = sim.id(2).unwrap();
-        assert_eq!(sim.next_hop(0, &id2), Some(first));
+        let (carrying, other) = carrying_and_other(&sim, seed, id2, first, second)?;
         let originated = |sim: &Sim| [sim.lsa_originations_of(0), sim.lsa_originations_of(1)];
         let before = originated(&sim);
 
-        sim.disconnect(first);
+        sim.disconnect(carrying);
         at(seed, sim.run_for(5 * NO_REFRESH.lsa_holddown_ms))?;
-        assert_eq!(sim.next_hop(0, &id2), Some(second), "seed {seed}");
+        assert_eq!(sim.next_hop(0, &id2), Some(other), "seed {seed}");
         assert_eq!(
             originated(&sim),
             before,
@@ -540,6 +554,53 @@ fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
             Some(expected),
             "seed {seed}"
         );
+    }
+    Ok(())
+}
+
+/// Of two links between the same two nodes, the one of the higher preference carries
+/// what each node sends the other, though it was connected second; when it is cut,
+/// the other carries it at once.
+#[test]
+fn of_two_links_between_two_nodes_the_one_of_the_higher_preference_is_their_next_hop()
+-> Result<(), String> {
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        let plain = sim.connect(0, 1);
+        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let zero = sim.id(0).ok_or("no node 0")?;
+        let one = sim.id(1).ok_or("no node 1")?;
+        assert_eq!(
+            (sim.next_hop(0, &one), sim.next_hop(1, &zero)),
+            (Some(preferred), Some(preferred)),
+            "seed {seed}"
+        );
+        sim.disconnect(preferred);
+        assert_eq!(
+            (sim.next_hop(0, &one), sim.next_hop(1, &zero)),
+            (Some(plain), Some(plain)),
+            "seed {seed}"
+        );
+    }
+    Ok(())
+}
+
+/// A node revived while both its links to its peer stay up, as one that restarts in
+/// place, takes each back at the preference it had: the preferred link carries what it
+/// sends, though it takes the other first.
+#[test]
+fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_preferences() -> Result<(), String>
+{
+    for seed in SEEDS {
+        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        sim.connect(0, 1);
+        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        at(seed, sim.revive(1))?;
+        at(seed, settled_ok(&mut sim, SETTLE_MS))?;
+        let zero = sim.id(0).ok_or("no node 0")?;
+        assert_eq!(sim.next_hop(1, &zero), Some(preferred), "seed {seed}");
     }
     Ok(())
 }
