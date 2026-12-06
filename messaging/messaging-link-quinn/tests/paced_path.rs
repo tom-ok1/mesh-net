@@ -8,6 +8,10 @@
 //! The relay's clock is an interval of one millisecond, as the in-process player's.
 //! Every run is in real time; each test is as short as its warm-up and a few round
 //! trips allow.
+//!
+//! The paths of 1 and 10 Mbit/s are the ones with room: there a link is held to half
+//! the rate. That it also carries the same every second and loses nothing to the queue
+//! below it is held at 1 Mbit/s, and at 10 Mbit/s with a send window of 16 KiB.
 
 mod common;
 
@@ -20,7 +24,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
-use messaging_link_quinn::QuinnTransport;
+use messaging_link_quinn::{QuinnConfig, QuinnTransport};
 use tokio::net::UdpSocket;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -58,6 +62,13 @@ impl Shape {
         }
     }
 
+    fn rate_late(rate_bps: u64, delay: Duration) -> Self {
+        Self {
+            delay,
+            ..Self::rate(rate_bps)
+        }
+    }
+
     fn late(delay: Duration) -> Self {
         Self {
             delay,
@@ -77,7 +88,7 @@ impl Shape {
     fn air(&self, datagram: usize) -> Duration {
         self.rate_bps.map_or(Duration::ZERO, |rate| {
             let bits = u64::try_from((datagram + WIRE_OVERHEAD) * 8).unwrap_or(u64::MAX);
-            Duration::from_micros(bits.saturating_mul(1_000_000) / rate)
+            Duration::from_nanos(bits.saturating_mul(1_000_000_000) / rate)
         })
     }
 }
@@ -91,11 +102,13 @@ struct Seen {
     deepest_queue: usize,
     longest_wait: Duration,
     drops: u64,
+    warming_drops: u64,
     frames: u64,
     frame_bytes: u64,
     worst_latency: Duration,
     total_latency: Duration,
     measured: Duration,
+    by_second: Vec<u64>,
 }
 
 impl Seen {
@@ -114,20 +127,31 @@ impl Seen {
         let millis = u64::try_from(self.measured.as_millis()).unwrap_or(u64::MAX);
         (self.frame_bytes * 1_000).checked_div(millis).unwrap_or(0)
     }
+
+    /// The frame bytes of the whole second of the measurement that carried the fewest.
+    fn least_second(&self) -> u64 {
+        let whole = usize::try_from(self.measured.as_secs()).unwrap_or(usize::MAX);
+        (0..whole)
+            .map(|second| self.by_second.get(second).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
+    }
 }
 
 impl std::fmt::Display for Seen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "queue <= {} packets, a datagram waiting <= {:.1} s, {} drops, mean datagram {} B, frame latency mean {:.1} s worst {:.1} s, goodput {} B/s",
+            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
             self.deepest_queue,
             self.longest_wait.as_secs_f64(),
             self.drops,
+            self.warming_drops,
             self.mean_datagram(),
             self.mean_latency().as_secs_f64(),
             self.worst_latency.as_secs_f64(),
-            self.goodput()
+            self.goodput(),
+            self.least_second()
         )
     }
 }
@@ -189,6 +213,8 @@ impl Direction {
         if self.delayed.len() >= NETEM_LIMIT {
             if measuring {
                 self.seen.drops += 1;
+            } else {
+                self.seen.warming_drops += 1;
             }
             return;
         }
@@ -285,24 +311,46 @@ async fn relay(
     }
 }
 
-fn transport(seed: u8) -> TestResult<QuinnTransport> {
+fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
     let trusted = common::members(&[1, 2])?;
-    Ok(QuinnTransport::bind(addr, [seed; 32], &trusted)?)
+    let mut config = QuinnConfig::default();
+    if let Some(bytes) = send_window {
+        config.send_window = bytes;
+    }
+    Ok(QuinnTransport::bind_with(
+        addr, [seed; 32], &trusted, config,
+    )?)
 }
 
 /// Plays a backlogged link from a to b for `length` over a path shaped by `shape`
 /// both ways, and says what the direction a to b carried after `warm_up`.
 fn play(shape: Shape, warm_up: Duration, length: Duration) -> TestResult<Seen> {
+    play_with(shape, None, warm_up, length)
+}
+
+/// As [`play`], with a send window of `send_window` bytes at both ends (the default
+/// if `None`).
+fn play_with(
+    shape: Shape,
+    send_window: Option<u64>,
+    warm_up: Duration,
+    length: Duration,
+) -> TestResult<Seen> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(play_on(shape, warm_up, length))
+        .block_on(play_on(shape, send_window, warm_up, length))
 }
 
-async fn play_on(shape: Shape, warm_up: Duration, length: Duration) -> TestResult<Seen> {
-    let a = transport(1)?;
-    let b = transport(2)?;
+async fn play_on(
+    shape: Shape,
+    send_window: Option<u64>,
+    warm_up: Duration,
+    length: Duration,
+) -> TestResult<Seen> {
+    let a = transport(1, send_window)?;
+    let b = transport(2, send_window)?;
     let toward_a = UdpSocket::bind("127.0.0.1:0").await?;
     let toward_b = UdpSocket::bind("127.0.0.1:0").await?;
     let relay_addr = toward_a.local_addr()?;
@@ -339,8 +387,17 @@ async fn play_on(shape: Shape, warm_up: Duration, length: Duration) -> TestResul
                     .map_or(0, |stamp| u64::from_be_bytes(*stamp));
                 let latency = now.saturating_sub(Duration::from_micros(stamp));
                 let mut seen = delivered.borrow_mut();
+                let bytes = u64::try_from(frame.len() + FRAMING).unwrap_or(0);
+                let second =
+                    usize::try_from(now.saturating_sub(warm_up).as_secs()).unwrap_or(usize::MAX);
+                if seen.by_second.len() <= second {
+                    seen.by_second.resize(second + 1, 0);
+                }
+                if let Some(carried) = seen.by_second.get_mut(second) {
+                    *carried += bytes;
+                }
                 seen.frames += 1;
-                seen.frame_bytes += u64::try_from(frame.len() + FRAMING).unwrap_or(0);
+                seen.frame_bytes += bytes;
                 seen.worst_latency = seen.worst_latency.max(latency);
                 seen.total_latency += latency;
             }
@@ -364,6 +421,7 @@ async fn play_on(shape: Shape, warm_up: Duration, length: Duration) -> TestResul
         frame_bytes: delivered.frame_bytes,
         worst_latency: delivered.worst_latency,
         total_latency: delivered.total_latency,
+        by_second: delivered.by_second,
         measured: length.saturating_sub(warm_up),
         ..carried
     })
@@ -402,6 +460,68 @@ fn on_an_unshaped_path_a_backlogged_link_is_not_throttled() -> TestResult {
     Ok(())
 }
 
+const SMALL_WINDOW: u64 = 16 * 1024;
+
+fn carries_half_the_rate(seen: &Seen, rate_bps: u64) {
+    assert!(seen.goodput() >= rate_bps / 16, "{seen}");
+}
+
+fn is_steady_and_drops_nothing(seen: &Seen) {
+    assert!(seen.least_second() >= seen.goodput() / 2, "{seen}");
+    assert_eq!(seen.drops, 0, "{seen}");
+}
+
+#[test]
+fn on_1_mbit_s_a_backlogged_link_carries_half_the_rate_every_second_and_drops_nothing() -> TestResult
+{
+    let seen = play(
+        Shape::rate(1_000_000),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    carries_half_the_rate(&seen, 1_000_000);
+    is_steady_and_drops_nothing(&seen);
+    assert!(seen.worst_latency <= Duration::from_secs(1), "{seen}");
+    Ok(())
+}
+
+#[test]
+fn on_10_mbit_s_a_backlogged_link_carries_half_the_rate() -> TestResult {
+    let seen = play(
+        Shape::rate(10_000_000),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    carries_half_the_rate(&seen, 10_000_000);
+    Ok(())
+}
+
+#[test]
+fn on_10_mbit_s_late_by_25_ms_a_backlogged_link_carries_half_the_rate() -> TestResult {
+    let seen = play(
+        Shape::rate_late(10_000_000, Duration::from_millis(25)),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    carries_half_the_rate(&seen, 10_000_000);
+    Ok(())
+}
+
+#[test]
+fn on_10_mbit_s_a_backlogged_link_with_a_send_window_of_16_kib_is_steady_and_drops_nothing()
+-> TestResult {
+    let seen = play_with(
+        Shape::rate(10_000_000),
+        Some(SMALL_WINDOW),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    assert!(seen.goodput() >= 10_000_000 / 32, "{seen}");
+    is_steady_and_drops_nothing(&seen);
+    assert!(seen.worst_latency <= Duration::from_millis(500), "{seen}");
+    Ok(())
+}
+
 #[test]
 fn on_a_path_late_by_a_second_a_backlogged_link_carries_its_send_window_each_round_trip()
 -> TestResult {
@@ -425,28 +545,165 @@ fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestRe
     Ok(())
 }
 
-#[test]
-#[ignore = "measures every path into paced_path.txt of the target's tmp directory; eight minutes"]
-fn measure() -> TestResult {
-    let paths = [
-        ("9 600 bit/s", Shape::rate(9_600)),
-        ("64 kbit/s", Shape::rate(64_000)),
-        ("unshaped", Shape::UNSHAPED),
-        ("1 s one way", Shape::late(Duration::from_secs(1))),
-        ("250 ms one way", Shape::late(Duration::from_millis(250))),
-        (
-            "100 ms +-20%, 10% lost",
-            Shape::lossy(Duration::from_millis(100), 100),
-        ),
-    ];
+/// A share in thousandths, shown as a percentage.
+struct Permille(u64);
+
+impl std::fmt::Display for Permille {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}%", self.0 / 10, self.0 % 10)
+    }
+}
+
+/// A path [`measure`] plays: its name, its shape, the send window (the default if
+/// `None`), and how long it warms up and is then measured.
+type Measured = (&'static str, Shape, Option<u64>, Duration, Duration);
+
+/// Plays each of `paths` in turn and writes a line for each into `file` of the
+/// target's tmp directory: what [`Seen`] says, and on a path with a rate the
+/// share of it the frames carried, and the share the datagrams took on the wire.
+fn measure(file: &str, paths: &[Measured]) -> TestResult {
     let mut table = String::new();
-    for (name, shape) in paths {
-        let seen = play(shape, Duration::from_secs(20), Duration::from_secs(80))?;
-        writeln!(table, "{name}: {seen}")?;
+    for &(name, shape, send_window, warm_up, measured) in paths {
+        let seen = play_with(shape, send_window, warm_up, warm_up + measured)?;
+        let share = shape.rate_bps.map_or_else(String::new, |rate| {
+            let millis = u64::try_from(seen.measured.as_millis()).unwrap_or(u64::MAX);
+            let overhead = u64::try_from(WIRE_OVERHEAD).unwrap_or(0);
+            let wire_bps = ((seen.datagram_bytes + seen.datagrams * overhead) * 8_000)
+                .checked_div(millis)
+                .unwrap_or(0);
+            format!(
+                "goodput {} of the rate, wire {}, least second {} of the mean; ",
+                Permille(seen.goodput() * 8_000 / rate),
+                Permille(wire_bps * 1_000 / rate),
+                Permille(seen.least_second() * 1_000 / seen.goodput().max(1)),
+            )
+        });
+        writeln!(table, "{name}: {share}{seen}")?;
     }
     std::fs::write(
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("paced_path.txt"),
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(file),
         table,
     )?;
     Ok(())
+}
+
+const FAST_WARM_UP: Duration = Duration::from_secs(5);
+const FAST_MEASURED: Duration = Duration::from_secs(10);
+
+fn fast(name: &'static str, rate_bps: u64, one_way_ms: u64) -> Measured {
+    (
+        name,
+        Shape::rate_late(rate_bps, Duration::from_millis(one_way_ms)),
+        None,
+        FAST_WARM_UP,
+        FAST_MEASURED,
+    )
+}
+
+#[test]
+#[ignore = "measures 1 Mbit/s into paced_path_1_mbit_s.txt of the target's tmp directory; a minute"]
+fn measure_1_mbit_s() -> TestResult {
+    measure(
+        "paced_path_1_mbit_s.txt",
+        &[
+            fast("1 Mbit/s, 5 ms one way", 1_000_000, 5),
+            fast("1 Mbit/s, 25 ms one way", 1_000_000, 25),
+            fast("1 Mbit/s, 100 ms one way", 1_000_000, 100),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "measures 10 Mbit/s into paced_path_10_mbit_s.txt of the target's tmp directory; a minute"]
+fn measure_10_mbit_s() -> TestResult {
+    measure(
+        "paced_path_10_mbit_s.txt",
+        &[
+            fast("10 Mbit/s, 5 ms one way", 10_000_000, 5),
+            fast("10 Mbit/s, 25 ms one way", 10_000_000, 25),
+            fast("10 Mbit/s, 100 ms one way", 10_000_000, 100),
+            (
+                "10 Mbit/s, 5 ms one way, a send window of 16 KiB",
+                Shape::rate_late(10_000_000, Duration::from_millis(5)),
+                Some(SMALL_WINDOW),
+                FAST_WARM_UP,
+                FAST_MEASURED,
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "measures 100 Mbit/s into paced_path_100_mbit_s.txt of the target's tmp directory; a minute, release build"]
+fn measure_100_mbit_s() -> TestResult {
+    measure(
+        "paced_path_100_mbit_s.txt",
+        &[
+            fast("100 Mbit/s, 5 ms one way", 100_000_000, 5),
+            fast("100 Mbit/s, 25 ms one way", 100_000_000, 25),
+            fast("100 Mbit/s, 100 ms one way", 100_000_000, 100),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "measures 9 600 bit/s and 64 kbit/s into paced_path_limited.txt of the target's tmp directory; two minutes"]
+fn measure_limited() -> TestResult {
+    measure(
+        "paced_path_limited.txt",
+        &[
+            (
+                "9 600 bit/s",
+                Shape::rate(9_600),
+                None,
+                Duration::from_secs(12),
+                Duration::from_secs(40),
+            ),
+            (
+                "64 kbit/s",
+                Shape::rate(64_000),
+                None,
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "measures the late, lossy and unshaped paths into paced_path_late.txt of the target's tmp directory; two minutes"]
+fn measure_late() -> TestResult {
+    measure(
+        "paced_path_late.txt",
+        &[
+            (
+                "1 s one way",
+                Shape::late(Duration::from_secs(1)),
+                None,
+                Duration::from_secs(8),
+                Duration::from_secs(30),
+            ),
+            (
+                "250 ms one way",
+                Shape::late(Duration::from_millis(250)),
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(20),
+            ),
+            (
+                "100 ms +-20%, 10% lost",
+                Shape::lossy(Duration::from_millis(100), 100),
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(20),
+            ),
+            (
+                "unshaped",
+                Shape::UNSHAPED,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            ),
+        ],
+    )
 }

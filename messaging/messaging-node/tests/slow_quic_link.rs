@@ -16,6 +16,10 @@
 //! each publishing a body larger than a link's congestion window when it starts, once
 //! a second; and the 9 600 bit/s path with no publishes, node 0 sending node 1 one
 //! notification of 60 KiB, which takes about a minute to cross (L19).
+//!
+//! And a path with room, 10 Mbit/s each way: under a load of two fifths of the rate
+//! each way every publish but those of the first rounds arrives, and under a load above
+//! the rate the link stays up and the nodes still hear half the rate, fresh.
 
 mod common;
 
@@ -31,6 +35,9 @@ use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
 use tokio::net::UdpSocket;
 
 const RATE_BPS: u64 = 9_600;
+const FAST_RATE_BPS: u64 = 10_000_000;
+const FAST_PLAYED: Duration = Duration::from_secs(15);
+const FAST_WORST_PUBLISH: Duration = Duration::from_secs(2);
 const OVERHEAD: usize = 62;
 const STEP: Duration = Duration::from_millis(250);
 const STEPS_PER_SECOND: u64 = 4;
@@ -47,6 +54,7 @@ struct Load {
     shape: Shape,
     topics: usize,
     body: usize,
+    every_steps: u64,
     played: Duration,
     notification: Option<usize>,
 }
@@ -60,6 +68,7 @@ fn nominal_at_9k6() -> Load {
         },
         topics: 4,
         body: 200,
+        every_steps: STEPS_PER_SECOND,
         played: Duration::from_mins(1),
         notification: None,
     }
@@ -75,7 +84,24 @@ fn large_bodies_250_ms_away(body: usize) -> Load {
         },
         topics: 1,
         body,
+        every_steps: STEPS_PER_SECOND,
         played: Duration::from_secs(20),
+        notification: None,
+    }
+}
+
+/// A path of 10 Mbit/s each way, and `topics` bodies of `body` bytes from each node
+/// every quarter of a second.
+fn heavy_at_10_mbit(topics: usize, body: usize) -> Load {
+    Load {
+        shape: Shape {
+            rate_bps: NonZeroU64::new(FAST_RATE_BPS),
+            ..Shape::default()
+        },
+        topics,
+        body,
+        every_steps: 1,
+        played: FAST_PLAYED,
         notification: None,
     }
 }
@@ -130,6 +156,7 @@ async fn off_air(
 struct Seen {
     up_at: Duration,
     adjacency_lost: Vec<(usize, Duration)>,
+    offered: u64,
     publishes: u64,
     worst_publish: Duration,
     longest_silence: Duration,
@@ -230,12 +257,13 @@ async fn play(load: Load) -> TestResult<Seen> {
                 seen.notified_at = Some(air.elapsed().saturating_sub(seen.up_at));
                 unsent = None;
             }
-            if step.is_multiple_of(STEPS_PER_SECOND) {
+            if step.is_multiple_of(load.every_steps) {
                 for node in 0..2 {
                     for t in 0..load.topics {
                         let body = stamped(&air, load, node, t);
                         if let Some(n) = running.nodes.get_mut(node) {
                             n.publish(topic(node, t)?, body)?;
+                            seen.offered += 1;
                         }
                     }
                 }
@@ -337,5 +365,38 @@ async fn a_quic_link_250_ms_away_carrying_bodies_larger_than_its_window_both_way
         assert!(seen.publishes >= 25, "{body} B: {seen:?}");
         assert!(seen.longest_silence <= LARGE_SILENCE, "{body} B: {seen:?}");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_link_at_10_mbit_per_s_carries_a_load_within_its_rate_whole_and_stays_up()
+-> TestResult {
+    let seen = play(heavy_at_10_mbit(16, 8 * 1024)).await?;
+    assert!(
+        seen.adjacency_lost.is_empty(),
+        "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
+        seen.adjacency_lost
+    );
+    assert!(seen.publishes * 10 >= seen.offered * 9, "{seen:?}");
+    assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
+    assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_link_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_half_the_rate()
+-> TestResult {
+    let body = 16 * 1024;
+    let seen = play(heavy_at_10_mbit(32, body)).await?;
+    assert!(
+        seen.adjacency_lost.is_empty(),
+        "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
+        seen.adjacency_lost
+    );
+    let heard_each_way = seen.publishes * u64::try_from(body)? / 2;
+    let half_the_rate = FAST_RATE_BPS / 16 * FAST_PLAYED.as_secs();
+    assert!(heard_each_way >= half_the_rate, "{seen:?}");
+    assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
+    assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
     Ok(())
 }
