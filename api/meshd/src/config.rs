@@ -147,7 +147,11 @@ impl File {
         set(&mut neighbours.expiry_ms, discovery.expiry_ms);
         set(&mut neighbours.backoff_min_ms, discovery.backoff_min_ms);
         set(&mut neighbours.backoff_max_ms, discovery.backoff_max_ms);
-        set(&mut neighbours.probe_max_ms, discovery.probe_max_ms);
+        let probe_max_ms = neighbours
+            .probe_max_ms
+            .max(neighbours.backoff_min_ms)
+            .min(neighbours.backoff_max_ms);
+        neighbours.probe_max_ms = discovery.probe_max_ms.unwrap_or(probe_max_ms);
         set(&mut neighbours.select_hold_ms, discovery.select_hold_ms);
         set(&mut neighbours.stable_link_ms, discovery.stable_link_ms);
         let protocol = &mut tuning.protocol;
