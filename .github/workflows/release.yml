@@ -52,6 +52,11 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --tag "$GITHUB_REF_NAME"; fi
           cargo xtask dist --target "$TARGET" "$@"
+      # The same build, packed as a Debian package; cargo has nothing left to build.
+      - name: cargo xtask deb --target ${{ matrix.target }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --tag "$GITHUB_REF_NAME"; fi
+          cargo xtask deb --target "$TARGET" "$@"
       - name: The packed binary runs, and its sum holds
         working-directory: target/dist
         run: |
@@ -60,11 +65,25 @@ jobs:
           tar -xzf ./*.tar.gz -C unpacked --strip-components=1
           ls -lR unpacked
           unpacked/meshd --help
+      # On the oldest Ubuntu the release supports: the package installs, runs meshd
+      # from /usr/bin, starts nothing, and purges.
+      - name: The package installs, and starts nothing
+        working-directory: target/dist
+        run: |
+          dpkg-deb --info ./*.deb
+          dpkg-deb --contents ./*.deb
+          sudo dpkg -i ./*.deb
+          /usr/bin/meshd --help
+          systemctl cat meshd.service | grep -x 'ExecStart=/usr/bin/meshd run --config /etc/meshd/meshd.toml'
+          if systemctl is-active meshd; then exit 1; fi
+          getent passwd meshd
+          sudo dpkg --purge meshd
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: meshd-${{ matrix.target }}
           path: |
             target/dist/*.tar.gz
+            target/dist/*.deb
             target/dist/*.sha256
           if-no-files-found: error
 
