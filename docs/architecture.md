@@ -293,9 +293,9 @@ without touching messaging-proto or messaging-runtime.
   names one address: the first of the attachment of the highest preference, and of
   attachments of one preference, of the one heard last. A link it brings up whose
   transport names no attachment counts as running over that attachment. When the dial fails, or reaches another
-  peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
-  address at once if it would still start a dial of the peer then, and backs off once it
-  has tried them all or would not.
+  peer than the one it names, which `Core` refuses, `Peering` dials at once the peer's
+  next address on an attachment it would still start a dial of the peer over, and backs
+  off once no such address is left.
   messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
   which links came up, failed or went down, and why a dial failed: it reached no one,
   an address it cannot decode included, or its handshake failed for a key one end does

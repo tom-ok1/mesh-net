@@ -173,7 +173,7 @@ impl Connections {
     ) {
         let rest = self.in_flight.remove(&target);
         if let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
-            && let Some((attachment, addr)) = dial.next.pop_front()
+            && let Some((attachment, addr)) = self.next_address(target, &mut dial, known, links)
         {
             outputs.push_back(PeeringOutput::Dial {
                 target,
@@ -356,6 +356,24 @@ impl Connections {
             })
             .count();
         self.neighbours(links).len() + dialing < self.config.max_neighbors
+    }
+
+    fn next_address(
+        &self,
+        target: DialTarget,
+        dial: &mut InFlight,
+        known: &Known,
+        links: &Links,
+    ) -> Option<(AttachmentId, Vec<u8>)> {
+        if let DialTarget::Peer(peer) = target {
+            let dialable: BTreeSet<AttachmentId> = self
+                .dialable(peer, known, links)
+                .map(|(attachment, ..)| attachment)
+                .collect();
+            dial.next
+                .retain(|(attachment, _)| dialable.contains(attachment));
+        }
+        dial.next.pop_front()
     }
 
     fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {

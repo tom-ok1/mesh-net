@@ -1203,6 +1203,35 @@ fn a_failed_dial_of_a_more_preferred_attachment_backs_off_through_announcements(
     Ok(())
 }
 
+#[test]
+fn a_failed_dial_of_an_unlinked_peer_does_not_move_on_to_an_attachment_a_link_to_it_came_up_on()
+-> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    for accepted_on in [Some(ATTACHMENT2), None] {
+        let mut d = two_attachments(low, &[1, 2], HELD, ETH0)?;
+        d.receive(Time::ZERO, ATTACHMENT2, &announcement(high, 1, "wlan0")?);
+        d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 1, "eth0")?);
+        drain(&mut d);
+        let now = Time::from_millis(HELD.select_hold_ms);
+        d.handle_timeout(now);
+        assert_eq!(
+            dialed_at(&drain(&mut d), peer),
+            [(Some(ATTACHMENT), b"eth0".to_vec())]
+        );
+        assert!(d.link_up(now, link(1), peer, accepted_on, LinkKind::Accepted));
+        d.link_adjacent(now, link(1));
+        drain(&mut d);
+        d.dial_failed(now, DialTarget::Peer(peer));
+        assert_eq!(
+            dialed_at(&drain(&mut d), peer),
+            [],
+            "accepted on {accepted_on:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A node at its neighbour limit still dials a more preferred attachment of a peer it
 /// is linked to, admits the link, and closes none: links count by peer, so the two
 /// links to that peer take one slot. A stranger is refused while another peer holds
