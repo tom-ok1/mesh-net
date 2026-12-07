@@ -241,6 +241,7 @@ dependencies = [
  "messaging-link-memory",
  "messaging-node",
  "model",
+ "model-testkit",
  "prost",
  "tokio",
  "tracing",
@@ -861,6 +862,7 @@ dependencies = [
  "messaging-runtime",
  "messaging-wire",
  "model",
+ "model-testkit",
  "tokio",
 ]
 
@@ -884,9 +886,9 @@ dependencies = [
  "messaging-proto",
  "messaging-wire",
  "model",
+ "model-testkit",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -949,6 +951,16 @@ dependencies = [
 [[package]]
 name = "model"
 version = "0.0.0"
+
+[[package]]
+name = "model-testkit"
+version = "0.0.0"
+dependencies = [
+ "model",
+ "tokio",
+ "tracing",
+ "tracing-core",
+]
 
 [[package]]
 name = "multimap"

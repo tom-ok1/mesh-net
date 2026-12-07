@@ -17,25 +17,25 @@
 //! a second; and the 9 600 bit/s path with no publishes, node 0 sending node 1 one
 //! notification of 60 KiB, which takes about a minute to cross (L19).
 //!
-//! And a path with room, 10 or 100 Mbit/s each way, held to what a link is to do with
-//! it: under a load of five sixths of the rate each way nine publishes in ten and more
-//! arrive, and under a load above the rate the link stays up and each node still hears
-//! four fifths of the rate and more, fresh. The two nodes and the relay share one
-//! thread, which carries 100 Mbit/s each way only in a release build, so the tests at
-//! that rate are ignored by default.
+//! And a path with room, held to what a link is to do with it: under a load above the
+//! rate, at 10 or 100 Mbit/s each way, the link stays up and each node still hears four
+//! fifths of the rate and more, fresh; under a load of five sixths of the rate, at
+//! 100 Mbit/s, nine publishes in ten and more arrive (at 10 Mbit/s the line of
+//! `line_capacity.rs` holds that of each of its links). The two nodes and the relay
+//! share one thread, which carries 100 Mbit/s each way only in a release build, so the
+//! tests at that rate are ignored by default.
 
 mod common;
+pub mod netem;
 
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link::{LaneSender, LinkReceiver, RawTransport};
+use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
-use tokio::net::UdpSocket;
+use model_testkit::running::{Running, Source};
+use netem::Relay;
 
 const RATE_BPS: u64 = 9_600;
 const SLOWER_BPS: u64 = 10_000_000;
@@ -43,9 +43,7 @@ const FASTER_BPS: u64 = 100_000_000;
 const ROOMY_BODY: usize = 16 * 1024;
 const FAST_PLAYED: Duration = Duration::from_secs(15);
 const FAST_WORST_PUBLISH: Duration = Duration::from_secs(2);
-const OVERHEAD: usize = 62;
 const STEP_MS: u64 = 250;
-const STEP: Duration = Duration::from_millis(STEP_MS);
 const STEPS_PER_SECOND: u64 = 4;
 const PATIENCE: Duration = Duration::from_secs(30);
 const STAMP: usize = 8;
@@ -61,7 +59,7 @@ struct Load {
     topics: usize,
     body: usize,
     every_steps: u64,
-    step: Duration,
+    step_ms: u64,
     played: Duration,
     notification: Option<usize>,
 }
@@ -76,7 +74,7 @@ fn nominal_at_9k6() -> Load {
         topics: 4,
         body: 200,
         every_steps: STEPS_PER_SECOND,
-        step: STEP,
+        step_ms: STEP_MS,
         played: Duration::from_mins(1),
         notification: None,
     }
@@ -93,14 +91,14 @@ fn large_bodies_250_ms_away(body: usize) -> Load {
         topics: 1,
         body,
         every_steps: STEPS_PER_SECOND,
-        step: STEP,
+        step_ms: STEP_MS,
         played: Duration::from_secs(20),
         notification: None,
     }
 }
 
 /// A path of `rate_bps` each way, and from each node bodies of [`ROOMY_BODY`] bytes
-/// that add up to `share_percent` of the rate, published every [`STEP`] at
+/// that add up to `share_percent` of the rate, published every [`STEP_MS`] at
 /// [`SLOWER_BPS`] and in proportion more often at a higher rate, so that a step's
 /// publishes stay well within the megabyte of publishes a link queues
 /// (`LINK_PUBLISH_BYTES`) whatever the rate.
@@ -116,7 +114,7 @@ fn with_room(rate_bps: u64, share_percent: u64) -> Load {
         topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
         body: ROOMY_BODY,
         every_steps: 1,
-        step: Duration::from_millis(step_ms),
+        step_ms,
         played: FAST_PLAYED,
         notification: None,
     }
@@ -129,40 +127,6 @@ fn one_notification_at_9k6(len: usize) -> Load {
         played: Duration::from_secs(75),
         notification: Some(len),
         ..nominal_at_9k6()
-    }
-}
-
-fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes each datagram `socket` receives onto the air.
-async fn onto_air(
-    socket: &UdpSocket,
-    to: &mut impl LaneSender,
-    sender_addr: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    let mut buffer = vec![0u8; 65_536];
-    loop {
-        let (len, addr) = socket.recv_from(&mut buffer).await?;
-        *shared(sender_addr) = Some(addr);
-        let mut message = buffer.get(..len).ok_or("datagram too long")?.to_vec();
-        message.resize(len + OVERHEAD, 0);
-        to.send(message).await?;
-    }
-}
-
-/// Hands each message off the air to the address `to` holds, from `socket`.
-async fn off_air(
-    socket: &UdpSocket,
-    from: &mut impl LinkReceiver,
-    to: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    loop {
-        let mut message = from.recv().await?;
-        message.truncate(message.len().saturating_sub(OVERHEAD));
-        let addr = shared(to).ok_or("no address to hand a datagram to")?;
-        socket.send_to(&message, addr).await?;
     }
 }
 
@@ -213,8 +177,7 @@ async fn play(load: Load) -> TestResult<Seen> {
     let seeds = [[21u8; 32], [22u8; 32]];
     let ids: [NodeId; 2] = [NodeId::from_raw(1), NodeId::from_raw(2)];
     let members = records(&[(ids[0], seeds[0]), (ids[1], seeds[1])]);
-    let front = UdpSocket::bind("127.0.0.1:0").await?;
-    let back = UdpSocket::bind("127.0.0.1:0").await?;
+    let relay = Relay::bind().await?;
 
     let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_b.discovery = Discovery::Off;
@@ -224,20 +187,11 @@ async fn play(load: Load) -> TestResult<Seen> {
     )?;
     let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_a.discovery = Discovery::Off;
-    quic_a.dial = vec![front.local_addr()?];
+    quic_a.dial = vec![relay.addr()?];
     let (a, _) =
         messaging_node::start(&MeshConfig::new(seeds[0], MESH, issuer(), members), quic_a)?;
 
-    let a_addr = Mutex::new(None);
-    let b_addr = Mutex::new(Some(b_local));
-    let b_seen = Mutex::new(None);
     let air = Air::new();
-    air.set_shape(0, 1, load.shape);
-    air.set_shape(1, 0, load.shape);
-    let (at_a, _) = air.radio(0);
-    let (at_b, _) = air.radio(1);
-    let ((mut up, _), (_, mut up_out)) = tokio::try_join!(at_a.connect(&1), at_b.accept())?;
-    let ((mut down, _), (_, mut down_out)) = tokio::try_join!(at_b.connect(&0), at_a.accept())?;
 
     let mut running = Running::default();
     running.start(a.node);
@@ -251,7 +205,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                 if (0..2).all(|node| adjacent(&running, ids, node)) {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
-                running.advance(STEP).await?;
+                running.advance(STEP_MS).await?;
             }
         };
         tokio::time::timeout(PATIENCE, linked).await??;
@@ -282,7 +236,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            let steps_a_second = Duration::from_secs(1).as_millis() / load.step.as_millis();
+            let steps_a_second = u128::from(1_000 / load.step_ms);
             if u128::from(step) % (2 * steps_a_second) == 1 {
                 for node in 0..2 {
                     if let Some(n) = running.nodes.get_mut(node) {
@@ -291,13 +245,13 @@ async fn play(load: Load) -> TestResult<Seen> {
                 }
             }
             step += 1;
-            running.advance(load.step).await?;
+            running.advance(load.step_ms).await?;
             for node in 0..2 {
                 if !adjacent(&running, ids, node) {
                     seen.adjacency_lost
                         .push((node, air.elapsed().saturating_sub(seen.up_at)));
                 }
-                while let Some(delivery) = running.delivery(node, Duration::ZERO).await? {
+                while let Some(delivery) = running.delivery(node, 0).await? {
                     if node == 1 && Some(delivery.payload.len()) == load.notification {
                         seen.notification_at = Some(air.elapsed().saturating_sub(seen.up_at));
                     }
@@ -321,17 +275,10 @@ async fn play(load: Load) -> TestResult<Seen> {
         }
         Ok::<_, Box<dyn std::error::Error>>(seen)
     };
-    let relay = async {
-        tokio::try_join!(
-            onto_air(&front, &mut up, &a_addr),
-            off_air(&back, &mut up_out, &b_addr),
-            onto_air(&back, &mut down, &b_seen),
-            off_air(&front, &mut down_out, &a_addr),
-        )
-    };
+    let carrying = relay.carry(&air, (0, 1), load.shape, b_local, |_, _| {});
     tokio::select! {
         seen = playing => seen,
-        carried = relay => {
+        carried = carrying => {
             carried?;
             Err("the relay stopped".into())
         }
@@ -413,12 +360,6 @@ async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestR
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
     Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_quic_link_at_10_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole_and_stays_up()
--> TestResult {
-    carries_a_load_within_its_rate_whole(SLOWER_BPS).await
 }
 
 #[tokio::test(flavor = "current_thread")]

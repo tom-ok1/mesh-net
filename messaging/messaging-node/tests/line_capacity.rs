@@ -18,26 +18,23 @@
 //! for a harness that gives each node a thread of its own.
 
 mod common;
+pub mod netem;
 
 use std::fmt::Write as _;
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link::{LaneSender, LinkReceiver, RawTransport};
+use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
-use tokio::net::UdpSocket;
+use model_testkit::running::{Running, Source};
+use netem::Relay;
 
 const NODES: usize = 3;
 const ENDS: [usize; 2] = [0, NODES - 1];
 const SLOWER_BPS: u64 = 10_000_000;
 const FASTER_BPS: u64 = 100_000_000;
-const OVERHEAD: usize = 62;
 const STEP_MS: u64 = 250;
-const STEP: Duration = Duration::from_millis(STEP_MS);
 const PATIENCE: Duration = Duration::from_secs(30);
 const PLAYED: Duration = Duration::from_secs(15);
 const STAMP: usize = 8;
@@ -52,12 +49,12 @@ const BODY: usize = 16 * 1024;
 struct Load {
     topics: usize,
     body: usize,
-    step: Duration,
+    step_ms: u64,
 }
 
 impl Load {
     /// Bodies of [`BODY`] bytes that add up to `share_percent` of `rate_bps` each way,
-    /// published every [`STEP`] at [`SLOWER_BPS`] and in proportion more often at a
+    /// published every [`STEP_MS`] at [`SLOWER_BPS`] and in proportion more often at a
     /// higher rate, so that a step's publishes stay well within the megabyte of
     /// publishes a link queues (`LINK_PUBLISH_BYTES`) whatever the rate.
     fn share_of(rate_bps: u64, share_percent: u64) -> Self {
@@ -67,84 +64,9 @@ impl Load {
         Self {
             topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
             body: BODY,
-            step: Duration::from_millis(step_ms),
+            step_ms,
         }
     }
-}
-
-/// The two sockets of the relay of one link: the nearer node of the line dials
-/// `front`, and `back` talks to the farther one.
-struct Hop {
-    front: UdpSocket,
-    back: UdpSocket,
-}
-
-fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes each datagram `socket` receives onto the air.
-async fn onto_air(
-    socket: &UdpSocket,
-    to: &mut impl LaneSender,
-    sender_addr: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    let mut buffer = vec![0u8; 65_536];
-    loop {
-        let (len, addr) = socket.recv_from(&mut buffer).await?;
-        *shared(sender_addr) = Some(addr);
-        let mut message = buffer.get(..len).ok_or("datagram too long")?.to_vec();
-        message.resize(len + OVERHEAD, 0);
-        to.send(message).await?;
-    }
-}
-
-/// Hands each message off the air to the address `to` holds, from `socket`.
-async fn off_air(
-    socket: &UdpSocket,
-    from: &mut impl LinkReceiver,
-    to: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    loop {
-        let mut message = from.recv().await?;
-        message.truncate(message.len().saturating_sub(OVERHEAD));
-        let addr = shared(to).ok_or("no address to hand a datagram to")?;
-        socket.send_to(&message, addr).await?;
-    }
-}
-
-/// Carries link `link` of the line, between node `link` and the next, whose address
-/// is `acceptor`, across a pair of radios of its own shaped to `rate_bps` each way,
-/// until it fails.
-async fn carry(
-    air: &Air,
-    rate_bps: u64,
-    link: usize,
-    hop: &Hop,
-    acceptor: SocketAddr,
-) -> TestResult {
-    let (near, far) = (2 * link, 2 * link + 1);
-    let shape = Shape {
-        rate_bps: NonZeroU64::new(rate_bps),
-        ..Shape::default()
-    };
-    air.set_shape(near, far, shape);
-    air.set_shape(far, near, shape);
-    let (at_near, _) = air.radio(near);
-    let (at_far, _) = air.radio(far);
-    let ((mut up, _), (_, mut up_out)) = tokio::try_join!(at_near.connect(&far), at_far.accept())?;
-    let ((mut down, _), (_, mut down_out)) =
-        tokio::try_join!(at_far.connect(&near), at_near.accept())?;
-    let dialer = Mutex::new(None);
-    let acceptor = Mutex::new(Some(acceptor));
-    let heard = Mutex::new(None);
-    tokio::try_join!(
-        onto_air(&hop.front, &mut up, &dialer),
-        off_air(&hop.back, &mut up_out, &acceptor),
-        onto_air(&hop.back, &mut down, &heard),
-        off_air(&hop.front, &mut down_out, &dialer),
-    )?;
-    Ok(())
 }
 
 /// What the ends saw once each could reach the other.
@@ -212,20 +134,17 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
             .map(|(node, seed)| (id(node), *seed))
             .collect::<Vec<_>>(),
     );
-    let mut hops = Vec::new();
+    let mut relays = Vec::new();
     for _ in 1..NODES {
-        hops.push(Hop {
-            front: UdpSocket::bind("127.0.0.1:0").await?,
-            back: UdpSocket::bind("127.0.0.1:0").await?,
-        });
+        relays.push(Relay::bind().await?);
     }
     let mut running = Running::default();
     let mut addrs = Vec::new();
     for (node, seed) in seeds.iter().enumerate() {
         let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
         quic.discovery = Discovery::Off;
-        if let Some(hop) = hops.get(node) {
-            quic.dial = vec![hop.front.local_addr()?];
+        if let Some(relay) = relays.get(node) {
+            quic.dial = vec![relay.addr()?];
         }
         let (started, local_addr) = messaging_node::start(
             &MeshConfig::new(*seed, MESH, issuer(), members.clone()),
@@ -234,7 +153,7 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
         addrs.push(local_addr);
         running.start(started.node);
     }
-    let (first, second) = match (hops.first(), hops.get(1), addrs.get(1), addrs.get(2)) {
+    let (first, second) = match (relays.first(), relays.get(1), addrs.get(1), addrs.get(2)) {
         (Some(first), Some(second), Some(&middle), Some(&last)) => {
             ((first, middle), (second, last))
         }
@@ -242,6 +161,10 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     };
 
     let air = Air::new();
+    let shape = Shape {
+        rate_bps: NonZeroU64::new(rate_bps),
+        ..Shape::default()
+    };
     let playing = async {
         for &end in &ENDS {
             if let Some(node) = running.nodes.get_mut(end) {
@@ -253,7 +176,7 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
                 if lost_adjacency(&running).is_none() && ends_reach_each_other(&running) {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
-                running.advance(STEP).await?;
+                running.advance(STEP_MS).await?;
             }
         };
         tokio::time::timeout(PATIENCE, linked).await??;
@@ -272,13 +195,13 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            running.advance(load.step).await?;
+            running.advance(load.step_ms).await?;
             if let Some(node) = lost_adjacency(&running) {
                 seen.adjacency_lost
                     .push((node, air.elapsed().saturating_sub(seen.up_at)));
             }
             for (&end, last) in ENDS.iter().zip(&mut last_heard) {
-                while let Some(delivery) = running.delivery(end, Duration::ZERO).await? {
+                while let Some(delivery) = running.delivery(end, 0).await? {
                     if let Source::Published { .. } = delivery.from {
                         let sent = delivery
                             .payload
@@ -298,8 +221,8 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     };
     let relays = async {
         tokio::try_join!(
-            carry(&air, rate_bps, 0, first.0, first.1),
-            carry(&air, rate_bps, 1, second.0, second.1),
+            first.0.carry(&air, (0, 1), shape, first.1, |_, _| {}),
+            second.0.carry(&air, (2, 3), shape, second.1, |_, _| {}),
         )
     };
     tokio::select! {
@@ -389,7 +312,7 @@ async fn measure() -> TestResult {
                 rate_bps / 1_000_000,
                 load.topics,
                 load.body,
-                load.step.as_millis(),
+                load.step_ms,
                 heard_each_way(&seen, load),
                 seen.publishes,
                 seen.offered,

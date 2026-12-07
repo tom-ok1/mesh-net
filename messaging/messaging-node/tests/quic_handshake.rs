@@ -10,22 +10,22 @@
 //! that acknowledges it. Any more padded datagrams are resends of packets that were
 //! not lost.
 
-use std::net::SocketAddr;
+pub mod netem;
+
+use std::cell::RefCell;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use messaging_identity::{Issuer, Membership, public_key};
-use messaging_link::{LaneSender, LinkReceiver, RawTransport, Transport};
+use messaging_link::Transport;
 use messaging_link_memory::{Air, Shape};
 use messaging_link_quinn::QuinnTransport;
 use messaging_wire::{MeshId, NodeId};
-use tokio::net::UdpSocket;
+use netem::Relay;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const RATE_BPS: u64 = 9_600;
-const OVERHEAD: usize = 62;
 const PADDED: usize = 1_200;
 const PADDED_WITHOUT_RESEND: usize = 3;
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -60,10 +60,6 @@ impl Tally {
     }
 }
 
-fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn transport(seed: u8) -> TestResult<QuinnTransport> {
     let issuer = Issuer::from_seed([0xee; 32]);
     let mesh = MeshId::from_bytes([0x4d; 16]);
@@ -79,91 +75,45 @@ fn transport(seed: u8) -> TestResult<QuinnTransport> {
     )?)
 }
 
-/// Takes each datagram `socket` receives onto the air, noting who sent it.
-async fn onto_air(
-    socket: &UdpSocket,
-    to: &mut impl LaneSender,
-    from: usize,
-    sender_addr: &Mutex<Option<SocketAddr>>,
-    air: &Air,
-    tally: &Mutex<Tally>,
-) -> TestResult {
-    let mut buffer = vec![0u8; 65_536];
-    loop {
-        let (len, addr) = socket.recv_from(&mut buffer).await?;
-        *shared(sender_addr) = Some(addr);
-        shared(tally).note(air, from, len);
-        let mut message = buffer.get(..len).ok_or("datagram too long")?.to_vec();
-        message.resize(len + OVERHEAD, 0);
-        to.send(message).await?;
-    }
-}
-
-/// Hands each message off the air to the address `to` holds, from `socket`.
-async fn off_air(
-    socket: &UdpSocket,
-    from: &mut impl LinkReceiver,
-    to: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    loop {
-        let mut message = from.recv().await?;
-        message.truncate(message.len().saturating_sub(OVERHEAD));
-        let addr = shared(to).ok_or("no address to hand a datagram to")?;
-        socket.send_to(&message, addr).await?;
-    }
-}
-
 /// Sets up a link from a dialer to an acceptor through the relay and returns what the
 /// relay carried until both ends reported it.
 async fn handshake_at_9k6() -> TestResult<Tally> {
     let dialer = transport(1)?;
     let acceptor = transport(2)?;
-    let front = UdpSocket::bind("127.0.0.1:0").await?;
-    let back = UdpSocket::bind("127.0.0.1:0").await?;
-    let front_addr = front.local_addr()?;
-    let dialer_addr = Mutex::new(None);
-    let acceptor_addr = Mutex::new(Some(acceptor.local_addr()?));
-    let acceptor_seen = Mutex::new(None);
+    let relay = Relay::bind().await?;
+    let relay_addr = relay.addr()?;
+    let acceptor_addr = acceptor.local_addr()?;
 
     let air = Air::new();
     let limited = Shape {
         rate_bps: NonZeroU64::new(RATE_BPS),
         ..Shape::default()
     };
-    air.set_shape(DIALER, ACCEPTOR, limited);
-    air.set_shape(ACCEPTOR, DIALER, limited);
-    let (at_dialer, _) = air.radio(DIALER);
-    let (at_acceptor, _) = air.radio(ACCEPTOR);
-    let ((mut up, _), (_, mut up_out)) =
-        tokio::try_join!(at_dialer.connect(&ACCEPTOR), at_acceptor.accept())?;
-    let ((mut down, _), (_, mut down_out)) =
-        tokio::try_join!(at_acceptor.connect(&DIALER), at_dialer.accept())?;
 
-    let tally = Mutex::new(Tally::default());
+    let tally = RefCell::new(Tally::default());
     let link = async {
         tokio::time::timeout(PATIENCE, async {
-            tokio::try_join!(dialer.connect(&front_addr), acceptor.accept())
+            tokio::try_join!(dialer.connect(&relay_addr), acceptor.accept())
         })
         .await
     };
-    let relay = async {
-        tokio::try_join!(
-            onto_air(&front, &mut up, DIALER, &dialer_addr, &air, &tally),
-            off_air(&back, &mut up_out, &acceptor_addr),
-            onto_air(&back, &mut down, ACCEPTOR, &acceptor_seen, &air, &tally),
-            off_air(&front, &mut down_out, &dialer_addr),
-        )
-    };
+    let carrying = relay.carry(
+        &air,
+        (DIALER, ACCEPTOR),
+        limited,
+        acceptor_addr,
+        |from, len| tally.borrow_mut().note(&air, from, len),
+    );
     tokio::select! {
         linked = link => {
             linked??;
         }
-        carried = relay => {
+        carried = carrying => {
             carried?;
             return Err("the relay stopped".into());
         }
     }
-    let mut tally = std::mem::take(&mut *shared(&tally));
+    let mut tally = tally.take();
     tally.lines.push(format!(
         "{:>6} ms  both ends report the link",
         air.elapsed().as_millis()

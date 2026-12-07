@@ -26,6 +26,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
 | model | The plain values of the messaging contract: `NodeId`, a node's assigned number, `Topic`, `Pattern`, `Subscriptions`, `MAX_PAYLOAD_LEN`, and what `next` returns: `Event`, `ChannelId`, `RequestId`, `ResponseToken`. What a node tells about itself: `LinkInfo`, `Route`, `LinkStateRecord` and `PeerCandidate`, with durations, never a time of day. The port `Messaging`, one messaging node as its owner sees it, with `NextEvent`, `Status`, `Counters`, `RequestError` and `RuntimeError`. Pure, no encoding, no async runtime | — |
+| model-testkit | Test support every layer may take as a dev-dependency, and only so (`harness/arch.toml`): `contract`, the promises of the port `Messaging` as functions over nodes a test arranged; `Running`, which turns several nodes of the port in one test on tokio's clock; and `capture`, a `tracing` subscriber that keeps each span and event a test emits | model |
 
 ## Messaging crates (`messaging/`)
 
@@ -184,9 +185,11 @@ crate but messaging-node and messaging-sim.
 
 messaging-runtime's `LinkRuntime` is the one implementation of `Messaging`.
 coordination-node's `start_on` takes any `Box<dyn Messaging>`, so the promises
-of a node and of the delivery of a publish bind every implementation; no test checks them on the port itself.
+of a node and of the delivery of a publish bind every implementation. model-testkit's
+`contract` checks them on the port, and the tests of messaging-runtime and messaging-node
+run it on `LinkRuntime` over an in-memory net and on the node `start_with` builds.
 The tests of messaging-proto and messaging-sim check the decisions behind them, and the
-tests of `LinkRuntime` check that it carries those decisions into I/O and back.
+other tests of `LinkRuntime` check that it carries those decisions into I/O and back.
 
 ## <a id="sans-io"></a>Sans-IO
 

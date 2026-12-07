@@ -17,16 +17,17 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
+use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{
     ChannelId, Event, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshConfig, Messaging, NodeId, Pattern,
     RuntimeError, StartError, Started, start_with_static,
 };
+use model_testkit::running::{Running, Source};
 
 const RATE_BPS: u64 = 9_600;
 const WAITING_BYTES: usize = 1_200;
-const STEP: Duration = Duration::from_millis(50);
+const STEP_MS: u64 = 50;
 const SMALL: usize = 100;
 const LARGE: usize = 60 * 1_024;
 
@@ -92,7 +93,7 @@ async fn largest_lsa_pair(air: &Air) -> TestResult<Running> {
             .ok_or("no node 0")?
             .subscribe(pattern)?;
     }
-    running.advance(Duration::from_secs(5)).await?;
+    running.advance(5_000).await?;
     running.start(start(air, 1)?);
     Ok(running)
 }
@@ -126,7 +127,7 @@ impl Timeline {
         answer: &[u8],
     ) -> Result<(), RuntimeError> {
         for _ in 0..ms / 50 {
-            running.advance(STEP).await?;
+            running.advance(STEP_MS).await?;
             for i in 0..2 {
                 let peer = id(1 - i);
                 let now = running
@@ -144,7 +145,7 @@ impl Timeline {
                     let change = if now { "adjacent" } else { "NOT adjacent" };
                     self.note(air, &format!("node {i}: {change} to node {}", 1 - i));
                 }
-                while let Some(delivery) = running.delivery(i, Duration::ZERO).await? {
+                while let Some(delivery) = running.delivery(i, 0).await? {
                     let expected = Source::Notified { claimed: id(1 - i) };
                     if delivery.from == expected {
                         self.delivered += 1;
@@ -158,7 +159,7 @@ impl Timeline {
                         Event::Notification { channel: None, .. } | Event::Published { .. }
                     )
                 };
-                while let Some(event) = running.event(i, Duration::ZERO, other).await? {
+                while let Some(event) = running.event(i, 0, other).await? {
                     self.on_event(running, air, i, event, answer);
                 }
             }
@@ -436,7 +437,7 @@ async fn a_60_kib_request_crosses_a_9k6_link_that_stays_up_and_is_answered_by_it
         (1, 0),
         "not exactly one result, the answer\n{summary}"
     );
-    let latest = requested_at + u128::from(DEADLINE_MS) + STEP.as_millis();
+    let latest = requested_at + u128::from(DEADLINE_MS) + u128::from(STEP_MS);
     assert!(
         timeline.results_at.iter().all(|at| *at <= latest),
         "a result came after the deadline\n{summary}"

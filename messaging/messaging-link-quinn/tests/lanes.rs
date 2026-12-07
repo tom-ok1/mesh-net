@@ -6,6 +6,7 @@
 //! paused time.
 
 mod common;
+pub mod netem;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ use messaging_link::{
 };
 use messaging_link_quinn::{QuinnSender, QuinnTransport};
 use messaging_link_tls::{TlsConfigs, tls_configs};
+use netem::WIRE_OVERHEAD;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -27,7 +29,6 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const RATE_BPS: u64 = 9_600;
 const BYTES_PER_SECOND: u64 = RATE_BPS / 8;
-const WIRE_OVERHEAD: usize = 62;
 const RESOLUTION: Duration = Duration::from_millis(1);
 const MAX_DATAGRAM: usize = 2_048;
 const PATIENCE: Duration = Duration::from_secs(30);

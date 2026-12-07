@@ -18,6 +18,7 @@ publish = false
 
 [workspace.dependencies]
 model = { path = "model/model" }
+model-testkit = { path = "model/model-testkit" }
 messaging-wire = { path = "messaging/messaging-wire" }
 messaging-identity = { path = "messaging/messaging-identity" }
 messaging-link = { path = "messaging/messaging-link" }

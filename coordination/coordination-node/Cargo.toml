@@ -18,6 +18,7 @@ tracing.workspace = true
 [dev-dependencies]
 prost.workspace = true
 messaging-link-memory.workspace = true
+model-testkit.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util", "io-std", "io-util", "process", "signal"] }
 

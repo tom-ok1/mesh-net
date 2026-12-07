@@ -1,7 +1,7 @@
 //! Requests and reachability (M1 to M6, M10, M15 to M21), checked by
 //! feeding one node hand-made frames.
 
-mod common;
+pub mod common;
 mod members;
 pub mod node_side;
 

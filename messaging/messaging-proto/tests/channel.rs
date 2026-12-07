@@ -2,15 +2,15 @@
 //! of an LSA a run not held calls for (P1 to P4), checked by feeding
 //! one node hand-made frames.
 
-mod common;
+pub mod common;
 mod members;
 pub mod node_side;
 
 use std::time::Duration;
 
 use common::{
-    Harness, Output, PEER_RUN, RUN, TestResult, channel, copies, diagnostics, events, payload,
-    sent, stamp,
+    Harness, Output, PEER_RUN, RUN, TestResult, channel, copies, diagnostics, events, link,
+    payload, sent, stamp,
 };
 use messaging_proto::{Diagnostic, LinkId, LsaRequestDrop, MAX_OPEN_CHANNELS, MessageError};
 use messaging_wire::{
@@ -825,10 +825,6 @@ fn with_two_links() -> TestResult<Harness> {
     h.connect(2, 2);
     h.node.open_channel(h.id(1), channel(1))?;
     Ok(h)
-}
-
-fn link(raw: u64) -> LinkId {
-    LinkId::from_raw(raw)
 }
 
 /// A notification from `src` on channel 1 stamped with `run`, delivered on `on`.

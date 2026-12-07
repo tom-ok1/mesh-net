@@ -3,86 +3,25 @@
 //! feeding one node hand-made frames and taking the frames of a link only when the test
 //! says the link can send.
 
+pub mod common;
 mod members;
 pub mod node_side;
 
+use common::{
+    HELLO_MS, Harness, LIFETIME_MS, Output, PEER_RUN, TestResult, config, diagnostics, link,
+    pattern, payload, topic,
+};
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LIVENESS, LinkId, ORDERED, Preference, PublishDrop, Run,
-    Sending, Time, Timeout,
+    Config, Diagnostic, Event, LIVENESS, ORDERED, Preference, PublishDrop, Sending, Time, Timeout,
 };
-use messaging_wire::{
-    Class, Data, Frame, Hello, LsaRequest, NeighborList, NodeId, Pattern, Payload, Publish,
-    Subscriptions, Topic,
-};
-use node_side::{NodeSide, Output};
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-const PEER_RUN: u64 = 500;
-const LIFETIME_MS: u32 = 4_000_000_000;
-const HELLO_MS: u64 = 500_000_000;
-
-/// Links never die, LSAs live long, and every change is originated at once.
-fn config() -> Config {
-    Config {
-        hello_interval_ms: HELLO_MS,
-        dead_interval_ms: 1_000_000_000,
-        lsa_refresh_ms: 1_000_000_000,
-        lsa_lifetime_ms: LIFETIME_MS,
-        lsa_holddown_ms: 0,
-        ..Config::default()
-    }
-}
-
-fn topic(name: &str) -> Result<Topic, messaging_wire::CapacityError> {
-    Topic::new(name.as_bytes().to_vec())
-}
-
-fn pattern(text: &str) -> Result<Pattern, messaging_wire::CapacityError> {
-    text.parse()
-}
-
-fn payload(bytes: &[u8]) -> Payload {
-    Payload::new(bytes.to_vec()).unwrap_or_default()
-}
-
-fn link(raw: u64) -> LinkId {
-    LinkId::from_raw(raw)
-}
-
-/// Node 0 under test, linked to each peer `i` on link `i`.
-struct Harness {
-    node: NodeSide,
-    keys: Vec<NodeKey>,
-    lsa_seqs: Vec<u64>,
-    now: Time,
-}
+use messaging_wire::{Class, Data, Frame, Hello, LsaRequest, NodeId, Publish};
 
 impl Harness {
     /// Node 0 linked two-way to every peer of `1..n`; each peer lists node 0 and
     /// subscribes to the patterns given for it. Everything those links owe is taken.
     fn star(n: u8, config: Config, patterns: &[(usize, &[&str])]) -> TestResult<Self> {
-        let seeds: Vec<u8> = (1..=n).collect();
-        let trusted = members::members(&seeds)?;
-        let keys: Vec<NodeKey> = seeds
-            .iter()
-            .map(|s| NodeKey::new([*s; 32], &trusted))
-            .collect::<Result<_, _>>()?;
-        let node = NodeSide::new(
-            NodeKey::new([1; 32], &trusted)?,
-            trusted,
-            config,
-            1,
-            Run::from_raw(1),
-            Time::ZERO,
-        )?;
-        let mut h = Self {
-            node,
-            keys,
-            lsa_seqs: vec![0; usize::from(n)],
-            now: Time::ZERO,
-        };
+        let mut h = Self::with_config(n, config, 1)?;
         for peer in 1..usize::from(n) {
             let raw = u64::try_from(peer)?;
             h.node.link_up(h.now, link(raw), h.id(peer));
@@ -93,66 +32,26 @@ impl Harness {
                 .iter()
                 .find(|(p, _)| *p == peer)
                 .map_or(&[][..], |(_, s)| *s);
-            h.lsa(u64::try_from(peer)?, peer, &[0], subs, LIFETIME_MS)?;
+            h.receive_lsa(
+                u64::try_from(peer)?,
+                peer,
+                &[0],
+                subs,
+                PEER_RUN,
+                LIFETIME_MS,
+            )?;
         }
         h.flush();
         Ok(h)
     }
 
-    fn id(&self, i: usize) -> NodeId {
-        self.keys
-            .get(i)
-            .map_or_else(|| NodeId::from_raw(0), NodeKey::node_id)
-    }
-
-    fn me(&self) -> NodeId {
-        self.node.node_id()
-    }
-
-    fn hello(&mut self, raw: u64, heard_me: bool) {
-        let hello = Frame::Hello(Hello { heard: heard_me });
-        self.node.receive(self.now, link(raw), &hello.encode());
-    }
-
-    /// Hands the node, on link `raw`, the next LSA of `origin`.
-    fn lsa(
-        &mut self,
-        raw: u64,
-        origin: usize,
-        neighbors: &[usize],
-        patterns: &[&str],
-        lifetime_ms: u32,
-    ) -> TestResult<u64> {
-        let seq = self.lsa_seqs.get_mut(origin).ok_or("no such origin")?;
-        *seq += 1;
-        let seq = *seq;
-        let ids: Vec<NodeId> = neighbors.iter().map(|i| self.id(*i)).collect();
-        let patterns = patterns
-            .iter()
-            .map(|p| pattern(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
-            seq,
-            PEER_RUN,
-            NeighborList::new(ids)?,
-            Subscriptions::new(patterns)?,
-            lifetime_ms,
-        );
-        self.node
-            .receive(self.now, link(raw), &Frame::Lsa(lsa.into_lsa()).encode());
-        Ok(seq)
-    }
-
     /// Hands the node, on link `raw`, a publish of `origin` with `seq` on `name`.
     fn publish_from(&mut self, raw: u64, origin: usize, seq: u64, name: &str) -> TestResult {
         let publish = self
-            .keys
-            .get(origin)
-            .ok_or("no such key")?
+            .key(origin)?
             .sign_publish(seq, topic(name)?, payload(name.as_bytes()), 8)
             .into_publish();
-        self.node
-            .receive(self.now, link(raw), &Frame::Publish(publish).encode());
+        self.receive(raw, &Frame::Publish(publish));
         Ok(())
     }
 
@@ -198,10 +97,6 @@ impl Harness {
     /// Link `raw` wrote the frame it took with `sending`.
     fn sent(&mut self, sending: Sending) {
         self.node.sent(self.now, sending);
-    }
-
-    fn counters(&self) -> Counters {
-        self.node.counters()
     }
 }
 
@@ -276,9 +171,9 @@ fn a_newer_publish_replaces_the_waiting_one_in_its_place_and_an_older_one_is_dro
     h.publish_from(1, 1, 10, "a")?;
     h.publish_from(3, 3, 5, "a")?;
     h.publish_from(1, 1, 11, "a")?;
-    assert_eq!(h.counters().publishes_dropped, 1);
+    assert_eq!(h.node.counters().publishes_dropped, 1);
     h.publish_from(1, 1, 9, "a")?;
-    assert_eq!(h.counters().publishes_dropped, 2);
+    assert_eq!(h.node.counters().publishes_dropped, 2);
     let sent = publishes(&h.take_all(2)?);
     assert_eq!(
         sent,
@@ -310,7 +205,7 @@ fn three_topics_are_served_in_turn() -> TestResult {
             (one, 6, b"a".to_vec())
         ]
     );
-    assert_eq!(h.counters().publishes_dropped, 2);
+    assert_eq!(h.node.counters().publishes_dropped, 2);
     Ok(())
 }
 
@@ -330,7 +225,7 @@ fn the_publish_that_waited_longest_is_dropped_at_the_limit() -> TestResult {
     h.publish_from(1, 1, 1, "a")?;
     h.publish_from(1, 1, 2, "b")?;
     h.publish_from(1, 1, 3, "c")?;
-    assert_eq!(h.counters().publishes_dropped, 1);
+    assert_eq!(h.node.counters().publishes_dropped, 1);
     let one = h.id(1);
     assert_eq!(
         publishes(&h.take_all(2)?),
@@ -341,7 +236,7 @@ fn the_publish_that_waited_longest_is_dropped_at_the_limit() -> TestResult {
     h.publish_from(1, 1, 5, "b")?;
     h.publish_from(1, 1, 6, "a")?;
     h.publish_from(1, 1, 7, "c")?;
-    assert_eq!(h.counters().publishes_dropped, 3);
+    assert_eq!(h.node.counters().publishes_dropped, 3);
     assert_eq!(
         publishes(&h.take_all(2)?),
         [(one, 6, b"a".to_vec()), (one, 7, b"c".to_vec())]
@@ -360,8 +255,8 @@ fn a_retry_replaces_the_waiting_copy_in_its_place() -> TestResult {
     h.node.notify(h.now, h.id(1), None, payload(b"after"))?;
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
-    assert_eq!(h.counters().request_retransmissions, 1);
-    assert_eq!(h.counters().request_copies_replaced, 1);
+    assert_eq!(h.node.counters().request_retransmissions, 1);
+    assert_eq!(h.node.counters().request_copies_replaced, 1);
     h.now = h.now.plus_millis(500);
     let sent = datas(&h.take_all(1)?);
     let classes: Vec<Class> = sent.iter().map(|d| d.class).collect();
@@ -397,7 +292,7 @@ fn a_relayed_copy_replaces_the_waiting_copy_of_its_request() -> TestResult {
     let second = copy(4_000, &h);
     h.node
         .receive(h.now, link(1), &Frame::Data(second).encode());
-    assert_eq!(h.counters().request_copies_replaced, 1);
+    assert_eq!(h.node.counters().request_copies_replaced, 1);
     let sent = datas(&h.take_all(2)?);
     assert_eq!(
         sent.iter().map(|d| d.class).collect::<Vec<_>>(),
@@ -437,7 +332,7 @@ fn a_response_replaces_the_waiting_response() -> TestResult {
         .ok_or("the request was not handed over")?;
     h.node.respond(h.now, token, payload(b"old"))?;
     h.node.respond(h.now, token, payload(b"new"))?;
-    assert_eq!(h.counters().responses_replaced, 1);
+    assert_eq!(h.node.counters().responses_replaced, 1);
     let sent = datas(&h.take_all(1)?);
     assert_eq!(
         sent.iter()
@@ -456,7 +351,7 @@ fn a_request_with_no_time_left_is_not_sent() -> TestResult {
     h.node.request(h.now, h.id(1), None, payload(b"ask"), 100)?;
     h.now = h.now.plus_millis(100);
     assert_eq!(h.take_all(1)?, []);
-    assert_eq!(h.counters().request_copies_expired, 1);
+    assert_eq!(h.node.counters().request_copies_expired, 1);
     Ok(())
 }
 
@@ -491,8 +386,8 @@ fn passing_the_limit_of_messages_ends_the_link() -> TestResult {
         outputs.contains(&Output::Close { link: link(1) }),
         "{outputs:?}"
     );
-    assert_eq!(h.counters().links_ended_full_queue, 1);
-    assert_eq!(h.counters().frames_unsent_at_link_end, 3);
+    assert_eq!(h.node.counters().links_ended_full_queue, 1);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 3);
     assert_eq!(h.node.next_hop(&h.id(1)), None);
     assert_eq!(h.take_all(1)?, []);
     Ok(())
@@ -529,8 +424,8 @@ fn expired_copies_are_dropped_before_the_limit_ends_a_link() -> TestResult {
         !h.outputs().contains(&Output::Close { link: link(1) }),
         "an expired copy ended the link"
     );
-    assert_eq!(h.counters().request_copies_expired, 1);
-    assert_eq!(h.counters().links_ended_full_queue, 0);
+    assert_eq!(h.node.counters().request_copies_expired, 1);
+    assert_eq!(h.node.counters().links_ended_full_queue, 0);
     assert_eq!(datas(&h.take_all(1)?).len(), 2);
     Ok(())
 }
@@ -541,10 +436,10 @@ fn expired_copies_are_dropped_before_the_limit_ends_a_link() -> TestResult {
 fn an_lsa_waits_once_per_origin_with_its_lifetime_written_when_taken() -> TestResult {
     let mut h = Harness::star(3, config(), &[])?;
     let origin = h.id(2);
-    let before = h.counters();
-    h.lsa(2, 2, &[0], &[], 50_000)?;
-    let newest = h.lsa(2, 2, &[0], &[], 50_000)?;
-    assert_eq!(h.counters().lsas_replaced - before.lsas_replaced, 1);
+    let before = h.node.counters();
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 50_000)?;
+    let newest = h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 50_000)?;
+    assert_eq!(h.node.counters().lsas_replaced - before.lsas_replaced, 1);
     h.now = h.now.plus_millis(10_000);
     let lsas: Vec<(u64, u32)> = h
         .take_all(1)?
@@ -557,7 +452,7 @@ fn an_lsa_waits_once_per_origin_with_its_lifetime_written_when_taken() -> TestRe
     let hop = config().hop_decrement_ms;
     assert_eq!(lsas, [(newest, 50_000 - 10_000 - hop)]);
 
-    h.lsa(2, 2, &[0], &[], 1_000)?;
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 1_000)?;
     h.now = h.now.plus_millis(2_000);
     let late = h
         .take_all(1)?
@@ -566,7 +461,7 @@ fn an_lsa_waits_once_per_origin_with_its_lifetime_written_when_taken() -> TestRe
         .count();
     assert_eq!(late, 0, "an LSA with no lifetime left was sent");
     assert_eq!(
-        h.counters().lsas_expired_unsent - before.lsas_expired_unsent,
+        h.node.counters().lsas_expired_unsent - before.lsas_expired_unsent,
         1
     );
     Ok(())
@@ -582,7 +477,7 @@ fn what_waited_for_a_link_that_went_down_is_counted() -> TestResult {
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
     h.node.link_down(h.now, link(1));
-    assert_eq!(h.counters().frames_unsent_at_link_end, 3);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 3);
     Ok(())
 }
 
@@ -643,7 +538,7 @@ fn a_relayed_copy_whose_time_ran_out_while_it_waited_is_not_sent() -> TestResult
     h.node.receive(h.now, link(1), &Frame::Data(copy).encode());
     h.now = h.now.plus_millis(1_000);
     assert_eq!(h.take_all(2)?, []);
-    assert_eq!(h.counters().request_copies_expired, 1);
+    assert_eq!(h.node.counters().request_copies_expired, 1);
     Ok(())
 }
 
@@ -664,7 +559,7 @@ fn a_relayed_response_and_notification_are_forwarded_unchanged() -> TestResult {
         datas(&h.take_all(2)?),
         [onward(response), onward(notification)]
     );
-    assert_eq!(h.counters().request_copies_expired, 0);
+    assert_eq!(h.node.counters().request_copies_expired, 0);
     Ok(())
 }
 
@@ -694,7 +589,7 @@ fn a_waiting_copy_of_an_answered_request_is_not_sent() -> TestResult {
         "the request was not answered"
     );
     assert_eq!(datas(&h.take_all(1)?), []);
-    assert_eq!(h.counters().request_copies_ended, 1);
+    assert_eq!(h.node.counters().request_copies_ended, 1);
     Ok(())
 }
 
@@ -715,7 +610,7 @@ fn the_waiting_copy_of_an_answered_request_waits_once_for_its_peer() -> TestResu
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
     assert_eq!(h.node.next_hop(&h.id(1)), Some(link(0)));
-    assert_eq!(h.counters().request_copies_replaced, 1);
+    assert_eq!(h.node.counters().request_copies_replaced, 1);
     let response = Data {
         src: h.id(1),
         dst: h.me(),
@@ -728,18 +623,8 @@ fn the_waiting_copy_of_an_answered_request_waits_once_for_its_peer() -> TestResu
         .receive(h.now, link(0), &Frame::Data(response).encode());
     assert_eq!(datas(&h.take_all(0)?), []);
     assert_eq!(datas(&h.take_all(1)?), []);
-    assert_eq!(h.counters().request_copies_ended, 1);
+    assert_eq!(h.node.counters().request_copies_ended, 1);
     Ok(())
-}
-
-fn diagnostics(outputs: Vec<Output>) -> Vec<Diagnostic> {
-    outputs
-        .into_iter()
-        .filter_map(|out| match out {
-            Output::Diagnostic(diagnostic) => Some(diagnostic),
-            _ => None,
-        })
-        .collect()
 }
 
 /// S6, S9: a publish replaced by a newer one and a
@@ -759,7 +644,7 @@ fn a_replaced_or_older_publish_names_its_origin_its_seq_its_peer_and_why() -> Te
         reason,
     };
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [
             named(10, PublishDrop::Replaced),
             named(9, PublishDrop::NotNewer)
@@ -785,7 +670,7 @@ fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
     h.publish_from(1, 1, 2, "b")?;
     h.publish_from(1, 1, 3, "c")?;
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [Diagnostic::PublishDropped {
             origin: h.id(1),
             seq: 1,
@@ -803,10 +688,10 @@ fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
 fn a_replaced_or_expired_lsa_names_its_origin_its_seq_and_its_peer() -> TestResult {
     let mut h = Harness::star(3, config(), &[])?;
     let (origin, one) = (h.id(2), h.id(1));
-    let first = h.lsa(2, 2, &[0], &[], 50_000)?;
-    h.lsa(2, 2, &[0], &[], 50_000)?;
+    let first = h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 50_000)?;
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 50_000)?;
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [Diagnostic::LsaReplaced {
             origin,
             seq: first,
@@ -814,12 +699,12 @@ fn a_replaced_or_expired_lsa_names_its_origin_its_seq_and_its_peer() -> TestResu
         }]
     );
     h.take_all(1)?;
-    let late = h.lsa(2, 2, &[0], &[], 1_000)?;
+    let late = h.receive_lsa(2, 2, &[0], &[], PEER_RUN, 1_000)?;
     h.outputs();
     h.now = h.now.plus_millis(2_000);
     h.take_all(1)?;
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [Diagnostic::LsaExpired {
             origin,
             seq: late,
@@ -841,7 +726,7 @@ fn a_replaced_copy_names_its_request_and_its_peer() -> TestResult {
     h.now = h.now.plus_millis(1_000);
     h.node.handle_timeout(h.now);
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [
             Diagnostic::CopyReplaced {
                 src: h.me(),
@@ -889,7 +774,7 @@ fn a_replaced_response_names_its_request_and_its_peer() -> TestResult {
     h.node.respond(h.now, token, payload(b"old"))?;
     h.node.respond(h.now, token, payload(b"new"))?;
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [Diagnostic::ResponseReplaced {
             src: h.me(),
             dst: h.id(1),
@@ -922,7 +807,7 @@ fn a_copy_with_no_time_left_names_its_request_and_its_peer() -> TestResult {
     h.take_all(1)?;
     h.take_all(2)?;
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [
             Diagnostic::CopyExpired {
                 src: h.me(),
@@ -944,7 +829,7 @@ fn a_copy_with_no_time_left_names_its_request_and_its_peer() -> TestResult {
     h.now = h.now.plus_millis(100);
     h.node.handle_timeout(h.now);
     assert_eq!(
-        diagnostics(h.outputs()),
+        diagnostics(&h.outputs()),
         [
             Diagnostic::CopyExpired {
                 src: h.me(),
@@ -988,15 +873,15 @@ fn a_copy_of_an_ended_request_names_its_request_and_its_peer() -> TestResult {
         request,
         peer: one,
     };
-    assert_eq!(diagnostics(h.outputs()), [ended(answered)]);
+    assert_eq!(diagnostics(&h.outputs()), [ended(answered)]);
 
     let abandoned = h
         .node
         .request(h.now, h.id(1), None, payload(b"ask"), 10_000)?;
     h.outputs();
     h.node.abandon(h.now, abandoned);
-    assert_eq!(diagnostics(h.outputs()), [ended(abandoned)]);
-    assert_eq!(h.counters().request_copies_ended, 2);
+    assert_eq!(diagnostics(&h.outputs()), [ended(abandoned)]);
+    assert_eq!(h.node.counters().request_copies_ended, 2);
     Ok(())
 }
 
@@ -1027,7 +912,7 @@ fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
         .iter()
         .position(|out| *out == Output::Close { link: link(1) })
         .ok_or("the link was not closed")?;
-    let named: Vec<Diagnostic> = diagnostics(outputs.get(..close).unwrap_or_default().to_vec());
+    let named: Vec<Diagnostic> = diagnostics(outputs.get(..close).unwrap_or_default());
     assert_eq!(
         named,
         [
@@ -1056,18 +941,12 @@ fn what_waited_for_a_link_that_went_down_is_named_by_kind() -> TestResult {
     h.node.publish(h.now, topic("a")?, payload(b"a"));
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
-    let unsent = |outputs: Vec<Output>| -> Vec<Diagnostic> {
-        diagnostics(outputs)
-            .into_iter()
-            .filter(|d| matches!(d, Diagnostic::UnsentAtLinkEnd { .. }))
-            .collect()
-    };
     h.node.link_down(h.now, link(1));
-    let first = unsent(h.outputs());
+    let first = unsent_at_link_end(&h.outputs());
     h.take_all(2)?;
     h.outputs();
     h.node.link_down(h.now, link(2));
-    assert_eq!(unsent(h.outputs()), []);
+    assert_eq!(unsent_at_link_end(&h.outputs()), []);
     assert_eq!(
         first,
         [Diagnostic::UnsentAtLinkEnd {
@@ -1078,7 +957,7 @@ fn what_waited_for_a_link_that_went_down_is_named_by_kind() -> TestResult {
             notifications: 1,
         }]
     );
-    assert_eq!(h.counters().frames_unsent_at_link_end, 4);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 4);
     Ok(())
 }
 
@@ -1106,19 +985,11 @@ fn kind(frame: &Frame) -> &'static str {
     }
 }
 
-fn unsent_at_link_end(outputs: Vec<Output>) -> Vec<Diagnostic> {
+fn unsent_at_link_end(outputs: &[Output]) -> Vec<Diagnostic> {
     diagnostics(outputs)
         .into_iter()
         .filter(|d| matches!(d, Diagnostic::UnsentAtLinkEnd { .. }))
         .collect()
-}
-
-fn own_seq(h: &Harness) -> Option<u64> {
-    let me = h.me();
-    h.node
-        .lsdb()
-        .find(|body| body.origin == me)
-        .map(|body| body.seq)
 }
 
 /// L13: of two links to one peer, when the one that carries the traffic ends, the
@@ -1128,8 +999,8 @@ fn own_seq(h: &Harness) -> Option<u64> {
 #[test]
 fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[(1, &["**"])])?;
-    let originated = own_seq(&h);
-    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    let originated = h.own_seq();
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, LIFETIME_MS)?;
     let ask = LsaRequest {
         origin: h.id(1),
         held_seq: 1,
@@ -1171,8 +1042,8 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
 
     h.node.link_down(h.now, link(1));
     let outputs = h.outputs();
-    assert_eq!(unsent_at_link_end(outputs.clone()), [], "{outputs:?}");
-    assert_eq!(h.counters().frames_unsent_at_link_end, 0);
+    assert_eq!(unsent_at_link_end(&outputs), [], "{outputs:?}");
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 0);
     let frames = h.take_all(5)?;
     assert_eq!(
         frames.iter().map(kind).collect::<Vec<_>>(),
@@ -1209,7 +1080,7 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
     let mut held: Vec<(NodeId, u64)> = h.node.lsdb().map(|body| (body.origin, body.seq)).collect();
     held.sort_unstable();
     assert_eq!(sent, held, "the LSAs that left are not the LSDB");
-    assert_eq!(own_seq(&h), originated, "node 0 originated an LSA");
+    assert_eq!(h.own_seq(), originated, "node 0 originated an LSA");
     Ok(())
 }
 
@@ -1219,7 +1090,7 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
 #[test]
 fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[])?;
-    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, LIFETIME_MS)?;
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
@@ -1358,7 +1229,7 @@ fn every_kind_waiting_on_link_1() -> TestResult<Harness> {
     let mut h = Harness::star(3, config(), &[(1, &["**"])])?;
     h.now = h.now.plus_millis(HELLO_MS);
     h.node.handle_timeout(h.now);
-    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, LIFETIME_MS)?;
     let ask = LsaRequest {
         origin: h.id(1),
         held_seq: 1,
@@ -1473,9 +1344,9 @@ fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResul
     h.node.handle_timeout(h.now);
     h.outputs();
     h.node.link_down(h.now, link(1));
-    let first = unsent_at_link_end(h.outputs());
+    let first = unsent_at_link_end(&h.outputs());
     h.node.link_down(h.now, link(5));
-    let last = unsent_at_link_end(h.outputs());
+    let last = unsent_at_link_end(&h.outputs());
     assert_eq!(
         (first, last),
         (
@@ -1495,7 +1366,7 @@ fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResul
             }]
         )
     );
-    assert_eq!(h.counters().frames_unsent_at_link_end, 6);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 6);
     Ok(())
 }
 
@@ -1510,7 +1381,7 @@ fn what_waits_for_a_peer_with_no_two_way_link_stays_until_one_comes_up() -> Test
     h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
     h.node.link_down(h.now, link(1));
     let outputs = h.outputs();
-    assert_eq!(unsent_at_link_end(outputs.clone()), [], "{outputs:?}");
+    assert_eq!(unsent_at_link_end(&outputs), [], "{outputs:?}");
     assert_eq!(h.take_all(5)?, []);
 
     h.hello(5, true);
@@ -1520,7 +1391,7 @@ fn what_waits_for_a_peer_with_no_two_way_link_stays_until_one_comes_up() -> Test
         datas(&frames).iter().map(|d| d.class).collect::<Vec<_>>(),
         [Class::Notification]
     );
-    assert_eq!(h.counters().frames_unsent_at_link_end, 0);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 0);
     Ok(())
 }
 
@@ -1576,7 +1447,7 @@ fn passing_the_limit_of_messages_for_a_peer_ends_every_link_to_it() -> TestResul
             Output::Close { link: link(5) },
         ]
     );
-    assert_eq!(h.counters().links_ended_full_queue, 2);
+    assert_eq!(h.node.counters().links_ended_full_queue, 2);
     assert_eq!(h.node.next_hop(&h.id(1)), None);
     Ok(())
 }
@@ -1597,7 +1468,7 @@ fn lsa_origins(frames: &[Frame]) -> Vec<NodeId> {
 #[test]
 fn an_lsa_is_flooded_once_to_each_adjacent_peer_and_never_back_to_its_sender() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[])?;
-    h.lsa(2, 2, &[0], &[], LIFETIME_MS)?;
+    h.receive_lsa(2, 2, &[0], &[], PEER_RUN, LIFETIME_MS)?;
     let two = h.id(2);
     assert_eq!(
         (
@@ -1608,7 +1479,7 @@ fn an_lsa_is_flooded_once_to_each_adjacent_peer_and_never_back_to_its_sender() -
         (vec![two], vec![], vec![])
     );
 
-    h.lsa(5, 1, &[0], &[], LIFETIME_MS)?;
+    h.receive_lsa(5, 1, &[0], &[], PEER_RUN, LIFETIME_MS)?;
     let one = h.id(1);
     assert_eq!(
         (
@@ -1655,8 +1526,8 @@ fn a_link_that_ends_and_leaves_the_peer_linked_but_not_adjacent_queues_no_lsdb()
     h.node.link_down(h.now, link(1));
     h.outputs();
     h.node.link_down(h.now, link(5));
-    assert_eq!(unsent_at_link_end(h.outputs()), []);
-    assert_eq!(h.counters().frames_unsent_at_link_end, 0);
+    assert_eq!(unsent_at_link_end(&h.outputs()), []);
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 0);
     Ok(())
 }
 
