@@ -2,13 +2,14 @@
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
 Status: entities and tasks over a mesh that is checked on DDIL links, served by
-the daemon meshd; what is built and what comes next is in docs/roadmap.md.
+the daemon meshd; what comes next is in docs/roadmap.md.
 
 ## Use it
 
 A Rust application depends on coordination-node and starts a node with one call,
-from a key, a listen address and the nodes it trusts; the example at the
-top of `coordination/coordination-node/src/lib.rs` is compiled with the tests. Nodes
+from a key, a listen address and the nodes it trusts;
+`coordination/coordination-node/tests/examples.rs` starts one from a file of member
+records and publishes an entity, and is compiled with the tests. Nodes
 that trust each other find each other on the segment by IPv6 link-local multicast
 and relay for the ones out of reach.
 
@@ -107,9 +108,11 @@ holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refus
 
 A release holds meshd for x86_64 and aarch64 Linux (glibc 2.35 or later), with a
 systemd unit, and a Python client. None is tagged yet; `cargo xtask
-dist` builds the same archive from a checkout, into `target/dist/`.
+dist` builds the same archive from a checkout, into `target/dist/`. A tag `vX.Y.Z`
+is the workspace version in Cargo.toml, and `V` below is the tag
+without its `v`.
 
-    V=0.1.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
+    V=0.0.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
     curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/meshd-$V-$T.tar.gz
     curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/SHA256SUMS
     sha256sum -c --ignore-missing SHA256SUMS
