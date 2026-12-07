@@ -78,6 +78,9 @@ enum Origin {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WireId(LinkId);
+
 #[derive(Debug, Clone, Copy)]
 struct SimLink {
     a: usize,
@@ -157,17 +160,17 @@ enum Datagram {
         addr: Option<Vec<u8>>,
     },
     Expire {
-        link: LinkId,
+        link: WireId,
         epoch: u64,
     },
     Data {
         to: usize,
-        link: LinkId,
+        link: WireId,
         bytes: Vec<u8>,
     },
     Free {
         from: usize,
-        link: LinkId,
+        link: WireId,
     },
 }
 
@@ -209,7 +212,7 @@ impl fmt::Debug for DataFaultHook {
 #[derive(Debug, Clone)]
 struct InFlight {
     to: usize,
-    link: LinkId,
+    link: WireId,
     bytes: Vec<u8>,
     application: bool,
 }
@@ -316,8 +319,8 @@ pub struct Sim {
     trusted: Membership,
     index_of: BTreeMap<NodeId, usize>,
     nodes: Vec<SimNode>,
-    links: BTreeMap<LinkId, SimLink>,
-    wires: BTreeMap<(usize, LinkId), LinkId>,
+    links: BTreeMap<WireId, SimLink>,
+    wires: BTreeMap<(usize, LinkId), WireId>,
     next_link: u64,
     in_flight: BTreeMap<(Time, u64), InFlight>,
     datagrams: BTreeMap<(Time, u64), Datagram>,
@@ -339,8 +342,8 @@ pub struct Sim {
     timers: BTreeSet<(Time, usize)>,
     rng: SplitMix64,
     data_fault: Option<DataFaultHook>,
-    rates: BTreeMap<LinkId, NonZeroU64>,
-    senders: BTreeMap<(LinkId, usize), Sender>,
+    rates: BTreeMap<WireId, NonZeroU64>,
+    senders: BTreeMap<(WireId, usize), Sender>,
 }
 
 impl Sim {
@@ -565,6 +568,7 @@ impl Sim {
     }
 
     pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
+        let link = WireId(link);
         let ends: Vec<usize> = self
             .senders
             .keys()
@@ -631,7 +635,7 @@ impl Sim {
         self.links
             .iter()
             .filter(|(_, l)| self.carries(l) && l.other(a) == Some(b))
-            .map(|(id, l)| (*id, l.medium))
+            .map(|(id, l)| (id.0, l.medium))
             .collect()
     }
 
@@ -653,14 +657,14 @@ impl Sim {
         if let Some(node) = self.nodes.get_mut(i) {
             node.alive = false;
         }
-        let attached: Vec<LinkId> = self
+        let attached: Vec<WireId> = self
             .links
             .iter()
             .filter(|(_, l)| l.up && l.other(i).is_some())
             .map(|(id, _)| *id)
             .collect();
         for link in attached {
-            self.disconnect(link);
+            self.cut(link);
         }
         self.datagrams.retain(|_, d| match d {
             Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
@@ -819,7 +823,7 @@ impl Sim {
     #[must_use]
     pub fn next_hop(&self, i: usize, dst: &NodeId) -> Option<LinkId> {
         let local = self.node(i)?.next_hop(dst)?;
-        self.wires.get(&(i, local)).copied()
+        self.wires.get(&(i, local)).map(|wire| wire.0)
     }
 
     #[must_use]
@@ -862,7 +866,7 @@ impl Sim {
         self.links
             .iter()
             .filter(|(_, l)| self.carries(l))
-            .map(|(id, l)| (*id, l.a, l.b))
+            .map(|(id, l)| (id.0, l.a, l.b))
             .collect()
     }
 
@@ -894,7 +898,7 @@ impl Sim {
             [preference; 2],
         );
         self.set_up(link);
-        link
+        link.0
     }
 
     fn new_link(
@@ -904,8 +908,8 @@ impl Sim {
         origin: Origin,
         medium: Option<usize>,
         preferences: [Preference; 2],
-    ) -> LinkId {
-        let id = LinkId::from_raw(self.next_link);
+    ) -> WireId {
+        let id = self.next_wire();
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
         self.links.insert(
@@ -928,7 +932,15 @@ impl Sim {
         id
     }
 
+    fn next_wire(&self) -> WireId {
+        WireId(LinkId::from_raw(self.next_link))
+    }
+
     pub fn disconnect(&mut self, link: LinkId) {
+        self.cut(WireId(link));
+    }
+
+    fn cut(&mut self, link: WireId) {
         if let Some(SimLink {
             origin: Origin::Fixture { cut, .. },
             ..
@@ -939,7 +951,7 @@ impl Sim {
         self.take_down(link, None);
     }
 
-    fn take_down(&mut self, link: LinkId, closed_by: Option<usize>) {
+    fn take_down(&mut self, link: WireId, closed_by: Option<usize>) {
         let Some(l) = self.links.get_mut(&link) else {
             return;
         };
@@ -977,13 +989,13 @@ impl Sim {
     }
 
     pub fn silence(&mut self, link: LinkId) {
-        if let Some(l) = self.links.get_mut(&link) {
+        if let Some(l) = self.links.get_mut(&WireId(link)) {
             l.silent = true;
         }
     }
 
     pub fn unsilence(&mut self, link: LinkId) {
-        if let Some(l) = self.links.get_mut(&link) {
+        if let Some(l) = self.links.get_mut(&WireId(link)) {
             l.silent = false;
         }
     }
@@ -1004,11 +1016,11 @@ impl Sim {
         if let Ok(Frame::Data(_)) = Frame::decode(bytes) {
             self.data_originations += 1;
         }
-        self.receive(to, link, bytes);
+        self.receive(to, WireId(link), bytes);
         self.drain(to);
     }
 
-    fn receive(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
+    fn receive(&mut self, to: usize, link: WireId, bytes: &[u8]) {
         let now = self.now;
         let Some(local) = self.links.get(&link).and_then(|l| l.local_at(to)) else {
             return;
@@ -1041,6 +1053,7 @@ impl Sim {
     }
 
     pub fn reconnect(&mut self, link: LinkId) {
+        let link = WireId(link);
         let Some(SimLink {
             up,
             origin: Origin::Fixture { cut, .. },
@@ -1450,7 +1463,7 @@ impl Sim {
                     })?;
                     at = self
                         .links
-                        .get(&link)
+                        .get(&WireId(link))
                         .filter(|l| self.carries(l))
                         .and_then(|l| l.other(at))
                         .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
@@ -1489,7 +1502,7 @@ impl Sim {
         !self.blocked.contains(&pair(l.a, l.b)) && l.medium.is_none_or(|m| self.hears(m, l.a, l.b))
     }
 
-    fn set_up(&mut self, link: LinkId) {
+    fn set_up(&mut self, link: WireId) {
         let Some(l) = self.links.get(&link).copied() else {
             return;
         };
@@ -1512,7 +1525,7 @@ impl Sim {
         self.open(link, ends);
     }
 
-    fn open(&mut self, link: LinkId, ends: [Option<LinkId>; 2]) {
+    fn open(&mut self, link: WireId, ends: [Option<LinkId>; 2]) {
         let Some((a, b)) = self.links.get(&link).map(|l| (l.a, l.b)) else {
             return;
         };
@@ -1600,7 +1613,7 @@ impl Sim {
         })
     }
 
-    fn hold_data(&mut self, to: usize, link: LinkId, bytes: Vec<u8>, ms: u64) {
+    fn hold_data(&mut self, to: usize, link: WireId, bytes: Vec<u8>, ms: u64) {
         self.datagrams.insert(
             (self.now.plus_millis(ms), self.next_event),
             Datagram::Data { to, link, bytes },
@@ -1608,7 +1621,7 @@ impl Sim {
         self.next_event += 1;
     }
 
-    fn link_at(&self, to: usize, came_on: LinkId) -> Option<LinkId> {
+    fn link_at(&self, to: usize, came_on: WireId) -> Option<WireId> {
         let up_at = |l: &SimLink| l.up && l.other(to).is_some();
         if self.links.get(&came_on).is_some_and(up_at) {
             return Some(came_on);
@@ -1635,7 +1648,7 @@ impl Sim {
         loop {
             let mut scheduled = Vec::new();
             let mut progressed = self.take_outputs(i, &mut scheduled);
-            let links: Vec<LinkId> = self
+            let links: Vec<WireId> = self
                 .links
                 .iter()
                 .filter(|(_, l)| l.up && l.other(i).is_some())
@@ -1664,7 +1677,7 @@ impl Sim {
                 CoreOutput::Close { link, .. } => self.close(i, link),
                 CoreOutput::Diagnostic(diagnostic) => {
                     let diagnostic = on_wire(diagnostic, |local| {
-                        self.wires.get(&(i, local)).copied().unwrap_or(local)
+                        self.wires.get(&(i, local)).map_or(local, |wire| wire.0)
                     });
                     self.on_diagnostic(i, diagnostic);
                 }
@@ -1696,7 +1709,7 @@ impl Sim {
         }
     }
 
-    fn feed(&mut self, i: usize, link: LinkId) -> bool {
+    fn feed(&mut self, i: usize, link: WireId) -> bool {
         let Some(local) = self.links.get(&link).and_then(|l| l.local_at(i)) else {
             return false;
         };
@@ -1747,7 +1760,7 @@ impl Sim {
         }
     }
 
-    fn wake_when_next_done(&mut self, i: usize, link: LinkId, rate: NonZeroU64) {
+    fn wake_when_next_done(&mut self, i: usize, link: WireId, rate: NonZeroU64) {
         let Some(sender) = self.senders.get_mut(&(link, i)) else {
             return;
         };
@@ -1765,7 +1778,7 @@ impl Sim {
         }
     }
 
-    fn cross(&mut self, i: usize, link: LinkId, rate: NonZeroU64, to_us: u64) {
+    fn cross(&mut self, i: usize, link: WireId, rate: NonZeroU64, to_us: u64) {
         loop {
             let sender = self.senders.entry((link, i)).or_default();
             let due_us = sender
@@ -1783,7 +1796,7 @@ impl Sim {
         }
     }
 
-    fn transmit(&mut self, i: usize, link: LinkId, local: LinkId) -> Option<OnAir> {
+    fn transmit(&mut self, i: usize, link: WireId, local: LinkId) -> Option<OnAir> {
         let now = self.now;
         let (sending, bytes) = self
             .core_mut(i)
@@ -1883,7 +1896,7 @@ impl Sim {
         }
     }
 
-    fn fixture_of(&self, end: usize, index: StaticId) -> Option<LinkId> {
+    fn fixture_of(&self, end: usize, index: StaticId) -> Option<WireId> {
         self.links
             .iter()
             .find(|(_, l)| l.static_at(end) == Some(index))
@@ -1996,7 +2009,7 @@ impl Sim {
                     .get(&link)
                     .is_some_and(|l| l.up && l.epoch == epoch)
                 {
-                    self.disconnect(link);
+                    self.cut(link);
                 }
             }
             Datagram::Data { to, link, bytes } => {
@@ -2044,8 +2057,7 @@ impl Sim {
             self.drain(from);
             return;
         };
-        self.wires
-            .insert((from, at_from), LinkId::from_raw(self.next_link));
+        self.wires.insert((from, at_from), self.next_wire());
         let Some(Ok((at_to, _))) = self.core_mut(to).map(|core| {
             core.link_up(
                 now,
@@ -2090,7 +2102,7 @@ impl Sim {
             now,
         )?;
         self.wires.retain(|(end, _), _| *end != i);
-        let fixtures: Vec<(LinkId, Option<[u8; 32]>)> = self
+        let fixtures: Vec<(WireId, Option<[u8; 32]>)> = self
             .links
             .iter()
             .filter(|(_, l)| matches!(l.origin, Origin::Fixture { .. }))
@@ -2160,7 +2172,7 @@ impl Sim {
     fn carry(
         &mut self,
         from: usize,
-        link: LinkId,
+        link: WireId,
         bytes: Vec<u8>,
         cargo: Cargo,
     ) -> Option<InFlight> {
