@@ -29,6 +29,12 @@ fn config(interfaces: &[&str], port: u16, quic_port: u16) -> BeaconConfig {
 #[cfg(target_os = "macos")]
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// A port no socket holds now, for beacons that send to their group port.
+#[cfg(target_os = "macos")]
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::UdpSocket::bind("[::]:0")?.local_addr()?.port())
+}
+
 #[cfg(target_os = "macos")]
 async fn next(beacon: &LinkLocalBeacon) -> TestResult<BeaconEvent> {
     Ok(tokio::time::timeout(PATIENCE, beacon.recv()).await??)
@@ -66,7 +72,7 @@ async fn drain(beacon: &LinkLocalBeacon) -> TestResult<Vec<BeaconEvent>> {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once() {
-    let beacon = LinkLocalBeacon::bind(config(&["lo0"], 47_721, 7_101)).unwrap();
+    let beacon = LinkLocalBeacon::bind(config(&["lo0"], free_port().unwrap(), 7_101)).unwrap();
     beacon.rescan().await.unwrap();
     let BeaconEvent::AttachmentUp {
         attachment,
@@ -115,7 +121,7 @@ async fn rescan_reports_lo0_with_the_preference_the_table_gives_it_by_name() -> 
                 .iter()
                 .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
                 .collect(),
-            ..config(&["lo0"], 47_726, 7_101)
+            ..config(&["lo0"], 0, 7_101)
         })?;
         beacon.rescan().await?;
         let event = next(&beacon).await?;
@@ -130,8 +136,9 @@ async fn rescan_reports_lo0_with_the_preference_the_table_gives_it_by_name() -> 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn two_beacons_on_lo0_hear_each_other_with_the_arrival_interface() {
-    let (a, lo0) = on_lo0(47_722, 7_101).await.unwrap();
-    let (b, b_lo0) = on_lo0(47_722, 7_102).await.unwrap();
+    let port = free_port().unwrap();
+    let (a, lo0) = on_lo0(port, 7_101).await.unwrap();
+    let (b, b_lo0) = on_lo0(port, 7_102).await.unwrap();
     assert_eq!(lo0, b_lo0);
 
     a.send(lo0, b"from a".to_vec()).await.unwrap();
@@ -145,7 +152,7 @@ async fn two_beacons_on_lo0_hear_each_other_with_the_arrival_interface() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_unicast_datagram_to_the_group_port_is_not_received() {
-    let port = 47_723;
+    let port = free_port().unwrap();
     let (beacon, lo0) = on_lo0(port, 7_101).await.unwrap();
     let sender = std::net::UdpSocket::bind("[::1]:0").unwrap();
     sender.send_to(b"unicast", ("::1", port)).unwrap();
@@ -167,12 +174,12 @@ async fn a_unicast_datagram_to_the_group_port_is_not_received() {
 #[tokio::test]
 async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
     let all = LinkLocalBeacon::bind(BeaconConfig {
-        port: 47_724,
+        port: 0,
         ..BeaconConfig::new(7_101)
     })
     .unwrap();
-    let unknown = LinkLocalBeacon::bind(config(&["no-such-if0"], 47_724, 7_101)).unwrap();
-    let (_lo0_beacon, lo0) = on_lo0(47_724, 7_101).await.unwrap();
+    let unknown = LinkLocalBeacon::bind(config(&["no-such-if0"], 0, 7_101)).unwrap();
+    let (_lo0_beacon, lo0) = on_lo0(0, 7_101).await.unwrap();
     all.rescan().await.unwrap();
     unknown.rescan().await.unwrap();
     let all_events = drain(&all).await.unwrap();
@@ -188,7 +195,7 @@ async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
 
 #[tokio::test]
 async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() {
-    let beacon = LinkLocalBeacon::bind(config(&[], 47_725, 7_101)).unwrap();
+    let beacon = LinkLocalBeacon::bind(config(&[], 0, 7_101)).unwrap();
     let on = Attachment::from_index(7);
     let link_local: SocketAddr = "[fe80::abcd]:7101".parse().unwrap();
     assert_eq!(
