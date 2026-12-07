@@ -7,6 +7,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
@@ -30,7 +31,7 @@ fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
         None => QuinnTransport::bind(addr, [seed; 32], &trusted)?,
         Some(bytes) => {
             let mut config = QuinnConfig::default();
-            config.send_window = bytes;
+            config.send_window = NonZeroU64::try_from(bytes)?;
             QuinnTransport::bind_with(addr, [seed; 32], &trusted, config)?
         }
     })
@@ -101,7 +102,7 @@ fn holds_about(send_window: Option<u64>, bound: u64) -> TestResult {
 #[test]
 fn a_new_link_whose_peer_acknowledges_nothing_holds_its_initial_congestion_window_less_a_datagram()
 -> TestResult {
-    const { assert!(INITIAL_UNACKNOWLEDGED < DEFAULT_SEND_WINDOW) };
+    const { assert!(INITIAL_UNACKNOWLEDGED < DEFAULT_SEND_WINDOW.get()) };
     for send_window in [None, Some(64 * 1024)] {
         holds_about(send_window, INITIAL_UNACKNOWLEDGED)?;
     }
@@ -198,7 +199,10 @@ fn taken_after_warm_up(send_window: Option<u64>) -> TestResult<usize> {
 #[test]
 fn a_warmed_up_link_whose_peer_stops_acknowledging_holds_no_more_than_its_send_window() -> TestResult
 {
-    for (send_window, bound) in [(Some(16 * 1024), 16 * 1024), (None, DEFAULT_SEND_WINDOW)] {
+    for (send_window, bound) in [
+        (Some(16 * 1024), 16 * 1024),
+        (None, DEFAULT_SEND_WINDOW.get()),
+    ] {
         let taken = taken_after_warm_up(send_window)?;
         assert!(
             taken <= usize::try_from(bound)? + MESSAGE + FRAMING,

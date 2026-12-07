@@ -42,6 +42,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -375,7 +376,7 @@ fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
     let trusted = common::members(&[1, 2])?;
     let mut config = QuinnConfig::default();
     if let Some(bytes) = send_window {
-        config.send_window = bytes;
+        config.send_window = NonZeroU64::try_from(bytes)?;
     }
     Ok(QuinnTransport::bind_with(
         addr, [seed; 32], &trusted, config,

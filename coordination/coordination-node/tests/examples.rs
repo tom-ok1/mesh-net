@@ -2,9 +2,9 @@ use std::error::Error;
 use std::time::Duration;
 
 use coordination_node::{
-    Config, CoordinationHandle, DEFAULT_SEND_WINDOW, EntityId, EntityKind, Issuer, MemberRecord,
-    MeshId, NewEntity, NodeId, Outcome, SeedError, ServerEvent, TaskKind, TaskState, Tuning,
-    public_key,
+    CoordinationHandle, DEFAULT_SEND_WINDOW, Discovery, EntityId, EntityKind, MemberRecord,
+    MeshConfig, MeshId, NewEntity, Outcome, QuicConfig, SeedError, ServerEvent, TaskKind,
+    TaskState,
 };
 
 async fn start_a_node_on_the_member_records_of_a_file_and_publish_an_entity()
@@ -15,8 +15,8 @@ async fn start_a_node_on_the_member_records_of_a_file_and_publish_an_entity()
         .lines()
         .map(str::parse)
         .collect::<Result<_, _>>()?;
-    let config = Config::new([7; 32], "[::]:7300".parse()?, mesh, issuer, records);
-    let node = coordination_node::start(config)?;
+    let config = MeshConfig::new([7; 32], mesh, issuer, records);
+    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
     let coordination = node.handle.clone();
     let running = node.runner.run();
     coordination
@@ -40,13 +40,13 @@ fn starting_a_node_from_a_config_and_publishing_an_entity_compiles() {
 
 #[test]
 fn the_default_tuning_is_valid_and_a_dead_interval_equal_to_the_hello_interval_is_refused() {
-    let mut tuning = Tuning::default();
-    assert_eq!(tuning.neighbours.max_neighbors, 10);
-    assert_eq!(tuning.link_send_window, DEFAULT_SEND_WINDOW);
-    assert!(tuning.validate().is_ok());
+    let mut config = MeshConfig::new([7; 32], MeshId::from_bytes([1; 16]), [9; 32], Vec::new());
+    assert_eq!(config.neighbours.max_neighbors, 10);
+    assert!(config.neighbours.validate().is_ok());
+    assert!(config.protocol.validate().is_ok());
 
-    tuning.protocol.dead_interval_ms = tuning.protocol.hello_interval_ms;
-    let refused = tuning.validate().map_err(|e| e.to_string());
+    config.protocol.dead_interval_ms = config.protocol.hello_interval_ms;
+    let refused = config.protocol.validate().map_err(|e| e.to_string());
     assert_eq!(
         refused,
         Err("invalid config: dead_interval_ms must exceed hello_interval_ms".to_owned())
@@ -65,19 +65,11 @@ fn two_generated_seeds_differ() -> Result<(), SeedError> {
 
 #[test]
 fn a_new_config_dials_nothing_discovers_and_has_the_default_tuning() -> Result<(), Box<dyn Error>> {
-    let issuer = Issuer::from_seed([9; 32]);
-    let mesh = MeshId::from_bytes([1; 16]);
-    let mine = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
-    let config = Config::new(
-        [7; 32],
-        "[::]:7300".parse()?,
-        mesh,
-        issuer.public_key(),
-        vec![mine],
-    );
+    let config = QuicConfig::new("[::]:7300".parse()?);
     assert!(config.dial.is_empty());
-    assert!(config.discover);
-    assert_eq!(config.tuning, coordination_node::Tuning::default());
+    assert_ne!(config.discovery, Discovery::Off);
+    assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
+    assert!(config.interface_preference.is_empty());
     Ok(())
 }
 

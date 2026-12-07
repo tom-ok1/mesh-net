@@ -58,7 +58,7 @@ model ← messaging-proto (Counters), messaging-link (LinkSample, AttachmentId, 
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-node | The composition: `start` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
 | coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Its own `ddil` test target plays the in-process run over messaging-link-memory, and its example `ddil_netns`, the netns harness and the node process in one program, plays the netns run | coordination-node, messaging-node; messaging-link-memory in tests and the example |
 
 ```
@@ -73,19 +73,21 @@ messaging-link-memory ⇠ coordination-ddil   (dev dependency only: the ddil tes
 ```
 
 An application of the coordination layer depends on coordination-node only and starts
-with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
-told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
-the member records, static dials, discovery) and, in one field, `tuning`, what tunes
-one: the peering config (discovery's timing, the neighbour limit, and the one backoff
-that paces every dial, static or discovered), the protocol's timing and limits, the
-send window of a link and the preference of each interface, each at messaging-node's
-default unless changed. `Tuning::validate` says,
-without starting a node, what `start` would refuse. Its own link an application
-builds with messaging-node and passes to `start_on`. coordination-node re-exports
-from messaging-node and model only the types its own signatures name, those of
-`Tuning` among them, `Issuer`, which signs a record, and `public_key`, which turns a
-seed into the public key a record holds; `generate_seed` gives a fresh seed. An
-application in another language runs meshd instead (API crates, below).
+with one call, `coordination_node::start(&MeshConfig, QuicConfig)`, which takes
+messaging-node's own two configs as `messaging_node::start` does. `MeshConfig` holds
+who the node is in which mesh (key, the mesh's id, its issuer's public key and the
+member records) and what tunes the protocol: the peering config (discovery's timing,
+the neighbour limit, and the one backoff that paces every dial, static or discovered),
+the protocol's timing and limits, and the runtime's; `QuicConfig` holds the listen
+address, the static dials, discovery, the send window of a link, a `NonZeroU64`, and
+the preference of each interface; each is at messaging-node's default unless changed.
+`validate` on the peering and the protocol config says, without starting a node, what
+`start` would refuse. Its own link an application builds with messaging-node and
+passes to `start_on`. coordination-node re-exports from messaging-node and model only
+the types its own signatures name, those of `MeshConfig` and `QuicConfig` among them,
+`Issuer`, which signs a record, and `public_key`, which turns a seed into the public
+key a record holds; `generate_seed` gives a fresh seed. An application in another
+language runs meshd instead (API crates, below).
 
 A node's `NodeId` is the number the issuer of its mesh gave it in a member record, a
 `u16`, in every layer and on the wire; its Ed25519 key proves only that it owns that
@@ -111,9 +113,9 @@ messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
 ```
 
 One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
-told what `Config` holds, its tuning included, and the socket path, on its command
-line, in the TOML file `--config` names, or both: a flag wins over the file, the file
-over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
+told what `MeshConfig` and `QuicConfig` hold, their tuning included, and the socket
+path, on its command line, in the TOML file `--config` names, or both: a flag wins
+over the file, the file over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
 lists. A key the file may not hold is an error, and
 `api/meshd/examples/meshd.toml` holds every key at its default. `meshd check-config`
 reads what `run` would, says which number the records give the node and whether

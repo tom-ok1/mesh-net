@@ -1133,7 +1133,7 @@ mod lo0 {
         }
     }
 
-    /// The table of `Tuning::interface_preference` reaches the QUIC transport
+    /// The table of `QuicConfig::interface_preference` reaches the QUIC transport
     /// `coordination_node::start` builds: a link the node dials to `fe80::1%lo0` gets
     /// what the table gives lo0, and the peer, whose table is empty, gives its end of
     /// the link the default.
@@ -1141,32 +1141,26 @@ mod lo0 {
     async fn a_link_dialed_over_lo0_gets_the_preference_the_tuning_gives_lo0() -> TestResult {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
-        let mut h_config = coordination_node::Config::new(
-            SH,
-            any_port(),
-            members::MESH,
-            members::issuer(),
-            records.clone(),
-        );
-        h_config.discover = false;
-        let h = coordination_node::start(h_config)?;
-        let mut l_config = coordination_node::Config::new(
-            SL,
-            any_port(),
-            members::MESH,
-            members::issuer(),
-            records,
-        );
-        l_config.discover = false;
-        l_config.tuning.interface_preference = ranking_lo0();
+        let mut h_quic = QuicConfig::new(any_port());
+        h_quic.discovery = Discovery::Off;
+        let h = coordination_node::start(
+            &MeshConfig::new(SH, members::MESH, members::issuer(), records.clone()),
+            h_quic,
+        )?;
+        let mut l_quic = QuicConfig::new(any_port());
+        l_quic.discovery = Discovery::Off;
+        l_quic.interface_preference = ranking_lo0();
         let fe80_1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        l_config.dial = vec![SocketAddr::V6(SocketAddrV6::new(
+        l_quic.dial = vec![SocketAddr::V6(SocketAddrV6::new(
             fe80_1,
             h.local_addr.port(),
             0,
             LO0,
         ))];
-        let l = coordination_node::start(l_config)?;
+        let l = coordination_node::start(
+            &MeshConfig::new(SL, members::MESH, members::issuer(), records),
+            l_quic,
+        )?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
             h.and(l)

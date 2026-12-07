@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use coordination_node::{MemberRecord, MeshId, Tuning, public_key};
+use coordination_node::{
+    MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, public_key,
+};
 
 use crate::{Failure, keys, members};
 
@@ -65,17 +67,17 @@ fn append<T: PartialEq>(below: Vec<T>, above: Vec<T>) -> Vec<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub seed_file: PathBuf,
-    pub listen: SocketAddr,
     pub socket: PathBuf,
     pub mesh: MeshId,
     pub issuer: [u8; 32],
     pub members: Vec<MemberRecord>,
     pub members_files: Vec<PathBuf>,
-    pub dial: Vec<SocketAddr>,
-    pub discover: bool,
     pub log_filter: LogFilter,
     pub log_format: LogFormat,
-    pub tuning: Tuning,
+    pub quic: QuicConfig,
+    pub neighbours: PeeringConfig,
+    pub protocol: ProtocolConfig,
+    pub runtime: RuntimeConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +137,7 @@ impl Loaded {
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Issuer, NodeId};
+    use coordination_node::{Discovery, Issuer, NodeId};
 
     use super::*;
 
@@ -150,22 +152,24 @@ mod tests {
     }
 
     fn run(dir: &std::path::Path, mesh: MeshId, issuer: &Issuer) -> Run {
+        let mut quic = QuicConfig::new("127.0.0.1:0".parse().unwrap());
+        quic.discovery = Discovery::Off;
         Run {
             seed_file: dir.join("seed"),
-            listen: "127.0.0.1:0".parse().unwrap(),
             socket: dir.join("m.sock"),
             mesh,
             issuer: issuer.public_key(),
             members: Vec::new(),
             members_files: vec![dir.join("members")],
-            dial: Vec::new(),
-            discover: false,
             log_filter: LogFilter {
                 said_by: "the default filter",
                 directives: "info".to_owned(),
             },
             log_format: LogFormat::Text,
-            tuning: Tuning::default(),
+            quic,
+            neighbours: PeeringConfig::default(),
+            protocol: ProtocolConfig::default(),
+            runtime: RuntimeConfig::default(),
         }
     }
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_link::{Beacon, NoBeacon, Transport};
@@ -64,13 +65,13 @@ impl MeshConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuicConfig {
     pub listen: SocketAddr,
     pub dial: Vec<SocketAddr>,
     pub discovery: Discovery,
-    pub send_window: u64,
+    pub send_window: NonZeroU64,
     pub interface_preference: BTreeMap<String, Preference>,
 }
 

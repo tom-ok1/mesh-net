@@ -22,6 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -77,7 +78,7 @@ const fn shaped(name: &'static str, rate_bps: u64, delay_ms: u64, loss_permille:
 
 /// The send windows of a link [`measure`] plays every path with: 16 KiB, which
 /// carries 16 KiB a round trip at most, and the default.
-const SEND_WINDOWS: [u64; 2] = [16 * 1024, DEFAULT_SEND_WINDOW];
+const SEND_WINDOWS: [u64; 2] = [16 * 1024, DEFAULT_SEND_WINDOW.get()];
 
 /// Every path [`measure`] plays.
 const PATHS: [Path; 7] = [
@@ -399,14 +400,14 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
 
     let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_b.discovery = Discovery::Off;
-    quic_b.send_window = send_window;
+    quic_b.send_window = NonZeroU64::try_from(send_window)?;
     let (b, b_addr) = messaging_node::start(
         &MeshConfig::new(seeds[1], MESH, issuer(), members.clone()),
         quic_b,
     )?;
     let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
     quic_a.discovery = Discovery::Off;
-    quic_a.send_window = send_window;
+    quic_a.send_window = NonZeroU64::try_from(send_window)?;
     quic_a.dial = vec![if path.shape.is_some() {
         front.local_addr()?
     } else {

@@ -4,7 +4,7 @@ use std::time::Duration;
 use coordination_ddil::app::{App, Ended, Recorder};
 use coordination_ddil::player::{MESH, issuer};
 use coordination_ddil::transcript::{Command, Millis, Record, What, hex};
-use coordination_node::{Config, NodeId, Started};
+use coordination_node::{Discovery, MeshConfig, NodeId, QuicConfig, Started};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -113,10 +113,14 @@ pub(crate) fn main(args: &NodeArgs) -> Exit {
 fn start(args: &NodeArgs) -> Result<Started, String> {
     let seed = seed(&args.seed)?;
     let me = args.members.get(args.index).map(|record| record.node);
-    let mut config = Config::new(seed, args.listen, MESH, issuer(), args.members.clone());
-    config.dial.clone_from(&args.dial);
-    config.discover = args.discover;
-    let started = coordination_node::start(config).map_err(|e| format!("did not start: {e}"))?;
+    let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
+    let mut quic = QuicConfig::new(args.listen);
+    quic.dial.clone_from(&args.dial);
+    if !args.discover {
+        quic.discovery = Discovery::Off;
+    }
+    let started =
+        coordination_node::start(&config, quic).map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {
         return Err(format!(
             "the seed is the key of {}, and `--members` says n{} is {me:?}",

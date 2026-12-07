@@ -1,4 +1,5 @@
 use std::net::{AddrParseError, SocketAddr};
+use std::num::NonZeroU64;
 
 use messaging_link_quinn::{
     BeaconConfig, DEFAULT_PORT, DEFAULT_SEND_WINDOW, GROUP, InterfaceSelection, QuinnConfig,
@@ -51,6 +52,6 @@ fn an_ipv6_address_round_trips_and_an_unknown_family_decodes_to_none() -> Result
 fn a_default_quinn_config_has_the_default_send_window_and_takes_another() {
     let mut config = QuinnConfig::default();
     assert_eq!(config.send_window, DEFAULT_SEND_WINDOW);
-    config.send_window = 64 * 1024;
-    assert_eq!(config.send_window, 64 * 1024);
+    config.send_window = NonZeroU64::new(64 * 1024).unwrap();
+    assert_eq!(config.send_window.get(), 64 * 1024);
 }
