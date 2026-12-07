@@ -21,9 +21,8 @@ fn statically(air: &Air, n: usize) -> TestResult<Running> {
     let mut running = Running::default();
     for me in 0..n {
         let (transport, _) = air.radio(me);
-        let mut config = config(me, &all);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        let started = start_with_static(config, transport)?;
+        let dial = me.checked_sub(1).into_iter().collect();
+        let started = start_with_static(&config(me, &all), dial, transport)?;
         assert_eq!(started.node_id, id(me));
         running.start(started.node);
     }
@@ -58,11 +57,9 @@ async fn a_node_holding_no_record_of_its_peers_key_takes_no_link_from_it() -> Te
     let air = Air::new();
     let (transport_0, _) = air.radio(0);
     let (transport_1, _) = air.radio(1);
-    let mut config_1 = config(1, &[0, 1]);
-    config_1.dial = vec![0];
     let mut pair = Running::default();
-    pair.start(start_with_static(config(0, &[0]), transport_0)?.node);
-    pair.start(start_with_static(config_1, transport_1)?.node);
+    pair.start(start_with_static(&config(0, &[0]), Vec::new(), transport_0)?.node);
+    pair.start(start_with_static(&config(1, &[0, 1]), vec![0], transport_1)?.node);
     contract::a_node_holding_no_record_of_its_peers_key_takes_no_link_from_it(&mut pair).await
 }
 
@@ -98,7 +95,7 @@ async fn a_line_forms_from_beacons_alone() -> TestResult {
     let mut line = Running::default();
     for me in all {
         let (transport, beacon) = air.radio(me);
-        let started = start_with(config(me, &all), transport, beacon)?;
+        let started = start_with(&config(me, &all), Vec::new(), transport, beacon)?;
         assert_eq!(started.node_id, id(me));
         line.start(started.node);
     }

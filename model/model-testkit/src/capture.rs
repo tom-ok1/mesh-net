@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,14 @@ pub struct Seen {
 }
 
 impl Seen {
+    pub fn targets(&self) -> BTreeSet<&'static str> {
+        self.spans
+            .iter()
+            .map(|span| span.target)
+            .chain(self.events.iter().map(|event| event.target))
+            .collect()
+    }
+
     pub fn spans_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (usize, &'a SpanSeen)> {
         self.spans
             .iter()

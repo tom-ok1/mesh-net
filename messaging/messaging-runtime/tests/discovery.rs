@@ -31,8 +31,8 @@ async fn attachment_events_reach_discovery() -> TestResult {
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(Box::new(segment.start_with(0, quiet(vec![1])).unwrap()));
-    running.start(Box::new(segment.start_with(1, quiet(Vec::new())).unwrap()));
+    running.start(Box::new(segment.start_with(0, quiet(vec![1])).unwrap().0));
+    running.start(Box::new(segment.start_with(1, quiet(Vec::new())).unwrap().0));
     let (id0, id1) = (segment.nodes.ids[0], segment.nodes.ids[1]);
     assert!(
         !running
@@ -89,8 +89,8 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(Box::new(segment.start_with(0, on(vec![1, 2])).unwrap()));
-    running.start(Box::new(segment.start_with(1, on(vec![2])).unwrap()));
+    running.start(Box::new(segment.start_with(0, on(vec![1, 2])).unwrap().0));
+    running.start(Box::new(segment.start_with(1, on(vec![2])).unwrap().0));
     let peer = segment.nodes.ids[1];
     assert!(
         running
@@ -119,10 +119,10 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     };
     let mut running = Running::default();
     running.start(Box::new(
-        segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?,
+        segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?.0,
     ));
     running.start(Box::new(
-        segment.start_with(1, on(vec![1], BTreeMap::new()))?,
+        segment.start_with(1, on(vec![1], BTreeMap::new()))?.0,
     ));
     let peer = segment.nodes.ids[1];
     assert!(
@@ -170,7 +170,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     let n = 12;
     let segment = Segment::new(n).unwrap();
     let ids = segment.nodes.ids.clone();
-    let mut r0 = segment
+    let (r0, mut notices) = segment
         .start_with(
             0,
             Spec {
@@ -180,8 +180,6 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
             },
         )
         .unwrap();
-    let mut notices = r0.take_notices().unwrap();
-    assert!(r0.take_notices().is_none(), "notices taken twice");
     let mut running = Running::default();
     running.start(Box::new(r0));
     running.start(Box::new(segment.start_plain(1, vec![0]).unwrap()));
@@ -253,9 +251,9 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
     };
     let mut running = Running::default();
     running.start(Box::new(
-        segment.start_with(0, on((1..=20).collect())).unwrap(),
+        segment.start_with(0, on((1..=20).collect())).unwrap().0,
     ));
-    running.start(Box::new(segment.start_with(1, on(vec![20])).unwrap()));
+    running.start(Box::new(segment.start_with(1, on(vec![20])).unwrap().0));
     let id0 = segment.nodes.ids[0];
     assert!(
         running

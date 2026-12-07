@@ -1,18 +1,23 @@
 //! The links of runtimes over the in-memory net, with tokio's clock paused: how a
 //! link comes up or is refused, how a lost link is found and dialed again, how a dial
-//! that failed waits, and how many links to one peer stay.
+//! that failed waits, how many links to one peer stay, and what a runtime lists of
+//! its links.
 
 mod members;
 pub mod mesh;
 pub mod net;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use messaging_link::MAX_MESSAGE_LEN;
+use messaging_link::{LinkSample, MAX_MESSAGE_LEN};
 use messaging_wire::MAX_FRAME_LEN;
+use model::{CandidateSource, CandidateState, LinkOrigin, PeerCandidate, Route};
+use model_testkit::running::Running;
 
 use crate::mesh::{Mesh, mesh, mesh_peering};
-use crate::net::{TestResult, attempts, cut, live_links};
+use crate::net::{MESH_PROTO, TestResult, attempts, cut, live_links};
 
 #[test]
 fn link_message_limit_equals_frame_limit() {
@@ -78,6 +83,166 @@ async fn a_dropped_runtime_stops_its_tasks_and_is_seen_as_gone() -> TestResult {
             .await?,
         "the dropped runtime stayed adjacent"
     );
+    Ok(())
+}
+
+/// Two runtimes read back, through the port, the link between them, the route over
+/// it, one digest of their LSDBs and the static address that made it; once one
+/// stops, the other lists no link within the dead interval.
+#[tokio::test(start_paused = true)]
+async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one_stops()
+-> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (dialer, acceptor) = (ids[0], ids[1]);
+    assert!(
+        running
+            .advance_until(1, 2_000, |s| s.reachable.contains(&dialer))
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&acceptor))
+            .await?
+    );
+    for (i, peer, origin) in [
+        (0, acceptor, LinkOrigin::DialedStatic),
+        (1, dialer, LinkOrigin::Accepted),
+    ] {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        assert_eq!((link.peer, link.origin), (peer, origin), "{link:?}");
+        assert!(link.heard && link.two_way, "{link:?}");
+        assert_eq!(link.transport, None);
+        assert_eq!(
+            running.nodes[i].routes(),
+            vec![Route {
+                dst: peer,
+                via: peer,
+                link: link.link
+            }]
+        );
+    }
+    assert_eq!(
+        running.nodes[0].peering(),
+        vec![PeerCandidate {
+            peer: Some(acceptor),
+            source: CandidateSource::Static { index: 0 },
+            state: CandidateState::Linked,
+            last_failure: None,
+        }]
+    );
+    let mut agreed = false;
+    for _ in 0..40 {
+        let digests = [0, 1].map(|i| running.nodes[i].status().link_state_digest);
+        let versions = [0, 1].map(|i| {
+            running.nodes[i]
+                .link_state()
+                .iter()
+                .map(|r| (r.origin, r.seq, r.run))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            digests[0] == digests[1],
+            versions[0] == versions[1],
+            "digests {digests:?} disagree with the versions {versions:?}"
+        );
+        if versions[0] == versions[1] && versions[0].len() == 2 {
+            agreed = true;
+            break;
+        }
+        running.advance(50).await?;
+    }
+    assert!(agreed, "the two LSDBs never held the same versions");
+
+    running.stop_last();
+    let bound_ms = MESH_PROTO.dead_interval_ms;
+    let mut emptied = false;
+    for _ in 0..bound_ms / 50 {
+        running.advance(50).await?;
+        if running.nodes[0].links().is_empty() {
+            emptied = true;
+            break;
+        }
+    }
+    assert!(
+        emptied,
+        "the survivor still lists {:?} {bound_ms} ms after its peer stopped",
+        running.nodes[0].links()
+    );
+    Ok(())
+}
+
+/// A link each runtime lists carries what the transport of the link samples at the
+/// moment the owner asks, and no sample while the transport measures nothing.
+#[tokio::test(start_paused = true)]
+async fn a_listed_link_carries_what_its_transport_samples_when_the_owner_asks() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let sample = Arc::clone(&net.lock().map_err(|_| "poisoned")?.sample);
+    let measure = |measured: Option<LinkSample>| -> TestResult {
+        *sample.lock().map_err(|_| "poisoned")? = measured;
+        Ok(())
+    };
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(7),
+        sent_packets: 11,
+        lost_packets: 2,
+        congestion_window: 4_800,
+        mtu: 1_200,
+    }))?;
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        assert!(
+            running
+                .advance_until(i, 2_000, |s| s.adjacent.contains(&peer))
+                .await?
+        );
+    }
+    let transport_of = |running: &Running, i: usize| -> TestResult<Option<model::LinkSample>> {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        Ok(link.transport)
+    };
+    for i in [0, 1] {
+        assert_eq!(
+            transport_of(&running, i)?,
+            Some(model::LinkSample {
+                rtt: Duration::from_millis(7),
+                sent_packets: 11,
+                lost_packets: 2,
+                congestion_window: 4_800,
+                mtu: 1_200,
+            }),
+            "node {i}"
+        );
+    }
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(9),
+        sent_packets: 30,
+        lost_packets: 3,
+        congestion_window: 2_400,
+        mtu: 1_280,
+    }))?;
+    assert_eq!(
+        transport_of(&running, 0)?,
+        Some(model::LinkSample {
+            rtt: Duration::from_millis(9),
+            sent_packets: 30,
+            lost_packets: 3,
+            congestion_window: 2_400,
+            mtu: 1_280,
+        })
+    );
+    measure(None)?;
+    assert_eq!(transport_of(&running, 0)?, None);
     Ok(())
 }
 

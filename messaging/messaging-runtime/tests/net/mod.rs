@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
+    LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LaneIndex, PeeringConfig,
@@ -32,6 +32,7 @@ pub struct MemSender {
     fail_over: Arc<AtomicUsize>,
     lane: Option<Lane>,
     lanes: Arc<LaneLog>,
+    sample: Arc<Mutex<Option<LinkSample>>>,
 }
 
 /// What the lanes of one end of a link began to send, each message with the lane
@@ -68,6 +69,10 @@ impl LinkSender for MemSender {
             lane: Some(lane),
             ..self.clone()
         }
+    }
+
+    fn sample(&self) -> Option<LinkSample> {
+        *self.sample.lock().ok()?
     }
 }
 
@@ -136,6 +141,9 @@ pub struct Net {
     pub attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
     pub attachment: Option<u32>,
+    /// What the transport of every link samples when asked, `None` while it measures
+    /// nothing.
+    pub sample: Arc<Mutex<Option<LinkSample>>>,
     /// The preference both ends of every new link have.
     pub preference: Preference,
 }
@@ -202,6 +210,7 @@ impl Transport for MemTransport {
                 fail_over: Arc::new(AtomicUsize::new(usize::MAX)),
                 lane: None,
                 lanes: Arc::new(LaneLog::default()),
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -237,6 +246,7 @@ impl Transport for MemTransport {
                 fail_over,
                 lane: None,
                 lanes,
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })

@@ -1,7 +1,7 @@
 //! Nodes an embedder starts over messaging-link-memory's in-memory radio, with
 //! protocol and peering timing short enough for a test.
 
-use messaging_node::{Config, LinkConfig, NodeId};
+use messaging_node::{Config, MeshConfig, NodeId};
 
 use crate::common::{MESH, issuer, records};
 
@@ -17,9 +17,9 @@ pub fn id(i: usize) -> NodeId {
 
 /// Node `me`, a member with the nodes of `all`, on fast timing.
 #[must_use]
-pub fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+pub fn config(me: usize, all: &[usize]) -> MeshConfig {
     let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
-    let mut config = LinkConfig::new(seed(me), MESH, issuer(), records(&members));
+    let mut config = MeshConfig::new(seed(me), MESH, issuer(), records(&members));
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,

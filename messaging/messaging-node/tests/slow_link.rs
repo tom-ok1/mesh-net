@@ -20,8 +20,8 @@ use std::time::Duration;
 use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{
-    ChannelId, Event, LinkConfig, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging, NodeId, Pattern,
-    RuntimeError, StartError, StartedWith, start_with_static,
+    ChannelId, Event, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, MeshConfig, Messaging, NodeId, Pattern,
+    RuntimeError, StartError, Started, start_with_static,
 };
 use model_testkit::running::{Running, Source};
 
@@ -40,9 +40,9 @@ fn id(i: usize) -> NodeId {
 }
 
 /// Node `me`, a member with the nodes of `all`.
-fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+fn config(me: usize, all: &[usize]) -> MeshConfig {
     let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
-    LinkConfig::new(seed(me), MESH, issuer(), records(&members))
+    MeshConfig::new(seed(me), MESH, issuer(), records(&members))
 }
 
 fn limited_9k6() -> Shape {
@@ -67,9 +67,8 @@ fn start(air: &Air, me: usize) -> Result<Box<dyn Messaging>, StartError> {
     air.set_shape(0, 1, limited_9k6());
     air.set_shape(1, 0, limited_9k6());
     let (transport, _) = air.radio(me);
-    let mut config = config(me, &[0, 1]);
-    config.dial = me.checked_sub(1).into_iter().collect();
-    let started: StartedWith = start_with_static(config, transport)?;
+    let dial = me.checked_sub(1).into_iter().collect();
+    let started: Started = start_with_static(&config(me, &[0, 1]), dial, transport)?;
     Ok(started.node)
 }
 

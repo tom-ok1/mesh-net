@@ -95,7 +95,7 @@ async fn a_line_forms_from_beacons_alone() -> TestResult {
             interface_poll_ms: 100,
             ..Spec::on_attachment_1(1)
         };
-        line.start(Box::new(segment.start_with(i, spec)?));
+        line.start(Box::new(segment.start_with(i, spec)?.0));
     }
     contract::a_line_forms_from_beacons_alone(&mut line).await
 }

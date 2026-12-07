@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
-    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, DialFailure, DialTarget,
-    LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig, Preference, Refused,
-    Run, StaticId, Time,
+    AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, Dial, DialFailure,
+    DialTarget, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
+    Preference, Refused, Run, StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, Hello, NodeId};
 
@@ -28,11 +28,7 @@ enum PeeringOutput {
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
-    },
+    Dial(Dial),
     Close {
         link: LinkId,
     },
@@ -192,15 +188,7 @@ impl PeeringSide {
                 CoreOutput::Announce { attachment, bytes } => {
                     PeeringOutput::Announce { attachment, bytes }
                 }
-                CoreOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => PeeringOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                },
+                CoreOutput::Dial(dial) => PeeringOutput::Dial(dial),
                 CoreOutput::Close { link, .. } => PeeringOutput::Close {
                     link: self
                         .named
@@ -326,34 +314,26 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(peer),
-                addr,
-                ..
-            } => addr
-                .clone()
-                .and_then(|addr| AddrList::new([addr]).ok())
-                .map(|list| (*peer, list)),
-            PeeringOutput::Announce { .. }
-            | PeeringOutput::Dial {
-                target: DialTarget::Static(_),
-                ..
+            PeeringOutput::Dial(Dial::Peer { peer, addr, .. }) => {
+                AddrList::new([addr.clone()]).ok().map(|list| (*peer, list))
             }
+            PeeringOutput::Announce { .. }
+            | PeeringOutput::Dial(Dial::Static(_))
             | PeeringOutput::Close { .. } => None,
         })
         .collect()
 }
 
 /// The dials of `peer` in `outputs`, each as the attachment and address it names.
-fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(Option<AttachmentId>, Vec<u8>)> {
+fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(AttachmentId, Vec<u8>)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(dialed),
+            PeeringOutput::Dial(Dial::Peer {
+                peer: dialed,
                 attachment,
-                addr: Some(addr),
-            } if *dialed == peer => Some((*attachment, addr.clone())),
+                addr,
+            }) if *dialed == peer => Some((*attachment, addr.clone())),
             _ => None,
         })
         .collect()

@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{Failure, Outcome, arch, documents, ratchet, selftest};
+use serde::de::DeserializeOwned;
+
+use crate::{Failure, Outcome, arch, documents, events, ratchet, selftest};
 
 const CANARY: &str = "harness-canary";
 
@@ -45,6 +47,7 @@ fn static_steps(root: &Path) -> Outcome {
     step("arch-check", || arch::run(root))?;
     step("ratchet", || ratchet::run(root))?;
     step("documents (R-104)", || documents::run(root))?;
+    step("events (R-022)", || events::run(root))?;
     step("clippy", || {
         cargo(
             root,
@@ -275,26 +278,56 @@ fn step(name: &str, f: impl FnOnce() -> Outcome) -> Outcome {
 }
 
 pub(crate) fn cargo(root: &Path, args: &[&str]) -> Outcome {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     exec(
-        Command::new(cargo).args(args).current_dir(root),
+        cargo_command().args(args).current_dir(root),
         &format!("cargo {}", args.join(" ")),
     )
 }
 
 /// Runs cargo with `args` and the environment variables `env` added.
 pub(crate) fn cargo_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Outcome {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut label: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     label.push(format!("cargo {}", args.join(" ")));
     let label = label.join(" ");
     exec(
-        Command::new(cargo)
+        cargo_command()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(root),
         &label,
     )
+}
+
+/// The cargo that runs xtask, so a gate builds with the toolchain it was started with.
+pub(crate) fn cargo_command() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// Runs `cmd` and returns what it printed on stdout; its stderr goes to ours.
+pub(crate) fn captured(cmd: &mut Command, label: &str) -> Result<String, Failure> {
+    let output = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| Failure::Gate(format!("could not start `{label}`: {e}")))?;
+    if !output.status.success() {
+        return Err(Failure::Gate(format!(
+            "`{label}` exited with {}",
+            output.status
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| Failure::Gate(format!("`{label}` did not print text: {e}")))
+}
+
+pub(crate) fn read(path: &Path) -> Result<String, Failure> {
+    std::fs::read_to_string(path)
+        .map_err(|e| Failure::Gate(format!("cannot read {}: {e}", path.display())))
+}
+
+pub(crate) fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
+    toml::from_str(&read(path)?)
+        .map_err(|e| Failure::Gate(format!("invalid {}: {e}", path.display())))
 }
 
 pub(crate) fn exec(cmd: &mut Command, label: &str) -> Outcome {

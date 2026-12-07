@@ -59,6 +59,50 @@ async fn trusted_peers_authenticate_and_exchange_messages_both_ways() {
     assert_eq!(at_a.receiver.recv().await.unwrap(), b"pong");
 }
 
+/// Each end of a link samples what QUIC measures on its path: a round trip measured
+/// on loopback, so shorter than the one second QUIC assumes before it has measured
+/// one, the packets it sent, which grow with the messages it sends, and a window and
+/// a datagram size no smaller than the 1 200 bytes every QUIC path carries.
+#[tokio::test]
+async fn each_end_samples_its_path_and_its_sent_packets_grow_with_traffic() -> TestResult {
+    const INITIAL_RTT: std::time::Duration = std::time::Duration::from_secs(1);
+    const QUIC_MIN_DATAGRAM: u64 = 1_200;
+    let a = transport(1, &[1, 2])?;
+    let b = transport(2, &[1, 2])?;
+    let b_addr = b.local_addr()?;
+    let (dialed, accepted) = tokio::join!(a.connect(&b_addr), b.accept());
+    let (mut at_a, mut at_b) = (dialed?, accepted?);
+    let before = at_a.sender.sample().ok_or("a QUIC link sampled nothing")?;
+
+    let mut lane = at_a.sender.lane(Lane::new(0).ok_or("no lane 0")?);
+    for _ in 0..8 {
+        lane.send(vec![7; 4 * 1024]).await?;
+        assert_eq!(at_b.receiver.recv().await?.len(), 4 * 1024);
+    }
+    at_b.sender
+        .lane(Lane::new(0).ok_or("no lane 0")?)
+        .send(b"done".to_vec())
+        .await?;
+    assert_eq!(at_a.receiver.recv().await?, b"done");
+
+    let after = at_a.sender.sample().ok_or("a QUIC link sampled nothing")?;
+    let accepting = at_b.sender.sample().ok_or("a QUIC link sampled nothing")?;
+    for sample in [after, accepting] {
+        assert!(
+            sample.rtt > std::time::Duration::ZERO && sample.rtt < INITIAL_RTT,
+            "{sample:?}"
+        );
+        assert!(sample.lost_packets <= sample.sent_packets, "{sample:?}");
+        assert!(sample.mtu >= QUIC_MIN_DATAGRAM, "{sample:?}");
+        assert!(sample.congestion_window >= sample.mtu, "{sample:?}");
+    }
+    assert!(
+        after.sent_packets >= before.sent_packets + 8 * 4 * 1024 / after.mtu,
+        "before {before:?}, after {after:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn server_refuses_an_untrusted_dialer() {
     let stranger = transport(9, &[1, 9]).unwrap();

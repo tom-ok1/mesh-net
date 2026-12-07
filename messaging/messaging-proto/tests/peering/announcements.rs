@@ -6,7 +6,7 @@ use crate::{
     dialed_at, dials, drain, id, key, limited, link, peering_side, run, seeds_ascending, started,
     trusted, two_seeds_low_first, wakes_at,
 };
-use messaging_proto::{AttachmentId, DialTarget, LinkKind, Time};
+use messaging_proto::{AttachmentId, Dial, DialTarget, LinkKind, Time};
 use messaging_wire::{AddrList, Announce};
 
 #[test]
@@ -390,7 +390,7 @@ fn announces(outputs: &[PeeringOutput]) -> Vec<Vec<u8>> {
         .iter()
         .filter_map(|o| match o {
             PeeringOutput::Announce { bytes, .. } => Some(bytes.clone()),
-            PeeringOutput::Dial { .. } | PeeringOutput::Close { .. } => None,
+            PeeringOutput::Dial(_) | PeeringOutput::Close { .. } => None,
         })
         .collect()
 }
@@ -680,15 +680,13 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
                 for output in drain(node) {
                     match output {
                         PeeringOutput::Announce { bytes, .. } => sent.push((i, bytes)),
-                        PeeringOutput::Dial {
-                            target: DialTarget::Peer(peer),
-                            addr,
-                            ..
-                        } if peer == r_id && i == 1 => {
-                            p2_has_new_addrs |= addr.as_deref() == Some(&b"after"[..]);
+                        PeeringOutput::Dial(Dial::Peer { peer, addr, .. })
+                            if peer == r_id && i == 1 =>
+                        {
+                            p2_has_new_addrs |= addr == b"after";
                             node.dial_failed(now, DialTarget::Peer(peer));
                         }
-                        PeeringOutput::Dial { target, .. } => node.dial_failed(now, target),
+                        PeeringOutput::Dial(dial) => node.dial_failed(now, dial.target()),
                         PeeringOutput::Close { .. } => {}
                     }
                 }
@@ -849,13 +847,13 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     d.handle_timeout(later);
     assert_eq!(
         dialed_at(&drain(&mut d), peer),
-        [(Some(ATTACHMENT), b"high-on-1".to_vec())],
+        [(ATTACHMENT, b"high-on-1".to_vec())],
         "the address heard most recently first, then by attachment"
     );
     d.dial_failed(later, DialTarget::Peer(peer));
     assert_eq!(
         dialed_at(&drain(&mut d), peer),
-        [(Some(ATTACHMENT2), b"high-on-2".to_vec())],
+        [(ATTACHMENT2, b"high-on-2".to_vec())],
         "the other attachment's address at once"
     );
     Ok(())

@@ -73,7 +73,7 @@ fn mesh_node(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = members::link_config(seed, trust);
+    let mut config = members::mesh_config(seed, trust);
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -87,9 +87,9 @@ fn mesh_node(
     config.neighbours.backoff_min_ms = 200;
     config.neighbours.backoff_max_ms = 400;
     config.neighbours.probe_max_ms = 400;
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(&config, dial, transport)?.node)
 }
 
 /// What [`forger`] is told to do with its messaging node.
@@ -911,6 +911,10 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     let seen = &followed.after;
     let ids = names([SA, SB, SC]);
     let ours = |node: Option<&str>| node.is_some_and(|n| ids.iter().any(|id| id == n));
+    assert_eq!(
+        seen.targets(),
+        BTreeSet::from(["coordination_node", "messaging_runtime"])
+    );
 
     let mut coordinations: Vec<_> = seen
         .spans_named("coordination")
@@ -934,7 +938,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     let mut inputs = BTreeSet::new();
     for (at, span) in seen.spans.iter().enumerate() {
         let node = node_in(seen, Some(at), "coordination");
-        if span.target.starts_with("coordination_node") {
+        if span.target == "coordination_node" {
             assert!(ours(node), "outside every coordination span: {span:?}");
         }
         match span.name {
@@ -944,7 +948,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
                     "{span:?}"
                 );
             }
-            "turn" if span.target.starts_with("coordination_node") => {
+            "turn" if span.target == "coordination_node" => {
                 inputs.insert(span.field("input").unwrap_or_default().to_owned());
             }
             "request" if node.is_some() => assert_eq!(node, span.field("src"), "{span:?}"),
@@ -960,7 +964,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     for event in seen
         .events
         .iter()
-        .filter(|e| e.target.starts_with("coordination_node"))
+        .filter(|e| e.target == "coordination_node")
     {
         let node = node_in(seen, event.span, "coordination");
         assert!(ours(node), "outside every coordination span: {event:?}");
@@ -998,6 +1002,12 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
     let dropped = drops(&capture, mark).await?;
     let seen = &followed.after;
     let [author, _, owner] = names([SA, SB, SC]);
+    for captured in [seen, &dropped.seen] {
+        assert_eq!(
+            captured.targets(),
+            BTreeSet::from(["coordination_node", "messaging_runtime"])
+        );
+    }
     assert!(seen.events_saying("message relayed").next().is_some());
     for message in ["status dropped", "entity dropped", "message dropped"] {
         assert!(
@@ -1059,7 +1069,9 @@ mod lo0 {
     use std::time::Duration;
 
     use coordination_node::RuntimeError;
-    use messaging_node::{Discovery, InterfaceSelection, NodeConfig, PeeringConfig, Preference};
+    use messaging_node::{
+        Discovery, InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig,
+    };
 
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
@@ -1184,27 +1196,25 @@ mod lo0 {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
         let node = |seed, dial, interface_preference| -> TestResult<_> {
-            let mut config = NodeConfig::new(
-                seed,
-                any_port(),
-                members::MESH,
-                members::issuer(),
-                records.clone(),
-            );
-            config.dial = dial;
-            config.discovery = Discovery::LinkLocal {
-                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
-                port: BEACON_PORT,
-            };
+            let mut config =
+                MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
             config.neighbours = PeeringConfig {
                 announce_interval_ms: 60_000,
                 expiry_ms: 120_000,
                 ..PeeringConfig::default()
             };
-            config.interface_preference = interface_preference;
-            let started = messaging_node::start(config)?;
-            let port = started.local_addr.port();
-            Ok((coordination_node::start_on(started.node)?, port))
+            let mut quic = QuicConfig::new(any_port());
+            quic.dial = dial;
+            quic.discovery = Discovery::LinkLocal {
+                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
+                port: BEACON_PORT,
+            };
+            quic.interface_preference = interface_preference;
+            let (started, local_addr) = messaging_node::start(&config, quic)?;
+            Ok((
+                coordination_node::start_on(started.node)?,
+                local_addr.port(),
+            ))
         };
         let (h, h_port) = node(SH, Vec::new(), ranking_lo0())?;
         let h_runner = h.runner.run();

@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use messaging_link::{Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
+use messaging_link::{
+    Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, NoBeacon, Preference,
+};
 use messaging_proto::{Core, PeeringConfig};
-use messaging_runtime::{LinkRuntime, RuntimeConfig};
+use messaging_runtime::{LinkRuntime, Notices, RuntimeConfig};
 use tokio::sync::mpsc;
 
 use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult};
@@ -180,14 +182,15 @@ impl Segment {
         i: usize,
         start_seq: u64,
     ) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        self.start_with(i, Spec::on_attachment_1(start_seq))
+        let (runtime, _) = self.start_with(i, Spec::on_attachment_1(start_seq))?;
+        Ok(runtime)
     }
 
     pub fn start_with(
         &self,
         i: usize,
         spec: Spec,
-    ) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+    ) -> TestResult<(LinkRuntime<MemTransport, MemBeacon>, Notices)> {
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
             i,
@@ -210,24 +213,30 @@ impl Segment {
             max_neighbors: spec.max_neighbors,
             ..FAST_PEERING
         };
-        Ok(LinkRuntime::with_beacon(
+        Ok(LinkRuntime::new(
             self.core(i, peering, spec.start_seq)?,
             self.nodes.transport(i)?,
-            spec.dial,
             beacon,
+            spec.dial,
             RuntimeConfig {
                 interface_poll_ms: spec.interface_poll_ms,
             },
         ))
     }
 
-    pub fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
+    pub fn start_plain(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+        let (runtime, _) = LinkRuntime::new(
             self.core(i, PeeringConfig::default(), 1)?,
             self.nodes.transport(i)?,
+            NoBeacon::default(),
             dial,
             RuntimeConfig::default(),
-        ))
+        );
+        Ok(runtime)
     }
 
     pub fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {

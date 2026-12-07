@@ -52,6 +52,10 @@ pub fn wall_clock_ms() -> u64 {
     u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "R-004: the runtime is the one place the messaging layer reads OS randomness, for the id of a run"
+)]
 pub fn random_run() -> Result<u64, getrandom::Error> {
     getrandom::u64()
 }

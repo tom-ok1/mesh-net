@@ -226,6 +226,40 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
     Ok(())
 }
 
+/// Of three notifications for a stalled link, the writer of the link holds one and the
+/// queue of the peer the two others: the link reports the three, and their bytes.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_link_reports_what_its_writers_hold_with_what_waits_for_its_peer() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..3 {
+        running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    }
+    running.advance(10).await?;
+    let links = running.nodes[0].links();
+    let [link] = links.as_slice() else {
+        return Err(format!("node 0 lists {links:?}").into());
+    };
+    assert!(link.queued_frames >= 3, "{link:?}");
+    assert!(
+        link.queued_bytes >= u64::try_from(3 * note_len())?,
+        "{link:?}"
+    );
+    Ok(())
+}
+
 /// N5, S14: a link ended because the messages for its peer passed their
 /// limit counts the frames waiting for the peer, the one that passed the limit among
 /// them, and the one being handed to the link.

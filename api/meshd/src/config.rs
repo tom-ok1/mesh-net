@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use coordination_node::{MemberRecord, MeshId, Preference, Tuning};
+use coordination_node::{
+    MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, RuntimeConfig, Tuning,
+};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
 use crate::Failure;
-use crate::cli::RunArgs;
-use crate::settings::{LogFormat, Run};
+use crate::cli::{RunArgs, usage};
+use crate::settings::{Layer, LogFilter, LogFormat, Run};
 use crate::text::bytes32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -158,46 +160,87 @@ impl File {
         self.node.socket.clone()
     }
 
+    fn layer(self) -> Layer {
+        let NodeSection {
+            seed_file,
+            listen,
+            socket,
+            mesh,
+            issuer,
+            members,
+            members_files,
+            dial,
+        } = self.node;
+        Layer {
+            seed_file,
+            listen,
+            socket,
+            mesh,
+            issuer,
+            members,
+            members_files,
+            dial,
+            discover: self.discovery.enabled,
+            log_filter: self.log.filter.map(|directives| LogFilter {
+                said_by: "filter under [log] in the configuration file",
+                directives,
+            }),
+            log_format: self.log.format.map(|format| match format {
+                FileLogFormat::Text => LogFormat::Text,
+                FileLogFormat::Json => LogFormat::Json,
+            }),
+        }
+    }
+
     fn tuning(&self) -> Tuning {
         let mut tuning = Tuning::default();
-        let neighbours = &mut tuning.neighbours;
         let discovery = &self.discovery;
-        set(&mut neighbours.max_neighbors, discovery.max_neighbors);
-        set(
-            &mut neighbours.announce_interval_ms,
-            discovery.announce_interval_ms,
-        );
-        set(
-            &mut neighbours.startup_announces,
-            discovery.startup_announces,
-        );
-        set(
-            &mut neighbours.startup_interval_ms,
-            discovery.startup_interval_ms,
-        );
-        set(&mut neighbours.expiry_ms, discovery.expiry_ms);
-        set(&mut neighbours.backoff_min_ms, discovery.backoff_min_ms);
-        set(&mut neighbours.backoff_max_ms, discovery.backoff_max_ms);
-        let probe_max_ms = neighbours
-            .probe_max_ms
-            .max(neighbours.backoff_min_ms)
-            .min(neighbours.backoff_max_ms);
-        neighbours.probe_max_ms = discovery.probe_max_ms.unwrap_or(probe_max_ms);
-        set(&mut neighbours.select_hold_ms, discovery.select_hold_ms);
-        set(&mut neighbours.stable_link_ms, discovery.stable_link_ms);
-        let protocol = &mut tuning.protocol;
-        let file = &self.protocol;
-        set(&mut protocol.hello_interval_ms, file.hello_interval_ms);
-        set(&mut protocol.dead_interval_ms, file.dead_interval_ms);
-        set(&mut protocol.lsa_refresh_ms, file.lsa_refresh_ms);
-        set(&mut protocol.lsa_lifetime_ms, file.lsa_lifetime_ms);
-        set(&mut protocol.hop_decrement_ms, file.hop_decrement_ms);
-        set(&mut protocol.lsa_holddown_ms, file.lsa_holddown_ms);
-        set(&mut protocol.default_ttl, file.default_ttl);
-        set(&mut protocol.link_message_bytes, file.link_message_bytes);
-        set(&mut protocol.link_publish_bytes, file.link_publish_bytes);
-        let runtime = &mut tuning.runtime;
-        set(&mut runtime.interface_poll_ms, discovery.interface_poll_ms);
+        let PeeringConfig {
+            announce_interval_ms,
+            startup_announces,
+            startup_interval_ms,
+            expiry_ms,
+            backoff_min_ms,
+            backoff_max_ms,
+            probe_max_ms,
+            select_hold_ms,
+            max_neighbors,
+            stable_link_ms,
+        } = &mut tuning.neighbours;
+        set(max_neighbors, discovery.max_neighbors);
+        set(announce_interval_ms, discovery.announce_interval_ms);
+        set(startup_announces, discovery.startup_announces);
+        set(startup_interval_ms, discovery.startup_interval_ms);
+        set(expiry_ms, discovery.expiry_ms);
+        set(backoff_min_ms, discovery.backoff_min_ms);
+        set(backoff_max_ms, discovery.backoff_max_ms);
+        let within_backoffs = (*probe_max_ms).max(*backoff_min_ms).min(*backoff_max_ms);
+        *probe_max_ms = discovery.probe_max_ms.unwrap_or(within_backoffs);
+        set(select_hold_ms, discovery.select_hold_ms);
+        set(stable_link_ms, discovery.stable_link_ms);
+        let ProtocolConfig {
+            hello_interval_ms,
+            dead_interval_ms,
+            lsa_refresh_ms,
+            lsa_lifetime_ms,
+            hop_decrement_ms,
+            lsa_holddown_ms,
+            default_ttl,
+            link_message_bytes,
+            link_publish_bytes,
+        } = &mut tuning.protocol;
+        let protocol = &self.protocol;
+        set(hello_interval_ms, protocol.hello_interval_ms);
+        set(dead_interval_ms, protocol.dead_interval_ms);
+        set(lsa_refresh_ms, protocol.lsa_refresh_ms);
+        set(lsa_lifetime_ms, protocol.lsa_lifetime_ms);
+        set(hop_decrement_ms, protocol.hop_decrement_ms);
+        set(lsa_holddown_ms, protocol.lsa_holddown_ms);
+        set(default_ttl, protocol.default_ttl);
+        set(link_message_bytes, protocol.link_message_bytes);
+        set(link_publish_bytes, protocol.link_publish_bytes);
+        let RuntimeConfig { interface_poll_ms } = &mut tuning.runtime;
+        set(interface_poll_ms, discovery.interface_poll_ms);
         set(&mut tuning.link_send_window, self.link.send_window);
         set(
             &mut tuning.interface_preference,
@@ -213,36 +256,30 @@ pub fn read(path: &Path) -> Result<File, Failure> {
     File::parse(&text).map_err(|e| Failure::new(format!("{}: {e}", path.display())))
 }
 
-pub fn load(args: RunArgs) -> Result<Run, Failure> {
-    match args.config.clone() {
+pub fn load(args: RunArgs, rust_log: Option<&str>) -> Result<Run, Failure> {
+    match &args.config {
         Some(path) => {
-            let file = read(&path)?;
-            resolve(args, Some((&path, file)))
+            let file = read(path)?;
+            resolve(args.flags, rust_log, Some((path, file)))
         }
-        None => resolve(args, None),
+        None => resolve(args.flags, rust_log, None),
     }
 }
 
-fn append<T: PartialEq>(file: Vec<T>, flags: Vec<T>) -> Vec<T> {
-    let mut all = Vec::with_capacity(file.len().saturating_add(flags.len()));
-    for item in file.into_iter().chain(flags) {
-        if !all.contains(&item) {
-            all.push(item);
-        }
-    }
-    all
-}
-
-pub fn resolve(args: RunArgs, file: Option<(&Path, File)>) -> Result<Run, Failure> {
+pub fn resolve(
+    flags: Layer,
+    rust_log: Option<&str>,
+    file: Option<(&Path, File)>,
+) -> Result<Run, Failure> {
     let (place, file) = match file {
         Some((path, file)) => (Some(path.display().to_string()), file),
         None => (None, File::default()),
     };
-    let missing = |what: &str, flag: &str, key: &str| {
-        Failure::new(match &place {
-            Some(path) => format!("no {what}: give {flag}, or {key} under [node] in {path}"),
-            None => format!("no {what}: give {flag}"),
-        })
+    let missing = |what: &str, flag: &str, key: &str| match &place {
+        Some(path) => Failure::new(format!(
+            "no {what}: give {flag}, or {key} under [node] in {path}"
+        )),
+        None => usage(&format!("{flag} is required without --config")),
     };
     let tuning = file.tuning();
     tuning.validate().map_err(|e| {
@@ -251,39 +288,32 @@ pub fn resolve(args: RunArgs, file: Option<(&Path, File)>) -> Result<Run, Failur
             None => e.to_string(),
         })
     })?;
-    let node = file.node;
-    let file_format = file.log.format.map(|format| match format {
-        FileLogFormat::Text => LogFormat::Text,
-        FileLogFormat::Json => LogFormat::Json,
-    });
+    let layer = flags.over(Layer::rust_log(rust_log)).over(file.layer());
     Ok(Run {
-        seed_file: args
+        seed_file: layer
             .seed_file
-            .or(node.seed_file)
             .ok_or_else(|| missing("seed file", "--seed-file", "seed_file"))?,
-        listen: args
+        listen: layer
             .listen
-            .or(node.listen)
             .ok_or_else(|| missing("listen address", "--listen", "listen"))?,
-        socket: args
+        socket: layer
             .socket
-            .or(node.socket)
             .ok_or_else(|| missing("socket", "--socket", "socket"))?,
-        mesh: args
+        mesh: layer
             .mesh
-            .or(node.mesh)
             .ok_or_else(|| missing("mesh id", "--mesh", "mesh"))?,
-        issuer: args
+        issuer: layer
             .issuer
-            .or(node.issuer)
             .ok_or_else(|| missing("issuer's public key", "--issuer", "issuer"))?,
-        members: append(node.members, args.members),
-        members_files: append(node.members_files, args.members_files),
-        dial: append(node.dial, args.dial),
-        discover: args.discover.or(file.discovery.enabled).unwrap_or(true),
-        log_filter: args.log_filter,
-        file_log_filter: file.log.filter,
-        log_format: args.log_format.or(file_format).unwrap_or_default(),
+        members: layer.members,
+        members_files: layer.members_files,
+        dial: layer.dial,
+        discover: layer.discover.unwrap_or(true),
+        log_filter: layer.log_filter.unwrap_or_else(|| LogFilter {
+            said_by: "the default filter",
+            directives: "info".to_owned(),
+        }),
+        log_format: layer.log_format.unwrap_or_default(),
         tuning,
     })
 }
@@ -293,6 +323,7 @@ mod tests {
     use coordination_node::{Issuer, NodeId};
 
     use super::*;
+    use crate::cli::{Command, parse};
 
     const EXAMPLE: &str = include_str!("../examples/meshd.toml");
 
@@ -300,8 +331,12 @@ mod tests {
         File::parse(text).unwrap()
     }
 
-    fn resolved(args: RunArgs, text: &str) -> Result<Run, Failure> {
-        resolve(args, Some((Path::new("/etc/meshd/meshd.toml"), file(text))))
+    fn resolved(flags: Layer, text: &str) -> Result<Run, Failure> {
+        resolve(
+            flags,
+            None,
+            Some((Path::new("/etc/meshd/meshd.toml"), file(text))),
+        )
     }
 
     const NODE: &str = "[node]\nseed_file = \"/s\"\nlisten = \"[::]:7300\"\nsocket = \"/m.sock\"\nmesh = \"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\"\nissuer = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n";
@@ -328,7 +363,7 @@ mod tests {
 
     #[test]
     fn the_example_file_holds_every_key_at_its_default() {
-        let run = resolved(RunArgs::default(), EXAMPLE).unwrap();
+        let run = resolved(Layer::default(), EXAMPLE).unwrap();
         assert_eq!(
             run,
             Run {
@@ -341,8 +376,10 @@ mod tests {
                 members_files: vec![],
                 dial: vec![],
                 discover: true,
-                log_filter: None,
-                file_log_filter: Some("info".to_owned()),
+                log_filter: LogFilter {
+                    said_by: "filter under [log] in the configuration file",
+                    directives: "info".to_owned(),
+                },
                 log_format: LogFormat::Text,
                 tuning: Tuning::default(),
             }
@@ -371,7 +408,7 @@ mod tests {
              [link]\nsend_window = 4096\n\
              [log]\nfilter = \"meshd=debug,warn\"\nformat = \"json\"\n"
         );
-        let run = resolved(RunArgs::default(), &text).unwrap();
+        let run = resolved(Layer::default(), &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/s"));
         assert_eq!(run.listen, "[::]:7300".parse().unwrap());
         assert_eq!(run.socket, PathBuf::from("/m.sock"));
@@ -381,8 +418,13 @@ mod tests {
         assert_eq!(run.members_files, vec![PathBuf::from("/members")]);
         assert_eq!(run.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
         assert!(!run.discover);
-        assert_eq!(run.log_filter, None);
-        assert_eq!(run.file_log_filter.as_deref(), Some("meshd=debug,warn"));
+        assert_eq!(
+            run.log_filter,
+            LogFilter {
+                said_by: "filter under [log] in the configuration file",
+                directives: "meshd=debug,warn".to_owned()
+            }
+        );
         assert_eq!(run.log_format, LogFormat::Json);
 
         let mut tuning = Tuning::default();
@@ -400,6 +442,48 @@ mod tests {
     }
 
     #[test]
+    fn each_key_that_tunes_the_node_sets_the_one_value_it_names() {
+        let text = format!(
+            "{NODE}[discovery]\nmax_neighbors = 11\nannounce_interval_ms = 5001\nstartup_announces = 4\n\
+             startup_interval_ms = 251\nexpiry_ms = 15001\nbackoff_min_ms = 501\nbackoff_max_ms = 30001\n\
+             probe_max_ms = 2001\nselect_hold_ms = 1001\nstable_link_ms = 10001\ninterface_poll_ms = 2002\n\
+             [protocol]\nhello_interval_ms = 1003\ndead_interval_ms = 4001\nlsa_refresh_ms = 30002\n\
+             lsa_lifetime_ms = 120001\nhop_decrement_ms = 101\nlsa_holddown_ms = 1004\ndefault_ttl = 63\n\
+             link_message_bytes = 4194305\nlink_publish_bytes = 1048577\n\
+             [link]\nsend_window = 1048578\ninterface_preference = {{ eth0 = 7 }}\n"
+        );
+        let mut tuning = Tuning::default();
+        let neighbours = &mut tuning.neighbours;
+        neighbours.max_neighbors = 11;
+        neighbours.announce_interval_ms = 5_001;
+        neighbours.startup_announces = 4;
+        neighbours.startup_interval_ms = 251;
+        neighbours.expiry_ms = 15_001;
+        neighbours.backoff_min_ms = 501;
+        neighbours.backoff_max_ms = 30_001;
+        neighbours.probe_max_ms = 2_001;
+        neighbours.select_hold_ms = 1_001;
+        neighbours.stable_link_ms = 10_001;
+        tuning.runtime.interface_poll_ms = 2_002;
+        let protocol = &mut tuning.protocol;
+        protocol.hello_interval_ms = 1_003;
+        protocol.dead_interval_ms = 4_001;
+        protocol.lsa_refresh_ms = 30_002;
+        protocol.lsa_lifetime_ms = 120_001;
+        protocol.hop_decrement_ms = 101;
+        protocol.lsa_holddown_ms = 1_004;
+        protocol.default_ttl = 63;
+        protocol.link_message_bytes = 4_194_305;
+        protocol.link_publish_bytes = 1_048_577;
+        tuning.link_send_window = 1_048_578;
+        tuning.interface_preference = BTreeMap::from([("eth0".to_owned(), Preference::new(7))]);
+        assert_eq!(
+            resolved(Layer::default(), &text).map(|run| run.tuning),
+            Ok(tuning)
+        );
+    }
+
+    #[test]
     fn the_interface_preference_under_link_gives_each_interface_it_names_its_preference() {
         let inline = format!(
             "{NODE}[link]\ninterface_preference = {{ eth0 = 10, wlan0 = -5, \"eth0.100\" = 3 }}\n"
@@ -412,7 +496,7 @@ mod tests {
             ("wlan0".to_owned(), Preference::new(-5)),
         ]);
         for text in [inline, header] {
-            let run = resolved(RunArgs::default(), &text).unwrap();
+            let run = resolved(Layer::default(), &text).unwrap();
             assert_eq!(run.tuning.interface_preference, expected, "{text}");
         }
     }
@@ -446,8 +530,7 @@ mod tests {
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n"
         );
-        let args = RunArgs {
-            config: Some("/etc/meshd/meshd.toml".into()),
+        let flags = Layer {
             seed_file: Some("/other".into()),
             listen: Some("[::]:7400".parse().unwrap()),
             socket: Some("/other.sock".into()),
@@ -457,10 +540,13 @@ mod tests {
             members_files: vec!["/more".into(), "/members".into()],
             dial: vec!["10.0.0.2:7300".parse().unwrap()],
             discover: Some(true),
-            log_filter: Some("debug".to_owned()),
+            log_filter: Some(LogFilter {
+                said_by: "--log-filter",
+                directives: "debug".to_owned(),
+            }),
             log_format: Some(LogFormat::Text),
         };
-        let run = resolved(args, &text).unwrap();
+        let run = resolved(flags, &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/other"));
         assert_eq!(run.listen, "[::]:7400".parse().unwrap());
         assert_eq!(run.socket, PathBuf::from("/other.sock"));
@@ -483,18 +569,69 @@ mod tests {
             ]
         );
         assert!(run.discover);
-        assert_eq!(run.log_filter.as_deref(), Some("debug"));
-        assert_eq!(run.file_log_filter.as_deref(), Some("warn"));
+        assert_eq!(
+            run.log_filter,
+            LogFilter {
+                said_by: "--log-filter",
+                directives: "debug".to_owned()
+            }
+        );
         assert_eq!(run.log_format, LogFormat::Text);
     }
 
     #[test]
+    fn the_flag_says_what_to_log_then_rust_log_then_the_file_then_info() {
+        let said = |flag: &str, rust_log: Option<&str>, log: &str| {
+            let line = format!("run --config /etc/meshd/meshd.toml {flag}");
+            let Ok(Command::Run(args)) = parse(line.split_whitespace().map(String::from)) else {
+                panic!("{line}");
+            };
+            let path = Path::new("/etc/meshd/meshd.toml");
+            let run = resolve(
+                args.flags,
+                rust_log,
+                Some((path, file(&format!("{NODE}{log}")))),
+            );
+            run.map(|run| (run.log_filter.said_by, run.log_filter.directives))
+                .unwrap()
+        };
+        let warn = "[log]\nfilter = \"warn\"\n";
+        assert_eq!(
+            said("", None, ""),
+            ("the default filter", "info".to_owned())
+        );
+        assert_eq!(said("", Some("  "), "").1, "info");
+        assert_eq!(
+            said("", None, warn),
+            (
+                "filter under [log] in the configuration file",
+                "warn".to_owned()
+            )
+        );
+        assert_eq!(said("", Some(" "), warn).1, "warn");
+        assert_eq!(
+            said("", Some("debug"), warn),
+            ("RUST_LOG", "debug".to_owned())
+        );
+        assert_eq!(
+            said("--log-filter error", Some("debug"), warn),
+            ("--log-filter", "error".to_owned())
+        );
+    }
+
+    #[test]
     fn a_key_absent_from_the_file_keeps_its_default() {
-        let run = resolved(RunArgs::default(), NODE).unwrap();
+        let run = resolved(Layer::default(), NODE).unwrap();
         assert!(run.discover);
         assert!(run.members.is_empty());
         assert!(run.members_files.is_empty());
-        assert_eq!(run.file_log_filter, None);
+        assert_eq!(
+            run.log_filter,
+            LogFilter {
+                said_by: "the default filter",
+                directives: "info".to_owned()
+            }
+        );
         assert_eq!(run.log_format, LogFormat::Text);
         assert_eq!(run.tuning, Tuning::default());
     }
@@ -541,7 +678,7 @@ mod tests {
     fn tuning_that_cannot_work_is_refused_with_the_file_and_the_message_of_the_part_that_refuses_it()
      {
         let refused = resolved(
-            RunArgs::default(),
+            Layer::default(),
             &format!("{NODE}[protocol]\ndead_interval_ms = 500\n"),
         );
         assert_eq!(
@@ -561,10 +698,7 @@ mod tests {
             ("backoff_min_ms = 100\nbackoff_max_ms = 900\n", 900),
             ("backoff_max_ms = 5000\n", 2_000),
         ] {
-            let run = resolved(
-                RunArgs::default(),
-                &format!("{NODE}[discovery]\n{discovery}"),
-            );
+            let run = resolved(Layer::default(), &format!("{NODE}[discovery]\n{discovery}"));
             assert_eq!(
                 run.map(|run| run.tuning.neighbours.probe_max_ms)
                     .map_err(|e| e.to_string()),
@@ -590,10 +724,7 @@ mod tests {
                 "backoff_max_ms must be at least backoff_min_ms",
             ),
         ] {
-            let refused = resolved(
-                RunArgs::default(),
-                &format!("{NODE}[discovery]\n{discovery}"),
-            );
+            let refused = resolved(Layer::default(), &format!("{NODE}[discovery]\n{discovery}"));
             assert_eq!(
                 refused.map_err(|e| e.to_string()),
                 Err(format!(
@@ -607,17 +738,17 @@ mod tests {
     #[test]
     fn flags_alone_make_a_run_with_every_default() {
         let a = issued(1, 1);
-        let args = RunArgs {
+        let flags = Layer {
             seed_file: Some("/s".into()),
             listen: Some("[::]:7300".parse().unwrap()),
             socket: Some("/m.sock".into()),
             mesh: Some(mesh_id()),
             issuer: Some(issuer_key()),
             members: vec![a, a],
-            ..RunArgs::default()
+            ..Layer::default()
         };
         assert_eq!(
-            resolve(args, None),
+            resolve(flags, None, None),
             Ok(Run {
                 seed_file: "/s".into(),
                 listen: "[::]:7300".parse().unwrap(),
@@ -628,8 +759,10 @@ mod tests {
                 members_files: Vec::new(),
                 dial: Vec::new(),
                 discover: true,
-                log_filter: None,
-                file_log_filter: None,
+                log_filter: LogFilter {
+                    said_by: "the default filter",
+                    directives: "info".to_owned(),
+                },
                 log_format: LogFormat::Text,
                 tuning: Tuning::default(),
             })
@@ -639,7 +772,7 @@ mod tests {
     #[test]
     fn what_neither_the_flags_nor_the_file_give_is_named_with_both_places() {
         let without_issuer = NODE.split_inclusive('\n').take(5).collect::<String>();
-        let refused = resolved(RunArgs::default(), &without_issuer);
+        let refused = resolved(Layer::default(), &without_issuer);
         assert_eq!(
             refused.map_err(|e| e.to_string()),
             Err(
@@ -647,7 +780,7 @@ mod tests {
                     .to_owned()
             )
         );
-        let refused = resolved(RunArgs::default(), "[node]\nseed_file = \"/s\"\n");
+        let refused = resolved(Layer::default(), "[node]\nseed_file = \"/s\"\n");
         assert_eq!(
             refused.map_err(|e| e.to_string()),
             Err(
@@ -655,16 +788,19 @@ mod tests {
                     .to_owned()
             )
         );
-        let args = RunArgs {
+        let flags = Layer {
             listen: Some("[::]:1".parse().unwrap()),
-            ..RunArgs::default()
+            ..Layer::default()
         };
-        let refused = resolved(args, "[node]\nseed_file = \"/s\"\n");
+        let refused = resolved(flags, "[node]\nseed_file = \"/s\"\n");
         assert!(refused.is_err_and(|e| e.to_string().starts_with("no socket: give --socket")));
-        let refused = resolve(RunArgs::default(), None);
+        let refused = resolve(Layer::default(), None, None);
         assert_eq!(
             refused.map_err(|e| e.to_string()),
-            Err("no seed file: give --seed-file".to_owned())
+            Err(format!(
+                "--seed-file is required without --config\n\n{}",
+                crate::cli::USAGE
+            ))
         );
     }
 }

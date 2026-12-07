@@ -1,13 +1,12 @@
 //! Proves that the lint configuration still catches the mistakes it exists for.
 //! A rule that has never been seen to fire proves nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::{Failure, Outcome};
+use crate::{Failure, Outcome, run};
 
 const CANARY_DIR: &str = "harness/canary";
 
@@ -20,7 +19,7 @@ struct Expected {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
-    rule: String,
+    rule: Option<String>,
     file: String,
     lint: String,
     #[serde(default)]
@@ -32,6 +31,55 @@ struct Case {
 fn one() -> usize {
     1
 }
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    workspace: ManifestWorkspace,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestWorkspace {
+    lints: BTreeMap<String, BTreeMap<String, LintSetting>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LintSetting {
+    Level(String),
+    Table { level: String },
+}
+
+impl LintSetting {
+    fn level(&self) -> &str {
+        match self {
+            LintSetting::Level(level) | LintSetting::Table { level } => level,
+        }
+    }
+}
+
+const LINT_GROUPS: [&str; 21] = [
+    "clippy::all",
+    "clippy::cargo",
+    "clippy::complexity",
+    "clippy::correctness",
+    "clippy::nursery",
+    "clippy::pedantic",
+    "clippy::perf",
+    "clippy::restriction",
+    "clippy::style",
+    "clippy::suspicious",
+    "deprecated_safe",
+    "future_incompatible",
+    "keyword_idents",
+    "let_underscore",
+    "nonstandard_style",
+    "refining_impl_trait",
+    "rust_2018_compatibility",
+    "rust_2018_idioms",
+    "rust_2021_compatibility",
+    "rust_2024_compatibility",
+    "unused",
+];
 
 #[derive(Debug, Deserialize)]
 struct Diagnostic {
@@ -78,7 +126,10 @@ pub(crate) fn run(root: &Path) -> Outcome {
         if hits < case.min_count {
             problems.push(format!(
                 "  - {}: expected >= {} `{}` diagnostic(s) in {path} containing {:?}, got {hits}",
-                case.rule, case.min_count, case.lint, case.message_contains
+                case.rule.as_deref().unwrap_or(&case.lint),
+                case.min_count,
+                case.lint,
+                case.message_contains
             ));
         }
     }
@@ -95,27 +146,60 @@ pub(crate) fn run(root: &Path) -> Outcome {
 }
 
 fn load_expected(root: &Path) -> Result<Expected, Failure> {
-    let path = root.join(CANARY_DIR).join("expected.toml");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| Failure::Gate(format!("cannot read {}: {e}", path.display())))?;
-    toml::from_str(&text).map_err(|e| Failure::Gate(format!("invalid {}: {e}", path.display())))
+    run::load_toml(&root.join(CANARY_DIR).join("expected.toml"))
 }
 
 fn coverage_gaps(root: &Path, expected: &Expected) -> Result<Vec<String>, Failure> {
-    let clippy_toml = std::fs::read_to_string(root.join("clippy.toml"))
-        .map_err(|e| Failure::Gate(format!("cannot read clippy.toml: {e}")))?;
-    let declared = rule_ids(&clippy_toml);
-    let covered: BTreeSet<&str> = expected.case.iter().map(|c| c.rule.as_str()).collect();
-    Ok(declared
+    let rules = rule_ids(&run::read(&root.join("clippy.toml"))?);
+    let manifest: Manifest = run::load_toml(&root.join("Cargo.toml"))?;
+    let lints = workspace_lints(&manifest);
+    Ok(gaps(expected, &rules, &lints))
+}
+
+fn gaps(expected: &Expected, rules: &BTreeSet<String>, lints: &BTreeSet<String>) -> Vec<String> {
+    let covered_rules: BTreeSet<&str> = expected
+        .case
         .iter()
-        .filter(|id| !covered.contains(id.as_str()))
-        .map(|id| {
+        .filter_map(|c| c.rule.as_deref())
+        .collect();
+    let covered_lints: BTreeSet<&str> = expected.case.iter().map(|c| c.lint.as_str()).collect();
+    let missing_rules = rules
+        .iter()
+        .filter(|id| !covered_rules.contains(id.as_str()))
+        .map(|id| format!("  - {id} appears in clippy.toml but has no case"));
+    let missing_lints = lints
+        .iter()
+        .filter(|lint| !covered_lints.contains(lint.as_str()))
+        .map(|lint| {
+            format!("  - `{lint}` is set in [workspace.lints] of Cargo.toml but has no case")
+        });
+    missing_rules
+        .chain(missing_lints)
+        .map(|gap| {
             format!(
-                "  - {id} appears in clippy.toml but has no case in {CANARY_DIR}/expected.toml. \
+                "{gap} in {CANARY_DIR}/expected.toml. \
                  Add a deliberate violation to the canary so the rule is proven to fire."
             )
         })
-        .collect())
+        .collect()
+}
+
+fn workspace_lints(manifest: &Manifest) -> BTreeSet<String> {
+    manifest
+        .workspace
+        .lints
+        .iter()
+        .flat_map(|(tool, lints)| {
+            lints
+                .iter()
+                .filter(|(_, setting)| setting.level() != "allow")
+                .map(move |(name, _)| match tool.as_str() {
+                    "rust" => name.clone(),
+                    _ => format!("{tool}::{name}"),
+                })
+        })
+        .filter(|lint| !LINT_GROUPS.contains(&lint.as_str()))
+        .collect()
 }
 
 fn rule_ids(text: &str) -> BTreeSet<String> {
@@ -142,8 +226,7 @@ fn rule_ids(text: &str) -> BTreeSet<String> {
 }
 
 fn canary_diagnostics(root: &Path) -> Result<Vec<Diagnostic>, Failure> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = Command::new(cargo)
+    let output = run::cargo_command()
         .args([
             "clippy",
             "--package",
@@ -179,5 +262,55 @@ mod tests {
             r#"{ reason = "R-001: x" }, { reason = "R-012: y (docs/rules.md#r-012)" }, "R-" "#;
         let ids: Vec<String> = rule_ids(text).into_iter().collect();
         assert_eq!(ids, vec!["R-001".to_owned(), "R-012".to_owned()]);
+    }
+
+    #[test]
+    fn every_workspace_lint_but_groups_and_allowed_ones_needs_a_case() {
+        let manifest: Manifest = toml::from_str(
+            r#"
+            [workspace.lints.rust]
+            unsafe_code = "forbid"
+            rust_2018_idioms = { level = "warn", priority = -1 }
+
+            [workspace.lints.clippy]
+            pedantic = { level = "warn", priority = -1 }
+            missing_errors_doc = "allow"
+            panic = "deny"
+            large_futures = { level = "warn" }
+            "#,
+        )
+        .unwrap();
+        let lints = workspace_lints(&manifest);
+        assert_eq!(
+            lints.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["clippy::large_futures", "clippy::panic", "unsafe_code"]
+        );
+        let expected: Expected = toml::from_str(
+            r#"
+            [[case]]
+            file = "src/a.rs"
+            lint = "clippy::panic"
+            "#,
+        )
+        .unwrap();
+        let problems = gaps(&expected, &BTreeSet::from(["R-007".to_owned()]), &lints);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("R-007")));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("`clippy::large_futures`"))
+        );
+        assert!(problems.iter().any(|p| p.contains("`unsafe_code`")));
+    }
+
+    #[test]
+    fn the_canary_has_a_case_for_every_rule_and_workspace_lint() {
+        let root = crate::workspace_root();
+        let expected = load_expected(&root).unwrap();
+        assert_eq!(
+            coverage_gaps(&root, &expected).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

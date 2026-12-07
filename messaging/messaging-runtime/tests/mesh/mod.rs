@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use messaging_link::NoBeacon;
 use messaging_proto::{Config, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::NodeId;
@@ -31,7 +32,11 @@ pub struct Plan {
 impl Plan {
     /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
     /// links.
-    pub fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
+    pub fn runtime(
+        &self,
+        i: usize,
+        run: u64,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         let transport = self.nodes.transport(i)?;
         let core = self.nodes.core(i, run, 1, self.config, self.neighbours)?;
         let dial = self
@@ -40,7 +45,9 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(core, transport, dial, self.runtime))
+        let (runtime, _) =
+            LinkRuntime::new(core, transport, NoBeacon::default(), dial, self.runtime);
+        Ok(runtime)
     }
 }
 
