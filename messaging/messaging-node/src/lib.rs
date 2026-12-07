@@ -135,7 +135,7 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
         runtime: config.runtime,
     };
     let node = match config.discovery {
-        Discovery::Off => compose::<_, LinkLocalBeacon>(settings, transport, None)?,
+        Discovery::Off => compose(settings, transport, NoBeacon::default())?,
         Discovery::LinkLocal { interfaces, port } => {
             let beacon = LinkLocalBeacon::bind(BeaconConfig {
                 interfaces,
@@ -144,7 +144,7 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
                 interface_preference: config.interface_preference,
             })
             .map_err(StartError::new)?;
-            compose(settings, transport, Some(beacon))?
+            compose(settings, transport, beacon)?
         }
     };
     Ok(Started {
@@ -204,7 +204,7 @@ where
     B: Beacon<Addr = R::Addr>,
 {
     let (settings, transport) = secure(config, raw)?;
-    compose(settings, transport, Some(beacon))
+    compose(settings, transport, beacon)
 }
 
 pub fn start_with_static<R: RawTransport>(
@@ -212,7 +212,7 @@ pub fn start_with_static<R: RawTransport>(
     raw: R,
 ) -> Result<StartedWith, StartError> {
     let (settings, transport) = secure(config, raw)?;
-    compose::<_, NoBeacon<R::Addr>>(settings, transport, None)
+    compose(settings, transport, NoBeacon::default())
 }
 
 struct Settings<A> {
@@ -255,7 +255,7 @@ fn secure<R: RawTransport>(
 fn compose<T, B>(
     settings: Settings<T::Addr>,
     transport: T,
-    beacon: Option<B>,
+    beacon: B,
 ) -> Result<StartedWith, StartError>
 where
     T: Transport,
@@ -276,23 +276,11 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
-        None => {
-            let mut runtime = LinkRuntime::new(core, transport, settings.dial, settings.runtime);
-            (runtime.take_notices(), Box::new(runtime))
-        }
-        Some(beacon) => {
-            let mut runtime =
-                LinkRuntime::with_beacon(core, transport, settings.dial, beacon, settings.runtime);
-            (runtime.take_notices(), Box::new(runtime))
-        }
-    };
-    let notices = runtime_notices
-        .take()
-        .ok_or_else(|| StartError::new("notices were already taken"))?;
+    let (runtime, notices) =
+        LinkRuntime::new(core, transport, beacon, settings.dial, settings.runtime);
     Ok(StartedWith {
         node_id: me,
-        node,
+        node: Box::new(runtime),
         notices,
     })
 }
