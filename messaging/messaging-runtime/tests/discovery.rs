@@ -32,7 +32,9 @@ async fn attachment_events_reach_discovery() -> TestResult {
     };
     let mut running = Running::default();
     running.start(Box::new(segment.start_with(0, quiet(vec![1])).unwrap().0));
-    running.start(Box::new(segment.start_with(1, quiet(Vec::new())).unwrap().0));
+    running.start(Box::new(
+        segment.start_with(1, quiet(Vec::new())).unwrap().0,
+    ));
     let (id0, id1) = (segment.nodes.ids[0], segment.nodes.ids[1]);
     assert!(
         !running
@@ -119,7 +121,9 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     };
     let mut running = Running::default();
     running.start(Box::new(
-        segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?.0,
+        segment
+            .start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?
+            .0,
     ));
     running.start(Box::new(
         segment.start_with(1, on(vec![1], BTreeMap::new()))?.0,
