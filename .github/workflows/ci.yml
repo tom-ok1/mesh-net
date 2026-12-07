@@ -145,6 +145,18 @@ jobs:
           path: target/verify/ddil-netns
           if-no-files-found: warn
 
+  # The ignored tests that need an interface with link-local multicast and a loopback
+  # interface with a link-local address, each test binary in a network namespace of
+  # its own that has both.
+  link-local:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+      - name: cargo xtask link-local
+        run: cargo xtask link-local
+
   # The Python client as a release builds it: the sdist, the wheel from that sdist,
   # installed and driven against a meshd built here, on the oldest Python
   # pyproject.toml admits and on the one a release builds with. setup-python has no

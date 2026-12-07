@@ -20,6 +20,7 @@ prost.workspace = true
 messaging-link-memory.workspace = true
 messaging-testkit.workspace = true
 model-testkit.workspace = true
+nix.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
 [lints]

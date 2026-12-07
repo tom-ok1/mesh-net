@@ -1,4 +1,6 @@
-//! Real QUIC handshakes over 127.0.0.1.
+//! Real QUIC handshakes over 127.0.0.1. The scoped ones run over an interface with
+//! `fe80::1`, named by `MESH_LINK_LOCAL_INTERFACE`: `cargo xtask link-local` runs them in
+//! a network namespace with such an interface, and on macOS `lo0` is one.
 
 use std::net::SocketAddr;
 
@@ -212,10 +214,17 @@ async fn a_dual_stack_listener_accepts_ipv4_and_ipv6_dials() {
     .unwrap();
 }
 
-#[cfg(target_os = "macos")]
+/// The index of the interface with `fe80::1`.
+fn interface_index() -> TestResult<u32> {
+    let name = std::env::var("MESH_LINK_LOCAL_INTERFACE")
+        .map_err(|_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local")?;
+    Ok(nix::net::if_::if_nametoindex(name.as_str())?)
+}
+
 #[tokio::test]
+#[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
 async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
-    let lo0 = nix::net::if_::if_nametoindex("lo0").unwrap();
+    let interface = interface_index().unwrap();
     let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
     let port = listener.local_addr().unwrap().port();
     let dialer = transport_at("[::]:0", 1, &[1, 2]).unwrap();
@@ -223,16 +232,16 @@ async fn a_dual_stack_listener_accepts_a_dial_to_a_scoped_link_local_address() {
         std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         port,
         0,
-        lo0,
+        interface,
     ));
-    assert_eq!(scoped.to_string(), format!("[fe80::1%{lo0}]:{port}"));
+    assert_eq!(scoped.to_string(), format!("[fe80::1%{interface}]:{port}"));
     exchange(&dialer, &listener, scoped).await.unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
+#[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
 async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachment_at_both_ends() {
-    let lo0 = nix::net::if_::if_nametoindex("lo0").unwrap();
+    let interface = interface_index().unwrap();
     let listener = transport_at("[::]:0", 2, &[1, 2]).unwrap();
     let port = listener.local_addr().unwrap().port();
     let from = transport_at("[::]:0", 1, &[1, 2]).unwrap();
@@ -240,15 +249,19 @@ async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachme
         std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         port,
         0,
-        lo0,
+        interface,
     ));
     let (dialed, accepted) = tokio::join!(
         tokio::time::timeout(PATIENCE, from.connect(&scoped)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
-    let on_lo0 = Some(messaging_link::AttachmentId::from_raw(lo0));
-    assert_eq!(dialed.unwrap().unwrap().attachment, on_lo0, "dialer");
-    assert_eq!(accepted.unwrap().unwrap().attachment, on_lo0, "listener");
+    let on_interface = Some(messaging_link::AttachmentId::from_raw(interface));
+    assert_eq!(dialed.unwrap().unwrap().attachment, on_interface, "dialer");
+    assert_eq!(
+        accepted.unwrap().unwrap().attachment,
+        on_interface,
+        "listener"
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 //! The preference a QUIC link carries: what the table of the end that holds the link
 //! gives the interface the link runs over, else the default, 0. Each end reads its own
-//! table. The scoped links run over macOS `lo0`, which has `fe80::1`.
+//! table. The scoped links run over an interface with `fe80::1`, named by
+//! `MESH_LINK_LOCAL_INTERFACE`: `cargo xtask link-local` runs them in a network namespace
+//! with such an interface, and on macOS `lo0` is one.
 
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -26,6 +28,14 @@ fn transport(seed: u8, table: &[(&str, i32)]) -> TestResult<QuinnTransport> {
     )?)
 }
 
+/// The name and index of the interface with `fe80::1`.
+fn interface() -> TestResult<(String, u32)> {
+    let name = std::env::var("MESH_LINK_LOCAL_INTERFACE")
+        .map_err(|_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local")?;
+    let index = nix::net::if_::if_nametoindex(name.as_str())?;
+    Ok((name, index))
+}
+
 /// The preference of the link `from` dials to `to`, at the dialer and at `listener`.
 async fn preferences(
     from: &QuinnTransport,
@@ -39,34 +49,34 @@ async fn preferences(
     Ok((dialed??.preference, accepted??.preference))
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
+#[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
 async fn a_link_over_a_listed_interface_carries_its_preference_and_one_over_an_unlisted_interface_the_default()
 -> TestResult {
-    let lo0 = nix::net::if_::if_nametoindex("lo0")?;
+    let (interface, index) = interface()?;
     for (dialer_table, listener_table, expected) in [
         (
-            &[("en0", 3)][..],
-            &[("lo0", 7), ("en0", 3)][..],
+            vec![("en0", 3)],
+            vec![(interface.as_str(), 7), ("en0", 3)],
             (Preference::default(), Preference::from_raw(7)),
         ),
         (
-            &[("lo0", -4)][..],
-            &[][..],
+            vec![(interface.as_str(), -4)],
+            vec![],
             (Preference::from_raw(-4), Preference::default()),
         ),
     ] {
-        let dialer = transport(1, dialer_table)?;
-        let listener = transport(2, listener_table)?;
+        let dialer = transport(1, &dialer_table)?;
+        let listener = transport(2, &listener_table)?;
         let port = listener.local_addr()?.port();
-        let on_lo0 = SocketAddr::V6(std::net::SocketAddrV6::new(
+        let on_interface = SocketAddr::V6(std::net::SocketAddrV6::new(
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
             port,
             0,
-            lo0,
+            index,
         ));
         assert_eq!(
-            preferences(&dialer, &listener, on_lo0).await?,
+            preferences(&dialer, &listener, on_interface).await?,
             expected,
             "(dialer, listener) with tables {dialer_table:?} and {listener_table:?}"
         );
