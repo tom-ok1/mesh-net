@@ -35,6 +35,7 @@
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
 
 mod common;
+pub mod netem;
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
@@ -48,6 +49,7 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use messaging_link::{Lane, LaneSender, LinkReceiver, LinkSender, Transport};
 use messaging_link_quinn::{QuinnConfig, QuinnTransport};
+use netem::WIRE_OVERHEAD;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tokio::net::UdpSocket;
 
@@ -55,7 +57,6 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const RESOLUTION: Duration = Duration::from_millis(1);
-const WIRE_OVERHEAD: usize = 62;
 const NETEM_LIMIT: usize = 256;
 const FRAME: usize = 379;
 const FULL_FRAME: usize = 1_100;
