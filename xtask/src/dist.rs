@@ -17,11 +17,11 @@
 //! `--tag` without its `v`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::run::{cargo, exec};
+use crate::run::{captured, cargo, exec, read};
 use crate::{Failure, Outcome};
 
 const DIST_USAGE: &str = "usage: cargo xtask dist [--target <triple>] [--tag v<version>]";
@@ -156,29 +156,8 @@ fn version_in(root: &Path, tag: Option<&str>) -> Result<String, Failure> {
     )
 }
 
-fn read(path: &Path) -> Result<String, Failure> {
-    std::fs::read_to_string(path)
-        .map_err(|e| Failure::Gate(format!("cannot read {}: {e}", path.display())))
-}
-
 fn io(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Failure {
     move |e| Failure::Gate(format!("cannot {what} {}: {e}", path.display()))
-}
-
-fn captured(cmd: &mut Command, label: &str) -> Result<String, Failure> {
-    let output = cmd
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| Failure::Gate(format!("could not start `{label}`: {e}")))?;
-    if !output.status.success() {
-        return Err(Failure::Gate(format!(
-            "`{label}` exited with {}",
-            output.status
-        )));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|e| Failure::Gate(format!("`{label}` did not print text: {e}")))
 }
 
 fn host_target() -> Result<String, Failure> {

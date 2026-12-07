@@ -508,6 +508,7 @@ dependencies = [
 name = "harness-canary"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.3.4",
  "rand 0.9.5",
  "tokio",
 ]

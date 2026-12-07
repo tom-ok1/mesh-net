@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::{Failure, Outcome};
+use crate::{Failure, Outcome, run};
 
 const BASELINE: &str = "harness/expect-baseline.toml";
 
@@ -19,10 +19,7 @@ struct Baseline {
 }
 
 pub(crate) fn run(root: &Path) -> Outcome {
-    let text = std::fs::read_to_string(root.join(BASELINE))
-        .map_err(|e| Failure::Gate(format!("cannot read {BASELINE}: {e}")))?;
-    let baseline: Baseline =
-        toml::from_str(&text).map_err(|e| Failure::Gate(format!("invalid {BASELINE}: {e}")))?;
+    let baseline: Baseline = run::load_toml(&root.join(BASELINE))?;
     let actual = count_tree(root)?;
     let problems = compare(&baseline.files, &actual);
     if problems.is_empty() {

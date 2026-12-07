@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::{Failure, Outcome};
+use crate::{Failure, Outcome, run};
 
 const ALLOWLIST: &str = "harness/documents.toml";
 
@@ -22,10 +22,7 @@ struct Allowlist {
 }
 
 pub(crate) fn run(root: &Path) -> Outcome {
-    let text = std::fs::read_to_string(root.join(ALLOWLIST))
-        .map_err(|e| Failure::Gate(format!("cannot read {ALLOWLIST}: {e}")))?;
-    let allowlist: Allowlist =
-        toml::from_str(&text).map_err(|e| Failure::Gate(format!("invalid {ALLOWLIST}: {e}")))?;
+    let allowlist: Allowlist = run::load_toml(&root.join(ALLOWLIST))?;
     let present = present_files(root)?;
     let problems = compare(&allowlist, &present);
     if problems.is_empty() {
@@ -154,8 +151,7 @@ mod tests {
     #[test]
     fn the_repository_allowlist_parses() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let text = std::fs::read_to_string(root.join(ALLOWLIST)).expect("allowlist is readable");
-        let allowlist: Allowlist = toml::from_str(&text).expect("allowlist parses");
+        let allowlist: Allowlist = run::load_toml(&root.join(ALLOWLIST)).expect("allowlist parses");
         assert!(allowlist.files.contains("docs/rules.md"));
     }
 }

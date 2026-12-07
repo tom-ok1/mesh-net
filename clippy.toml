@@ -16,9 +16,23 @@ disallowed-methods = [
     { path = "tokio::task::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
     { path = "tokio::task::JoinSet::spawn", reason = "R-003: spawn through the runtime supervisor (messaging-runtime sys.rs) (docs/rules.md#r-003)", allow-invalid = true },
     { path = "std::thread::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "std::thread::Builder::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::task::spawn_blocking", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::task::spawn_local", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::task::JoinSet::spawn_blocking", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::task::LocalSet::spawn_local", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::runtime::Handle::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::runtime::Runtime::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "tokio::runtime::Runtime::spawn_blocking", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
+    { path = "std::thread::scope", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
     { path = "rand::thread_rng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "rand::rng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "rand::random", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "getrandom::fill", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "getrandom::fill_uninit", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "getrandom::u32", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "getrandom::u64", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
 ]
 
 disallowed-types = [
