@@ -431,6 +431,48 @@ mod tests {
     }
 
     #[test]
+    fn each_key_that_tunes_the_node_sets_the_one_value_it_names() {
+        let text = format!(
+            "{NODE}[discovery]\nmax_neighbors = 11\nannounce_interval_ms = 5001\nstartup_announces = 4\n\
+             startup_interval_ms = 251\nexpiry_ms = 15001\nbackoff_min_ms = 501\nbackoff_max_ms = 30001\n\
+             probe_max_ms = 2001\nselect_hold_ms = 1001\nstable_link_ms = 10001\ninterface_poll_ms = 2002\n\
+             [protocol]\nhello_interval_ms = 1003\ndead_interval_ms = 4001\nlsa_refresh_ms = 30002\n\
+             lsa_lifetime_ms = 120001\nhop_decrement_ms = 101\nlsa_holddown_ms = 1004\ndefault_ttl = 63\n\
+             link_message_bytes = 4194305\nlink_publish_bytes = 1048577\n\
+             [link]\nsend_window = 1048578\ninterface_preference = {{ eth0 = 7 }}\n"
+        );
+        let mut tuning = Tuning::default();
+        let neighbours = &mut tuning.neighbours;
+        neighbours.max_neighbors = 11;
+        neighbours.announce_interval_ms = 5_001;
+        neighbours.startup_announces = 4;
+        neighbours.startup_interval_ms = 251;
+        neighbours.expiry_ms = 15_001;
+        neighbours.backoff_min_ms = 501;
+        neighbours.backoff_max_ms = 30_001;
+        neighbours.probe_max_ms = 2_001;
+        neighbours.select_hold_ms = 1_001;
+        neighbours.stable_link_ms = 10_001;
+        tuning.runtime.interface_poll_ms = 2_002;
+        let protocol = &mut tuning.protocol;
+        protocol.hello_interval_ms = 1_003;
+        protocol.dead_interval_ms = 4_001;
+        protocol.lsa_refresh_ms = 30_002;
+        protocol.lsa_lifetime_ms = 120_001;
+        protocol.hop_decrement_ms = 101;
+        protocol.lsa_holddown_ms = 1_004;
+        protocol.default_ttl = 63;
+        protocol.link_message_bytes = 4_194_305;
+        protocol.link_publish_bytes = 1_048_577;
+        tuning.link_send_window = 1_048_578;
+        tuning.interface_preference = BTreeMap::from([("eth0".to_owned(), Preference::new(7))]);
+        assert_eq!(
+            resolved(Layer::default(), &text).map(|run| run.tuning),
+            Ok(tuning)
+        );
+    }
+
+    #[test]
     fn the_interface_preference_under_link_gives_each_interface_it_names_its_preference() {
         let inline = format!(
             "{NODE}[link]\ninterface_preference = {{ eth0 = 10, wlan0 = -5, \"eth0.100\" = 3 }}\n"
