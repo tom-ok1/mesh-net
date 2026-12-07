@@ -20,14 +20,140 @@ min_count = 3
 rule = "R-003"
 file = "src/no_raw_spawn.rs"
 lint = "clippy::disallowed_methods"
-message_contains = ["R-003"]
-min_count = 3
+message_contains = ["R-003", "`std::thread::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::JoinSet::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`std::thread::Builder::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::spawn_blocking`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::spawn_local`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::JoinSet::spawn_blocking`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::task::LocalSet::spawn_local`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::runtime::Handle::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::runtime::Handle::spawn_blocking`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::runtime::Runtime::spawn`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`tokio::runtime::Runtime::spawn_blocking`"]
+min_count = 1
+
+[[case]]
+rule = "R-003"
+file = "src/no_raw_spawn.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-003", "`std::thread::scope`"]
+min_count = 1
 
 [[case]]
 rule = "R-004"
 file = "src/no_os_rng.rs"
 lint = "clippy::disallowed_methods"
-message_contains = ["R-004"]
+message_contains = ["R-004", "`rand::rng`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::thread_rng`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::random`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`getrandom::fill`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`getrandom::fill_uninit`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`getrandom::u32`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`getrandom::u64`"]
 min_count = 1
 
 [[case]]
@@ -65,55 +191,6 @@ min_count = 1
 rule = "R-008"
 file = "src/no_panicking_unwrap.rs"
 lint = "clippy::as_conversions"
-min_count = 1
-
-[[case]]
-rule = "R-003"
-file = "src/no_raw_spawn.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-003", "`std::thread::Builder::spawn`"]
-min_count = 1
-
-[[case]]
-rule = "R-003"
-file = "src/no_raw_spawn.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-003", "`tokio::task::spawn_blocking`"]
-min_count = 1
-
-[[case]]
-rule = "R-003"
-file = "src/no_raw_spawn.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-003", "`tokio::task::spawn_local`"]
-min_count = 1
-
-[[case]]
-rule = "R-004"
-file = "src/no_os_rng.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`getrandom::fill`"]
-min_count = 1
-
-[[case]]
-rule = "R-004"
-file = "src/no_os_rng.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`getrandom::fill_uninit`"]
-min_count = 1
-
-[[case]]
-rule = "R-004"
-file = "src/no_os_rng.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`getrandom::u32`"]
-min_count = 1
-
-[[case]]
-rule = "R-004"
-file = "src/no_os_rng.rs"
-lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`getrandom::u64`"]
 min_count = 1
 
 [[case]]
