@@ -5,20 +5,19 @@
 //! `meshd status`, `links`, `routes`, `lsdb`, `peers` and `dump` print what a
 //! running meshd holds, as text or as JSON.
 
+pub mod common;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use meshd::cli::Target;
 use meshd::inspect::{self, Question, View};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::Command;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-const DEADLINE: Duration = Duration::from_secs(30);
+use common::{DEADLINE, Daemon, TestResult, meshd, scratch};
 
 const MESH: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
 
@@ -39,10 +38,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> TestResult<Self> {
-        let dir = std::env::temp_dir().join(format!("meshd-op-{}-{name}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+        Ok(Self(scratch(name)?))
     }
 
     fn path(&self, name: &str) -> String {
@@ -103,15 +99,6 @@ impl Drop for Scratch {
     }
 }
 
-async fn meshd(args: &[&str]) -> TestResult<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
-        .args(args)
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
-        .output()
-        .await?)
-}
-
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -125,68 +112,6 @@ async fn keygen(path: &str) -> TestResult<String> {
 
 fn mode(path: &str) -> TestResult<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
-}
-
-/// A `meshd run`, its stderr piped; killed when dropped.
-struct Daemon {
-    child: Child,
-    stderr: Lines<BufReader<ChildStderr>>,
-}
-
-impl Daemon {
-    fn run(args: &[&str], rust_log: Option<&str>) -> TestResult<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
-        command
-            .arg("run")
-            .args(args)
-            .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(filter) = rust_log {
-            command.env("RUST_LOG", filter);
-        }
-        let mut child = command.spawn()?;
-        let stderr = child.stderr.take().ok_or("no stderr")?;
-        Ok(Self {
-            child,
-            stderr: BufReader::new(stderr).lines(),
-        })
-    }
-
-    /// Reads stderr until a line holds every one of `needles`, and returns it with
-    /// the lines before it.
-    async fn line_with(&mut self, needles: &[&str]) -> TestResult<(String, String)> {
-        let mut seen = String::new();
-        let found = tokio::time::timeout(DEADLINE, async {
-            while let Some(line) = self.stderr.next_line().await? {
-                if needles.iter().all(|n| line.contains(n)) {
-                    return Ok(Some(line));
-                }
-                seen.push_str(&line);
-                seen.push('\n');
-            }
-            Ok::<_, std::io::Error>(None)
-        })
-        .await;
-        match found {
-            Ok(Ok(Some(line))) => Ok((line, seen)),
-            Ok(Ok(None)) => Err(format!("stderr ended without {needles:?}:\n{seen}").into()),
-            Ok(Err(e)) => Err(e.into()),
-            Err(_) => Err(format!("no line with {needles:?} in time:\n{seen}").into()),
-        }
-    }
-
-    /// The address the node listens on, from the line that says it serves.
-    async fn listen(&mut self) -> TestResult<String> {
-        let (serving, _) = self.line_with(&["meshd is serving"]).await?;
-        let address = serving
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("listen="))
-            .ok_or_else(|| format!("no listen address in {serving}"))?;
-        Ok(address.to_owned())
-    }
 }
 
 async fn wait_for(path: &str) -> TestResult {

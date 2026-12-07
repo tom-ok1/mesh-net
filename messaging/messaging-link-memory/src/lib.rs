@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
+    AttachmentId, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
     MAX_MESSAGE_LEN, Preference, RawTransport,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-pub const RADIO: Attachment = Attachment::from_index(1);
+pub const RADIO: AttachmentId = AttachmentId::from_raw(1);
 
 const DEFAULT_SEED: u64 = 0x6d65_7368_2d6e_6574;
 
@@ -466,14 +466,14 @@ pub struct RadioBeacon {
 impl Beacon for RadioBeacon {
     type Addr = usize;
 
-    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
+    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<usize> {
         if attachment != RADIO {
             return None;
         }
         Some(usize::from_be_bytes(bytes.try_into().ok()?))
     }
 
-    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
         if attachment != RADIO {
             return Ok(());
         }

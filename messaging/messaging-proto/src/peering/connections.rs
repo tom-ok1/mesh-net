@@ -3,13 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use messaging_wire::{AddrList, NodeId};
-use model::{CandidateSource, CandidateState, PeerCandidate};
+use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
 
 use super::announcements::{Accepted, Known};
-use super::{
-    AttachmentId, Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId,
-};
-use crate::node::{Link, LinkId, Links, Preference};
+use super::{Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId};
+use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
 use crate::time::Time;
 

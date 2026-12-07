@@ -98,7 +98,7 @@ jobs:
         share: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # It builds the examples from the dependencies the job `ddil` builds, so it
+      # It builds the example from the dependencies the job `ddil` builds, so it
       # restores the cache that job saves, and saves none.
       - uses: ./.github/actions/setup
         with:

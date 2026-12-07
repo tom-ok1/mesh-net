@@ -18,7 +18,7 @@ usage:
                   clear links only; a shaped profile is refused.
       --in-process  the in-process player of the tests, under a paused clock, to put
                   its verdicts beside the others (V2).
-      --node      the ddil_node example (default: this program).
+      --node      the program each node runs (default: this program).
       --report    where transcripts, tables and node logs go, and on namespaces
                   each cell's link layer: the neighbour tables, qdiscs and counters
                   of every namespace (default: target/verify/ddil-netns).
@@ -234,12 +234,12 @@ mod tests {
     #[test]
     fn the_harness_defaults_to_namespaces_and_takes_filters() {
         let Ok(Mode::Play(options)) = parse(words(
-            "--node x/ddil_node --report r --scenario restart --profile clear --seed 9 --log trace",
+            "--node x/ddil_netns --report r --scenario restart --profile clear --seed 9 --log trace",
         )) else {
             panic!("not a play");
         };
         assert_eq!(options.backend, Backend::Netns);
-        assert_eq!(options.node, Some(PathBuf::from("x/ddil_node")));
+        assert_eq!(options.node, Some(PathBuf::from("x/ddil_netns")));
         assert_eq!(options.report, PathBuf::from("r"));
         assert_eq!(options.scenarios, ["restart"]);
         assert_eq!(options.profiles, ["clear"]);

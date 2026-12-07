@@ -117,7 +117,6 @@ pub(crate) fn simulations_command(root: &Path, args: &[&str]) -> Outcome {
 
 fn ci_steps(root: &Path, which: Tests) -> Outcome {
     static_steps(root)?;
-    step("tests", || tests(root, which))?;
     step("ast-grep rule tests", || {
         exec(
             Command::new("ast-grep")
@@ -127,6 +126,7 @@ fn ci_steps(root: &Path, which: Tests) -> Outcome {
         )
     })?;
     step("lint-selftest", || selftest::run(root))?;
+    step("tests", || tests(root, which))?;
     step("cargo-deny", || {
         if !tool_available("cargo", &["deny", "--version"]) && !in_ci() {
             eprintln!("  skipped: cargo-deny not installed (required in CI)");

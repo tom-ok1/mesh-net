@@ -6,7 +6,6 @@ mod queue;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +14,9 @@ use messaging_wire::{
     ChannelId, Class, Data, Event, Frame, Hello, Lsa, LsaBody, MAX_SUBSCRIPTIONS, NeighborList,
     NodeId, Pattern, Payload, Publish, Subscriptions, Topic,
 };
-use model::{Counters, LinkStateRecord, Route};
+use model::{Counters, LinkStateRecord, RequestError, Route};
 
 pub use self::lane::{LANES, LIVENESS, LaneIndex, ORDERED, Sending};
-pub use self::links::Preference;
 
 use self::channel::Channel;
 use self::lane::Rank;
@@ -80,17 +78,6 @@ pub(crate) enum Output {
     Event(Event),
     Diagnostic(Diagnostic),
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TooManySubscriptions;
-
-impl fmt::Display for TooManySubscriptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a node holds at most {MAX_SUBSCRIPTIONS} patterns")
-    }
-}
-
-impl std::error::Error for TooManySubscriptions {}
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -285,13 +272,9 @@ impl Node {
         Some(self.publish_seq)
     }
 
-    pub(crate) fn subscribe(
-        &mut self,
-        now: Time,
-        pattern: Pattern,
-    ) -> Result<(), TooManySubscriptions> {
+    pub(crate) fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), RequestError> {
         if !self.held.contains(&pattern) && self.held.len() >= MAX_SUBSCRIPTIONS {
-            return Err(TooManySubscriptions);
+            return Err(RequestError::TooManySubscriptions);
         }
         self.at(now);
         self.held.insert(pattern);

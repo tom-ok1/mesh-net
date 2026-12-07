@@ -16,11 +16,9 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use messaging_identity::{Issuer, Membership, public_key};
 use messaging_link::Transport;
 use messaging_link_memory::{Air, Shape};
 use messaging_link_quinn::QuinnTransport;
-use messaging_wire::{MeshId, NodeId};
 use netem::Relay;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -61,13 +59,7 @@ impl Tally {
 }
 
 fn transport(seed: u8) -> TestResult<QuinnTransport> {
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let mesh = MeshId::from_bytes([0x4d; 16]);
-    let records = [1u8, 2]
-        .iter()
-        .map(|&s| issuer.issue(mesh, NodeId::from_raw(s.into()), public_key([s; 32]), 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    let trusted = Membership::new(issuer.public_key(), mesh, records)?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     Ok(QuinnTransport::bind(
         "127.0.0.1:0".parse()?,
         [seed; 32],

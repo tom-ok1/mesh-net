@@ -7,6 +7,8 @@
 //! The sockets are real, so these tests run in real time, with messaging timing
 //! fast enough that the two nodes link and a subscription spreads within a second.
 
+pub mod common;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -16,17 +18,17 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, Issuer, MeshConfig, MeshId, NodeId, public_key, start_with_static};
+use messaging_node::{Config, MeshConfig, NodeId, public_key, start_with_static};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
 use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{Code, Streaming};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use common::{MESH, TestResult, connect, issuer, scratch};
 
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_mins(1);
@@ -89,13 +91,6 @@ impl Mesh {
     }
 }
 
-async fn connect(path: &Path) -> TestResult<Client> {
-    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))?
-        .connect()
-        .await?;
-    Ok(MeshClient::new(channel))
-}
-
 fn fast(config: &mut MeshConfig) {
     config.protocol = Config {
         hello_interval_ms: 200,
@@ -119,8 +114,7 @@ where
     F: FnOnce(Mesh) -> Fut,
     Fut: Future<Output = TestResult>,
 {
-    let dir = std::env::temp_dir().join(format!("meshd-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = scratch(name)?;
     let outcome = run_two_nodes(&dir, body).await;
     std::fs::remove_dir_all(&dir)?;
     outcome
@@ -133,8 +127,8 @@ where
 {
     let (sa, sb) = ([1; 32], [2; 32]);
     let air = Air::new();
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let mesh = MeshId::from_bytes([0x4d; 16]);
+    let issuer = issuer();
+    let mesh = MESH;
     let members = vec![
         issuer.issue(mesh, NodeId::from_raw(1), public_key(sa), 1)?,
         issuer.issue(mesh, NodeId::from_raw(2), public_key(sb), 1)?,
@@ -157,10 +151,10 @@ where
         tokio::select! {
             r = a.runner.run() => Err(format!("A stopped: {r:?}").into()),
             r = b.runner.run() => Err(format!("B stopped: {r:?}").into()),
-            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_socket, std::future::pending()) => {
+            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_socket) => {
                 Err(format!("A's server stopped: {r:?}").into())
             }
-            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_socket, std::future::pending()) => {
+            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_socket) => {
                 Err(format!("B's server stopped: {r:?}").into())
             }
             r = body(mesh) => r,

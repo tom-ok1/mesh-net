@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use coordination_node::{
-    MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, RuntimeConfig, Tuning,
+    Discovery, MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, QuicConfig,
+    RuntimeConfig,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
@@ -125,7 +128,7 @@ fn interface_preference<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(name, preference)| {
             if can_name_an_interface(&name) {
-                Ok((name, Preference::new(preference)))
+                Ok((name, Preference::from_raw(preference)))
             } else {
                 Err(D::Error::custom(format!(
                     "{name:?} cannot name an interface: 1 to {LONGEST_INTERFACE_NAME} bytes, \
@@ -192,8 +195,8 @@ impl File {
         }
     }
 
-    fn tuning(&self) -> Tuning {
-        let mut tuning = Tuning::default();
+    fn neighbours(&self) -> PeeringConfig {
+        let mut neighbours = PeeringConfig::default();
         let discovery = &self.discovery;
         let PeeringConfig {
             announce_interval_ms,
@@ -206,7 +209,7 @@ impl File {
             select_hold_ms,
             max_neighbors,
             stable_link_ms,
-        } = &mut tuning.neighbours;
+        } = &mut neighbours;
         set(max_neighbors, discovery.max_neighbors);
         set(announce_interval_ms, discovery.announce_interval_ms);
         set(startup_announces, discovery.startup_announces);
@@ -218,6 +221,11 @@ impl File {
         *probe_max_ms = discovery.probe_max_ms.unwrap_or(within_backoffs);
         set(select_hold_ms, discovery.select_hold_ms);
         set(stable_link_ms, discovery.stable_link_ms);
+        neighbours
+    }
+
+    fn protocol(&self) -> ProtocolConfig {
+        let mut config = ProtocolConfig::default();
         let ProtocolConfig {
             hello_interval_ms,
             dead_interval_ms,
@@ -228,7 +236,7 @@ impl File {
             default_ttl,
             link_message_bytes,
             link_publish_bytes,
-        } = &mut tuning.protocol;
+        } = &mut config;
         let protocol = &self.protocol;
         set(hello_interval_ms, protocol.hello_interval_ms);
         set(dead_interval_ms, protocol.dead_interval_ms);
@@ -239,14 +247,16 @@ impl File {
         set(default_ttl, protocol.default_ttl);
         set(link_message_bytes, protocol.link_message_bytes);
         set(link_publish_bytes, protocol.link_publish_bytes);
-        let RuntimeConfig { interface_poll_ms } = &mut tuning.runtime;
-        set(interface_poll_ms, discovery.interface_poll_ms);
-        set(&mut tuning.link_send_window, self.link.send_window);
+        config
+    }
+
+    fn runtime(&self) -> RuntimeConfig {
+        let mut runtime = RuntimeConfig::default();
         set(
-            &mut tuning.interface_preference,
-            self.link.interface_preference.clone(),
+            &mut runtime.interface_poll_ms,
+            self.discovery.interface_poll_ms,
         );
-        tuning
+        runtime
     }
 }
 
@@ -281,21 +291,41 @@ pub fn resolve(
         )),
         None => usage(&format!("{flag} is required without --config")),
     };
-    let tuning = file.tuning();
-    tuning.validate().map_err(|e| {
+    let refused = |reason: &dyn Display| {
         Failure::new(match &place {
-            Some(path) => format!("{path}: {e}"),
-            None => e.to_string(),
+            Some(path) => format!("{path}: {reason}"),
+            None => reason.to_string(),
         })
-    })?;
+    };
+    let (neighbours, protocol, runtime) = (file.neighbours(), file.protocol(), file.runtime());
+    protocol.validate().map_err(|e| refused(&e))?;
+    neighbours.validate().map_err(|e| refused(&e))?;
+    let send_window = file
+        .link
+        .send_window
+        .map(|bytes| {
+            NonZeroU64::new(bytes)
+                .ok_or_else(|| refused(&"invalid link config: link_send_window must be positive"))
+        })
+        .transpose()?;
+    let interface_preference = file.link.interface_preference.clone();
     let layer = flags.over(Layer::rust_log(rust_log)).over(file.layer());
-    Ok(Run {
-        seed_file: layer
-            .seed_file
-            .ok_or_else(|| missing("seed file", "--seed-file", "seed_file"))?,
-        listen: layer
+    let seed_file = layer
+        .seed_file
+        .ok_or_else(|| missing("seed file", "--seed-file", "seed_file"))?;
+    let mut quic = QuicConfig::new(
+        layer
             .listen
             .ok_or_else(|| missing("listen address", "--listen", "listen"))?,
+    );
+    quic.dial = layer.dial;
+    if !layer.discover.unwrap_or(true) {
+        quic.discovery = Discovery::Off;
+    }
+    set(&mut quic.send_window, send_window);
+    set(&mut quic.interface_preference, interface_preference);
+    Ok(Run {
+        seed_file,
         socket: layer
             .socket
             .ok_or_else(|| missing("socket", "--socket", "socket"))?,
@@ -307,23 +337,25 @@ pub fn resolve(
             .ok_or_else(|| missing("issuer's public key", "--issuer", "issuer"))?,
         members: layer.members,
         members_files: layer.members_files,
-        dial: layer.dial,
-        discover: layer.discover.unwrap_or(true),
         log_filter: layer.log_filter.unwrap_or_else(|| LogFilter {
             said_by: "the default filter",
             directives: "info".to_owned(),
         }),
         log_format: layer.log_format.unwrap_or_default(),
-        tuning,
+        quic,
+        neighbours,
+        protocol,
+        runtime,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Issuer, NodeId};
+    use messaging_testkit::MESH;
 
     use super::*;
     use crate::cli::{Command, parse};
+    use crate::fixture::issued;
 
     const EXAMPLE: &str = include_str!("../examples/meshd.toml");
 
@@ -340,25 +372,9 @@ mod tests {
     }
 
     const NODE: &str = "[node]\nseed_file = \"/s\"\nlisten = \"[::]:7300\"\nsocket = \"/m.sock\"\nmesh = \"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\"\nissuer = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n";
-    const ISSUER_SEED: [u8; 32] = [0xee; 32];
-
-    fn mesh_id() -> MeshId {
-        MeshId::from_bytes([0x4d; 16])
-    }
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
-    }
-
-    fn issued(node: u16, seed: u8) -> MemberRecord {
-        Issuer::from_seed(ISSUER_SEED)
-            .issue(
-                mesh_id(),
-                NodeId::from_raw(node),
-                coordination_node::public_key([seed; 32]),
-                1,
-            )
-            .unwrap()
     }
 
     #[test]
@@ -368,20 +384,20 @@ mod tests {
             run,
             Run {
                 seed_file: "/var/lib/meshd/seed".into(),
-                listen: "[::]:7300".parse().unwrap(),
                 socket: "/run/meshd/meshd.sock".into(),
-                mesh: mesh_id(),
+                mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![],
                 members_files: vec![],
-                dial: vec![],
-                discover: true,
                 log_filter: LogFilter {
                     said_by: "filter under [log] in the configuration file",
                     directives: "info".to_owned(),
                 },
                 log_format: LogFormat::Text,
-                tuning: Tuning::default(),
+                quic: QuicConfig::new("[::]:7300".parse().unwrap()),
+                neighbours: PeeringConfig::default(),
+                protocol: ProtocolConfig::default(),
+                runtime: RuntimeConfig::default(),
             }
         );
         let example = file(EXAMPLE);
@@ -399,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_file_alone_says_what_the_flags_say_and_what_tunes_the_node() {
-        let a = issued(1, 1);
+        let a = issued(1, 1, 1);
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\nmax_neighbors = 3\nexpiry_ms = 20000\ninterface_poll_ms = 500\n\
@@ -410,14 +426,14 @@ mod tests {
         );
         let run = resolved(Layer::default(), &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/s"));
-        assert_eq!(run.listen, "[::]:7300".parse().unwrap());
+        assert_eq!(run.quic.listen, "[::]:7300".parse().unwrap());
         assert_eq!(run.socket, PathBuf::from("/m.sock"));
-        assert_eq!(run.mesh, mesh_id());
+        assert_eq!(run.mesh, MESH);
         assert_eq!(run.issuer, issuer_key());
         assert_eq!(run.members, vec![a]);
         assert_eq!(run.members_files, vec![PathBuf::from("/members")]);
-        assert_eq!(run.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
-        assert!(!run.discover);
+        assert_eq!(run.quic.dial, vec!["10.0.0.1:7300".parse().unwrap()]);
+        assert_eq!(run.quic.discovery, Discovery::Off);
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -427,18 +443,23 @@ mod tests {
         );
         assert_eq!(run.log_format, LogFormat::Json);
 
-        let mut tuning = Tuning::default();
-        tuning.neighbours.max_neighbors = 3;
-        tuning.runtime.interface_poll_ms = 500;
-        tuning.protocol.hello_interval_ms = 200;
-        tuning.protocol.dead_interval_ms = 900;
-        tuning.link_send_window = 4096;
-        tuning.neighbours.backoff_min_ms = 250;
-        tuning.neighbours.expiry_ms = 20_000;
-        tuning.protocol.lsa_refresh_ms = 20_000;
-        tuning.neighbours.backoff_max_ms = 9_000;
-        tuning.neighbours.probe_max_ms = 1_000;
-        assert_eq!(run.tuning, tuning);
+        let mut neighbours = PeeringConfig::default();
+        let mut protocol = ProtocolConfig::default();
+        let mut runtime = RuntimeConfig::default();
+        neighbours.max_neighbors = 3;
+        runtime.interface_poll_ms = 500;
+        protocol.hello_interval_ms = 200;
+        protocol.dead_interval_ms = 900;
+        neighbours.backoff_min_ms = 250;
+        neighbours.expiry_ms = 20_000;
+        protocol.lsa_refresh_ms = 20_000;
+        neighbours.backoff_max_ms = 9_000;
+        neighbours.probe_max_ms = 1_000;
+        assert_eq!(
+            (run.neighbours, run.protocol, run.runtime),
+            (neighbours, protocol, runtime)
+        );
+        assert_eq!(run.quic.send_window.get(), 4096);
     }
 
     #[test]
@@ -452,8 +473,8 @@ mod tests {
              link_message_bytes = 4194305\nlink_publish_bytes = 1048577\n\
              [link]\nsend_window = 1048578\ninterface_preference = {{ eth0 = 7 }}\n"
         );
-        let mut tuning = Tuning::default();
-        let neighbours = &mut tuning.neighbours;
+        let mut tuned = resolved(Layer::default(), NODE).unwrap();
+        let neighbours = &mut tuned.neighbours;
         neighbours.max_neighbors = 11;
         neighbours.announce_interval_ms = 5_001;
         neighbours.startup_announces = 4;
@@ -464,8 +485,8 @@ mod tests {
         neighbours.probe_max_ms = 2_001;
         neighbours.select_hold_ms = 1_001;
         neighbours.stable_link_ms = 10_001;
-        tuning.runtime.interface_poll_ms = 2_002;
-        let protocol = &mut tuning.protocol;
+        tuned.runtime.interface_poll_ms = 2_002;
+        let protocol = &mut tuned.protocol;
         protocol.hello_interval_ms = 1_003;
         protocol.dead_interval_ms = 4_001;
         protocol.lsa_refresh_ms = 30_002;
@@ -475,12 +496,10 @@ mod tests {
         protocol.default_ttl = 63;
         protocol.link_message_bytes = 4_194_305;
         protocol.link_publish_bytes = 1_048_577;
-        tuning.link_send_window = 1_048_578;
-        tuning.interface_preference = BTreeMap::from([("eth0".to_owned(), Preference::new(7))]);
-        assert_eq!(
-            resolved(Layer::default(), &text).map(|run| run.tuning),
-            Ok(tuning)
-        );
+        tuned.quic.send_window = NonZeroU64::new(1_048_578).unwrap();
+        tuned.quic.interface_preference =
+            BTreeMap::from([("eth0".to_owned(), Preference::from_raw(7))]);
+        assert_eq!(resolved(Layer::default(), &text), Ok(tuned));
     }
 
     #[test]
@@ -491,13 +510,13 @@ mod tests {
         let header =
             format!("{NODE}[link.interface_preference]\neth0 = 10\nwlan0 = -5\n\"eth0.100\" = 3\n");
         let expected = BTreeMap::from([
-            ("eth0".to_owned(), Preference::new(10)),
-            ("eth0.100".to_owned(), Preference::new(3)),
-            ("wlan0".to_owned(), Preference::new(-5)),
+            ("eth0".to_owned(), Preference::from_raw(10)),
+            ("eth0.100".to_owned(), Preference::from_raw(3)),
+            ("wlan0".to_owned(), Preference::from_raw(-5)),
         ]);
         for text in [inline, header] {
             let run = resolved(Layer::default(), &text).unwrap();
-            assert_eq!(run.tuning.interface_preference, expected, "{text}");
+            assert_eq!(run.quic.interface_preference, expected, "{text}");
         }
     }
 
@@ -525,7 +544,7 @@ mod tests {
 
     #[test]
     fn a_flag_wins_over_the_file_and_members_and_dial_add_to_its_lists() {
-        let (a, b) = (issued(1, 1), issued(2, 2));
+        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n"
@@ -548,7 +567,7 @@ mod tests {
         };
         let run = resolved(flags, &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/other"));
-        assert_eq!(run.listen, "[::]:7400".parse().unwrap());
+        assert_eq!(run.quic.listen, "[::]:7400".parse().unwrap());
         assert_eq!(run.socket, PathBuf::from("/other.sock"));
         assert_eq!(run.mesh, MeshId::from_bytes([0x11; 16]));
         assert_eq!(run.issuer, [0x22; 32]);
@@ -562,13 +581,13 @@ mod tests {
             vec![PathBuf::from("/members"), PathBuf::from("/more")]
         );
         assert_eq!(
-            run.dial,
+            run.quic.dial,
             vec![
                 "10.0.0.1:7300".parse().unwrap(),
                 "10.0.0.2:7300".parse().unwrap()
             ]
         );
-        assert!(run.discover);
+        assert_ne!(run.quic.discovery, Discovery::Off);
         assert_eq!(
             run.log_filter,
             LogFilter {
@@ -622,7 +641,7 @@ mod tests {
     #[test]
     fn a_key_absent_from_the_file_keeps_its_default() {
         let run = resolved(Layer::default(), NODE).unwrap();
-        assert!(run.discover);
+        assert_eq!(run.quic, QuicConfig::new("[::]:7300".parse().unwrap()));
         assert!(run.members.is_empty());
         assert!(run.members_files.is_empty());
         assert_eq!(
@@ -633,7 +652,14 @@ mod tests {
             }
         );
         assert_eq!(run.log_format, LogFormat::Text);
-        assert_eq!(run.tuning, Tuning::default());
+        assert_eq!(
+            (run.neighbours, run.protocol, run.runtime),
+            (
+                PeeringConfig::default(),
+                ProtocolConfig::default(),
+                RuntimeConfig::default()
+            )
+        );
     }
 
     #[test]
@@ -691,6 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn a_send_window_of_zero_is_refused_with_the_file_and_the_key() {
+        let refused = resolved(
+            Layer::default(),
+            &format!("{NODE}[link]\nsend_window = 0\n"),
+        );
+        assert_eq!(
+            refused.map_err(|e| e.to_string()),
+            Err(
+                "/etc/meshd/meshd.toml: invalid link config: link_send_window must be positive"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn a_probe_max_ms_the_file_leaves_out_is_its_default_brought_within_the_backoffs_it_writes() {
         for (discovery, probe_max_ms) in [
             ("backoff_max_ms = 1000\n", 1_000),
@@ -700,7 +741,7 @@ mod tests {
         ] {
             let run = resolved(Layer::default(), &format!("{NODE}[discovery]\n{discovery}"));
             assert_eq!(
-                run.map(|run| run.tuning.neighbours.probe_max_ms)
+                run.map(|run| run.neighbours.probe_max_ms)
                     .map_err(|e| e.to_string()),
                 Ok(probe_max_ms),
                 "{discovery}"
@@ -737,12 +778,12 @@ mod tests {
 
     #[test]
     fn flags_alone_make_a_run_with_every_default() {
-        let a = issued(1, 1);
+        let a = issued(1, 1, 1);
         let flags = Layer {
             seed_file: Some("/s".into()),
             listen: Some("[::]:7300".parse().unwrap()),
             socket: Some("/m.sock".into()),
-            mesh: Some(mesh_id()),
+            mesh: Some(MESH),
             issuer: Some(issuer_key()),
             members: vec![a, a],
             ..Layer::default()
@@ -751,20 +792,20 @@ mod tests {
             resolve(flags, None, None),
             Ok(Run {
                 seed_file: "/s".into(),
-                listen: "[::]:7300".parse().unwrap(),
                 socket: "/m.sock".into(),
-                mesh: mesh_id(),
+                mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![a],
                 members_files: Vec::new(),
-                dial: Vec::new(),
-                discover: true,
                 log_filter: LogFilter {
                     said_by: "the default filter",
                     directives: "info".to_owned(),
                 },
                 log_format: LogFormat::Text,
-                tuning: Tuning::default(),
+                quic: QuicConfig::new("[::]:7300".parse().unwrap()),
+                neighbours: PeeringConfig::default(),
+                protocol: ProtocolConfig::default(),
+                runtime: RuntimeConfig::default(),
             })
         );
     }

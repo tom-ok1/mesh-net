@@ -64,7 +64,7 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 [crate.messaging-link]
 rule = "R-012"
 why = "messaging-link is the transport-agnostic link contract; it must not know any concrete transport (docs/architecture.md#links)."
-workspace-deps = []
+workspace-deps = ["model"]
 forbid-transitive = ["quinn", "rustls", "socket2"]
 
 [crate.messaging-link-tls]
@@ -102,6 +102,12 @@ rule = "R-012"
 why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by coordination-node and by other processes."
 workspace-deps = ["model", "messaging-runtime", "messaging-link", "messaging-link-quinn", "messaging-link-tls", "messaging-proto", "messaging-wire", "messaging-identity"]
 
+[crate.messaging-testkit]
+rule = "R-017"
+why = "messaging-testkit is test support: the mesh the tests of every layer above model share, its id, its issuer and the membership of the nodes of one-byte seeds. Crates take it only as a dev-dependency; above the messaging layer R-017 allows it as one and rejects it as a normal or build dependency."
+workspace-deps = ["messaging-wire", "messaging-identity"]
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
+
 [crate.coordination-proto]
 rule = "R-011"
 why = "coordination-proto is sans-IO like messaging-proto: deliveries, time and the task id seed arrive as inputs. It names no messaging crate, only the plain values of model, and never sees a frame."
@@ -121,7 +127,7 @@ workspace-deps = ["model", "coordination-proto", "messaging-node"]
 
 [crate.coordination-ddil]
 rule = "R-017"
-why = "coordination-ddil is what both DDIL runs share, the in-process one in coordination-node's `ddil` test target and the netns one in its example: scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node and builds their config with messaging-node; the in-memory radio it plays them over is a port its callers fill, since a coordination crate may name messaging-link-memory as a dev dependency only."
+why = "coordination-ddil is what both DDIL runs share, the in-process one in its own `ddil` test target and the netns one in its example `ddil_netns`: scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node and builds their config with messaging-node; the in-memory radio it plays them over is a port its callers fill, since a coordination crate may name messaging-link-memory as a dev dependency only."
 workspace-deps = ["coordination-node", "messaging-node"]
 
 [crate.api-grpc]

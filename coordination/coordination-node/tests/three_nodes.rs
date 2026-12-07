@@ -6,16 +6,16 @@
 //! The nodes run on messaging-node's `start_with_static` over messaging-link-memory, with
 //! `start_on`, under paused tokio time, so no socket is bound and waiting costs no
 //! wall time. Only the test through `start` runs over QUIC on
-//! loopback: two nodes started from `Config` alone exchange an entity.
+//! loopback: two nodes started from a `MeshConfig` and a `QuicConfig` alone exchange an entity.
 
 mod members;
 
 use std::time::Duration;
 
 use coordination_node::{
-    Config, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
-    NewEntity, Outcome, Pattern, Seen, StartedOn, Subscription, TaskKind, TaskState, TaskType,
-    accepts, decode_body, encode_body,
+    CoordinationHandle, CreateError, Discovery, EntityId, EntityKind, EntityType, Error, Event,
+    NewEntity, Outcome, Pattern, ProtocolConfig, QuicConfig, Seen, StartedOn, Subscription,
+    TaskKind, TaskState, TaskType, accepts, decode_body, encode_body,
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
@@ -394,25 +394,17 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
 async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult {
     let (sa, sb) = ([65; 32], [66; 32]);
     let records = members::records(&[sa, sb]);
-    let mut b_config = Config::new(
-        sb,
-        "127.0.0.1:0".parse()?,
-        members::MESH,
-        members::issuer(),
-        records.clone(),
-    );
-    b_config.discover = false;
-    let b = coordination_node::start(b_config)?;
-    let mut a_config = Config::new(
-        sa,
-        "127.0.0.1:0".parse()?,
-        members::MESH,
-        members::issuer(),
-        records,
-    );
-    a_config.discover = false;
-    a_config.dial = vec![b.local_addr];
-    let a = coordination_node::start(a_config)?;
+    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic.discovery = Discovery::Off;
+    let b = coordination_node::start(
+        &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
+        quic.clone(),
+    )?;
+    quic.dial = vec![b.local_addr];
+    let a = coordination_node::start(
+        &MeshConfig::new(sa, members::MESH, members::issuer(), records),
+        quic,
+    )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
     let (ma, mb) = (a.handle.clone(), b.handle.clone());
@@ -437,66 +429,61 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     outcome.map_err(|_| "timed out")?
 }
 
-/// What `Config::tuning` holds reaches the node `start` builds, so
+/// What the `MeshConfig` holds reaches the node `start` builds, so
 /// tuning the protocol refuses is refused with the protocol's own message, and
-/// `Tuning::validate` says so before anything is bound.
+/// `validate` on the protocol's and the peering config says so before anything is bound.
 #[tokio::test(flavor = "current_thread")]
 async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> TestResult {
-    let mut config = Config::new(
+    let mut config = MeshConfig::new(
         [67; 32],
-        "127.0.0.1:0".parse()?,
         members::MESH,
         members::issuer(),
         members::records(&[[67; 32]]),
     );
-    config.discover = false;
-    config.tuning.protocol.lsa_refresh_ms = 200_000;
+    let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic.discovery = Discovery::Off;
+    config.protocol.lsa_refresh_ms = 200_000;
     let reason = "invalid config: lsa_refresh_ms must be shorter than lsa_lifetime_ms";
     assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
+        config.protocol.validate().map_err(|e| e.to_string()),
         Err(reason.to_owned())
     );
-    let refused = coordination_node::start(config.clone())
+    let refused = coordination_node::start(&config, quic.clone())
         .err()
         .ok_or("started")?;
     assert!(refused.to_string().ends_with(reason), "{refused}");
 
-    config.tuning = coordination_node::Tuning::default();
-    config.tuning.protocol.hello_interval_ms = 100;
-    config.tuning.neighbours.max_neighbors = 0;
+    config.protocol = ProtocolConfig::default();
+    config.protocol.hello_interval_ms = 100;
+    config.neighbours.max_neighbors = 0;
     assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
+        config.neighbours.validate().map_err(|e| e.to_string()),
         Err("invalid peering config: max_neighbors must be positive".to_owned())
     );
-    config.tuning.neighbours.max_neighbors = 2;
-    config.tuning.link_send_window = 0;
+    config.neighbours.max_neighbors = 2;
+    config.neighbours.backoff_min_ms = 0;
     assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
-        Err("invalid link config: link_send_window must be positive".to_owned())
-    );
-    config.tuning.link_send_window = 8 * 1024;
-    config.tuning.neighbours.backoff_min_ms = 0;
-    assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
+        config.neighbours.validate().map_err(|e| e.to_string()),
         Err("invalid peering config: backoff_min_ms must be positive".to_owned())
     );
-    config.tuning.neighbours.backoff_min_ms = 500;
-    config.tuning.neighbours.backoff_max_ms = 499;
+    config.neighbours.backoff_min_ms = 500;
+    config.neighbours.backoff_max_ms = 499;
     assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
+        config.neighbours.validate().map_err(|e| e.to_string()),
         Err("invalid peering config: backoff_max_ms must be at least backoff_min_ms".to_owned())
     );
-    config.tuning.neighbours.backoff_max_ms = 500;
+    config.neighbours.backoff_max_ms = 500;
     assert_eq!(
-        config.tuning.validate().map_err(|e| e.to_string()),
+        config.neighbours.validate().map_err(|e| e.to_string()),
         Err(
             "invalid peering config: probe_max_ms must lie between backoff_min_ms and backoff_max_ms"
                 .to_owned()
         )
     );
-    config.tuning.neighbours.probe_max_ms = 500;
-    config.tuning.validate()?;
-    let started = coordination_node::start(config)?;
+    config.neighbours.probe_max_ms = 500;
+    config.protocol.validate()?;
+    config.neighbours.validate()?;
+    let started = coordination_node::start(&config, quic)?;
     assert_eq!(started.node_id, node_id([67; 32]));
     Ok(())
 }

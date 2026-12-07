@@ -8,4 +8,4 @@
 "coordination/coordination-node/src/sys.rs" = 3
 "messaging/messaging-link-memory/src/sys.rs" = 2
 "api/api-grpc/src/lib.rs" = 1
-"coordination/coordination-node/examples/ddil_process/link_layer.rs" = 1
+"coordination/coordination-ddil/examples/ddil_netns/link_layer.rs" = 1

@@ -2,7 +2,6 @@
 //! feeding one node hand-made frames.
 
 pub mod common;
-mod members;
 pub mod node_side;
 
 use std::time::Duration;

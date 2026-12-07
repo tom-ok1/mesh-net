@@ -27,24 +27,12 @@ pub fn read_members(path: &Path) -> Result<Vec<MemberRecord>, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Issuer, MeshId, NodeId, public_key};
-
     use super::*;
-
-    fn issued(node: u16, seed: u8) -> MemberRecord {
-        Issuer::from_seed([0xee; 32])
-            .issue(
-                MeshId::from_bytes([0x4d; 16]),
-                NodeId::from_raw(node),
-                public_key([seed; 32]),
-                1,
-            )
-            .unwrap()
-    }
+    use crate::fixture::issued;
 
     #[test]
     fn members_are_read_one_a_line_and_a_bad_line_is_named() {
-        let (a, b) = (issued(1, 1), issued(2, 2));
+        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         assert_eq!(parse_members(&format!("{a}\n\n  {b}  \n")), Ok(vec![a, b]));
         let failure = parse_members(&format!("{a}\n{}\n", "00".repeat(5))).unwrap_err();
         assert!(failure.to_string().starts_with("line 2"), "{failure}");

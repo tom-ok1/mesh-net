@@ -17,9 +17,10 @@ Crate boundaries. Crate names and boundaries are enforced by `harness/arch.toml`
 The layer of a crate is the directory it lives in. Dependencies point downward only,
 and any crate may depend on a crate of the model layer. A coordination crate reaches
 the messaging layer only through the contract crates messaging-node and messaging-sim,
-dev dependencies included, and through messaging-link-memory as a dev dependency only
-(R-017, `cargo xtask arch-check`). The same holds for a crate of the API layer, whose
-entries in `harness/arch.toml` also leave messaging-node out of what it ships.
+dev dependencies included, and through messaging-link-memory and messaging-testkit as
+dev dependencies only (R-017, `cargo xtask arch-check`). The same holds for a crate
+of the API layer, whose entries in `harness/arch.toml` also leave messaging-node out of
+what it ships.
 
 ## Model crates (`model/`)
 
@@ -35,13 +36,14 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-wire | Frame encoding/decoding, `MeshId` and the encoding of a `MemberRecord`. Pure. | model |
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
-| messaging-link | Link contract (traits/types) every transport implements | — |
+| messaging-link | Link contract (traits/types) every transport implements; the plain values it shares with messaging-proto, `LinkSample`, `AttachmentId` and `Preference`, are model's | model |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link with lanes | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed | messaging-link |
 | messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable | model and all product crates of the messaging layer except messaging-sim |
+| messaging-testkit | Test support every layer above model takes as a dev-dependency, and only so (`harness/arch.toml`, R-017): the mesh their tests share, `MESH`, its issuer's seed `ISSUER_SEED`, its `issuer` and `members`, the membership of the nodes whose seeds repeat one byte, each numbered by that byte | messaging-wire, messaging-identity |
 
 ```
 model ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node
@@ -49,7 +51,7 @@ model ← messaging-wire ← messaging-identity ← messaging-proto ← messagin
                                                messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
                                                                         ↑
                                                               messaging-link-memory   (tests: through start_with)
-model ← messaging-proto (Counters), messaging-runtime and messaging-node (the port Messaging)
+model ← messaging-proto (Counters), messaging-link (LinkSample, AttachmentId, Preference), messaging-runtime and messaging-node (the port Messaging)
 ```
 
 ## Coordination crates (`coordination/`)
@@ -58,8 +60,8 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
-| coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
-| coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Only coordination-node's `ddil` test target and its netns example depend on it | coordination-node, messaging-node |
+| coordination-node | The composition: `start` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory and messaging-testkit in tests |
+| coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Its own `ddil` test target plays the in-process run over messaging-link-memory, and its example `ddil_netns`, the netns harness and the node process in one program, plays the netns run | coordination-node, messaging-node; messaging-link-memory in tests and the example |
 
 ```
 model           ← coordination-proto ← coordination-sim
@@ -67,24 +69,27 @@ model           ← coordination-proto ← coordination-sim
 model           ← coordination-sim, coordination-node
 messaging-sim   ← coordination-sim
 messaging-node  ← coordination-node
-messaging-link-memory ⇠ coordination-node   (dev dependency only)
-coordination-node, messaging-node ← coordination-ddil ⇠ coordination-node   (dev dependency only: the ddil test and example)
+messaging-link-memory, messaging-testkit ⇠ coordination-node   (dev dependencies only)
+coordination-node, messaging-node ← coordination-ddil
+messaging-link-memory ⇠ coordination-ddil   (dev dependency only: the ddil test and the example ddil_netns)
 ```
 
 An application of the coordination layer depends on coordination-node only and starts
-with one call, `coordination_node::start(Config)`; `Config` holds what a node must be
-told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
-the member records, static dials, discovery) and, in one field, `tuning`, what tunes
-one: the peering config (discovery's timing, the neighbour limit, and the one backoff
-that paces every dial, static or discovered), the protocol's timing and limits, the
-send window of a link and the preference of each interface, each at messaging-node's
-default unless changed. `Tuning::validate` says,
-without starting a node, what `start` would refuse. Its own link an application
-builds with messaging-node and passes to `start_on`. coordination-node re-exports
-from messaging-node and model only the types its own signatures name, those of
-`Tuning` among them, `Issuer`, which signs a record, and `public_key`, which turns a
-seed into the public key a record holds; `generate_seed` gives a fresh seed. An
-application in another language runs meshd instead (API crates, below).
+with one call, `coordination_node::start(&MeshConfig, QuicConfig)`, which takes
+messaging-node's own two configs as `messaging_node::start` does. `MeshConfig` holds
+who the node is in which mesh (key, the mesh's id, its issuer's public key and the
+member records) and what tunes the protocol: the peering config (discovery's timing,
+the neighbour limit, and the one backoff that paces every dial, static or discovered),
+the protocol's timing and limits, and the runtime's; `QuicConfig` holds the listen
+address, the static dials, discovery, the send window of a link, a `NonZeroU64`, and
+the preference of each interface; each is at messaging-node's default unless changed.
+`validate` on the peering and the protocol config says, without starting a node, what
+`start` would refuse. Its own link an application builds with messaging-node and
+passes to `start_on`. coordination-node re-exports from messaging-node and model only
+the types its own signatures name, those of `MeshConfig` and `QuicConfig` among them,
+`Issuer`, which signs a record, and `public_key`, which turns a seed into the public
+key a record holds; `generate_seed` gives a fresh seed. An application in another
+language runs meshd instead (API crates, below).
 
 A node's `NodeId` is the number the issuer of its mesh gave it in a member record, a
 `u16`, in every layer and on the wire; its Ed25519 key proves only that it owns that
@@ -95,24 +100,24 @@ record holds, and every signature it makes or checks covers the mesh's id.
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
 does in its own, for the task ids and for `generate_seed`, which is where meshd's
 `keygen` gets its seed; no other coordination file does (R-001, R-002), but the netns harness's
-`examples/ddil_process/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
+`coordination/coordination-ddil/examples/ddil_netns/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
 
 ## API crates (`api/`)
 
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
 | api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and, made from it when the crate is built by protox, a protobuf compiler written in Rust, so no build needs `protoc`, the tonic client and server stubs and the encoded descriptor set (`FILE_DESCRIPTOR_SET`). No logic | — |
-| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and the tap of its log and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds and its log | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and the tap of its log and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds and its log | api-grpc, coordination-node; messaging-node, messaging-link-memory and messaging-testkit in tests |
 
 ```
 api-grpc ← meshd → coordination-node
-messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
+messaging-node, messaging-link-memory, messaging-testkit ⇠ meshd   (dev dependencies only)
 ```
 
 One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
-told what `Config` holds, its tuning included, and the socket path, on its command
-line, in the TOML file `--config` names, or both: a flag wins over the file, the file
-over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
+told what `MeshConfig` and `QuicConfig` hold, their tuning included, and the socket
+path, on its command line, in the TOML file `--config` names, or both: a flag wins
+over the file, the file over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
 lists. A key the file may not hold is an error, and
 `api/meshd/examples/meshd.toml` holds every key at its default. `meshd check-config`
 reads what `run` would, says which number the records give the node and whether
@@ -303,7 +308,7 @@ which installs a subscriber of two layers, each with a filter of its own: a `fmt
 on stderr, and the tap behind `WatchLog` (`api/meshd/src/tap.rs`), which keeps the last
 1024 events at INFO and above and hands each open stream what its filter matches.
 The worked example is the node process,
-`coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
+`coordination/coordination-ddil/examples/ddil_netns/trace.rs`, which writes one line
 an event on stderr.
 
 What they emit is the table below, a row for each target, kind, name and level; the
@@ -403,7 +408,7 @@ A *link* is a point-to-point connection between two neighbouring nodes. QUIC (qu
 is the first implementation; others (raw UDP, radio, serial, in-memory) must be addable
 without touching messaging-proto or messaging-runtime.
 
-- messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
+- messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there); its one workspace dependency is model.
 - messaging-runtime is generic over the contract and may not depend on any concrete link (R-012).
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).
@@ -511,7 +516,7 @@ with `harness/ddil-expectations.txt`.
 | Run | What plays a node | Where it runs |
 |-----|-------------------|---------------|
 | In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main (the job `ddil`) |
-| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`) |
+| Netns | the example `ddil_netns`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`) |
 
 The netns run plays each of its scenarios with the in-process player too and fails
 when a verdict differs (V2). It alone exercises L7 (a path that loses packets), L8

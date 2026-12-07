@@ -21,7 +21,6 @@
 //! When a seed differs, diff the trace of that seed between the two builds.
 
 mod lanes;
-mod members;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -31,7 +30,7 @@ use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, DialFailure,
     DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
-    Preference, Refused, RequestId, ResponseToken, Run, StaticId, Time,
+    Preference, Refused, RequestId, ResponseToken, Run, SplitMix64, StaticId, Time,
 };
 use messaging_wire::{AddrList, Frame, NodeId, Pattern, Payload, Topic};
 
@@ -43,19 +42,15 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Debug)]
-struct Rng(u64);
+struct Rng(SplitMix64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.0.next_u64()
     }
 
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
+        self.0.below(n)
     }
 
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
@@ -287,10 +282,10 @@ fn addrs(node: usize, attachment: AttachmentId) -> AddrList {
 
 impl World {
     fn new(seed: u64, trace: bool) -> TestResult<Self> {
-        let mut rng = Rng(seed);
+        let mut rng = Rng(SplitMix64::new(seed));
         let n = usize::try_from(rng.range(2, 5))?;
         let seeds: Vec<u8> = (1..=u8::try_from(n)?).collect();
-        let members = members::members(&seeds)?;
+        let members = messaging_testkit::members(&seeds)?;
         let mut nodes = Vec::new();
         let mut keys = Vec::new();
         let mut ids = Vec::new();

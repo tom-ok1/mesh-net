@@ -237,26 +237,28 @@ version = "0.0.0"
 dependencies = [
  "coordination-node",
  "futures-util",
+ "messaging-link-memory",
  "messaging-node",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "coordination-node"
 version = "0.0.0"
 dependencies = [
- "coordination-ddil",
  "coordination-proto",
  "futures-util",
  "getrandom 0.3.4",
  "messaging-link-memory",
  "messaging-node",
+ "messaging-testkit",
  "model",
  "model-testkit",
  "prost",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -793,6 +795,7 @@ dependencies = [
  "coordination-node",
  "messaging-link-memory",
  "messaging-node",
+ "messaging-testkit",
  "prost",
  "prost-reflect",
  "serde",
@@ -820,6 +823,9 @@ dependencies = [
 [[package]]
 name = "messaging-link"
 version = "0.0.0"
+dependencies = [
+ "model",
+]
 
 [[package]]
 name = "messaging-link-memory"
@@ -837,6 +843,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-link-tls",
+ "messaging-testkit",
  "messaging-wire",
  "nix",
  "quinn",
@@ -855,6 +862,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-link-memory",
+ "messaging-testkit",
  "messaging-wire",
  "rustls",
  "tokio",
@@ -871,6 +879,7 @@ dependencies = [
  "messaging-link-tls",
  "messaging-proto",
  "messaging-runtime",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "model-testkit",
@@ -882,6 +891,7 @@ name = "messaging-proto"
 version = "0.0.0"
 dependencies = [
  "messaging-identity",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "proptest",
@@ -895,6 +905,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-proto",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "model-testkit",
@@ -910,6 +921,14 @@ dependencies = [
  "messaging-proto",
  "messaging-wire",
  "proptest",
+]
+
+[[package]]
+name = "messaging-testkit"
+version = "0.0.0"
+dependencies = [
+ "messaging-identity",
+ "messaging-wire",
 ]
 
 [[package]]

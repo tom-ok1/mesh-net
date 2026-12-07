@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 use std::net::{Ipv6Addr, SocketAddrV6};
 
-use messaging_link::{Attachment, Beacon};
+use messaging_link::{AttachmentId, Beacon};
 #[cfg(target_os = "macos")]
 use messaging_link::{BeaconEvent, Preference};
 use messaging_link_quinn::{
@@ -41,7 +41,7 @@ async fn next(beacon: &LinkLocalBeacon) -> TestResult<BeaconEvent> {
 }
 
 #[cfg(target_os = "macos")]
-async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, Attachment)> {
+async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, AttachmentId)> {
     let beacon = LinkLocalBeacon::bind(config(&["lo0"], port, quic_port))?;
     beacon.rescan().await?;
     match next(&beacon).await? {
@@ -51,7 +51,7 @@ async fn on_lo0(port: u16, quic_port: u16) -> TestResult<(LinkLocalBeacon, Attac
 }
 
 #[cfg(target_os = "macos")]
-async fn next_datagram(beacon: &LinkLocalBeacon) -> TestResult<(Attachment, Vec<u8>)> {
+async fn next_datagram(beacon: &LinkLocalBeacon) -> TestResult<(AttachmentId, Vec<u8>)> {
     match next(beacon).await? {
         BeaconEvent::Datagram { attachment, bytes } => Ok((attachment, bytes)),
         other => Err(format!("expected a datagram, got {other:?}").into()),
@@ -82,7 +82,7 @@ async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once()
     else {
         panic!("expected AttachmentUp");
     };
-    assert_ne!(attachment.index(), 0);
+    assert_ne!(attachment.as_raw(), 0);
     assert_eq!(preference, Preference::default());
     assert_eq!(
         addrs,
@@ -94,7 +94,7 @@ async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once()
             LO0_LINK_LOCAL,
             7_101,
             0,
-            attachment.index()
+            attachment.as_raw()
         )))
     );
 
@@ -113,13 +113,13 @@ async fn rescan_reports_lo0_with_its_link_local_address_and_the_quic_port_once()
 #[tokio::test]
 async fn rescan_reports_lo0_with_the_preference_the_table_gives_it_by_name() -> TestResult<()> {
     for (table, expected) in [
-        (&[("lo0", 7), ("en0", 3)][..], Preference::new(7)),
+        (&[("lo0", 7), ("en0", 3)][..], Preference::from_raw(7)),
         (&[("en0", 3)][..], Preference::default()),
     ] {
         let beacon = LinkLocalBeacon::bind(BeaconConfig {
             interface_preference: table
                 .iter()
-                .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
+                .map(|&(name, preference)| (name.to_owned(), Preference::from_raw(preference)))
                 .collect(),
             ..config(&["lo0"], 0, 7_101)
         })?;
@@ -159,7 +159,7 @@ async fn a_unicast_datagram_to_the_group_port_is_not_received() {
     sender
         .send_to(
             b"unicast",
-            SocketAddrV6::new(LO0_LINK_LOCAL, port, 0, lo0.index()),
+            SocketAddrV6::new(LO0_LINK_LOCAL, port, 0, lo0.as_raw()),
         )
         .unwrap();
     beacon.send(lo0, b"multicast".to_vec()).await.unwrap();
@@ -196,7 +196,7 @@ async fn all_interfaces_skip_loopback_and_unknown_names_never_come_up() {
 #[tokio::test]
 async fn decode_addr_scopes_link_local_addresses_to_the_interface_heard_on() {
     let beacon = LinkLocalBeacon::bind(config(&[], 0, 7_101)).unwrap();
-    let on = Attachment::from_index(7);
+    let on = AttachmentId::from_raw(7);
     let link_local: SocketAddr = "[fe80::abcd]:7101".parse().unwrap();
     assert_eq!(
         beacon.decode_addr(on, &encode_addr(link_local)),

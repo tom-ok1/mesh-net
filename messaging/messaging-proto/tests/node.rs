@@ -2,7 +2,6 @@
 //! feeding the node side of one `Core` hand-made frames and inspecting what it emits.
 
 pub mod common;
-mod members;
 pub mod node_side;
 
 use std::collections::BTreeSet;
@@ -337,7 +336,7 @@ fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult 
     let mut h = harness(3)?;
     h.adjacent(1, 1);
     h.adjacent(2, 2);
-    let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
+    let stranger = NodeKey::new([99; 32], &messaging_testkit::members(&[99])?)?;
     let lsa = stranger.sign_lsa(
         1,
         1,

@@ -19,16 +19,11 @@ pub use message::{
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::{
-    CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin, LinkStateRecord,
-    PeerCandidate, Route,
+    AttachmentId, CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin,
+    LinkStateRecord, PeerCandidate, Preference, RequestError, Route,
 };
-pub use node::{
-    CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Preference, Run, Sending,
-    TooManySubscriptions,
-};
-pub use peering::{
-    AttachmentId, Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
-};
+pub use node::{CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending};
+pub use peering::{Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId};
 pub use rng::SplitMix64;
 pub use seq::MAX_SEQ;
 pub use time::Time;

@@ -66,7 +66,7 @@ pub(crate) fn list() -> Exit {
 fn not_linux() -> Exit {
     say(
         "the netns run needs Linux network namespaces: run it in a Linux container \
-         (the command is in the header of examples/ddil_netns.rs) or use --local for \
+         (the command is in .claude/skills/verify-mesh/SKILL.md) or use --local for \
          clear links on loopback",
     );
     Exit::NotLinux
@@ -876,12 +876,15 @@ mod tests {
     use super::super::trace::CRATES;
     use super::*;
 
-    fn ddil_node() -> PathBuf {
+    fn ddil_netns() -> PathBuf {
         let test = std::env::current_exe().unwrap();
-        let node = test.with_file_name(format!("ddil_node{}", std::env::consts::EXE_SUFFIX));
+        let profile = test.parent().and_then(Path::parent).unwrap();
+        let node = profile
+            .join("examples")
+            .join(format!("ddil_netns{}", std::env::consts::EXE_SUFFIX));
         assert!(
             node.exists(),
-            "{} is not built: cargo build -p coordination-node --example ddil_node",
+            "{} is not built: cargo build -p coordination-ddil --example ddil_netns",
             node.display()
         );
         node
@@ -917,7 +920,7 @@ mod tests {
         let report = std::env::temp_dir().join(format!("ddil-trace-{}", std::process::id()));
         let player = Processes {
             backend: Backend::Local,
-            node_program: ddil_node().display().to_string(),
+            node_program: ddil_netns().display().to_string(),
             names: Names::of_process(0),
             base_port: two_free_ports(),
             report: report.clone(),

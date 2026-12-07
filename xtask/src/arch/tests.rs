@@ -62,6 +62,10 @@ const LAYERED_RULES: &str = r#"
     rule = "R-012"
     why = "link"
 
+    [crate.messaging-testkit]
+    rule = "R-017"
+    why = "test support"
+
     [crate.coordination-proto]
     rule = "R-011"
     why = "sans-IO"
@@ -91,6 +95,7 @@ fn layered(edges: &[(&str, &str)]) -> Graph {
             "messaging-proto",
             "messaging-node",
             "messaging-link-memory",
+            "messaging-testkit",
             "coordination-proto",
             "coordination-node",
             "api-grpc",
@@ -335,6 +340,51 @@ fn api_normal_dependency_on_messaging_link_memory_is_rejected() {
             krate: "meshd".into(),
             layer: "api".into(),
             dep: "messaging-link-memory".into(),
+        }),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn coordination_dev_dependency_on_messaging_testkit_passes() {
+    let mut g = layered(&[
+        ("coordination-node", "coordination-proto"),
+        ("coordination-node", "messaging-node"),
+    ]);
+    dev_dep(&mut g, "coordination-node", "messaging-testkit");
+    assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+}
+
+#[test]
+fn coordination_normal_dependency_on_messaging_testkit_is_rejected() {
+    let g = layered(&[("coordination-node", "messaging-testkit")]);
+    let violations = evaluate(&config(LAYERED_RULES), &g);
+    assert!(
+        violations.contains(&Violation::DevOnlyContract {
+            krate: "coordination-node".into(),
+            layer: "coordination".into(),
+            dep: "messaging-testkit".into(),
+        }),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn api_dev_dependency_on_messaging_testkit_passes() {
+    let mut g = layered(&[("meshd", "api-grpc"), ("meshd", "coordination-node")]);
+    dev_dep(&mut g, "meshd", "messaging-testkit");
+    assert_eq!(evaluate(&config(LAYERED_RULES), &g), vec![]);
+}
+
+#[test]
+fn api_normal_dependency_on_messaging_testkit_is_rejected() {
+    let g = layered(&[("meshd", "messaging-testkit")]);
+    let violations = evaluate(&config(LAYERED_RULES), &g);
+    assert!(
+        violations.contains(&Violation::DevOnlyContract {
+            krate: "meshd".into(),
+            layer: "api".into(),
+            dep: "messaging-testkit".into(),
         }),
         "{violations:?}"
     );

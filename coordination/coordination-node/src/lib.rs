@@ -18,11 +18,10 @@ pub use coordination_proto::{
 };
 use coordination_proto::{Engine, Output};
 pub use messaging_node::{
-    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, Issuer, MemberRecord, MeshId, Notice,
-    Notices, PeeringConfig, Preference, RecordTextError, RuntimeConfig,
-    StartError as MessagingStartError, public_key,
+    Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
+    MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
+    RecordTextError, RuntimeConfig, StartError as MessagingStartError, public_key,
 };
-use messaging_node::{Discovery, MeshConfig, QuicConfig};
 use model::Event as MessagingEvent;
 pub use model::{
     CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
@@ -97,62 +96,6 @@ impl std::error::Error for StartError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Tuning {
-    pub neighbours: PeeringConfig,
-    pub protocol: ProtocolConfig,
-    pub runtime: RuntimeConfig,
-    pub link_send_window: u64,
-    pub interface_preference: BTreeMap<String, Preference>,
-}
-
-impl Default for Tuning {
-    fn default() -> Self {
-        Self {
-            neighbours: PeeringConfig::default(),
-            protocol: ProtocolConfig::default(),
-            runtime: RuntimeConfig::default(),
-            link_send_window: DEFAULT_SEND_WINDOW,
-            interface_preference: BTreeMap::new(),
-        }
-    }
-}
-
-impl Tuning {
-    pub fn validate(&self) -> Result<(), TuningError> {
-        self.protocol.validate().map_err(TuningError::new)?;
-        self.neighbours.validate().map_err(TuningError::new)?;
-        if self.link_send_window == 0 {
-            return Err(TuningError::new(
-                "invalid link config: link_send_window must be positive",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct TuningError {
-    source: Box<dyn std::error::Error + Send + Sync>,
-}
-
-impl TuningError {
-    fn new(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Self {
-            source: source.into(),
-        }
-    }
-}
-
-impl fmt::Display for TuningError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.source.fmt(f)
-    }
-}
-
-impl std::error::Error for TuningError {}
-
 #[derive(Debug)]
 pub struct SeedError(getrandom::Error);
 
@@ -170,41 +113,6 @@ impl std::error::Error for SeedError {
 
 pub fn generate_seed() -> Result<[u8; 32], SeedError> {
     sys::os_seed().map_err(SeedError)
-}
-
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct Config {
-    pub seed: [u8; 32],
-    pub listen: SocketAddr,
-    pub mesh: MeshId,
-    pub issuer: [u8; 32],
-    pub members: Vec<MemberRecord>,
-    pub dial: Vec<SocketAddr>,
-    pub discover: bool,
-    pub tuning: Tuning,
-}
-
-impl Config {
-    #[must_use]
-    pub fn new(
-        seed: [u8; 32],
-        listen: SocketAddr,
-        mesh: MeshId,
-        issuer: [u8; 32],
-        members: Vec<MemberRecord>,
-    ) -> Self {
-        Self {
-            seed,
-            listen,
-            mesh,
-            issuer,
-            members,
-            dial: Vec::new(),
-            discover: true,
-            tuning: Tuning::default(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -239,20 +147,8 @@ impl Runner {
     }
 }
 
-pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut mesh = MeshConfig::new(config.seed, config.mesh, config.issuer, config.members);
-    mesh.neighbours = config.tuning.neighbours;
-    mesh.protocol = config.tuning.protocol;
-    mesh.runtime = config.tuning.runtime;
-    let mut quic = QuicConfig::new(config.listen);
-    quic.dial = config.dial;
-    quic.send_window = config.tuning.link_send_window;
-    quic.interface_preference = config.tuning.interface_preference;
-    if !config.discover {
-        quic.discovery = Discovery::Off;
-    }
-    let (started, local_addr) =
-        messaging_node::start(&mesh, quic).map_err(StartError::Messaging)?;
+pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
+    let (started, local_addr) = messaging_node::start(mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
@@ -1132,7 +1028,7 @@ impl Driver {
                     drop(self.messaging.open_channel(peer, channel));
                 }
                 Output::CloseChannel { peer, channel } => {
-                    self.traces.closing(TaskId::from_bytes(*channel.as_bytes()));
+                    self.traces.closing(TaskId::from_channel(channel));
                     self.messaging.close_channel(peer, &channel);
                 }
                 Output::Request {

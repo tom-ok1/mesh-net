@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use messaging_link::{Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
+use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
@@ -150,18 +150,18 @@ fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> Lin
 impl Beacon for LinkLocalBeacon {
     type Addr = SocketAddr;
 
-    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<SocketAddr> {
+    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<SocketAddr> {
         match decode_addr(bytes)? {
             SocketAddr::V4(_) => None,
             SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() => Some(SocketAddr::V6(
-                SocketAddrV6::new(*addr.ip(), addr.port(), 0, attachment.index()),
+                SocketAddrV6::new(*addr.ip(), addr.port(), 0, attachment.as_raw()),
             )),
             addr @ SocketAddr::V6(_) => Some(addr),
         }
     }
 
-    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
-        let index = attachment.index();
+    async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
+        let index = attachment.as_raw();
         let sender = self
             .state()
             .joined
@@ -193,7 +193,7 @@ impl Beacon for LinkLocalBeacon {
             state.joined.remove(&index);
             let _left = self.receiver.leave_multicast_v6(&GROUP, index);
             state.events.push_back(BeaconEvent::AttachmentDown {
-                attachment: Attachment::from_index(index),
+                attachment: AttachmentId::from_raw(index),
             });
         }
         for (index, link_local) in usable {
@@ -229,7 +229,7 @@ impl Beacon for LinkLocalBeacon {
             };
             if changed {
                 state.events.push_back(BeaconEvent::AttachmentUp {
-                    attachment: Attachment::from_index(index),
+                    attachment: AttachmentId::from_raw(index),
                     addrs: self.announced(link_local),
                     preference: interfaces::preference(&self.config.interface_preference, index),
                 });
@@ -258,7 +258,7 @@ impl Beacon for LinkLocalBeacon {
                     if state.joined.contains_key(&index) {
                         let bytes = buffer.get(..len).unwrap_or_default().to_vec();
                         state.events.push_back(BeaconEvent::Datagram {
-                            attachment: Attachment::from_index(index),
+                            attachment: AttachmentId::from_raw(index),
                             bytes,
                         });
                     }

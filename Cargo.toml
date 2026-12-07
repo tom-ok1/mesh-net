@@ -29,6 +29,7 @@ messaging-proto = { path = "messaging/messaging-proto" }
 messaging-runtime = { path = "messaging/messaging-runtime" }
 messaging-sim = { path = "messaging/messaging-sim" }
 messaging-node = { path = "messaging/messaging-node" }
+messaging-testkit = { path = "messaging/messaging-testkit" }
 coordination-proto = { path = "coordination/coordination-proto" }
 coordination-node = { path = "coordination/coordination-node" }
 coordination-ddil = { path = "coordination/coordination-ddil" }

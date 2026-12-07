@@ -111,7 +111,7 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
 #[tokio::test(start_paused = true)]
 async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_carries_its_queue()
 -> TestResult {
-    let preferred = Preference::new(5);
+    let preferred = Preference::from_raw(5);
     let segment = Segment::new(2)?;
     let on = |attachments: Vec<u32>, preferences: BTreeMap<u32, Preference>| Spec {
         attachments,
@@ -214,7 +214,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
         read += 1;
     }
     assert!(read > 0);
-    assert_eq!(read + status.notices_dropped, status.links_refused);
+    assert_eq!(read + status.notices_dropped, status.counters.links_refused);
     Ok(())
 }
 

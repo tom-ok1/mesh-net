@@ -16,16 +16,11 @@ futures-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-coordination-ddil.workspace = true
 prost.workspace = true
 messaging-link-memory.workspace = true
+messaging-testkit.workspace = true
 model-testkit.workspace = true
-tracing-subscriber = { workspace = true, features = ["fmt"] }
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util", "io-std", "io-util", "process", "signal"] }
-
-[[example]]
-name = "ddil_netns"
-test = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true

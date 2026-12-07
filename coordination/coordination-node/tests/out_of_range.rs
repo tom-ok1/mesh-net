@@ -2,7 +2,7 @@
 //! was reachable before coordination started: it takes the routes its messaging
 //! node already holds, and a Create the mesh refuses for want of a channel makes
 //! the task lost at once. The rows themselves (T1, T4, T6, T7) are judged by the
-//! in-process DDIL run in `tests/ddil.rs`, the engine rules in coordination-proto
+//! in-process DDIL run in coordination-ddil's `tests/ddil.rs`, the engine rules in coordination-proto
 //! and their multi-hop variants in coordination-sim. A is the author and C the
 //! owner. Every node runs over messaging-link-memory under paused tokio time with
 //! fast messaging timing, so a minute of grace costs no wall time.

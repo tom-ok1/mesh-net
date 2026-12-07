@@ -243,28 +243,93 @@ pub struct Counters {
     pub bodies_undecodable: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OwnedPhase {
+    Pending,
+    Running {
+        cancel_requested: bool,
+    },
+    Done {
+        at: Time,
+        outcome: Outcome,
+        cancel_requested: bool,
+    },
+}
+
+impl OwnedPhase {
+    fn of(state: TaskState, now: Time, cancel_requested: bool) -> Self {
+        match state {
+            TaskState::Pending => OwnedPhase::Pending,
+            TaskState::Running => OwnedPhase::Running { cancel_requested },
+            TaskState::Done(outcome) => OwnedPhase::Done {
+                at: now,
+                outcome,
+                cancel_requested,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Owned {
-    view: TaskView,
+    create: Create,
+    detail: Vec<u8>,
     deadline: Time,
-    done_at: Option<Time>,
+    phase: OwnedPhase,
 }
 
 impl Owned {
+    fn state(&self) -> TaskState {
+        match self.phase {
+            OwnedPhase::Pending => TaskState::Pending,
+            OwnedPhase::Running { .. } => TaskState::Running,
+            OwnedPhase::Done { outcome, .. } => TaskState::Done(outcome),
+        }
+    }
+
+    fn cancel_requested(&self) -> bool {
+        match self.phase {
+            OwnedPhase::Pending => false,
+            OwnedPhase::Running { cancel_requested }
+            | OwnedPhase::Done {
+                cancel_requested, ..
+            } => cancel_requested,
+        }
+    }
+
+    fn view(&self) -> TaskView {
+        TaskView {
+            id: self.create.task,
+            author: self.create.author,
+            owner: self.create.owner,
+            assignee: self.create.assignee.clone(),
+            kind: self.create.kind,
+            state: self.state(),
+            spec: self.create.spec.clone(),
+            detail: self.detail.clone(),
+            cancel_requested: self.cancel_requested(),
+            lost: false,
+        }
+    }
+
     fn forget_at(&self) -> Option<Time> {
-        self.done_at
-            .map(|done| done.plus_millis(TASK_RETENTION_MS).max(self.deadline))
+        match self.phase {
+            OwnedPhase::Pending | OwnedPhase::Running { .. } => None,
+            OwnedPhase::Done { at, .. } => {
+                Some(at.plus_millis(TASK_RETENTION_MS).max(self.deadline))
+            }
+        }
     }
 
     fn status(&self) -> TaskStatus {
         TaskStatus {
-            task: self.view.id,
-            author: self.view.author,
-            owner: self.view.owner,
-            assignee: self.view.assignee.clone(),
-            kind: self.view.kind,
-            state: self.view.state,
-            detail: self.view.detail.clone(),
+            task: self.create.task,
+            author: self.create.author,
+            owner: self.create.owner,
+            assignee: self.create.assignee.clone(),
+            kind: self.create.kind,
+            state: self.state(),
+            detail: self.detail.clone(),
         }
     }
 }
@@ -467,13 +532,13 @@ impl Engine {
     pub fn task(&self, id: &TaskId) -> Option<TaskView> {
         self.owned
             .get(id)
-            .map(|o| o.view.clone())
+            .map(Owned::view)
             .or_else(|| self.authored.get(id).map(Authored::view))
     }
 
     #[must_use]
     pub fn tasks(&self) -> Vec<TaskView> {
-        let mut all: Vec<TaskView> = self.owned.values().map(|o| o.view.clone()).collect();
+        let mut all: Vec<TaskView> = self.owned.values().map(Owned::view).collect();
         all.extend(self.authored.values().map(Authored::view));
         all
     }
@@ -482,8 +547,8 @@ impl Engine {
     pub fn pending(&self, now: Time) -> Vec<TaskView> {
         self.owned
             .values()
-            .filter(|o| o.view.state == TaskState::Pending && o.deadline > now)
-            .map(|o| o.view.clone())
+            .filter(|o| matches!(o.phase, OwnedPhase::Pending) && o.deadline > now)
+            .map(Owned::view)
             .collect()
     }
 
@@ -493,7 +558,6 @@ impl Engine {
         new: NewEntity,
     ) -> Result<EntityRecord, PublishError> {
         if let Some(held) = self.entity(now, &new.id)
-            && held.owner != self.me
             && held.owner < self.me
         {
             return Err(PublishError::OwnedElsewhere(held.owner));
@@ -726,7 +790,7 @@ impl Engine {
     }
 
     pub fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
-        let id = TaskId::from_bytes(*channel.as_bytes());
+        let id = TaskId::from_channel(channel);
         if self.authored.get(&id).is_some_and(|a| a.view.owner == peer) {
             self.make_lost(now, id);
         }
@@ -806,34 +870,31 @@ impl Engine {
     ) -> Result<TaskView, UpdateError> {
         self.fail_overdue(now);
         let owned = self.owned.get(&id).ok_or(UpdateError::UnknownTask)?;
-        let from = owned.view.state;
-        let allowed = match (from, state) {
-            (TaskState::Running, TaskState::Done(Outcome::Cancelled)) => {
-                owned.view.cancel_requested
+        let from = owned.state();
+        let allowed = match (owned.phase, state) {
+            (OwnedPhase::Running { cancel_requested }, TaskState::Done(Outcome::Cancelled)) => {
+                cancel_requested
             }
             (_, TaskState::Done(Outcome::Cancelled)) => false,
-            (TaskState::Pending | TaskState::Running, TaskState::Running | TaskState::Done(_)) => {
-                true
-            }
+            (
+                OwnedPhase::Pending | OwnedPhase::Running { .. },
+                TaskState::Running | TaskState::Done(_),
+            ) => true,
             _ => false,
         };
         if !allowed {
             return Err(UpdateError::InvalidTransition { from, to: state });
         }
-        if from == TaskState::Running && state == TaskState::Running && owned.view.detail == detail
-        {
-            return Ok(owned.view.clone());
+        if from == TaskState::Running && state == TaskState::Running && owned.detail == detail {
+            return Ok(owned.view());
         }
         let mut next = owned.clone();
-        next.view.state = state;
-        next.view.detail = detail;
+        next.phase = OwnedPhase::of(state, now, owned.cancel_requested());
+        next.detail = detail;
         let payload = Message::Status(next.status())
             .encode()
             .map_err(|_| UpdateError::TooLarge)?;
-        if state.is_done() {
-            next.done_at = Some(now);
-        }
-        let view = next.view.clone();
+        let view = next.view();
         let author = view.author;
         self.owned.insert(id, next);
         if author != self.me {
@@ -854,9 +915,9 @@ impl Engine {
     pub fn cancel_task(&mut self, now: Time, id: TaskId) -> Result<TaskView, CancelError> {
         self.fail_overdue(now);
         if let Some(owned) = self.owned.get(&id)
-            && owned.view.author == self.me
+            && owned.create.author == self.me
         {
-            if owned.view.state.is_done() {
+            if let OwnedPhase::Done { .. } = owned.phase {
                 return Err(CancelError::Ended);
             }
             self.owner_cancel(now, id);
@@ -907,14 +968,11 @@ impl Engine {
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         let entities = self.entities.values().map(|r| r.expires_at);
-        let owned = self.owned.values().filter_map(|o| {
-            if o.view.state == TaskState::Pending {
-                Some(o.deadline)
-            } else if self.has_request(o.view.id, Purpose::Done) {
-                None
-            } else {
-                o.forget_at()
-            }
+        let owned = self.owned.values().filter_map(|o| match o.phase {
+            OwnedPhase::Pending => Some(o.deadline),
+            OwnedPhase::Running { .. } | OwnedPhase::Done { .. } => o
+                .forget_at()
+                .filter(|_| !self.has_request(o.create.task, Purpose::Done)),
         });
         let authored = self.authored.values().filter_map(|a| match a.phase {
             Phase::Live { grace_until } => grace_until,
@@ -950,16 +1008,16 @@ impl Engine {
             .values()
             .filter(|o| {
                 o.forget_at().is_some_and(|t| t <= now)
-                    && !self.has_request(o.view.id, Purpose::Done)
+                    && !self.has_request(o.create.task, Purpose::Done)
             })
-            .map(|o| o.view.id)
+            .map(|o| o.create.task)
             .collect();
         for id in forgotten {
             if let Some(o) = self.owned.remove(&id)
-                && o.view.author != self.me
+                && o.create.author != self.me
             {
                 self.outputs.push_back(Output::CloseChannel {
-                    peer: o.view.author,
+                    peer: o.create.author,
                     channel: id.channel(),
                 });
             }
@@ -1034,7 +1092,7 @@ impl Engine {
         let Some(owned) = self.owned.get(&id) else {
             return;
         };
-        let author = owned.view.author;
+        let author = owned.create.author;
         if author == self.me {
             return;
         }
@@ -1071,14 +1129,17 @@ impl Engine {
         let overdue: Vec<TaskId> = self
             .owned
             .iter()
-            .filter(|(_, o)| o.view.state == TaskState::Pending && o.deadline <= now)
+            .filter(|(_, o)| matches!(o.phase, OwnedPhase::Pending) && o.deadline <= now)
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {
             if let Some(owned) = self.owned.get_mut(&id) {
-                owned.view.state = TaskState::Done(Outcome::Failed(Cause::Expired));
-                owned.done_at = Some(now);
-                let view = owned.view.clone();
+                owned.phase = OwnedPhase::Done {
+                    at: now,
+                    outcome: Outcome::Failed(Cause::Expired),
+                    cancel_requested: false,
+                };
+                let view = owned.view();
                 self.request_done(id);
                 self.event(Event::TaskChanged(view));
             }
@@ -1108,7 +1169,7 @@ impl Engine {
             return Message::Unknown(task);
         }
         if let Some(held) = self.owned.get(&task) {
-            if held.view.author == claimed {
+            if held.create.author == claimed {
                 return Message::Status(held.status());
             }
             self.diagnose(dropped(CreateDrop::OtherAuthor));
@@ -1142,7 +1203,7 @@ impl Engine {
             return Message::Unknown(task);
         }
         if let Some(held) = self.owned.get(&task) {
-            if held.view.author != claimed {
+            if held.create.author != claimed {
                 self.diagnose(dropped(CancelDrop::OtherAuthor));
                 return Message::Unknown(task);
             }
@@ -1210,26 +1271,14 @@ impl Engine {
         } else {
             TaskState::Pending
         };
-        let view = TaskView {
-            id: create.task,
-            author: create.author,
-            owner: self.me,
-            assignee: create.assignee,
-            kind: create.kind,
-            state,
-            spec: create.spec,
+        let owned = Owned {
+            create,
             detail: Vec::new(),
-            cancel_requested: false,
-            lost: false,
+            deadline: now.plus_millis(remaining_ms),
+            phase: OwnedPhase::of(state, now, false),
         };
-        self.owned.insert(
-            view.id,
-            Owned {
-                view: view.clone(),
-                deadline: now.plus_millis(remaining_ms),
-                done_at: state.is_done().then_some(now),
-            },
-        );
+        let view = owned.view();
+        self.owned.insert(view.id, owned);
         if view.author != self.me {
             self.outputs.push_back(Output::OpenChannel {
                 peer: view.author,
@@ -1251,21 +1300,31 @@ impl Engine {
         let Some(owned) = self.owned.get_mut(&id) else {
             return;
         };
-        match owned.view.state {
-            TaskState::Pending => {
-                owned.view.state = TaskState::Done(Outcome::Cancelled);
-                owned.done_at = Some(now);
-                let view = owned.view.clone();
+        match owned.phase {
+            OwnedPhase::Pending => {
+                owned.phase = OwnedPhase::Done {
+                    at: now,
+                    outcome: Outcome::Cancelled,
+                    cancel_requested: false,
+                };
+                let view = owned.view();
                 self.request_done(id);
                 self.event(Event::TaskChanged(view));
             }
-            TaskState::Running if !owned.view.cancel_requested => {
-                owned.view.cancel_requested = true;
-                let view = owned.view.clone();
+            OwnedPhase::Running {
+                cancel_requested: false,
+            } => {
+                owned.phase = OwnedPhase::Running {
+                    cancel_requested: true,
+                };
+                let view = owned.view();
                 self.event(Event::TaskChanged(view.clone()));
                 self.event(Event::TaskCancelRequested(view));
             }
-            TaskState::Running | TaskState::Done(_) => {}
+            OwnedPhase::Running {
+                cancel_requested: true,
+            }
+            | OwnedPhase::Done { .. } => {}
         }
     }
 

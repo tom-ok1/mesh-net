@@ -3,7 +3,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use messaging_link::{
-    Attachment, Beacon, Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
+    AttachmentId, Beacon, Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
     MAX_MESSAGE_LEN, NoBeacon, PeerKey, RawTransport,
 };
 
@@ -107,14 +107,14 @@ fn a_raw_transport_implemented_with_async_fns_opens_channels() {
 
 #[test]
 fn an_attachment_keeps_its_index() {
-    assert_eq!(Attachment::from_index(3).index(), 3);
+    assert_eq!(AttachmentId::from_raw(3).as_raw(), 3);
 }
 
 #[test]
 fn no_beacon_decodes_no_address() {
     let beacon = NoBeacon::<u16>::default();
     assert_eq!(
-        beacon.decode_addr(Attachment::from_index(1), b"anything"),
+        beacon.decode_addr(AttachmentId::from_raw(1), b"anything"),
         None
     );
 }

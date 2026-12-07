@@ -528,7 +528,7 @@ mod tests {
         let members = coordination_ddil::player::members(&[[1; 32], [2; 32]]).unwrap();
         let seed = [0xee; 32];
         let netns = spawn(
-            "/t/ddil_node",
+            "/t/ddil_netns",
             &scenario,
             1,
             &members,
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(
             netns.args.join(" "),
             format!(
-                "netns exec mddil-1-n1 /t/ddil_node node --index 1 --members {},{} --seed {} --log trace --listen [::]:7300",
+                "netns exec mddil-1-n1 /t/ddil_netns node --index 1 --members {},{} --seed {} --log trace --listen [::]:7300",
                 members[0],
                 members[1],
                 "ee".repeat(32)
@@ -548,7 +548,7 @@ mod tests {
         );
         let addresses = local_addresses(5, 47_300).unwrap();
         let local = spawn(
-            "/t/ddil_node",
+            "/t/ddil_netns",
             &scenario,
             1,
             &members,
@@ -556,7 +556,7 @@ mod tests {
             &Place::Loopback(addresses),
             LevelFilter::INFO,
         );
-        assert_eq!(local.program, "/t/ddil_node");
+        assert_eq!(local.program, "/t/ddil_netns");
         let tail = local
             .args
             .iter()

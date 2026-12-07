@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Config, Notices};
+use coordination_node::{Discovery, MeshConfig, Notices};
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
 use meshd::tap::Tap;
@@ -68,7 +68,7 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
         std::io::stdout().lock(),
         "ok: node {} would listen on {} and serve on {}",
         own.node,
-        run.listen,
+        run.quic.listen,
         run.socket.display()
     )?;
     Ok(())
@@ -153,24 +153,26 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let members = run.members()?;
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
-    let mut config = Config::new(seed, run.listen, run.mesh, run.issuer, members);
-    config.dial = run.dial;
-    config.discover = run.discover;
-    config.tuning = run.tuning;
-    let node = coordination_node::start(config).map_err(|e| failed("cannot start the node", &e))?;
+    let mut config = MeshConfig::new(seed, run.mesh, run.issuer, members);
+    config.neighbours = run.neighbours;
+    config.protocol = run.protocol;
+    config.runtime = run.runtime;
+    let discover = run.quic.discovery != Discovery::Off;
+    let node = coordination_node::start(&config, run.quic)
+        .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,
         node_id = %node.node_id,
         listen = %node.local_addr,
         socket = %socket.path().display(),
-        discover = run.discover,
+        discover,
         "meshd is serving"
     );
     let stopped = tokio::select! {
         ran = node.runner.run() => ran
             .map_err(|e| failed("the node failed", &e))
             .map(|()| "the node stopped"),
-        served = serve(node.handle, log, socket, std::future::pending()) => served
+        served = serve(node.handle, log, socket) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
         never = drain(node.notices) => match never {},

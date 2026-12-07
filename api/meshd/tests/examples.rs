@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use api_grpc::mesh::v1::{MessagingCounters, NodeStatus};
-use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
+use coordination_node::{Issuer, MeshConfig, MeshId, NodeId, QuicConfig, public_key};
 use meshd::Failure;
 use meshd::cli::{Command, parse};
 use meshd::config::{File, resolve};
@@ -11,18 +11,12 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let issuer = Issuer::from_seed([9; 32]);
     let mesh = MeshId::from_bytes([1; 16]);
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
-    let config = Config::new(
-        [7; 32],
-        "[::]:7300".parse()?,
-        mesh,
-        issuer.public_key(),
-        vec![me],
-    );
-    let node = coordination_node::start(config)?;
+    let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
+    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
     let socket = meshd::Socket::bind("/run/meshd.sock")?;
     tokio::select! {
         ran = node.runner.run() => ran?,
-        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket, std::future::pending()) => served?,
+        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket) => served?,
     }
     Ok(())
 }
@@ -72,9 +66,9 @@ fn a_flag_wins_over_the_config_file_and_the_file_over_the_defaults() -> Result<(
         ..Layer::default()
     };
     let run = resolve(flags, None, Some(("meshd.toml".as_ref(), file)))?;
-    assert_eq!(run.listen, "[::]:7400".parse()?);
-    assert_eq!(run.tuning.neighbours.max_neighbors, 4);
-    assert_eq!(run.tuning.protocol.hello_interval_ms, 1_000);
+    assert_eq!(run.quic.listen, "[::]:7400".parse()?);
+    assert_eq!(run.neighbours.max_neighbors, 4);
+    assert_eq!(run.protocol.hello_interval_ms, 1_000);
     Ok(())
 }
 

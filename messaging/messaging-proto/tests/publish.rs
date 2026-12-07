@@ -3,7 +3,6 @@
 //! LSAs, and inspecting what it emits.
 
 pub mod common;
-mod members;
 pub mod node_side;
 
 use std::collections::BTreeSet;
@@ -11,8 +10,7 @@ use std::collections::BTreeSet;
 use common::{Harness, Output, RUN, TestResult, pattern, topic};
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW,
-    TooManySubscriptions,
+    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, RequestError,
 };
 use messaging_wire::{
     Frame, LsaBody, MAX_SUBSCRIPTIONS, NodeId, Pattern, Payload, Publish, Signature, Subscriptions,
@@ -389,13 +387,13 @@ fn forged_untrusted_and_echoed_publishes_are_neither_delivered_nor_forwarded() -
     moved.body.topic = topic("elsewhere")?;
     h.receive(2, &Frame::Publish(moved));
 
-    let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
+    let stranger = NodeKey::new([99; 32], &messaging_testkit::members(&[99])?)?;
     let untrusted = stranger
         .sign_publish(5, topic("seven")?, Payload::default(), 10)
         .into_publish();
     h.receive(1, &Frame::Publish(untrusted));
 
-    let me = NodeKey::new([1; 32], &members::members(&[1])?)?;
+    let me = NodeKey::new([1; 32], &messaging_testkit::members(&[1])?)?;
     let echo = me
         .sign_publish(5, topic("seven")?, Payload::default(), 10)
         .into_publish();
@@ -542,7 +540,7 @@ fn the_limit_counts_held_patterns_and_subscribing_twice_holds_one() -> TestResul
     assert_eq!(h.node.subscriptions().count(), MAX_SUBSCRIPTIONS);
     assert_eq!(
         h.node.subscribe(h.now, pattern("one-more")?),
-        Err(TooManySubscriptions)
+        Err(RequestError::TooManySubscriptions)
     );
     h.settle();
     let advertised = sent_lsas(&h.drain());

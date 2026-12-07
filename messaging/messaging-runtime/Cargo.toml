@@ -18,6 +18,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 model-testkit.workspace = true
+messaging-testkit.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
 [lints]

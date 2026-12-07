@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Event, Preference, Sim, Violation};
+use messaging_sim::{Event, Preference, Sim, SplitMix64, Violation};
 use messaging_wire::{Frame, NeighborList, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -487,15 +487,11 @@ const FAULT_SEEDS: u64 = 500;
 const FAULTS: usize = 12;
 
 /// A seeded draw for [`faults_on_parallel_links`].
-struct Draw(u64);
+struct Draw(SplitMix64);
 
 impl Draw {
     fn below(&mut self, bound: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let z = self.0.next_u64();
         usize::try_from(z % u64::try_from(bound.max(1)).unwrap_or(1)).unwrap_or(0)
     }
 
@@ -684,7 +680,7 @@ impl Faulted {
 /// down each link that is down, so that no link comes back after it; then every node
 /// must hold the newest LSAs within [`HEALED_MS`].
 fn faults_on_parallel_links(seed: u64, faults: usize) -> Result<(), String> {
-    let mut draw = Draw(seed);
+    let mut draw = Draw(SplitMix64::new(seed));
     let n = 2 + draw.below(4);
     let mut sim = at(seed, Sim::new(seed, n, NO_REFRESH))?;
     let mut links: Vec<(LinkId, usize, usize)> =

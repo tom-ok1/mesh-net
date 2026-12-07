@@ -227,8 +227,8 @@ impl Timeline {
             let _ = writeln!(
                 text,
                 "node {i}: links_ended_full_queue {}, frames_unsent_at_link_end {}, retransmissions {}, pending {}",
-                status.links_ended_full_queue,
-                status.frames_unsent_at_link_end,
+                status.counters.links_ended_full_queue,
+                status.counters.frames_unsent_at_link_end,
                 status.counters.request_retransmissions,
                 status.pending_requests
             );
@@ -397,6 +397,7 @@ async fn a_60_kib_notification_being_sent_when_a_stall_ends_the_9k6_link_is_coun
         .first()
         .ok_or("no node 0")?
         .status()
+        .counters
         .frames_unsent_at_link_end;
     assert!(unsent >= 1, "the notification was not counted\n{summary}");
     Ok(())

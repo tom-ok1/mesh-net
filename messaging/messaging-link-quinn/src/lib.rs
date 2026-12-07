@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
@@ -21,7 +22,7 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
+    AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
     LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
@@ -83,7 +84,7 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-pub const DEFAULT_SEND_WINDOW: u64 = 1024 * 1024;
+pub const DEFAULT_SEND_WINDOW: NonZeroU64 = NonZeroU64::new(1024 * 1024).unwrap();
 
 pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS - 1) * QUIC_DATAGRAM;
 
@@ -92,7 +93,7 @@ const QUIC_DATAGRAM: u64 = 1_200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuinnConfig {
-    pub send_window: u64,
+    pub send_window: NonZeroU64,
     pub interface_preference: BTreeMap<String, Preference>,
 }
 
@@ -169,10 +170,6 @@ impl QuinnTransport {
     pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
         self.endpoint.local_addr().map_err(SetupError::new)
     }
-
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
-    }
 }
 
 #[derive(Clone)]
@@ -180,14 +177,14 @@ struct Links {
     server_crypto: Arc<QuicServerConfig>,
     client_crypto: Arc<QuicClientConfig>,
     idle_timeout: quinn::IdleTimeout,
-    send_window: u64,
+    send_window: NonZeroU64,
     interface_preference: Arc<BTreeMap<String, Preference>>,
 }
 
 impl Links {
     fn preference(&self, connection: &Connection) -> Preference {
         attachment_of(connection.remote_address()).map_or_else(Preference::default, |attachment| {
-            interfaces::preference(&self.interface_preference, attachment.index())
+            interfaces::preference(&self.interface_preference, attachment.as_raw())
         })
     }
 
@@ -200,7 +197,7 @@ impl Links {
         transport.max_concurrent_bidi_streams(handshake_streams_from_peer.into());
         transport.max_concurrent_uni_streams((Lane::COUNT - 1).into());
         transport.max_idle_timeout(Some(self.idle_timeout));
-        transport.send_window(self.send_window);
+        transport.send_window(self.send_window.get());
         transport.mtu_discovery_config(None);
         transport.initial_rtt(INITIAL_RTT);
         transport.congestion_controller_factory(Arc::new(factory));
@@ -395,10 +392,10 @@ fn link(
     }
 }
 
-fn attachment_of(remote: SocketAddr) -> Option<Attachment> {
+fn attachment_of(remote: SocketAddr) -> Option<AttachmentId> {
     match remote {
         SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() && addr.scope_id() != 0 => {
-            Some(Attachment::from_index(addr.scope_id()))
+            Some(AttachmentId::from_raw(addr.scope_id()))
         }
         _ => None,
     }

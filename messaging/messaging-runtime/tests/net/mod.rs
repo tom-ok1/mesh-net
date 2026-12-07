@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
+    AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
     LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_proto::{
@@ -197,7 +197,7 @@ impl Transport for MemTransport {
         if net.untrusted.contains(&pair) {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
-        let attachment = net.attachment.map(Attachment::from_index);
+        let attachment = net.attachment.map(AttachmentId::from_raw);
         let preference = net.preference;
         let remote = Link {
             peer: me,

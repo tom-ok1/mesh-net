@@ -63,7 +63,7 @@ impl Harness {
 
     fn started(n: u8, protocol: Config, started_ms: u64, run: u64) -> TestResult<Self> {
         let seeds: Vec<u8> = (1..=n).collect();
-        let trusted = crate::members::members(&seeds)?;
+        let trusted = messaging_testkit::members(&seeds)?;
         let keys: Vec<NodeKey> = seeds
             .iter()
             .map(|s| NodeKey::new([*s; 32], &trusted))

@@ -42,7 +42,7 @@ DDIL runs:
   ddil [--seeds N] --partition K/N
                    share K of N of its cells, added to target/verify/ddil; no table
   ddil --table     the table of the cells already in target/verify/ddil
-  ddil-netns       builds the examples ddil_node and ddil_netns and runs the netns harness
+  ddil-netns       builds the example ddil_netns and runs it as the netns harness and its nodes
                    (Linux, sudo -E when not root)
   ddil-netns --partition K/N
                    the same, playing share K of N of the netns run's cells (the CI jobs
@@ -129,7 +129,7 @@ pub(crate) const CONTRACT_CRATES: [&str; 2] = ["messaging-node", "messaging-sim"
 
 /// The messaging crates a crate of a higher layer may use in its tests only: as a dev
 /// dependency, never a normal or build one.
-pub(crate) const DEV_CONTRACT_CRATES: [&str; 1] = ["messaging-link-memory"];
+pub(crate) const DEV_CONTRACT_CRATES: [&str; 2] = ["messaging-link-memory", "messaging-testkit"];
 
 /// Workspace members that belong to no layer.
 pub(crate) const TOOLING_CRATES: [&str; 2] = ["xtask", "harness-canary"];

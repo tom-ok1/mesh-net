@@ -4,25 +4,20 @@
 //! streams a running meshd's log, at the level its own filter asks for, while it
 //! runs and no longer.
 
-mod common;
+pub mod common;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
-use api_grpc::mesh::v1::mesh_client::MeshClient;
 use serde_json::Value;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::unix::pipe;
-use tokio::process::{Child, ChildStderr, Command};
-use tonic::transport::{Channel, Endpoint};
+use tokio::process::{Child, Command};
 
-use common::{SEED, TestResult, hex, scratch};
-
-const DEADLINE: Duration = Duration::from_secs(30);
+use common::{DEADLINE, MESH, SEED, TestResult, command, connect, hex, issuer, line_with, scratch};
 
 /// ENXIO (6 on Linux and macOS): a FIFO opened to write, without blocking, that no
 /// process has open to read.
@@ -37,8 +32,8 @@ fn membership() -> TestResult<Vec<String>> {
 
 /// The arguments that make each seed of `nodes` the node of its number in one mesh.
 fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
-    let issuer = coordination_node::Issuer::from_seed([0xee; 32]);
-    let mesh = coordination_node::MeshId::from_bytes([0x4d; 16]);
+    let issuer = issuer();
+    let mesh = MESH;
     let mut args = vec![
         "--mesh".to_owned(),
         mesh.to_string(),
@@ -59,8 +54,7 @@ fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
 
 /// A `meshd run` on a socket in its own scratch directory, its stderr piped.
 struct Daemon {
-    child: Child,
-    stderr: Lines<BufReader<ChildStderr>>,
+    process: common::Daemon,
     socket: PathBuf,
     dir: PathBuf,
 }
@@ -98,28 +92,20 @@ impl Daemon {
     ) -> TestResult<Self> {
         let seed = dir.join("seed");
         let socket = dir.join("meshd.sock");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
-        command
-            .args(["run", "--seed-file"])
-            .arg(&seed)
-            .args(["--listen", "127.0.0.1:0", "--socket"])
-            .arg(&socket)
-            .arg("--no-discover")
-            .args(members)
-            .args(extra)
-            .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(filter) = rust_log {
-            command.env("RUST_LOG", filter);
-        }
-        let mut child = command.spawn()?;
-        let stderr = child.stderr.take().ok_or("no stderr")?;
+        let mut args = vec![
+            OsStr::new("--seed-file"),
+            seed.as_os_str(),
+            OsStr::new("--listen"),
+            OsStr::new("127.0.0.1:0"),
+            OsStr::new("--socket"),
+            socket.as_os_str(),
+            OsStr::new("--no-discover"),
+        ];
+        args.extend(members.iter().map(OsStr::new));
+        args.extend(extra.iter().map(OsStr::new));
+        let process = common::Daemon::run(&args, rust_log)?;
         Ok(Self {
-            child,
-            stderr: BufReader::new(stderr).lines(),
+            process,
             socket,
             dir,
         })
@@ -127,7 +113,8 @@ impl Daemon {
 
     /// Reads stderr until a line holds every one of `needles`, and returns it.
     async fn line_with(&mut self, needles: &[&str]) -> TestResult<String> {
-        line_with(&mut self.stderr, needles).await
+        let (line, _) = self.process.line_with(needles).await?;
+        Ok(line)
     }
 
     /// Opens the seed FIFO of [`Daemon::start_on_a_fifo`] and writes the seed in it.
@@ -153,7 +140,7 @@ impl Daemon {
 
     /// Sends the signal `name` (`INT`, `TERM`) to meshd.
     fn kill(&self, name: &str) -> TestResult {
-        let pid = self.child.id().ok_or("meshd already exited")?;
+        let pid = self.process.child.id().ok_or("meshd already exited")?;
         let killed = std::process::Command::new("kill")
             .args([&format!("-{name}"), &pid.to_string()])
             .status()?;
@@ -164,9 +151,13 @@ impl Daemon {
     /// Waits for meshd to exit, asserts that it exited successfully and removed its
     /// socket, and returns what it wrote on stderr until then.
     async fn exit(mut self) -> TestResult<String> {
-        let status = tokio::time::timeout(DEADLINE, self.child.wait()).await??;
+        let status = tokio::time::timeout(DEADLINE, self.process.child.wait()).await??;
         let mut rest = String::new();
-        self.stderr.into_inner().read_to_string(&mut rest).await?;
+        self.process
+            .stderr
+            .into_inner()
+            .read_to_string(&mut rest)
+            .await?;
         let socket_left = self.socket.exists();
         drop(std::fs::remove_dir_all(&self.dir));
         assert!(status.success(), "{status}: {rest}");
@@ -178,31 +169,6 @@ impl Daemon {
     async fn terminate(self) -> TestResult<String> {
         self.kill("TERM")?;
         self.exit().await
-    }
-}
-
-/// Reads `lines` until one holds every one of `needles`, and returns it.
-async fn line_with<R: AsyncRead + Unpin>(
-    lines: &mut Lines<BufReader<R>>,
-    needles: &[&str],
-) -> TestResult<String> {
-    let mut seen = String::new();
-    let found = tokio::time::timeout(DEADLINE, async {
-        while let Some(line) = lines.next_line().await? {
-            if needles.iter().all(|n| line.contains(n)) {
-                return Ok(Some(line));
-            }
-            seen.push_str(&line);
-            seen.push('\n');
-        }
-        Ok::<_, std::io::Error>(None)
-    })
-    .await;
-    match found {
-        Ok(Ok(Some(line))) => Ok(line),
-        Ok(Ok(None)) => Err(format!("the output ended without {needles:?}:\n{seen}").into()),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(format!("no line with {needles:?} in time:\n{seen}").into()),
     }
 }
 
@@ -279,11 +245,8 @@ async fn rust_log_at_debug_shows_each_client_stream_open_and_close() -> TestResu
     let mut daemon = Daemon::start("streams", Some("meshd=debug"), &[])?;
     let socket = path(&daemon.socket);
     daemon.line_with(&["serving", &socket]).await?;
-    let channel = Endpoint::from_shared(format!("unix:{socket}"))?
-        .connect()
-        .await?;
-    let mut client = MeshClient::new(channel);
-    let mut events = client
+    let mut events = connect(&daemon.socket)
+        .await?
         .subscribe(pb::SubscribeRequest {
             pattern: "drone/**".into(),
             known_types: vec![],
@@ -305,9 +268,9 @@ async fn rust_log_at_debug_shows_each_client_stream_open_and_close() -> TestResu
 #[tokio::test]
 async fn a_filter_meshd_cannot_read_ends_it_with_the_reason() -> TestResult {
     let mut daemon = Daemon::start("bad-filter", None, &["--log-filter", "meshd=loud"])?;
-    let status = tokio::time::timeout(DEADLINE, daemon.child.wait()).await??;
+    let status = tokio::time::timeout(DEADLINE, daemon.process.child.wait()).await??;
     let mut reason = String::new();
-    while let Some(line) = daemon.stderr.next_line().await? {
+    while let Some(line) = daemon.process.stderr.next_line().await? {
         reason.push_str(&line);
     }
     drop(std::fs::remove_dir_all(&daemon.dir));
@@ -319,11 +282,8 @@ async fn a_filter_meshd_cannot_read_ends_it_with_the_reason() -> TestResult {
 
 /// `meshd logs <args>` with its stdout and stderr piped; killed when dropped.
 fn logs(args: &[&str]) -> TestResult<Child> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
-        .arg("logs")
+    Ok(Command::from(command(&["logs"]))
         .args(args)
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -347,13 +307,6 @@ fn named<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-async fn client(socket: &Path) -> TestResult<MeshClient<Channel>> {
-    let channel = Endpoint::from_shared(format!("unix:{}", socket.display()))?
-        .connect()
-        .await?;
-    Ok(MeshClient::new(channel))
-}
-
 /// Two meshd of one mesh, B dialing A, each logging at info, once B holds a record
 /// A published, so that A knows B subscribes; and B's subscription.
 struct Pair {
@@ -366,12 +319,7 @@ impl Pair {
     async fn start(name: &str) -> TestResult<Self> {
         let members = membership_of(&[(SEED, 7), (OTHER_SEED, 8)])?;
         let mut a = Daemon::member(&format!("{name}-a"), SEED, &members, &[])?;
-        let serving = a.line_with(&["meshd is serving"]).await?;
-        let listen = serving
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("listen="))
-            .ok_or_else(|| format!("no listen address in {serving}"))?
-            .to_owned();
+        let listen = a.process.listen().await?;
         let mut b = Daemon::member(
             &format!("{name}-b"),
             OTHER_SEED,
@@ -379,7 +327,7 @@ impl Pair {
             &["--dial", &listen],
         )?;
         b.line_with(&["link up"]).await?;
-        let mut subscription = client(&b.socket)
+        let mut subscription = connect(&b.socket)
             .await?
             .subscribe(pb::SubscribeRequest {
                 pattern: "drone/**".into(),
@@ -387,7 +335,7 @@ impl Pair {
             })
             .await?
             .into_inner();
-        let mut publisher = client(&a.socket).await?;
+        let mut publisher = connect(&a.socket).await?;
         let mut probe = tokio::time::interval(Duration::from_millis(100));
         tokio::time::timeout(DEADLINE, async {
             loop {
@@ -439,7 +387,7 @@ async fn logs_prints_debug_of_its_filter_for_its_time_while_stderr_stays_at_info
         "3s",
         "--json",
     ])?;
-    let mut publisher = client(&pair.a.socket).await?;
+    let mut publisher = connect(&pair.a.socket).await?;
     let mut every = tokio::time::interval(Duration::from_millis(100));
     let output = tokio::time::timeout(DEADLINE, async {
         let ended = watching.wait_with_output();

@@ -34,7 +34,6 @@
 //! below it, the loss BBR tolerates. At 100 Mbit/s late by 25 ms the limit counts the
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
 
-mod common;
 pub mod netem;
 
 use std::cell::{Cell, RefCell};
@@ -42,6 +41,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -372,10 +372,10 @@ async fn relay(
 
 fn transport(seed: u8, send_window: Option<u64>) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let trusted = common::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     let mut config = QuinnConfig::default();
     if let Some(bytes) = send_window {
-        config.send_window = bytes;
+        config.send_window = NonZeroU64::try_from(bytes)?;
     }
     Ok(QuinnTransport::bind_with(
         addr, [seed; 32], &trusted, config,
@@ -499,7 +499,7 @@ enum Stock {
 /// An endpoint of quinn as it comes, with the controller `stock`, and the
 /// configuration it dials with. Only the keys are the mesh's.
 fn stock_endpoint(seed: u8, stock: Stock) -> TestResult<(quinn::Endpoint, quinn::ClientConfig)> {
-    let trusted = common::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     let tls = messaging_link_tls::tls_configs([seed; 32], &trusted, b"stock")?;
     let mut transport = quinn::TransportConfig::default();
     match stock {

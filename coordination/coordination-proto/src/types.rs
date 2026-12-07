@@ -176,6 +176,11 @@ impl TaskId {
     }
 
     #[must_use]
+    pub const fn from_channel(channel: ChannelId) -> Self {
+        Self(*channel.as_bytes())
+    }
+
+    #[must_use]
     pub const fn channel(&self) -> ChannelId {
         ChannelId::from_bytes(self.0)
     }

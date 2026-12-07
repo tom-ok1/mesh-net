@@ -640,7 +640,11 @@ async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> 
         drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
     }
     assert_eq!(
-        running.status(0).ok_or("no node")?.links_ended_full_queue,
+        running
+            .status(0)
+            .ok_or("no node")?
+            .counters
+            .links_ended_full_queue,
         1
     );
     running.advance(20).await?;
@@ -688,7 +692,10 @@ async fn a_link_ended_at_a_full_writer_queue_warns_and_closes_with_full_queue() 
     for _ in 0..8 {
         drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
     }
-    assert_eq!(running.status(0).unwrap().links_ended_full_queue, 1);
+    assert_eq!(
+        running.status(0).unwrap().counters.links_ended_full_queue,
+        1
+    );
 
     let seen = capture.seen();
     let (at, span) = link_span(&seen, ids[0], ids[1], 0).unwrap();
@@ -736,7 +743,11 @@ async fn a_publish_replaced_while_it_waited_for_a_peer_debugs_naming_the_peer_an
             .publish(Topic::new(b"one".to_vec())?, b"x".to_vec())
             .unwrap();
     }
-    let dropped = running.status(0).ok_or("no node")?.publishes_dropped;
+    let dropped = running
+        .status(0)
+        .ok_or("no node")?
+        .counters
+        .publishes_dropped;
     assert!(dropped > 0, "no publish was replaced");
 
     let seen = capture.seen();
@@ -798,14 +809,17 @@ async fn a_publish_dropped_at_the_byte_limit_for_a_peer_warns_with_full_queue() 
     }
     let status = running.status(0).ok_or("no node")?;
     assert!(status.adjacent.contains(&ids[1]), "the link ended");
-    assert!(status.publishes_dropped > 0, "{status:?}");
+    assert!(status.counters.publishes_dropped > 0, "{status:?}");
 
     let seen = capture.seen();
     let warned: Vec<_> = seen
         .events_saying("publish dropped")
         .filter(|e| e.level == Level::WARN)
         .collect();
-    assert_eq!(u64::try_from(warned.len())?, status.publishes_dropped);
+    assert_eq!(
+        u64::try_from(warned.len())?,
+        status.counters.publishes_dropped
+    );
     let (me, origin, peer) = (ids[0].to_string(), ids[0].to_string(), ids[1].to_string());
     for event in &warned {
         assert_eq!(
@@ -876,7 +890,7 @@ async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> 
         (Level::WARN, Some(link), Some("1"))
     );
     assert_eq!(
-        status.frames_unsent_at_link_end,
+        status.counters.frames_unsent_at_link_end,
         field("frames")? + 1,
         "{status:?}"
     );
@@ -956,7 +970,9 @@ async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes(
     running.start(Box::new(plan.plain(2, vec![0])?));
     assert!(
         running
-            .until(2_000, |r| r.status(0).is_some_and(|s| s.links_refused > 0))
+            .until(2_000, |r| r
+                .status(0)
+                .is_some_and(|s| s.counters.links_refused > 0))
             .await?
     );
 

@@ -2,8 +2,6 @@
 //! gives the interface the link runs over, else the default, 0. Each end reads its own
 //! table. The scoped links run over macOS `lo0`, which has `fe80::1`.
 
-mod common;
-
 use std::net::{Ipv6Addr, SocketAddr};
 
 use messaging_link::{Preference, Transport};
@@ -17,9 +15,9 @@ fn transport(seed: u8, table: &[(&str, i32)]) -> TestResult<QuinnTransport> {
     let mut config = QuinnConfig::default();
     config.interface_preference = table
         .iter()
-        .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
+        .map(|&(name, preference)| (name.to_owned(), Preference::from_raw(preference)))
         .collect();
-    let trusted = common::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     Ok(QuinnTransport::bind_with(
         "[::]:0".parse()?,
         [seed; 32],
@@ -50,12 +48,12 @@ async fn a_link_over_a_listed_interface_carries_its_preference_and_one_over_an_u
         (
             &[("en0", 3)][..],
             &[("lo0", 7), ("en0", 3)][..],
-            (Preference::default(), Preference::new(7)),
+            (Preference::default(), Preference::from_raw(7)),
         ),
         (
             &[("lo0", -4)][..],
             &[][..],
-            (Preference::new(-4), Preference::default()),
+            (Preference::from_raw(-4), Preference::default()),
         ),
     ] {
         let dialer = transport(1, dialer_table)?;

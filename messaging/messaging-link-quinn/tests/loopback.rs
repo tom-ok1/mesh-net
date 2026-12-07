@@ -1,7 +1,5 @@
 //! Real QUIC handshakes over 127.0.0.1.
 
-mod common;
-
 use std::net::SocketAddr;
 
 use messaging_identity::public_key;
@@ -20,7 +18,7 @@ fn key(seed: u8) -> PeerKey {
 
 fn transport(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let trusted = common::members(trusted)?;
+    let trusted = messaging_testkit::members(trusted)?;
     Ok(QuinnTransport::bind(addr, [seed; 32], &trusted)?)
 }
 
@@ -159,7 +157,7 @@ async fn oversized_message_is_refused_before_sending() {
 }
 
 fn transport_at(addr: &str, seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
-    let trusted = common::members(trusted)?;
+    let trusted = messaging_testkit::members(trusted)?;
     Ok(QuinnTransport::bind(addr.parse()?, [seed; 32], &trusted)?)
 }
 
@@ -248,7 +246,7 @@ async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachme
         tokio::time::timeout(PATIENCE, from.connect(&scoped)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
-    let on_lo0 = Some(messaging_link::Attachment::from_index(lo0));
+    let on_lo0 = Some(messaging_link::AttachmentId::from_raw(lo0));
     assert_eq!(dialed.unwrap().unwrap().attachment, on_lo0, "dialer");
     assert_eq!(accepted.unwrap().unwrap().attachment, on_lo0, "listener");
 }

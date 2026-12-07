@@ -15,7 +15,7 @@ const SMALLEST_PACKET_BYTES: u64 = 64;
 pub(crate) fn limit(queue_bytes: usize) -> u64 {
     let radio = u64::try_from(queue_bytes.div_ceil(PACKET_BYTES)).unwrap_or(u64::MAX);
     radio
-        .max(DEFAULT_SEND_WINDOW.div_ceil(SMALLEST_PACKET_BYTES))
+        .max(DEFAULT_SEND_WINDOW.get().div_ceil(SMALLEST_PACKET_BYTES))
         .max(1)
 }
 
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn the_limit_holds_the_send_window_in_the_smallest_packets_at_every_rate() {
-        assert_eq!(DEFAULT_SEND_WINDOW, 1_024 * 1_024);
+        assert_eq!(DEFAULT_SEND_WINDOW.get(), 1_024 * 1_024);
         assert_eq!(
             limit(1_200),
             16_384,

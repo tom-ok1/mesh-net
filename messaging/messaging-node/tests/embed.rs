@@ -242,7 +242,7 @@ async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and
             let status = running.nodes[0].status();
             assert_eq!(status.adjacent, vec![ids[1]], "the limit was exceeded");
             if status.reachable.contains(&ids[2]) {
-                assert!(status.links_refused >= 1, "{status:?}");
+                assert!(status.counters.links_refused >= 1, "{status:?}");
                 break;
             }
             running.advance(PROBE_MS).await?;

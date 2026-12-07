@@ -15,13 +15,8 @@ pub struct Status {
     pub known: Vec<NodeId>,
     pub discovered: Vec<NodeId>,
     pub subscriptions: usize,
-    pub publishes_without_subscriber: u64,
-    pub publishes_dropped: u64,
-    pub links_refused: u64,
     pub notices_dropped: u64,
     pub announcements_dropped: u64,
-    pub links_ended_full_queue: u64,
-    pub frames_unsent_at_link_end: u64,
     pub counters: Counters,
     pub pending_requests: usize,
     pub open_channels: usize,
@@ -42,6 +37,36 @@ pub struct LinkSample {
     pub lost_packets: u64,
     pub congestion_window: u64,
     pub mtu: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachmentId(u32);
+
+impl AttachmentId {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Preference(i32);
+
+impl Preference {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
