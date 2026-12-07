@@ -2,7 +2,7 @@
 //! harness binary; the scenarios, checkers and table live in coordination-ddil.
 //!
 //! - `ddil [--seeds N]`: the in-process run, all of it. It plays every cell of the
-//!   matrix (the `cells::` tests of coordination-node's `ddil` target, ignored ones
+//!   matrix (the `cells::` tests of coordination-ddil's `ddil` target, ignored ones
 //!   included) with reports on and `N` seeds, then `cells::the_table`, which folds the
 //!   cells into one table and compares it with `harness/ddil-expectations.txt`. It
 //!   prints the table and fails on any difference.
@@ -11,8 +11,8 @@
 //! - `ddil --table`: `cells::the_table` alone, over the cell files already in
 //!   `target/verify/ddil`. CI plays the shares in jobs of their own and then the
 //!   table in one job.
-//! - `ddil-netns`: builds the examples `ddil_node` and `ddil_netns` and runs the
-//!   harness, under `sudo -E` on Linux when not root.
+//! - `ddil-netns`: builds the example `ddil_netns` and runs it as the harness and as
+//!   every node, under `sudo -E` on Linux when not root.
 //! - `ddil-netns --partition K/N`: the same, the harness playing share K of N of the
 //!   cells of the netns run. Each share is the whole verdict on its cells, so no job
 //!   folds them; CI plays four.
@@ -89,7 +89,7 @@ fn test_args(nextest: bool, table: bool) -> Vec<&'static str> {
             "nextest",
             "run",
             "-p",
-            "coordination-node",
+            "coordination-ddil",
             "--test",
             TARGET,
             "--run-ignored",
@@ -100,7 +100,7 @@ fn test_args(nextest: bool, table: bool) -> Vec<&'static str> {
             "-E",
         ]
     } else {
-        vec!["test", "-p", "coordination-node", "--test", TARGET, "--"]
+        vec!["test", "-p", "coordination-ddil", "--test", TARGET, "--"]
     };
     match (nextest, table) {
         (true, false) => args.push("test(/^cells::/) - test(=cells::the_table)"),
@@ -264,24 +264,25 @@ fn netns_command(
 
 pub(crate) fn netns(root: &Path, args: &[&str]) -> Outcome {
     let share = parse_netns(args)?;
-    eprintln!("==> ddil-netns: build the examples");
+    eprintln!("==> ddil-netns: build the example");
     cargo_with(
         root,
         &[
             "build",
             "-p",
-            "coordination-node",
-            "--example",
-            "ddil_node",
+            "coordination-ddil",
             "--example",
             "ddil_netns",
         ],
         &[],
     )?;
-    let examples = target_dir(root).join("debug").join("examples");
+    let program = target_dir(root)
+        .join("debug")
+        .join("examples")
+        .join("ddil_netns");
     let command = netns_command(
-        &examples.join("ddil_netns"),
-        &examples.join("ddil_node"),
+        &program,
+        &program,
         &target_dir(root).join("verify").join("ddil-netns"),
         cfg!(target_os = "linux") && !is_root(),
         share,
@@ -366,7 +367,7 @@ mod tests {
                 "nextest",
                 "run",
                 "-p",
-                "coordination-node",
+                "coordination-ddil",
                 "--test",
                 "ddil",
                 "--run-ignored",
@@ -386,7 +387,7 @@ mod tests {
     fn the_netns_harness_gets_its_node_and_report_and_sudo_when_asked() {
         let command = netns_command(
             Path::new("t/ddil_netns"),
-            Path::new("t/ddil_node"),
+            Path::new("t/ddil_netns"),
             Path::new("t/verify/ddil-netns"),
             true,
             None,
@@ -398,7 +399,7 @@ mod tests {
                 "-E",
                 "t/ddil_netns",
                 "--node",
-                "t/ddil_node",
+                "t/ddil_netns",
                 "--report",
                 "t/verify/ddil-netns"
             ]
@@ -415,7 +416,7 @@ mod tests {
         assert_eq!(
             netns_command(
                 Path::new("t/ddil_netns"),
-                Path::new("t/ddil_node"),
+                Path::new("t/ddil_netns"),
                 Path::new("t/verify/ddil-netns"),
                 true,
                 share,
@@ -425,7 +426,7 @@ mod tests {
                 "-E",
                 "t/ddil_netns",
                 "--node",
-                "t/ddil_node",
+                "t/ddil_netns",
                 "--report",
                 "t/verify/ddil-netns",
                 "--partition",

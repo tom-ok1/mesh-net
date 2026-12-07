@@ -32,6 +32,20 @@ jobs:
       - name: cargo xtask ci-gate
         run: cargo xtask ci-gate
 
+  # The tests of `cargo xtask ci` that measure against the real clock over real sockets,
+  # alone on their runner: a test beside them would measure them, and their failure
+  # leaves the verdict of the gate's tests standing.
+  real-clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+        with:
+          nextest: "true"
+      - name: cargo xtask real-clock
+        run: cargo xtask real-clock
+
   # The 100-node simulations of `cargo xtask ci`, in four shares that together are
   # every one of them. In the gate they passed its 30 minutes.
   simulations:
@@ -124,7 +138,7 @@ jobs:
         share: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # It builds the examples from the dependencies `ddil-cells` builds, so it
+      # It builds the example from the dependencies `ddil-cells` builds, so it
       # restores the cache share 1 of `ddil-cells` saves, and saves none.
       - uses: ./.github/actions/setup
         with:

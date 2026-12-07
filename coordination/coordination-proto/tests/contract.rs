@@ -39,7 +39,7 @@ fn id_of(tag: RequestTag) -> RequestId {
 }
 
 fn task_of(channel: ChannelId) -> TaskId {
-    TaskId::from_bytes(*channel.as_bytes())
+    TaskId::from_channel(channel)
 }
 
 fn millis(d: Duration) -> u64 {

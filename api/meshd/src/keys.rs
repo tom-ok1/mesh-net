@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -7,7 +6,7 @@ use std::path::Path;
 use coordination_node::{generate_seed, public_key};
 
 use crate::Failure;
-use crate::text::bytes32;
+use crate::text::{bytes32, hex};
 
 const OWNER_ONLY: u32 = 0o600;
 const GROUP_AND_OTHERS: u32 = 0o077;
@@ -20,10 +19,7 @@ pub fn generate(path: &Path) -> Result<[u8; 32], Failure> {
 
 fn write_new(path: &Path, seed: [u8; 32]) -> Result<(), Failure> {
     let cannot = |e: std::io::Error| Failure::new(format!("cannot create {}: {e}", path.display()));
-    let mut text = seed.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    });
+    let mut text = hex(&seed);
     text.push('\n');
     let mut name = path
         .file_name()

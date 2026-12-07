@@ -5,6 +5,8 @@
 //! file may run side by side although tracing caches interest per callsite for the
 //! whole process.
 
+pub mod common;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +22,7 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use common::TestResult;
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

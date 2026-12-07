@@ -59,7 +59,7 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
 | coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
-| coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Only coordination-node's `ddil` test target and its netns example depend on it | coordination-node, messaging-node |
+| coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Its own `ddil` test target plays the in-process run over messaging-link-memory, and its example `ddil_netns`, the netns harness and the node process in one program, plays the netns run | coordination-node, messaging-node; messaging-link-memory in tests and the example |
 
 ```
 model           ← coordination-proto ← coordination-sim
@@ -68,7 +68,8 @@ model           ← coordination-sim, coordination-node
 messaging-sim   ← coordination-sim
 messaging-node  ← coordination-node
 messaging-link-memory ⇠ coordination-node   (dev dependency only)
-coordination-node, messaging-node ← coordination-ddil ⇠ coordination-node   (dev dependency only: the ddil test and example)
+coordination-node, messaging-node ← coordination-ddil
+messaging-link-memory ⇠ coordination-ddil   (dev dependency only: the ddil test and the example ddil_netns)
 ```
 
 An application of the coordination layer depends on coordination-node only and starts
@@ -95,7 +96,7 @@ record holds, and every signature it makes or checks covers the mesh's id.
 coordination-node reads its own clock and OS randomness in `src/sys.rs`, as messaging-runtime
 does in its own, for the task ids and for `generate_seed`, which is where meshd's
 `keygen` gets its seed; no other coordination file does (R-001, R-002), but the netns harness's
-`examples/ddil_process/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
+`coordination/coordination-ddil/examples/ddil_netns/link_layer.rs`, which reads the wall time to stamp a diagnostic file.
 
 ## API crates (`api/`)
 
@@ -303,7 +304,7 @@ which installs a subscriber of two layers, each with a filter of its own: a `fmt
 on stderr, and the tap behind `WatchLog` (`api/meshd/src/tap.rs`), which keeps the last
 1024 events at INFO and above and hands each open stream what its filter matches.
 The worked example is the node process,
-`coordination/coordination-node/examples/ddil_process/trace.rs`, which writes one line
+`coordination/coordination-ddil/examples/ddil_netns/trace.rs`, which writes one line
 an event on stderr.
 
 What they emit is the table below, a row for each target, kind, name and level; the
@@ -511,7 +512,7 @@ with `harness/ddil-expectations.txt`.
 | Run | What plays a node | Where it runs |
 |-----|-------------------|---------------|
 | In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main in four shares (`--partition K/4`, the job `ddil-cells`) and then the table of them all (`--table`, the job `ddil`) |
-| Netns | the example `ddil_node`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`) |
+| Netns | the example `ddil_netns`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`) |
 
 The netns run plays each of its scenarios with the in-process player too and fails
 when a verdict differs (V2). It alone exercises L7 (a path that loses packets), L8

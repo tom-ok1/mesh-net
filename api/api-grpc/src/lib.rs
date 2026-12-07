@@ -1,5 +1,3 @@
-pub const MESH_PROTO: &str = include_str!("../proto/mesh/v1/mesh.proto");
-
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.v1.bin"));
 
 pub mod mesh {

@@ -268,10 +268,6 @@ impl CoordinationSim {
         self.mesh.set_data_fault(hook);
     }
 
-    pub fn clear_data_fault(&mut self) {
-        self.mesh.clear_data_fault();
-    }
-
     pub fn subscribe(&mut self, i: usize, pattern: Pattern) -> Result<(), SubscribeError> {
         self.catch_up();
         if let Some(engine) = self.engine_mut(i) {

@@ -1132,7 +1132,7 @@ impl Driver {
                     drop(self.messaging.open_channel(peer, channel));
                 }
                 Output::CloseChannel { peer, channel } => {
-                    self.traces.closing(TaskId::from_bytes(*channel.as_bytes()));
+                    self.traces.closing(TaskId::from_channel(channel));
                     self.messaging.close_channel(peer, &channel);
                 }
                 Output::Request {

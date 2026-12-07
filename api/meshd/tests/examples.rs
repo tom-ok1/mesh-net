@@ -22,7 +22,7 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let socket = meshd::Socket::bind("/run/meshd.sock")?;
     tokio::select! {
         ran = node.runner.run() => ran?,
-        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket, std::future::pending()) => served?,
+        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket) => served?,
     }
     Ok(())
 }

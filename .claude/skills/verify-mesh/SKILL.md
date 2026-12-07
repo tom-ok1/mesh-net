@@ -45,7 +45,7 @@ and prints the table. It clears and writes `target/verify/ddil/`:
 One cell alone, with its files (the test is `cells::<profile>_<scenario>`, dashes
 as underscores; needs cargo-nextest):
 
-    MESH_DDIL_REPORT=1 MESH_DDIL_SEEDS=3 cargo nextest run -p coordination-node \
+    MESH_DDIL_REPORT=1 MESH_DDIL_SEEDS=3 cargo nextest run -p coordination-ddil \
       --test ddil --run-ignored all -E 'test(=cells::limited_9k6_partition_30s)'
 
 It rewrites that cell's files and leaves `table.md` as the last `cargo xtask ddil`
@@ -121,10 +121,9 @@ share K of N of them, dealt out in turn; CI plays four shares, each
 the whole verdict on its cells. For one scenario or profile, start the harness it
 builds (`--help` lists every option, `--partition` among them):
 
-    cargo build -p coordination-node --example ddil_node --example ddil_netns
+    cargo build -p coordination-ddil --example ddil_netns
     target/debug/examples/ddil_netns --list
-    sudo -E target/debug/examples/ddil_netns --node target/debug/examples/ddil_node \
-      --profile clear --scenario nominal
+    sudo -E target/debug/examples/ddil_netns --profile clear --scenario nominal
 
 On a Mac, in Docker (a privileged container; the build goes to `target/linux` so
 it does not mix with the Mac's):
@@ -139,7 +138,7 @@ Docker needs to run outside the agent's sandbox; ask before starting it.
 
 It makes one namespace per node (`mddil-<pid>-n<i>`), one veth pair per link, a
 `tc netem` qdisc per shaped direction and, where beacons are lost, an nftables
-rule in the receiver's namespace, starts one `ddil_node` process per node and
+rule in the receiver's namespace, starts one `ddil_netns node` process per node and
 plays in wall time: a scenario of 120 s takes 120 s. A run needs netem only for
 a profile that shapes with it and nftables only for `beacon-loss-50`: `clear` and
 `beacon-loss-50` play where `tc ... netem` does not.
@@ -219,8 +218,8 @@ process records with its samples.
 
 Where things are: scenarios, profiles and checkers in
 `coordination/coordination-ddil/src/`; the matrix in
-`coordination/coordination-node/tests/ddil/`; the node and the harness in
-`coordination/coordination-node/examples/`; the shaped radio in
+`coordination/coordination-ddil/tests/ddil/`; the node and the harness, one
+program, in `coordination/coordination-ddil/examples/ddil_netns/`; the shaped radio in
 `messaging/messaging-link-memory/`; the commands in `xtask/src/ddil.rs`.
 
 ## Report

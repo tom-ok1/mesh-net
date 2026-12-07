@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use messaging_wire::{LsaBody, NodeId, Topic};
 
+use crate::spf::two_way_neighbors;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryTree {
-    origin: NodeId,
     parents: BTreeMap<NodeId, NodeId>,
 }
 
@@ -17,18 +18,8 @@ impl DeliveryTree {
     ) -> Self {
         let lsdb: BTreeMap<NodeId, &LsaBody> =
             lsdb.into_iter().map(|body| (body.origin, body)).collect();
-        let neighbors = |u: &NodeId| -> Vec<NodeId> {
-            lsdb.get(u)
-                .map(|body| {
-                    body.neighbors
-                        .as_slice()
-                        .iter()
-                        .copied()
-                        .filter(|v| lsdb.get(v).is_some_and(|back| back.neighbors.contains(u)))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let body_of = |id: &NodeId| lsdb.get(id).copied();
+        let neighbors = |u: &NodeId| two_way_neighbors(&body_of, *u);
 
         let mut level_of: BTreeMap<NodeId, usize> = BTreeMap::new();
         let mut levels: Vec<BTreeSet<NodeId>> = Vec::new();
@@ -117,17 +108,7 @@ impl DeliveryTree {
                 set.extend(chosen);
             }
         }
-        Self { origin, parents }
-    }
-
-    #[must_use]
-    pub fn origin(&self) -> NodeId {
-        self.origin
-    }
-
-    #[must_use]
-    pub fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        self.parents.get(node).copied()
+        Self { parents }
     }
 
     pub fn children(&self, node: &NodeId) -> impl Iterator<Item = NodeId> + '_ {

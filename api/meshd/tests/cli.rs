@@ -3,24 +3,18 @@
 //! member record and keeps it in a ledger, and a command line, seed or record it
 //! cannot use ends it with the reason and a failing exit status.
 
-mod common;
+pub mod common;
 
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::{SEED, TestResult, hex, scratch};
-
-fn meshd(args: &[&str]) -> TestResult<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
-        .args(args)
-        .output()?)
-}
+use common::{SEED, TestResult, command, hex, scratch};
 
 #[test]
 fn public_key_prints_the_hex_public_key_of_the_seed_in_the_file() -> TestResult {
     let dir = scratch("public-key")?;
     let file = dir.join("seed");
     std::fs::write(&file, format!("  {}\n\n", hex(&SEED)))?;
-    let printed = meshd(&["public-key", "--seed-file", &file.to_string_lossy()])?;
+    let printed = command(&["public-key", "--seed-file", &file.to_string_lossy()]).output()?;
     std::fs::remove_dir_all(&dir)?;
 
     assert!(printed.status.success(), "{printed:?}");
@@ -56,7 +50,7 @@ fn issue_prints_a_record_appends_it_to_the_ledger_and_refuses_a_second_key_for_a
             ledger.to_str().ok_or("path")?,
         ];
         args.extend(more);
-        meshd(&args)
+        Ok(command(&args).output()?)
     };
     let first = issue("1", SEED, &[])?;
     let second = issue("2", [2; 32], &[])?;
@@ -97,7 +91,7 @@ fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_new
     let mesh = "4d".repeat(16);
     let key = |seed: [u8; 32]| hex(&coordination_node::public_key(seed));
     let issue = |node: &str, seed: [u8; 32]| {
-        meshd(&[
+        command(&[
             "issue",
             "--issuer-seed-file",
             &issuer_seed.to_string_lossy(),
@@ -110,6 +104,7 @@ fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_new
             "--ledger",
             &ledger.to_string_lossy(),
         ])
+        .output()
     };
     let first = issue("1", [1; 32])?;
     let written = String::from_utf8(first.stdout)?;
@@ -131,7 +126,7 @@ fn an_issue_the_ledger_refuses_creates_no_ledger_that_did_not_exist() -> TestRes
     let issuer_seed = dir.join("issuer");
     std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
     let ledger = dir.join("ledger");
-    let refused = meshd(&[
+    let refused = command(&[
         "issue",
         "--issuer-seed-file",
         &issuer_seed.to_string_lossy(),
@@ -145,7 +140,8 @@ fn an_issue_the_ledger_refuses_creates_no_ledger_that_did_not_exist() -> TestRes
         &u64::MAX.to_string(),
         "--ledger",
         &ledger.to_string_lossy(),
-    ])?;
+    ])
+    .output()?;
     let left = ledger.exists();
     std::fs::remove_dir_all(&dir)?;
 
@@ -160,12 +156,13 @@ fn a_seed_file_that_does_not_hold_a_seed_ends_meshd_with_the_reason() -> TestRes
     let dir = scratch("bad-seed")?;
     let file = dir.join("seed");
     std::fs::write(&file, "not a seed")?;
-    let printed = meshd(&["public-key", "--seed-file", &file.to_string_lossy()])?;
-    let missing = meshd(&[
+    let printed = command(&["public-key", "--seed-file", &file.to_string_lossy()]).output()?;
+    let missing = command(&[
         "public-key",
         "--seed-file",
         &dir.join("absent").to_string_lossy(),
-    ])?;
+    ])
+    .output()?;
     std::fs::remove_dir_all(&dir)?;
 
     assert!(!printed.status.success());
@@ -186,12 +183,12 @@ fn a_command_line_meshd_cannot_use_ends_it_with_the_usage() -> TestResult {
         &["node-id", "--seed-file", "s"],
         &["serve"],
     ] {
-        let printed = meshd(args)?;
+        let printed = command(args).output()?;
         assert!(!printed.status.success(), "{args:?}");
         let reason = String::from_utf8(printed.stderr)?;
         assert!(reason.contains("usage:"), "{args:?}: {reason}");
     }
-    let help = meshd(&["--help"])?;
+    let help = command(&["--help"]).output()?;
     assert!(help.status.success());
     let usage = String::from_utf8(help.stdout)?;
     assert!(usage.contains("meshd public-key --seed-file"), "{usage}");
@@ -206,7 +203,7 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
     std::fs::write(&seed, hex(&SEED))?;
     let socket = dir.join("taken.sock");
     std::fs::write(&socket, "")?;
-    let printed = meshd(&[
+    let printed = command(&[
         "run",
         "--seed-file",
         &seed.to_string_lossy(),
@@ -219,7 +216,8 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
         "--issuer",
         &hex(&coordination_node::public_key([0xee; 32])),
         "--no-discover",
-    ])?;
+    ])
+    .output()?;
     let kept = socket.exists();
     std::fs::remove_dir_all(&dir)?;
 
@@ -239,10 +237,10 @@ fn status_asks_the_socket_it_is_given_over_the_one_a_config_file_names() -> Test
     std::fs::write(&no_socket, "[node]\nlisten = \"[::]:1\"\n")?;
     let no_socket = no_socket.to_string_lossy().into_owned();
     let asked = [
-        meshd(&["status", "--socket", &socket, "--config", &config])?,
-        meshd(&["status", "--config", &config, "--socket", &socket])?,
-        meshd(&["status", "--config", &config])?,
-        meshd(&["status", "--config", &no_socket])?,
+        command(&["status", "--socket", &socket, "--config", &config]).output()?,
+        command(&["status", "--config", &config, "--socket", &socket]).output()?,
+        command(&["status", "--config", &config]).output()?,
+        command(&["status", "--config", &no_socket]).output()?,
     ];
     std::fs::remove_dir_all(&dir)?;
 
@@ -288,7 +286,7 @@ fn run_and_check_config_without_a_config_file_name_the_first_flag_they_miss_then
             "--seed-file",
         ),
     ] {
-        let refused = meshd(&args)?;
+        let refused = command(&args).output()?;
         assert!(!refused.status.success(), "{args:?}");
         assert!(refused.stdout.is_empty(), "{args:?}");
         assert_eq!(
@@ -321,17 +319,14 @@ fn a_log_filter_meshd_cannot_read_is_blamed_on_the_flag_then_rust_log_then_the_f
     )?;
     let config = config.to_string_lossy().into_owned();
     let check = |flag: Option<&str>, rust_log: Option<&str>| -> TestResult<String> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
-        command
-            .args(["check-config", "--config", &config])
-            .env_remove("RUST_LOG");
+        let mut checking = command(&["check-config", "--config", &config]);
         if let Some(filter) = flag {
-            command.args(["--log-filter", filter]);
+            checking.args(["--log-filter", filter]);
         }
         if let Some(filter) = rust_log {
-            command.env("RUST_LOG", filter);
+            checking.env("RUST_LOG", filter);
         }
-        let checked = command.output()?;
+        let checked = checking.output()?;
         assert!(!checked.status.success(), "{checked:?}");
         assert!(checked.stdout.is_empty(), "{checked:?}");
         Ok(String::from_utf8(checked.stderr)?)

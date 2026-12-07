@@ -25,6 +25,128 @@ struct Held {
 }
 
 #[derive(Debug, Default)]
+struct Seen {
+    held: Option<Held>,
+    give_back_due: Option<Time>,
+    give_back_allowed_at: Option<Time>,
+    last_check: Option<Time>,
+}
+
+impl Seen {
+    fn on_stale(
+        &mut self,
+        now: Time,
+        identical: bool,
+        config: &PeeringConfig,
+        rng: &mut SplitMix64,
+    ) {
+        if identical {
+            if self.give_back_due.take().is_some() {
+                self.give_back_allowed_at = Some(now.plus_millis(config.announce_interval_ms));
+            }
+            return;
+        }
+        let allowed = self.give_back_allowed_at.is_none_or(|at| now >= at);
+        if allowed && self.give_back_due.is_none() {
+            let delay = rng.jittered(config.startup_interval_ms);
+            self.give_back_due = Some(now.plus_millis(delay));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Pacing {
+    next_announce: Time,
+    early_allowed_at: Time,
+    jump_settles_at: Time,
+    jump_announce_allowed_at: Time,
+    capacity_announce_allowed_at: Time,
+    last_announced_at: Option<Time>,
+    startup_left: u8,
+}
+
+impl Pacing {
+    fn new(now: Time) -> Self {
+        Self {
+            next_announce: now,
+            early_allowed_at: now,
+            jump_settles_at: now,
+            jump_announce_allowed_at: now,
+            capacity_announce_allowed_at: now,
+            last_announced_at: None,
+            startup_left: 0,
+        }
+    }
+
+    fn start_over(&mut self, now: Time, config: &PeeringConfig) {
+        self.next_announce = now;
+        self.startup_left = config.startup_announces;
+    }
+
+    fn is_due(&self, now: Time) -> bool {
+        now >= self.next_announce
+    }
+
+    fn announced(&mut self, now: Time, config: &PeeringConfig, rng: &mut SplitMix64) {
+        self.last_announced_at = Some(now);
+        let interval = if self.startup_left > 0 {
+            self.startup_left -= 1;
+            config.startup_interval_ms
+        } else {
+            config.announce_interval_ms
+        };
+        self.next_announce = now.plus_millis(rng.jittered(interval));
+    }
+
+    fn capacity_changed(&mut self, now: Time, config: &PeeringConfig, rng: &mut SplitMix64) {
+        if now < self.capacity_announce_allowed_at {
+            return;
+        }
+        let soon = now.plus_millis(rng.jittered(config.startup_interval_ms));
+        if soon < self.next_announce {
+            self.next_announce = soon;
+            self.capacity_announce_allowed_at = now.plus_millis(config.announce_interval_ms);
+        }
+    }
+
+    fn jumped(&mut self, now: Time, config: &PeeringConfig) {
+        if now >= self.jump_announce_allowed_at {
+            self.jump_announce_allowed_at = now.plus_millis(config.announce_interval_ms);
+            let settled = now.plus_millis(config.startup_interval_ms);
+            self.next_announce = settled;
+            self.early_allowed_at = self.early_allowed_at.max(settled);
+            self.jump_settles_at = settled;
+        }
+    }
+
+    fn bring_forward(
+        &mut self,
+        now: Time,
+        new_peer: bool,
+        config: &PeeringConfig,
+        rng: &mut SplitMix64,
+    ) {
+        let allowed = if new_peer {
+            now >= self.jump_settles_at
+        } else {
+            now >= self.early_allowed_at
+        };
+        if !allowed {
+            return;
+        }
+        let jittered_soon = now.plus_millis(rng.jittered(config.startup_interval_ms));
+        let floor = self
+            .last_announced_at
+            .map_or(now, |at| at.plus_millis(config.startup_interval_ms));
+        let soon = jittered_soon.max(floor);
+        if soon < self.next_announce {
+            self.next_announce = soon;
+            self.early_allowed_at = now.plus_millis(config.announce_interval_ms);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Known {
     by_peer: BTreeMap<NodeId, BTreeMap<AttachmentId, Heard>>,
 }
@@ -75,18 +197,9 @@ pub(super) struct Announcements {
     seq: OwnSeq,
     sent: BTreeMap<AttachmentId, Vec<u8>>,
     announced_full: bool,
-    jump_announce_allowed_at: Time,
     known: Known,
-    held: BTreeMap<PerAttachment, Held>,
-    give_back_due: BTreeMap<PerAttachment, Time>,
-    give_back_allowed_at: BTreeMap<PerAttachment, Time>,
-    last_check: BTreeMap<PerAttachment, Time>,
-    next_announce: Time,
-    early_allowed_at: Time,
-    jump_settles_at: Time,
-    last_announced_at: Option<Time>,
-    capacity_announce_allowed_at: Time,
-    startup_left: u8,
+    seen: BTreeMap<PerAttachment, Seen>,
+    pacing: Pacing,
     signature_checks: u64,
     rng: SplitMix64,
 }
@@ -108,18 +221,9 @@ impl Announcements {
             seq: OwnSeq::starting_at(start_seq),
             sent: BTreeMap::new(),
             announced_full: false,
-            jump_announce_allowed_at: now,
             known: Known::default(),
-            held: BTreeMap::new(),
-            give_back_due: BTreeMap::new(),
-            give_back_allowed_at: BTreeMap::new(),
-            last_check: BTreeMap::new(),
-            next_announce: now,
-            early_allowed_at: now,
-            jump_settles_at: now,
-            last_announced_at: None,
-            capacity_announce_allowed_at: now,
-            startup_left: 0,
+            seen: BTreeMap::new(),
+            pacing: Pacing::new(now),
             signature_checks: 0,
             rng,
         }
@@ -145,8 +249,7 @@ impl Announcements {
             return false;
         }
         self.attachments.insert(attachment, addrs);
-        self.next_announce = now;
-        self.startup_left = self.config.startup_announces;
+        self.pacing.start_over(now, &self.config);
         true
     }
 
@@ -160,7 +263,11 @@ impl Announcements {
             return false;
         }
         self.sent.remove(&attachment);
-        self.give_back_due.retain(|(_, s), _| *s != attachment);
+        for ((_, on), seen) in &mut self.seen {
+            if *on == attachment {
+                seen.give_back_due = None;
+            }
+        }
         for heard in self.known.by_peer.values_mut() {
             heard.remove(&attachment);
         }
@@ -194,26 +301,26 @@ impl Announcements {
         if !self.members.contains(&origin) {
             return None;
         }
-        if let Some(held) = self.held.get(&(origin, attachment))
+        let key = (origin, attachment);
+        if let Some(seen) = self.seen.get_mut(&key)
+            && let Some(held) = &seen.held
             && held.seq >= seq
         {
             let identical = held.seq == seq && held.bytes == bytes;
-            self.on_stale(now, (origin, attachment), identical);
+            seen.on_stale(now, identical, &self.config, &mut self.rng);
             return None;
         }
-        if !self.may_check(now, (origin, attachment)) {
+        if !self.may_check(now, key) {
             return None;
         }
         let verified = self.members.verify_announce(announce).ok()?;
         let addrs = verified.into_announce().body.addrs;
-        self.held.insert(
-            (origin, attachment),
-            Held {
-                seq,
-                bytes: bytes.to_vec(),
-            },
-        );
-        self.give_back_due.remove(&(origin, attachment));
+        let seen = self.seen.entry(key).or_default();
+        seen.held = Some(Held {
+            seq,
+            bytes: bytes.to_vec(),
+        });
+        seen.give_back_due = None;
         let was_known = self.known.by_peer.contains_key(&origin);
         let addressed_before = self.known.is_addressed(origin);
         self.known.by_peer.entry(origin).or_default().insert(
@@ -225,7 +332,8 @@ impl Announcements {
         );
         let addressed = self.known.is_addressed(origin);
         if addressed && could_link(origin) {
-            self.bring_announcement_forward(now, !was_known);
+            self.pacing
+                .bring_forward(now, !was_known, &self.config, &mut self.rng);
         }
         Some(if !was_known {
             Accepted::NewPeer
@@ -254,14 +362,11 @@ impl Announcements {
     }
 
     pub(super) fn capacity_changed(&mut self, now: Time, full: bool) {
-        if full == self.announced_full || now < self.capacity_announce_allowed_at {
+        if full == self.announced_full {
             return;
         }
-        let soon = now.plus_millis(self.rng.jittered(self.config.startup_interval_ms));
-        if soon < self.next_announce {
-            self.next_announce = soon;
-            self.capacity_announce_allowed_at = now.plus_millis(self.config.announce_interval_ms);
-        }
+        self.pacing
+            .capacity_changed(now, &self.config, &mut self.rng);
     }
 
     pub(super) fn handle_timeout(
@@ -270,32 +375,22 @@ impl Announcements {
         full: bool,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        let due: Vec<PerAttachment> = self
-            .give_back_due
-            .iter()
-            .filter(|(_, at)| **at <= now)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in due {
-            self.give_back_due.remove(&key);
-            if let Some(held) = self.held.get(&key) {
+        for ((_, attachment), seen) in &mut self.seen {
+            if seen.give_back_due.is_none_or(|at| at > now) {
+                continue;
+            }
+            seen.give_back_due = None;
+            if let Some(held) = &seen.held {
                 outputs.push_back(PeeringOutput::Announce {
-                    attachment: key.1,
+                    attachment: *attachment,
                     bytes: held.bytes.clone(),
                 });
             }
-            self.give_back_allowed_at
-                .insert(key, now.plus_millis(self.config.announce_interval_ms));
+            seen.give_back_allowed_at = Some(now.plus_millis(self.config.announce_interval_ms));
         }
-        if !self.attachments.is_empty() && now >= self.next_announce {
-            self.announce(now, full, outputs);
-            let interval = if self.startup_left > 0 {
-                self.startup_left -= 1;
-                self.config.startup_interval_ms
-            } else {
-                self.config.announce_interval_ms
-            };
-            self.next_announce = now.plus_millis(self.rng.jittered(interval));
+        if !self.attachments.is_empty() && self.pacing.is_due(now) {
+            self.announce(full, outputs);
+            self.pacing.announced(now, &self.config, &mut self.rng);
         }
     }
 
@@ -314,49 +409,30 @@ impl Announcements {
     }
 
     pub(super) fn poll_timeout(&self, linked: impl Fn(NodeId) -> bool) -> Option<Time> {
-        let announce = (!self.attachments.is_empty()).then_some(self.next_announce);
+        let announce = (!self.attachments.is_empty()).then_some(self.pacing.next_announce);
         self.known
             .by_peer
             .iter()
             .filter(|(peer, _)| !linked(**peer))
             .flat_map(|(_, heard)| heard.values())
             .map(|h| h.last_heard.plus_millis(self.config.expiry_ms))
-            .chain(self.give_back_due.values().copied())
+            .chain(self.seen.values().filter_map(|seen| seen.give_back_due))
             .chain(announce)
             .min()
     }
 
     fn may_check(&mut self, now: Time, key: PerAttachment) -> bool {
         let check_gap = self.config.startup_interval_ms / 2;
-        if self
+        let seen = self.seen.entry(key).or_default();
+        if seen
             .last_check
-            .get(&key)
-            .is_some_and(|at| now.millis_since(*at) < check_gap)
+            .is_some_and(|at| now.millis_since(at) < check_gap)
         {
             return false;
         }
-        self.last_check.insert(key, now);
+        seen.last_check = Some(now);
         self.signature_checks += 1;
         true
-    }
-
-    fn on_stale(&mut self, now: Time, key: PerAttachment, identical: bool) {
-        let interval = self.config.announce_interval_ms;
-        if identical {
-            if self.give_back_due.remove(&key).is_some() {
-                self.give_back_allowed_at
-                    .insert(key, now.plus_millis(interval));
-            }
-            return;
-        }
-        let allowed = self
-            .give_back_allowed_at
-            .get(&key)
-            .is_none_or(|at| now >= *at);
-        if allowed && !self.give_back_due.contains_key(&key) {
-            let delay = self.rng.jittered(self.config.startup_interval_ms);
-            self.give_back_due.insert(key, now.plus_millis(delay));
-        }
     }
 
     fn receive_own(
@@ -378,38 +454,11 @@ impl Announcements {
             return;
         }
         self.sent.insert(attachment, bytes.to_vec());
-        self.last_check.remove(&(me, attachment));
-        if now >= self.jump_announce_allowed_at {
-            self.jump_announce_allowed_at = now.plus_millis(self.config.announce_interval_ms);
-            let settled = now.plus_millis(self.config.startup_interval_ms);
-            self.next_announce = settled;
-            self.early_allowed_at = self.early_allowed_at.max(settled);
-            self.jump_settles_at = settled;
-        }
+        self.seen.remove(&(me, attachment));
+        self.pacing.jumped(now, &self.config);
     }
 
-    fn bring_announcement_forward(&mut self, now: Time, new_peer: bool) {
-        let allowed = if new_peer {
-            now >= self.jump_settles_at
-        } else {
-            now >= self.early_allowed_at
-        };
-        if !allowed {
-            return;
-        }
-        let jittered_soon = now.plus_millis(self.rng.jittered(self.config.startup_interval_ms));
-        let floor = self
-            .last_announced_at
-            .map_or(now, |at| at.plus_millis(self.config.startup_interval_ms));
-        let soon = jittered_soon.max(floor);
-        if soon < self.next_announce {
-            self.next_announce = soon;
-            self.early_allowed_at = now.plus_millis(self.config.announce_interval_ms);
-        }
-    }
-
-    fn announce(&mut self, now: Time, full: bool, outputs: &mut VecDeque<PeeringOutput>) {
-        self.last_announced_at = Some(now);
+    fn announce(&mut self, full: bool, outputs: &mut VecDeque<PeeringOutput>) {
         for (attachment, addrs) in &self.attachments {
             let seq = self.seq.advance();
             let addrs = if full {

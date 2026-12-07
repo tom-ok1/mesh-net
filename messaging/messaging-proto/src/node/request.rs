@@ -18,12 +18,83 @@ struct Pending {
     stamp: Option<ChannelStamp>,
     payload: Payload,
     deadline: Time,
-    next_attempt: Option<Time>,
-    interval_ms: u64,
-    restart_interval: bool,
-    sent: bool,
-    sent_via: Option<NodeId>,
-    local: bool,
+    delivery: Delivery,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    Local,
+    Remote(Attempt),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Attempt {
+    Unrouted {
+        sent: bool,
+    },
+    Paced {
+        at: Time,
+        sent: bool,
+    },
+    Sent {
+        at: Time,
+        via: NodeId,
+        interval_ms: Option<u64>,
+    },
+}
+
+impl Delivery {
+    fn next_attempt(self) -> Option<Time> {
+        match self {
+            Self::Local | Self::Remote(Attempt::Unrouted { .. }) => None,
+            Self::Remote(Attempt::Paced { at, .. } | Attempt::Sent { at, .. }) => Some(at),
+        }
+    }
+}
+
+impl Attempt {
+    fn sent(self) -> bool {
+        match self {
+            Self::Unrouted { sent } | Self::Paced { sent, .. } => sent,
+            Self::Sent { .. } => true,
+        }
+    }
+
+    fn via(self) -> Option<NodeId> {
+        match self {
+            Self::Sent { via, .. } => Some(via),
+            Self::Unrouted { .. } | Self::Paced { .. } => None,
+        }
+    }
+
+    fn paced(self, at: Time) -> Self {
+        match self {
+            Self::Unrouted { sent } | Self::Paced { sent, .. } => Self::Paced { at, sent },
+            Self::Sent {
+                via, interval_ms, ..
+            } => Self::Sent {
+                at,
+                via,
+                interval_ms,
+            },
+        }
+    }
+
+    fn next_interval_ms(self) -> u64 {
+        match self {
+            Self::Sent {
+                interval_ms: Some(interval_ms),
+                ..
+            } => interval_ms.saturating_mul(2).min(RETRY_MAX_MS),
+            Self::Unrouted { .. } | Self::Paced { .. } | Self::Sent { .. } => RETRY_FIRST_MS,
+        }
+    }
+
+    fn restart_interval(&mut self) {
+        if let Self::Sent { interval_ms, .. } = self {
+            *interval_ms = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +147,7 @@ impl Requests {
     pub(super) fn next_timer(&self) -> Option<Time> {
         self.pending
             .values()
-            .flat_map(|p| p.next_attempt.into_iter().chain([p.deadline]))
+            .flat_map(|p| p.delivery.next_attempt().into_iter().chain([p.deadline]))
             .min()
     }
 }
@@ -97,7 +168,11 @@ impl Node {
         let id = self.requests.allocate();
         let deadline = now.plus_millis(deadline_ms);
         if self.make_room(id, dst, deadline, payload.as_bytes().len()) {
-            let local = dst == self.node_id();
+            let delivery = if dst == self.node_id() {
+                Delivery::Local
+            } else {
+                Delivery::Remote(Attempt::Unrouted { sent: false })
+            };
             let stamp = channel.map(|c| self.next_stamp(c));
             self.requests.insert(
                 id,
@@ -106,18 +181,12 @@ impl Node {
                     stamp,
                     payload,
                     deadline,
-                    next_attempt: None,
-                    interval_ms: RETRY_FIRST_MS,
-                    restart_interval: true,
-                    sent: false,
-                    sent_via: None,
-                    local,
+                    delivery,
                 },
             );
-            if local {
-                self.hand_over_local(id, now);
-            } else {
-                self.send_copy(id, now);
+            match delivery {
+                Delivery::Local => self.hand_over_local(id, now),
+                Delivery::Remote(_) => self.send_copy(id, now),
             }
         }
         self.expire(now);
@@ -234,30 +303,30 @@ impl Node {
         let Some(p) = self.requests.pending.get_mut(&id) else {
             return;
         };
-        if p.local || p.deadline <= now {
+        if p.deadline <= now {
             return;
         }
+        let Delivery::Remote(attempt) = p.delivery else {
+            return;
+        };
         let Some((peer, link)) = route else {
-            p.next_attempt = None;
-            p.restart_interval = true;
-            p.sent_via = None;
+            p.delivery = Delivery::Remote(Attempt::Unrouted {
+                sent: attempt.sent(),
+            });
             return;
         };
         if self.burst >= RETRY_BURST {
-            p.next_attempt = Some(now.plus_millis(RETRY_PACE_MS));
+            p.delivery = Delivery::Remote(attempt.paced(now.plus_millis(RETRY_PACE_MS)));
             return;
         }
         self.burst += 1;
-        p.interval_ms = if p.restart_interval {
-            RETRY_FIRST_MS
-        } else {
-            p.interval_ms.saturating_mul(2).min(RETRY_MAX_MS)
-        };
-        p.restart_interval = false;
-        p.next_attempt = Some(now.plus_millis(p.interval_ms));
-        p.sent_via = Some(peer);
-        let again = p.sent;
-        p.sent = true;
+        let interval_ms = attempt.next_interval_ms();
+        p.delivery = Delivery::Remote(Attempt::Sent {
+            at: now.plus_millis(interval_ms),
+            via: peer,
+            interval_ms: Some(interval_ms),
+        });
+        let again = attempt.sent();
         let deadline = p.deadline;
         let dst = p.dst;
         let data = Data {
@@ -315,7 +384,12 @@ impl Node {
             .requests
             .pending
             .iter()
-            .filter_map(|(id, p)| p.next_attempt.filter(|t| *t <= now).map(|t| (t, *id)))
+            .filter_map(|(id, p)| {
+                p.delivery
+                    .next_attempt()
+                    .filter(|t| *t <= now)
+                    .map(|t| (t, *id))
+            })
             .collect();
         due.sort_unstable();
         for (_, id) in due {
@@ -343,18 +417,25 @@ impl Node {
             .requests
             .pending
             .iter()
-            .filter(|(_, p)| {
-                !p.local
-                    && (joined.contains(&p.dst)
-                        || (p.next_attempt.is_none() && reachable.contains(&p.dst))
-                        || p.sent_via.is_some_and(|peer| !self.links.is_up(peer)))
+            .filter(|(_, p)| match p.delivery {
+                Delivery::Local => false,
+                Delivery::Remote(attempt) => {
+                    joined.contains(&p.dst)
+                        || (matches!(attempt, Attempt::Unrouted { .. })
+                            && reachable.contains(&p.dst))
+                        || attempt.via().is_some_and(|peer| !self.links.is_up(peer))
+                }
             })
             .map(|(id, _)| *id)
             .collect();
         self.reported = reachable;
         for id in again {
-            if let Some(p) = self.requests.pending.get_mut(&id) {
-                p.restart_interval = true;
+            if let Some(Pending {
+                delivery: Delivery::Remote(attempt),
+                ..
+            }) = self.requests.pending.get_mut(&id)
+            {
+                attempt.restart_interval();
             }
             self.send_copy(id, now);
         }

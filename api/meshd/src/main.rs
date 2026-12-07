@@ -170,7 +170,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         ran = node.runner.run() => ran
             .map_err(|e| failed("the node failed", &e))
             .map(|()| "the node stopped"),
-        served = serve(node.handle, log, socket, std::future::pending()) => served
+        served = serve(node.handle, log, socket) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
         never = drain(node.notices) => match never {},

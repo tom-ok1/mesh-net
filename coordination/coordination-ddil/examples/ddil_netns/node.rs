@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn the_peak_memory_is_read_from_the_status_of_a_process() {
         let status =
-            "Name:\tddil_node\nVmPeak:\t  812340 kB\nVmHWM:\t   23456 kB\nVmRSS:\t   20000 kB\n";
+            "Name:\tddil_netns\nVmPeak:\t  812340 kB\nVmHWM:\t   23456 kB\nVmRSS:\t   20000 kB\n";
         assert_eq!(peak_kib(status), Some(23_456));
         assert_eq!(peak_kib("Name:\tx\n"), None);
         if cfg!(target_os = "linux") {

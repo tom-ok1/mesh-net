@@ -5,6 +5,7 @@ mod link_layer;
 mod netns;
 mod node;
 mod plan;
+#[path = "../../tests/ddil/radio.rs"]
 mod radio;
 mod trace;
 mod v2;

@@ -237,15 +237,17 @@ version = "0.0.0"
 dependencies = [
  "coordination-node",
  "futures-util",
+ "messaging-link-memory",
  "messaging-node",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "coordination-node"
 version = "0.0.0"
 dependencies = [
- "coordination-ddil",
  "coordination-proto",
  "futures-util",
  "getrandom 0.3.4",
@@ -256,7 +258,6 @@ dependencies = [
  "prost",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

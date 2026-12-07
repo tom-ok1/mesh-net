@@ -121,7 +121,7 @@ workspace-deps = ["model", "coordination-proto", "messaging-node"]
 
 [crate.coordination-ddil]
 rule = "R-017"
-why = "coordination-ddil is what both DDIL runs share, the in-process one in coordination-node's `ddil` test target and the netns one in its example: scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node and builds their config with messaging-node; the in-memory radio it plays them over is a port its callers fill, since a coordination crate may name messaging-link-memory as a dev dependency only."
+why = "coordination-ddil is what both DDIL runs share, the in-process one in its own `ddil` test target and the netns one in its example `ddil_netns`: scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node and builds their config with messaging-node; the in-memory radio it plays them over is a port its callers fill, since a coordination crate may name messaging-link-memory as a dev dependency only."
 workspace-deps = ["coordination-node", "messaging-node"]
 
 [crate.api-grpc]
