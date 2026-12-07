@@ -285,6 +285,21 @@ async fn a_request_is_answered_between_two_messaging_nodes() -> TestResult {
     Ok(())
 }
 
+/// A link the node secures over an embedder's raw channels carries no transport
+/// sample: a raw channel gives none, and TLS over it measures nothing of its own.
+#[tokio::test(start_paused = true)]
+async fn a_link_over_raw_channels_carries_no_transport_sample() -> TestResult {
+    let air = Air::new();
+    let mut running = running(static_pair(&air).unwrap());
+    assert!(advance_until(&mut running, 0, 5_000, |s| s.adjacent.contains(&id(1))).await?);
+    let links = running.nodes[0].links();
+    let [link] = links.as_slice() else {
+        return Err(format!("node 0 lists {links:?}").into());
+    };
+    assert_eq!((link.peer, link.transport), (id(1), None));
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_start_takes_a_new_run() -> TestResult {
     let air = Air::new();

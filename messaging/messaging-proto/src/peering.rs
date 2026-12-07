@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
+use model::{DialFailure, PeerCandidate};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
@@ -149,12 +150,6 @@ impl Dial {
             Dial::Peer { peer, .. } => DialTarget::Peer(*peer),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialFailure {
-    Unreachable,
-    Untrusted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +340,11 @@ impl Peering {
 
     pub(crate) fn known(&self) -> impl Iterator<Item = &NodeId> {
         self.announcements.known().peers()
+    }
+
+    pub(crate) fn candidates(&self, now: Time, links: &Links) -> Vec<PeerCandidate> {
+        self.connections
+            .candidates(now, self.announcements.known(), links)
     }
 
     fn dial_due(&mut self, now: Time, links: &Links) {

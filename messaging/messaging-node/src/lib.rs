@@ -23,9 +23,10 @@ pub use messaging_proto::{
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
-    ChannelId, Counters, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
-    NextEvent, NodeId, Pattern, RequestError, RequestId, ResponseToken, RuntimeError, Status,
-    Topic,
+    CandidateSource, CandidateState, ChannelId, Counters, DialFailure, Event, LinkInfo, LinkOrigin,
+    LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
+    NextEvent, NodeId, Pattern, PeerCandidate, RequestError, RequestId, ResponseToken, Route,
+    RuntimeError, Status, Topic,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -915,6 +915,10 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     let seen = &followed.after;
     let ids = names([SA, SB, SC]);
     let ours = |node: Option<&str>| node.is_some_and(|n| ids.iter().any(|id| id == n));
+    assert_eq!(
+        seen.targets(),
+        BTreeSet::from(["coordination_node", "messaging_runtime"])
+    );
 
     let mut coordinations: Vec<_> = seen
         .spans_named("coordination")
@@ -938,7 +942,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     let mut inputs = BTreeSet::new();
     for (at, span) in seen.spans.iter().enumerate() {
         let node = node_in(seen, Some(at), "coordination");
-        if span.target.starts_with("coordination_node") {
+        if span.target == "coordination_node" {
             assert!(ours(node), "outside every coordination span: {span:?}");
         }
         match span.name {
@@ -948,7 +952,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
                     "{span:?}"
                 );
             }
-            "turn" if span.target.starts_with("coordination_node") => {
+            "turn" if span.target == "coordination_node" => {
                 inputs.insert(span.field("input").unwrap_or_default().to_owned());
             }
             "request" if node.is_some() => assert_eq!(node, span.field("src"), "{span:?}"),
@@ -964,7 +968,7 @@ async fn every_span_and_event_of_coordination_is_inside_the_coordination_span_of
     for event in seen
         .events
         .iter()
-        .filter(|e| e.target.starts_with("coordination_node"))
+        .filter(|e| e.target == "coordination_node")
     {
         let node = node_in(seen, event.span, "coordination");
         assert!(ours(node), "outside every coordination span: {event:?}");
@@ -1002,6 +1006,12 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
     let dropped = drops(&capture, mark).await?;
     let seen = &followed.after;
     let [author, _, owner] = names([SA, SB, SC]);
+    for captured in [seen, &dropped.seen] {
+        assert_eq!(
+            captured.targets(),
+            BTreeSet::from(["coordination_node", "messaging_runtime"])
+        );
+    }
     assert!(seen.events_saying("message relayed").next().is_some());
     for message in ["status dropped", "entity dropped", "message dropped"] {
         assert!(

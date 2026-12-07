@@ -26,7 +26,9 @@ pub use messaging_node::{
 use messaging_node::{Discovery, MeshConfig, QuicConfig};
 use model::Event as MessagingEvent;
 pub use model::{
-    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
+    CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
+    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
+    Status as MessagingStatus,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
@@ -39,6 +41,7 @@ pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
 
+const TARGET: &str = "coordination_node";
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
@@ -563,6 +566,22 @@ impl CoordinationHandle {
         self.ask(|reply| Command::MessagingStatus { reply }).await
     }
 
+    pub async fn links(&self) -> Result<Vec<LinkInfo>, Error> {
+        self.ask(|reply| Command::Links { reply }).await
+    }
+
+    pub async fn routes(&self) -> Result<Vec<Route>, Error> {
+        self.ask(|reply| Command::Routes { reply }).await
+    }
+
+    pub async fn link_state(&self) -> Result<Vec<LinkStateRecord>, Error> {
+        self.ask(|reply| Command::LinkState { reply }).await
+    }
+
+    pub async fn peering(&self) -> Result<Vec<PeerCandidate>, Error> {
+        self.ask(|reply| Command::Peering { reply }).await
+    }
+
     pub async fn publish_entity<E: EntityType + Clone>(
         &self,
         id: &EntityId,
@@ -700,6 +719,18 @@ enum Command {
     MessagingStatus {
         reply: Reply<MessagingStatus>,
     },
+    Links {
+        reply: Reply<Vec<LinkInfo>>,
+    },
+    Routes {
+        reply: Reply<Vec<Route>>,
+    },
+    LinkState {
+        reply: Reply<Vec<LinkStateRecord>>,
+    },
+    Peering {
+        reply: Reply<Vec<PeerCandidate>>,
+    },
     Cancel {
         id: TaskId,
         reply: Reply<Result<TaskView, CancelError>>,
@@ -763,6 +794,10 @@ impl fmt::Debug for Command {
             Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
             Command::MessagingStatus { .. } => "MessagingStatus",
+            Command::Links { .. } => "Links",
+            Command::Routes { .. } => "Routes",
+            Command::LinkState { .. } => "LinkState",
+            Command::Peering { .. } => "Peering",
             Command::Cancel { .. } => "Cancel",
             Command::Task { .. } => "Task",
             Command::Events { .. } => "Events",
@@ -820,7 +855,7 @@ impl Driver {
             match input {
                 Input::Command(Some(command)) => {
                     commands_first = false;
-                    trace_span!("turn", input = "command").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
                         self.close_dropped(&mut dropped);
                         self.flush();
                         self.command(command);
@@ -828,22 +863,25 @@ impl Driver {
                     });
                 }
                 Input::Command(None) => return Ok(()),
-                Input::Dropped(closed) => trace_span!("turn", input = "dropped").in_scope(|| {
-                    self.close(closed);
-                    self.flush();
-                }),
+                Input::Dropped(closed) => trace_span!(target: TARGET, "turn", input = "dropped")
+                    .in_scope(|| {
+                        self.close(closed);
+                        self.flush();
+                    }),
                 Input::Mesh(event) => {
                     commands_first = true;
                     let event = event?;
-                    trace_span!("turn", input = "mesh").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "mesh").in_scope(|| {
                         self.handle(event);
                         self.flush();
                     });
                 }
-                Input::Timer => trace_span!("turn", input = "timer").in_scope(|| {
-                    self.engine.handle_timeout(self.clock.now());
-                    self.flush();
-                }),
+                Input::Timer => {
+                    trace_span!(target: TARGET, "turn", input = "timer").in_scope(|| {
+                        self.engine.handle_timeout(self.clock.now());
+                        self.flush();
+                    });
+                }
             }
         }
     }
@@ -1038,6 +1076,10 @@ impl Driver {
             } => drop(reply.send(self.engine.update_task(now, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
             Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
+            Command::Links { reply } => drop(reply.send(self.messaging.links())),
+            Command::Routes { reply } => drop(reply.send(self.messaging.routes())),
+            Command::LinkState { reply } => drop(reply.send(self.messaging.link_state())),
+            Command::Peering { reply } => drop(reply.send(self.messaging.peering())),
             Command::Cancel { id, reply } => drop(reply.send(self.engine.cancel_task(now, id))),
             Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),

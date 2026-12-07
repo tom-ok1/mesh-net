@@ -18,14 +18,16 @@ pub use message::{
     RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
-pub use model::Counters;
+pub use model::{
+    CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin, LinkStateRecord,
+    PeerCandidate, Route,
+};
 pub use node::{
     CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Preference, Run, Sending,
     TooManySubscriptions,
 };
 pub use peering::{
-    AttachmentId, Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringConfigError,
-    StaticId,
+    AttachmentId, Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };
 pub use seq::MAX_SEQ;
 pub use time::Time;

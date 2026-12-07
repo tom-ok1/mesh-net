@@ -95,6 +95,54 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
     tokio::time::timeout(Duration::from_secs(20), driver).await?
 }
 
+/// Two embedded nodes over QUIC on loopback each list their link with what QUIC
+/// measures on it: a round trip shorter than the one second QUIC assumes before it
+/// has measured one, the packets the link sent, and at least the 1 200-byte datagram
+/// every QUIC path carries.
+#[tokio::test(flavor = "current_thread")]
+async fn nodes_over_quic_list_their_link_with_what_quic_measures_on_it() -> TestResult {
+    let (seed_a, seed_b) = ([13; 32], [14; 32]);
+    let (id_a, id_b) = (NodeId::from_raw(1), NodeId::from_raw(2));
+    let members = records(&[(id_a, seed_a), (id_b, seed_b)]);
+    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_b.discovery = Discovery::Off;
+    let (b, b_addr) = messaging_node::start(
+        &MeshConfig::new(seed_b, MESH, issuer(), members.clone()),
+        quic_b,
+    )?;
+    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_a.discovery = Discovery::Off;
+    quic_a.dial = vec![b_addr];
+    let (a, _) = messaging_node::start(&MeshConfig::new(seed_a, MESH, issuer(), members), quic_a)?;
+    let mut running = Running::default();
+    running.start(a.node);
+    running.start(b.node);
+    let pairs = [(0, id_b), (1, id_a)];
+    for _ in 0..WAIT.as_millis() / PROBE.as_millis() {
+        if pairs
+            .iter()
+            .all(|&(i, peer)| running.nodes[i].status().adjacent.contains(&peer))
+        {
+            break;
+        }
+        running.advance(PROBE).await?;
+    }
+    for (i, peer) in pairs {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        assert_eq!(link.peer, peer);
+        let sample = link.transport.ok_or("a link over QUIC carried no sample")?;
+        assert!(
+            sample.rtt > Duration::ZERO && sample.rtt < Duration::from_secs(1),
+            "{sample:?}"
+        );
+        assert!(sample.sent_packets > 0 && sample.mtu >= 1_200, "{sample:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_whose_key_no_record_holds_is_not_started() {
     let others = records(&[(NodeId::from_raw(2), [2; 32])]);

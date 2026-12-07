@@ -157,10 +157,10 @@ where
         tokio::select! {
             r = a.runner.run() => Err(format!("A stopped: {r:?}").into()),
             r = b.runner.run() => Err(format!("B stopped: {r:?}").into()),
-            r = meshd::serve(a.handle, a_socket, std::future::pending()) => {
+            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_socket, std::future::pending()) => {
                 Err(format!("A's server stopped: {r:?}").into())
             }
-            r = meshd::serve(b.handle, b_socket, std::future::pending()) => {
+            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_socket, std::future::pending()) => {
                 Err(format!("B's server stopped: {r:?}").into())
             }
             r = body(mesh) => r,
@@ -507,6 +507,228 @@ async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() ->
             (node.id, node.adjacent, node.reachable),
             "GetNode is a part of GetStatus"
         );
+        Ok(())
+    })
+    .await
+}
+
+/// Lists the links of `client`'s node until one to `peer` is two-way.
+async fn links_once_two_way(client: &mut Client, peer: u32) -> TestResult<Vec<pb::Link>> {
+    let mut probe = tokio::time::interval(PROBE);
+    loop {
+        let links = client
+            .list_links(pb::ListLinksRequest {})
+            .await?
+            .into_inner()
+            .links;
+        if links.iter().any(|link| link.peer == peer && link.two_way) {
+            return Ok(links);
+        }
+        probe.tick().await;
+    }
+}
+
+/// Lists the routes of `client`'s node until it has one.
+async fn routes_once_any(client: &mut Client) -> TestResult<Vec<pb::Route>> {
+    let mut probe = tokio::time::interval(PROBE);
+    loop {
+        let routes = client
+            .list_routes(pb::ListRoutesRequest {})
+            .await?
+            .into_inner()
+            .routes;
+        if !routes.is_empty() {
+            return Ok(routes);
+        }
+        probe.tick().await;
+    }
+}
+
+/// B dialed A at its one static address. Each node lists one link, to the other,
+/// two-way and heard, which tells who dialed it; each routes to the other
+/// straight over that link; B's one candidate is that address, which reached A
+/// and is linked, and A, with no address and no discovery, has none.
+#[tokio::test]
+async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_address_linked()
+-> TestResult {
+    with_two_nodes("links", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let (at_a, at_b) = (
+            links_once_two_way(&mut a, 2).await?,
+            links_once_two_way(&mut b, 1).await?,
+        );
+        let ([at_a], [at_b]) = (at_a.as_slice(), at_b.as_slice()) else {
+            return Err(format!("not one link each: {at_a:?} {at_b:?}").into());
+        };
+        assert_eq!(at_a.origin(), pb::LinkOrigin::Accepted, "{at_a:?}");
+        assert_eq!(at_b.origin(), pb::LinkOrigin::DialedStatic, "{at_b:?}");
+        for link in [at_a, at_b] {
+            assert!(link.heard, "{link:?}");
+            let heard_ago_ms = link.heard_ago_ms.ok_or("two-way but never heard")?;
+            assert!(
+                heard_ago_ms < 3_000,
+                "heard within the dead interval: {link:?}"
+            );
+        }
+
+        assert_eq!(
+            routes_once_any(&mut a).await?,
+            [pb::Route {
+                destination: 2,
+                next_hop: 2,
+                link: at_a.id,
+            }]
+        );
+        assert_eq!(
+            routes_once_any(&mut b).await?,
+            [pb::Route {
+                destination: 1,
+                next_hop: 1,
+                link: at_b.id,
+            }]
+        );
+
+        let candidates = b
+            .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+            .await?
+            .into_inner()
+            .candidates;
+        assert_eq!(
+            candidates,
+            [pb::PeerCandidate {
+                peer: Some(1),
+                source: Some(pb::peer_candidate::Source::StaticAddress(
+                    pb::StaticAddress { index: 0 }
+                )),
+                state: pb::CandidateState::Linked.into(),
+                retry_in_ms: None,
+                last_failure: None,
+            }]
+        );
+        let none = a
+            .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+            .await?
+            .into_inner()
+            .candidates;
+        assert!(none.is_empty(), "{none:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// The link state a node holds, and the digest `GetStatus` gave while it held it.
+struct Held {
+    records: Vec<pb::LinkStateRecord>,
+    digest: u64,
+}
+
+fn versions(records: &[pb::LinkStateRecord]) -> Vec<(u32, u64, u64)> {
+    let mut versions: Vec<_> = records
+        .iter()
+        .map(|r| (r.origin, r.sequence, r.run))
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
+fn record(records: &[pb::LinkStateRecord], origin: u32) -> Option<&pb::LinkStateRecord> {
+    records.iter().find(|r| r.origin == origin)
+}
+
+/// The records without their age, which each node reckons for itself.
+fn ageless(records: &[pb::LinkStateRecord]) -> Vec<pb::LinkStateRecord> {
+    let mut records: Vec<_> = records
+        .iter()
+        .map(|r| pb::LinkStateRecord {
+            age_ms: 0,
+            ..r.clone()
+        })
+        .collect();
+    records.sort_unstable_by_key(|r| r.origin);
+    records
+}
+
+async fn link_state(client: &mut Client) -> TestResult<Vec<pb::LinkStateRecord>> {
+    let state = client.get_link_state(pb::GetLinkStateRequest {}).await?;
+    Ok(state.into_inner().records)
+}
+
+/// What `client`'s node holds, if its link state did not change around the
+/// status read, so the digest is the one of those records.
+async fn held(client: &mut Client) -> TestResult<Option<Held>> {
+    let before = link_state(client).await?;
+    let digest = client
+        .get_status(pb::GetStatusRequest {})
+        .await?
+        .into_inner()
+        .link_state_digest;
+    let records = link_state(client).await?;
+    Ok((versions(&before) == versions(&records)).then_some(Held { records, digest }))
+}
+
+/// Reads both nodes until they hold the same versions and those records are
+/// `settled`.
+async fn agreed(
+    a: &mut Client,
+    b: &mut Client,
+    settled: impl Fn(&[pb::LinkStateRecord]) -> bool,
+) -> TestResult<(Held, Held)> {
+    let mut probe = tokio::time::interval(PROBE);
+    loop {
+        if let (Some(at_a), Some(at_b)) = (held(a).await?, held(b).await?)
+            && versions(&at_a.records) == versions(&at_b.records)
+            && settled(&at_a.records)
+        {
+            return Ok((at_a, at_b));
+        }
+        probe.tick().await;
+    }
+}
+
+/// Each node holds a record of each, its neighbours as the other advertised them,
+/// and the two nodes report the same digest once they hold the same versions. B
+/// subscribing is a new version of B's record, with the pattern in it, and once
+/// both hold it their digests agree again, on a new value.
+#[tokio::test]
+async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves_both() -> TestResult
+{
+    with_two_nodes("lsdb", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let neighbours = |records: &[pb::LinkStateRecord], origin| {
+            record(records, origin).map(|r| r.neighbors.clone())
+        };
+        let (at_a, at_b) = agreed(&mut a, &mut b, |records| {
+            neighbours(records, 1) == Some(vec![2]) && neighbours(records, 2) == Some(vec![1])
+        })
+        .await?;
+        assert_eq!(at_a.digest, at_b.digest, "same versions, same digest");
+        assert_eq!(ageless(&at_a.records), ageless(&at_b.records));
+        assert_eq!(versions(&at_a.records).len(), 2, "{:?}", at_a.records);
+        for r in at_a.records.iter().chain(&at_b.records) {
+            assert!(r.subscriptions.is_empty(), "{r:?}");
+            assert!(r.age_ms < 20_000, "younger than its lifetime: {r:?}");
+        }
+        let before = record(&at_a.records, 2).ok_or("A holds no record of B")?;
+
+        let _events = b
+            .subscribe(pb::SubscribeRequest {
+                pattern: "drone/**".into(),
+                known_types: vec![],
+            })
+            .await?
+            .into_inner();
+        let (later_a, later_b) = agreed(&mut a, &mut b, |records| {
+            record(records, 2).is_some_and(|r| r.subscriptions == ["drone/**"])
+        })
+        .await?;
+        assert_eq!(later_a.digest, later_b.digest, "same versions, same digest");
+        assert_ne!(later_a.digest, at_a.digest, "a new version, a new digest");
+        let after = record(&later_a.records, 2).ok_or("A holds no record of B")?;
+        assert!(
+            after.sequence > before.sequence,
+            "{before:?} then {after:?}"
+        );
+        assert_eq!(after.neighbors, [1]);
         Ok(())
     })
     .await

@@ -22,7 +22,7 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let socket = meshd::Socket::bind("/run/meshd.sock")?;
     tokio::select! {
         ran = node.runner.run() => ran?,
-        served = meshd::serve(node.handle, socket, std::future::pending()) => served?,
+        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket, std::future::pending()) => served?,
     }
     Ok(())
 }
@@ -97,6 +97,7 @@ fn status_renders_the_node_each_node_it_knows_of_and_the_counts_not_at_zero() {
             links_refused: 3,
             ..Default::default()
         }),
+        link_state_digest: 12_345,
         ..NodeStatus::default()
     };
     assert_eq!(
@@ -106,6 +107,7 @@ fn status_renders_the_node_each_node_it_knows_of_and_the_counts_not_at_zero() {
          \x20     2  adjacent  reachable\n\
          \x20   300  -         reachable\n\
          subscriptions 2, pending requests 0, open channels 0\n\
+         link state digest 12345\n\
          counts since start, but those at zero:\n\
          \x20 messaging.links_refused  3\n"
     );
