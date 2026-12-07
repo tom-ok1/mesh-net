@@ -18,24 +18,21 @@
 //! for a harness that gives each node a thread of its own.
 
 mod common;
+pub mod netem;
 
 use std::fmt::Write as _;
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link::{LaneSender, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
-use tokio::net::UdpSocket;
+use netem::Relay;
 
 const NODES: usize = 3;
 const ENDS: [usize; 2] = [0, NODES - 1];
 const SLOWER_BPS: u64 = 10_000_000;
 const FASTER_BPS: u64 = 100_000_000;
-const OVERHEAD: usize = 62;
 const STEP_MS: u64 = 250;
 const STEP: Duration = Duration::from_millis(STEP_MS);
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -70,81 +67,6 @@ impl Load {
             step: Duration::from_millis(step_ms),
         }
     }
-}
-
-/// The two sockets of the relay of one link: the nearer node of the line dials
-/// `front`, and `back` talks to the farther one.
-struct Hop {
-    front: UdpSocket,
-    back: UdpSocket,
-}
-
-fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes each datagram `socket` receives onto the air.
-async fn onto_air(
-    socket: &UdpSocket,
-    to: &mut impl LaneSender,
-    sender_addr: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    let mut buffer = vec![0u8; 65_536];
-    loop {
-        let (len, addr) = socket.recv_from(&mut buffer).await?;
-        *shared(sender_addr) = Some(addr);
-        let mut message = buffer.get(..len).ok_or("datagram too long")?.to_vec();
-        message.resize(len + OVERHEAD, 0);
-        to.send(message).await?;
-    }
-}
-
-/// Hands each message off the air to the address `to` holds, from `socket`.
-async fn off_air(
-    socket: &UdpSocket,
-    from: &mut impl LinkReceiver,
-    to: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    loop {
-        let mut message = from.recv().await?;
-        message.truncate(message.len().saturating_sub(OVERHEAD));
-        let addr = shared(to).ok_or("no address to hand a datagram to")?;
-        socket.send_to(&message, addr).await?;
-    }
-}
-
-/// Carries link `link` of the line, between node `link` and the next, whose address
-/// is `acceptor`, across a pair of radios of its own shaped to `rate_bps` each way,
-/// until it fails.
-async fn carry(
-    air: &Air,
-    rate_bps: u64,
-    link: usize,
-    hop: &Hop,
-    acceptor: SocketAddr,
-) -> TestResult {
-    let (near, far) = (2 * link, 2 * link + 1);
-    let shape = Shape {
-        rate_bps: NonZeroU64::new(rate_bps),
-        ..Shape::default()
-    };
-    air.set_shape(near, far, shape);
-    air.set_shape(far, near, shape);
-    let (at_near, _) = air.radio(near);
-    let (at_far, _) = air.radio(far);
-    let ((mut up, _), (_, mut up_out)) = tokio::try_join!(at_near.connect(&far), at_far.accept())?;
-    let ((mut down, _), (_, mut down_out)) =
-        tokio::try_join!(at_far.connect(&near), at_near.accept())?;
-    let dialer = Mutex::new(None);
-    let acceptor = Mutex::new(Some(acceptor));
-    let heard = Mutex::new(None);
-    tokio::try_join!(
-        onto_air(&hop.front, &mut up, &dialer),
-        off_air(&hop.back, &mut up_out, &acceptor),
-        onto_air(&hop.back, &mut down, &heard),
-        off_air(&hop.front, &mut down_out, &dialer),
-    )?;
-    Ok(())
 }
 
 /// What the ends saw once each could reach the other.
@@ -212,12 +134,9 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
             .map(|(node, seed)| (id(node), *seed))
             .collect::<Vec<_>>(),
     );
-    let mut hops = Vec::new();
+    let mut relays = Vec::new();
     for _ in 1..NODES {
-        hops.push(Hop {
-            front: UdpSocket::bind("127.0.0.1:0").await?,
-            back: UdpSocket::bind("127.0.0.1:0").await?,
-        });
+        relays.push(Relay::bind().await?);
     }
     let mut running = Running::default();
     let mut addrs = Vec::new();
@@ -230,14 +149,14 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
             members.clone(),
         );
         config.discovery = Discovery::Off;
-        if let Some(hop) = hops.get(node) {
-            config.dial = vec![hop.front.local_addr()?];
+        if let Some(relay) = relays.get(node) {
+            config.dial = vec![relay.addr()?];
         }
         let started = messaging_node::start(config)?;
         addrs.push(started.local_addr);
         running.start(started.node);
     }
-    let (first, second) = match (hops.first(), hops.get(1), addrs.get(1), addrs.get(2)) {
+    let (first, second) = match (relays.first(), relays.get(1), addrs.get(1), addrs.get(2)) {
         (Some(first), Some(second), Some(&middle), Some(&last)) => {
             ((first, middle), (second, last))
         }
@@ -245,6 +164,10 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     };
 
     let air = Air::new();
+    let shape = Shape {
+        rate_bps: NonZeroU64::new(rate_bps),
+        ..Shape::default()
+    };
     let playing = async {
         for &end in &ENDS {
             if let Some(node) = running.nodes.get_mut(end) {
@@ -301,8 +224,8 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     };
     let relays = async {
         tokio::try_join!(
-            carry(&air, rate_bps, 0, first.0, first.1),
-            carry(&air, rate_bps, 1, second.0, second.1),
+            first.0.carry(&air, (0, 1), shape, first.1, |_, _| {}),
+            second.0.carry(&air, (2, 3), shape, second.1, |_, _| {}),
         )
     };
     tokio::select! {

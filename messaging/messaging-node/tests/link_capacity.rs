@@ -15,6 +15,7 @@
 //! 0 keeps waiting, and is not given. Every run is in real time.
 
 mod common;
+pub mod netem;
 
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -26,9 +27,9 @@ use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_node::{DEFAULT_SEND_WINDOW, Discovery, NodeConfig, NodeId};
+use netem::WIRE_OVERHEAD;
 use tokio::net::UdpSocket;
 
-const WIRE_OVERHEAD: u64 = 62;
 const QUEUE_PACKETS: usize = 256;
 const PAYLOAD: usize = 1_000;
 const WINDOW: u64 = 2 * 1024 * 1024;
@@ -49,7 +50,7 @@ struct Shape {
 
 impl Shape {
     fn air(&self, datagram: usize) -> Duration {
-        let bits = (u64::try_from(datagram).unwrap_or(u64::MAX) + WIRE_OVERHEAD) * 8;
+        let bits = u64::try_from((datagram + WIRE_OVERHEAD) * 8).unwrap_or(u64::MAX);
         Duration::from_nanos(bits.saturating_mul(1_000_000_000) / self.rate_bps)
     }
 }
@@ -177,7 +178,7 @@ impl Direction {
         {
             if let Some(Reverse(next)) = self.delayed.pop() {
                 if let Some(counted) = counted {
-                    let len = u64::try_from(next.datagram.len()).unwrap_or(0) + WIRE_OVERHEAD;
+                    let len = u64::try_from(next.datagram.len() + WIRE_OVERHEAD).unwrap_or(0);
                     counted.wire_bytes.set(counted.wire_bytes.get() + len);
                 }
                 due.push(next.datagram);

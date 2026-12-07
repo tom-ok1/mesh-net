@@ -26,17 +26,15 @@
 //! tests at that rate are ignored by default.
 
 mod common;
+pub mod netem;
 
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_link::{LaneSender, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
-use tokio::net::UdpSocket;
+use netem::Relay;
 
 const RATE_BPS: u64 = 9_600;
 const SLOWER_BPS: u64 = 10_000_000;
@@ -44,7 +42,6 @@ const FASTER_BPS: u64 = 100_000_000;
 const ROOMY_BODY: usize = 16 * 1024;
 const FAST_PLAYED: Duration = Duration::from_secs(15);
 const FAST_WORST_PUBLISH: Duration = Duration::from_secs(2);
-const OVERHEAD: usize = 62;
 const STEP_MS: u64 = 250;
 const STEP: Duration = Duration::from_millis(STEP_MS);
 const STEPS_PER_SECOND: u64 = 4;
@@ -133,40 +130,6 @@ fn one_notification_at_9k6(len: usize) -> Load {
     }
 }
 
-fn shared<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes each datagram `socket` receives onto the air.
-async fn onto_air(
-    socket: &UdpSocket,
-    to: &mut impl LaneSender,
-    sender_addr: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    let mut buffer = vec![0u8; 65_536];
-    loop {
-        let (len, addr) = socket.recv_from(&mut buffer).await?;
-        *shared(sender_addr) = Some(addr);
-        let mut message = buffer.get(..len).ok_or("datagram too long")?.to_vec();
-        message.resize(len + OVERHEAD, 0);
-        to.send(message).await?;
-    }
-}
-
-/// Hands each message off the air to the address `to` holds, from `socket`.
-async fn off_air(
-    socket: &UdpSocket,
-    from: &mut impl LinkReceiver,
-    to: &Mutex<Option<SocketAddr>>,
-) -> TestResult {
-    loop {
-        let mut message = from.recv().await?;
-        message.truncate(message.len().saturating_sub(OVERHEAD));
-        let addr = shared(to).ok_or("no address to hand a datagram to")?;
-        socket.send_to(&message, addr).await?;
-    }
-}
-
 /// What the two nodes saw once their link was first up; the times of the
 /// notification, sent and arrived, are after the link was up.
 #[derive(Debug, Default)]
@@ -214,8 +177,7 @@ async fn play(load: Load) -> TestResult<Seen> {
     let seeds = [[21u8; 32], [22u8; 32]];
     let ids: [NodeId; 2] = [NodeId::from_raw(1), NodeId::from_raw(2)];
     let members = records(&[(ids[0], seeds[0]), (ids[1], seeds[1])]);
-    let front = UdpSocket::bind("127.0.0.1:0").await?;
-    let back = UdpSocket::bind("127.0.0.1:0").await?;
+    let relay = Relay::bind().await?;
 
     let mut config_b = NodeConfig::new(
         seeds[1],
@@ -228,19 +190,10 @@ async fn play(load: Load) -> TestResult<Seen> {
     let b = messaging_node::start(config_b)?;
     let mut config_a = NodeConfig::new(seeds[0], "127.0.0.1:0".parse()?, MESH, issuer(), members);
     config_a.discovery = Discovery::Off;
-    config_a.dial = vec![front.local_addr()?];
+    config_a.dial = vec![relay.addr()?];
     let a = messaging_node::start(config_a)?;
 
-    let a_addr = Mutex::new(None);
-    let b_addr = Mutex::new(Some(b.local_addr));
-    let b_seen = Mutex::new(None);
     let air = Air::new();
-    air.set_shape(0, 1, load.shape);
-    air.set_shape(1, 0, load.shape);
-    let (at_a, _) = air.radio(0);
-    let (at_b, _) = air.radio(1);
-    let ((mut up, _), (_, mut up_out)) = tokio::try_join!(at_a.connect(&1), at_b.accept())?;
-    let ((mut down, _), (_, mut down_out)) = tokio::try_join!(at_b.connect(&0), at_a.accept())?;
 
     let mut running = Running::default();
     running.start(a.node);
@@ -324,17 +277,10 @@ async fn play(load: Load) -> TestResult<Seen> {
         }
         Ok::<_, Box<dyn std::error::Error>>(seen)
     };
-    let relay = async {
-        tokio::try_join!(
-            onto_air(&front, &mut up, &a_addr),
-            off_air(&back, &mut up_out, &b_addr),
-            onto_air(&back, &mut down, &b_seen),
-            off_air(&front, &mut down_out, &a_addr),
-        )
-    };
+    let carrying = relay.carry(&air, (0, 1), load.shape, b.local_addr, |_, _| {});
     tokio::select! {
         seen = playing => seen,
-        carried = relay => {
+        carried = carrying => {
             carried?;
             Err("the relay stopped".into())
         }
