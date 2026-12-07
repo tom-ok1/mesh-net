@@ -586,6 +586,93 @@ mod tests {
     }
 
     #[test]
+    fn a_command_line_parse_refuses_is_refused_with_the_reason_of_its_first_fault_then_the_usage() {
+        let issue = format!(
+            "issue --issuer-seed-file /i --mesh {} --node 1 --key {} --ledger /l",
+            "4d".repeat(16),
+            "ab".repeat(32)
+        );
+        for (line, reason) in [
+            (String::new(), "no command".to_owned()),
+            ("start".to_owned(), "unknown command \"start\"".to_owned()),
+            (
+                "start --colour".to_owned(),
+                "unknown argument \"--colour\"".to_owned(),
+            ),
+            (
+                "keygen --out k --listen nowhere".to_owned(),
+                "\"nowhere\" is not a socket address: invalid socket address syntax".to_owned(),
+            ),
+            (
+                "keygen --out k --listen [::]:1".to_owned(),
+                "keygen does not take --listen".to_owned(),
+            ),
+            (
+                "status --config c --rotate".to_owned(),
+                "status does not take --rotate".to_owned(),
+            ),
+            (
+                "run --config c --out k".to_owned(),
+                "run does not take --out".to_owned(),
+            ),
+            (
+                "check-config --config c --node 1".to_owned(),
+                "check-config does not take --node".to_owned(),
+            ),
+            (
+                "public-key --seed-file s --socket m".to_owned(),
+                "public-key does not take --socket".to_owned(),
+            ),
+            (
+                format!("{issue} --dial [::]:1"),
+                "issue does not take --dial".to_owned(),
+            ),
+            (
+                "status --socket a --socket b".to_owned(),
+                "--socket is given twice".to_owned(),
+            ),
+            ("keygen --out".to_owned(), "--out needs a value".to_owned()),
+            (
+                "status".to_owned(),
+                "status needs --socket or --config".to_owned(),
+            ),
+            ("keygen".to_owned(), "--out is required".to_owned()),
+            (
+                "public-key".to_owned(),
+                "--seed-file is required".to_owned(),
+            ),
+            (
+                issue.replace("--ledger /l", ""),
+                "--ledger is required".to_owned(),
+            ),
+            (
+                "run --config c --log-format yaml".to_owned(),
+                "--log-format is text or json, not \"yaml\"".to_owned(),
+            ),
+            (
+                "run --config c --issuer abcd".to_owned(),
+                "--issuer \"abcd\" is not 64 hex digits".to_owned(),
+            ),
+            (
+                format!("{issue} --node 65536").replace("--node 1 ", ""),
+                "--node \"65536\" is not a number from 0 to 65535".to_owned(),
+            ),
+            (
+                format!("{issue} --revision x"),
+                "--revision \"x\" is not a number".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                parse(args(&line)),
+                Err(Failure::new(format!("{reason}\n\n{USAGE}"))),
+                "{line}"
+            );
+        }
+        assert_eq!(parse(args("start -h")), Ok(Command::Help));
+        assert_eq!(parse(args("help")), Ok(Command::Help));
+    }
+
+    #[test]
     fn a_flag_that_takes_one_value_is_refused_when_given_twice() {
         let mesh = "4d".repeat(16);
         let key = "ab".repeat(32);
