@@ -75,20 +75,29 @@ pub struct RequestResult {
     pub end: RequestEnd,
 }
 
+struct SimNode {
+    engine: Engine,
+    offset: u64,
+    clock_back: u64,
+    starts: u64,
+    events: Vec<Event>,
+    diagnostics: Vec<(MessagingTime, Diagnostic)>,
+    tally: Counters,
+    sent: Vec<Sent>,
+    results: Vec<RequestResult>,
+}
+
+impl SimNode {
+    fn wall_clock_ms(&self, now: MessagingTime) -> u64 {
+        wall_clock_ms(self.offset, self.clock_back, now)
+    }
+}
+
 pub struct CoordinationSim {
     mesh: Sim,
     seed: u64,
-    engines: Vec<Engine>,
-    offsets: Vec<u64>,
-    clock_back: Vec<u64>,
-    starts: Vec<u64>,
+    nodes: Vec<SimNode>,
     index_of: BTreeMap<NodeId, usize>,
-    requests: Vec<BTreeMap<RequestId, RequestTag>>,
-    events: Vec<Vec<Event>>,
-    diagnostics: Vec<Vec<(MessagingTime, Diagnostic)>>,
-    tallies: Vec<Counters>,
-    sent: Vec<Vec<Sent>>,
-    results: Vec<Vec<RequestResult>>,
     held: BTreeMap<(MessagingTime, u64), Arrival>,
     next_held: u64,
     fault: Option<FaultHook>,
@@ -96,10 +105,11 @@ pub struct CoordinationSim {
 
 impl fmt::Debug for CoordinationSim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let offsets: Vec<u64> = self.nodes.iter().map(|n| n.offset).collect();
         f.debug_struct("CoordinationSim")
             .field("mesh", &self.mesh)
-            .field("engines", &self.engines.len())
-            .field("offsets", &self.offsets)
+            .field("engines", &self.nodes.len())
+            .field("offsets", &offsets)
             .finish_non_exhaustive()
     }
 }
@@ -110,31 +120,32 @@ impl CoordinationSim {
         let mut rng = SplitMix64::new(seed ^ 0x6d65_7373_6167_696e);
         let offsets: Vec<u64> = (0..n).map(|_| rng.next_u64() % MAX_OFFSET_MS).collect();
         let ids: Vec<NodeId> = (0..n).filter_map(|i| mesh.id(i)).collect();
-        let index_of = ids.iter().copied().zip(0..).collect();
-        let mut sim = Self {
+        let now = mesh.now();
+        let nodes = ids
+            .iter()
+            .zip(offsets)
+            .enumerate()
+            .map(|(i, (id, offset))| SimNode {
+                engine: fresh_engine(seed, i, 0, *id, wall_clock_ms(offset, 0, now)),
+                offset,
+                clock_back: 0,
+                starts: 0,
+                events: Vec::new(),
+                diagnostics: Vec::new(),
+                tally: Counters::default(),
+                sent: Vec::new(),
+                results: Vec::new(),
+            })
+            .collect();
+        Ok(Self {
             mesh,
             seed,
-            engines: Vec::new(),
-            offsets,
-            clock_back: vec![0; n],
-            starts: vec![0; n],
-            index_of,
-            requests: vec![BTreeMap::new(); n],
-            events: vec![Vec::new(); n],
-            diagnostics: vec![Vec::new(); n],
-            tallies: vec![Counters::default(); n],
-            sent: vec![Vec::new(); n],
-            results: vec![Vec::new(); n],
+            nodes,
+            index_of: ids.into_iter().zip(0..).collect(),
             held: BTreeMap::new(),
             next_held: 0,
             fault: None,
-        };
-        sim.engines = ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| sim.fresh_engine(i, *id))
-            .collect();
-        Ok(sim)
+        })
     }
 
     #[must_use]
@@ -148,12 +159,12 @@ impl CoordinationSim {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.engines.len()
+        self.nodes.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.engines.is_empty()
+        self.nodes.is_empty()
     }
 
     #[must_use]
@@ -168,12 +179,16 @@ impl CoordinationSim {
 
     #[must_use]
     pub fn engine(&self, i: usize) -> Option<&Engine> {
-        self.engines.get(i)
+        self.nodes.get(i).map(|n| &n.engine)
+    }
+
+    fn engine_mut(&mut self, i: usize) -> Option<&mut Engine> {
+        self.nodes.get_mut(i).map(|n| &mut n.engine)
     }
 
     #[must_use]
     pub fn offset(&self, i: usize) -> u64 {
-        self.offsets.get(i).copied().unwrap_or(0)
+        self.nodes.get(i).map_or(0, |n| n.offset)
     }
 
     #[must_use]
@@ -183,34 +198,34 @@ impl CoordinationSim {
 
     #[must_use]
     pub fn entity(&self, i: usize, id: &EntityId) -> Option<&EntityRecord> {
-        self.engines.get(i)?.entity(self.local_now(i), id)
+        self.engine(i)?.entity(self.local_now(i), id)
     }
 
     #[must_use]
     pub fn task(&self, i: usize, id: &TaskId) -> Option<TaskView> {
-        self.engines.get(i)?.task(id)
+        self.engine(i)?.task(id)
     }
 
     #[must_use]
     pub fn events(&self, i: usize) -> &[Event] {
-        self.events.get(i).map_or(&[], Vec::as_slice)
+        self.nodes.get(i).map_or(&[], |n| n.events.as_slice())
     }
 
     #[must_use]
     pub fn diagnostics(&self, i: usize) -> &[(MessagingTime, Diagnostic)] {
-        self.diagnostics.get(i).map_or(&[], Vec::as_slice)
+        self.nodes.get(i).map_or(&[], |n| n.diagnostics.as_slice())
     }
 
     pub fn check_diagnostics(&self) -> Result<(), Violation> {
-        (0..self.engines.len()).try_for_each(|i| self.check_tally(i))
+        (0..self.nodes.len()).try_for_each(|i| self.check_tally(i))
     }
 
     fn check_tally(&self, i: usize) -> Result<(), Violation> {
-        let Some(engine) = self.engines.get(i) else {
+        let Some(node) = self.nodes.get(i) else {
             return Ok(());
         };
-        let counted = engine.counters();
-        let mut named = self.tallies.get(i).copied().unwrap_or_default();
+        let counted = node.engine.counters();
+        let mut named = node.tally;
         named.bodies_undecodable = counted.bodies_undecodable;
         if counted == named {
             return Ok(());
@@ -222,12 +237,12 @@ impl CoordinationSim {
 
     #[must_use]
     pub fn sent(&self, i: usize) -> &[Sent] {
-        self.sent.get(i).map_or(&[], Vec::as_slice)
+        self.nodes.get(i).map_or(&[], |n| n.sent.as_slice())
     }
 
     #[must_use]
     pub fn results(&self, i: usize) -> &[RequestResult] {
-        self.results.get(i).map_or(&[], Vec::as_slice)
+        self.nodes.get(i).map_or(&[], |n| n.results.as_slice())
     }
 
     #[must_use]
@@ -259,7 +274,7 @@ impl CoordinationSim {
 
     pub fn subscribe(&mut self, i: usize, pattern: Pattern) -> Result<(), SubscribeError> {
         self.catch_up();
-        if let Some(engine) = self.engines.get_mut(i) {
+        if let Some(engine) = self.engine_mut(i) {
             engine.subscribe(pattern)?;
         }
         self.flush(i);
@@ -269,7 +284,7 @@ impl CoordinationSim {
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         self.catch_up();
-        if let Some(engine) = self.engines.get_mut(i) {
+        if let Some(engine) = self.engine_mut(i) {
             engine.unsubscribe(pattern);
         }
         self.flush(i);
@@ -283,7 +298,7 @@ impl CoordinationSim {
     ) -> Result<EntityRecord, PublishError> {
         self.catch_up();
         let now = self.local_now(i);
-        let Some(engine) = self.engines.get_mut(i) else {
+        let Some(engine) = self.engine_mut(i) else {
             return Err(PublishError::TooLarge);
         };
         let record = engine.publish_entity(now, entity)?;
@@ -295,7 +310,7 @@ impl CoordinationSim {
     pub fn create_task(&mut self, i: usize, task: NewTask) -> Result<TaskView, TaskError> {
         self.catch_up();
         let now = self.local_now(i);
-        let engine = self.engines.get_mut(i).ok_or(TaskError::NoNode)?;
+        let engine = self.engine_mut(i).ok_or(TaskError::NoNode)?;
         let view = engine.create_task(now, task).map_err(TaskError::Create)?;
         self.flush(i);
         self.catch_up();
@@ -311,7 +326,7 @@ impl CoordinationSim {
     ) -> Result<TaskView, UpdateError> {
         self.catch_up();
         let now = self.local_now(i);
-        let engine = self.engines.get_mut(i).ok_or(UpdateError::UnknownTask)?;
+        let engine = self.engine_mut(i).ok_or(UpdateError::UnknownTask)?;
         let view = engine.update_task(now, id, state, detail)?;
         self.flush(i);
         self.catch_up();
@@ -321,7 +336,7 @@ impl CoordinationSim {
     pub fn cancel_task(&mut self, i: usize, id: TaskId) -> Result<TaskView, CancelError> {
         self.catch_up();
         let now = self.local_now(i);
-        let engine = self.engines.get_mut(i).ok_or(CancelError::UnknownTask)?;
+        let engine = self.engine_mut(i).ok_or(CancelError::UnknownTask)?;
         let view = engine.cancel_task(now, id)?;
         self.flush(i);
         self.catch_up();
@@ -339,8 +354,7 @@ impl CoordinationSim {
         self.catch_up();
         let now = self.local_now(i);
         let response = self
-            .engines
-            .get_mut(i)
+            .engine_mut(i)
             .map(|engine| engine.handle_request(now, claimed, channel, remaining, payload))
             .unwrap_or_default();
         self.flush(i);
@@ -357,7 +371,7 @@ impl CoordinationSim {
     ) {
         self.catch_up();
         let now = self.local_now(i);
-        if let Some(engine) = self.engines.get_mut(i) {
+        if let Some(engine) = self.engine_mut(i) {
             engine.handle_notification(now, claimed, channel, payload);
         }
         self.flush(i);
@@ -371,25 +385,19 @@ impl CoordinationSim {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.catch_up();
         self.check_tally(i)?;
-        if let Some(back) = self.clock_back.get_mut(i) {
-            *back = back.saturating_add(clock_back_ms);
-        }
-        if let Some(starts) = self.starts.get_mut(i) {
-            *starts += 1;
-        }
-        let wall = self.wall_clock_ms(i);
+        let now = self.mesh.now();
+        let wall = if let Some(node) = self.nodes.get_mut(i) {
+            node.clock_back = node.clock_back.saturating_add(clock_back_ms);
+            node.starts += 1;
+            node.wall_clock_ms(now)
+        } else {
+            wall_clock_ms(0, 0, now)
+        };
         self.mesh.restart_with_clock(i, wall)?;
-        if let Some(requests) = self.requests.get_mut(i) {
-            requests.clear();
-        }
-        if let Some(id) = self.id(i) {
-            let fresh = self.fresh_engine(i, id);
-            if let Some(slot) = self.engines.get_mut(i) {
-                *slot = fresh;
-            }
-            if let Some(slot) = self.tallies.get_mut(i) {
-                *slot = Counters::default();
-            }
+        let now = self.mesh.now();
+        if let (Some(id), Some(node)) = (self.mesh.id(i), self.nodes.get_mut(i)) {
+            node.engine = fresh_engine(self.seed, i, node.starts, id, node.wall_clock_ms(now));
+            node.tally = Counters::default();
         }
         self.catch_up();
         Ok(())
@@ -420,27 +428,11 @@ impl CoordinationSim {
         }
     }
 
-    fn fresh_engine(&self, i: usize, id: NodeId) -> Engine {
-        let start = self.starts.get(i).copied().unwrap_or(0);
-        let mut rng = SplitMix64::new(
-            self.seed
-                ^ u64::try_from(i).unwrap_or(u64::MAX).rotate_left(32)
-                ^ start.rotate_left(16),
-        );
-        Engine::new(id, self.wall_clock_ms(i), rng.seed32())
-    }
-
-    fn wall_clock_ms(&self, i: usize) -> u64 {
-        BASE_WALL_CLOCK_MS
-            .saturating_add(self.offset(i))
-            .saturating_add(self.mesh.now().as_millis())
-            .saturating_sub(self.clock_back.get(i).copied().unwrap_or(0))
-    }
-
     fn next_due(&self) -> Option<MessagingTime> {
-        let timers = self.engines.iter().enumerate().filter_map(|(i, e)| {
-            e.poll_timeout()
-                .map(|t| MessagingTime::from_millis(t.as_millis().saturating_sub(self.offset(i))))
+        let timers = self.nodes.iter().filter_map(|n| {
+            n.engine
+                .poll_timeout()
+                .map(|t| MessagingTime::from_millis(t.as_millis().saturating_sub(n.offset)))
         });
         let held = self.held.keys().next().map(|(t, _)| *t);
         timers.chain(held).min()
@@ -454,9 +446,9 @@ impl CoordinationSim {
             let arrival = entry.remove();
             self.deliver_published(arrival);
         }
-        for i in 0..self.engines.len() {
+        for i in 0..self.nodes.len() {
             let local = self.local_now(i);
-            let Some(engine) = self.engines.get_mut(i) else {
+            let Some(engine) = self.engine_mut(i) else {
                 continue;
             };
             if engine.poll_timeout().is_some_and(|t| t <= local) {
@@ -470,7 +462,7 @@ impl CoordinationSim {
     fn catch_up(&mut self) {
         loop {
             let mut progressed = false;
-            for i in 0..self.engines.len() {
+            for i in 0..self.nodes.len() {
                 while let Some(event) = self.mesh.poll_event(i) {
                     progressed = true;
                     self.on_event(i, event);
@@ -483,82 +475,47 @@ impl CoordinationSim {
     }
 
     fn on_event(&mut self, i: usize, event: MessagingEvent) {
-        let now = self.local_now(i);
-        match event {
-            MessagingEvent::Published { .. } => {
-                let arrival = Arrival::new(i, event);
-                let fault = self.fault.as_mut().map_or(Fault::Deliver, |f| f(&arrival));
-                match fault {
-                    Fault::Deliver => self.deliver_published(arrival),
-                    Fault::Drop => {}
-                    Fault::Duplicate(after) => {
-                        self.deliver_published(arrival.clone());
-                        self.hold(after, arrival);
-                    }
-                    Fault::Delay(after) => self.hold(after, arrival),
+        if let MessagingEvent::Published { .. } = event {
+            let arrival = Arrival::new(i, event);
+            let fault = self.fault.as_mut().map_or(Fault::Deliver, |f| f(&arrival));
+            match fault {
+                Fault::Deliver => self.deliver_published(arrival),
+                Fault::Drop => {}
+                Fault::Duplicate(after) => {
+                    self.deliver_published(arrival.clone());
+                    self.hold(after, arrival);
                 }
-                return;
+                Fault::Delay(after) => self.hold(after, arrival),
             }
-            MessagingEvent::Request {
-                claimed,
-                channel,
-                token,
-                remaining,
-                payload,
-            } => {
-                let Some(engine) = self.engines.get_mut(i) else {
-                    return;
-                };
-                let response = engine.handle_request(now, claimed, channel, remaining, &payload);
-                self.flush(i);
-                let _ = self.mesh.respond(i, token, &response);
-                self.log_sent(i, claimed, token.channel(), SentKind::Response, &response);
-                return;
-            }
+            return;
+        }
+        match &event {
             MessagingEvent::Answered { request, payload } => {
-                let end = RequestEnd::Answered(payload.clone());
-                if let Some(tag) = self.end_request(i, request, end)
-                    && let Some(engine) = self.engines.get_mut(i)
-                {
-                    engine.handle_answered(now, tag, payload.as_deref());
-                }
+                self.end_request(i, *request, RequestEnd::Answered(payload.clone()));
             }
             MessagingEvent::TimedOut { request } => {
-                if let Some(tag) = self.end_request(i, request, RequestEnd::TimedOut)
-                    && let Some(engine) = self.engines.get_mut(i)
-                {
-                    engine.handle_timed_out(now, tag);
-                }
+                self.end_request(i, *request, RequestEnd::TimedOut);
             }
-            other => {
-                if let Some(engine) = self.engines.get_mut(i) {
-                    match other {
-                        MessagingEvent::Notification {
-                            claimed,
-                            channel,
-                            payload,
-                        } => engine.handle_notification(now, claimed, channel, &payload),
-                        MessagingEvent::Unreachable(node) => engine.handle_unreachable(now, node),
-                        MessagingEvent::Reachable(node) => engine.handle_reachable(now, node),
-                        MessagingEvent::Restarted(node) => engine.handle_restarted(now, node),
-                        MessagingEvent::ChannelPeerRestarted { peer, channel } => {
-                            engine.handle_peer_restarted(now, peer, channel);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            _ => {}
+        }
+        let now = self.local_now(i);
+        let Some(engine) = self.engine_mut(i) else {
+            return;
+        };
+        if let Some(reply) = engine.handle_event(now, event) {
+            self.flush(i);
+            let _ = self.mesh.respond(i, reply.token, &reply.payload);
+            let (claimed, channel) = (reply.token.claimed(), reply.token.channel());
+            self.log_sent(i, claimed, channel, SentKind::Response, &reply.payload);
+            return;
         }
         self.flush(i);
     }
 
-    fn end_request(&mut self, i: usize, request: RequestId, end: RequestEnd) -> Option<RequestTag> {
-        let tag = self.requests.get_mut(i)?.remove(&request)?;
-        let at = self.mesh.now();
-        if let Some(log) = self.results.get_mut(i) {
-            log.push(RequestResult { at, tag, end });
+    fn end_request(&mut self, i: usize, request: RequestId, end: RequestEnd) {
+        if let Some(tag) = self.engine(i).and_then(|e| e.request_tag(request)) {
+            self.log_result(i, tag, end);
         }
-        Some(tag)
     }
 
     fn hold(&mut self, after_ms: u64, arrival: Arrival) {
@@ -578,7 +535,7 @@ impl CoordinationSim {
             return;
         };
         let now = self.local_now(i);
-        let Some(engine) = self.engines.get_mut(i) else {
+        let Some(engine) = self.engine_mut(i) else {
             return;
         };
         engine.handle_published(now, origin, &topic, &payload);
@@ -586,7 +543,7 @@ impl CoordinationSim {
     }
 
     fn flush(&mut self, i: usize) {
-        while let Some(output) = self.engines.get_mut(i).and_then(Engine::poll_output) {
+        while let Some(output) = self.engine_mut(i).and_then(Engine::poll_output) {
             match output {
                 Output::Subscribe(pattern) => {
                     let _ = self.mesh.subscribe(i, pattern);
@@ -596,8 +553,8 @@ impl CoordinationSim {
                     let _ = self.mesh.publish(i, topic, &payload);
                 }
                 Output::Event(event) => {
-                    if let Some(log) = self.events.get_mut(i) {
-                        log.push(event);
+                    if let Some(node) = self.nodes.get_mut(i) {
+                        node.events.push(event);
                     }
                 }
                 Output::OpenChannel { peer, channel } => {
@@ -617,7 +574,10 @@ impl CoordinationSim {
                     deadline,
                     tag,
                 } => self.request(i, dst, channel, &payload, deadline, tag),
-                Output::Abandon { tag } => self.abandon(i, tag),
+                Output::Abandon { request, tag } => {
+                    self.log_result(i, tag, RequestEnd::Abandoned);
+                    self.mesh.abandon(i, request);
+                }
                 Output::Notify {
                     dst,
                     channel,
@@ -629,12 +589,10 @@ impl CoordinationSim {
                     self.log_sent(i, dst, Some(channel), SentKind::Notification, &payload);
                 }
                 Output::Diagnostic(diagnostic) => {
-                    if let Some(tally) = self.tallies.get_mut(i) {
-                        tally_of(tally, &diagnostic);
-                    }
                     let at = self.mesh.now();
-                    if let Some(log) = self.diagnostics.get_mut(i) {
-                        log.push((at, diagnostic));
+                    if let Some(node) = self.nodes.get_mut(i) {
+                        tally_of(&mut node.tally, &diagnostic);
+                        node.diagnostics.push((at, diagnostic));
                     }
                 }
             }
@@ -664,37 +622,22 @@ impl CoordinationSim {
                 .ok()
         });
         if let Some(id) = sent {
-            if let Some(requests) = self.requests.get_mut(i) {
-                requests.insert(id, tag);
+            if let Some(engine) = self.engine_mut(i) {
+                engine.request_sent(tag, id);
             }
             return;
         }
-        let at = self.mesh.now();
-        if let Some(log) = self.results.get_mut(i) {
-            log.push(RequestResult {
-                at,
-                tag,
-                end: RequestEnd::Refused,
-            });
-        }
+        self.log_result(i, tag, RequestEnd::Refused);
         let now = self.local_now(i);
-        if let Some(engine) = self.engines.get_mut(i) {
-            engine.handle_timed_out(now, tag);
+        if let Some(engine) = self.engine_mut(i) {
+            engine.request_refused(now, tag);
         }
     }
 
-    fn abandon(&mut self, i: usize, tag: RequestTag) {
-        let request = self
-            .requests
-            .get(i)
-            .and_then(|requests| requests.iter().find(|(_, t)| **t == tag))
-            .map(|(id, _)| *id);
-        if let Some(request) = request
-            && self
-                .end_request(i, request, RequestEnd::Abandoned)
-                .is_some()
-        {
-            self.mesh.abandon(i, request);
+    fn log_result(&mut self, i: usize, tag: RequestTag, end: RequestEnd) {
+        let at = self.mesh.now();
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.results.push(RequestResult { at, tag, end });
         }
     }
 
@@ -707,8 +650,8 @@ impl CoordinationSim {
         payload: &[u8],
     ) {
         let at = self.mesh.now();
-        if let Some(log) = self.sent.get_mut(i) {
-            log.push(Sent {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.sent.push(Sent {
                 at,
                 dst,
                 channel,
@@ -717,6 +660,20 @@ impl CoordinationSim {
             });
         }
     }
+}
+
+fn wall_clock_ms(offset: u64, clock_back: u64, now: MessagingTime) -> u64 {
+    BASE_WALL_CLOCK_MS
+        .saturating_add(offset)
+        .saturating_add(now.as_millis())
+        .saturating_sub(clock_back)
+}
+
+fn fresh_engine(seed: u64, i: usize, starts: u64, id: NodeId, wall: u64) -> Engine {
+    let mut rng = SplitMix64::new(
+        seed ^ u64::try_from(i).unwrap_or(u64::MAX).rotate_left(32) ^ starts.rotate_left(16),
+    );
+    Engine::new(id, wall, rng.seed32())
 }
 
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {

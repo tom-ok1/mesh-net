@@ -18,13 +18,16 @@ pub use message::{
     MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
-pub use model::Counters;
+pub use model::{
+    CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin, LinkStateRecord,
+    PeerCandidate, Route,
+};
 pub use node::{
     CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Preference, Run, Sending,
     TooManySubscriptions,
 };
 pub use peering::{
-    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
+    AttachmentId, Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };
 pub use rng::SplitMix64;
 pub use seq::MAX_SEQ;

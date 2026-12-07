@@ -16,17 +16,19 @@ pub use coordination_proto::{
     PublishError, SubscribeError, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState, TaskType,
     TaskView, UpdateError, accepts, decode_body, encode_body,
 };
-use coordination_proto::{Engine, Output, RequestTag};
+use coordination_proto::{Engine, Output};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, Issuer, MemberRecord, MeshId, Notice,
     Notices, PeeringConfig, Preference, RecordTextError, RuntimeConfig,
     StartError as MessagingStartError, public_key,
 };
-use messaging_node::{Discovery, NodeConfig};
+use messaging_node::{Discovery, MeshConfig, QuicConfig};
+use model::Event as MessagingEvent;
 pub use model::{
-    Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
+    CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
+    LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
+    Status as MessagingStatus,
 };
-use model::{Event as MessagingEvent, RequestId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
@@ -38,6 +40,7 @@ pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
 
+const TARGET: &str = "coordination_node";
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
@@ -237,23 +240,19 @@ impl Runner {
 }
 
 pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut node = NodeConfig::new(
-        config.seed,
-        config.listen,
-        config.mesh,
-        config.issuer,
-        config.members,
-    );
-    node.dial = config.dial;
-    node.neighbours = config.tuning.neighbours;
-    node.protocol = config.tuning.protocol;
-    node.runtime = config.tuning.runtime;
-    node.link_send_window = config.tuning.link_send_window;
-    node.interface_preference = config.tuning.interface_preference;
+    let mut mesh = MeshConfig::new(config.seed, config.mesh, config.issuer, config.members);
+    mesh.neighbours = config.tuning.neighbours;
+    mesh.protocol = config.tuning.protocol;
+    mesh.runtime = config.tuning.runtime;
+    let mut quic = QuicConfig::new(config.listen);
+    quic.dial = config.dial;
+    quic.send_window = config.tuning.link_send_window;
+    quic.interface_preference = config.tuning.interface_preference;
     if !config.discover {
-        node.discovery = Discovery::Off;
+        quic.discovery = Discovery::Off;
     }
-    let started = messaging_node::start(node).map_err(StartError::Messaging)?;
+    let (started, local_addr) =
+        messaging_node::start(&mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
@@ -261,7 +260,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     } = start_on(started.node)?;
     Ok(Started {
         node_id,
-        local_addr: started.local_addr,
+        local_addr,
         handle,
         notices: started.notices,
         runner,
@@ -285,7 +284,6 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
         closed,
         served: BTreeMap::new(),
         generation: 0,
-        requests: BTreeMap::new(),
         traces,
     };
     driver.seed_reachable();
@@ -567,6 +565,22 @@ impl CoordinationHandle {
         self.ask(|reply| Command::MessagingStatus { reply }).await
     }
 
+    pub async fn links(&self) -> Result<Vec<LinkInfo>, Error> {
+        self.ask(|reply| Command::Links { reply }).await
+    }
+
+    pub async fn routes(&self) -> Result<Vec<Route>, Error> {
+        self.ask(|reply| Command::Routes { reply }).await
+    }
+
+    pub async fn link_state(&self) -> Result<Vec<LinkStateRecord>, Error> {
+        self.ask(|reply| Command::LinkState { reply }).await
+    }
+
+    pub async fn peering(&self) -> Result<Vec<PeerCandidate>, Error> {
+        self.ask(|reply| Command::Peering { reply }).await
+    }
+
     pub async fn publish_entity<E: EntityType + Clone>(
         &self,
         id: &EntityId,
@@ -704,6 +718,18 @@ enum Command {
     MessagingStatus {
         reply: Reply<MessagingStatus>,
     },
+    Links {
+        reply: Reply<Vec<LinkInfo>>,
+    },
+    Routes {
+        reply: Reply<Vec<Route>>,
+    },
+    LinkState {
+        reply: Reply<Vec<LinkStateRecord>>,
+    },
+    Peering {
+        reply: Reply<Vec<PeerCandidate>>,
+    },
     Cancel {
         id: TaskId,
         reply: Reply<Result<TaskView, CancelError>>,
@@ -767,6 +793,10 @@ impl fmt::Debug for Command {
             Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
             Command::MessagingStatus { .. } => "MessagingStatus",
+            Command::Links { .. } => "Links",
+            Command::Routes { .. } => "Routes",
+            Command::LinkState { .. } => "LinkState",
+            Command::Peering { .. } => "Peering",
             Command::Cancel { .. } => "Cancel",
             Command::Task { .. } => "Task",
             Command::Events { .. } => "Events",
@@ -792,7 +822,6 @@ struct Driver {
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,
     generation: u64,
-    requests: BTreeMap<RequestId, RequestTag>,
     traces: Traces,
 }
 
@@ -825,7 +854,7 @@ impl Driver {
             match input {
                 Input::Command(Some(command)) => {
                     commands_first = false;
-                    trace_span!("turn", input = "command").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
                         self.close_dropped(&mut dropped);
                         self.flush();
                         self.command(command);
@@ -833,22 +862,25 @@ impl Driver {
                     });
                 }
                 Input::Command(None) => return Ok(()),
-                Input::Dropped(closed) => trace_span!("turn", input = "dropped").in_scope(|| {
-                    self.close(closed);
-                    self.flush();
-                }),
+                Input::Dropped(closed) => trace_span!(target: TARGET, "turn", input = "dropped")
+                    .in_scope(|| {
+                        self.close(closed);
+                        self.flush();
+                    }),
                 Input::Mesh(event) => {
                     commands_first = true;
                     let event = event?;
-                    trace_span!("turn", input = "mesh").in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "mesh").in_scope(|| {
                         self.handle(event);
                         self.flush();
                     });
                 }
-                Input::Timer => trace_span!("turn", input = "timer").in_scope(|| {
-                    self.engine.handle_timeout(self.clock.now());
-                    self.flush();
-                }),
+                Input::Timer => {
+                    trace_span!(target: TARGET, "turn", input = "timer").in_scope(|| {
+                        self.engine.handle_timeout(self.clock.now());
+                        self.flush();
+                    });
+                }
             }
         }
     }
@@ -865,49 +897,9 @@ impl Driver {
 
     fn handle(&mut self, event: MessagingEvent) {
         let now = self.clock.now();
-        match event {
-            MessagingEvent::Published {
-                origin,
-                topic,
-                payload,
-            } => self.engine.handle_published(now, origin, &topic, &payload),
-            MessagingEvent::Request {
-                claimed,
-                channel,
-                token,
-                remaining,
-                payload,
-            } => {
-                let response = self
-                    .engine
-                    .handle_request(now, claimed, channel, remaining, &payload);
-                self.flush();
-                drop(self.messaging.respond(token, response));
-            }
-            MessagingEvent::Notification {
-                claimed,
-                channel,
-                payload,
-            } => self
-                .engine
-                .handle_notification(now, claimed, channel, &payload),
-            MessagingEvent::Answered { request, payload } => {
-                if let Some(tag) = self.requests.remove(&request) {
-                    self.engine.handle_answered(now, tag, payload.as_deref());
-                }
-            }
-            MessagingEvent::TimedOut { request } => {
-                if let Some(tag) = self.requests.remove(&request) {
-                    self.engine.handle_timed_out(now, tag);
-                }
-            }
-            MessagingEvent::Unreachable(node) => self.engine.handle_unreachable(now, node),
-            MessagingEvent::Reachable(node) => self.engine.handle_reachable(now, node),
-            MessagingEvent::Restarted(node) => self.engine.handle_restarted(now, node),
-            MessagingEvent::ChannelPeerRestarted { peer, channel } => {
-                self.engine.handle_peer_restarted(now, peer, channel);
-            }
-            _ => {}
+        if let Some(reply) = self.engine.handle_event(now, event) {
+            self.flush();
+            drop(self.messaging.respond(reply.token, reply.payload));
         }
     }
 
@@ -1083,6 +1075,10 @@ impl Driver {
             } => drop(reply.send(self.engine.update_task(now, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
             Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
+            Command::Links { reply } => drop(reply.send(self.messaging.links())),
+            Command::Routes { reply } => drop(reply.send(self.messaging.routes())),
+            Command::LinkState { reply } => drop(reply.send(self.messaging.link_state())),
+            Command::Peering { reply } => drop(reply.send(self.messaging.peering())),
             Command::Cancel { id, reply } => drop(reply.send(self.engine.cancel_task(now, id))),
             Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),
@@ -1154,26 +1150,16 @@ impl Driver {
                     match sent {
                         Ok(request) => {
                             self.traces.request_made(&span, tag, request);
-                            self.requests.insert(request, tag);
+                            self.engine.request_sent(tag, request);
                         }
                         Err(error) => {
                             Traces::request_refused(&span, tag, &error);
                             let now = self.clock.now();
-                            self.engine.handle_timed_out(now, tag);
+                            self.engine.request_refused(now, tag);
                         }
                     }
                 }
-                Output::Abandon { tag } => {
-                    let request = self
-                        .requests
-                        .iter()
-                        .find(|(_, t)| **t == tag)
-                        .map(|(id, _)| *id);
-                    if let Some(request) = request {
-                        self.requests.remove(&request);
-                        self.messaging.abandon(request);
-                    }
-                }
+                Output::Abandon { request, .. } => self.messaging.abandon(request),
                 Output::Notify {
                     dst,
                     channel,

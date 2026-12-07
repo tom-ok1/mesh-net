@@ -21,8 +21,8 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
+    LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -32,6 +32,7 @@ use rustls::pki_types::CertificateDer;
 
 use congestion::{Gate, QueueDelayFactory};
 
+const TARGET: &str = "messaging_link_quinn";
 const SERVER_NAME: &str = "mesh";
 const ALPN: &[u8] = b"mesh/4";
 const STREAM_PREAMBLE: u8 = 0x6d;
@@ -434,6 +435,17 @@ impl LinkSender for QuinnSender {
             stream,
             outgoing: Arc::clone(&self.outgoing),
         }
+    }
+
+    fn sample(&self) -> Option<LinkSample> {
+        let path = self.outgoing.connection.stats().path;
+        Some(LinkSample {
+            rtt: path.rtt,
+            sent_packets: path.sent_packets,
+            lost_packets: path.lost_packets,
+            congestion_window: path.cwnd,
+            mtu: u64::from(path.current_mtu),
+        })
     }
 }
 

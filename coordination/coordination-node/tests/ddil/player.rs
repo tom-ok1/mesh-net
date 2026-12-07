@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
 use messaging_link_memory::{Air, Shape as RadioShape};
-use messaging_node::{LinkConfig, start_with_static};
+use messaging_node::{MeshConfig, start_with_static};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -215,8 +215,8 @@ impl Stage<'_> {
             .seeds
             .get(node)
             .ok_or_else(|| failed("no such node".into()))?;
-        let mut config = LinkConfig::new(seed, MESH, issuer(), self.members.clone());
-        config.dial = self
+        let config = MeshConfig::new(seed, MESH, issuer(), self.members.clone());
+        let dial = self
             .scenario
             .links
             .iter()
@@ -224,7 +224,8 @@ impl Stage<'_> {
             .map(|&(_, b)| b)
             .collect();
         let (transport, _) = self.air.radio(node);
-        let messaging = start_with_static(config, transport).map_err(|e| failed(e.to_string()))?;
+        let messaging =
+            start_with_static(&config, dial, transport).map_err(|e| failed(e.to_string()))?;
         let StartedOn { handle, runner, .. } =
             coordination_node::start_on(messaging.node).map_err(|e| failed(e.to_string()))?;
         let run = self.runs.get(node).copied().unwrap_or(0);

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
+use model::{DialFailure, PeerCandidate};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
@@ -132,10 +133,24 @@ pub enum DialTarget {
     Peer(NodeId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialFailure {
-    Unreachable,
-    Untrusted,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dial {
+    Static(StaticId),
+    Peer {
+        peer: NodeId,
+        attachment: AttachmentId,
+        addr: Vec<u8>,
+    },
+}
+
+impl Dial {
+    #[must_use]
+    pub fn target(&self) -> DialTarget {
+        match self {
+            Dial::Static(id) => DialTarget::Static(*id),
+            Dial::Peer { peer, .. } => DialTarget::Peer(*peer),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +165,7 @@ pub(crate) enum PeeringOutput {
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
-    },
+    Dial(Dial),
     Close {
         link: LinkId,
     },
@@ -341,6 +352,11 @@ impl Peering {
 
     pub(crate) fn known(&self) -> impl Iterator<Item = &NodeId> {
         self.announcements.known().peers()
+    }
+
+    pub(crate) fn candidates(&self, now: Time, links: &Links) -> Vec<PeerCandidate> {
+        self.connections
+            .candidates(now, self.announcements.known(), links)
     }
 
     fn dial_due(&mut self, now: Time, links: &Links) {

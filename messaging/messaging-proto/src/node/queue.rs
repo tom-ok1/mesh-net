@@ -131,6 +131,12 @@ pub(super) struct Unsent {
     pub(super) notifications: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Backlog {
+    pub(super) frames: u64,
+    pub(super) bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Queue {
     peer: NodeId,
@@ -180,6 +186,32 @@ impl Queue {
 
     pub(super) fn message_bytes(&self) -> usize {
         self.message_bytes
+    }
+
+    pub(super) fn backlog(&self) -> Backlog {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let encoded = |frame: Frame| frame.encode().len();
+        let lsa_bytes: usize = self
+            .lsas
+            .order
+            .values()
+            .map(|(_, entry)| encoded(Frame::Lsa(entry.lsa.clone().into_lsa())))
+            .sum();
+        let request_bytes: usize = self
+            .lsa_requests
+            .order
+            .values()
+            .map(|(_, request)| encoded(Frame::LsaRequest(*request)))
+            .sum();
+        Backlog {
+            frames: count(
+                self.lsa_requests.len()
+                    + self.lsas.len()
+                    + self.messages.len()
+                    + self.publishes.len(),
+            ),
+            bytes: count(self.message_bytes + self.publish_bytes + lsa_bytes + request_bytes),
+        }
     }
 
     pub(super) fn has_lsa_request(&self, origin: NodeId) -> bool {
