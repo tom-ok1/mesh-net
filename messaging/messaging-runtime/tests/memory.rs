@@ -3,10 +3,9 @@
 
 mod members;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
@@ -20,10 +19,8 @@ use messaging_proto::{
 };
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
 use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
-use model::{
-    ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
-    Topic,
-};
+use model::{ChannelId, Event, Pattern, RequestError, RequestId, Topic};
+use model_testkit::running::{Delivery, Running, Source};
 use tokio::sync::{mpsc, watch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -301,223 +298,6 @@ fn link_lane(lane: LaneIndex) -> TestResult<Lane> {
     Ok(Lane::new(lane.index()).ok_or("a lane past the link's last")?)
 }
 
-/// How a notification or a publish an owner was handed arrived.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Source {
-    /// A notification that names no channel, from the sender it claims.
-    Notified { claimed: NodeId },
-    /// A publish, from its verified origin, on its topic.
-    Published { origin: NodeId, topic: Topic },
-}
-
-/// A notification or a publish an owner was handed, by how it arrived.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Delivery {
-    from: Source,
-    payload: Vec<u8>,
-}
-
-fn delivery(event: Event) -> Option<Delivery> {
-    match event {
-        Event::Notification {
-            claimed,
-            channel: None,
-            payload,
-        } => Some(Delivery {
-            from: Source::Notified { claimed },
-            payload,
-        }),
-        Event::Published {
-            origin,
-            topic,
-            payload,
-        } => Some(Delivery {
-            from: Source::Published { origin, topic },
-            payload,
-        }),
-        _ => None,
-    }
-}
-
-/// The nodes of one test, by index. A node runs only while its `next` is awaited, so
-/// the test turns them together and keeps what each was delivered.
-#[derive(Default)]
-struct Running {
-    nodes: Vec<Box<dyn Messaging>>,
-    delivered: Vec<VecDeque<Delivery>>,
-    events: Vec<VecDeque<Event>>,
-}
-
-/// Awaits `next` of every node, or of `only`, until one is delivered a payload. The
-/// other nodes' `next` are dropped unfinished.
-async fn turn(
-    nodes: &mut [Box<dyn Messaging>],
-    only: Option<usize>,
-) -> Result<(usize, Event), RuntimeError> {
-    let mut waiting: Vec<(usize, NextEvent<'_>)> = nodes
-        .iter_mut()
-        .enumerate()
-        .filter(|(i, _)| only.is_none_or(|only| only == *i))
-        .map(|(i, node)| (i, node.next()))
-        .collect();
-    std::future::poll_fn(|cx| {
-        for (i, next) in &mut waiting {
-            if let Poll::Ready(event) = next.as_mut().poll(cx) {
-                return Poll::Ready(event.map(|event| (*i, event)));
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
-
-fn push_at<T>(queues: &mut Vec<VecDeque<T>>, i: usize, item: T) {
-    if queues.len() <= i {
-        queues.resize_with(i + 1, VecDeque::new);
-    }
-    if let Some(queue) = queues.get_mut(i) {
-        queue.push_back(item);
-    }
-}
-
-/// Keeps every event of node `i`, and apart the notifications and publishes.
-fn file(
-    delivered: &mut Vec<VecDeque<Delivery>>,
-    events: &mut Vec<VecDeque<Event>>,
-    i: usize,
-    event: Event,
-) {
-    push_at(events, i, event.clone());
-    if let Some(delivery) = delivery(event) {
-        push_at(delivered, i, delivery);
-    }
-}
-
-/// Takes the first event of `queue` that `wanted` accepts.
-fn take_first(
-    queue: Option<&mut VecDeque<Event>>,
-    wanted: &impl Fn(&Event) -> bool,
-) -> Option<Event> {
-    let queue = queue?;
-    let at = queue.iter().position(wanted)?;
-    queue.remove(at)
-}
-
-impl Running {
-    /// Adds a node at the next index.
-    fn start(&mut self, node: impl Messaging + 'static) {
-        self.nodes.push(Box::new(node));
-    }
-
-    /// Drops the node with the highest index, which stops it.
-    fn stop_last(&mut self) {
-        self.nodes.pop();
-    }
-
-    async fn turn_for(&mut self, only: Option<usize>, ms: u64) -> Result<(), RuntimeError> {
-        let Self {
-            nodes,
-            delivered,
-            events,
-        } = self;
-        let turning = async {
-            loop {
-                let (i, event) = turn(nodes, only).await?;
-                file(delivered, events, i, event);
-            }
-        };
-        match tokio::time::timeout(Duration::from_millis(ms), turning).await {
-            Ok(failed) => failed,
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// Lets `ms` pass with every node running.
-    async fn advance(&mut self, ms: u64) -> Result<(), RuntimeError> {
-        self.turn_for(None, ms).await
-    }
-
-    /// Lets `ms` pass with only node `i` running: the others' links still read, and
-    /// what they read waits for the node.
-    async fn advance_only(&mut self, i: usize, ms: u64) -> Result<(), RuntimeError> {
-        self.turn_for(Some(i), ms).await
-    }
-
-    async fn advance_until(
-        &mut self,
-        i: usize,
-        max_ms: u64,
-        done: impl Fn(&Status) -> bool,
-    ) -> Result<bool, RuntimeError> {
-        for _ in 0..max_ms / 50 {
-            self.advance(50).await?;
-            if self.nodes.get(i).is_some_and(|node| done(&node.status())) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    async fn next_delivery(&mut self, i: usize) -> TestResult<Delivery> {
-        let Self {
-            nodes,
-            delivered,
-            events,
-        } = self;
-        let waiting = async {
-            loop {
-                if let Some(delivery) = delivered.get_mut(i).and_then(VecDeque::pop_front) {
-                    return Ok::<_, RuntimeError>(delivery);
-                }
-                let (to, event) = turn(nodes, None).await?;
-                file(delivered, events, to, event);
-            }
-        };
-        Ok(tokio::time::timeout(Duration::from_secs(10), waiting).await??)
-    }
-
-    /// Takes the first event of node `i` that `wanted` accepts, turning the nodes, or
-    /// only node `i` with `alone`, for at most `ms` until one is returned. The events
-    /// it does not take stay for later calls.
-    async fn event_where(
-        &mut self,
-        i: usize,
-        alone: bool,
-        ms: u64,
-        wanted: impl Fn(&Event) -> bool,
-    ) -> Result<Option<Event>, RuntimeError> {
-        let Self {
-            nodes,
-            delivered,
-            events,
-        } = self;
-        let only = alone.then_some(i);
-        let waiting = async {
-            loop {
-                if let Some(event) = take_first(events.get_mut(i), &wanted) {
-                    return Ok::<_, RuntimeError>(event);
-                }
-                let (to, event) = turn(nodes, only).await?;
-                file(delivered, events, to, event);
-            }
-        };
-        match tokio::time::timeout(Duration::from_millis(ms), waiting).await {
-            Ok(event) => event.map(Some),
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Like [`Running::event_where`], with every node turning.
-    async fn event(
-        &mut self,
-        i: usize,
-        ms: u64,
-        wanted: impl Fn(&Event) -> bool,
-    ) -> Result<Option<Event>, RuntimeError> {
-        self.event_where(i, false, ms, wanted).await
-    }
-}
-
 struct Mesh {
     running: Running,
     ids: Vec<NodeId>,
@@ -665,7 +445,7 @@ fn mesh_on(
     };
     let mut running = Running::default();
     for i in 0..n {
-        running.start(plan.runtime(i, u64::try_from(i)?)?);
+        running.start(Box::new(plan.runtime(i, u64::try_from(i)?)?));
     }
     Ok(Mesh { running, ids, net })
 }
@@ -689,7 +469,10 @@ async fn three_runtimes_in_a_line_relay_a_payload() -> TestResult {
     running.nodes[0]
         .notify(far, None, b"over the relay".to_vec())
         .unwrap();
-    let got = running.next_delivery(2).await?;
+    let got = running
+        .delivery(2, WAIT_MS)
+        .await?
+        .ok_or("nothing was delivered")?;
     assert_eq!(got.from, Source::Notified { claimed: ids[0] });
     assert_eq!(got.payload, b"over the relay".to_vec());
     assert_eq!(
@@ -754,7 +537,7 @@ async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
     };
     let mut running = Running::default();
     for i in 0..2 {
-        running.start(plan.runtime(i, u64::try_from(i)?)?);
+        running.start(Box::new(plan.runtime(i, u64::try_from(i)?)?));
     }
     let (dialer, acceptor) = (members::id(0), members::id(1));
     assert!(
@@ -824,8 +607,9 @@ async fn deliveries_survive_a_next_that_is_dropped() -> TestResult {
         running.advance(1).await?;
     }
     running.advance(100).await?;
-    let mut got: Vec<Vec<u8>> = std::mem::take(&mut running.delivered[1])
-        .into_iter()
+    let mut got: Vec<Vec<u8>> = running
+        .events(1)
+        .filter_map(Delivery::of)
         .map(|delivery| delivery.payload)
         .collect();
     got.sort();
@@ -942,17 +726,17 @@ async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it()
     running.advance_only(0, 200).await?;
     running.nodes[1].unsubscribe(&pattern("thr**").unwrap());
     let got = [
-        running.next_delivery(1).await?,
-        running.next_delivery(1).await?,
+        running.delivery(1, WAIT_MS).await?,
+        running.delivery(1, WAIT_MS).await?,
     ];
-    let still_held = Delivery {
+    let still_held = Some(Delivery {
         from: published(ids[0], &four),
         payload: b"still held".to_vec(),
-    };
-    let notified = Delivery {
+    });
+    let notified = Some(Delivery {
         from: Source::Notified { claimed: ids[0] },
         payload: b"sent".to_vec(),
-    };
+    });
     assert!(
         got.contains(&still_held) && got.contains(&notified),
         "a publish that arrived before the unsubscribe was returned after it: {got:?}"
@@ -964,7 +748,10 @@ async fn a_publish_that_arrived_before_an_unsubscribe_is_not_returned_after_it()
     running.nodes[0]
         .publish(three.clone(), b"again".to_vec())
         .unwrap();
-    let third = running.next_delivery(1).await?;
+    let third = running
+        .delivery(1, WAIT_MS)
+        .await?
+        .ok_or("nothing was delivered")?;
     assert_eq!(
         (third.from, third.payload),
         (published(ids[0], &three), b"again".to_vec())
@@ -1054,26 +841,26 @@ async fn hellos_go_out_on_the_liveness_lane_while_a_large_frame_holds_the_ordere
         (0, 1),
         "{status:?}"
     );
-    assert!(running.delivered.get(1).is_none_or(VecDeque::is_empty));
+    assert_eq!(running.events(1).find_map(Delivery::of), None);
 
     release_held(&net, 0)?;
     assert_eq!(
-        running.next_delivery(1).await?,
-        Delivery {
+        running.delivery(1, WAIT_MS).await?,
+        Some(Delivery {
             from: Source::Notified { claimed: ids[0] },
             payload: large,
-        }
+        })
     );
     assert_eq!(
-        running.next_delivery(1).await?,
-        Delivery {
+        running.delivery(1, WAIT_MS).await?,
+        Some(Delivery {
             from: published(ids[0], &topic),
             payload: b"newer".to_vec(),
-        }
+        })
     );
     running.advance(1_000).await?;
     assert_eq!(
-        running.delivered.get(1).and_then(VecDeque::front),
+        running.events(1).find_map(Delivery::of),
         None,
         "the older publish crossed too"
     );
@@ -1383,7 +1170,7 @@ async fn runtimes_on_a_segment_find_each_other_without_static_dials() -> TestRes
     let segment = Segment::new(4).unwrap();
     let mut running = Running::default();
     for i in 0..4 {
-        running.start(segment.start(i, 1).unwrap());
+        running.start(Box::new(segment.start(i, 1).unwrap()));
     }
     let everyone = segment.ids.clone();
     for i in 0..4 {
@@ -1413,8 +1200,8 @@ async fn attachment_events_reach_discovery() -> TestResult {
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, quiet(vec![1])).unwrap());
-    running.start(segment.start_with(1, quiet(Vec::new())).unwrap());
+    running.start(Box::new(segment.start_with(0, quiet(vec![1])).unwrap()));
+    running.start(Box::new(segment.start_with(1, quiet(Vec::new())).unwrap()));
     let (id0, id1) = (segment.ids[0], segment.ids[1]);
     assert!(
         !running
@@ -1471,8 +1258,8 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2])).unwrap());
-    running.start(segment.start_with(1, on(vec![2])).unwrap());
+    running.start(Box::new(segment.start_with(0, on(vec![1, 2])).unwrap()));
+    running.start(Box::new(segment.start_with(1, on(vec![2])).unwrap()));
     let peer = segment.ids[1];
     assert!(
         running
@@ -1517,8 +1304,12 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?);
-    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?);
+    running.start(Box::new(
+        segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?,
+    ));
+    running.start(Box::new(
+        segment.start_with(1, on(vec![1], BTreeMap::new()))?,
+    ));
     let peer = segment.ids[1];
     assert!(
         running
@@ -1545,7 +1336,10 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         log.begun.lock().map_err(|_| "poisoned")?.clear();
     }
     running.nodes[0].notify(peer, None, b"after".to_vec())?;
-    assert_eq!(running.next_delivery(1).await?.payload, b"after".to_vec());
+    assert_eq!(
+        running.delivery(1, WAIT_MS).await?.map(|d| d.payload),
+        Some(b"after".to_vec())
+    );
     assert_eq!(
         data_begun_on_each(&segment.net, 0, link_lane(ORDERED)?)?,
         [0, 1],
@@ -1573,14 +1367,14 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
     let mut notices = r0.take_notices().unwrap();
     assert!(r0.take_notices().is_none(), "notices taken twice");
     let mut running = Running::default();
-    running.start(r0);
-    running.start(segment.start_plain(1, vec![0]).unwrap());
+    running.start(Box::new(r0));
+    running.start(Box::new(segment.start_plain(1, vec![0]).unwrap()));
     assert!(
         running
             .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
             .await?
     );
-    running.start(segment.start_plain(2, vec![0]).unwrap());
+    running.start(Box::new(segment.start_plain(2, vec![0]).unwrap()));
     assert!(
         running
             .advance_until(0, 2_000, |s| s.links_refused > 0)
@@ -1599,7 +1393,7 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
     );
     assert_eq!(running.nodes[0].status().adjacent, vec![ids[1]]);
 
-    running.start(segment.start_plain(3, Vec::new()).unwrap());
+    running.start(Box::new(segment.start_plain(3, Vec::new()).unwrap()));
     assert!(
         running
             .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[3]))
@@ -1631,15 +1425,15 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
         .unwrap();
     let mut notices = r0.take_notices().unwrap();
     let mut running = Running::default();
-    running.start(r0);
-    running.start(segment.start_plain(1, vec![0]).unwrap());
+    running.start(Box::new(r0));
+    running.start(Box::new(segment.start_plain(1, vec![0]).unwrap()));
     assert!(
         running
             .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
             .await?
     );
     for i in 2..n {
-        running.start(segment.start_plain(i, vec![0]).unwrap());
+        running.start(Box::new(segment.start_plain(i, vec![0]).unwrap()));
     }
     assert!(
         running
@@ -1664,7 +1458,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
 async fn announcements_the_beacon_cannot_send_are_dropped_and_counted() -> TestResult {
     let segment = Segment::new(1).unwrap();
     let mut running = Running::default();
-    running.start(segment.start(0, 1).unwrap());
+    running.start(Box::new(segment.start(0, 1).unwrap()));
     running.advance(1_000).await?;
     let sent = segment.sent(0, 1).unwrap();
     assert!(sent > 0, "nothing was announced");
@@ -1694,8 +1488,10 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on((1..=20).collect())).unwrap());
-    running.start(segment.start_with(1, on(vec![20])).unwrap());
+    running.start(Box::new(
+        segment.start_with(0, on((1..=20).collect())).unwrap(),
+    ));
+    running.start(Box::new(segment.start_with(1, on(vec![20])).unwrap()));
     let id0 = segment.ids[0];
     assert!(
         running
@@ -1763,7 +1559,10 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
     running.nodes[0]
         .notify(peer, None, b"again".to_vec())
         .unwrap();
-    assert_eq!(running.next_delivery(1).await?.payload, b"again".to_vec());
+    assert_eq!(
+        running.delivery(1, WAIT_MS).await?.map(|d| d.payload),
+        Some(b"again".to_vec())
+    );
     assert_eq!(running.nodes[0].status().links_ended_full_queue, 1);
     Ok(())
 }
@@ -1898,7 +1697,7 @@ async fn a_request_is_answered_across_three_runtimes() -> TestResult {
     assert_eq!(running.nodes[0].status().pending_requests, 0);
     running.advance(6_000).await?;
     assert!(
-        !running.events[0].iter().any(timed_out(id)),
+        !running.events(0).any(timed_out(id)),
         "an answered request also timed out"
     );
     Ok(())
@@ -1931,12 +1730,12 @@ async fn a_request_times_out_at_its_deadline_when_nobody_answers() -> TestResult
         )
         .unwrap();
     assert_eq!(
-        running.event_where(0, true, 2_450, timed_out(id)).await?,
+        running.event_only(0, 2_450, timed_out(id)).await?,
         None,
         "timed out before its deadline"
     );
     assert_eq!(
-        running.event_where(0, true, 100, timed_out(id)).await?,
+        running.event_only(0, 100, timed_out(id)).await?,
         Some(Event::TimedOut { request: id }),
         "the deadline did not wake the node"
     );
@@ -1949,7 +1748,7 @@ async fn a_request_times_out_at_its_deadline_when_nobody_answers() -> TestResult
             .request(ids[1], None, b"no time".to_vec(), deadline)
             .unwrap();
         assert_eq!(
-            running.event_where(0, true, 1, timed_out(at_once)).await?,
+            running.event_only(0, 1, timed_out(at_once)).await?,
             Some(Event::TimedOut { request: at_once }),
             "a request with no whole millisecond left did not end at once"
         );
@@ -2078,9 +1877,7 @@ async fn status_reports_pending_requests_open_channels_and_counters() -> TestRes
         .unwrap();
     assert_eq!(node.status().pending_requests, 2);
     assert_eq!(
-        running
-            .event_where(0, true, 1_000, timed_out(short))
-            .await?,
+        running.event_only(0, 1_000, timed_out(short)).await?,
         Some(Event::TimedOut { request: short })
     );
     let status = running.nodes[0].status();

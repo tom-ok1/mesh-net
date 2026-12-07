@@ -40,7 +40,7 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging
 
 [crate.model-testkit]
 rule = "R-017"
-why = "model-testkit is test support: a subscriber that captures what `tracing` emits. Crates take it only as a dev-dependency, so it sits in the model layer, which every layer may reach; it ships no subscriber crate (R-019)."
+why = "model-testkit is test support: a subscriber that captures what `tracing` emits and a driver of several nodes of the port `Messaging`. Crates take it only as a dev-dependency, so it sits in the model layer, which every layer may reach; it ships no subscriber crate (R-019)."
 workspace-deps = ["model"]
 
 [crate.messaging-wire]

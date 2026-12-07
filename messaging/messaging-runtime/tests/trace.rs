@@ -8,7 +8,6 @@ mod members;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
@@ -22,8 +21,9 @@ use messaging_proto::{
 };
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Data, Payload, Publish, PublishBody, Signature};
-use model::{ChannelId, Event, Messaging, NextEvent, NodeId, Pattern, RuntimeError, Status, Topic};
+use model::{ChannelId, Event, NodeId, Pattern, Topic};
 use model_testkit::capture::{Capture, Seen, SpanSeen};
+use model_testkit::running::Running;
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
 
@@ -343,94 +343,12 @@ impl Plan {
     }
 }
 
-/// Awaits `next` of every node, or of `only`, until one returns. The other nodes'
-/// `next` are dropped unfinished.
-async fn turn(
-    nodes: &mut [Box<dyn Messaging>],
-    only: Option<usize>,
-) -> Result<(usize, Event), RuntimeError> {
-    let mut waiting: Vec<(usize, NextEvent<'_>)> = nodes
-        .iter_mut()
-        .enumerate()
-        .filter(|(i, _)| only.is_none_or(|only| only == *i))
-        .map(|(i, node)| (i, node.next()))
-        .collect();
-    std::future::poll_fn(|cx| {
-        for (i, next) in &mut waiting {
-            if let Poll::Ready(event) = next.as_mut().poll(cx) {
-                return Poll::Ready(event.map(|event| (*i, event)));
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
-
-/// The nodes of one test, by index, and every event each returned.
-#[derive(Default)]
-struct Running {
-    nodes: Vec<Box<dyn Messaging>>,
-    events: Vec<Vec<Event>>,
-}
-
-impl Running {
-    fn start(&mut self, node: impl Messaging + 'static) {
-        self.nodes.push(Box::new(node));
-        self.events.push(Vec::new());
-    }
-
-    async fn run_only(&mut self, only: Option<usize>, ms: u64) -> Result<(), RuntimeError> {
-        let Self { nodes, events } = self;
-        let turning = async {
-            loop {
-                let (i, event) = turn(nodes, only).await?;
-                if let Some(queue) = events.get_mut(i) {
-                    queue.push(event);
-                }
-            }
-        };
-        match tokio::time::timeout(Duration::from_millis(ms), turning).await {
-            Ok(failed) => failed,
-            Err(_) => Ok(()),
-        }
-    }
-
-    async fn run(&mut self, ms: u64) -> Result<(), RuntimeError> {
-        self.run_only(None, ms).await
-    }
-
-    /// Runs every node until `done` holds, for at most `ms`.
-    async fn until(
-        &mut self,
-        ms: u64,
-        done: impl Fn(&Running) -> bool,
-    ) -> Result<bool, RuntimeError> {
-        for _ in 0..ms / 10 {
-            if done(self) {
-                return Ok(true);
-            }
-            self.run(10).await?;
-        }
-        Ok(done(self))
-    }
-
-    fn status(&self, i: usize) -> Option<Status> {
-        self.nodes.get(i).map(|node| node.status())
-    }
-
-    fn returned(&self, i: usize, wanted: impl Fn(&Event) -> bool) -> bool {
-        self.events
-            .get(i)
-            .is_some_and(|events| events.iter().any(wanted))
-    }
-}
-
 fn answered(id: model::RequestId) -> impl Fn(&Event) -> bool {
     move |event| matches!(event, Event::Answered { request, .. } if *request == id)
 }
 
 fn request_token(running: &Running, i: usize) -> Option<model::ResponseToken> {
-    running.events.get(i)?.iter().find_map(|event| match event {
+    running.events(i).find_map(|event| match event {
         Event::Request { token, .. } => Some(*token),
         _ => None,
     })
@@ -454,7 +372,7 @@ async fn linked_with(
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        running.start(plan.plain_with(i, dial, config_of(i))?);
+        running.start(Box::new(plan.plain_with(i, dial, config_of(i))?));
     }
     let everyone = plan.ids.clone();
     let reached = running
@@ -503,8 +421,8 @@ async fn an_answered_request_is_a_span_from_the_call_until_next_returns_answered
     );
     let token = request_token(&running, 1).unwrap();
     running.nodes[1].respond(token, b"answer".to_vec()).unwrap();
-    running.run_only(Some(1), 500).await?;
-    assert!(!running.returned(0, answered(id)));
+    running.advance_only(1, 500).await?;
+    assert!(!running.events(0).any(answered(id)));
     assert!(
         !capture.seen().spans[at].closed,
         "the request span closed before next returned its Answered"
@@ -512,7 +430,7 @@ async fn an_answered_request_is_a_span_from_the_call_until_next_returns_answered
 
     assert!(
         running
-            .until(5_000, |r| r.returned(0, answered(id)))
+            .until(5_000, |r| r.events(0).any(answered(id)))
             .await?
     );
     let seen = capture.seen();
@@ -543,8 +461,8 @@ async fn a_request_that_times_out_warns_inside_its_span_and_closes_it() -> TestR
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, QUIET_PROTO)?;
     let mut running = Running::default();
-    running.start(plan.plain(0, Vec::new())?);
-    running.start(plan.plain(1, Vec::new())?);
+    running.start(Box::new(plan.plain(0, Vec::new())?));
+    running.start(Box::new(plan.plain(1, Vec::new())?));
     let id = running.nodes[0]
         .request(
             plan.ids[1],
@@ -553,8 +471,12 @@ async fn a_request_that_times_out_warns_inside_its_span_and_closes_it() -> TestR
             Duration::from_millis(500),
         )
         .unwrap();
-    running.run_only(Some(0), 1_000).await?;
-    assert!(running.returned(0, |e| *e == Event::TimedOut { request: id }));
+    running.advance_only(0, 1_000).await?;
+    assert!(
+        running
+            .events(0)
+            .any(|e| *e == Event::TimedOut { request: id })
+    );
 
     let seen = capture.seen();
     let (at, span) = seen.request_span(id.as_raw()).expect("no request span");
@@ -570,7 +492,7 @@ async fn a_request_is_a_child_of_the_callers_span_or_else_of_its_node_span() -> 
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, QUIET_PROTO)?;
     let mut running = Running::default();
-    running.start(plan.plain(0, Vec::new())?);
+    running.start(Box::new(plan.plain(0, Vec::new())?));
     let caller = tracing::info_span!("caller");
     let under_caller = caller
         .in_scope(|| running.nodes[0].request(plan.ids[1], None, vec![1], Duration::from_secs(9)))
@@ -617,7 +539,7 @@ async fn asked_beyond_its_ttl(
         b"far".to_vec(),
         Duration::from_millis(1_500),
     )?;
-    let ended = |r: &Running| r.returned(3, |e| *e == Event::TimedOut { request: id });
+    let ended = |r: &Running| r.events(3).any(|e| *e == Event::TimedOut { request: id });
     assert!(running.until(3_000, ended).await?);
     let ids = plan.ids.iter().map(ToString::to_string).collect();
     Ok((ids, id, capture.seen()))
@@ -709,7 +631,7 @@ async fn a_response_relayed_or_dropped_names_the_src_of_its_request_not_the_resp
     );
     let token = request_token(&running, 3).unwrap();
     running.nodes[3].respond(token, b"back".to_vec()).unwrap();
-    running.run(200).await?;
+    running.advance(200).await?;
 
     let seen = capture.seen();
     let request = id.as_raw().to_string();
@@ -768,7 +690,7 @@ async fn a_request_ended_to_make_room_warns_once_with_the_reason_make_room() -> 
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, QUIET_PROTO)?;
     let mut running = Running::default();
-    running.start(plan.plain(0, Vec::new())?);
+    running.start(Box::new(plan.plain(0, Vec::new())?));
     let mut first = None;
     for i in 0..=MAX_PENDING_REQUESTS {
         let deadline = Duration::from_mins(1) + Duration::from_millis(u64::try_from(i)?);
@@ -778,8 +700,12 @@ async fn a_request_ended_to_make_room_warns_once_with_the_reason_make_room() -> 
         first.get_or_insert(id);
     }
     let first = first.ok_or("no request")?;
-    running.run_only(Some(0), 100).await?;
-    assert!(running.returned(0, |e| *e == Event::TimedOut { request: first }));
+    running.advance_only(0, 100).await?;
+    assert!(
+        running
+            .events(0)
+            .any(|e| *e == Event::TimedOut { request: first })
+    );
 
     let seen = capture.seen();
     let (at, span) = seen.request_span(first.as_raw()).expect("no request span");
@@ -798,12 +724,12 @@ async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> Tes
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, QUIET_PROTO)?;
     let mut running = Running::default();
-    running.start(plan.plain(0, Vec::new())?);
+    running.start(Box::new(plan.plain(0, Vec::new())?));
     let impostor = plan.transport(1)?;
     let mut link = impostor.connect(&0).await?;
-    running.run(100).await?;
+    running.advance(100).await?;
     link.sender.send(vec![0xff, 0x00]).await?;
-    running.run(100).await?;
+    running.advance(100).await?;
 
     let seen = capture.seen();
     let (at, _) = link_span(&seen, plan.ids[0], plan.ids[1], 0).expect("no link span");
@@ -902,7 +828,7 @@ async fn a_lane_whose_send_fails_ends_its_link_once_and_the_peer_sees_it_closed(
     running.nodes[0]
         .notify(ids[1], None, vec![7; 4_096])
         .unwrap();
-    running.run(20).await?;
+    running.advance(20).await?;
     for (i, peer) in [(0, ids[1]), (1, ids[0])] {
         let status = running.status(i).ok_or("no node")?;
         assert!(
@@ -948,7 +874,7 @@ async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> 
         running.status(0).ok_or("no node")?.links_ended_full_queue,
         1
     );
-    running.run(20).await?;
+    running.advance(20).await?;
     let status = running.status(1).ok_or("no node")?;
     assert!(
         !status.adjacent.contains(&ids[0]),
@@ -1034,7 +960,7 @@ async fn stalled_toward_a_subscriber(plan: &Plan) -> TestResult<Running> {
         .get_mut(1)
         .ok_or("no node 1")?
         .subscribe("**".parse::<Pattern>()?)?;
-    running.run(1_000).await?;
+    running.advance(1_000).await?;
     stall_dialed_links_of(&plan.net, 0)?;
     Ok(running)
 }
@@ -1163,9 +1089,9 @@ async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> 
             .notify(ids[1], None, b"n".to_vec())
             .unwrap();
     }
-    running.run_only(Some(0), 50).await?;
+    running.advance_only(0, 50).await?;
     cut(&plan.net, 0, 1)?;
-    running.run_only(Some(0), 100).await?;
+    running.advance_only(0, 100).await?;
     let status = running.status(0).ok_or("no node")?;
     assert!(!status.adjacent.contains(&ids[1]), "the link did not end");
 
@@ -1236,9 +1162,9 @@ async fn an_abandoned_request_closes_its_span_without_a_timeout() -> TestResult 
     );
 
     running.nodes[0].abandon(id);
-    running.run(1_000).await?;
+    running.advance(1_000).await?;
     assert!(
-        !running.returned(0, |e| matches!(
+        !running.events(0).any(|e| matches!(
             e,
             Event::TimedOut { request } | Event::Answered { request, .. } if *request == id
         )),
@@ -1262,8 +1188,8 @@ async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes(
     let plan = Plan::new(3, MESH_PROTO)?;
     let ids = plan.ids.clone();
     let mut running = Running::default();
-    running.start(plan.limited(0, 1)?);
-    running.start(plan.plain(1, vec![0])?);
+    running.start(Box::new(plan.limited(0, 1)?));
+    running.start(Box::new(plan.plain(1, vec![0])?));
     assert!(
         running
             .until(2_000, |r| r
@@ -1271,7 +1197,7 @@ async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes(
                 .is_some_and(|s| s.adjacent == vec![ids[1]]))
             .await?
     );
-    running.start(plan.plain(2, vec![0])?);
+    running.start(Box::new(plan.plain(2, vec![0])?));
     assert!(
         running
             .until(2_000, |r| r.status(0).is_some_and(|s| s.links_refused > 0))
@@ -1302,8 +1228,8 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(1, MESH_PROTO)?;
     let mut running = Running::default();
-    running.start(plan.plain(0, vec![5])?);
-    running.run(500).await?;
+    running.start(Box::new(plan.plain(0, vec![5])?));
+    running.advance(500).await?;
 
     let seen = capture.seen();
     let failed: Vec<_> = seen.events_saying("dial failed").collect();
@@ -1331,8 +1257,8 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
     let plan = Plan::new(2, MESH_PROTO)?;
     let ids = plan.ids.clone();
     let mut running = Running::default();
-    running.start(plan.plain(0, vec![1, 9])?);
-    running.start(plan.plain(1, Vec::new())?);
+    running.start(Box::new(plan.plain(0, vec![1, 9])?));
+    running.start(Box::new(plan.plain(1, Vec::new())?));
     assert!(
         running
             .until(3_000, |r| r
@@ -1343,7 +1269,7 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
     running.nodes[1]
         .subscribe("**".parse::<Pattern>()?)
         .unwrap();
-    running.run(1_000).await?;
+    running.advance(1_000).await?;
     running.nodes[0]
         .publish(Topic::new(b"news".to_vec())?, b"p".to_vec())
         .unwrap();
@@ -1362,11 +1288,11 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
     running.nodes[1].respond(token, b"a".to_vec()).unwrap();
     assert!(
         running
-            .until(5_000, |r| r.returned(0, answered(id)))
+            .until(5_000, |r| r.events(0).any(answered(id)))
             .await?
     );
     cut(&plan.net, 0, 1)?;
-    running.run(2_000).await?;
+    running.advance(2_000).await?;
 
     assert_each_inside_the_node_that_emitted_it(
         &capture.seen(),
@@ -1462,7 +1388,7 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
     running.nodes[0].open_channel(ids[2], CHANNEL).unwrap();
     running.nodes[2].open_channel(ids[0], CHANNEL).unwrap();
     running.nodes[0].open_channel(ids[2], UNOPENED).unwrap();
-    running.run(1_000).await?;
+    running.advance(1_000).await?;
 
     running.nodes[0]
         .publish(Topic::new(b"news".to_vec())?, mark.to_vec())
@@ -1483,16 +1409,14 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
         .request(ids[2], Some(CHANNEL), mark.to_vec(), Duration::from_secs(5))
         .unwrap();
     let both_asked = |r: &Running| {
-        r.events.get(2).is_some_and(|e| {
-            e.iter()
-                .filter(|e| matches!(e, Event::Request { .. }))
-                .count()
-                == 2
-        })
+        r.events(2)
+            .filter(|e| matches!(e, Event::Request { .. }))
+            .count()
+            == 2
     };
     assert!(running.until(5_000, both_asked).await?);
-    let tokens: Vec<_> = running.events[2]
-        .iter()
+    let tokens: Vec<_> = running
+        .events(2)
         .filter_map(|event| match event {
             Event::Request { token, .. } => Some(*token),
             _ => None,
@@ -1503,21 +1427,18 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
     }
     assert!(
         running
-            .until(5_000, |r| r.returned(0, answered(without_channel))
-                && r.returned(0, answered(on_channel)))
+            .until(5_000, |r| r.events(0).any(answered(without_channel))
+                && r.events(0).any(answered(on_channel)))
             .await?
     );
     let delivered = |r: &Running| {
-        r.events.get(2).is_some_and(|events| {
-            events
-                .iter()
-                .filter(|e| matches!(e, Event::Notification { .. } | Event::Published { .. }))
-                .count()
-                == 3
-        })
+        r.events(2)
+            .filter(|e| matches!(e, Event::Notification { .. } | Event::Published { .. }))
+            .count()
+            == 3
     };
     assert!(running.until(5_000, delivered).await?);
-    running.run(100).await?;
+    running.advance(100).await?;
 
     let seen = capture.seen();
     assert!(

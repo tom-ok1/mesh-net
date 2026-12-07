@@ -951,6 +951,8 @@ version = "0.0.0"
 name = "model-testkit"
 version = "0.0.0"
 dependencies = [
+ "model",
+ "tokio",
  "tracing",
  "tracing-core",
 ]
