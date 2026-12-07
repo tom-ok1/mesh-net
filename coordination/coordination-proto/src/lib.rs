@@ -5,9 +5,7 @@ mod typed;
 mod types;
 pub mod wire;
 
-pub use diagnostic::{
-    AnswerDrop, CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop,
-};
+pub use diagnostic::{CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop};
 pub use engine::{
     CancelError, Counters, CreateError, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
     PublishError, Purpose, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,

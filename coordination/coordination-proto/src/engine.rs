@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use model::{ChannelId, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
+use model::{ChannelId, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
 
 use crate::diagnostic::{
-    AnswerDrop, CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop, Tally,
+    CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop, Tally,
 };
 use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
@@ -111,6 +111,7 @@ pub enum Output {
         tag: RequestTag,
     },
     Abandon {
+        request: RequestId,
         tag: RequestTag,
     },
     Notify {
@@ -292,6 +293,45 @@ impl Authored {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct Requests {
+    waiting: BTreeMap<RequestTag, Option<RequestId>>,
+    tags: BTreeMap<RequestId, RequestTag>,
+}
+
+impl Requests {
+    fn insert(&mut self, tag: RequestTag) {
+        self.waiting.insert(tag, None);
+    }
+
+    fn waits(&self, tag: &RequestTag) -> bool {
+        self.waiting.contains_key(tag)
+    }
+
+    fn sent(&mut self, tag: RequestTag, request: RequestId) -> bool {
+        match self.waiting.get_mut(&tag) {
+            Some(slot) if slot.is_none() => {
+                *slot = Some(request);
+                self.tags.insert(request, tag);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn end(&mut self, request: RequestId) -> Option<RequestTag> {
+        let tag = self.tags.remove(&request)?;
+        self.waiting.remove(&tag);
+        Some(tag)
+    }
+
+    fn forget(&mut self, tag: RequestTag) -> Option<RequestId> {
+        let request = self.waiting.remove(&tag).flatten()?;
+        self.tags.remove(&request);
+        Some(request)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     me: NodeId,
@@ -302,7 +342,7 @@ pub struct Engine {
     owned: BTreeMap<TaskId, Owned>,
     authored: BTreeMap<TaskId, Authored>,
     reachable: BTreeSet<NodeId>,
-    requests: BTreeSet<RequestTag>,
+    requests: Requests,
     outputs: VecDeque<Output>,
     tally: Tally,
 }
@@ -319,7 +359,7 @@ impl Engine {
             owned: BTreeMap::new(),
             authored: BTreeMap::new(),
             reachable: BTreeSet::new(),
-            requests: BTreeSet::new(),
+            requests: Requests::default(),
             outputs: VecDeque::new(),
             tally: Tally::default(),
         }
@@ -345,7 +385,25 @@ impl Engine {
 
     #[must_use]
     pub fn requests(&self) -> Vec<RequestTag> {
-        self.requests.iter().copied().collect()
+        self.requests.waiting.keys().copied().collect()
+    }
+
+    #[must_use]
+    pub fn request_tag(&self, request: RequestId) -> Option<RequestTag> {
+        self.requests.tags.get(&request).copied()
+    }
+
+    pub fn request_sent(&mut self, tag: RequestTag, request: RequestId) {
+        if !self.requests.sent(tag, request) {
+            self.outputs.push_back(Output::Abandon { request, tag });
+        }
+    }
+
+    pub fn request_refused(&mut self, now: Time, tag: RequestTag) {
+        if self.requests.waits(&tag) {
+            self.requests.forget(tag);
+            self.request_timed_out(now, tag);
+        }
     }
 
     pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), SubscribeError> {
@@ -558,14 +616,10 @@ impl Engine {
         }
     }
 
-    pub fn handle_answered(&mut self, now: Time, tag: RequestTag, payload: Option<&[u8]>) {
-        if !self.requests.remove(&tag) {
-            self.diagnose(Diagnostic::AnswerDropped {
-                tag,
-                reason: AnswerDrop::NotWaiting,
-            });
+    pub fn handle_answered(&mut self, now: Time, request: RequestId, payload: Option<&[u8]>) {
+        let Some(tag) = self.requests.end(request) else {
             return;
-        }
+        };
         let Some(payload) = payload else {
             return;
         };
@@ -581,17 +635,14 @@ impl Engine {
                 self.make_lost(now, tag.task);
             }
             _ => {
-                self.diagnose(Diagnostic::AnswerDropped {
-                    tag,
-                    reason: AnswerDrop::NotAnAnswer,
-                });
+                self.diagnose(Diagnostic::AnswerDropped { tag });
                 self.request_timed_out(now, tag);
             }
         }
     }
 
-    pub fn handle_timed_out(&mut self, now: Time, tag: RequestTag) {
-        if self.requests.remove(&tag) {
+    pub fn handle_timed_out(&mut self, now: Time, request: RequestId) {
+        if let Some(tag) = self.requests.end(request) {
             self.request_timed_out(now, tag);
         }
     }
@@ -765,7 +816,7 @@ impl Engine {
             self.owner_cancel(now, id);
             return self.task(&id).ok_or(CancelError::UnknownTask);
         }
-        let create_waits = self.requests.contains(&RequestTag {
+        let create_waits = self.requests.waits(&RequestTag {
             task: id,
             purpose: Purpose::Create,
         });
@@ -907,7 +958,7 @@ impl Engine {
     }
 
     fn has_request(&self, task: TaskId, purpose: Purpose) -> bool {
-        self.requests.contains(&RequestTag { task, purpose })
+        self.requests.waits(&RequestTag { task, purpose })
     }
 
     fn request(&mut self, dst: NodeId, payload: Vec<u8>, deadline: Duration, tag: RequestTag) {
@@ -1245,8 +1296,8 @@ impl Engine {
     }
 
     fn abandon(&mut self, tag: RequestTag) {
-        if self.requests.remove(&tag) {
-            self.outputs.push_back(Output::Abandon { tag });
+        if let Some(request) = self.requests.forget(tag) {
+            self.outputs.push_back(Output::Abandon { request, tag });
         }
     }
 }

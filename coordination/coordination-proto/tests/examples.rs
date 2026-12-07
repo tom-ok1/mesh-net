@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    Accepts, AnswerDrop, BodyError, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine,
-    EntityDrop, EntityId, EntityKind, EntityType, InvalidEntityId, NewEntity, NewTask, Outcome,
-    Output, Purpose, RequestTag, StatusDrop, TaskId, TaskKind, TaskState, TaskType, Time, accepts,
+    Accepts, BodyError, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop,
+    EntityId, EntityKind, EntityType, InvalidEntityId, NewEntity, NewTask, Outcome, Output,
+    Purpose, RequestTag, StatusDrop, TaskId, TaskKind, TaskState, TaskType, Time, accepts,
     decode_body, encode_body,
 };
 use model::{NodeId, Topic};
@@ -158,11 +158,6 @@ fn invalid_and_other_owner_are_different_cancel_drops() {
 #[test]
 fn not_owner_and_unknown_task_are_different_status_drops() {
     assert_ne!(StatusDrop::NotOwner, StatusDrop::UnknownTask);
-}
-
-#[test]
-fn not_waiting_and_not_an_answer_are_different_answer_drops() {
-    assert_ne!(AnswerDrop::NotWaiting, AnswerDrop::NotAnAnswer);
 }
 
 #[test]

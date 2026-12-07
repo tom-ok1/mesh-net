@@ -82,7 +82,6 @@ pub struct CoordinationSim {
     clock_back: Vec<u64>,
     starts: Vec<u64>,
     index_of: BTreeMap<NodeId, usize>,
-    requests: Vec<BTreeMap<RequestId, RequestTag>>,
     events: Vec<Vec<Event>>,
     diagnostics: Vec<Vec<(MessagingTime, Diagnostic)>>,
     tallies: Vec<Counters>,
@@ -118,7 +117,6 @@ impl CoordinationSim {
             clock_back: vec![0; n],
             starts: vec![0; n],
             index_of,
-            requests: vec![BTreeMap::new(); n],
             events: vec![Vec::new(); n],
             diagnostics: vec![Vec::new(); n],
             tallies: vec![Counters::default(); n],
@@ -378,9 +376,6 @@ impl CoordinationSim {
         }
         let wall = self.wall_clock_ms(i);
         self.mesh.restart_with_clock(i, wall)?;
-        if let Some(requests) = self.requests.get_mut(i) {
-            requests.clear();
-        }
         if let Some(id) = self.id(i) {
             let fresh = self.fresh_engine(i, id);
             if let Some(slot) = self.engines.get_mut(i) {
@@ -519,18 +514,15 @@ impl CoordinationSim {
                 return;
             }
             MessagingEvent::Answered { request, payload } => {
-                let end = RequestEnd::Answered(payload.clone());
-                if let Some(tag) = self.end_request(i, request, end)
-                    && let Some(engine) = self.engines.get_mut(i)
-                {
-                    engine.handle_answered(now, tag, payload.as_deref());
+                self.end_request(i, request, RequestEnd::Answered(payload.clone()));
+                if let Some(engine) = self.engines.get_mut(i) {
+                    engine.handle_answered(now, request, payload.as_deref());
                 }
             }
             MessagingEvent::TimedOut { request } => {
-                if let Some(tag) = self.end_request(i, request, RequestEnd::TimedOut)
-                    && let Some(engine) = self.engines.get_mut(i)
-                {
-                    engine.handle_timed_out(now, tag);
+                self.end_request(i, request, RequestEnd::TimedOut);
+                if let Some(engine) = self.engines.get_mut(i) {
+                    engine.handle_timed_out(now, request);
                 }
             }
             other => {
@@ -555,13 +547,10 @@ impl CoordinationSim {
         self.flush(i);
     }
 
-    fn end_request(&mut self, i: usize, request: RequestId, end: RequestEnd) -> Option<RequestTag> {
-        let tag = self.requests.get_mut(i)?.remove(&request)?;
-        let at = self.mesh.now();
-        if let Some(log) = self.results.get_mut(i) {
-            log.push(RequestResult { at, tag, end });
+    fn end_request(&mut self, i: usize, request: RequestId, end: RequestEnd) {
+        if let Some(tag) = self.engines.get(i).and_then(|e| e.request_tag(request)) {
+            self.log_result(i, tag, end);
         }
-        Some(tag)
     }
 
     fn hold(&mut self, after_ms: u64, arrival: Arrival) {
@@ -620,7 +609,10 @@ impl CoordinationSim {
                     deadline,
                     tag,
                 } => self.request(i, dst, channel, &payload, deadline, tag),
-                Output::Abandon { tag } => self.abandon(i, tag),
+                Output::Abandon { request, tag } => {
+                    self.log_result(i, tag, RequestEnd::Abandoned);
+                    self.mesh.abandon(i, request);
+                }
                 Output::Notify {
                     dst,
                     channel,
@@ -667,37 +659,22 @@ impl CoordinationSim {
                 .ok()
         });
         if let Some(id) = sent {
-            if let Some(requests) = self.requests.get_mut(i) {
-                requests.insert(id, tag);
+            if let Some(engine) = self.engines.get_mut(i) {
+                engine.request_sent(tag, id);
             }
             return;
         }
-        let at = self.mesh.now();
-        if let Some(log) = self.results.get_mut(i) {
-            log.push(RequestResult {
-                at,
-                tag,
-                end: RequestEnd::Refused,
-            });
-        }
+        self.log_result(i, tag, RequestEnd::Refused);
         let now = self.local_now(i);
         if let Some(engine) = self.engines.get_mut(i) {
-            engine.handle_timed_out(now, tag);
+            engine.request_refused(now, tag);
         }
     }
 
-    fn abandon(&mut self, i: usize, tag: RequestTag) {
-        let request = self
-            .requests
-            .get(i)
-            .and_then(|requests| requests.iter().find(|(_, t)| **t == tag))
-            .map(|(id, _)| *id);
-        if let Some(request) = request
-            && self
-                .end_request(i, request, RequestEnd::Abandoned)
-                .is_some()
-        {
-            self.mesh.abandon(i, request);
+    fn log_result(&mut self, i: usize, tag: RequestTag, end: RequestEnd) {
+        let at = self.mesh.now();
+        if let Some(log) = self.results.get_mut(i) {
+            log.push(RequestResult { at, tag, end });
         }
     }
 
