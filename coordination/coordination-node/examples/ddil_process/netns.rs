@@ -4,7 +4,7 @@ use std::process::Command;
 
 use messaging_node::{DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW};
 
-use super::scenario::{Profile, Shape};
+use coordination_ddil::scenario::{Profile, Shape};
 
 pub(crate) const PREFIX: &str = "mddil-";
 
@@ -459,7 +459,8 @@ pub(crate) fn remove(namespaces: &[String]) -> Vec<Failed> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scenario::Stall;
+    use coordination_ddil::scenario::Stall;
+
     use super::*;
 
     fn lines(calls: &[Invocation]) -> Vec<String> {
@@ -574,7 +575,7 @@ mod tests {
     #[test]
     fn both_ends_of_every_link_of_a_line_hold_a_permanent_entry_for_the_other() {
         let names = Names::of_process(9);
-        let links = super::super::scenario::Scenario::line(5);
+        let links = coordination_ddil::scenario::Scenario::line(5);
         let calls = lines(&setup(&names, 5, &links));
         let made = macs_made(&calls);
         assert_eq!(made.len(), 2 * links.len());
@@ -743,13 +744,13 @@ mod tests {
                 "ip netns exec mddil-7-n1 nft add rule inet ddil beacons iifname ddil0 udp dport {DEFAULT_BEACON_PORT} numgen random mod 1000 < 500 drop"
             )
         );
-        let beacons = super::super::profiles::named("beacon-loss-50").unwrap();
+        let beacons = coordination_ddil::profiles::named("beacon-loss-50").unwrap();
         assert!(loses_beacons(&beacons) && !shapes(&beacons));
-        let lossy = super::super::profiles::named("lossy-100ms").unwrap();
+        let lossy = coordination_ddil::profiles::named("lossy-100ms").unwrap();
         assert!(shapes(&lossy) && !loses_beacons(&lossy));
-        let clear = super::super::profiles::named("clear").unwrap();
+        let clear = coordination_ddil::profiles::named("clear").unwrap();
         assert!(!shapes(&clear) && !loses_beacons(&clear));
-        let stalled = super::super::profiles::named("disrupted-250ms").unwrap();
+        let stalled = coordination_ddil::profiles::named("disrupted-250ms").unwrap();
         assert!(shapes(&stalled));
     }
 

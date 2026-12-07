@@ -1,0 +1,29 @@
+# cargo-nextest configuration: https://nexte.st/docs/configuration/
+# Selection stays with xtask (xtask/src/run.rs and xtask/src/ddil.rs pass `-E` and
+# `--partition`); nothing here adds or removes a test from a run.
+
+[test-groups]
+# Tests that measure throughput or pacing against the real clock over real sockets.
+# Two of them at once share the CPU and the loopback and measure each other.
+real-clock = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = """
+binary_id(=messaging-link-quinn::paced_path)
+| binary_id(=messaging-link-quinn::attack)
+| binary_id(=messaging-node::line_capacity)
+| binary_id(=messaging-node::link_capacity)
+| binary_id(=messaging-node::slow_quic_link)
+"""
+test-group = "real-clock"
+
+# For CI: no retry hides a flaky test, every failure is reported, a test that hangs
+# fails by name before the job's timeout, and the results are written as JUnit.
+[profile.ci]
+retries = 0
+fail-fast = false
+failure-output = "immediate-final"
+slow-timeout = { period = "300s", terminate-after = 4 }
+
+[profile.ci.junit]
+path = "junit.xml"

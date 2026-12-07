@@ -4,7 +4,8 @@
 //! streams a running meshd's log, at the level its own filter asks for, while it
 //! runs and no longer.
 
-use std::fmt::Write as _;
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,18 +20,13 @@ use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStderr, Command};
 use tonic::transport::{Channel, Endpoint};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use common::{SEED, TestResult, hex, scratch};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// ENXIO (6 on Linux and macOS): a FIFO opened to write, without blocking, that no
 /// process has open to read.
 const NO_READER: i32 = 6;
-
-const SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
 
 const OTHER_SEED: [u8; 32] = [0x42; 32];
 
@@ -61,26 +57,12 @@ fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
     Ok(args)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
-}
-
 /// A `meshd run` on a socket in its own scratch directory, its stderr piped.
 struct Daemon {
     child: Child,
     stderr: Lines<BufReader<ChildStderr>>,
     socket: PathBuf,
     dir: PathBuf,
-}
-
-fn scratch(name: &str) -> TestResult<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("meshd-logs-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }
 
 impl Daemon {

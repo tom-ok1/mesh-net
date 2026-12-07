@@ -5,165 +5,23 @@
 //! are faulted below the mesh nodes, so the mesh's own retries run. A failure names
 //! the seed and the topology.
 
+mod common;
+mod net;
+
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, RequestTag, TaskId,
-    TaskKind, TaskState,
+    EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, RequestTag, TaskId, TaskState,
 };
 use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, RequestEnd, SentKind};
 
-type R<T = ()> = Result<T, String>;
-
-const FAST: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 32,
-    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
-    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
-};
-const SETTLE_MS: u64 = 3_000;
-const SEEDS: std::ops::Range<u64> = 0..20;
-const KIND: TaskKind = TaskKind::from_raw(7);
-const LONG_MS: u64 = 3_600_000;
-
-#[derive(Debug, Clone, Copy)]
-enum Shape {
-    Line,
-    Ring,
-    Mesh100,
-}
-
-/// A settled network, its author and its owner, the owner publishing entity "c".
-struct Net {
-    sim: CoordinationSim,
-    author: usize,
-    owner: usize,
-    seed: u64,
-    shape: Shape,
-}
+use common::{KIND, R, SEEDS, eid, requests_of};
+use net::{Agent, Net, Shape, every};
 
 impl Net {
-    fn new(seed: u64, shape: Shape) -> R<Self> {
-        let (n, owner) = match shape {
-            Shape::Line => (3, 2),
-            Shape::Ring => (6, 3),
-            Shape::Mesh100 => (100, 99),
-        };
-        let mut sim = CoordinationSim::new(seed, n, FAST).map_err(|e| e.to_string())?;
-        match shape {
-            Shape::Line => {
-                for i in 1..n {
-                    sim.mesh_mut().connect(i - 1, i);
-                }
-            }
-            Shape::Ring => {
-                for i in 0..n {
-                    sim.mesh_mut().connect(i, (i + 1) % n);
-                }
-            }
-            Shape::Mesh100 => {
-                for i in 1..n {
-                    sim.mesh_mut().connect(i - 1, i);
-                    let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
-                    if far + 1 != i {
-                        sim.mesh_mut().connect(far, i);
-                    }
-                }
-            }
-        }
-        let mut net = Self {
-            sim,
-            author: 0,
-            owner,
-            seed,
-            shape,
-        };
-        for i in 0..n {
-            net.subscribe_all(i)?;
-        }
-        net.run(SETTLE_MS)?;
-        net.publish()?;
-        net.run(1_000)?;
-        Ok(net)
-    }
-
-    fn at<T>(&self, r: Result<T, impl std::fmt::Display>) -> R<T> {
-        r.map_err(|e| format!("seed {} on {:?}: {e}", self.seed, self.shape))
-    }
-
-    fn check(&self, ok: bool, what: &str) -> R {
-        if ok {
-            Ok(())
-        } else {
-            Err(format!("seed {} on {:?}: {what}", self.seed, self.shape))
-        }
-    }
-
-    fn run(&mut self, ms: u64) -> R {
-        let r = self.sim.run_for(ms);
-        self.at(r)
-    }
-
-    fn subscribe_all(&mut self, i: usize) -> R {
-        let all = self.at("**".parse())?;
-        let r = self.sim.subscribe(i, all);
-        self.at(r)
-    }
-
-    fn publish(&mut self) -> R {
-        self.publish_for(LONG_MS)
-    }
-
-    fn publish_for(&mut self, lifetime_ms: u64) -> R {
-        let entity = NewEntity {
-            id: eid("c")?,
-            kind: EntityKind::from_raw(1),
-            lifetime: Duration::from_millis(lifetime_ms),
-            accepts: vec![KIND],
-            live: true,
-            body: b"body".to_vec(),
-        };
-        let r = self.sim.publish_entity(self.owner, entity);
-        self.at(r).map(drop)
-    }
-
-    fn create(&mut self, lifetime_ms: u64) -> R<TaskId> {
-        let task = NewTask {
-            assignee: eid("c")?,
-            kind: KIND,
-            lifetime: Duration::from_millis(lifetime_ms),
-            spec: b"spec".to_vec(),
-        };
-        let r = self.sim.create_task(self.author, task);
-        self.at(r).map(|v| v.id)
-    }
-
-    fn cancel(&mut self, id: TaskId) -> R {
-        let r = self.sim.cancel_task(self.author, id);
-        self.at(r).map(drop)
-    }
-
-    fn state(&self, i: usize, id: TaskId) -> Option<TaskState> {
-        self.sim.task(i, &id).map(|t| t.state)
-    }
-
-    fn offered(&self, id: TaskId) -> usize {
-        self.sim
-            .offered(self.owner)
-            .iter()
-            .filter(|v| v.id == id)
-            .count()
-    }
-
     fn cancel_requests(&self, id: TaskId) -> usize {
         self.sim
             .events(self.owner)
@@ -171,68 +29,6 @@ impl Net {
             .filter(|e| matches!(e, Event::TaskCancelRequested(v) if v.id == id))
             .count()
     }
-
-    /// Runs for `ms` with an agent on the owner that starts every offered task and
-    /// ends it cancelled once told of a request.
-    fn run_with_agent(&mut self, ms: u64, agent: &mut Agent) -> R {
-        let mut left = ms;
-        while left > 0 {
-            let step = left.min(50);
-            self.run(step)?;
-            for view in self.sim.offered(self.owner) {
-                if agent.started.insert(view.id) {
-                    let _ = self.sim.update_task(
-                        self.owner,
-                        view.id,
-                        TaskState::Running,
-                        b"half".to_vec(),
-                    );
-                }
-            }
-            let told: Vec<TaskId> = self
-                .sim
-                .events(self.owner)
-                .iter()
-                .filter_map(|e| match e {
-                    Event::TaskCancelRequested(v) => Some(v.id),
-                    _ => None,
-                })
-                .collect();
-            for id in told {
-                if agent.cancelled.insert(id) {
-                    let r = self.sim.update_task(
-                        self.owner,
-                        id,
-                        TaskState::Done(Outcome::Cancelled),
-                        Vec::new(),
-                    );
-                    self.at(r)?;
-                }
-            }
-            left -= step;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct Agent {
-    started: BTreeSet<TaskId>,
-    cancelled: BTreeSet<TaskId>,
-}
-
-fn eid(s: &str) -> R<EntityId> {
-    EntityId::new(s).map_err(|e| e.to_string())
-}
-
-/// How many requests for `purpose` node `i`'s engine handed its mesh node for task `id`.
-fn requests_of(sim: &CoordinationSim, i: usize, id: TaskId, purpose: Purpose) -> usize {
-    sim.sent(i)
-        .iter()
-        .filter(|s| {
-            matches!(s.kind, SentKind::Request { tag, .. } if tag.task == id && tag.purpose == purpose)
-        })
-        .count()
 }
 
 /// How many responses node `i`'s engine gave for task `id` that decode as `wanted`.
@@ -251,15 +47,6 @@ fn responses_of(
                     .is_some_and(|m| m.task() == Some(id) && wanted(m))
         })
         .count()
-}
-
-fn every(shapes: &[Shape], scenario: fn(u64, Shape) -> R) -> R {
-    for &shape in shapes {
-        for seed in SEEDS {
-            scenario(seed, shape)?;
-        }
-    }
-    Ok(())
 }
 
 /// A task created at the author and RUNNING at the owner.
@@ -317,6 +104,7 @@ fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry(
 fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry,
     )
 }
@@ -325,6 +113,7 @@ fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_line_an
 fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_100_nodes() -> R {
     every(
         &[Shape::Mesh100],
+        SEEDS,
         a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry,
     )
 }
@@ -369,6 +158,7 @@ fn a_cancel_arriving_several_times_tells_the_agent_once(seed: u64, shape: Shape)
 fn a_cancel_arriving_several_times_tells_the_agent_once_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         a_cancel_arriving_several_times_tells_the_agent_once,
     )
 }
@@ -377,6 +167,7 @@ fn a_cancel_arriving_several_times_tells_the_agent_once_on_line_and_ring() -> R 
 fn a_cancel_arriving_several_times_tells_the_agent_once_on_100_nodes() -> R {
     every(
         &[Shape::Mesh100],
+        SEEDS,
         a_cancel_arriving_several_times_tells_the_agent_once,
     )
 }
@@ -425,6 +216,7 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered(seed: u64, shape:
 fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         a_task_cancelled_before_its_create_arrives_is_never_offered,
     )
 }
@@ -433,6 +225,7 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_line_and_ring(
 fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_100_nodes() -> R {
     every(
         &[Shape::Mesh100],
+        SEEDS,
         a_task_cancelled_before_its_create_arrives_is_never_offered,
     )
 }
@@ -489,6 +282,7 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape
 fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         after_the_owner_restarts_a_cancel_is_answered_unknown,
     )
 }
@@ -497,6 +291,7 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_line_and_ring() -> R
 fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_100_nodes() -> R {
     every(
         &[Shape::Mesh100],
+        SEEDS,
         after_the_owner_restarts_a_cancel_is_answered_unknown,
     )
 }
@@ -633,6 +428,7 @@ fn a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task(
 fn a_cancel_that_reaches_a_restarted_owner_first_stops_the_task_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         a_cancel_that_reaches_a_restarted_owner_first_stops_the_task,
     )
 }
@@ -642,6 +438,7 @@ fn a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task_on_l
 {
     every(
         &[Shape::Line, Shape::Ring],
+        SEEDS,
         a_cancel_that_reaches_an_owner_whose_record_expired_first_stops_the_task,
     )
 }

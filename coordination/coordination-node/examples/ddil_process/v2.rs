@@ -1,6 +1,6 @@
-use super::checkers::{NETNS_ROWS, Verdict};
-use super::expectations::word;
-use super::report::Report;
+use coordination_ddil::checkers::{NETNS_ROWS, Verdict};
+use coordination_ddil::expectations::word;
+use coordination_ddil::report::Report;
 
 pub(crate) fn differences(netns: &Report, in_process: &Report) -> Vec<String> {
     let mut differences = Vec::new();

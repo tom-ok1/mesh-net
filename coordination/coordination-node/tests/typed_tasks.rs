@@ -5,6 +5,7 @@
 //! paused tokio time.
 
 mod members;
+mod timing;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -19,7 +20,8 @@ use coordination_node::{
     TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
-use messaging_node::{Config, MeshConfig, start_with_static};
+use messaging_node::{MeshConfig, start_with_static};
+use timing::fast;
 use tokio::sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -497,23 +499,6 @@ async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running(
         Ok(())
     })
     .await
-}
-
-/// Messaging timing fast enough that a link out of range is noticed within a second.
-fn fast(config: &mut MeshConfig) {
-    config.protocol = Config {
-        hello_interval_ms: 100,
-        dead_interval_ms: 400,
-        lsa_refresh_ms: 2_000,
-        lsa_lifetime_ms: 6_000,
-        hop_decrement_ms: 100,
-        lsa_holddown_ms: 200,
-        default_ttl: 16,
-        ..Config::default()
-    };
-    config.neighbours.backoff_min_ms = 200;
-    config.neighbours.backoff_max_ms = 400;
-    config.neighbours.probe_max_ms = 400;
 }
 
 #[tokio::test(start_paused = true)]

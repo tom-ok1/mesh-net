@@ -1,14 +1,14 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use coordination_ddil::player::PlayError;
+use coordination_ddil::profiles::{named, stalls};
+use coordination_ddil::scenario::{Action, Profile, Scenario};
+use coordination_ddil::scenarios::{self, SCENARIOS};
+use coordination_ddil::transcript::{Command, Millis, hex};
 use coordination_node::MemberRecord;
 use tracing::level_filters::LevelFilter;
 
 use super::args::Backend;
-use super::player::PlayError;
-use super::profiles::{named, stalls};
-use super::scenario::{Action, Profile, Scenario};
-use super::scenarios::{self, SCENARIOS};
-use super::transcript::{Command, Millis, hex};
 
 pub(crate) const PROFILES: [&str; 8] = [
     "clear",
@@ -312,8 +312,9 @@ pub(crate) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::super::profiles::{self, NETNS_ONLY};
-    use super::super::scenario::{Contact, FAULT_AT, Fault, FaultKind, Shape, Stall};
+    use coordination_ddil::profiles::{self, NETNS_ONLY};
+    use coordination_ddil::scenario::{Contact, FAULT_AT, Fault, FaultKind, Shape, Stall};
+
     use super::*;
 
     fn shaped(name: &str) -> Profile {
@@ -524,7 +525,7 @@ mod tests {
     #[test]
     fn a_node_is_started_in_its_namespace_or_on_loopback_dialling_its_links() {
         let scenario = Scenario::nominal("n", 1, 60_000);
-        let members = super::super::player::members(&[[1; 32], [2; 32]]).unwrap();
+        let members = coordination_ddil::player::members(&[[1; 32], [2; 32]]).unwrap();
         let seed = [0xee; 32];
         let netns = spawn(
             "/t/ddil_node",

@@ -1,5 +1,5 @@
 //! The two runs on DDIL links. xtask only starts cargo and the
-//! harness binary; the scenarios, checkers and table live in coordination-node.
+//! harness binary; the scenarios, checkers and table live in coordination-ddil.
 //!
 //! - `ddil [--seeds N]`: the in-process run, all of it. It plays every cell of the
 //!   matrix (the `cells::` tests of coordination-node's `ddil` target, ignored ones

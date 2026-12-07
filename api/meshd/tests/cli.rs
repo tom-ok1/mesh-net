@@ -3,34 +3,16 @@
 //! member record and keeps it in a ledger, and a command line, seed or record it
 //! cannot use ends it with the reason and a failing exit status.
 
-use std::fmt::Write as _;
-use std::path::PathBuf;
+mod common;
+
 use std::process::{Command, Output};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-const SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
+use common::{SEED, TestResult, hex, scratch};
 
 fn meshd(args: &[&str]) -> TestResult<Output> {
     Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
         .args(args)
         .output()?)
-}
-
-fn scratch(name: &str) -> TestResult<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("meshd-cli-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
 }
 
 #[test]

@@ -16,6 +16,7 @@ futures-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+coordination-ddil.workspace = true
 prost.workspace = true
 messaging-link-memory.workspace = true
 model-testkit.workspace = true

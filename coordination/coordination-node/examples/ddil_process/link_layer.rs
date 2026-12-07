@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use coordination_ddil::transcript::Millis;
 use futures_util::future::{join, join_all};
 use tokio::process::Child;
 
 use super::link_digest::{self, NodeRecord};
 use super::netns::{Invocation, Names};
 use super::say;
-use super::transcript::Millis;
 
 const SNAPSHOT_WITHIN: Duration = Duration::from_secs(5);
 

@@ -1,25 +1,16 @@
-//! What plays a scenario and records its transcript (One scenario, two
-//! runs). [`InProcess`] is the in-process run: every node is a
-//! `coordination_node::start_on` over messaging-link-memory's `Air`, in this test's
-//! own task, under tokio's paused clock, driven only through its
-//! `CoordinationHandle`. The profile's shapes become the `Air`'s, per direction of
-//! every link, drawn from the scenario's seed; its stalls are `Air::stall` calls at
-//! their times, and its contact the scenario's range steps. Steps due after the
-//! last sample are not played: nothing would see them, and a mark after it would
-//! count as a fault no sample follows.
-
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, StartedOn, public_key};
+use coordination_node::{
+    Issuer, MemberRecord, MeshId, Messaging, MessagingStartError, NodeId, StartedOn, public_key,
+};
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
-use messaging_link_memory::{Air, Shape as RadioShape};
-use messaging_node::{MeshConfig, start_with_static};
+use messaging_node::MeshConfig;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -28,20 +19,18 @@ use super::profiles::{StallStep, stalls};
 use super::scenario::{Action, Draw, Profile, SAMPLE_AT, Scenario, Shape, Step};
 use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 
-/// Plays a scenario on a profile.
-pub(crate) trait Player {
-    /// Plays `scenario` on `profile` and returns what every node's application saw.
-    async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError>;
+pub trait Player {
+    fn play(
+        &self,
+        scenario: &Scenario,
+        profile: &Profile,
+    ) -> impl Future<Output = Result<Transcript, PlayError>>;
 }
 
-/// Why a scenario could not be played to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlayError {
-    /// The player cannot give this profile's links.
+pub enum PlayError {
     Unsupported(String),
-    /// A node did not start.
     Start { node: usize, why: String },
-    /// Nodes still ran this long after the scenario's end.
     Hung { at: Millis },
 }
 
@@ -57,19 +46,40 @@ impl fmt::Display for PlayError {
 
 impl std::error::Error for PlayError {}
 
-/// How long after its end a run may take to finish before it counts as hung.
 const FINISH: Millis = 60_000;
 
-/// The in-process run. Its clock is a timer that ticks every `resolution`: a record's
-/// time is that of the last tick before it, as this test reads no clock itself (R-001).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct InProcess {
-    pub(crate) resolution: Millis,
+pub trait Radio {
+    fn set_shape(&self, from: usize, to: usize, shape: RadioShape);
+    fn set_range(&self, a: usize, b: usize, in_range: bool);
+    fn stall(&self, from: usize, to: usize, length: Duration);
+    fn start(
+        &self,
+        node: usize,
+        config: &MeshConfig,
+        dial: Vec<usize>,
+    ) -> Result<Box<dyn Messaging>, MessagingStartError>;
 }
 
-impl Default for InProcess {
-    fn default() -> Self {
-        Self { resolution: 1 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioShape {
+    pub delay: Duration,
+    pub jitter: Duration,
+    pub rate_bps: Option<NonZeroU64>,
+    pub waiting_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InProcess {
+    pub(crate) resolution: Millis,
+    pub(crate) radio: fn(u64) -> Box<dyn Radio>,
+}
+
+impl InProcess {
+    pub fn new(radio: fn(u64) -> Box<dyn Radio>) -> Self {
+        Self {
+            resolution: 1,
+            radio,
+        }
     }
 }
 
@@ -101,21 +111,18 @@ impl Recorder for Recording {
     }
 }
 
-/// The mesh the nodes of every scenario are members of.
-pub(crate) const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
+pub const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
 
 fn scenario_issuer() -> Issuer {
     Issuer::from_seed([0x1d; 32])
 }
 
-/// The public key of the issuer of [`MESH`].
-pub(crate) fn issuer() -> [u8; 32] {
+#[must_use]
+pub fn issuer() -> [u8; 32] {
     scenario_issuer().public_key()
 }
 
-/// The member records of a scenario's nodes: node `n` holds the key of `seeds[n]`
-/// and is numbered `n + 1`.
-pub(crate) fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
+pub fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
     let issuer = scenario_issuer();
     seeds
         .iter()
@@ -129,8 +136,8 @@ pub(crate) fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
         .collect()
 }
 
-/// The key seed of node `node` of a scenario of seed `seed`: the same in every run.
-pub(crate) fn key_seed(seed: u64, node: usize) -> [u8; 32] {
+#[must_use]
+pub fn key_seed(seed: u64, node: usize) -> [u8; 32] {
     let mut draw = Draw::new(
         seed ^ u64::try_from(node)
             .unwrap_or(0)
@@ -152,7 +159,7 @@ type Running = LocalBoxFuture<'static, (usize, u32, NodeEnd)>;
 
 struct Stage<'a> {
     scenario: &'a Scenario,
-    air: Air,
+    radio: Box<dyn Radio>,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     members: Vec<MemberRecord>,
@@ -170,7 +177,7 @@ impl Stage<'_> {
     fn apply(&mut self, step: Step) -> Result<(), PlayError> {
         match step.action {
             Action::Range { a, b, in_range } => {
-                self.air.set_range(a, b, in_range);
+                self.radio.set_range(a, b, in_range);
                 let peer = b;
                 self.mark(
                     a,
@@ -198,7 +205,7 @@ impl Stage<'_> {
     }
 
     fn stall(&self, stall: StallStep) {
-        self.air
+        self.radio
             .stall(stall.from, stall.to, Duration::from_millis(stall.length));
         self.mark(
             stall.from,
@@ -223,11 +230,12 @@ impl Stage<'_> {
             .filter(|&&(a, _)| a == node)
             .map(|&(_, b)| b)
             .collect();
-        let (transport, _) = self.air.radio(node);
-        let messaging =
-            start_with_static(&config, dial, transport).map_err(|e| failed(e.to_string()))?;
+        let messaging = self
+            .radio
+            .start(node, &config, dial)
+            .map_err(|e| failed(e.to_string()))?;
         let StartedOn { handle, runner, .. } =
-            coordination_node::start_on(messaging.node).map_err(|e| failed(e.to_string()))?;
+            coordination_node::start_on(messaging).map_err(|e| failed(e.to_string()))?;
         let run = self.runs.get(node).copied().unwrap_or(0);
         if let Some(runs) = self.runs.get_mut(node) {
             *runs += 1;
@@ -291,7 +299,7 @@ impl Player for InProcess {
         let members = members(&seeds).map_err(|why| PlayError::Start { node: 0, why })?;
         let mut stage = Stage {
             scenario,
-            air: Air::with_seed(scenario.seed),
+            radio: (self.radio)(scenario.seed),
             ids: members.iter().map(|r| r.node).collect(),
             members,
             seeds,
@@ -301,8 +309,8 @@ impl Player for InProcess {
             nodes: FuturesUnordered::new(),
         };
         for &(a, b) in &scenario.links {
-            stage.air.set_shape(a, b, forward);
-            stage.air.set_shape(b, a, back);
+            stage.radio.set_shape(a, b, forward);
+            stage.radio.set_shape(b, a, back);
         }
         let end = scenario.duration + SAMPLE_AT;
         let mut steps = scenario
@@ -345,8 +353,6 @@ impl Player for InProcess {
     }
 }
 
-/// The radio's shape for one direction of a profile's link, or why the radio cannot
-/// give it.
 fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
     if shape.loss_permille > 0 {
         return Err("the radio never loses what a link carries".into());
@@ -363,6 +369,5 @@ fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
         jitter: Duration::from_millis(shape.jitter),
         rate_bps,
         waiting_bytes: shape.queue_bytes,
-        beacon_loss_per_mille: shape.beacon_loss_permille,
     })
 }

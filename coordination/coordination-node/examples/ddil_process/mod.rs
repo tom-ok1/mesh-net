@@ -1,22 +1,3 @@
-#[path = "../../tests/ddil/app.rs"]
-mod app;
-#[path = "../../tests/ddil/checkers.rs"]
-mod checkers;
-#[path = "../../tests/ddil/expectations.rs"]
-mod expectations;
-#[path = "../../tests/ddil/player.rs"]
-mod player;
-#[path = "../../tests/ddil/profiles.rs"]
-mod profiles;
-#[path = "../../tests/ddil/report.rs"]
-mod report;
-#[path = "../../tests/ddil/scenario.rs"]
-mod scenario;
-#[path = "../../tests/ddil/scenarios.rs"]
-mod scenarios;
-#[path = "../../tests/ddil/transcript.rs"]
-mod transcript;
-
 mod args;
 mod harness;
 mod link_digest;
@@ -24,6 +5,7 @@ mod link_layer;
 mod netns;
 mod node;
 mod plan;
+mod radio;
 mod trace;
 mod v2;
 

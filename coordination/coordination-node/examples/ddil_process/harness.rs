@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use coordination_ddil::expectations::Expectations;
+use coordination_ddil::player::{PlayError, Player, key_seed, members};
+use coordination_ddil::profiles::{self, condition, named};
+use coordination_ddil::report::{Report, file_name};
+use coordination_ddil::scenario::{Profile, Scenario};
+use coordination_ddil::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 use futures_util::StreamExt;
 use futures_util::stream::{LocalBoxStream, SelectAll};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -10,16 +16,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tracing::level_filters::LevelFilter;
 
 use super::args::{Backend, Options};
-use super::expectations::Expectations;
 use super::link_layer::{self, Files, Recording};
 use super::netns::{self, Names};
 use super::node::{CLOCK, parse_ready};
 use super::plan::{self, Act, Entry, Place, Timed};
-use super::player::{InProcess, PlayError, Player, key_seed, members};
-use super::profiles::{self, condition, named};
-use super::report::{Report, file_name};
-use super::scenario::{Profile, Scenario};
-use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
+use super::radio;
 use super::{Exit, out, say, v2};
 
 const FINISH: Millis = 60_000;
@@ -243,7 +244,7 @@ fn side_by_side(entry: &Entry, judged: &Report, report: &Path) -> Outcome {
         .map_err(|e| PlayError::Unsupported(format!("no runtime: {e}")))
         .and_then(|runtime| {
             runtime.block_on(Box::pin(
-                InProcess::default().play(&entry.scenario, &entry.profile),
+                radio::in_process().play(&entry.scenario, &entry.profile),
             ))
         });
     let mut transcript = match played {
@@ -384,7 +385,7 @@ struct Processes {
 impl Player for Processes {
     async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError> {
         if self.backend == Backend::InProcess {
-            return InProcess::default().play(scenario, profile).await;
+            return radio::in_process().play(scenario, profile).await;
         }
         let acts = plan::plan(scenario, profile, self.backend)?;
         let seeds: Vec<[u8; 32]> = (0..scenario.nodes)
@@ -868,10 +869,11 @@ async fn send(node: usize, proc: &mut Proc, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use coordination_ddil::scenario::{Creation, entity_of};
+    use coordination_ddil::transcript::TaskEvent;
+
     use super::super::plan::Partition;
-    use super::super::scenario::{Creation, entity_of};
     use super::super::trace::CRATES;
-    use super::super::transcript::TaskEvent;
     use super::*;
 
     fn ddil_node() -> PathBuf {
@@ -1038,7 +1040,7 @@ mod tests {
         assert!(expectations.differences(&judged).is_empty());
         judged.rows = vec![(
             "L1",
-            super::super::checkers::Verdict::Unmet {
+            coordination_ddil::checkers::Verdict::Unmet {
                 why: "n0 at 5 ms".into(),
             },
         )];

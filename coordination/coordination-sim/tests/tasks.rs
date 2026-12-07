@@ -5,54 +5,27 @@
 //! partition cuts every link of the owner; a fault on a task's messages acts below
 //! the mesh nodes. A failure names the seed and the topology.
 
+mod common;
+mod judges;
+mod net;
+
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_proto::wire::Message;
 use coordination_proto::{
-    EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Purpose, RequestTag,
-    TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TaskId, TaskKind,
-    TaskState, TaskView,
+    Event, Outcome, Purpose, RequestTag, TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS,
+    TASK_LOST_GRACE_MS, TaskId, TaskState, TaskView,
 };
-use coordination_sim::{Config, CoordinationSim, DataClass, DataFault, RequestEnd, SentKind};
+use coordination_sim::{DataClass, DataFault, RequestEnd, SentKind};
 use messaging_sim::LinkId;
 use model::Event as MeshEvent;
 
-type R<T = ()> = Result<T, String>;
+use common::{R, SEEDS};
+use judges::{never_backwards, notifications_of, views, within_budget};
+use net::{Agent, Net, Shape, every};
 
-const FAST: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 32,
-    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
-    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
-};
-const SETTLE_MS: u64 = 3_000;
-const SEEDS: std::ops::Range<u64> = 0..20;
 const MESH_SEEDS: std::ops::Range<u64> = 0..3;
-const KIND: TaskKind = TaskKind::from_raw(7);
-const LONG_MS: u64 = 3_600_000;
-
-#[derive(Debug, Clone, Copy)]
-enum Shape {
-    Line,
-    Ring,
-    Mesh100,
-}
-
-/// What the owner's agent does with the tasks it is offered.
-#[derive(Default)]
-struct Agent {
-    finish: bool,
-    started: BTreeSet<TaskId>,
-    cancelled: BTreeSet<TaskId>,
-}
 
 impl Agent {
     fn finishing() -> Self {
@@ -63,112 +36,7 @@ impl Agent {
     }
 }
 
-/// A settled network, its author and its owner, the owner publishing entity "c".
-struct Net {
-    sim: CoordinationSim,
-    author: usize,
-    owner: usize,
-    seed: u64,
-    shape: Shape,
-}
-
 impl Net {
-    fn new(seed: u64, shape: Shape) -> R<Self> {
-        let (n, owner) = match shape {
-            Shape::Line => (3, 2),
-            Shape::Ring => (6, 3),
-            Shape::Mesh100 => (100, 99),
-        };
-        let mut sim = CoordinationSim::new(seed, n, FAST).map_err(|e| e.to_string())?;
-        match shape {
-            Shape::Line => {
-                for i in 1..n {
-                    sim.mesh_mut().connect(i - 1, i);
-                }
-            }
-            Shape::Ring => {
-                for i in 0..n {
-                    sim.mesh_mut().connect(i, (i + 1) % n);
-                }
-            }
-            Shape::Mesh100 => {
-                for i in 1..n {
-                    sim.mesh_mut().connect(i - 1, i);
-                    let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
-                    if far + 1 != i {
-                        sim.mesh_mut().connect(far, i);
-                    }
-                }
-            }
-        }
-        let mut net = Self {
-            sim,
-            author: 0,
-            owner,
-            seed,
-            shape,
-        };
-        for i in 0..n {
-            net.subscribe_all(i)?;
-        }
-        net.run(SETTLE_MS)?;
-        net.publish()?;
-        net.run(1_000)?;
-        Ok(net)
-    }
-
-    fn at<T>(&self, r: Result<T, impl std::fmt::Display>) -> R<T> {
-        r.map_err(|e| format!("seed {} on {:?}: {e}", self.seed, self.shape))
-    }
-
-    fn check(&self, ok: bool, what: &str) -> R {
-        if ok {
-            Ok(())
-        } else {
-            Err(format!("seed {} on {:?}: {what}", self.seed, self.shape))
-        }
-    }
-
-    fn run(&mut self, ms: u64) -> R {
-        let r = self.sim.run_for(ms);
-        self.at(r)
-    }
-
-    fn subscribe_all(&mut self, i: usize) -> R {
-        let all = self.at("**".parse())?;
-        let r = self.sim.subscribe(i, all);
-        self.at(r)
-    }
-
-    fn publish(&mut self) -> R {
-        let entity = NewEntity {
-            id: eid("c")?,
-            kind: EntityKind::from_raw(1),
-            lifetime: Duration::from_millis(LONG_MS),
-            accepts: vec![KIND],
-            live: true,
-            body: b"body".to_vec(),
-        };
-        let r = self.sim.publish_entity(self.owner, entity);
-        self.at(r).map(drop)
-    }
-
-    fn create(&mut self, lifetime_ms: u64) -> R<TaskId> {
-        let task = NewTask {
-            assignee: eid("c")?,
-            kind: KIND,
-            lifetime: Duration::from_millis(lifetime_ms),
-            spec: b"spec".to_vec(),
-        };
-        let r = self.sim.create_task(self.author, task);
-        self.at(r).map(|v| v.id)
-    }
-
-    fn cancel(&mut self, id: TaskId) -> R {
-        let r = self.sim.cancel_task(self.author, id);
-        self.at(r).map(drop)
-    }
-
     fn update(&mut self, id: TaskId, state: TaskState, detail: &[u8]) -> R {
         let r = self.sim.update_task(self.owner, id, state, detail.to_vec());
         self.at(r).map(drop)
@@ -176,30 +44,6 @@ impl Net {
 
     fn view(&self, i: usize, id: TaskId) -> Option<TaskView> {
         self.sim.task(i, &id)
-    }
-
-    fn state(&self, i: usize, id: TaskId) -> Option<TaskState> {
-        self.view(i, id).map(|t| t.state)
-    }
-
-    fn offered(&self, id: TaskId) -> usize {
-        self.sim
-            .offered(self.owner)
-            .iter()
-            .filter(|v| v.id == id)
-            .count()
-    }
-
-    /// Every view of task `id` node `i`'s engine reported, in order.
-    fn views(&self, i: usize, id: TaskId) -> Vec<TaskView> {
-        self.sim
-            .events(i)
-            .iter()
-            .filter_map(|e| match e {
-                Event::TaskChanged(v) if v.id == id => Some(v.clone()),
-                _ => None,
-            })
-            .collect()
     }
 
     fn lost_reports(&self, id: TaskId) -> usize {
@@ -212,12 +56,12 @@ impl Net {
 
     /// Whether the owner's agent ever moved task `id` to RUNNING.
     fn ran(&self, id: TaskId) -> bool {
-        self.views(self.owner, id)
+        views(&self.sim, self.owner, id)
             .iter()
             .any(|v| v.state == TaskState::Running)
     }
 
-    fn requests_of(&self, i: usize, id: TaskId, purpose: Purpose) -> Vec<Duration> {
+    fn deadlines_of(&self, i: usize, id: TaskId, purpose: Purpose) -> Vec<Duration> {
         self.sim
             .sent(i)
             .iter()
@@ -230,60 +74,8 @@ impl Net {
             .collect()
     }
 
-    fn notifications_of(&self, i: usize, id: TaskId) -> usize {
-        self.sim
-            .sent(i)
-            .iter()
-            .filter(|s| {
-                s.kind == SentKind::Notification
-                    && s.message.as_ref().and_then(Message::task) == Some(id)
-            })
-            .count()
-    }
-
-    /// How many times the owner's agent changed task `id` into or within RUNNING:
-    /// each change of state or detail its engine reported, not the mark of a cancel.
-    fn running_changes(&self, id: TaskId) -> usize {
-        let mut last: Option<(TaskState, Vec<u8>)> = None;
-        let mut changes = 0;
-        for view in self.views(self.owner, id) {
-            let now = (view.state, view.detail.clone());
-            if view.state == TaskState::Running && last.as_ref() != Some(&now) {
-                changes += 1;
-            }
-            last = Some(now);
-        }
-        changes
-    }
-
-    /// T10: from the logs of what each engine handed its mesh node:
-    /// the author sent one Create request, at most one Cancel request and nothing
-    /// else for the task; the owner one notification per change while RUNNING, one
-    /// DONE request if the task ended and none otherwise, and nothing else.
     fn within_budget(&self, id: TaskId, ended: bool) -> R {
-        let (a, o) = (self.author, self.owner);
-        let creates = self.requests_of(a, id, Purpose::Create).len();
-        let cancels = self.requests_of(a, id, Purpose::Cancel).len();
-        let dones = self.requests_of(o, id, Purpose::Done).len();
-        let notified = self.notifications_of(o, id);
-        let changes = self.running_changes(id);
-        self.check(creates == 1, &format!("{creates} Create requests"))?;
-        self.check(cancels <= 1, &format!("{cancels} Cancel requests"))?;
-        self.check(
-            dones == usize::from(ended),
-            &format!("{dones} DONE requests, ended {ended}"),
-        )?;
-        self.check(
-            notified == changes,
-            &format!("{notified} notifications for {changes} changes"),
-        )?;
-        self.check(
-            self.notifications_of(a, id) == 0
-                && self.requests_of(a, id, Purpose::Done).is_empty()
-                && self.requests_of(o, id, Purpose::Create).is_empty()
-                && self.requests_of(o, id, Purpose::Cancel).is_empty(),
-            "a node sent what its role does not send",
-        )
+        self.at(within_budget(&self.sim, self.author, self.owner, id, ended))
     }
 
     fn request_end(&self, i: usize, id: TaskId, purpose: Purpose) -> Option<RequestEnd> {
@@ -326,78 +118,6 @@ impl Net {
             self.sim.mesh_mut().reconnect(*l);
         }
     }
-
-    /// Runs for `ms` with `agent` on the owner: it starts every offered task, ends it
-    /// cancelled once told of a cancel, and ends it DONE at once if it finishes.
-    fn run_with_agent(&mut self, ms: u64, agent: &mut Agent) -> R {
-        let mut left = ms;
-        while left > 0 {
-            let step = left.min(50);
-            self.run(step)?;
-            for view in self.sim.offered(self.owner) {
-                if agent.started.insert(view.id) {
-                    let _ = self.update(view.id, TaskState::Running, b"half");
-                    if agent.finish {
-                        let _ = self.update(view.id, TaskState::Done(Outcome::Ok), b"all");
-                    }
-                }
-            }
-            let told: Vec<TaskId> = self
-                .sim
-                .events(self.owner)
-                .iter()
-                .filter_map(|e| match e {
-                    Event::TaskCancelRequested(v) => Some(v.id),
-                    _ => None,
-                })
-                .collect();
-            for id in told {
-                if agent.cancelled.insert(id) {
-                    let _ = self.update(id, TaskState::Done(Outcome::Cancelled), b"");
-                }
-            }
-            left -= step;
-        }
-        Ok(())
-    }
-}
-
-fn eid(s: &str) -> R<EntityId> {
-    EntityId::new(s).map_err(|e| e.to_string())
-}
-
-fn every(shapes: &[Shape], seeds: std::ops::Range<u64>, scenario: fn(u64, Shape) -> R) -> R {
-    for &shape in shapes {
-        for seed in seeds.clone() {
-            scenario(seed, shape)?;
-        }
-    }
-    Ok(())
-}
-
-/// A state that never moves back and nothing after DONE (T1).
-fn never_backwards(net: &Net, views: &[TaskView]) -> R {
-    let rank = |s: TaskState| match s {
-        TaskState::Pending => 0,
-        TaskState::Running => 1,
-        TaskState::Done(_) => 2,
-    };
-    for pair in views.windows(2) {
-        if let [first, second] = pair {
-            net.check(
-                rank(second.state) >= rank(first.state),
-                &format!(
-                    "state moved back: {:?} then {:?}",
-                    first.state, second.state
-                ),
-            )?;
-            net.check(
-                !first.state.is_done(),
-                &format!("changed after DONE: {first:?} then {second:?}"),
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// The detail of every RUNNING view counts up: an older one never replaces a newer
@@ -455,7 +175,7 @@ fn every_task_costs_one_create_at_most_one_cancel_one_done_and_one_notification_
         net.within_budget(id, true)?;
     }
     net.check(
-        net.notifications_of(net.owner, finished) == 3,
+        notifications_of(&net.sim, net.owner, finished) == 3,
         "the update that changed nothing was sent",
     )
 }
@@ -555,8 +275,7 @@ fn a_task_that_ends_during_a_partition_shorter_than_the_done_deadline_reaches_it
     shape: Shape,
 ) -> R {
     let (net, id) = ended_during_a_partition(seed, shape, TASK_DONE_DEADLINE_MS - 10_000)?;
-    let done = net
-        .views(net.author, id)
+    let done = views(&net.sim, net.author, id)
         .iter()
         .any(|v| v.state == TaskState::Done(Outcome::Ok) && v.detail == b"all");
     net.check(done, "the outcome never reached the author")?;
@@ -598,7 +317,9 @@ fn a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost(
         net.view(net.author, id).is_none_or(|t| t.lost),
         &format!("author holds {:?}", net.view(net.author, id)),
     )?;
-    let done = net.views(net.author, id).iter().any(|v| v.state.is_done());
+    let done = views(&net.sim, net.author, id)
+        .iter()
+        .any(|v| v.state.is_done());
     net.check(!done, "the outcome reached the author")?;
     let end = net.request_end(net.owner, id, Purpose::Done);
     net.check(
@@ -729,8 +450,8 @@ fn statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back(
     net.update(id, TaskState::Done(Outcome::Ok), b"all")?;
     net.run(30_000)?;
     net.check(faulted.get() >= 10, "too few frames were faulted")?;
-    let views = net.views(net.author, id);
-    never_backwards(&net, &views)?;
+    let views = views(&net.sim, net.author, id);
+    net.at(never_backwards(&views))?;
     details_never_go_back(&net, &views)?;
     net.check(
         views.iter().any(|v| v.state == TaskState::Running),
@@ -772,7 +493,7 @@ fn a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back(
     net.run(TASK_LOST_GRACE_MS + 2_000)?;
     net.check(net.view(net.author, id).is_some_and(|t| t.lost), "not lost")?;
     net.cancel(id)?;
-    let deadlines = net.requests_of(net.author, id, Purpose::Cancel);
+    let deadlines = net.deadlines_of(net.author, id, Purpose::Cancel);
     net.check(
         deadlines.len() == 1,
         "the lost task's cancel was not requested",
@@ -822,7 +543,7 @@ fn a_cancel_outlives_a_partition_as_long_as_the_create_can_still_arrive(
     net.run(1_000)?;
     let id = net.create(lifetime)?;
     net.cancel(id)?;
-    let deadlines = net.requests_of(net.author, id, Purpose::Cancel);
+    let deadlines = net.deadlines_of(net.author, id, Purpose::Cancel);
     net.check(
         deadlines == [Duration::from_millis(lifetime)],
         &format!("the Cancel's deadlines are {deadlines:?}"),

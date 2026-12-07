@@ -1,37 +1,7 @@
-//! The profiles, Conditions and load, by name, and what a player
-//! needs of them beyond [`Scenario::timeline`]: the stalls to play, and the
-//! condition to record at the start of a run.
-//!
-//! Every profile shapes both directions of every link of the topology alike.
-//!
-//! - `clear`: the control, links as the radio gives them unshaped.
-//! - `limited-9k6`, `limited-64k`: 9 600 and 64 000 bit/s, with
-//!   [`waiting_bytes`] of the radio's own buffer.
-//! - `disrupted-250ms`, `disrupted-1s`: 250 ms and 1 s of delay, varying by a fifth
-//!   either way, and one stall of every link both ways at [`STALL_AT`]: 2 s, below
-//!   the dead interval of 4 s, and 8 s, above it.
-//! - `intermittent-5-30`, `intermittent-30-300`: every link in range for the first
-//!   5 s of every 30 s, and the first 30 s of every 300 s, from the start.
-//! - `denied-120s`, `denied-10min`: every link out of range from [`GAP_FROM`] for
-//!   120 s and for 600 s, both longer than the 60 s grace period, then in range.
-//!
-//! `denied-heard`, a pair that hears each other's beacons and cannot open a channel,
-//! is in [`MISSING`]: the radio has no way to give it, and its players link nodes
-//! statically, without beacons.
-//!
-//! Two profiles only the netns run plays ([`NETNS_ONLY`]), as the
-//! radio never loses what a link carries and the in-process run sends no beacon:
-//!
-//! - `lossy-100ms`: 100 ms of delay varying by a fifth, and 10% of the packets lost
-//!   each way, whatever they carry (L7).
-//! - `beacon-loss-50`: half the beacons lost each way, and nothing else
-//!   (L8).
-
 use super::scenario::{Contact, FAULT_AT, Profile, Scenario, Shape, Stall};
 use super::transcript::{Mark, Millis, Record, What};
 
-/// Every profile a run plays, the control first.
-pub(crate) const PROFILES: [&str; 9] = [
+pub const PROFILES: [&str; 9] = [
     "clear",
     "limited-9k6",
     "limited-64k",
@@ -43,38 +13,22 @@ pub(crate) const PROFILES: [&str; 9] = [
     "denied-10min",
 ];
 
-/// The profiles that no player gives yet.
-pub(crate) const MISSING: [&str; 1] = ["denied-heard"];
+pub const MISSING: [&str; 1] = ["denied-heard"];
 
-/// The profiles only the netns run plays: the loss of L7 and the lost beacons of L8. The in-process player refuses them.
-pub(crate) const NETNS_ONLY: [&str; 2] = ["lossy-100ms", "beacon-loss-50"];
+pub const NETNS_ONLY: [&str; 2] = ["lossy-100ms", "beacon-loss-50"];
 
-/// When the stall of a disrupted profile starts: once the links of the line are up
-/// and the first tasks of the load are under way (the first is created at 10.75 s),
-/// and early enough that the run settles after it.
 pub(crate) const STALL_AT: Millis = 40_000;
 
-/// When the partition of a denied profile starts: after the first tasks of the load,
-/// so tasks are in flight when it starts.
 pub(crate) const GAP_FROM: Millis = 30_000;
 
-/// How long a run goes on after the last fault of its profile: the time the checkers
-/// give links and routes to settle (45 s) and a sample to show it, rounded up.
-pub(crate) const AFTER: Millis = 90_000;
+pub const AFTER: Millis = 90_000;
 
-/// The bytes the radio holds, sent and not yet received, on a channel of a link of
-/// `rate_bps`: one second of air time. The point is that the radio's own buffer can
-/// never hold a frame back for longer than a second, well inside the dead interval
-/// of 4 s, so a sender faster than the link waits after a second's worth, which
-/// fills the runtime's writer queue above the radio (L4 to L6). A
-/// buffer of no bytes would make the radio a pipe with no room, and an unbounded one
-/// would hide the writer queue.
 pub(crate) fn waiting_bytes(rate_bps: u64) -> usize {
     usize::try_from(rate_bps / 8).unwrap_or(usize::MAX).max(1)
 }
 
-/// The profile named `name`, or `None` for a name no player gives.
-pub(crate) fn named(name: &str) -> Option<Profile> {
+#[must_use]
+pub fn named(name: &str) -> Option<Profile> {
     let profile = match name {
         "clear" => Profile::clear(),
         "limited-9k6" => limited(name, 9_600),
@@ -92,7 +46,6 @@ pub(crate) fn named(name: &str) -> Option<Profile> {
     Some(profile)
 }
 
-/// Links of `rate_bps` each way, in range all the time.
 pub(crate) fn limited(name: &str, rate_bps: u64) -> Profile {
     let shape = Shape {
         rate_bps: Some(rate_bps),
@@ -107,8 +60,6 @@ pub(crate) fn limited(name: &str, rate_bps: u64) -> Profile {
     }
 }
 
-/// Links late by `delay` each way, varying by a fifth of it, stalled once for `stall`
-/// at [`STALL_AT`].
 pub(crate) fn disrupted(name: &str, delay: Millis, stall: Millis) -> Profile {
     let shape = Shape {
         delay,
@@ -127,8 +78,6 @@ pub(crate) fn disrupted(name: &str, delay: Millis, stall: Millis) -> Profile {
     }
 }
 
-/// Links late by `delay` each way, varying by a fifth of it, that lose
-/// `loss_permille` of their packets each way.
 pub(crate) fn lossy(name: &str, delay: Millis, loss_permille: u16) -> Profile {
     let shape = Shape {
         delay,
@@ -144,7 +93,6 @@ pub(crate) fn lossy(name: &str, delay: Millis, loss_permille: u16) -> Profile {
     }
 }
 
-/// Links that lose `permille` of the beacons each way and nothing else.
 pub(crate) fn beacons_lost(name: &str, permille: u16) -> Profile {
     let shape = Shape {
         beacon_loss_permille: permille,
@@ -158,8 +106,8 @@ pub(crate) fn beacons_lost(name: &str, permille: u16) -> Profile {
     }
 }
 
-/// Links in range for `up` at the start of every `period`.
-pub(crate) fn intermittent(name: &str, up: Millis, period: Millis) -> Profile {
+#[must_use]
+pub fn intermittent(name: &str, up: Millis, period: Millis) -> Profile {
     Profile {
         name: name.into(),
         contact: Contact::Periodic { up, period },
@@ -167,7 +115,6 @@ pub(crate) fn intermittent(name: &str, up: Millis, period: Millis) -> Profile {
     }
 }
 
-/// Links out of range from [`GAP_FROM`] for `length`.
 pub(crate) fn denied(name: &str, length: Millis) -> Profile {
     Profile {
         name: name.into(),
@@ -179,8 +126,6 @@ pub(crate) fn denied(name: &str, length: Millis) -> Profile {
     }
 }
 
-/// When the profile's own faults are over, and the links stay as they are: the end
-/// of its last stall or partition. A periodic contact never is, and gives `None`.
 pub(crate) fn quiet_from(profile: &Profile) -> Option<Millis> {
     let stalls = profile
         .forward
@@ -197,9 +142,6 @@ pub(crate) fn quiet_from(profile: &Profile) -> Option<Millis> {
     }
 }
 
-/// How long a run of the loads lasts on `profile`, at least `least`: [`AFTER`] past
-/// the profile's last fault, and for a periodic contact a whole number of periods,
-/// so the contact's last change falls at the end of the run and not past it.
 pub(crate) fn duration(profile: &Profile, least: Millis) -> Millis {
     match profile.contact {
         Contact::Periodic { period, .. } if period > 0 => least.div_ceil(period) * period,
@@ -207,19 +149,16 @@ pub(crate) fn duration(profile: &Profile, least: Millis) -> Millis {
     }
 }
 
-/// A stall a player gives: from `at`, what `from` sends to `to` stalls for `length`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StallStep {
-    pub(crate) at: Millis,
-    pub(crate) from: usize,
-    pub(crate) to: usize,
-    pub(crate) length: Millis,
+pub struct StallStep {
+    pub at: Millis,
+    pub from: usize,
+    pub to: usize,
+    pub length: Millis,
 }
 
-/// The stalls of `profile` on the links of `scenario`, in order of time, off the
-/// protocol's timer grid as every fault is ([`FAULT_AT`]). Those that would start
-/// after the end of the run are left out.
-pub(crate) fn stalls(scenario: &Scenario, profile: &Profile) -> Vec<StallStep> {
+#[must_use]
+pub fn stalls(scenario: &Scenario, profile: &Profile) -> Vec<StallStep> {
     let mut steps = Vec::new();
     for &(a, b) in &scenario.links {
         for (from, to, shape) in [(a, b, &profile.forward), (b, a, &profile.back)] {
@@ -239,8 +178,6 @@ pub(crate) fn stalls(scenario: &Scenario, profile: &Profile) -> Vec<StallStep> {
     steps
 }
 
-/// The rate of the profile's links in bit/s, the lower of the two directions, if
-/// it limits them.
 pub(crate) fn rate_bps(profile: &Profile) -> Option<u64> {
     match (profile.forward.rate_bps, profile.back.rate_bps) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -248,9 +185,6 @@ pub(crate) fn rate_bps(profile: &Profile) -> Option<u64> {
     }
 }
 
-/// The bits per second of entity bodies that the busiest direction of a link of
-/// `scenario` carries, if every node's publishes reach every subscriber over the
-/// line: the publishers on one side of the link, each body once per publish.
 pub(crate) fn payload_bps(scenario: &Scenario) -> u64 {
     let per_node: Vec<u64> = scenario
         .plans
@@ -275,14 +209,8 @@ pub(crate) fn payload_bps(scenario: &Scenario) -> u64 {
         .unwrap_or(0)
 }
 
-/// How many times its bodies a load costs on a link: every frame carries the
-/// entity's id, kind and version, the messaging header and a TLS record, and the
-/// Hellos, LSAs and task requests of the load share the link. A declared figure,
-/// not a measurement; it decides only which loads count as above a link.
 pub(crate) const OVERHEAD: u64 = 2;
 
-/// How often the load of `scenario` publishes an entity: the longest interval of
-/// any of its republished entities, or `None` when none is republished.
 pub(crate) fn publish_every(scenario: &Scenario) -> Option<Millis> {
     scenario
         .plans
@@ -292,12 +220,8 @@ pub(crate) fn publish_every(scenario: &Scenario) -> Option<Millis> {
         .max()
 }
 
-/// The condition of a run of `scenario` under the load named `load` on `profile`,
-/// as the record a player puts first in the transcript. The load is above what a
-/// link carries when its bodies, times [`OVERHEAD`], exceed the link's rate: so the
-/// nominal load is above 9 600 bit/s and the light one below it.
-/// The delay and the losses are the worse of the two directions.
-pub(crate) fn condition(scenario: &Scenario, profile: &Profile, load: &str) -> Record {
+#[must_use]
+pub fn condition(scenario: &Scenario, profile: &Profile, load: &str) -> Record {
     let rate = rate_bps(profile);
     let (forward, back) = (&profile.forward, &profile.back);
     Record {

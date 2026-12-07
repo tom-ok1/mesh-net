@@ -20,15 +20,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
-use super::expectations::{Expectations, Expected, FILE, NETNS, word};
-use super::player::{InProcess, Player};
-use super::profiles::{MISSING, PROFILES, condition, intermittent, named};
-use super::report::Report;
-use super::scenario::{FAULT_AT, Profile, Scenario};
-use super::scenarios::{self, SCENARIOS};
+use coordination_ddil::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
+use coordination_ddil::expectations::{Expectations, Expected, FILE, NETNS, word};
+use coordination_ddil::player::Player;
+use coordination_ddil::profiles::{MISSING, PROFILES, condition, intermittent, named};
+use coordination_ddil::report::Report;
+use coordination_ddil::scenario::{FAULT_AT, Profile, Scenario};
+use coordination_ddil::scenarios::{self, SCENARIOS};
+use coordination_ddil::transcript::{Answer, Call, Millis, Op, Transcript, What};
+
 use super::testing::{WRITE_REPORTS, verify_dir, write_if_asked};
-use super::transcript::{Answer, Call, Millis, Op, Transcript, What};
 
 /// The environment variable that sets how many seeds every cell plays, from 1; one
 /// when it is not set.
@@ -92,7 +93,7 @@ pub(crate) async fn play(
             scenario.name, profile.name, scenario.seed
         )
     };
-    let mut transcript = InProcess::default()
+    let mut transcript = super::radio::in_process()
         .play(scenario, profile)
         .await
         .map_err(|e| format!("{}: {e}", reproduce()))?;

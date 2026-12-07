@@ -31,6 +31,7 @@ messaging-sim = { path = "messaging/messaging-sim" }
 messaging-node = { path = "messaging/messaging-node" }
 coordination-proto = { path = "coordination/coordination-proto" }
 coordination-node = { path = "coordination/coordination-node" }
+coordination-ddil = { path = "coordination/coordination-ddil" }
 api-grpc = { path = "api/api-grpc" }
 proptest = "1"
 ed25519-dalek = "3"
@@ -113,4 +114,7 @@ opt-level = 2
 
 # Its tests are the in-process DDIL run.
 [profile.dev.package.coordination-node]
+opt-level = 1
+
+[profile.dev.package.coordination-ddil]
 opt-level = 1
