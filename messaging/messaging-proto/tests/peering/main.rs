@@ -344,6 +344,21 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
         .collect()
 }
 
+/// The dials of `peer` in `outputs`, each as the attachment and address it names.
+fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(Option<AttachmentId>, Vec<u8>)> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            PeeringOutput::Dial {
+                target: DialTarget::Peer(dialed),
+                attachment,
+                addr: Some(addr),
+            } if *dialed == peer => Some((*attachment, addr.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run(d: &mut PeeringSide, from: Time, to: Time, step_ms: u64) -> Vec<PeeringOutput> {
     let mut outputs = Vec::new();
     let mut now = from;

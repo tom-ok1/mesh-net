@@ -3,8 +3,8 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dials, drain, id, key, limited, link, peering_side, peering_side_with, run, seeds_ascending,
-    trusted, two_seeds_low_first, wakes_at,
+    dialed_at, dials, drain, id, key, limited, link, peering_side, peering_side_with, run,
+    seeds_ascending, trusted, two_seeds_low_first, wakes_at,
 };
 use messaging_identity::public_key;
 use messaging_proto::{
@@ -35,21 +35,6 @@ fn lower_id_dials_the_higher_at_its_signed_addresses_and_the_higher_never_dials(
     );
     assert_eq!(dials(&drain(&mut higher)), vec![]);
     Ok(())
-}
-
-/// The dials of `peer` in `outputs`, each as the attachment and address it names.
-fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(Option<AttachmentId>, Vec<u8>)> {
-    outputs
-        .iter()
-        .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(dialed),
-                attachment,
-                addr: Some(addr),
-            } if *dialed == peer => Some((*attachment, addr.clone())),
-            _ => None,
-        })
-        .collect()
 }
 
 fn announcement_at(seed: u8, seq: u64, at: &[&str]) -> TestResult<Vec<u8>> {

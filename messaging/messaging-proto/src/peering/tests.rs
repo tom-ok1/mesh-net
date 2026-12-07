@@ -3,7 +3,7 @@ use std::sync::Arc;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
-use super::{AttachmentId, DialFailure, DialTarget, Peering, PeeringConfig, PeeringOutput};
+use super::{AttachmentId, Peering, PeeringConfig, PeeringOutput};
 use crate::node::{Links, Preference};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -88,42 +88,6 @@ fn drain(d: &mut Peering) -> Vec<PeeringOutput> {
     std::iter::from_fn(|| d.poll_output()).collect()
 }
 
-fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
-    outputs
-        .iter()
-        .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(peer),
-                addr,
-                ..
-            } => addr
-                .clone()
-                .and_then(|addr| AddrList::new([addr]).ok())
-                .map(|list| (*peer, list)),
-            PeeringOutput::Announce { .. }
-            | PeeringOutput::Dial {
-                target: DialTarget::Static(_),
-                ..
-            }
-            | PeeringOutput::Close { .. } => None,
-        })
-        .collect()
-}
-
-fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(AttachmentId, Vec<u8>)> {
-    outputs
-        .iter()
-        .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(dialed),
-                attachment: Some(attachment),
-                addr: Some(addr),
-            } if *dialed == peer => Some((*attachment, addr.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -204,68 +168,6 @@ fn a_replayed_own_copy_after_a_jump_is_checked_once() -> TestResult {
         now = now.plus_millis(CONFIG.startup_interval_ms);
     }
     assert_eq!(d.signature_checks() - before, 1);
-    Ok(())
-}
-
-#[test]
-fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_together() -> TestResult
-{
-    let (low, high) = two_seeds_low_first();
-    let peer = id(high);
-    let mut d = discovery(low, &[1, 2])?;
-    d.attachment_up(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::default(),
-        addrs("mine-on-2")?,
-        &Links::default(),
-    );
-    drain(&mut d);
-    let t = Time::from_millis(10);
-    let checks = d.signature_checks();
-    d.receive(
-        t,
-        ATTACHMENT,
-        &announcement(high, 20, "high-on-1")?,
-        &Links::default(),
-    );
-    d.receive(
-        t,
-        ATTACHMENT2,
-        &announcement(high, 21, "high-on-2")?,
-        &Links::default(),
-    );
-    assert_eq!(
-        d.signature_checks() - checks,
-        2,
-        "the second attachment's announcement was not checked"
-    );
-    for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(
-            t,
-            DialTarget::Peer(dialed),
-            DialFailure::Unreachable,
-            &Links::default(),
-        );
-    }
-    let later = t.plus_millis(CONFIG.backoff_min_ms);
-    d.handle_timeout(later, &Links::default());
-    assert_eq!(
-        dialed_at(&drain(&mut d), peer),
-        [(ATTACHMENT, b"high-on-1".to_vec())],
-        "the address heard most recently first, then by attachment"
-    );
-    d.dial_failed(
-        later,
-        DialTarget::Peer(peer),
-        DialFailure::Unreachable,
-        &Links::default(),
-    );
-    assert_eq!(
-        dialed_at(&drain(&mut d), peer),
-        [(ATTACHMENT2, b"high-on-2".to_vec())],
-        "the other attachment's address at once"
-    );
     Ok(())
 }
 

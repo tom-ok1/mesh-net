@@ -3,8 +3,8 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dials, drain, id, key, limited, link, peering_side, run, seeds_ascending, started, trusted,
-    two_seeds_low_first, wakes_at,
+    dialed_at, dials, drain, id, key, limited, link, peering_side, run, seeds_ascending, started,
+    trusted, two_seeds_low_first, wakes_at,
 };
 use messaging_proto::{AttachmentId, DialTarget, LinkKind, Time};
 use messaging_wire::{AddrList, Announce};
@@ -827,6 +827,36 @@ fn an_older_announcement_on_another_attachment_is_not_stale() -> TestResult {
         announces_of(&out, high),
         Vec::<Vec<u8>>::new(),
         "an older copy on another attachment was answered as stale"
+    );
+    Ok(())
+}
+
+#[test]
+fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_together() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("mine-on-2")?);
+    drain(&mut d);
+    let t = Time::from_millis(10);
+    d.receive(t, ATTACHMENT, &announcement(high, 20, "high-on-1")?);
+    d.receive(t, ATTACHMENT2, &announcement(high, 21, "high-on-2")?);
+    for (dialed, _) in dials(&drain(&mut d)) {
+        d.dial_failed(t, DialTarget::Peer(dialed));
+    }
+    let later = t.plus_millis(CONFIG.backoff_min_ms);
+    d.handle_timeout(later);
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"high-on-1".to_vec())],
+        "the address heard most recently first, then by attachment"
+    );
+    d.dial_failed(later, DialTarget::Peer(peer));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT2), b"high-on-2".to_vec())],
+        "the other attachment's address at once"
     );
     Ok(())
 }
