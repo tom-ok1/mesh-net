@@ -244,7 +244,7 @@ impl Net {
     }
 }
 
-/// The ADR's example: S with neighbours A and B (A below B), C adjacent to both, D
+/// A six-node network: S with neighbours A and B (A below B), C adjacent to both, D
 /// adjacent to B, E adjacent to C. Returns the network and the index of each role.
 fn example() -> TestResult<(Net, BTreeMap<char, usize>)> {
     let seeds: Vec<u8> = (1..=6).collect();

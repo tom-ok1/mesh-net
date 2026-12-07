@@ -4,6 +4,7 @@ mod diagnostic;
 mod message;
 mod node;
 mod peering;
+mod rng;
 mod seq;
 mod spf;
 mod time;
@@ -15,7 +16,6 @@ pub use config::{Config, ConfigError, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES};
 pub use diagnostic::{Diagnostic, LsaRequestDrop, MessageClass, PublishDrop, Timeout, Unroutable};
 pub use message::{
     MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError, RETRY_BURST,
-    RETRY_FIRST_MS, RETRY_MAX_MS, RETRY_PACE_MS,
 };
 pub use messaging_wire::{ChannelId, Event, RequestId, ResponseToken};
 pub use model::{
@@ -29,6 +29,7 @@ pub use node::{
 pub use peering::{
     AttachmentId, Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };
+pub use rng::SplitMix64;
 pub use seq::MAX_SEQ;
 pub use time::Time;
 pub use tree::DeliveryTree;

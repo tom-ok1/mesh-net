@@ -8,6 +8,7 @@ use coordination_proto::{
     NewEntity, NewTask, Output, Pattern, PublishError, RequestTag, SubscribeError, TaskId,
     TaskState, TaskView, Time, UpdateError,
 };
+use messaging_sim::SplitMix64;
 pub use messaging_sim::{
     Arrival, Config, DataArrival, DataClass, DataFault, Sim, Time as MessagingTime, Violation,
 };
@@ -116,8 +117,8 @@ impl fmt::Debug for CoordinationSim {
 impl CoordinationSim {
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let mesh = Sim::new(seed, n, config)?;
-        let mut rng = SplitMix64(seed ^ 0x6d65_7373_6167_696e);
-        let offsets: Vec<u64> = (0..n).map(|_| rng.next() % MAX_OFFSET_MS).collect();
+        let mut rng = SplitMix64::new(seed ^ 0x6d65_7373_6167_696e);
+        let offsets: Vec<u64> = (0..n).map(|_| rng.next_u64() % MAX_OFFSET_MS).collect();
         let ids: Vec<NodeId> = (0..n).filter_map(|i| mesh.id(i)).collect();
         let now = mesh.now();
         let nodes = ids
@@ -669,14 +670,10 @@ fn wall_clock_ms(offset: u64, clock_back: u64, now: MessagingTime) -> u64 {
 }
 
 fn fresh_engine(seed: u64, i: usize, starts: u64, id: NodeId, wall: u64) -> Engine {
-    let mut rng = SplitMix64(
+    let mut rng = SplitMix64::new(
         seed ^ u64::try_from(i).unwrap_or(u64::MAX).rotate_left(32) ^ starts.rotate_left(16),
     );
-    let mut bytes = [0u8; 32];
-    for chunk in bytes.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&rng.next().to_le_bytes());
-    }
-    Engine::new(id, wall, bytes)
+    Engine::new(id, wall, rng.seed32())
 }
 
 fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
@@ -688,17 +685,5 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::StatusDropped { .. } => tally.statuses_dropped += 1,
         Diagnostic::AnswerDropped { .. } => tally.answers_dropped += 1,
         Diagnostic::Undecodable { .. } => tally.undecodable += 1,
-    }
-}
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
     }
 }
