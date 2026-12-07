@@ -24,6 +24,8 @@ const ROUNDS_OF_RATE: usize = 8;
 
 const ROUND_SAMPLES: u32 = 8;
 
+const SHARE_GROWN_WITHOUT_QUEUE: u64 = 8;
+
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 #[derive(Debug, Default)]
@@ -373,10 +375,15 @@ impl QueueDelay {
         } else if self.doubling {
             self.window = self.window.saturating_add(acked);
         } else {
+            self.doubling = false;
             let grown = u128::from(self.mtu) * u128::from(acked) / u128::from(self.window.max(1));
-            self.window = self
-                .window
-                .saturating_add(u64::try_from(grown).unwrap_or(u64::MAX));
+            let grown = u64::try_from(grown).unwrap_or(u64::MAX);
+            let grown = if observed <= least + target / 2 {
+                grown.max(acked / SHARE_GROWN_WITHOUT_QUEUE)
+            } else {
+                grown
+            };
+            self.window = self.window.saturating_add(grown);
         }
     }
 
@@ -691,16 +698,16 @@ mod tests {
         path.pause(Duration::from_millis(120));
         path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 100);
         let grown = path.window() - cut;
-        assert!(grown < MTU, "grew by {grown} over 100 datagrams");
+        assert_eq!(grown, 100 * MTU / 8, "grew by {grown} over 100 datagrams");
     }
 
     #[test]
-    fn at_9600_bit_s_after_a_cut_the_window_grows_by_a_datagram_a_window() {
+    fn at_9600_bit_s_after_a_cut_the_window_grows_by_a_datagram_a_window_while_a_queue_stands() {
         let mut path = Path::new();
         path.carry(BIT_S_9600, 60, Duration::from_millis(400), 200);
         path.carry(BIT_S_9600, 60, Duration::from_millis(710), 1);
         let cut = path.window();
-        path.carry(BIT_S_9600, 60, Duration::from_millis(400), 100);
+        path.carry(BIT_S_9600, 60, Duration::from_millis(600), 100);
         let grown = path.window() - cut;
         let window = MTU * 100 * 60 / cut;
         assert!(

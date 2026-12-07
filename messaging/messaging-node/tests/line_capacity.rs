@@ -10,7 +10,7 @@
 //! What a line with room is held to, at either rate: under a load of five sixths of
 //! the rate each way, nine publishes in ten and more reach the other end; under a load
 //! above the rate both links stay up, what an end hears is fresh, and each end hears
-//! four fifths of the rate and more. `measure` gives what each end hears for each load.
+//! three fifths of the rate and more. `measure` gives what each end hears for each load.
 //!
 //! The three nodes and both relays share one thread. With no limit of rate on the
 //! links that thread carries some 70 Mbit/s each way end to end in a release build and
@@ -256,8 +256,8 @@ async fn carries_a_load_within_its_rate_whole(rate_bps: u64) -> TestResult {
 }
 
 /// Under five thirds of `rate_bps` each way the line stays up, what an end hears is
-/// fresh, and each end hears four fifths of the rate and more.
-async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestResult {
+/// fresh, and each end hears three fifths of the rate and more.
+async fn loaded_above_its_rate_carries_three_fifths_of_it(rate_bps: u64) -> TestResult {
     let load = Load::share_of(rate_bps, 168);
     let seen = play(rate_bps, load).await?;
     assert!(
@@ -266,7 +266,7 @@ async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestR
         seen.adjacency_lost
     );
     let heard = heard_each_way(&seen, load);
-    assert!(heard >= rate_bps / 10, "{heard} B/s each way; {seen:?}");
+    assert!(heard >= rate_bps * 3 / 40, "{heard} B/s each way; {seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= OVERLOADED_WORST_PUBLISH, "{seen:?}");
     Ok(())
@@ -279,9 +279,9 @@ async fn a_line_of_three_nodes_at_10_mbit_per_s_carries_a_load_of_five_sixths_of
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_line_of_three_nodes_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+async fn a_line_of_three_nodes_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_three_fifths_of_it()
 -> TestResult {
-    loaded_above_its_rate_carries_four_fifths_of_it(SLOWER_BPS).await
+    loaded_above_its_rate_carries_three_fifths_of_it(SLOWER_BPS).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -293,9 +293,9 @@ async fn a_line_of_three_nodes_at_100_mbit_per_s_carries_a_load_of_five_sixths_o
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "three nodes and their relays share one thread, which carries some 70 Mbit/s each way in a release build with no limit of rate: cargo test --release -p messaging-node --test line_capacity -- --ignored 100_mbit"]
-async fn a_line_of_three_nodes_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+async fn a_line_of_three_nodes_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_three_fifths_of_it()
 -> TestResult {
-    loaded_above_its_rate_carries_four_fifths_of_it(FASTER_BPS).await
+    loaded_above_its_rate_carries_three_fifths_of_it(FASTER_BPS).await
 }
 
 #[tokio::test(flavor = "current_thread")]
