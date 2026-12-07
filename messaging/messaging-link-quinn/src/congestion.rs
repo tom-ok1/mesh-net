@@ -265,6 +265,23 @@ impl QueueDelay {
             .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX))
     }
 
+    fn rate_rising(&self) -> bool {
+        let half = ROUNDS_OF_RATE / 2;
+        let over = |from: usize| {
+            (0..half)
+                .filter_map(|i| {
+                    self.carried
+                        .get((self.next_rate + from + i) % ROUNDS_OF_RATE)
+                })
+                .fold((0u128, 0u128), |(bytes, nanos), round| {
+                    (bytes + u128::from(round.bytes), nanos + round.nanos)
+                })
+        };
+        let (older_bytes, older_nanos) = over(0);
+        let (newer_bytes, newer_nanos) = over(half);
+        older_bytes > 0 && newer_bytes * older_nanos * 8 > older_bytes * newer_nanos * 9
+    }
+
     fn drain(&self, datagrams: u64) -> Option<Duration> {
         let carried: u128 = self
             .carried
@@ -375,10 +392,9 @@ impl QueueDelay {
         } else if self.doubling {
             self.window = self.window.saturating_add(acked);
         } else {
-            self.doubling = false;
             let grown = u128::from(self.mtu) * u128::from(acked) / u128::from(self.window.max(1));
             let grown = u64::try_from(grown).unwrap_or(u64::MAX);
-            let grown = if observed <= least + target / 2 {
+            let grown = if observed <= least + target / 2 && self.rate_rising() {
                 grown.max(acked / SHARE_GROWN_WITHOUT_QUEUE)
             } else {
                 grown
@@ -698,7 +714,21 @@ mod tests {
         path.pause(Duration::from_millis(120));
         path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 100);
         let grown = path.window() - cut;
-        assert_eq!(grown, 100 * MTU / 8, "grew by {grown} over 100 datagrams");
+        assert!(grown < MTU, "grew by {grown} over 100 datagrams");
+    }
+
+    #[test]
+    fn at_10_mbit_s_after_a_cut_a_window_the_rate_rises_with_grows_by_an_eighth_of_what_is_acked() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 2_000);
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(140), 2_000);
+        path.pause(Duration::from_millis(120));
+        path.carry(MBIT_S_10 / 4, MTU, Duration::from_millis(20), 200);
+        path.carry(MBIT_S_10 / 2, MTU, Duration::from_millis(20), 20);
+        let before = path.window();
+        path.carry(MBIT_S_10 / 2, MTU, Duration::from_millis(20), 30);
+        let grown = path.window() - before;
+        assert!(grown >= 30 * MTU / 8, "grew by {grown} over 30 datagrams");
     }
 
     #[test]
