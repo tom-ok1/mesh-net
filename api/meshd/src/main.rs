@@ -1,8 +1,9 @@
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::Config;
+use coordination_node::{Config, Notices};
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
 use meshd::tap::Tap;
@@ -172,6 +173,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         served = serve(node.handle, log, socket, std::future::pending()) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
+        never = drain(node.notices) => match never {},
         caught = stop.recv() => Ok(caught),
     };
     match &stopped {
@@ -179,6 +181,11 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         Err(failure) => tracing::error!(target: TARGET, %failure, "meshd is stopping"),
     }
     stopped.map(drop)
+}
+
+async fn drain(mut notices: Notices) -> Infallible {
+    while notices.next().await.is_some() {}
+    std::future::pending().await
 }
 
 fn failed(what: &str, error: &dyn Display) -> Failure {

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use meshd::cli::Target;
+use meshd::inspect::{self, Question, View};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
@@ -992,5 +994,80 @@ async fn dump_gives_up_on_a_socket_that_takes_the_call_and_never_answers() -> Te
         reason.contains(&socket) && reason.contains("within 5 s"),
         "{reason}"
     );
+    Ok(())
+}
+
+/// How many notices messaging-runtime holds for whoever reads them; a notice past it
+/// that no one has read is counted in `notices_dropped`.
+const NOTICE_QUEUE: u64 = 64;
+
+const ONE_NEIGHBOUR: &str = "
+[discovery]
+enabled = false
+max_neighbors = 1
+";
+
+const REDIAL_AT_ONCE: &str = "
+[discovery]
+enabled = false
+backoff_min_ms = 5
+backoff_max_ms = 20
+probe_max_ms = 20
+";
+
+/// A meshd whose neighbour limit is one, dialed by two others: it
+/// refuses the links of the one it does not keep each time that one dials again,
+/// logs each refusal, and counts none of them as a notice dropped, however many
+/// more than its notice queue holds there are.
+///
+/// The runtime counts a refusal and logs it in one step, and the status is read
+/// between steps, so the lines logged are never fewer than the count. Once the
+/// count passes the queue the dialers stop, and the lines read catch up with the
+/// count only if every refusal it counts was logged.
+#[tokio::test]
+async fn a_meshd_at_its_neighbour_limit_logs_each_refusal_and_drops_no_notice() -> TestResult {
+    let dir = Scratch::new("limit")?;
+    dir.admit("a", 1).await?;
+    dir.admit("b", 2).await?;
+    dir.admit("c", 3).await?;
+
+    let a_config = dir.config("a", "", ONE_NEIGHBOUR)?;
+    let mut a = Daemon::run(&["--config", &a_config], None)?;
+    let a_listens = a.listen().await?;
+
+    let dial = format!("dial = [\"{a_listens}\"]");
+    let mut dialers = Vec::new();
+    for name in ["b", "c"] {
+        let config = dir.config(name, &dial, REDIAL_AT_ONCE)?;
+        dialers.push(Daemon::run(&["--config", &config], Some("error"))?);
+    }
+
+    let socket = PathBuf::from(dir.path("a.sock"));
+    let mut logged = 0;
+    let counted = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let status =
+                inspect::answer(Target::Socket(socket.clone()), View::Json(Question::Status))
+                    .await?;
+            let messaging = serde_json::from_str::<Value>(&status)?["messaging"].take();
+            let refused = messaging["links_refused"]
+                .as_u64()
+                .ok_or_else(|| format!("no links_refused: {messaging}"))?;
+            if refused > NOTICE_QUEUE {
+                dialers.clear();
+                if logged == refused {
+                    return Ok::<_, Box<dyn std::error::Error>>(messaging);
+                }
+            }
+            a.line_with(&["WARN", "link refused", "neighbour-limit"])
+                .await?;
+            logged += 1;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!("A never logged as many refusals as it counted past {NOTICE_QUEUE}: {logged}")
+    })??;
+    assert_eq!(counted["notices_dropped"], 0, "{counted}");
     Ok(())
 }
