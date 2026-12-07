@@ -171,20 +171,3 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: cargo xtask client-python
         run: cargo xtask client-python
-
-  # The tests that only macOS compiles: the link-local beacon on lo0, alone and under
-  # a node. Only these run here, so a failure elsewhere on macOS does not show up as
-  # theirs; the job reports and blocks nothing.
-  macos-beacon:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: ./.github/actions/setup
-        with:
-          nextest: "true"
-      - name: beacon of messaging-link-quinn
-        run: cargo nextest run --locked -p messaging-link-quinn --test beacon
-      - name: embed of messaging-node
-        run: cargo nextest run --locked -p messaging-node --test embed

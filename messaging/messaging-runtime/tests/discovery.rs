@@ -207,9 +207,13 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     while let Ok(Some(notice)) =
         tokio::time::timeout(Duration::from_millis(1), notices.next()).await
     {
-        assert!(
-            matches!(notice, Notice::LinkRefused { peer } if ids[2..].contains(&peer)),
-            "{notice:?}"
+        let Notice::LinkRefused { peer } = notice else {
+            return Err(format!("{notice:?}").into());
+        };
+        assert!(ids[2..].contains(&peer), "{notice:?}");
+        assert_eq!(
+            notice.to_string(),
+            format!("refused {peer} neighbour-limit")
         );
         read += 1;
     }
