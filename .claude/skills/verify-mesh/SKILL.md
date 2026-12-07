@@ -15,7 +15,7 @@ row (a promise with an id such as L2 or T8; its checker in `checkers.rs` defines
 | Where | anywhere, paused time, minutes | Linux as root; on a Mac in a privileged container |
 | Repeatable | yes: the same seed gives the same events at the same times | no |
 | Use it | first, and for every question | to confirm on real QUIC, discovery and processes |
-| CI | jobs `ddil-cells` (four shares) and `ddil` (the table), on pull requests and pushes to main | job `ddil-netns` (four shares, an artifact `ddil-netns-share-K` each), on pull requests |
+| CI | job `ddil` (every cell and the table), on pull requests and pushes to main | job `ddil-netns` (four shares, an artifact `ddil-netns-share-K` each), on pull requests |
 
 Start with the in-process run. Go to the netns run when the question is about
 sockets, discovery or separate processes, or when a pull request needs it.

@@ -32,15 +32,29 @@ jobs:
       - name: cargo xtask ci-gate
         run: cargo xtask ci-gate
 
-  # The 100-node simulations of `cargo xtask ci`, in four shares that together are
-  # every one of them. In the gate they passed its 30 minutes.
+  # The tests of the nextest group real-clock that the gate leaves out. They run one at
+  # a time, so in the gate they were the last minutes of its tests.
+  real-clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+        with:
+          nextest: "true"
+      - name: cargo xtask real-clock
+        run: cargo xtask real-clock
+
+  # The 100-node simulations of `cargo xtask ci`, in three shares that together are
+  # every one of them, dealt by how long each takes (xtask/src/shares.rs). In the gate
+  # they passed its 30 minutes.
   simulations:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4]
+        share: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The shares build the same thing, so they share one cache and one of them saves it.
@@ -48,69 +62,29 @@ jobs:
         with:
           save-if: ${{ matrix.share == 1 }}
           nextest: "true"
-      - name: cargo xtask simulations --partition ${{ matrix.share }}/4
-        run: cargo xtask simulations --partition ${{ matrix.share }}/4
+      - name: cargo xtask simulations --partition ${{ matrix.share }}/3
+        run: cargo xtask simulations --partition ${{ matrix.share }}/3
 
-  # The cells of `cargo xtask ddil`, in four shares that together are every cell. Each uploads the files of its cells; the job `ddil` folds them.
-  ddil-cells:
+  # Every cell of `cargo xtask ddil` and the table of them, which fails where it
+  # differs from harness/ddil-expectations.txt. The table is uploaded when a cell
+  # failed too.
+  ddil:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # The shares and the job `ddil` build the same thing, so they share one cache and
-      # one of them saves it.
-      - uses: ./.github/actions/setup
-        with:
-          shared-key: ddil
-          save-if: ${{ matrix.share == 1 }}
-          nextest: "true"
-      - name: cargo xtask ddil --partition ${{ matrix.share }}/4
-        run: cargo xtask ddil --partition ${{ matrix.share }}/4
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: ddil-share-${{ matrix.share }}
-          path: target/verify/ddil
-          if-no-files-found: warn
-          retention-days: 1
-
-  # The table of every cell the shares played. It runs when a share failed too, so the
-  # table of what did play is uploaded, and it fails then: a cell whose files did not
-  # arrive is a difference of the table, and a failed share fails this job.
-  ddil:
-    needs: ddil-cells
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup
         with:
           shared-key: ddil
-          save-if: "false"
           nextest: "true"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: ddil-share-*
-          path: target/verify/ddil
-          merge-multiple: true
-      - name: cargo xtask ddil --table
-        run: cargo xtask ddil --table
+      - name: cargo xtask ddil
+        run: cargo xtask ddil
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ddil
           path: target/verify/ddil
           if-no-files-found: warn
-      - name: Every share passed
-        if: ${{ !cancelled() && needs.ddil-cells.result != 'success' }}
-        run: |
-          echo "a share of the cells did not pass: ddil-cells ${{ needs.ddil-cells.result }}"
-          exit 1
 
   # The netns run in four shares that together are every cell. Each
   # share judges its cells alone, so its exit code is the whole verdict on them.
@@ -124,8 +98,8 @@ jobs:
         share: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # It builds the examples from the dependencies `ddil-cells` builds, so it
-      # restores the cache share 1 of `ddil-cells` saves, and saves none.
+      # It builds the examples from the dependencies the job `ddil` builds, so it
+      # restores the cache that job saves, and saves none.
       - uses: ./.github/actions/setup
         with:
           shared-key: ddil

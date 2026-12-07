@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use serde::de::DeserializeOwned;
 
-use crate::{Failure, Outcome, arch, documents, events, ratchet, selftest};
+use crate::{Failure, Outcome, arch, documents, events, ratchet, selftest, shares};
 
 const CANARY: &str = "harness-canary";
 
@@ -17,10 +17,22 @@ const HUNDRED_NODE_TESTS: [&str; 2] = ["100_node", "hundred_nodes"];
 /// no simulation to the gates: it runs in `check`.
 const SIMULATION_CRATES: [&str; 2] = ["coordination-sim", "messaging-sim"];
 
+/// The test group of .config/nextest.toml whose tests measure against the real clock,
+/// one at a time. CI plays them in a job of their own, beside the gate.
+const REAL_CLOCK_GROUP: &str = "real-clock";
+
+/// The crates that job builds. A test of the group in another crate is no
+/// real-clock test to the gates: the gate runs it.
+const REAL_CLOCK_CRATES: [&str; 2] = ["messaging-link-quinn", "messaging-node"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tests {
     AllButHundredNodes,
     HundredNodesOnly,
+    /// `AllButHundredNodes` but the real-clock tests: the tests of `ci-gate`.
+    AllButHundredNodesAndRealClock,
+    /// The real-clock tests of `AllButHundredNodes`: the tests of `real-clock`.
+    RealClockOnly,
 }
 
 pub(crate) fn lint(root: &Path) -> Outcome {
@@ -66,17 +78,24 @@ fn static_steps(root: &Path) -> Outcome {
 }
 
 pub(crate) fn ci(root: &Path) -> Outcome {
-    ci_steps(root)?;
+    ci_steps(root, Tests::AllButHundredNodes)?;
     step("100-node tests", || simulations(root, None))?;
     eprintln!("\nci: all gates passed");
     Ok(())
 }
 
 /// `ci` but the 100-node simulations, which CI runs in jobs of their own, a share
-/// each.
+/// each, and the real-clock tests, which it runs in a job of their own.
 pub(crate) fn ci_gate(root: &Path) -> Outcome {
-    ci_steps(root)?;
+    ci_steps(root, Tests::AllButHundredNodesAndRealClock)?;
     eprintln!("\nci-gate: all gates passed");
+    Ok(())
+}
+
+/// The real-clock tests that `ci-gate` leaves out.
+pub(crate) fn real_clock(root: &Path) -> Outcome {
+    step("real-clock tests", || tests(root, Tests::RealClockOnly))?;
+    eprintln!("\nreal-clock: all gates passed");
     Ok(())
 }
 
@@ -96,8 +115,9 @@ pub(crate) fn simulations_command(root: &Path, args: &[&str]) -> Outcome {
     Ok(())
 }
 
-fn ci_steps(root: &Path) -> Outcome {
-    check(root)?;
+fn ci_steps(root: &Path, which: Tests) -> Outcome {
+    static_steps(root)?;
+    step("tests", || tests(root, which))?;
     step("ast-grep rule tests", || {
         exec(
             Command::new("ast-grep")
@@ -121,8 +141,20 @@ fn ci_steps(root: &Path) -> Outcome {
 /// `k/n`, as [`parse_partition`] reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Partition {
-    k: u32,
-    n: u32,
+    k: usize,
+    n: usize,
+}
+
+impl Partition {
+    /// Which share this is, from 0.
+    pub(crate) fn index(self) -> usize {
+        self.k - 1
+    }
+
+    /// How many shares there are.
+    pub(crate) fn count(self) -> usize {
+        self.n
+    }
 }
 
 impl std::fmt::Display for Partition {
@@ -138,8 +170,8 @@ pub(crate) fn parse_partition(spec: &str) -> Result<Partition, Failure> {
         ))
     };
     let (k, n) = spec.split_once('/').ok_or_else(bad)?;
-    let k: u32 = k.parse().map_err(|_| bad())?;
-    let n: u32 = n.parse().map_err(|_| bad())?;
+    let k: usize = k.parse().map_err(|_| bad())?;
+    let n: usize = n.parse().map_err(|_| bad())?;
     if k == 0 || n == 0 || k > n {
         return Err(bad());
     }
@@ -155,17 +187,19 @@ fn simulations(root: &Path, partition: Option<Partition>) -> Outcome {
                     "a share of the simulations needs cargo-nextest".into(),
                 ));
             }
-            let filter = nextest_filter(Tests::HundredNodesOnly);
-            let share = nextest_partition(part);
-            let mut args = nextest_args(Tests::HundredNodesOnly, &filter);
-            args.extend(["--partition", &share]);
-            cargo(root, &args)
+            let filter = format!(
+                "({}) & ({})",
+                nextest_filter(Tests::HundredNodesOnly),
+                shares::filter(part)
+            );
+            cargo(root, &nextest_args(Tests::HundredNodesOnly, &filter))
         }
     }
 }
 
 /// nextest's `count` partition deals the tests left by the filter out in turn, so
-/// the shares together are every test the filter selects, each once.
+/// the shares together are every test the filter selects, each once. The cells of
+/// `cargo xtask ddil` are shared so; the simulations by [`shares::filter`].
 pub(crate) fn nextest_partition(part: Partition) -> String {
     format!("count:{}/{}", part.k, part.n)
 }
@@ -196,20 +230,24 @@ fn tests(root: &Path, which: Tests) -> Outcome {
     if in_ci() {
         return Err(Failure::Gate("cargo-nextest is required in CI".into()));
     }
+    let Some(runs) = libtest_runs(which) else {
+        return Err(Failure::Gate(format!(
+            "the tests of {which:?} need cargo-nextest, whose test groups pick them"
+        )));
+    };
     eprintln!("  cargo-nextest not installed; falling back to cargo test");
-    libtest_runs(which)
-        .iter()
-        .try_for_each(|args| cargo(root, args))
+    runs.iter().try_for_each(|args| cargo(root, args))
 }
 
 /// The packages cargo builds for `which`.
 fn packages(which: Tests) -> Vec<&'static str> {
+    let only = |crates: [&'static str; 2]| crates.into_iter().flat_map(|name| ["-p", name]);
     match which {
-        Tests::AllButHundredNodes => vec!["--workspace", "--exclude", CANARY],
-        Tests::HundredNodesOnly => SIMULATION_CRATES
-            .into_iter()
-            .flat_map(|name| ["-p", name])
-            .collect(),
+        Tests::AllButHundredNodes | Tests::AllButHundredNodesAndRealClock => {
+            vec!["--workspace", "--exclude", CANARY]
+        }
+        Tests::HundredNodesOnly => only(SIMULATION_CRATES).collect(),
+        Tests::RealClockOnly => only(REAL_CLOCK_CRATES).collect(),
     }
 }
 
@@ -228,15 +266,24 @@ fn nextest_filter(which: Tests) -> String {
         .map(|name| format!("package(={name})"))
         .join(" | ");
     let hundred_nodes = format!("({names}) & ({crates})");
+    let real_clock_crates = REAL_CLOCK_CRATES
+        .map(|name| format!("package(={name})"))
+        .join(" | ");
+    let real_clock = format!("group({REAL_CLOCK_GROUP}) & ({real_clock_crates})");
     match which {
         Tests::AllButHundredNodes => format!("not ({hundred_nodes})"),
         Tests::HundredNodesOnly => hundred_nodes,
+        Tests::AllButHundredNodesAndRealClock => {
+            format!("not ({hundred_nodes}) & not ({real_clock})")
+        }
+        Tests::RealClockOnly => format!("not ({hundred_nodes}) & ({real_clock})"),
     }
 }
 
 /// The `cargo test` runs that stand in for nextest: the same tests, since libtest
-/// filters by name and cargo by package.
-fn libtest_runs(which: Tests) -> Vec<Vec<&'static str>> {
+/// filters by name and cargo by package. libtest knows no test group, so the tests
+/// that split at the real-clock group have none.
+fn libtest_runs(which: Tests) -> Option<Vec<Vec<&'static str>>> {
     let simulation_crates = || {
         let mut args = vec!["test"];
         args.extend(packages(Tests::HundredNodesOnly));
@@ -259,13 +306,14 @@ fn libtest_runs(which: Tests) -> Vec<Vec<&'static str>> {
                     .into_iter()
                     .flat_map(|name| ["--skip", name]),
             );
-            vec![others, skipping]
+            Some(vec![others, skipping])
         }
         Tests::HundredNodesOnly => {
             let mut only = simulation_crates();
             only.extend(HUNDRED_NODE_TESTS);
-            vec![only]
+            Some(vec![only])
         }
+        Tests::AllButHundredNodesAndRealClock | Tests::RealClockOnly => None,
     }
 }
 
@@ -365,7 +413,7 @@ fn with_hint(failure: Failure, hint: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{
-        Partition, Tests, libtest_runs, nextest_args, nextest_filter, nextest_partition,
+        Partition, Tests, libtest_runs, nextest_args, nextest_filter, nextest_partition, packages,
         parse_partition,
     };
 
@@ -416,7 +464,7 @@ mod tests {
     fn without_nextest_the_same_names_are_skipped_or_selected_in_the_same_crates() {
         assert_eq!(
             libtest_runs(Tests::AllButHundredNodes),
-            [
+            Some(vec![
                 vec![
                     "test",
                     "--workspace",
@@ -441,11 +489,11 @@ mod tests {
                     "--skip",
                     "hundred_nodes"
                 ],
-            ]
+            ])
         );
         assert_eq!(
             libtest_runs(Tests::HundredNodesOnly),
-            [vec![
+            Some(vec![vec![
                 "test",
                 "-p",
                 "coordination-sim",
@@ -455,7 +503,32 @@ mod tests {
                 "--",
                 "100_node",
                 "hundred_nodes"
-            ]]
+            ]])
+        );
+        assert_eq!(libtest_runs(Tests::AllButHundredNodesAndRealClock), None);
+        assert_eq!(libtest_runs(Tests::RealClockOnly), None);
+    }
+
+    #[test]
+    fn the_gate_and_the_real_clock_job_split_what_check_runs_and_leave_none_out() {
+        let check = nextest_filter(Tests::AllButHundredNodes);
+        let real_clock = "group(real-clock) \
+                          & (package(=messaging-link-quinn) | package(=messaging-node))";
+        assert_eq!(
+            nextest_filter(Tests::RealClockOnly),
+            format!("{check} & ({real_clock})")
+        );
+        assert_eq!(
+            nextest_filter(Tests::AllButHundredNodesAndRealClock),
+            format!("{check} & not ({real_clock})")
+        );
+        assert_eq!(
+            packages(Tests::RealClockOnly),
+            ["-p", "messaging-link-quinn", "-p", "messaging-node"]
+        );
+        assert_eq!(
+            packages(Tests::AllButHundredNodesAndRealClock),
+            packages(Tests::AllButHundredNodes)
         );
     }
 
