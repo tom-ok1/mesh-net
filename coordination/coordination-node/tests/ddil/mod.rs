@@ -19,6 +19,7 @@ pub(crate) mod scenarios;
 pub(crate) mod transcript;
 
 pub(crate) mod matrix;
+pub(crate) mod radio;
 pub(crate) mod testing;
 
 #[cfg(test)]

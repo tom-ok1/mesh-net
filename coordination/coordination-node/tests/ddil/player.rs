@@ -1,10 +1,10 @@
 //! What plays a scenario and records its transcript (One scenario, two
 //! runs). [`InProcess`] is the in-process run: every node is a
-//! `coordination_node::start_on` over messaging-link-memory's `Air`, in this test's
-//! own task, under tokio's paused clock, driven only through its
-//! `CoordinationHandle`. The profile's shapes become the `Air`'s, per direction of
-//! every link, drawn from the scenario's seed; its stalls are `Air::stall` calls at
-//! their times, and its contact the scenario's range steps. Steps due after the
+//! `coordination_node::start_on` over a [`Radio`], messaging-link-memory's `Air` in
+//! every caller, in this test's own task, under tokio's paused clock, driven only
+//! through its `CoordinationHandle`. The profile's shapes become the radio's, per
+//! direction of every link, drawn from the scenario's seed; its stalls are
+//! `Radio::stall` calls at their times, and its contact the scenario's range steps. Steps due after the
 //! last sample are not played: nothing would see them, and a mark after it would
 //! count as a fault no sample follows.
 
@@ -14,12 +14,13 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 
-use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, StartedOn, public_key};
+use coordination_node::{
+    Issuer, MemberRecord, MeshId, Messaging, MessagingStartError, NodeId, StartedOn, public_key,
+};
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
-use messaging_link_memory::{Air, Shape as RadioShape};
-use messaging_node::{LinkConfig, start_with_static};
+use messaging_node::LinkConfig;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -60,16 +61,46 @@ impl std::error::Error for PlayError {}
 /// How long after its end a run may take to finish before it counts as hung.
 const FINISH: Millis = 60_000;
 
+/// What carries the in-process run's links: one radio per play, built from the
+/// scenario's seed, that shapes each direction of a link, puts two nodes in or out
+/// of range, stalls a direction, and starts node `n` on it. Only a test target of
+/// coordination-node may name messaging-link-memory (R-017), so each one passes its
+/// own `Air` behind this.
+pub(crate) trait Radio {
+    fn set_shape(&self, from: usize, to: usize, shape: RadioShape);
+    fn set_range(&self, a: usize, b: usize, in_range: bool);
+    fn stall(&self, from: usize, to: usize, length: Duration);
+    fn start(
+        &self,
+        node: usize,
+        config: LinkConfig<usize>,
+    ) -> Result<Box<dyn Messaging>, MessagingStartError>;
+}
+
+/// The shape of one direction of a link, as the radio gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RadioShape {
+    pub(crate) delay: Duration,
+    pub(crate) jitter: Duration,
+    pub(crate) rate_bps: Option<NonZeroU64>,
+    pub(crate) waiting_bytes: Option<usize>,
+}
+
 /// The in-process run. Its clock is a timer that ticks every `resolution`: a record's
 /// time is that of the last tick before it, as this test reads no clock itself (R-001).
+/// `radio` builds the radio of a play from the scenario's seed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InProcess {
     pub(crate) resolution: Millis,
+    pub(crate) radio: fn(u64) -> Box<dyn Radio>,
 }
 
-impl Default for InProcess {
-    fn default() -> Self {
-        Self { resolution: 1 }
+impl InProcess {
+    pub(crate) fn new(radio: fn(u64) -> Box<dyn Radio>) -> Self {
+        Self {
+            resolution: 1,
+            radio,
+        }
     }
 }
 
@@ -152,7 +183,7 @@ type Running = LocalBoxFuture<'static, (usize, u32, NodeEnd)>;
 
 struct Stage<'a> {
     scenario: &'a Scenario,
-    air: Air,
+    radio: Box<dyn Radio>,
     seeds: Vec<[u8; 32]>,
     ids: Vec<NodeId>,
     members: Vec<MemberRecord>,
@@ -170,7 +201,7 @@ impl Stage<'_> {
     fn apply(&mut self, step: Step) -> Result<(), PlayError> {
         match step.action {
             Action::Range { a, b, in_range } => {
-                self.air.set_range(a, b, in_range);
+                self.radio.set_range(a, b, in_range);
                 let peer = b;
                 self.mark(
                     a,
@@ -198,7 +229,7 @@ impl Stage<'_> {
     }
 
     fn stall(&self, stall: StallStep) {
-        self.air
+        self.radio
             .stall(stall.from, stall.to, Duration::from_millis(stall.length));
         self.mark(
             stall.from,
@@ -223,10 +254,12 @@ impl Stage<'_> {
             .filter(|&&(a, _)| a == node)
             .map(|&(_, b)| b)
             .collect();
-        let (transport, _) = self.air.radio(node);
-        let messaging = start_with_static(config, transport).map_err(|e| failed(e.to_string()))?;
+        let messaging = self
+            .radio
+            .start(node, config)
+            .map_err(|e| failed(e.to_string()))?;
         let StartedOn { handle, runner, .. } =
-            coordination_node::start_on(messaging.node).map_err(|e| failed(e.to_string()))?;
+            coordination_node::start_on(messaging).map_err(|e| failed(e.to_string()))?;
         let run = self.runs.get(node).copied().unwrap_or(0);
         if let Some(runs) = self.runs.get_mut(node) {
             *runs += 1;
@@ -290,7 +323,7 @@ impl Player for InProcess {
         let members = members(&seeds).map_err(|why| PlayError::Start { node: 0, why })?;
         let mut stage = Stage {
             scenario,
-            air: Air::with_seed(scenario.seed),
+            radio: (self.radio)(scenario.seed),
             ids: members.iter().map(|r| r.node).collect(),
             members,
             seeds,
@@ -300,8 +333,8 @@ impl Player for InProcess {
             nodes: FuturesUnordered::new(),
         };
         for &(a, b) in &scenario.links {
-            stage.air.set_shape(a, b, forward);
-            stage.air.set_shape(b, a, back);
+            stage.radio.set_shape(a, b, forward);
+            stage.radio.set_shape(b, a, back);
         }
         let end = scenario.duration + SAMPLE_AT;
         let mut steps = scenario
@@ -362,6 +395,5 @@ fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
         jitter: Duration::from_millis(shape.jitter),
         rate_bps,
         waiting_bytes: shape.queue_bytes,
-        beacon_loss_per_mille: shape.beacon_loss_permille,
     })
 }

@@ -24,6 +24,7 @@ mod link_layer;
 mod netns;
 mod node;
 mod plan;
+mod radio;
 mod trace;
 mod v2;
 

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use super::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
 use super::expectations::{Expectations, Expected, FILE, NETNS, word};
-use super::player::{InProcess, Player};
+use super::player::Player;
 use super::profiles::{MISSING, PROFILES, condition, intermittent, named};
 use super::report::Report;
 use super::scenario::{FAULT_AT, Profile, Scenario};
@@ -92,7 +92,7 @@ pub(crate) async fn play(
             scenario.name, profile.name, scenario.seed
         )
     };
-    let mut transcript = InProcess::default()
+    let mut transcript = super::radio::in_process()
         .play(scenario, profile)
         .await
         .map_err(|e| format!("{}: {e}", reproduce()))?;

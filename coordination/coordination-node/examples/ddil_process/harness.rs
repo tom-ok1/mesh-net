@@ -15,8 +15,9 @@ use super::link_layer::{self, Files, Recording};
 use super::netns::{self, Names};
 use super::node::{CLOCK, parse_ready};
 use super::plan::{self, Act, Entry, Place, Timed};
-use super::player::{InProcess, PlayError, Player, key_seed, members};
+use super::player::{PlayError, Player, key_seed, members};
 use super::profiles::{self, condition, named};
+use super::radio;
 use super::report::{Report, file_name};
 use super::scenario::{Profile, Scenario};
 use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
@@ -243,7 +244,7 @@ fn side_by_side(entry: &Entry, judged: &Report, report: &Path) -> Outcome {
         .map_err(|e| PlayError::Unsupported(format!("no runtime: {e}")))
         .and_then(|runtime| {
             runtime.block_on(Box::pin(
-                InProcess::default().play(&entry.scenario, &entry.profile),
+                radio::in_process().play(&entry.scenario, &entry.profile),
             ))
         });
     let mut transcript = match played {
@@ -384,7 +385,7 @@ struct Processes {
 impl Player for Processes {
     async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError> {
         if self.backend == Backend::InProcess {
-            return InProcess::default().play(scenario, profile).await;
+            return radio::in_process().play(scenario, profile).await;
         }
         let acts = plan::plan(scenario, profile, self.backend)?;
         let seeds: Vec<[u8; 32]> = (0..scenario.nodes)
