@@ -1,0 +1,37 @@
+# An example site of three devices. Copy it to site-a.yml, set what is yours, then:
+#
+#   ansible-playbook -i site-a.yml deploy/ansible/apply.yml --become
+all:
+  vars:
+    ansible_user: admin
+    ansible_python_interpreter: /usr/bin/python3
+
+    # The package to run: meshd_<meshd_version>_<amd64|arm64>.deb, from
+    # `cargo xtask deb --revision N` or a release. meshd_deb_dir is where those
+    # files are on this machine; by default the checkout's target/dist.
+    meshd_version: "0.0.0-1"
+    # meshd_deb_dir: /srv/mesh/packages
+
+    # The mesh: its id, 32 hex digits (openssl rand -hex 16), and its issuer, whose
+    # seed (meshd keygen --out <file>) and ledger stay on this machine.
+    meshd_mesh: "5a17e0c3d4b2a1908f6e5d4c3b2a1908"
+    meshd_issuer_seed_file: ~/mesh/site-a/issuer.seed
+    meshd_ledger: ~/mesh/site-a/ledger
+    # meshd_controller_bin: /usr/local/bin/meshd
+
+    # The users of each device whose applications open /run/meshd/meshd.sock.
+    meshd_socket_users: [telemetry]
+
+    # meshd_listen: 7300
+    # meshd_dial: ["192.0.2.11:7300"]
+
+  hosts:
+    gateway:
+      ansible_host: 192.0.2.10
+      meshd_node: 1
+    sensor-1:
+      ansible_host: 192.0.2.11
+      meshd_node: 2
+    sensor-2:
+      ansible_host: 192.0.2.12
+      meshd_node: 3

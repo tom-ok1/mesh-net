@@ -1,0 +1,47 @@
+# The ledger is one file on the controller, so one task writes it, node after node.
+- name: Issue each node's record into the ledger, one node after another
+  ansible.builtin.command:
+    argv:
+      - sh
+      - "{{ role_path }}/files/issue.sh"
+      - "{{ meshd_controller_bin }}"
+      - "{{ meshd_issuer_seed_file | expanduser }}"
+      - "{{ meshd_mesh }}"
+      - "{{ meshd_ledger | expanduser }}"
+      - "{{ hostvars[item].meshd_request.node }}"
+      - "{{ hostvars[item].meshd_request.key }}"
+      - "{{ hostvars[item].meshd_request.revision }}"
+  loop: "{{ ansible_play_hosts }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: meshd_issued
+  changed_when: meshd_issued.stdout == 'issued'
+  failed_when: false
+
+- name: Fail a node whose record the ledger refused
+  ansible.builtin.fail:
+    msg: >-
+      meshd issue refused node {{ meshd_node }} the key {{ meshd_public_key.stdout }}
+      at revision {{ meshd_revision }}: {{ meshd_refusal.stderr }}.
+      If the node's key changed, rotate it on purpose; nothing here does:
+      meshd issue --issuer-seed-file {{ meshd_issuer_seed_file }} --mesh {{ meshd_mesh }}
+      --node {{ meshd_node }} --key {{ meshd_public_key.stdout }} --ledger {{ meshd_ledger }}
+      --rotate --revision R, with R above the node's last revision, then set
+      meshd_revision to R for {{ inventory_hostname }}.
+  vars:
+    meshd_refusal: "{{ meshd_issued.results | selectattr('item', 'equalto', inventory_hostname) | first }}"
+  when: meshd_refusal.rc != 0
+
+- name: Ask meshd the issuer's public key
+  ansible.builtin.command:
+    argv: ["{{ meshd_controller_bin }}", public-key, --seed-file, "{{ meshd_issuer_seed_file | expanduser }}"]
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: meshd_issuer
+  changed_when: false
+
+- name: Read every record of the ledger
+  ansible.builtin.set_fact:
+    meshd_members: "{{ lookup('ansible.builtin.file', meshd_ledger | expanduser).splitlines() | map('trim') | reject('equalto', '') | unique | list }}"

@@ -1,0 +1,34 @@
+# Deploys meshd to every device of a site, and updates it when run again:
+#
+#   ansible-playbook -i site-a.yml deploy/ansible/apply.yml --become
+#
+# README.md beside this file says what the inventory holds and what each play does.
+
+- name: Enroll every device
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Enroll
+      ansible.builtin.import_role:
+        name: meshd
+        tasks_from: enroll
+
+- name: Apply, one device at a time
+  hosts: all
+  gather_facts: false
+  serial: 1
+  max_fail_percentage: 0
+  tasks:
+    - name: Apply
+      ansible.builtin.import_role:
+        name: meshd
+        tasks_from: apply
+
+- name: Converge
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Converge
+      ansible.builtin.import_role:
+        name: meshd
+        tasks_from: converge

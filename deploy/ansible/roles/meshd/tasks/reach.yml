@@ -1,0 +1,19 @@
+# Waits until the meshd of this host answers as meshd_node and reaches every node of
+# meshd_expected, a list of node numbers.
+- name: Wait until meshd answers as its node and reaches the nodes expected
+  ansible.builtin.command:
+    argv: [/usr/bin/meshd, status, --config, /etc/meshd/meshd.toml, --json]
+  register: meshd_status
+  changed_when: false
+  retries: 60
+  delay: 2
+  until: >-
+    meshd_status.rc == 0
+    and (meshd_status.stdout | from_json).id == meshd_node | int
+    and meshd_expected | map('int') | difference((meshd_status.stdout | from_json).reachable) | length == 0
+
+- name: Check that systemd holds meshd active
+  ansible.builtin.systemd_service:
+    name: meshd
+  register: meshd_active
+  failed_when: meshd_active.status.ActiveState != 'active'

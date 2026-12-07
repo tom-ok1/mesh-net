@@ -1,0 +1,4 @@
+- name: Wait until meshd reaches every other node of this run
+  ansible.builtin.import_tasks: reach.yml
+  vars:
+    meshd_expected: "{{ ansible_play_hosts | reject('equalto', inventory_hostname) | map('extract', hostvars, 'meshd_node') | list }}"

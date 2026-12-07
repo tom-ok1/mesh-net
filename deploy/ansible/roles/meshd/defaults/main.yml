@@ -1,0 +1,26 @@
+# What a site's inventory may leave out. Role defaults are the only variables an
+# inventory overrides, so every default lives here.
+
+# The UDP port meshd listens on for QUIC, on every device of the site.
+meshd_listen: 7300
+
+# The addresses meshd keeps a link to: by default every other host of the inventory
+# at its ansible_host, which must then be an IP address.
+meshd_dial: >-
+  {{ groups['all'] | reject('equalto', inventory_hostname)
+     | map('extract', hostvars, 'ansible_host')
+     | map('regex_replace', '^(.*:.*)$', '[\1]')
+     | map('regex_replace', '$', ':' ~ meshd_listen) | list }}
+
+# The users of the device, beside root, that may open /run/meshd/meshd.sock. Each
+# must exist; each is added to the group meshd.
+meshd_socket_users: []
+
+# The meshd that issues the records, on the controller.
+meshd_controller_bin: meshd
+
+# The revision of this node's record in the ledger: 1 until its key is rotated.
+meshd_revision: 1
+
+# Where the packages meshd_<meshd_version>_<arch>.deb are, on the controller.
+meshd_deb_dir: "{{ playbook_dir }}/../../target/dist"

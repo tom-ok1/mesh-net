@@ -1,0 +1,19 @@
+# Written by deploy/ansible from the inventory and the issuer's ledger; the next run
+# replaces any change made here. packaging/systemd/meshd.service runs meshd with it.
+
+[node]
+seed_file = "/var/lib/meshd/seed"
+listen = "[::]:{{ meshd_listen }}"
+socket = "/run/meshd/meshd.sock"
+mesh = "{{ meshd_mesh }}"
+issuer = "{{ meshd_issuer.stdout }}"
+members = [
+{% for record in meshd_members %}
+    "{{ record }}",
+{% endfor %}
+]
+dial = [
+{% for address in meshd_dial %}
+    "{{ address }}",
+{% endfor %}
+]

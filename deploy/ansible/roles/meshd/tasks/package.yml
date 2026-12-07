@@ -1,0 +1,21 @@
+- name: Keep packages in /var/lib/meshd-deploy
+  ansible.builtin.file:
+    path: /var/lib/meshd-deploy
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Copy the package of meshd_version there
+  ansible.builtin.copy:
+    src: "{{ meshd_deb_dir }}/{{ meshd_deb }}"
+    dest: /var/lib/meshd-deploy/{{ meshd_deb }}
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install it, unless dpkg holds that version
+  ansible.builtin.command:
+    argv: [dpkg, --install, "/var/lib/meshd-deploy/{{ meshd_deb }}"]
+  when: meshd_installed != meshd_version
+  changed_when: true

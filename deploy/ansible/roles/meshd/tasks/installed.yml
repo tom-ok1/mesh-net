@@ -1,0 +1,11 @@
+- name: Ask dpkg which meshd is installed
+  ansible.builtin.command:
+    argv: [dpkg-query, --show, "--showformat=${db:Status-Status} ${Version}", meshd]
+  register: meshd_dpkg
+  changed_when: false
+  failed_when: meshd_dpkg.rc not in [0, 1]
+
+# A package dpkg left half installed counts as none, so it is installed again.
+- name: Remember the version, or none
+  ansible.builtin.set_fact:
+    meshd_installed: "{{ meshd_dpkg.stdout.split(' ')[1] if meshd_dpkg.stdout.startswith('installed ') else '' }}"

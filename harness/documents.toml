@@ -9,6 +9,7 @@ files = [
     "CLAUDE.md",
     "README.md",
     "clients/python/README.md",
+    "deploy/ansible/README.md",
     "docs/architecture.md",
     "docs/roadmap.md",
     "docs/rules.md",

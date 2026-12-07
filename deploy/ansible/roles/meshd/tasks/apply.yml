@@ -1,0 +1,124 @@
+- name: Ask dpkg which meshd is installed
+  ansible.builtin.import_tasks: installed.yml
+
+- name: Remember it as the package to roll back to
+  ansible.builtin.set_fact:
+    meshd_previous: "{{ meshd_installed }}"
+    meshd_previous_deb: meshd_{{ meshd_installed }}_{{ meshd_architecture.stdout }}.deb
+    meshd_expected: >-
+      {{ ansible_play_hosts | reject('equalto', inventory_hostname)
+         | map('extract', hostvars) | selectattr('meshd_was_active')
+         | map(attribute='meshd_node') | list }}
+
+- name: Apply meshd_version and the configuration, and roll back if the node does not come up
+  block:
+    - name: Install meshd_version
+      ansible.builtin.import_tasks: package.yml
+
+    - name: Make the configuration directory the unit gives meshd
+      ansible.builtin.file:
+        path: /etc/meshd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the configuration, which meshd checks before it replaces the old one
+      ansible.builtin.template:
+        src: meshd.toml.j2
+        dest: /etc/meshd/meshd.toml
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        validate: /usr/bin/meshd check-config --config %s
+      register: meshd_config
+
+    # Read from the device, not from what this run changed, so a run killed between
+    # a change and the restart is finished by the next one. The socket is made when
+    # meshd starts, after it read its configuration.
+    - name: Ask whether meshd runs, and runs the installed binary and the configuration
+      ansible.builtin.shell: |
+        set -eu
+        if [ "$(systemctl is-active meshd)" != active ]; then
+            echo "meshd is not active"
+        elif [ "$(readlink "/proc/$(systemctl show --property=MainPID --value meshd)/exe")" != /usr/bin/meshd ]; then
+            echo "meshd runs a binary dpkg has replaced"
+        elif [ ! -S /run/meshd/meshd.sock ] || [ -n "$(find /etc/meshd/meshd.toml -newer /run/meshd/meshd.sock)" ]; then
+            echo "meshd started before its configuration was written"
+        fi
+      register: meshd_stale
+      changed_when: false
+
+    - name: Restart meshd, because what runs is not what is installed
+      ansible.builtin.systemd_service:
+        name: meshd
+        state: restarted
+      when: meshd_stale.stdout != ''
+
+    - name: Verify meshd
+      ansible.builtin.import_tasks: reach.yml
+
+    - name: Start meshd at boot
+      ansible.builtin.systemd_service:
+        name: meshd
+        enabled: true
+
+    - name: Remove the packages but this one and the one it replaced
+      ansible.builtin.command:
+        argv:
+          - find
+          - /var/lib/meshd-deploy
+          - -maxdepth
+          - "1"
+          - -name
+          - meshd_*.deb
+          - "!"
+          - -name
+          - "{{ meshd_deb }}"
+          - "!"
+          - -name
+          - "{{ meshd_previous_deb }}"
+          - -print
+          - -delete
+      register: meshd_pruned
+      changed_when: meshd_pruned.stdout != ''
+      when: meshd_previous != meshd_version
+
+  rescue:
+    - name: Remember what failed
+      ansible.builtin.set_fact:
+        meshd_failure: >-
+          {{ ansible_failed_task.name }}:
+          {{ ansible_failed_result.msg | default('') }} {{ ansible_failed_result.stderr | default('') }}
+
+    - name: Install the package that ran before
+      ansible.builtin.command:
+        argv: [dpkg, --install, "/var/lib/meshd-deploy/{{ meshd_previous_deb }}"]
+      when: meshd_previous not in ['', meshd_version]
+      changed_when: true
+
+    - name: Put back the configuration that ran before
+      ansible.builtin.copy:
+        src: "{{ meshd_config.backup_file }}"
+        dest: /etc/meshd/meshd.toml
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      when: meshd_config is defined and meshd_config.backup_file is defined
+
+    - name: Restart meshd if it ran before, or stop it
+      ansible.builtin.systemd_service:
+        name: meshd
+        state: "{{ 'restarted' if meshd_was_active else 'stopped' }}"
+
+    - name: Verify meshd as it was
+      ansible.builtin.import_tasks: reach.yml
+      when: meshd_was_active
+
+    - name: Fail, so that no later host is touched
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }} did not come up ({{ meshd_failure | trim }}). It is back
+          on what it ran before this run, and no later host was touched.

@@ -1,0 +1,77 @@
+- name: Check that each host has a node number of its own
+  ansible.builtin.assert:
+    that:
+      - groups['all'] | map('extract', hostvars, 'meshd_node') | map('int') | unique | length == groups['all'] | length
+    fail_msg: two hosts of the inventory share a meshd_node; give each its own number, 0 to 65535
+    quiet: true
+  run_once: true
+
+- name: Ask dpkg the device's architecture
+  ansible.builtin.command: dpkg --print-architecture
+  register: meshd_architecture
+  changed_when: false
+
+- name: Name the package of meshd_version for it
+  ansible.builtin.set_fact:
+    meshd_deb: meshd_{{ meshd_version }}_{{ meshd_architecture.stdout }}.deb
+
+- name: Ask dpkg which meshd is installed
+  ansible.builtin.import_tasks: installed.yml
+
+# Only a device with no meshd at all gets one here, for its user and its keygen; the
+# apply play upgrades the others, one device at a time.
+- name: Install meshd_version where there is no meshd
+  ansible.builtin.import_tasks: package.yml
+  when: meshd_installed == ''
+
+- name: Make the state directory the unit gives meshd
+  ansible.builtin.file:
+    path: /var/lib/meshd
+    state: directory
+    owner: meshd
+    group: meshd
+    mode: "0700"
+
+- name: Make the node's key once; an existing seed is never replaced
+  ansible.builtin.command:
+    argv: [runuser, -u, meshd, --, /usr/bin/meshd, keygen, --out, /var/lib/meshd/seed]
+    creates: /var/lib/meshd/seed
+
+- name: Keep the seed meshd's alone
+  ansible.builtin.file:
+    path: /var/lib/meshd/seed
+    owner: meshd
+    group: meshd
+    mode: "0600"
+
+- name: Ask meshd the node's public key
+  ansible.builtin.command: /usr/bin/meshd public-key --seed-file /var/lib/meshd/seed
+  register: meshd_public_key
+  changed_when: false
+
+- name: Ask systemd whether meshd runs before this run
+  ansible.builtin.systemd_service:
+    name: meshd
+  register: meshd_unit
+
+- name: Remember what this node asks of the issuer, and whether it ran
+  ansible.builtin.set_fact:
+    meshd_was_active: "{{ meshd_unit.status.ActiveState == 'active' }}"
+    meshd_request:
+      node: "{{ meshd_node }}"
+      key: "{{ meshd_public_key.stdout }}"
+      revision: "{{ meshd_revision }}"
+
+- name: Issue the records on the controller
+  ansible.builtin.import_tasks: ledger.yml
+
+- name: Read the members of the group meshd
+  ansible.builtin.getent:
+    database: group
+    key: meshd
+
+- name: Let the applications' users open the socket
+  ansible.builtin.command:
+    argv: [usermod, --append, --groups, meshd, "{{ item }}"]
+  loop: "{{ meshd_socket_users | difference(ansible_facts.getent_group.meshd[2].split(',')) }}"
+  changed_when: true
