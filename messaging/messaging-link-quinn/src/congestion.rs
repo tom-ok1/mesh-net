@@ -353,8 +353,10 @@ impl QueueDelay {
         self.least_round_trip = Some(least);
         self.count_round(now, sent, round_trip);
         let at_rate = self.standing_at_rate();
-        let (observed, queued) = at_rate.unwrap_or((round_trip, LEAST_TARGET));
-        let target = queued.max(least / 2);
+        let (observed, target) = at_rate.map_or(
+            (round_trip, LEAST_TARGET.max(least / 2)),
+            |(standing, queued)| (standing, queued.max(least / 4)),
+        );
         if observed > least + target && at_rate.is_some() && self.window <= self.least_window() {
             self.least_round_trip = Some(observed);
             self.doubling = true;
@@ -781,5 +783,33 @@ mod tests {
         assert_eq!(path.window(), before);
         path.carry(MBIT_S_10, MTU, Duration::from_millis(24), 10);
         assert_eq!(path.window(), before + 10 * MTU);
+    }
+
+    #[test]
+    fn at_100_mbit_s_50_ms_away_a_round_trip_standing_10_ms_above_its_least_lets_the_window_grow() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_100, MTU, Duration::from_millis(50), 20_000);
+        let before = path.window();
+        path.carry(MBIT_S_100, MTU, Duration::from_millis(60), 2_000);
+        assert!(path.window() > before, "{} after {before}", path.window());
+    }
+
+    #[test]
+    fn at_100_mbit_s_50_ms_away_a_round_trip_standing_15_ms_above_its_least_cuts_the_window() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_100, MTU, Duration::from_millis(50), 20_000);
+        let doubled = path.window();
+        path.carry(MBIT_S_100, MTU, Duration::from_millis(65), 2_000);
+        let cut = path.window();
+        assert!(cut < doubled, "{cut} after {doubled}");
+    }
+
+    #[test]
+    fn at_9600_bit_s_2_s_away_a_round_trip_900_ms_above_its_least_lets_the_window_grow() {
+        let mut path = Path::new();
+        path.carry(BIT_S_9600, 60, Duration::from_secs(2), 200);
+        let before = path.window();
+        path.carry(BIT_S_9600, 60, Duration::from_millis(2_900), 200);
+        assert!(path.window() > before, "{} after {before}", path.window());
     }
 }
