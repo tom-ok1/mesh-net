@@ -3,8 +3,9 @@ use std::error::Error;
 use api_grpc::mesh::v1::{MessagingCounters, NodeStatus};
 use coordination_node::{Config, Issuer, MeshId, NodeId, public_key};
 use meshd::Failure;
-use meshd::cli::{Command, RunArgs, parse};
+use meshd::cli::{Command, parse};
 use meshd::config::{File, resolve};
+use meshd::settings::Layer;
 
 async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let issuer = Issuer::from_seed([9; 32]);
@@ -21,7 +22,7 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let socket = meshd::Socket::bind("/run/meshd.sock")?;
     tokio::select! {
         ran = node.runner.run() => ran?,
-        served = meshd::serve(node.handle, socket, std::future::pending()) => served?,
+        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket, std::future::pending()) => served?,
     }
     Ok(())
 }
@@ -66,11 +67,11 @@ fn a_flag_wins_over_the_config_file_and_the_file_over_the_defaults() -> Result<(
     max_neighbors = 4
     "#,
     )?;
-    let args = RunArgs {
+    let flags = Layer {
         listen: Some("[::]:7400".parse()?),
-        ..RunArgs::default()
+        ..Layer::default()
     };
-    let run = resolve(args, Some(("meshd.toml".as_ref(), file)))?;
+    let run = resolve(flags, None, Some(("meshd.toml".as_ref(), file)))?;
     assert_eq!(run.listen, "[::]:7400".parse()?);
     assert_eq!(run.tuning.neighbours.max_neighbors, 4);
     assert_eq!(run.tuning.protocol.hello_interval_ms, 1_000);
@@ -96,6 +97,7 @@ fn status_renders_the_node_each_node_it_knows_of_and_the_counts_not_at_zero() {
             links_refused: 3,
             ..Default::default()
         }),
+        link_state_digest: 12_345,
         ..NodeStatus::default()
     };
     assert_eq!(
@@ -105,6 +107,7 @@ fn status_renders_the_node_each_node_it_knows_of_and_the_counts_not_at_zero() {
          \x20     2  adjacent  reachable\n\
          \x20   300  -         reachable\n\
          subscriptions 2, pending requests 0, open channels 0\n\
+         link state digest 12345\n\
          counts since start, but those at zero:\n\
          \x20 messaging.links_refused  3\n"
     );
@@ -131,15 +134,15 @@ fn parse_reads_a_run_from_flags_alone_or_from_a_config_file_and_flags() {
     let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
         panic!("not a run");
     };
-    assert_eq!(run.discover, Some(false));
-    assert!(run.members.is_empty());
+    assert_eq!(run.flags.discover, Some(false));
+    assert!(run.flags.members.is_empty());
 
     let args = "run --config /etc/meshd/meshd.toml --listen [::]:7400";
     let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
         panic!("not a run");
     };
     assert_eq!(run.config, Some("/etc/meshd/meshd.toml".into()));
-    assert_eq!(run.mesh, None);
+    assert_eq!(run.flags.mesh, None);
 }
 
 #[test]

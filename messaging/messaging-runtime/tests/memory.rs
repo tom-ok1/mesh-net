@@ -12,17 +12,18 @@ use std::time::Duration;
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, NoBeacon, PeerKey, Preference,
+    Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
     MAX_OPEN_CHANNELS, ORDERED, PeeringConfig, Run, Time,
 };
-use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
+use messaging_runtime::{LinkRuntime, Notice, Notices, RuntimeConfig};
 use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
 use model::{
-    ChannelId, Event, Messaging, NextEvent, Pattern, RequestError, RequestId, RuntimeError, Status,
-    Topic,
+    CandidateSource, CandidateState, ChannelId, Event, LinkOrigin, Messaging, NextEvent, Pattern,
+    PeerCandidate, RequestError, RequestId, Route, RuntimeError, Status, Topic,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -35,6 +36,7 @@ struct MemSender {
     stalled: Arc<AtomicBool>,
     lane: Option<Lane>,
     lanes: Arc<LaneLog>,
+    sample: Arc<Mutex<Option<LinkSample>>>,
 }
 
 /// What the lanes of one end of a link began to send, each message with the lane
@@ -69,6 +71,10 @@ impl LinkSender for MemSender {
             lane: Some(lane),
             ..self.clone()
         }
+    }
+
+    fn sample(&self) -> Option<LinkSample> {
+        *self.sample.lock().ok()?
     }
 }
 
@@ -131,6 +137,9 @@ struct Net {
     attempts: BTreeMap<(usize, usize), u64>,
     /// The attachment both ends of every new link are on, if any.
     attachment: Option<u32>,
+    /// What the transport of every link samples when asked, `None` while it measures
+    /// nothing.
+    sample: Arc<Mutex<Option<LinkSample>>>,
     /// The preference both ends of every new link have.
     preference: Preference,
 }
@@ -194,6 +203,7 @@ impl Transport for MemTransport {
                 stalled: Arc::new(AtomicBool::new(false)),
                 lane: None,
                 lanes: Arc::new(LaneLog::default()),
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver {
                 rx: from_me,
@@ -224,6 +234,7 @@ impl Transport for MemTransport {
                 stalled,
                 lane: None,
                 lanes,
+                sample: Arc::clone(&net.sample),
             },
             receiver: MemReceiver { rx: from_peer, cut },
         })
@@ -539,7 +550,11 @@ struct Plan {
 impl Plan {
     /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
     /// links.
-    fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
+    fn runtime(
+        &self,
+        i: usize,
+        run: u64,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         self.net
@@ -571,7 +586,9 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(core, transport, dial, self.runtime))
+        let (runtime, _) =
+            LinkRuntime::new(core, transport, NoBeacon::default(), dial, self.runtime);
+        Ok(runtime)
     }
 }
 
@@ -803,6 +820,166 @@ async fn a_dropped_runtime_stops_its_tasks_and_is_seen_as_gone() -> TestResult {
             .await?,
         "the dropped runtime stayed adjacent"
     );
+    Ok(())
+}
+
+/// Two runtimes read back, through the port, the link between them, the route over
+/// it, one digest of their LSDBs and the static address that made it; once one
+/// stops, the other lists no link within the dead interval.
+#[tokio::test(start_paused = true)]
+async fn two_runtimes_list_their_link_two_way_and_the_survivor_drops_it_once_one_stops()
+-> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (dialer, acceptor) = (ids[0], ids[1]);
+    assert!(
+        running
+            .advance_until(1, 2_000, |s| s.reachable.contains(&dialer))
+            .await?
+    );
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&acceptor))
+            .await?
+    );
+    for (i, peer, origin) in [
+        (0, acceptor, LinkOrigin::DialedStatic),
+        (1, dialer, LinkOrigin::Accepted),
+    ] {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        assert_eq!((link.peer, link.origin), (peer, origin), "{link:?}");
+        assert!(link.heard && link.two_way, "{link:?}");
+        assert_eq!(link.transport, None);
+        assert_eq!(
+            running.nodes[i].routes(),
+            vec![Route {
+                dst: peer,
+                via: peer,
+                link: link.link
+            }]
+        );
+    }
+    assert_eq!(
+        running.nodes[0].peering(),
+        vec![PeerCandidate {
+            peer: Some(acceptor),
+            source: CandidateSource::Static { index: 0 },
+            state: CandidateState::Linked,
+            last_failure: None,
+        }]
+    );
+    let mut agreed = false;
+    for _ in 0..40 {
+        let digests = [0, 1].map(|i| running.nodes[i].status().link_state_digest);
+        let versions = [0, 1].map(|i| {
+            running.nodes[i]
+                .link_state()
+                .iter()
+                .map(|r| (r.origin, r.seq, r.run))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            digests[0] == digests[1],
+            versions[0] == versions[1],
+            "digests {digests:?} disagree with the versions {versions:?}"
+        );
+        if versions[0] == versions[1] && versions[0].len() == 2 {
+            agreed = true;
+            break;
+        }
+        running.advance(50).await?;
+    }
+    assert!(agreed, "the two LSDBs never held the same versions");
+
+    running.stop_last();
+    let bound_ms = MESH_PROTO.dead_interval_ms;
+    let mut emptied = false;
+    for _ in 0..bound_ms / 50 {
+        running.advance(50).await?;
+        if running.nodes[0].links().is_empty() {
+            emptied = true;
+            break;
+        }
+    }
+    assert!(
+        emptied,
+        "the survivor still lists {:?} {bound_ms} ms after its peer stopped",
+        running.nodes[0].links()
+    );
+    Ok(())
+}
+
+/// A link each runtime lists carries what the transport of the link samples at the
+/// moment the owner asks, and no sample while the transport measures nothing.
+#[tokio::test(start_paused = true)]
+async fn a_listed_link_carries_what_its_transport_samples_when_the_owner_asks() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let sample = Arc::clone(&net.lock().map_err(|_| "poisoned")?.sample);
+    let measure = |measured: Option<LinkSample>| -> TestResult {
+        *sample.lock().map_err(|_| "poisoned")? = measured;
+        Ok(())
+    };
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(7),
+        sent_packets: 11,
+        lost_packets: 2,
+        congestion_window: 4_800,
+        mtu: 1_200,
+    }))?;
+    for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+        assert!(
+            running
+                .advance_until(i, 2_000, |s| s.adjacent.contains(&peer))
+                .await?
+        );
+    }
+    let transport_of = |running: &Running, i: usize| -> TestResult<Option<model::LinkSample>> {
+        let links = running.nodes[i].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node {i} lists {links:?}").into());
+        };
+        Ok(link.transport)
+    };
+    for i in [0, 1] {
+        assert_eq!(
+            transport_of(&running, i)?,
+            Some(model::LinkSample {
+                rtt: Duration::from_millis(7),
+                sent_packets: 11,
+                lost_packets: 2,
+                congestion_window: 4_800,
+                mtu: 1_200,
+            }),
+            "node {i}"
+        );
+    }
+    measure(Some(LinkSample {
+        rtt: Duration::from_millis(9),
+        sent_packets: 30,
+        lost_packets: 3,
+        congestion_window: 2_400,
+        mtu: 1_280,
+    }))?;
+    assert_eq!(
+        transport_of(&running, 0)?,
+        Some(model::LinkSample {
+            rtt: Duration::from_millis(9),
+            sent_packets: 30,
+            lost_packets: 3,
+            congestion_window: 2_400,
+            mtu: 1_280,
+        })
+    );
+    measure(None)?;
+    assert_eq!(transport_of(&running, 0)?, None);
     Ok(())
 }
 
@@ -1307,10 +1484,15 @@ impl Segment {
     }
 
     fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        self.start_with(i, Spec::on_attachment_1(start_seq))
+        let (runtime, _) = self.start_with(i, Spec::on_attachment_1(start_seq))?;
+        Ok(runtime)
     }
 
-    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+    fn start_with(
+        &self,
+        i: usize,
+        spec: Spec,
+    ) -> TestResult<(LinkRuntime<MemTransport, MemBeacon>, Notices)> {
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
             i,
@@ -1333,24 +1515,30 @@ impl Segment {
             max_neighbors: spec.max_neighbors,
             ..FAST_PEERING
         };
-        Ok(LinkRuntime::with_beacon(
+        Ok(LinkRuntime::new(
             self.core(i, peering, spec.start_seq)?,
             self.transport(i)?,
-            spec.dial,
             beacon,
+            spec.dial,
             RuntimeConfig {
                 interface_poll_ms: spec.interface_poll_ms,
             },
         ))
     }
 
-    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
+    fn start_plain(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+        let (runtime, _) = LinkRuntime::new(
             self.core(i, PeeringConfig::default(), 1)?,
             self.transport(i)?,
+            NoBeacon::default(),
             dial,
             RuntimeConfig::default(),
-        ))
+        );
+        Ok(runtime)
     }
 
     fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {
@@ -1413,8 +1601,8 @@ async fn attachment_events_reach_discovery() -> TestResult {
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, quiet(vec![1])).unwrap());
-    running.start(segment.start_with(1, quiet(Vec::new())).unwrap());
+    running.start(segment.start_with(0, quiet(vec![1])).unwrap().0);
+    running.start(segment.start_with(1, quiet(Vec::new())).unwrap().0);
     let (id0, id1) = (segment.ids[0], segment.ids[1]);
     assert!(
         !running
@@ -1471,8 +1659,8 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2])).unwrap());
-    running.start(segment.start_with(1, on(vec![2])).unwrap());
+    running.start(segment.start_with(0, on(vec![1, 2])).unwrap().0);
+    running.start(segment.start_with(1, on(vec![2])).unwrap().0);
     let peer = segment.ids[1];
     assert!(
         running
@@ -1517,8 +1705,12 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?);
-    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?);
+    running.start(
+        segment
+            .start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?
+            .0,
+    );
+    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?.0);
     let peer = segment.ids[1];
     assert!(
         running
@@ -1559,7 +1751,7 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
 async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -> TestResult {
     let segment = Segment::new(4).unwrap();
     let ids = segment.ids.clone();
-    let mut r0 = segment
+    let (r0, mut notices) = segment
         .start_with(
             0,
             Spec {
@@ -1570,8 +1762,6 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
             },
         )
         .unwrap();
-    let mut notices = r0.take_notices().unwrap();
-    assert!(r0.take_notices().is_none(), "notices taken twice");
     let mut running = Running::default();
     running.start(r0);
     running.start(segment.start_plain(1, vec![0]).unwrap());
@@ -1619,7 +1809,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     let n = 12;
     let segment = Segment::new(n).unwrap();
     let ids = segment.ids.clone();
-    let mut r0 = segment
+    let (r0, mut notices) = segment
         .start_with(
             0,
             Spec {
@@ -1629,7 +1819,6 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
             },
         )
         .unwrap();
-    let mut notices = r0.take_notices().unwrap();
     let mut running = Running::default();
     running.start(r0);
     running.start(segment.start_plain(1, vec![0]).unwrap());
@@ -1694,8 +1883,8 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on((1..=20).collect())).unwrap());
-    running.start(segment.start_with(1, on(vec![20])).unwrap());
+    running.start(segment.start_with(0, on((1..=20).collect())).unwrap().0);
+    running.start(segment.start_with(1, on(vec![20])).unwrap().0);
     let id0 = segment.ids[0];
     assert!(
         running
@@ -1828,6 +2017,40 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
     let status = running.nodes[0].status();
     assert_eq!(status.frames_unsent_at_link_end, 3, "{status:?}");
     assert_eq!(status.links_ended_full_queue, 0);
+    Ok(())
+}
+
+/// Of three notifications for a stalled link, the writer of the link holds one and the
+/// queue of the peer the two others: the link reports the three, and their bytes.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_link_reports_what_its_writers_hold_with_what_waits_for_its_peer() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..3 {
+        running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    }
+    running.advance(10).await?;
+    let links = running.nodes[0].links();
+    let [link] = links.as_slice() else {
+        return Err(format!("node 0 lists {links:?}").into());
+    };
+    assert!(link.queued_frames >= 3, "{link:?}");
+    assert!(
+        link.queued_bytes >= u64::try_from(3 * note_len())?,
+        "{link:?}"
+    );
     Ok(())
 }
 

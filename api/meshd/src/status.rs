@@ -1,41 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
-use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
-use api_grpc::mesh::v1::mesh_client::MeshClient;
-use tonic::Code;
-use tonic::transport::Endpoint;
-
-use crate::Failure;
-
-const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
-
-pub async fn fetch(socket: &Path) -> Result<pb::NodeStatus, Failure> {
-    let cannot = |what: &str, e: &dyn std::fmt::Display| {
-        Failure::new(format!("{what} {}: {e}", socket.display()))
-    };
-    let path = std::path::absolute(socket).map_err(|e| cannot("cannot find", &e))?;
-    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
-        .map_err(|e| cannot("cannot name", &e))?
-        .connect_timeout(ANSWERS_WITHIN)
-        .timeout(ANSWERS_WITHIN)
-        .connect()
-        .await
-        .map_err(|e| cannot("no meshd answers on", &e))?;
-    let status = MeshClient::new(channel)
-        .get_status(pb::GetStatusRequest {})
-        .await
-        .map_err(|e| match e.code() {
-            Code::Cancelled | Code::DeadlineExceeded => cannot(
-                &format!("no status within {} s from", ANSWERS_WITHIN.as_secs()),
-                &e.message(),
-            ),
-            _ => cannot("meshd refused the status on", &e.message()),
-        })?;
-    Ok(status.into_inner())
-}
 
 fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
     let m = status.messaging.unwrap_or_default();
@@ -136,6 +102,7 @@ pub fn render(status: &pb::NodeStatus) -> String {
         "subscriptions {}, pending requests {}, open channels {}",
         status.subscriptions, status.pending_requests, status.open_channels
     );
+    let _ = writeln!(text, "link state digest {}", status.link_state_digest);
     let counted: Vec<_> = counters(status)
         .into_iter()
         .filter(|(_, count)| *count > 0)

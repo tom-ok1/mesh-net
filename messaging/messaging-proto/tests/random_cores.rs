@@ -29,7 +29,7 @@ use std::ops::Range;
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, DialFailure,
+    AttachmentId, ChannelId, CloseReason, Config, Core, CoreConfig, CoreOutput, Dial, DialFailure,
     DialTarget, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
     Preference, Refused, RequestId, ResponseToken, Run, StaticId, Time,
 };
@@ -459,18 +459,13 @@ impl World {
                 CoreOutput::Announce { attachment, bytes } => {
                     self.announce(i, attachment, &bytes)?;
                 }
-                CoreOutput::Dial {
-                    target: DialTarget::Peer(peer),
-                    attachment,
-                    ..
-                } => {
+                CoreOutput::Dial(Dial::Peer {
+                    peer, attachment, ..
+                }) => {
                     self.check_dial(i, peer)?;
                     self.dial(i, peer, attachment);
                 }
-                CoreOutput::Dial {
-                    target: DialTarget::Static(id),
-                    ..
-                } => self.dial_static(i, id)?,
+                CoreOutput::Dial(Dial::Static(id)) => self.dial_static(i, id)?,
             }
         }
         while let Some(event) = self.core(i)?.poll_event() {
@@ -560,17 +555,17 @@ impl World {
         Some(())
     }
 
-    fn dial(&mut self, i: usize, peer: NodeId, attachment: Option<AttachmentId>) {
+    fn dial(&mut self, i: usize, peer: NodeId, attachment: AttachmentId) {
         let to = self.ids.iter().position(|id| *id == peer);
         match to {
-            Some(to) if attachment.is_some() && !self.rng.chance(25) => {
+            Some(to) if !self.rng.chance(25) => {
                 let after = self.rng.range(0, 50);
                 self.schedule(
                     after,
                     Due::Connect {
                         from: i,
                         to: Target::Node(to),
-                        attachment,
+                        attachment: Some(attachment),
                         kind: LinkKind::Dialed(DialTarget::Peer(peer)),
                     },
                 );
@@ -1010,24 +1005,23 @@ impl World {
     }
 
     /// An output of node `i` as the digest records it: the `Debug` form outputs had
-    /// when a dial named a peer or a static target's number in two variants, so that
-    /// the digests compare across that change.
+    /// when a dial named a peer or a static target's number in two variants, each with
+    /// an optional attachment and address, so that the digests compare across those
+    /// changes.
     fn output_record(&self, i: usize, output: &CoreOutput) -> Option<String> {
         Some(match output {
-            CoreOutput::Dial {
-                target: DialTarget::Peer(peer),
+            CoreOutput::Dial(Dial::Peer {
+                peer,
                 attachment,
                 addr,
-            } => format!("Dial {{ peer: {peer:?}, attachment: {attachment:?}, addr: {addr:?} }}"),
-            CoreOutput::Dial {
-                target: DialTarget::Static(id),
-                attachment,
-                addr,
-            } => {
+            }) => format!(
+                "Dial {{ peer: {peer:?}, attachment: {:?}, addr: {:?} }}",
+                Some(attachment),
+                Some(addr)
+            ),
+            CoreOutput::Dial(Dial::Static(id)) => {
                 let index = self.ordinal(i, *id)?;
-                format!(
-                    "DialStatic {{ index: {index}, attachment: {attachment:?}, addr: {addr:?} }}"
-                )
+                format!("DialStatic {{ index: {index}, attachment: None, addr: None }}")
             }
             CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) | CoreOutput::Announce { .. } => {
                 format!("{output:?}")

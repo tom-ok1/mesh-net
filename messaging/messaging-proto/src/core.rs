@@ -6,7 +6,7 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::Counters;
+use model::{Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Route};
 
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
@@ -15,7 +15,7 @@ use crate::node::{
     self, CloseReason, LinkId, Node, Preference, Run, Sending, TooManySubscriptions,
 };
 use crate::peering::{
-    AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
+    AttachmentId, Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
     PeeringOutput, StaticId,
 };
 use crate::time::Time;
@@ -32,11 +32,7 @@ pub enum CoreOutput {
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
-    },
+    Dial(Dial),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +385,31 @@ impl Core {
         self.node.open_channels()
     }
 
+    #[must_use]
+    pub fn links(&self, now: Time) -> Vec<LinkInfo> {
+        self.node.links().infos(now).collect()
+    }
+
+    #[must_use]
+    pub fn routes(&self) -> Vec<Route> {
+        self.node.routes().collect()
+    }
+
+    #[must_use]
+    pub fn link_state(&self, now: Time) -> Vec<LinkStateRecord> {
+        self.node.link_state(now).collect()
+    }
+
+    #[must_use]
+    pub fn peering(&self, now: Time) -> Vec<PeerCandidate> {
+        self.peering.candidates(now, self.node.links())
+    }
+
+    #[must_use]
+    pub fn link_state_digest(&self) -> u64 {
+        self.node.link_state_digest()
+    }
+
     fn end(&mut self, now: Time, id: LinkId) {
         if let Some(link) = self.node.link_down(now, id) {
             self.peering.link_down(now, id, &link, self.node.links());
@@ -441,17 +462,7 @@ impl Core {
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),
-                PeeringOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => {
-                    self.outputs.push_back(CoreOutput::Dial {
-                        target,
-                        attachment,
-                        addr,
-                    });
-                }
+                PeeringOutput::Dial(dial) => self.outputs.push_back(CoreOutput::Dial(dial)),
             }
         }
         drained

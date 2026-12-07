@@ -1,0 +1,786 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use api_grpc::mesh::v1 as pb;
+use api_grpc::mesh::v1::mesh_client::MeshClient;
+use prost::Message as _;
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, ReflectMessage as _, ServiceDescriptor,
+    Value as Field,
+};
+use serde::ser::{Error as _, Serialize, SerializeMap as _, Serializer};
+use tonic::transport::{Channel, Endpoint};
+
+use crate::cli::Target;
+use crate::text::hex;
+use crate::{Failure, status};
+
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+const SERVICE: &str = "mesh.v1.Mesh";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    Status,
+    Links,
+    Routes,
+    LinkState,
+    Peers,
+}
+
+impl Question {
+    pub const ALL: [Self; 5] = [
+        Self::Status,
+        Self::Links,
+        Self::Routes,
+        Self::LinkState,
+        Self::Peers,
+    ];
+
+    #[must_use]
+    pub fn named(command: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|question| question.command() == command)
+    }
+
+    #[must_use]
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Links => "links",
+            Self::Routes => "routes",
+            Self::LinkState => "lsdb",
+            Self::Peers => "peers",
+        }
+    }
+
+    fn rpc(self) -> &'static str {
+        match self {
+            Self::Status => "GetStatus",
+            Self::Links => "ListLinks",
+            Self::Routes => "ListRoutes",
+            Self::LinkState => "GetLinkState",
+            Self::Peers => "ListPeerCandidates",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Text(Question),
+    Json(Question),
+    Dump,
+}
+
+pub async fn answer(target: Target, view: View) -> Result<String, Failure> {
+    answered(target, view)
+        .await
+        .map_err(|failure| Failure::new(one_line(&failure.to_string())))
+}
+
+async fn answered(target: Target, view: View) -> Result<String, Failure> {
+    let socket = target.socket()?;
+    tokio::time::timeout(ANSWERS_WITHIN, async {
+        let mut session = Session::open(&socket).await?;
+        match view {
+            View::Text(question) => text(question, &session.ask(question).await?),
+            View::Json(question) => written(serde_json::to_string(&JsonMessage(
+                &session.ask(question).await?,
+            ))),
+            View::Dump => {
+                let mut answers = Vec::with_capacity(Question::ALL.len());
+                for question in Question::ALL {
+                    answers.push((question, session.ask(question).await?));
+                }
+                written(serde_json::to_string_pretty(&Dump(&answers)))
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        Failure::new(format!(
+            "no answer within {} s from {}",
+            ANSWERS_WITHIN.as_secs(),
+            socket.display()
+        ))
+    })?
+}
+
+pub(crate) fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn caused(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut said: Vec<_> = std::iter::successors(Some(error), |e| e.source())
+        .map(ToString::to_string)
+        .collect();
+    said.dedup();
+    said.join(": ")
+}
+
+struct Session<'a> {
+    socket: &'a Path,
+    client: MeshClient<Channel>,
+    service: ServiceDescriptor,
+}
+
+pub(crate) async fn connect(socket: &Path) -> Result<MeshClient<Channel>, Failure> {
+    let cannot = |what: &str, e: &dyn std::fmt::Display| {
+        Failure::new(format!("{what} {}: {e}", socket.display()))
+    };
+    let path = std::path::absolute(socket).map_err(|e| cannot("cannot find", &e))?;
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .map_err(|e| cannot("cannot name", &e))?
+        .connect()
+        .await
+        .map_err(|e| cannot("no meshd answers on", &caused(&e)))?;
+    Ok(MeshClient::new(channel))
+}
+
+pub(crate) fn said(status: &tonic::Status) -> String {
+    match status.message() {
+        "" => status.code().description().to_owned(),
+        message => format!("{}: {message}", status.code().description()),
+    }
+}
+
+pub(crate) fn refused(rpc: &str, socket: &Path, status: &tonic::Status) -> Failure {
+    Failure::new(format!(
+        "meshd refused {rpc} on {}: {}",
+        socket.display(),
+        said(status)
+    ))
+}
+
+impl<'a> Session<'a> {
+    async fn open(socket: &'a Path) -> Result<Self, Failure> {
+        let service = service()?;
+        let client = connect(socket).await?;
+        Ok(Self {
+            socket,
+            client,
+            service,
+        })
+    }
+
+    async fn ask(&mut self, question: Question) -> Result<DynamicMessage, Failure> {
+        let client = &mut self.client;
+        let asked = match question {
+            Question::Status => client
+                .get_status(pb::GetStatusRequest {})
+                .await
+                .map(|answer| answer.into_inner().encode_to_vec()),
+            Question::Links => client
+                .list_links(pb::ListLinksRequest {})
+                .await
+                .map(|answer| answer.into_inner().encode_to_vec()),
+            Question::Routes => client
+                .list_routes(pb::ListRoutesRequest {})
+                .await
+                .map(|answer| answer.into_inner().encode_to_vec()),
+            Question::LinkState => client
+                .get_link_state(pb::GetLinkStateRequest {})
+                .await
+                .map(|answer| answer.into_inner().encode_to_vec()),
+            Question::Peers => client
+                .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+                .await
+                .map(|answer| answer.into_inner().encode_to_vec()),
+        };
+        let answer = asked.map_err(|status| refused(question.rpc(), self.socket, &status))?;
+        decode(&self.service, question, &answer)
+    }
+}
+
+pub(crate) fn service() -> Result<ServiceDescriptor, Failure> {
+    DescriptorPool::decode(api_grpc::FILE_DESCRIPTOR_SET)
+        .ok()
+        .and_then(|pool| pool.get_service_by_name(SERVICE))
+        .ok_or_else(|| {
+            Failure::new(format!(
+                "the mesh.proto built into meshd has no service {SERVICE}"
+            ))
+        })
+}
+
+fn decode(
+    service: &ServiceDescriptor,
+    question: Question,
+    answer: &[u8],
+) -> Result<DynamicMessage, Failure> {
+    let rpc = question.rpc();
+    let output = service
+        .methods()
+        .find(|method| method.name() == rpc)
+        .ok_or_else(|| Failure::new(format!("{SERVICE} has no {rpc}")))?
+        .output();
+    DynamicMessage::decode(output, answer)
+        .map_err(|e| Failure::new(format!("the answer to {rpc} does not decode: {e}")))
+}
+
+fn written(json: serde_json::Result<String>) -> Result<String, Failure> {
+    json.map(|json| json + "\n")
+        .map_err(|e| Failure::new(format!("cannot write the answer as JSON: {e}")))
+}
+
+fn fields(message: &DynamicMessage) -> Vec<(FieldDescriptor, Option<Cow<'_, Field>>)> {
+    message
+        .descriptor()
+        .fields()
+        .map(|field| {
+            let value = (!field.supports_presence() || message.has_field(&field))
+                .then(|| message.get_field(&field));
+            (field, value)
+        })
+        .collect()
+}
+
+pub(crate) struct JsonMessage<'a>(pub(crate) &'a DynamicMessage);
+
+impl Serialize for JsonMessage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = fields(self.0);
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (field, value) in &fields {
+            let kind = field.kind();
+            let value = value
+                .as_deref()
+                .map(|value| JsonField { value, kind: &kind });
+            map.serialize_entry(field.name(), &value)?;
+        }
+        map.end()
+    }
+}
+
+struct JsonField<'a> {
+    value: &'a Field,
+    kind: &'a Kind,
+}
+
+impl Serialize for JsonField<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.value {
+            Field::Bool(value) => serializer.serialize_bool(*value),
+            Field::I32(value) => serializer.serialize_i32(*value),
+            Field::I64(value) => serializer.serialize_i64(*value),
+            Field::U32(value) => serializer.serialize_u32(*value),
+            Field::U64(value) => serializer.serialize_u64(*value),
+            Field::F32(value) => serializer.serialize_f32(*value),
+            Field::F64(value) => serializer.serialize_f64(*value),
+            Field::String(value) => serializer.serialize_str(value),
+            Field::Bytes(value) => serializer.serialize_str(&hex(value)),
+            Field::EnumNumber(number) => {
+                match self.kind.as_enum().and_then(|e| e.get_value(*number)) {
+                    Some(value) => serializer.serialize_str(value.name()),
+                    None => serializer.serialize_i32(*number),
+                }
+            }
+            Field::Message(message) => JsonMessage(message).serialize(serializer),
+            Field::List(values) => serializer.collect_seq(values.iter().map(|value| JsonField {
+                value,
+                kind: self.kind,
+            })),
+            Field::Map(_) => Err(S::Error::custom("meshd writes no map field as JSON")),
+        }
+    }
+}
+
+struct Dump<'a>(&'a [(Question, DynamicMessage)]);
+
+impl Serialize for Dump<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|(question, answer)| (question.command(), JsonMessage(answer))),
+        )
+    }
+}
+
+fn text(question: Question, answer: &DynamicMessage) -> Result<String, Failure> {
+    if question == Question::Status {
+        let status = answer
+            .transcode_to::<pb::NodeStatus>()
+            .map_err(|e| Failure::new(format!("the answer to GetStatus does not decode: {e}")))?;
+        return Ok(status::render(&status));
+    }
+    let mut text = String::new();
+    for (field, value) in fields(answer) {
+        let kind = field.kind();
+        let mut said = Vec::new();
+        match value.as_deref() {
+            Some(Field::List(values)) => {
+                let _ = writeln!(text, "{} {}", field.name(), values.len());
+                for value in values {
+                    said.clear();
+                    pairs("", value, &kind, &mut said)?;
+                    let _ = writeln!(text, "  {}", said.join(" "));
+                }
+            }
+            Some(value) => {
+                pairs(field.name(), value, &kind, &mut said)?;
+                let _ = writeln!(text, "{}", said.join(" "));
+            }
+            None => {}
+        }
+    }
+    Ok(text)
+}
+
+fn pairs(name: &str, value: &Field, kind: &Kind, said: &mut Vec<String>) -> Result<(), Failure> {
+    if let Field::Message(message) = value {
+        for (field, value) in fields(message) {
+            if let Some(value) = value {
+                let name = match name {
+                    "" => field.name().to_owned(),
+                    outer => format!("{outer}.{}", field.name()),
+                };
+                pairs(&name, &value, &field.kind(), said)?;
+            }
+        }
+        return Ok(());
+    }
+    let value = serde_json::to_value(JsonField { value, kind })
+        .map_err(|e| Failure::new(format!("cannot write the answer: {e}")))?;
+    let value = match value {
+        serde_json::Value::String(text) => text,
+        other => other.to_string(),
+    };
+    said.push(match name {
+        "" => value,
+        name => format!("{name}={value}"),
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn decoded(question: Question, answer: &impl prost::Message) -> DynamicMessage {
+        decode(&service().unwrap(), question, &answer.encode_to_vec()).unwrap()
+    }
+
+    fn line(question: Question, answer: &impl prost::Message) -> String {
+        written(serde_json::to_string(&JsonMessage(&decoded(
+            question, answer,
+        ))))
+        .unwrap()
+    }
+
+    fn json(question: Question, answer: &impl prost::Message) -> Value {
+        serde_json::from_str(&line(question, answer)).unwrap()
+    }
+
+    #[test]
+    fn each_command_asks_one_rpc_and_prints_its_answer_message() {
+        let service = service().unwrap();
+        let asked: Vec<_> = Question::ALL
+            .into_iter()
+            .map(|question| {
+                let output = service
+                    .methods()
+                    .find(|method| method.name() == question.rpc())
+                    .unwrap()
+                    .output();
+                assert_eq!(Question::named(question.command()), Some(question));
+                (question.command(), output.full_name().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("status", "mesh.v1.NodeStatus".to_owned()),
+                ("links", "mesh.v1.ListLinksResponse".to_owned()),
+                ("routes", "mesh.v1.ListRoutesResponse".to_owned()),
+                ("lsdb", "mesh.v1.LinkState".to_owned()),
+                ("peers", "mesh.v1.ListPeerCandidatesResponse".to_owned()),
+            ]
+        );
+        assert_eq!(Question::named("dump"), None);
+    }
+
+    #[test]
+    fn a_link_holds_every_field_under_its_mesh_proto_name_its_enum_by_name_and_an_absent_one_as_null()
+     {
+        let answer = pb::ListLinksResponse {
+            links: vec![
+                pb::Link {
+                    id: 7,
+                    peer: 2,
+                    origin: pb::LinkOrigin::DialedStatic.into(),
+                    attachment: Some(3),
+                    heard: true,
+                    two_way: true,
+                    up_for_ms: 1_500,
+                    heard_ago_ms: Some(40),
+                    queued_frames: 1,
+                    queued_bytes: 300,
+                    transport: Some(pb::LinkSample {
+                        rtt_us: 250,
+                        sent_packets: 90,
+                        lost_packets: 1,
+                        congestion_window_bytes: 12_000,
+                        mtu_bytes: 1_200,
+                    }),
+                },
+                pb::Link {
+                    id: 8,
+                    peer: 3,
+                    ..pb::Link::default()
+                },
+            ],
+        };
+        assert_eq!(
+            json(Question::Links, &answer),
+            json!({"links": [
+                {
+                    "id": 7,
+                    "peer": 2,
+                    "origin": "LINK_ORIGIN_DIALED_STATIC",
+                    "attachment": 3,
+                    "heard": true,
+                    "two_way": true,
+                    "up_for_ms": 1500,
+                    "heard_ago_ms": 40,
+                    "queued_frames": 1,
+                    "queued_bytes": 300,
+                    "transport": {
+                        "rtt_us": 250,
+                        "sent_packets": 90,
+                        "lost_packets": 1,
+                        "congestion_window_bytes": 12000,
+                        "mtu_bytes": 1200
+                    }
+                },
+                {
+                    "id": 8,
+                    "peer": 3,
+                    "origin": "LINK_ORIGIN_UNSPECIFIED",
+                    "attachment": null,
+                    "heard": false,
+                    "two_way": false,
+                    "up_for_ms": 0,
+                    "heard_ago_ms": null,
+                    "queued_frames": 0,
+                    "queued_bytes": 0,
+                    "transport": null
+                }
+            ]})
+        );
+    }
+
+    #[test]
+    fn a_uint64_is_a_plain_json_number_exact_however_large() {
+        let status = pb::NodeStatus {
+            id: 2,
+            link_state_digest: u64::MAX,
+            ..pb::NodeStatus::default()
+        };
+        let line = line(Question::Status, &status);
+        assert!(
+            line.contains("\"link_state_digest\":18446744073709551615"),
+            "{line}"
+        );
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["link_state_digest"].as_u64(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_status_holds_its_lists_its_counts_and_its_counters_null_when_the_node_sent_none() {
+        let status = pb::NodeStatus {
+            id: 2,
+            adjacent: vec![1],
+            reachable: vec![1],
+            known: vec![1, 2],
+            subscriptions: 4,
+            coordination: Some(pb::CoordinationCounters {
+                undecodable: 5,
+                ..pb::CoordinationCounters::default()
+            }),
+            link_state_digest: 17,
+            ..pb::NodeStatus::default()
+        };
+        let json = json(Question::Status, &status);
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        let mut wanted = [
+            "id",
+            "adjacent",
+            "reachable",
+            "known",
+            "discovered",
+            "subscriptions",
+            "pending_requests",
+            "open_channels",
+            "messaging",
+            "coordination",
+            "link_state_digest",
+        ];
+        wanted.sort_unstable();
+        assert_eq!(keys, wanted);
+        assert_eq!(json["adjacent"], json!([1]));
+        assert_eq!(json["discovered"], json!([]));
+        assert_eq!(json["subscriptions"], json!(4));
+        assert_eq!(json["messaging"], Value::Null);
+        assert_eq!(json["coordination"]["undecodable"], json!(5));
+        assert_eq!(json["coordination"]["entities_dropped"], json!(0));
+        assert_eq!(json["link_state_digest"], json!(17));
+    }
+
+    #[test]
+    fn a_route_is_one_line_with_its_fields_in_the_order_of_mesh_proto() {
+        let answer = pb::ListRoutesResponse {
+            routes: vec![pb::Route {
+                destination: 2,
+                next_hop: 1,
+                link: 3,
+            }],
+        };
+        assert_eq!(
+            line(Question::Routes, &answer),
+            "{\"routes\":[{\"destination\":2,\"next_hop\":1,\"link\":3}]}\n"
+        );
+    }
+
+    #[test]
+    fn a_link_state_record_holds_its_neighbors_and_its_patterns() {
+        let answer = pb::LinkState {
+            records: vec![pb::LinkStateRecord {
+                origin: 1,
+                sequence: 9,
+                run: 1_700_000_000_000,
+                neighbors: vec![2, 3],
+                subscriptions: vec!["drone/**".to_owned()],
+                age_ms: 120,
+            }],
+        };
+        assert_eq!(
+            json(Question::LinkState, &answer),
+            json!({"records": [{
+                "origin": 1,
+                "sequence": 9,
+                "run": 1_700_000_000_000_u64,
+                "neighbors": [2, 3],
+                "subscriptions": ["drone/**"],
+                "age_ms": 120
+            }]})
+        );
+    }
+
+    #[test]
+    fn a_candidate_names_the_member_of_its_source_that_is_set_and_holds_the_other_as_null() {
+        let answer = pb::ListPeerCandidatesResponse {
+            candidates: vec![
+                pb::PeerCandidate {
+                    peer: Some(1),
+                    source: Some(pb::peer_candidate::Source::StaticAddress(
+                        pb::StaticAddress { index: 0 },
+                    )),
+                    state: pb::CandidateState::Waiting.into(),
+                    retry_in_ms: Some(1_250),
+                    last_failure: Some(pb::DialFailure::Unreachable.into()),
+                },
+                pb::PeerCandidate {
+                    peer: Some(4),
+                    source: Some(pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer {
+                        attachment: None,
+                    })),
+                    state: pb::CandidateState::Full.into(),
+                    ..pb::PeerCandidate::default()
+                },
+                pb::PeerCandidate::default(),
+            ],
+        };
+        assert_eq!(
+            json(Question::Peers, &answer),
+            json!({"candidates": [
+                {
+                    "peer": 1,
+                    "static_address": {"index": 0},
+                    "discovered": null,
+                    "state": "CANDIDATE_STATE_WAITING",
+                    "retry_in_ms": 1250,
+                    "last_failure": "DIAL_FAILURE_UNREACHABLE"
+                },
+                {
+                    "peer": 4,
+                    "static_address": null,
+                    "discovered": {"attachment": null},
+                    "state": "CANDIDATE_STATE_FULL",
+                    "retry_in_ms": null,
+                    "last_failure": null
+                },
+                {
+                    "peer": null,
+                    "static_address": null,
+                    "discovered": null,
+                    "state": "CANDIDATE_STATE_UNSPECIFIED",
+                    "retry_in_ms": null,
+                    "last_failure": null
+                }
+            ]})
+        );
+    }
+
+    #[test]
+    fn an_enum_value_the_contract_does_not_name_is_its_number_and_bytes_are_hex() {
+        let unnamed = pb::ListLinksResponse {
+            links: vec![pb::Link {
+                origin: 9,
+                ..pb::Link::default()
+            }],
+        };
+        assert_eq!(
+            json(Question::Links, &unnamed)["links"][0]["origin"],
+            json!(9)
+        );
+
+        let pool = DescriptorPool::decode(api_grpc::FILE_DESCRIPTOR_SET).unwrap();
+        let task = pb::Task {
+            id: vec![0x00, 0xab, 0x0f],
+            ..pb::Task::default()
+        };
+        let task = DynamicMessage::decode(
+            pool.get_message_by_name("mesh.v1.Task").unwrap(),
+            task.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        let task: Value = serde_json::to_value(JsonMessage(&task)).unwrap();
+        assert_eq!(task["id"], json!("00ab0f"));
+    }
+
+    #[test]
+    fn a_dump_holds_under_each_command_what_that_command_prints_with_json_in_their_order() {
+        let status = pb::NodeStatus {
+            id: 2,
+            ..pb::NodeStatus::default()
+        };
+        let routes = pb::ListRoutesResponse {
+            routes: vec![pb::Route {
+                destination: 1,
+                next_hop: 1,
+                link: 4,
+            }],
+        };
+        let answers = [
+            (Question::Status, decoded(Question::Status, &status)),
+            (
+                Question::Links,
+                decoded(Question::Links, &pb::ListLinksResponse::default()),
+            ),
+            (Question::Routes, decoded(Question::Routes, &routes)),
+            (
+                Question::LinkState,
+                decoded(Question::LinkState, &pb::LinkState::default()),
+            ),
+            (
+                Question::Peers,
+                decoded(Question::Peers, &pb::ListPeerCandidatesResponse::default()),
+            ),
+        ];
+        let dump = written(serde_json::to_string_pretty(&Dump(&answers))).unwrap();
+        let at: Vec<_> = ["status", "links", "routes", "lsdb", "peers"]
+            .iter()
+            .map(|command| dump.find(&format!("\n  \"{command}\": {{")).unwrap())
+            .collect();
+        assert!(at.is_sorted(), "{dump}");
+        let parsed: Value = serde_json::from_str(&dump).unwrap();
+        assert_eq!(parsed["status"], json(Question::Status, &status));
+        assert_eq!(parsed["routes"], json(Question::Routes, &routes));
+        assert_eq!(parsed["links"], json!({"links": []}));
+        assert_eq!(parsed["lsdb"], json!({"records": []}));
+        assert_eq!(parsed["peers"], json!({"candidates": []}));
+    }
+
+    #[test]
+    fn text_puts_each_entry_on_a_line_of_its_own_and_leaves_out_what_is_absent() {
+        let answer = pb::ListLinksResponse {
+            links: vec![
+                pb::Link {
+                    id: 7,
+                    peer: 2,
+                    two_way: true,
+                    transport: Some(pb::LinkSample {
+                        rtt_us: 250,
+                        ..pb::LinkSample::default()
+                    }),
+                    ..pb::Link::default()
+                },
+                pb::Link {
+                    id: 8,
+                    peer: 3,
+                    ..pb::Link::default()
+                },
+            ],
+        };
+        let printed = text(Question::Links, &decoded(Question::Links, &answer)).unwrap();
+        let lines: Vec<_> = printed.lines().collect();
+        assert_eq!(lines.len(), 3, "{printed}");
+        assert_eq!(lines.first(), Some(&"links 2"));
+        assert!(
+            lines
+                .get(1)
+                .is_some_and(|line| line.starts_with("  id=7 peer=2 ")
+                    && line.contains(" two_way=true ")
+                    && line.contains(" transport.rtt_us=250 ")),
+            "{printed}"
+        );
+        assert!(!printed.contains("null"), "{printed}");
+
+        let status = pb::NodeStatus {
+            id: 2,
+            link_state_digest: 99,
+            ..pb::NodeStatus::default()
+        };
+        let status = text(Question::Status, &decoded(Question::Status, &status)).unwrap();
+        assert!(status.starts_with("node 2\n"), "{status}");
+        assert!(status.contains("link state digest 99\n"), "{status}");
+    }
+
+    #[test]
+    fn a_failure_said_over_several_lines_is_written_on_one() {
+        assert_eq!(
+            one_line(
+                "a.toml: TOML parse error at line 2\n  |\n2 | x = \n  |    ^\nexpected a value\n"
+            ),
+            "a.toml: TOML parse error at line 2 | 2 | x = |    ^ expected a value"
+        );
+    }
+
+    #[derive(Debug)]
+    struct Saying(&'static str, Option<Box<Saying>>);
+
+    impl std::fmt::Display for Saying {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Saying {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            let cause: &(dyn std::error::Error + 'static) = self.1.as_deref()?;
+            Some(cause)
+        }
+    }
+
+    #[test]
+    fn a_failure_names_each_of_its_causes_once_however_often_they_repeat_it() {
+        let refused = || Some(Box::new(Saying("Connection refused (os error 61)", None)));
+        let repeated = Saying("Connection refused (os error 61)", refused());
+        let failed = Saying("transport error", Some(Box::new(repeated)));
+        assert_eq!(
+            caused(&failed),
+            "transport error: Connection refused (os error 61)"
+        );
+        assert_eq!(caused(&Saying("transport error", None)), "transport error");
+    }
+}
