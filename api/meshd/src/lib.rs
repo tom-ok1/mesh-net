@@ -2,6 +2,8 @@ pub mod cli;
 pub mod config;
 mod convert;
 mod failure;
+#[cfg(test)]
+mod fixture;
 pub mod inspect;
 pub mod keys;
 pub mod logs;

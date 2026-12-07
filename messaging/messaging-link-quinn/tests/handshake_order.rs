@@ -13,8 +13,6 @@
 //! trip is seconds, would send it again only after the acceptor's idle timeout of
 //! 10 s has ended the connection.
 
-mod common;
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -40,7 +38,7 @@ fn transport(seed: u8) -> TestResult<QuinnTransport> {
     Ok(QuinnTransport::bind(
         addr,
         [seed; 32],
-        &common::members(&[1, 2])?,
+        &messaging_testkit::members(&[1, 2])?,
     )?)
 }
 

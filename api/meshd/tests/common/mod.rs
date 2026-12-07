@@ -1,6 +1,7 @@
 //! What the tests of meshd share: their result, their deadline, a seed and its
-//! hex, a scratch directory of their own, the binary `meshd` as a command or as a
-//! running daemon, and a gRPC client of a socket.
+//! hex, the mesh of their nodes and its issuer, a scratch directory of their own,
+//! the binary `meshd` as a command or as a running daemon, and a gRPC client of a
+//! socket.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -9,6 +10,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use api_grpc::mesh::v1::mesh_client::MeshClient;
+use coordination_node::{Issuer, MeshId};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
 use tonic::transport::{Channel, Endpoint};
@@ -22,6 +24,15 @@ pub const SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
 ];
+
+/// The mesh of the nodes of a test.
+pub const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
+
+/// The issuer of [`MESH`].
+#[must_use]
+pub fn issuer() -> Issuer {
+    Issuer::from_seed([0xee; 32])
+}
 
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {

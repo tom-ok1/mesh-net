@@ -1,5 +1,3 @@
-mod members;
-
 use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, public_key};
@@ -37,7 +35,7 @@ const PEERING: PeeringConfig = PeeringConfig {
 
 #[test]
 fn a_link_id_is_never_given_twice() -> TestResult {
-    let trusted = members::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     let mut core = Core::new(
         CoreConfig {
             key: NodeKey::new([1; 32], &trusted)?,
@@ -73,7 +71,7 @@ fn a_link_id_is_never_given_twice() -> TestResult {
 #[test]
 fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_is_not_counted()
 -> TestResult {
-    let trusted = members::members(&[1, 2, 3, 4])?;
+    let trusted = messaging_testkit::members(&[1, 2, 3, 4])?;
     let mut core = Core::new(
         CoreConfig {
             key: NodeKey::new([1; 32], &trusted)?,
@@ -132,7 +130,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
 
 #[test]
 fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestResult {
-    let trusted = members::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     let mut core = Core::new(
         CoreConfig {
             key: NodeKey::new([1; 32], &trusted)?,

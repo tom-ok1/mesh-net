@@ -351,10 +351,9 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Issuer, NodeId};
-
     use super::*;
     use crate::cli::{Command, parse};
+    use crate::fixture::{issued, mesh_id};
 
     const EXAMPLE: &str = include_str!("../examples/meshd.toml");
 
@@ -371,25 +370,9 @@ mod tests {
     }
 
     const NODE: &str = "[node]\nseed_file = \"/s\"\nlisten = \"[::]:7300\"\nsocket = \"/m.sock\"\nmesh = \"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\"\nissuer = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n";
-    const ISSUER_SEED: [u8; 32] = [0xee; 32];
-
-    fn mesh_id() -> MeshId {
-        MeshId::from_bytes([0x4d; 16])
-    }
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
-    }
-
-    fn issued(node: u16, seed: u8) -> MemberRecord {
-        Issuer::from_seed(ISSUER_SEED)
-            .issue(
-                mesh_id(),
-                NodeId::from_raw(node),
-                coordination_node::public_key([seed; 32]),
-                1,
-            )
-            .unwrap()
     }
 
     #[test]
@@ -430,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_file_alone_says_what_the_flags_say_and_what_tunes_the_node() {
-        let a = issued(1, 1);
+        let a = issued(1, 1, 1);
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\nmax_neighbors = 3\nexpiry_ms = 20000\ninterface_poll_ms = 500\n\
@@ -559,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_flag_wins_over_the_file_and_members_and_dial_add_to_its_lists() {
-        let (a, b) = (issued(1, 1), issued(2, 2));
+        let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n"
@@ -793,7 +776,7 @@ mod tests {
 
     #[test]
     fn flags_alone_make_a_run_with_every_default() {
-        let a = issued(1, 1);
+        let a = issued(1, 1, 1);
         let flags = Layer {
             seed_file: Some("/s".into()),
             listen: Some("[::]:7300".parse().unwrap()),

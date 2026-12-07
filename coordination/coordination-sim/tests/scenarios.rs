@@ -22,6 +22,7 @@ use coordination_proto::{
 use coordination_sim::{
     CoordinationSim, DataArrival, DataClass, DataFault, Fault, RequestEnd, SentKind, TaskError,
 };
+use messaging_sim::SplitMix64;
 
 use common::{FAST, KIND, LONG_MS, R, SEEDS, SETTLE_MS, eid};
 use judges::{never_backwards, views, within_budget};
@@ -460,13 +461,9 @@ fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
     const MAX_DELAY_MS: u64 = 3_000;
     let faults = Rc::new(Cell::new([0u32; 4]));
     let tally = faults.clone();
-    let mut rng = seed ^ 0x5eed_e4e4;
+    let mut rng = SplitMix64::new(seed ^ 0x5eed_e4e4);
     sim.set_fault(move |_| {
-        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let z = rng.next_u64();
         let kind = usize::try_from(z % 4).unwrap_or(0);
         let mut counts = tally.get();
         if let Some(c) = counts.get_mut(kind) {

@@ -13,6 +13,7 @@ messaging-identity.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+messaging-testkit.workspace = true
 
 [lints]
 workspace = true

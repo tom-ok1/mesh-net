@@ -1,7 +1,5 @@
 //! Hostile peers built from raw quinn/rustls, aimed at a real `QuinnTransport`.
 
-mod common;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,7 +70,7 @@ fn public(seed: u8) -> [u8; 32] {
 }
 
 fn server(seed: u8, trusted: &[u8]) -> TestResult<QuinnTransport> {
-    let trusted = common::members(trusted)?;
+    let trusted = messaging_testkit::members(trusted)?;
     Ok(QuinnTransport::bind(
         "127.0.0.1:0".parse()?,
         [seed; 32],
@@ -253,7 +251,7 @@ async fn trusted_peers_that_stall_after_tls_give_their_handshake_slots_back() {
 
 #[tokio::test]
 async fn a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends() {
-    let trusted = common::members(&[1, 2]).unwrap();
+    let trusted = messaging_testkit::members(&[1, 2]).unwrap();
     let TlsConfigs { server, .. } = tls_configs([2; 32], &trusted, b"mesh/4").unwrap();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap(),

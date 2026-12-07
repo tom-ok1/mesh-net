@@ -3,7 +3,6 @@
 //! LSAs, and inspecting what it emits.
 
 pub mod common;
-mod members;
 pub mod node_side;
 
 use std::collections::BTreeSet;
@@ -388,13 +387,13 @@ fn forged_untrusted_and_echoed_publishes_are_neither_delivered_nor_forwarded() -
     moved.body.topic = topic("elsewhere")?;
     h.receive(2, &Frame::Publish(moved));
 
-    let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
+    let stranger = NodeKey::new([99; 32], &messaging_testkit::members(&[99])?)?;
     let untrusted = stranger
         .sign_publish(5, topic("seven")?, Payload::default(), 10)
         .into_publish();
     h.receive(1, &Frame::Publish(untrusted));
 
-    let me = NodeKey::new([1; 32], &members::members(&[1])?)?;
+    let me = NodeKey::new([1; 32], &messaging_testkit::members(&[1])?)?;
     let echo = me
         .sign_publish(5, topic("seven")?, Payload::default(), 10)
         .into_publish();

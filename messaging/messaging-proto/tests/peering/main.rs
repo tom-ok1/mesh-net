@@ -6,8 +6,6 @@
 
 mod announcements;
 mod connections;
-#[path = "../members/mod.rs"]
-mod members;
 
 use std::collections::BTreeMap;
 
@@ -237,7 +235,10 @@ const ATTACHMENT: AttachmentId = AttachmentId::from_raw(1);
 const ATTACHMENT2: AttachmentId = AttachmentId::from_raw(2);
 
 fn key(seed: u8) -> TestResult<NodeKey> {
-    Ok(NodeKey::new([seed; 32], &members::members(&[seed])?)?)
+    Ok(NodeKey::new(
+        [seed; 32],
+        &messaging_testkit::members(&[seed])?,
+    )?)
 }
 
 fn id(seed: u8) -> NodeId {
@@ -253,7 +254,7 @@ fn addrs(tag: &str) -> TestResult<AddrList> {
 }
 
 fn trusted(seeds: &[u8]) -> TestResult<Membership> {
-    members::members(seeds)
+    messaging_testkit::members(seeds)
 }
 
 fn two_seeds_low_first() -> (u8, u8) {

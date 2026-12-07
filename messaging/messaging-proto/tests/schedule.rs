@@ -4,7 +4,6 @@
 //! says the link can send.
 
 pub mod common;
-mod members;
 pub mod node_side;
 
 use common::{
@@ -213,7 +212,7 @@ fn three_topics_are_served_in_turn() -> TestResult {
 /// waited longest is dropped and counted, even when its place comes first.
 #[test]
 fn the_publish_that_waited_longest_is_dropped_at_the_limit() -> TestResult {
-    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
+    let len = NodeKey::new([2; 32], &messaging_testkit::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();
@@ -657,7 +656,7 @@ fn a_replaced_or_older_publish_names_its_origin_its_seq_its_peer_and_why() -> Te
 /// publishes waiting for a peer is named, the one that waited longest, with the peer.
 #[test]
 fn a_publish_dropped_at_the_limit_names_itself_and_says_so() -> TestResult {
-    let len = NodeKey::new([2; 32], &members::members(&[2])?)?
+    let len = NodeKey::new([2; 32], &messaging_testkit::members(&[2])?)?
         .sign_publish(1, topic("a")?, payload(b"a"), 8)
         .into_publish()
         .encoded_len();

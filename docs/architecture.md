@@ -42,6 +42,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable | model and all product crates of the messaging layer except messaging-sim |
+| messaging-testkit | Test support the crates of the messaging layer take as a dev-dependency, and only so (`harness/arch.toml`): the mesh their tests share, `MESH`, its `issuer` and `members`, the membership of the nodes whose seeds repeat one byte, each numbered by that byte. A crate above the messaging layer may not take it (R-017) | messaging-wire, messaging-identity |
 
 ```
 model ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node

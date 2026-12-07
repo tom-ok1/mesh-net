@@ -8,7 +8,7 @@ use std::rc::Rc;
 use messaging_proto::RETRY_BURST;
 use messaging_sim::{
     ChannelId, Config, Counters, DataClass, DataFault, Diagnostic, Event, LinkId, MessageClass,
-    MessageError, RequestId, ResponseToken, Sim, Time, Timeout, Unroutable,
+    MessageError, RequestId, ResponseToken, Sim, SplitMix64, Time, Timeout, Unroutable,
 };
 use messaging_wire::{Class, Data, Frame, NodeId, Payload};
 
@@ -155,15 +155,11 @@ fn a_lost_response_is_made_up_by_a_retry() -> TestResult {
     Ok(())
 }
 
-struct Gen(u64);
+struct Gen(SplitMix64);
 
 impl Gen {
     fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % n
+        self.0.next_u64() % n
     }
 
     fn index(&mut self, n: usize) -> usize {
@@ -187,7 +183,7 @@ fn flapping(seed: u64) -> TestResult<(Sim, Vec<Issued>, Vec<Vec<Time>>)> {
     let mut links: Vec<LinkId> = (0..n).map(|i| sim.connect(i, (i + 1) % n)).collect();
     links.push(sim.connect(0, 2));
     sim.run_for(5_000)?;
-    let mut rng = Gen(seed);
+    let mut rng = Gen(SplitMix64::new(seed));
     let mut issued = Vec::new();
     let mut crashes = vec![Vec::new(); n];
     for _ in 0..40 {

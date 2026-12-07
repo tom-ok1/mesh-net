@@ -3,8 +3,6 @@
 //! holds its preamble until told; the dialer has no link before it, and the link
 //! carries a message each way after it.
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +21,7 @@ const STALL: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(3);
 
 fn trusted() -> TestResult<Membership> {
-    Ok(common::members(&[1, 2])?)
+    messaging_testkit::members(&[1, 2])
 }
 
 fn raw_acceptor(seed: u8) -> TestResult<quinn::Endpoint> {

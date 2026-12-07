@@ -2,8 +2,6 @@
 //! gives the interface the link runs over, else the default, 0. Each end reads its own
 //! table. The scoped links run over macOS `lo0`, which has `fe80::1`.
 
-mod common;
-
 use std::net::{Ipv6Addr, SocketAddr};
 
 use messaging_link::{Preference, Transport};
@@ -19,7 +17,7 @@ fn transport(seed: u8, table: &[(&str, i32)]) -> TestResult<QuinnTransport> {
         .iter()
         .map(|&(name, preference)| (name.to_owned(), Preference::from_raw(preference)))
         .collect();
-    let trusted = common::members(&[1, 2])?;
+    let trusted = messaging_testkit::members(&[1, 2])?;
     Ok(QuinnTransport::bind_with(
         "[::]:0".parse()?,
         [seed; 32],

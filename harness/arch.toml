@@ -102,6 +102,12 @@ rule = "R-012"
 why = "messaging-node is the composition: the only crate that chooses concrete implementations, embedded by coordination-node and by other processes."
 workspace-deps = ["model", "messaging-runtime", "messaging-link", "messaging-link-quinn", "messaging-link-tls", "messaging-proto", "messaging-wire", "messaging-identity"]
 
+[crate.messaging-testkit]
+rule = "R-017"
+why = "messaging-testkit is test support: the mesh the tests of the messaging layer share, its id, its issuer and the membership of the nodes of one-byte seeds. Crates of the messaging layer take it only as a dev-dependency; a crate above that layer may not take it, since it is no contract crate."
+workspace-deps = ["messaging-wire", "messaging-identity"]
+forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
+
 [crate.coordination-proto]
 rule = "R-011"
 why = "coordination-proto is sans-IO like messaging-proto: deliveries, time and the task id seed arrive as inputs. It names no messaging crate, only the plain values of model, and never sees a frame."

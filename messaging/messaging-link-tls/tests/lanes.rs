@@ -2,13 +2,12 @@ use std::error::Error;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use messaging_identity::{Issuer, Membership, public_key};
 use messaging_link::{
     Lane, LaneSender, Link, LinkError, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, Transport,
 };
 use messaging_link_memory::{Air, RadioTransport, Shape};
 use messaging_link_tls::{Secured, SecuredReceiver, SecuredSender};
-use messaging_wire::{MeshId, NodeId};
+use messaging_testkit::members;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type RadioLink =
@@ -50,19 +49,9 @@ fn limited_9k6() -> Shape {
     }
 }
 
-fn members() -> TestResult<Membership> {
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let mesh = MeshId::from_bytes([0x4d; 16]);
-    let records = [1u8, 2]
-        .iter()
-        .map(|&t| issuer.issue(mesh, NodeId::from_raw(u16::from(t)), public_key([t; 32]), 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Membership::new(issuer.public_key(), mesh, records)?)
-}
-
 async fn radio_link(air: &Air) -> TestResult<(RadioLink, RadioLink)> {
-    let a = Secured::new(air.radio(0).0, [1; 32], &members()?)?;
-    let b = Secured::new(air.radio(1).0, [2; 32], &members()?)?;
+    let a = Secured::new(air.radio(0).0, [1; 32], &members(&[1, 2])?)?;
+    let b = Secured::new(air.radio(1).0, [2; 32], &members(&[1, 2])?)?;
     let (dialed, accepted) = tokio::join!(a.connect(&1), b.accept());
     Ok((dialed?, accepted?))
 }

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use messaging_identity::{Issuer, Membership, NodeKey, public_key};
-use messaging_wire::{AddrList, Announce, MeshId, NodeId};
+use messaging_identity::NodeKey;
+use messaging_testkit::members;
+use messaging_wire::{AddrList, Announce, NodeId};
 
 use model::{AttachmentId, Preference};
 
@@ -27,19 +28,9 @@ const CONFIG: PeeringConfig = PeeringConfig {
 
 const ATTACHMENT: AttachmentId = AttachmentId::from_raw(1);
 const ATTACHMENT2: AttachmentId = AttachmentId::from_raw(2);
-const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
-
-fn trusted(seeds: &[u8]) -> TestResult<Membership> {
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let records = seeds
-        .iter()
-        .map(|&s| issuer.issue(MESH, id(s), public_key([s; 32]), 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Membership::new(issuer.public_key(), MESH, records)?)
-}
 
 fn key(seed: u8) -> TestResult<Arc<NodeKey>> {
-    Ok(Arc::new(NodeKey::new([seed; 32], &trusted(&[seed])?)?))
+    Ok(Arc::new(NodeKey::new([seed; 32], &members(&[seed])?)?))
 }
 
 fn id(seed: u8) -> NodeId {
@@ -57,7 +48,7 @@ fn two_seeds_low_first() -> (u8, u8) {
 fn discovery(seed: u8, trust: &[u8]) -> TestResult<Peering> {
     let mut d = Peering::new(
         key(seed)?,
-        trusted(trust)?,
+        members(trust)?,
         CONFIG,
         1_000,
         u64::from(seed),
@@ -119,7 +110,7 @@ fn a_flood_of_forged_announcements_costs_few_signature_checks() -> TestResult {
 
 #[test]
 fn a_start_seq_without_headroom_is_refused_and_seqs_above_the_ceiling_are_dropped() -> TestResult {
-    let refused = Peering::new(key(1)?, trusted(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
+    let refused = Peering::new(key(1)?, members(&[1])?, CONFIG, u64::MAX - 1, 0, Time::ZERO);
     assert!(refused.is_err());
     let (low, high) = two_seeds_low_first();
     let mut d = discovery(low, &[1, 2])?;

@@ -841,6 +841,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-link-tls",
+ "messaging-testkit",
  "messaging-wire",
  "nix",
  "quinn",
@@ -859,6 +860,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-link-memory",
+ "messaging-testkit",
  "messaging-wire",
  "rustls",
  "tokio",
@@ -875,6 +877,7 @@ dependencies = [
  "messaging-link-tls",
  "messaging-proto",
  "messaging-runtime",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "model-testkit",
@@ -886,6 +889,7 @@ name = "messaging-proto"
 version = "0.0.0"
 dependencies = [
  "messaging-identity",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "proptest",
@@ -899,6 +903,7 @@ dependencies = [
  "messaging-identity",
  "messaging-link",
  "messaging-proto",
+ "messaging-testkit",
  "messaging-wire",
  "model",
  "model-testkit",
@@ -914,6 +919,14 @@ dependencies = [
  "messaging-proto",
  "messaging-wire",
  "proptest",
+]
+
+[[package]]
+name = "messaging-testkit"
+version = "0.0.0"
+dependencies = [
+ "messaging-identity",
+ "messaging-wire",
 ]
 
 [[package]]

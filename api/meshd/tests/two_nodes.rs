@@ -18,7 +18,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, Issuer, MeshConfig, MeshId, NodeId, public_key, start_with_static};
+use messaging_node::{Config, MeshConfig, NodeId, public_key, start_with_static};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -28,7 +28,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Code, Streaming};
 
-use common::{TestResult, connect, scratch};
+use common::{MESH, TestResult, connect, issuer, scratch};
 
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_mins(1);
@@ -127,8 +127,8 @@ where
 {
     let (sa, sb) = ([1; 32], [2; 32]);
     let air = Air::new();
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let mesh = MeshId::from_bytes([0x4d; 16]);
+    let issuer = issuer();
+    let mesh = MESH;
     let members = vec![
         issuer.issue(mesh, NodeId::from_raw(1), public_key(sa), 1)?,
         issuer.issue(mesh, NodeId::from_raw(2), public_key(sb), 1)?,

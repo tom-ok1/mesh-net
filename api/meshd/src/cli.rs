@@ -528,6 +528,7 @@ pub fn issue_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{ISSUER_SEED, issued, mesh_id};
     use crate::keys::parse_seed;
 
     fn args(line: &str) -> Vec<String> {
@@ -540,23 +541,6 @@ mod tests {
             crate::config::load(run.clone(), None)?;
         }
         Ok(command)
-    }
-
-    const ISSUER_SEED: [u8; 32] = [0xee; 32];
-
-    fn mesh_id() -> MeshId {
-        MeshId::from_bytes([0x4d; 16])
-    }
-
-    fn issued(node: u16, seed: u8, revision: u64) -> MemberRecord {
-        Issuer::from_seed(ISSUER_SEED)
-            .issue(
-                mesh_id(),
-                NodeId::from_raw(node),
-                public_key([seed; 32]),
-                revision,
-            )
-            .unwrap()
     }
 
     fn asking(node: u16, seed: u8, revision: u64, rotate: bool) -> Issue {

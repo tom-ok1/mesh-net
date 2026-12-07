@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 
-use common::{DEADLINE, SEED, TestResult, command, connect, hex, line_with, scratch};
+use common::{DEADLINE, MESH, SEED, TestResult, command, connect, hex, issuer, line_with, scratch};
 
 /// ENXIO (6 on Linux and macOS): a FIFO opened to write, without blocking, that no
 /// process has open to read.
@@ -32,8 +32,8 @@ fn membership() -> TestResult<Vec<String>> {
 
 /// The arguments that make each seed of `nodes` the node of its number in one mesh.
 fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
-    let issuer = coordination_node::Issuer::from_seed([0xee; 32]);
-    let mesh = coordination_node::MeshId::from_bytes([0x4d; 16]);
+    let issuer = issuer();
+    let mesh = MESH;
     let mut args = vec![
         "--mesh".to_owned(),
         mesh.to_string(),

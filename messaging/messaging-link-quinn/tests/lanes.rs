@@ -5,7 +5,6 @@
 //! millisecond. Every run is in real time: the endpoints' sockets do not follow
 //! paused time.
 
-mod common;
 pub mod netem;
 
 use std::cell::{Cell, RefCell};
@@ -73,7 +72,7 @@ fn transport(seed: u8) -> TestResult<QuinnTransport> {
     Ok(QuinnTransport::bind(
         addr,
         [seed; 32],
-        &common::members(&[1, 2])?,
+        &messaging_testkit::members(&[1, 2])?,
     )?)
 }
 
@@ -395,7 +394,8 @@ async fn messages_of_mixed_size_on_several_lanes_both_ways_arrive_whole_in_each_
 }
 
 fn raw_acceptor(seed: u8) -> TestResult<quinn::Endpoint> {
-    let TlsConfigs { server, .. } = tls_configs([seed; 32], &common::members(&[1, 2])?, ALPN)?;
+    let TlsConfigs { server, .. } =
+        tls_configs([seed; 32], &messaging_testkit::members(&[1, 2])?, ALPN)?;
     let server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server)?,
     ));

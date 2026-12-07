@@ -3,13 +3,13 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use messaging_identity::{Issuer, Membership, public_key};
+use messaging_identity::public_key;
 use messaging_link::{
     Lane, LaneSender, LinkError, LinkErrorKind, LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey,
     RawTransport, Transport,
 };
 use messaging_link_tls::{Secured, TlsConfigs, tls_configs};
-use messaging_wire::{MeshId, NodeId};
+use messaging_testkit::members;
 use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
 use tokio::sync::mpsc;
@@ -152,20 +152,13 @@ impl RawTransport for Raw {
     }
 }
 
-/// The records of the nodes `[t; 32]` for each `t` of `holds`, node `t` each.
-fn members(holds: &[u8]) -> Option<Membership> {
-    let issuer = Issuer::from_seed([0xee; 32]);
-    let mesh = MeshId::from_bytes([0x4d; 16]);
-    let records = holds
-        .iter()
-        .map(|&t| issuer.issue(mesh, NodeId::from_raw(u16::from(t)), public_key([t; 32]), 1))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    Membership::new(issuer.public_key(), mesh, records).ok()
-}
-
 fn node(net: &Arc<Net>, n: u8, holds: &[u8]) -> Option<Secured<Raw>> {
-    Secured::new(Raw::listen(net, u16::from(n))?, [n; 32], &members(holds)?).ok()
+    Secured::new(
+        Raw::listen(net, u16::from(n))?,
+        [n; 32],
+        &members(holds).ok()?,
+    )
+    .ok()
 }
 
 fn peer(n: u8) -> PeerKey {
@@ -307,8 +300,7 @@ impl Forger {
     async fn dial(net: &Arc<Net>, n: u8, holds: &[u8], to: u16) -> TestResult<Self> {
         let raw = Raw::listen(net, u16::from(n)).ok_or("no listener")?;
         let (mut tx, mut rx) = raw.connect(&to).await?;
-        let TlsConfigs { client, .. } =
-            tls_configs([n; 32], &members(holds).ok_or("no members")?, ALPN)?;
+        let TlsConfigs { client, .. } = tls_configs([n; 32], &members(holds)?, ALPN)?;
         let mut tls = ClientConnection::new(Arc::new(client), ServerName::try_from("mesh")?)?;
         let mut plaintext = Vec::new();
         while plaintext.is_empty() {

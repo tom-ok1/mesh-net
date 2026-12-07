@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod lanes;
-mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
@@ -56,7 +55,7 @@ impl Net {
     /// Node `i` holds the key of `seeds[i]`, a member to all; `edges` are pairs of
     /// indices into `seeds`.
     fn new(seeds: &[u8], edges: &[(usize, usize)]) -> TestResult<Self> {
-        let trusted = members::members(seeds)?;
+        let trusted = messaging_testkit::members(seeds)?;
         let keys = seeds
             .iter()
             .map(|s| NodeKey::new([*s; 32], &trusted))

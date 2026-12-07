@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use messaging_proto::{Config, LinkId, PeeringConfig};
-use messaging_sim::{Event, MediumKind, Preference, Sim, Violation};
+use messaging_sim::{Event, MediumKind, Preference, Sim, SplitMix64, Violation};
 use messaging_wire::NodeId;
 
 const SETTLE_MS: u64 = 10_000;
@@ -35,15 +35,11 @@ fn settled(sim: &mut Sim, ms: u64) -> Result<(), Violation> {
     sim.check_routes()
 }
 
-struct Rng(u64);
+struct Rng(SplitMix64);
 
 impl Rng {
     fn below(&mut self, bound: usize) -> usize {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let z = self.0.next_u64();
         usize::try_from(z % u64::try_from(bound).unwrap_or(u64::MAX)).unwrap_or(0)
     }
 
@@ -216,7 +212,7 @@ fn pairs_heard_but_not_dialable_stay_unlinked_and_cost_at_most_a_dial_per_announ
     let bound = heard_but_unreachable_dial_bound(duration_ms + SETTLE_MS);
     for seed in 0..20 {
         let mut sim = at(seed, Sim::on_segment(seed, n, Config::default(), DISCOVERY))?;
-        let blocked = Rng(seed).distinct_pairs(n, 15);
+        let blocked = Rng(SplitMix64::new(seed)).distinct_pairs(n, 15);
         for &(a, b) in &blocked {
             sim.block_unicast(a, b);
         }
@@ -264,7 +260,7 @@ fn links_that_die_young_are_redialed_no_faster_than_the_backoff_and_lsas_stay_bo
     let bound = short_lived_dial_bound(duration_ms, lifetime_ms);
     for seed in 0..20 {
         let mut sim = at(seed, Sim::on_segment(seed, n, config, DISCOVERY))?;
-        let flapping = Rng(seed).distinct_pairs(n, 5);
+        let flapping = Rng(SplitMix64::new(seed)).distinct_pairs(n, 5);
         for &(a, b) in &flapping {
             sim.set_link_lifetime(a, b, Some(lifetime_ms));
         }
@@ -301,7 +297,7 @@ fn churn_on_a_radio_medium(seeds: std::ops::Range<u64>) -> Result<(), String> {
     let step_ms = 3_000;
     let churn_ms = 120_000;
     for seed in seeds {
-        let mut rng = Rng(seed);
+        let mut rng = Rng(SplitMix64::new(seed));
         let mut sim = at(
             seed,
             Sim::with_peering(seed, n, Config::default(), DISCOVERY),
