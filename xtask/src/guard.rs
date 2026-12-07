@@ -16,9 +16,10 @@ const APPROVAL_LABEL: &str = "weakening-approved";
 /// A test of a tree: a function under `#[test]`, `#[tokio::test]` or `#[rstest]` in a
 /// file that a target `cargo test` tests compiles, once for each way from the root of a
 /// target to its file. `module` names the inline modules of its file it is declared in.
-/// A test declared in the body of a `macro_rules!` is named after the macro and its own
-/// name, `cell!$name` or `cell!holds`: only an invocation makes it a test of a module, as
-/// many times as it is invoked, so it pairs with tests of that macro only. `cfgs` are the
+/// A test declared in the tokens of a macro, the body of a `macro_rules!` or the input of
+/// an invocation, is named after the macros it is in and its own name, `cell!$name` or
+/// `proptest!holds`: what the macro makes of it is unknown, so it pairs only with tests
+/// of the same macros. `cfgs` are the
 /// `#[cfg]` predicates it is compiled under on that way but `test`: its own, its
 /// modules', those of the declarations that load its file, and the `required-features`
 /// of its target, each with the default features of its package decided (see
@@ -33,6 +34,13 @@ struct Test {
     cfgs: BTreeSet<String>,
 }
 
+/// What the guard reads of a tree: its tests, and what in it hides tests from the guard,
+/// one line each.
+struct Tree {
+    tests: Vec<Test>,
+    blind: BTreeSet<String>,
+}
+
 pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
     let ["--base", base] = args else {
         return Err(Failure::Gate(
@@ -42,16 +50,16 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
     if base.starts_with('-') {
         return Err(Failure::Gate(format!("guard: {base} is not a revision")));
     }
-    let before = tests(&sources(root, Some(base))?)?;
-    let after = tests(&sources(root, None)?)?;
+    let before = read(root, Some(base))?;
+    let after = read(root, None)?;
     let problems = weakened(&before, &after);
-    let ignored = |tests: &[Test]| tests.iter().filter(|t| t.ignored).count();
+    let ignored = |tree: &Tree| tree.tests.iter().filter(|t| t.ignored).count();
     if problems.is_empty() {
         eprintln!(
             "guard: {} tests, {} ignored (base {base}: {}, {})",
-            after.len(),
+            after.tests.len(),
             ignored(&after),
-            before.len(),
+            before.tests.len(),
             ignored(&before)
         );
         Ok(())
@@ -65,6 +73,54 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
             problems.join("\n")
         )))
     }
+}
+
+/// The tree of `rev`, or without one the working tree.
+fn read(root: &Path, rev: Option<&str>) -> Result<Tree, Failure> {
+    let mut tree = tests(&sources(root, rev)?)?;
+    tree.blind.extend(symlinks(root, rev)?.into_iter().map(|path| {
+        format!("{path} is a symbolic link: a module path through it loads a file the guard does not read")
+    }));
+    Ok(tree)
+}
+
+/// The symbolic links of `rev`, or without one of the working tree (ignored files aside).
+fn symlinks(root: &Path, rev: Option<&str>) -> Result<Vec<String>, Failure> {
+    let mut command = Command::new("git");
+    match rev {
+        Some(rev) => command.args(["ls-tree", "-r", "-z", "--full-tree", rev]),
+        None => command.args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]),
+    };
+    let output = command
+        .current_dir(root)
+        .output()
+        .map_err(|e| Failure::Gate(format!("cannot run git: {e}")))?;
+    if !output.status.success() {
+        return Err(Failure::Gate(format!(
+            "git cannot list the files{}: {}",
+            rev.map(|rev| format!(" of {rev}")).unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let link = |entry: &str| match rev {
+        Some(_) => entry
+            .strip_prefix("120000 ")
+            .and_then(|entry| entry.split_once('\t'))
+            .map(|(_, path)| path.to_owned()),
+        None => root
+            .join(entry)
+            .symlink_metadata()
+            .is_ok_and(|metadata| !entry.is_empty() && metadata.file_type().is_symlink())
+            .then(|| entry.to_owned()),
+    };
+    Ok(listing.split('\0').filter_map(link).collect())
 }
 
 /// Every `.rs` file and `Cargo.toml` of `rev`, or without one of the working tree,
@@ -104,7 +160,7 @@ fn sources(root: &Path, rev: Option<&str>) -> Result<BTreeMap<String, String>, F
     Ok(files)
 }
 
-fn tests(sources: &BTreeMap<String, String>) -> Result<Vec<Test>, Failure> {
+fn tests(sources: &BTreeMap<String, String>) -> Result<Tree, Failure> {
     let (manifests, rust): (Vec<_>, Vec<_>) = sources
         .iter()
         .partition(|(path, _)| *path == "Cargo.toml" || path.ends_with("/Cargo.toml"));
@@ -145,7 +201,11 @@ fn tests(sources: &BTreeMap<String, String>) -> Result<Vec<Test>, Failure> {
             }));
         }
     }
-    Ok(tests)
+    let blind = files
+        .values()
+        .flat_map(|parsed| parsed.blind.clone())
+        .collect();
+    Ok(Tree { tests, blind })
 }
 
 /// The features `cargo test` switches on in a package without flags: `default`, and
@@ -246,12 +306,13 @@ fn truth(tokens: &[Token<'_>], features: &BTreeSet<&str>) -> Truth {
 }
 
 /// The tests of the base the tree weakens, one line each: gone, ignored now, expecting
-/// a panic now, or compiled now under a cfg the base did not have. A test of the base is
+/// a panic now, or compiled now under a cfg the base did not have; then what hides tests
+/// from the guard in the tree but not in the base. A test of the base is
 /// paired with one of the tree of its name in its module while one is left there, so a
 /// test that stays is compared with itself; then in its file, then in any file, so moving
 /// a test passes. In each place it pairs first with one in the same state, then with one
 /// it would not weaken, then with any.
-fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
+fn weakened(before: &Tree, after: &Tree) -> Vec<String> {
     let same_module: fn(&Test, &Test) -> bool =
         |b, a| a.file == b.file && a.module == b.module && a.name == b.name;
     let same_file: fn(&Test, &Test) -> bool = |b, a| a.file == b.file && a.name == b.name;
@@ -260,8 +321,8 @@ fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
         |b, a| a.ignored == b.ignored && a.should_panic == b.should_panic && a.cfgs == b.cfgs;
     let not_weaker: fn(&Test, &Test) -> bool = |b, a| weakening(b, a).is_none();
     let any: fn(&Test, &Test) -> bool = |_, _| true;
-    let mut left: Vec<&Test> = after.iter().collect();
-    let mut unmatched: Vec<&Test> = before.iter().collect();
+    let mut left: Vec<&Test> = after.tests.iter().collect();
+    let mut unmatched: Vec<&Test> = before.tests.iter().collect();
     let mut found: Vec<(&Test, String)> = Vec::new();
     for place in [same_module, same_file, same_name] {
         for state in [same_state, not_weaker, any] {
@@ -289,6 +350,12 @@ fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
             };
             format!("  - R-101: {}: test `{path}` {how}", test.file)
         })
+        .chain(
+            after
+                .blind
+                .difference(&before.blind)
+                .map(|line| format!("  - R-101: {line}")),
+        )
         .collect()
 }
 
@@ -370,16 +437,16 @@ impl Workspace {
     /// member: the root's own, or one a glob of `members` names and `exclude` does not.
     /// Path dependencies outside `members`, which Cargo adds, are not.
     fn has(&self, directory: &str) -> bool {
-        let directory = normalize(directory);
+        let directory = normalize(directory).unwrap_or_default();
         let under = |path: &String| {
-            let path = normalize(path);
+            let path = normalize(path).unwrap_or_default();
             directory == path || directory.starts_with(&format!("{path}/"))
         };
         directory.is_empty()
             || (self
                 .members
                 .iter()
-                .any(|glob| globbed(&normalize(glob), &directory))
+                .any(|glob| globbed(&normalize(glob).unwrap_or_default(), &directory))
                 && !self.exclude.iter().any(under))
     }
 }
@@ -501,7 +568,10 @@ fn tested_roots(
             _ => target.name.clone().unwrap_or_default(),
         };
         let file = match &target.path {
-            Some(path) => normalize(&format!("{directory}{path}")),
+            Some(path) => match normalize(&format!("{directory}{path}")) {
+                Some(file) => file,
+                None => continue,
+            },
             None => match conventional.get(&(kind, name.clone())) {
                 Some(file) => (*file).to_owned(),
                 None => continue,
@@ -553,26 +623,33 @@ fn conventional(path: &str, package: &str) -> Option<(Kind, String)> {
 }
 
 /// What one file declares: its tests, with the cfgs of the file and of its inline modules,
-/// and the modules it loads from other files.
+/// the modules it loads from other files, and what in it hides tests from the guard.
 #[derive(Default)]
 struct Parsed {
     tests: Vec<Test>,
     modules: Vec<ModuleDeclaration>,
+    blind: Vec<String>,
 }
 
-/// A `mod name;`: `nesting` names the inline modules it is declared in, `path` is its
-/// `#[path]`, and `cfgs` are those it and its modules are compiled under. A `#[path]`
-/// under `cfg_attr` makes one more declaration (see [`declarations`]).
+/// A `mod name;` on one way its `#[path]`s and those of its inline modules resolve:
+/// `nesting` names the inline modules it is declared in with the `#[path]` each takes on
+/// that way, `path` is its own, and `cfgs` are those it is compiled under on that way.
 struct ModuleDeclaration {
     name: String,
-    nesting: Vec<String>,
+    nesting: Nesting,
     path: Option<String>,
     cfgs: BTreeSet<String>,
 }
 
+/// Inline modules from the outermost in, each with the `#[path]` it takes.
+type Nesting = Vec<(String, Option<String>)>;
+
 impl ModuleDeclaration {
     /// The file it loads from `parent`, which owns its directory when it is a crate root,
-    /// a `mod.rs` or loaded by `#[path]`.
+    /// a `mod.rs` or loaded by `#[path]`, as rustc finds it: the `#[path]` of an inline
+    /// module names the directory of the modules in it, from that of the module it is in,
+    /// and a file that does not own its directory adds its name to the directory only for
+    /// an inline module or a `mod name;` without `#[path]`.
     fn file(
         &self,
         parent: &str,
@@ -581,56 +658,62 @@ impl ModuleDeclaration {
     ) -> Option<String> {
         let (directory, name) = parent.rsplit_once('/').unwrap_or(("", parent));
         let mut base = directory.to_owned();
-        if !owns_directory {
-            base = format!("{base}/{}", name.trim_end_matches(".rs"));
-        }
-        for module in &self.nesting {
-            base = format!("{base}/{module}");
+        let mut own = (!owns_directory).then(|| name.trim_end_matches(".rs"));
+        for (module, path) in &self.nesting {
+            base = match (path, own.take()) {
+                (Some(path), _) if path.starts_with('/') => return None,
+                (Some(path), _) => format!("{base}/{path}"),
+                (None, Some(own)) => format!("{base}/{own}/{module}"),
+                (None, None) => format!("{base}/{module}"),
+            };
         }
         match &self.path {
-            Some(path) if self.nesting.is_empty() => {
-                Some(normalize(&format!("{directory}/{path}")))
+            Some(path) if path.starts_with('/') => None,
+            Some(path) => normalize(&format!("{base}/{path}")),
+            None => {
+                let base = own.map_or(base.clone(), |own| format!("{base}/{own}"));
+                [
+                    format!("{base}/{}.rs", self.name),
+                    format!("{base}/{}/mod.rs", self.name),
+                ]
+                .into_iter()
+                .filter_map(|candidate| normalize(&candidate))
+                .find(|candidate| files.contains_key(candidate.as_str()))
             }
-            Some(path) => Some(normalize(&format!("{base}/{path}"))),
-            None => [
-                format!("{base}/{}.rs", self.name),
-                format!("{base}/{}/mod.rs", self.name),
-            ]
-            .into_iter()
-            .map(|candidate| normalize(&candidate))
-            .find(|candidate| files.contains_key(candidate.as_str())),
         }
     }
 }
 
-fn normalize(path: &str) -> String {
+/// `path` with its `.` and `..` resolved as text, or `None` if it climbs above the root.
+fn normalize(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             part => parts.push(part),
         }
     }
-    parts.join("/")
+    Some(parts.join("/"))
 }
 
-/// A bracket open in a file being parsed: an inline module, a function body, the body of
-/// the test at `test` in [`Parsed::tests`], the body of the `macro_rules!` named
-/// `template`, or any other.
+/// A bracket open in a file being parsed: an inline module with the `#[path]`s it may
+/// take (see [`paths`]), a function body, the body of the test at `test` in
+/// [`Parsed::tests`], the tokens of the macro `macro_name`, or any other.
 #[derive(Default)]
 struct Scope {
     module: Option<String>,
-    template: Option<String>,
+    paths: Vec<(Option<String>, BTreeSet<String>)>,
+    macro_name: Option<String>,
     cfgs: BTreeSet<String>,
     function: bool,
     test: Option<usize>,
 }
 
-/// The tests and module declarations of a file. Nothing declared inside a function body
-/// is a test or loads a file: the test harness does not see it.
+/// The tests and module declarations of a file. Only an item of a module is a test or
+/// loads a file (see [`Parser::module_level`]).
 fn parse(file: &str, text: &str) -> Parsed {
     let tokens = tokens(text);
     let mut parser = Parser {
@@ -681,10 +764,16 @@ impl<'a> Parser<'_, 'a> {
         }
         let close = matching(tokens, open);
         let attribute = tokens.get(open + 1..close).unwrap_or_default();
+        let own = [attribute];
+        if inner && has(&own, &["no_main"]) {
+            let file = self.file;
+            self.parsed
+                .blind
+                .push(format!("{file}: `#![no_main]` leaves the test harness out"));
+        }
         if !inner {
             self.attributes.push(attribute);
         } else if let Some(scope) = self.scopes.last_mut() {
-            let own = [attribute];
             match scope.test.and_then(|k| self.parsed.tests.get_mut(k)) {
                 Some(owner) => {
                     owner.ignored |= has(&own, &["ignore"]);
@@ -739,7 +828,7 @@ impl<'a> Parser<'_, 'a> {
     fn item(&mut self, i: usize) -> usize {
         let tokens = self.tokens;
         let start = after_qualifiers(tokens, i);
-        let in_function = self.scopes.iter().any(|scope| scope.function);
+        let module_level = self.module_level();
         let item = (
             tokens.get(start).copied(),
             tokens.get(start + 1).copied(),
@@ -748,9 +837,16 @@ impl<'a> Parser<'_, 'a> {
         let attributes = std::mem::take(&mut self.attributes);
         match item {
             (Some(Token::Ident("fn")), Some(Token::Ident(name)), _) => {
-                let template = self.scopes.iter().rev().find_map(|s| s.template.as_ref());
-                let name = template.map_or_else(|| name.to_owned(), |t| format!("{t}!{name}"));
-                let owner = (!in_function && has(&attributes, &["test", "rstest"])).then(|| {
+                let macros: Vec<&str> = self
+                    .scopes
+                    .iter()
+                    .filter_map(|scope| scope.macro_name.as_deref())
+                    .collect();
+                let name = match macros.as_slice() {
+                    [] => name.to_owned(),
+                    _ => format!("{}!{name}", macros.join("!")),
+                };
+                let owner = (module_level && has(&attributes, &["test", "rstest"])).then(|| {
                     self.parsed.tests.push(Test {
                         file: self.file.to_owned(),
                         module: nesting(&self.scopes).join("::"),
@@ -770,33 +866,43 @@ impl<'a> Parser<'_, 'a> {
                 Some(Token::Ident(name)),
             ) if matches!(tokens.get(start + 3), Some(Token::Punct('(' | '[' | '{'))) => {
                 self.next = Some(Scope {
-                    template: Some(name.to_owned()),
+                    macro_name: Some(name.to_owned()),
                     ..Scope::default()
                 });
                 start + 3
             }
+            (Some(Token::Ident("use")), _, _) => {
+                self.renaming(start);
+                start + 1
+            }
             (Some(Token::Ident("mod")), Some(Token::Ident(name)), Some(Token::Punct('{'))) => {
                 self.next = Some(Scope {
                     module: Some(name.to_owned()),
+                    paths: paths(&attributes),
                     cfgs: predicates(&attributes).into_iter().collect(),
                     ..Scope::default()
                 });
                 start + 2
             }
             (Some(Token::Ident("mod")), Some(Token::Ident(name)), Some(Token::Punct(';'))) => {
-                if !in_function {
-                    self.parsed.modules.extend(declarations(
-                        name,
-                        &nesting(&self.scopes),
-                        cfgs(&self.scopes, &attributes),
-                        &attributes,
-                    ));
+                if module_level {
+                    for (nesting, cfgs) in ways(&self.scopes, cfgs(&self.scopes, &attributes)) {
+                        for (path, condition) in paths(&attributes) {
+                            self.parsed.modules.push(ModuleDeclaration {
+                                name: name.to_owned(),
+                                nesting: nesting.clone(),
+                                path,
+                                cfgs: cfgs.union(&condition).cloned().collect(),
+                            });
+                        }
+                    }
                 }
                 start + 3
             }
             _ => match invocation(tokens, start) {
-                Some(open) => {
+                Some((name, open)) => {
                     self.next = Some(Scope {
+                        macro_name: Some(name.to_owned()),
                         cfgs: predicates(&attributes).into_iter().collect(),
                         ..Scope::default()
                     });
@@ -806,6 +912,65 @@ impl<'a> Parser<'_, 'a> {
             },
         }
     }
+
+    /// Notes a `use` at `start` that names an item `test` or `rstest`: a `#[test]` under
+    /// it is that item, which the guard cannot tell from a test attribute.
+    fn renaming(&mut self, start: usize) {
+        let tokens = self.tokens;
+        let end = tokens
+            .iter()
+            .skip(start)
+            .position(|token| *token == Token::Punct(';'))
+            .map_or(tokens.len(), |k| start + k);
+        let renamed = tokens
+            .get(start..end)
+            .unwrap_or_default()
+            .windows(2)
+            .find_map(|pair| match pair {
+                [Token::Ident("as"), Token::Ident(name @ ("test" | "rstest"))] => Some(*name),
+                _ => None,
+            });
+        if let Some(name) = renamed {
+            let file = self.file;
+            self.parsed.blind.push(format!(
+                "{file}: a `use` names an item `{name}`, which the guard takes for a test attribute"
+            ));
+        }
+    }
+
+    /// Whether an item read now is an item of a module, the only place rustc takes tests
+    /// and module files from: in no function body, and in nothing but inline modules up
+    /// to the first macro, whose expansion is unknown.
+    fn module_level(&self) -> bool {
+        !self.scopes.iter().any(|scope| scope.function)
+            && self
+                .scopes
+                .iter()
+                .skip(1)
+                .take_while(|scope| scope.macro_name.is_none())
+                .all(|scope| scope.module.is_some())
+    }
+}
+
+/// The inline modules `scopes` are in, once for each way their `#[path]`s may resolve,
+/// with `cfgs` and the conditions of that way.
+fn ways(scopes: &[Scope], cfgs: BTreeSet<String>) -> Vec<(Nesting, BTreeSet<String>)> {
+    let mut ways = vec![(Vec::new(), cfgs)];
+    for scope in scopes {
+        let Some(module) = &scope.module else {
+            continue;
+        };
+        let mut longer = Vec::new();
+        for (nesting, cfgs) in &ways {
+            for (path, condition) in &scope.paths {
+                let mut nesting = nesting.clone();
+                nesting.push((module.clone(), path.clone()));
+                longer.push((nesting, cfgs.union(condition).cloned().collect()));
+            }
+        }
+        ways = longer;
+    }
+    ways
 }
 
 /// The names of the inline modules `scopes` are in.
@@ -822,46 +987,34 @@ fn cfgs(scopes: &[Scope], attributes: &[&[Token<'_>]]) -> BTreeSet<String> {
     outer.chain(predicates(attributes)).collect()
 }
 
-/// The declarations a `mod name;` under `attributes` makes: one, and for each `#[path]`
-/// under `cfg_attr` one more, which loads that path under its condition while the others
-/// are under its negation.
-fn declarations(
-    name: &str,
-    nesting: &[String],
-    cfgs: BTreeSet<String>,
-    attributes: &[&[Token<'_>]],
-) -> Vec<ModuleDeclaration> {
-    let declaration = |path: Option<String>, cfgs: BTreeSet<String>| ModuleDeclaration {
-        name: name.to_owned(),
-        nesting: nesting.to_vec(),
-        path,
-        cfgs,
-    };
-    let mut declarations = Vec::new();
-    let mut otherwise = cfgs;
-    let mut default = None;
+/// The `#[path]` a module under `attributes` takes, each with the conditions it takes it
+/// under: the first whose `cfg_attr` conditions hold, as rustc reads them, or none.
+fn paths(attributes: &[&[Token<'_>]]) -> Vec<(Option<String>, BTreeSet<String>)> {
+    let mut paths = Vec::new();
+    let mut otherwise = BTreeSet::new();
     for (conditions, attribute) in attributes.iter().flat_map(|&a| expand(a)) {
         let Some(path) = path(attribute) else {
             continue;
         };
         if conditions.is_empty() {
-            default = Some(path);
-            continue;
+            paths.push((Some(path), otherwise));
+            return paths;
         }
         let condition = conjunction(conditions);
         let mut cfgs = otherwise.clone();
         if condition != "test" {
             cfgs.insert(condition.clone());
         }
-        declarations.push(declaration(Some(path), cfgs));
+        paths.push((Some(path), cfgs));
         otherwise.insert(format!("not({condition})"));
     }
-    declarations.push(declaration(default, otherwise));
-    declarations
+    paths.push((None, otherwise));
+    paths
 }
 
-/// The bracket that opens the input of a macro invocation, `path::name!`, at `start`.
-fn invocation(tokens: &[Token<'_>], start: usize) -> Option<usize> {
+/// The name of the macro a macro invocation, `path::name!`, at `start` invokes, and the
+/// bracket that opens its input.
+fn invocation<'a>(tokens: &[Token<'a>], start: usize) -> Option<(&'a str, usize)> {
     let colons = [Token::Punct(':'), Token::Punct(':')];
     let mut i = start;
     if tokens.get(i..i + 2) == Some(colons.as_slice()) {
@@ -873,9 +1026,11 @@ fn invocation(tokens: &[Token<'_>], start: usize) -> Option<usize> {
         i += 3;
     }
     match (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2)) {
-        (Some(Token::Ident(_)), Some(Token::Punct('!')), Some(Token::Punct('(' | '[' | '{'))) => {
-            Some(i + 2)
-        }
+        (
+            Some(Token::Ident(name)),
+            Some(Token::Punct('!')),
+            Some(Token::Punct('(' | '[' | '{')),
+        ) => Some((name, i + 2)),
         _ => None,
     }
 }
@@ -1276,7 +1431,7 @@ mod tests {
 
     /// The tests of `files`, each top directory a package named after it unless `files`
     /// gives its `Cargo.toml`.
-    fn tree(files: &[(&str, &str)]) -> Vec<Test> {
+    fn tree(files: &[(&str, &str)]) -> Tree {
         let mut sources: BTreeMap<String, String> = files
             .iter()
             .map(|(file, text)| ((*file).to_owned(), (*text).to_owned()))
@@ -1297,13 +1452,14 @@ mod tests {
 
     fn names(files: &[(&str, &str)]) -> Vec<(String, bool)> {
         tree(files)
+            .tests
             .into_iter()
             .map(|t| (t.name, t.ignored))
             .collect()
     }
 
     fn files_with_tests(files: &[(&str, &str)]) -> BTreeSet<String> {
-        tree(files).into_iter().map(|t| t.file).collect()
+        tree(files).tests.into_iter().map(|t| t.file).collect()
     }
 
     #[test]
@@ -1595,8 +1751,11 @@ mod tests {
             ("a/checks/custom.rs", test),
             ("a/benches/b.rs", test),
         ];
-        let found: BTreeMap<String, BTreeSet<String>> =
-            tree(&files).into_iter().map(|t| (t.file, t.cfgs)).collect();
+        let found: BTreeMap<String, BTreeSet<String>> = tree(&files)
+            .tests
+            .into_iter()
+            .map(|t| (t.file, t.cfgs))
+            .collect();
         assert_eq!(
             found,
             BTreeMap::from(
