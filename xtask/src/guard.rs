@@ -2033,30 +2033,190 @@ mod tests {
         assert!(found[0].contains("cfg(not(feature=\"slow\"))"), "{found:?}");
     }
 
+    fn scratch_repository(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("xtask-guard-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        root
+    }
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=guard", "-c", "user.email=guard@invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn commit(root: &Path) {
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["commit", "--quiet", "--no-verify", "--message", "commit"],
+        );
+    }
+
     #[test]
     fn git_attributes_hide_no_file_from_the_guard() {
-        let root = std::env::temp_dir().join(format!("xtask-guard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("a/src")).unwrap();
-        std::fs::write(root.join("a/src/lib.rs"), "#[test]\nfn holds() {}\n").unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(["-c", "user.name=guard", "-c", "user.email=guard@invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(&root)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "--quiet"]);
-        git(&["add", "."]);
-        git(&["commit", "--quiet", "--no-verify", "--message", "base"]);
-        std::fs::write(root.join(".gitattributes"), "*.rs binary\n").unwrap();
+        let root = scratch_repository("attributes");
+        write(&root, "a/src/lib.rs", "#[test]\nfn holds() {}\n");
+        commit(&root);
+        write(&root, ".gitattributes", "*.rs binary\n");
         for rev in [Some("HEAD"), None] {
             let files = sources(&root, rev).unwrap();
             assert!(files.contains_key("a/src/lib.rs"), "{rev:?}: {files:?}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_symbolic_link_is_reported() {
+        let root = scratch_repository("links");
+        write(&root, "a/src/lib.rs", "mod checks;\n");
+        write(&root, "a/src/checks.rs", "#[test]\nfn holds() {}\n");
+        write(&root, "a/src/deep/checks.rs", "");
+        write(&root, "a/src/deep/dir/keep.txt", "");
+        std::os::unix::fs::symlink("a/src", root.join("old")).unwrap();
+        commit(&root);
+        assert!(run(&root, &["--base", "HEAD"]).is_ok());
+        write(
+            &root,
+            "a/src/lib.rs",
+            "#[path = \"link/../checks.rs\"]\nmod checks;\n",
+        );
+        std::os::unix::fs::symlink("deep/dir", root.join("a/src/link")).unwrap();
+        let outcome = run(&root, &["--base", "HEAD"]);
+        let _ = std::fs::remove_dir_all(&root);
+        let Err(Failure::Gate(report)) = outcome else {
+            panic!("guard passed a new symbolic link");
+        };
+        assert!(
+            report.contains("a/src/link") && !report.contains("old"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn an_inline_module_with_a_path_moves_the_files_of_its_modules() {
+        let checks = ("a/src/m/n.rs", "#[test]\nfn holds() {}\n");
+        for path in [
+            "#[path = \"shadow\"]",
+            "#[cfg_attr(all(), path = \"shadow\")]",
+        ] {
+            let head = format!("{path}\nmod m {{\n    mod n;\n}}\n");
+            let found = problems(
+                &[("a/src/lib.rs", "mod m {\n    mod n;\n}\n"), checks],
+                &[("a/src/lib.rs", &head), checks, ("a/src/shadow/n.rs", "")],
+            );
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+        }
+        let test = "#[test]\nfn t() {}\n";
+        assert_eq!(
+            files_with_tests(&[
+                (
+                    "a/src/lib.rs",
+                    "mod x;\n#[path = \"shadow\"]\nmod m {\n    mod n;\n    mod k {\n        mod n;\n    }\n}\n"
+                ),
+                ("a/src/x.rs", "#[path = \"p\"]\nmod m {\n    mod n;\n}\n"),
+                ("a/src/shadow/n.rs", test),
+                ("a/src/shadow/k/n.rs", test),
+                ("a/src/p/n.rs", test),
+                ("a/src/m/n.rs", test),
+                ("a/src/x/p/n.rs", test),
+            ]),
+            BTreeSet::from(
+                ["a/src/shadow/n.rs", "a/src/shadow/k/n.rs", "a/src/p/n.rs"].map(str::to_owned)
+            )
+        );
+    }
+
+    #[test]
+    fn the_first_path_of_a_module_wins() {
+        let checks = ("a/src/checks.rs", "#[test]\nfn holds() {}\n");
+        let found = problems(
+            &[("a/src/lib.rs", "mod checks;\n"), checks],
+            &[
+                (
+                    "a/src/lib.rs",
+                    "#[path = \"empty.rs\"]\n#[cfg_attr(all(), path = \"checks.rs\")]\nmod checks;\n",
+                ),
+                ("a/src/empty.rs", ""),
+                checks,
+            ],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`holds` is gone"), "{found:?}");
+    }
+
+    #[test]
+    fn a_path_above_the_root_loads_no_file() {
+        let checks = ("a/src/checks.rs", "#[test]\nfn holds() {}\n");
+        let found = problems(
+            &[("a/src/lib.rs", "mod checks;\n"), checks],
+            &[
+                (
+                    "a/src/lib.rs",
+                    "#[path = \"../../../mesh-net/a/src/empty.rs\"]\nmod checks;\n",
+                ),
+                ("a/src/empty.rs", ""),
+                ("mesh-net/a/src/empty.rs", checks.1),
+            ],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`holds` is gone"), "{found:?}");
+    }
+
+    #[test]
+    fn a_test_moved_into_a_macro_invocation_is_gone() {
+        let test = "#[test]\nfn holds() {}\n";
+        for head in [
+            format!(
+                "macro_rules! discard {{\n    ($($t:tt)*) => {{}};\n}}\ndiscard! {{\n{test}}}\n"
+            ),
+            format!("const _: &str = stringify! {{\n{test}}};\n"),
+        ] {
+            let found = problems(&[("a/src/lib.rs", test)], &[("a/src/lib.rs", &head)]);
+            assert_eq!(found.len(), 1, "{head}: {found:?}");
+            assert!(found[0].contains("`holds` is gone"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_in_any_block_but_a_module_is_not_a_test() {
+        let text = "pub struct Foo<const N: usize>;\n\
+                    pub fn helper() -> Foo<{ 1 + 1 }> {\n    #[test]\n    fn in_body() {}\n    Foo\n}\n\
+                    const _: () = {\n    #[test]\n    fn in_const() {}\n};\n\
+                    mod m {\n    #[test]\n    fn in_module() {}\n}\n";
+        assert_eq!(
+            names(&[("a/src/lib.rs", text)]),
+            [("in_module".to_owned(), false)]
+        );
+    }
+
+    #[test]
+    fn what_hides_the_tests_of_a_tree_from_the_guard_is_reported() {
+        let test = "#[test]\nfn holds() {}\n";
+        for head in [
+            format!("use tokio::main as test;\n{test}"),
+            "use tokio::{main as test};\n#[test(flavor = \"current_thread\")]\nasync fn holds() {}\n".to_owned(),
+            format!("use other::attribute as rstest;\n{test}"),
+            format!("#![no_main]\n{test}"),
+        ] {
+            let found = problems(&[("a/tests/it.rs", test)], &[("a/tests/it.rs", &head)]);
+            assert_eq!(found.len(), 1, "{head}: {found:?}");
+            assert!(found[0].contains("a/tests/it.rs"), "{found:?}");
+        }
+        let kept = format!("use tokio::main as test;\n{test}");
+        assert!(problems(&[("a/tests/it.rs", &kept)], &[("a/tests/it.rs", &kept)]).is_empty());
     }
 }
