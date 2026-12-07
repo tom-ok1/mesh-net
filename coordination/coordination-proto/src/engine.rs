@@ -259,25 +259,36 @@ impl Owned {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    Live { grace_until: Option<Time> },
+    Lost { since: Time },
+    Done { at: Time },
+}
+
 #[derive(Debug, Clone)]
 struct Authored {
     view: TaskView,
     deadline: Time,
-    status_applied: bool,
-    done_at: Option<Time>,
-    lost_at: Option<Time>,
-    grace_until: Option<Time>,
+    heard: bool,
+    phase: Phase,
 }
 
 impl Authored {
-    fn forget_at(&self) -> Option<Time> {
-        self.done_at
-            .or(self.lost_at)
-            .map(|t| t.plus_millis(TASK_RETENTION_MS))
+    fn view(&self) -> TaskView {
+        TaskView {
+            lost: matches!(self.phase, Phase::Lost { .. }),
+            ..self.view.clone()
+        }
     }
 
-    fn may_become_lost(&self) -> bool {
-        self.done_at.is_none() && self.lost_at.is_none()
+    fn forget_at(&self) -> Option<Time> {
+        match self.phase {
+            Phase::Live { .. } => None,
+            Phase::Lost { since: t } | Phase::Done { at: t } => {
+                Some(t.plus_millis(TASK_RETENTION_MS))
+            }
+        }
     }
 }
 
@@ -390,13 +401,13 @@ impl Engine {
         self.owned
             .get(id)
             .map(|o| o.view.clone())
-            .or_else(|| self.authored.get(id).map(|a| a.view.clone()))
+            .or_else(|| self.authored.get(id).map(Authored::view))
     }
 
     #[must_use]
     pub fn tasks(&self) -> Vec<TaskView> {
         let mut all: Vec<TaskView> = self.owned.values().map(|o| o.view.clone()).collect();
-        all.extend(self.authored.values().map(|a| a.view.clone()));
+        all.extend(self.authored.values().map(Authored::view));
         all
     }
 
@@ -588,18 +599,20 @@ impl Engine {
     pub fn handle_reachable(&mut self, _now: Time, node: NodeId) {
         self.reachable.insert(node);
         for a in self.authored.values_mut().filter(|a| a.view.owner == node) {
-            a.grace_until = None;
+            if let Phase::Live { grace_until } = &mut a.phase {
+                *grace_until = None;
+            }
         }
     }
 
     pub fn handle_unreachable(&mut self, now: Time, node: NodeId) {
         self.reachable.remove(&node);
-        for a in self
-            .authored
-            .values_mut()
-            .filter(|a| a.view.owner == node && a.may_become_lost() && a.grace_until.is_none())
-        {
-            a.grace_until = Some(now.plus_millis(TASK_LOST_GRACE_MS));
+        for a in self.authored.values_mut().filter(|a| a.view.owner == node) {
+            if let Phase::Live { grace_until: None } = a.phase {
+                a.phase = Phase::Live {
+                    grace_until: Some(now.plus_millis(TASK_LOST_GRACE_MS)),
+                };
+            }
         }
     }
 
@@ -665,10 +678,8 @@ impl Engine {
             Authored {
                 view: view.clone(),
                 deadline: now.plus_millis(lifetime_ms),
-                status_applied: false,
-                done_at: None,
-                lost_at: None,
-                grace_until,
+                heard: false,
+                phase: Phase::Live { grace_until },
             },
         );
         let channel = id.channel();
@@ -759,11 +770,11 @@ impl Engine {
             purpose: Purpose::Create,
         });
         let a = self.authored.get(&id).ok_or(CancelError::UnknownTask)?;
-        if a.done_at.is_some() {
+        if let Phase::Done { .. } = a.phase {
             return Err(CancelError::Ended);
         }
         if a.view.cancel_requested {
-            return Ok(a.view.clone());
+            return Ok(a.view());
         }
         let remaining_ms = now.millis_until(a.deadline);
         let cancel = Cancel {
@@ -773,7 +784,7 @@ impl Engine {
             assignee: a.view.assignee.clone(),
             kind: a.view.kind,
             remaining_ms,
-            before_status: !a.status_applied,
+            before_status: !a.heard,
         };
         let owner = a.view.owner;
         let deadline_ms = TASK_CANCEL_DEADLINE_MS.max(if create_waits { remaining_ms } else { 0 });
@@ -782,7 +793,7 @@ impl Engine {
             return Err(CancelError::UnknownTask);
         };
         a.view.cancel_requested = true;
-        let view = a.view.clone();
+        let view = a.view();
         self.request(
             owner,
             payload,
@@ -808,15 +819,13 @@ impl Engine {
                 o.forget_at()
             }
         });
-        let authored = self.authored.values().filter_map(|a| {
-            let forget = if self.has_request(a.view.id, Purpose::Create)
-                || self.has_request(a.view.id, Purpose::Cancel)
-            {
-                None
-            } else {
-                a.forget_at()
-            };
-            [a.grace_until, forget].into_iter().flatten().min()
+        let authored = self.authored.values().filter_map(|a| match a.phase {
+            Phase::Live { grace_until } => grace_until,
+            Phase::Lost { .. } | Phase::Done { .. } => {
+                let waits = self.has_request(a.view.id, Purpose::Create)
+                    || self.has_request(a.view.id, Purpose::Cancel);
+                a.forget_at().filter(|_| !waits)
+            }
         });
         entities.chain(owned).chain(authored).min()
     }
@@ -862,7 +871,7 @@ impl Engine {
         let silent: Vec<TaskId> = self
             .authored
             .values()
-            .filter(|a| a.may_become_lost() && a.grace_until.is_some_and(|t| t <= now))
+            .filter(|a| matches!(a.phase, Phase::Live { grace_until: Some(t) } if t <= now))
             .map(|a| a.view.id)
             .collect();
         for id in silent {
@@ -1164,11 +1173,7 @@ impl Engine {
     }
 
     fn request_timed_out(&mut self, now: Time, tag: RequestTag) {
-        if tag.purpose == Purpose::Create
-            && self
-                .authored
-                .get(&tag.task)
-                .is_some_and(|a| !a.status_applied)
+        if tag.purpose == Purpose::Create && self.authored.get(&tag.task).is_some_and(|a| !a.heard)
         {
             self.make_lost(now, tag.task);
         }
@@ -1178,13 +1183,11 @@ impl Engine {
         let Some(a) = self.authored.get_mut(&id) else {
             return;
         };
-        if !a.may_become_lost() {
+        let Phase::Live { .. } = a.phase else {
             return;
-        }
-        a.lost_at = Some(now);
-        a.grace_until = None;
-        a.view.lost = true;
-        let view = a.view.clone();
+        };
+        a.phase = Phase::Lost { since: now };
+        let view = a.view();
         self.event(Event::TaskLost(view));
     }
 
@@ -1204,7 +1207,7 @@ impl Engine {
             && status.kind == a.view.kind;
         let refused = if !consistent {
             Some(StatusDrop::Inconsistent)
-        } else if a.done_at.is_some() {
+        } else if let Phase::Done { .. } = a.phase {
             Some(StatusDrop::AfterDone)
         } else if status.state.rank() < a.view.state.rank() {
             Some(StatusDrop::Behind)
@@ -1215,23 +1218,21 @@ impl Engine {
             self.diagnose(Diagnostic::StatusDropped { task, src, reason });
             return;
         }
-        let was_lost = a.lost_at.is_some();
+        let was_lost = matches!(a.phase, Phase::Lost { .. });
         let changed = was_lost || a.view.state != status.state || a.view.detail != status.detail;
-        let first = !a.status_applied;
-        a.status_applied = true;
+        let first = !a.heard;
+        a.heard = true;
         a.view.state = status.state;
         a.view.detail = status.detail;
-        if was_lost {
-            a.lost_at = None;
-            a.view.lost = false;
-            a.grace_until = (!self.reachable.contains(&a.view.owner))
-                .then(|| now.plus_millis(TASK_LOST_GRACE_MS));
-        }
         if status.state.is_done() {
-            a.done_at = Some(now);
-            a.grace_until = None;
+            a.phase = Phase::Done { at: now };
+        } else if was_lost {
+            a.phase = Phase::Live {
+                grace_until: (!self.reachable.contains(&a.view.owner))
+                    .then(|| now.plus_millis(TASK_LOST_GRACE_MS)),
+            };
         }
-        let view = changed.then(|| a.view.clone());
+        let view = changed.then(|| a.view());
         if first {
             self.abandon(RequestTag {
                 task: status.task,
