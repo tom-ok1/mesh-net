@@ -142,8 +142,9 @@ fn tests(sources: &BTreeMap<String, String>) -> Result<Vec<Test>, Failure> {
 
 /// The tests of the base the tree weakens, one line each: gone, ignored now, expecting
 /// a panic now, or compiled now under a cfg the base did not have. A test of the base is
-/// paired with one of the tree by its name, in its module first, then in its file, then
-/// in any file, so moving a test passes: first with one in the same state, then with one
+/// paired with one of the tree of its name in its module while one is left there, so a
+/// test that stays is compared with itself; then in its file, then in any file, so moving
+/// a test passes. In each place it pairs first with one in the same state, then with one
 /// it would not weaken, then with any.
 fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
     let same_module: fn(&Test, &Test) -> bool =
@@ -157,8 +158,8 @@ fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
     let mut left: Vec<&Test> = after.iter().collect();
     let mut unmatched: Vec<&Test> = before.iter().collect();
     let mut found: Vec<(&Test, String)> = Vec::new();
-    for state in [same_state, not_weaker, any] {
-        for place in [same_module, same_file, same_name] {
+    for place in [same_module, same_file, same_name] {
+        for state in [same_state, not_weaker, any] {
             unmatched.retain(|b| {
                 let Some(k) = left.iter().position(|a| place(b, a) && state(b, a)) else {
                     return true;
@@ -171,10 +172,18 @@ fn weakened(before: &[Test], after: &[Test]) -> Vec<String> {
         }
     }
     found.extend(unmatched.into_iter().map(|b| (b, "is gone".to_owned())));
-    found.sort_by(|(x, _), (y, _)| (&x.file, &x.name).cmp(&(&y.file, &y.name)));
+    found.sort_by(|(x, _), (y, _)| {
+        (&x.file, &x.module, &x.name).cmp(&(&y.file, &y.module, &y.name))
+    });
     found
         .into_iter()
-        .map(|(test, how)| format!("  - R-101: {}: test `{}` {how}", test.file, test.name))
+        .map(|(test, how)| {
+            let path = match test.module.as_str() {
+                "" => test.name.clone(),
+                module => format!("{module}::{}", test.name),
+            };
+            format!("  - R-101: {}: test `{path}` {how}", test.file)
+        })
         .collect()
 }
 
@@ -1218,7 +1227,7 @@ mod tests {
             &[("a/src/lib.rs", &module("any()"))],
         );
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("`holds`") && problems[0].contains("cfg(any())"));
+        assert!(problems[0].contains("`tests::holds`") && problems[0].contains("cfg(any())"));
     }
 
     #[test]
