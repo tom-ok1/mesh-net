@@ -17,12 +17,13 @@
 //! a second; and the 9 600 bit/s path with no publishes, node 0 sending node 1 one
 //! notification of 60 KiB, which takes about a minute to cross (L19).
 //!
-//! And a path with room, 10 or 100 Mbit/s each way, held to what a link is to do with
-//! it: under a load of five sixths of the rate each way nine publishes in ten and more
-//! arrive, and under a load above the rate the link stays up and each node still hears
-//! four fifths of the rate and more, fresh. The two nodes and the relay share one
-//! thread, which carries 100 Mbit/s each way only in a release build, so the tests at
-//! that rate are ignored by default.
+//! And a path with room, held to what a link is to do with it: under a load above the
+//! rate, at 10 or 100 Mbit/s each way, the link stays up and each node still hears four
+//! fifths of the rate and more, fresh; under a load of five sixths of the rate, at
+//! 100 Mbit/s, nine publishes in ten and more arrive (at 10 Mbit/s the line of
+//! `line_capacity.rs` holds that of each of its links). The two nodes and the relay
+//! share one thread, which carries 100 Mbit/s each way only in a release build, so the
+//! tests at that rate are ignored by default.
 
 mod common;
 
@@ -415,12 +416,6 @@ async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestR
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
     Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_quic_link_at_10_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole_and_stays_up()
--> TestResult {
-    carries_a_load_within_its_rate_whole(SLOWER_BPS).await
 }
 
 #[tokio::test(flavor = "current_thread")]
