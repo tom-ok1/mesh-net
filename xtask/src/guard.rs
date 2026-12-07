@@ -16,7 +16,9 @@ const APPROVAL_LABEL: &str = "weakening-approved";
 /// A test of a tree: a function under `#[test]`, `#[tokio::test]` or `#[rstest]` in a
 /// file that a target `cargo test` tests compiles, once for each way from the root of a
 /// target to its file. `module` names the inline modules of its file it is declared in.
-/// A test a macro defines is named after the macro's fragment, `$name`. `cfgs` are the
+/// A test declared in the body of a `macro_rules!` is named after the macro and its own
+/// name, `cell!$name` or `cell!holds`: only an invocation makes it a test of a module, as
+/// many times as it is invoked, so it pairs with tests of that macro only. `cfgs` are the
 /// `#[cfg]` predicates it is compiled under on that way but `test`: its own, its
 /// modules', those of the declarations that load its file, and the `required-features`
 /// of its target.
@@ -500,10 +502,12 @@ fn normalize(path: &str) -> String {
 }
 
 /// A bracket open in a file being parsed: an inline module, a function body, the body of
-/// the test at `test` in [`Parsed::tests`], or any other.
+/// the test at `test` in [`Parsed::tests`], the body of the `macro_rules!` named
+/// `template`, or any other.
 #[derive(Default)]
 struct Scope {
     module: Option<String>,
+    template: Option<String>,
     cfgs: BTreeSet<String>,
     function: bool,
     test: Option<usize>,
@@ -614,8 +618,8 @@ impl<'a> Parser<'_, 'a> {
     }
 
     /// Reads the item that may start at `i` under the attributes read: a test or another
-    /// function, an inline module, a `mod name;` or a macro invocation. Returns where
-    /// reading goes on.
+    /// function, a `macro_rules!`, an inline module, a `mod name;` or a macro invocation.
+    /// Returns where reading goes on.
     fn item(&mut self, i: usize) -> usize {
         let tokens = self.tokens;
         let start = after_qualifiers(tokens, i);
@@ -628,11 +632,13 @@ impl<'a> Parser<'_, 'a> {
         let attributes = std::mem::take(&mut self.attributes);
         match item {
             (Some(Token::Ident("fn")), Some(Token::Ident(name)), _) => {
+                let template = self.scopes.iter().rev().find_map(|s| s.template.as_ref());
+                let name = template.map_or_else(|| name.to_owned(), |t| format!("{t}!{name}"));
                 let owner = (!in_function && has(&attributes, &["test", "rstest"])).then(|| {
                     self.parsed.tests.push(Test {
                         file: self.file.to_owned(),
                         module: nesting(&self.scopes).join("::"),
-                        name: name.to_owned(),
+                        name,
                         ignored: has(&attributes, &["ignore"]),
                         should_panic: has(&attributes, &["should_panic"]),
                         cfgs: cfgs(&self.scopes, &attributes),
@@ -641,6 +647,15 @@ impl<'a> Parser<'_, 'a> {
                 });
                 self.body = Some((self.scopes.len(), owner));
                 start + 2
+            }
+            (Some(Token::Ident("macro_rules")), Some(Token::Punct('!')), Some(Token::Ident(name)))
+                if matches!(tokens.get(start + 3), Some(Token::Punct('(' | '[' | '{'))) =>
+            {
+                self.next = Some(Scope {
+                    template: Some(name.to_owned()),
+                    ..Scope::default()
+                });
+                start + 3
             }
             (Some(Token::Ident("mod")), Some(Token::Ident(name)), Some(Token::Punct('{'))) => {
                 self.next = Some(Scope {
