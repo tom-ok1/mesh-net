@@ -168,6 +168,31 @@ target, their callsites stay disabled for it, and a filter that names one is
 refused. The node holds no log level of its own. Its library, the
 service, installs nothing.
 
+## <a id="releases"></a>Releases and deployment
+
+`packaging/` holds what runs meshd on a Linux device: the systemd unit, the sysusers
+file of the user `meshd`, and the sample configuration. `cargo xtask dist` packs a
+release build of meshd with them, mesh.proto and the sample configurations into an
+archive. `cargo xtask deb` packs the same build as the Debian package
+`meshd_<version>-<revision>_<amd64|arm64>.deb`. The package installs meshd in
+`/usr/bin`, the unit with its binary path rewritten to `/usr/bin/meshd`, the sysusers
+file, and the rest under `/usr/share/doc/meshd`. It ships no `/etc/meshd/meshd.toml`,
+and its maintainer scripts never enable, start or restart meshd, an upgrade
+included. `release.yml` builds both for x86_64 and aarch64 Linux on Ubuntu 22.04,
+installs the package there, and attaches both, with the Python client, to a draft
+release of the tag.
+
+`deploy/ansible/apply.yml` deploys the package to the devices of a site over SSH,
+and a second run updates them. Each device makes its own seed. The issuer's seed and
+ledger stay on the controller, which issues each device's member record with
+`meshd issue`. Each device gets an `/etc/meshd/meshd.toml` that holds every record of
+the ledger and the other devices to dial, and `meshd check-config` accepts it before
+it replaces the old one. The devices are updated one at a time. meshd restarts only
+when it is not active, runs a binary dpkg replaced, or started before its
+configuration was written. A device that does not come up is rolled back, and the
+run stops. `deploy/test/e2e.sh` checks the package and the playbook on two systemd
+containers; `.github/workflows/deploy.yml` runs it.
+
 ## The messaging contract
 
 Embedders program against model's port `Messaging`, which messaging-node re-exports

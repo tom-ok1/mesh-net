@@ -158,6 +158,14 @@ the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
 `SupplementaryGroups=meshd` in the application's own unit. `examples/meshd.toml` in
 the archive holds every key of the configuration file at its default.
 
+On Debian or Ubuntu, the release's `meshd_$V-1_amd64.deb` or `meshd_$V-1_arm64.deb`
+installs the same files where the system keeps them, meshd in `/usr/bin`, and starts
+nothing. `cargo xtask deb` builds it from a checkout. To deploy a whole site from
+one machine over SSH, and to update it by running the same command again, use
+`deploy/ansible` (see deploy/ansible/README.md):
+
+    ansible-playbook -i site-a.yml deploy/ansible/apply.yml --become
+
 ### From Python
 
     pip install ./clients/python        # or the wheel of a release

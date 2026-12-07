@@ -6,7 +6,11 @@ docs/architecture.md, docs/rules.md and the code.
 ## Next
 
 - A first run of `release.yml`, which makes a draft release a person publishes, and
-  of the unit under systemd; a container image, reload, status as JSON and per link.
+  of `deploy.yml`, which deploys the package to two systemd devices with
+  `deploy/ansible`.
+- Member records that meshd takes without a restart. meshd reads them when it
+  starts, so a device that joins a site restarts every other device's meshd.
+- A container image.
 
 ## Future (not scheduled)
 
