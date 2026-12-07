@@ -7,10 +7,10 @@ use std::time::Duration;
 use messaging_identity::Membership;
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, NoBeacon, Preference, Transport,
+    LinkReceiver, LinkSender, Preference, Transport,
 };
 use messaging_proto::{
-    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, DialFailure, DialTarget, LANES,
+    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, Dial, DialFailure, DialTarget, LANES,
     LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, PublishDrop, Refused,
     Sending, StaticId, Timeout, Unroutable,
 };
@@ -336,9 +336,11 @@ struct Outbox {
 
 type AnnounceBatch = Vec<(Attachment, Vec<u8>)>;
 
-struct Beaconing<B> {
-    beacon: Arc<B>,
-    announcements: Option<mpsc::Sender<AnnounceBatch>>,
+enum Phase {
+    Idle,
+    Running {
+        announcements: mpsc::Sender<AnnounceBatch>,
+    },
 }
 
 fn id_of(attachment: Attachment) -> AttachmentId {
@@ -353,20 +355,19 @@ fn preference_of(preference: Preference) -> messaging_proto::Preference {
     messaging_proto::Preference::from_raw(preference.value())
 }
 
-pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
+pub struct LinkRuntime<T: Transport, B> {
     core: Core,
     transport: Arc<T>,
+    beacon: Arc<B>,
     dial: BTreeMap<StaticId, T::Addr>,
-    beaconing: Option<Beaconing<B>>,
+    phase: Phase,
     config: RuntimeConfig,
     clock: Clock,
     tasks: Supervisor<()>,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
     inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
     links: BTreeMap<LinkId, Attached<T::Sender>>,
-    started: bool,
     notices: mpsc::Sender<Notice>,
-    notices_rx: Option<Notices>,
     notices_dropped: u64,
     announcements_dropped: u64,
     frames_handed_at_link_end: u64,
@@ -624,40 +625,15 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     }
 }
 
-impl<T: Transport> LinkRuntime<T> {
-    #[must_use]
-    pub fn new(core: Core, transport: T, dial: Vec<T::Addr>, config: RuntimeConfig) -> Self {
-        Self::build(core, transport, dial, None, config)
-    }
-}
-
 impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     #[must_use]
-    pub fn with_beacon(
-        core: Core,
-        transport: T,
-        dial: Vec<T::Addr>,
-        beacon: B,
-        config: RuntimeConfig,
-    ) -> Self {
-        let beaconing = Beaconing {
-            beacon: Arc::new(beacon),
-            announcements: None,
-        };
-        Self::build(core, transport, dial, Some(beaconing), config)
-    }
-
-    pub fn take_notices(&mut self) -> Option<Notices> {
-        self.notices_rx.take()
-    }
-
-    fn build(
+    pub fn new(
         mut core: Core,
         transport: T,
+        beacon: B,
         dial: Vec<T::Addr>,
-        beaconing: Option<Beaconing<B>>,
         config: RuntimeConfig,
-    ) -> Self {
+    ) -> (Self, Notices) {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let clock = Clock::start();
@@ -671,20 +647,19 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             node = %core.node_id(),
             run = core.run().as_raw(),
         );
-        Self {
+        let runtime = Self {
             core,
             transport: Arc::new(transport),
+            beacon: Arc::new(beacon),
             dial,
-            beaconing,
+            phase: Phase::Idle,
             config,
             clock,
             tasks: Supervisor::new(span.clone()),
             events,
             inbox,
             links: BTreeMap::new(),
-            started: false,
             notices,
-            notices_rx: Some(Notices { inner: notices_rx }),
             notices_dropped: 0,
             announcements_dropped: 0,
             frames_handed_at_link_end: 0,
@@ -692,11 +667,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             requests: BTreeMap::new(),
             timed_out: BTreeMap::new(),
             ending: BTreeMap::new(),
-        }
+        };
+        (runtime, Notices { inner: notices_rx })
     }
 
     async fn drive(&mut self) -> Result<Event, RuntimeError> {
-        if !self.started {
+        if matches!(self.phase, Phase::Idle) {
             self.start();
         }
         loop {
@@ -804,26 +780,23 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn start(&mut self) {
-        self.started = true;
+        let (announcements, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
+        self.phase = Phase::Running { announcements };
         self.tasks.spawn(accept_loop(
             Arc::clone(&self.transport),
             self.events.clone(),
         ));
-        if let Some(beaconing) = &mut self.beaconing {
-            let (announce_tx, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
-            beaconing.announcements = Some(announce_tx);
-            self.tasks
-                .spawn(beacon_send_loop(Arc::clone(&beaconing.beacon), announce_rx));
-            self.tasks.spawn(beacon_recv_loop(
-                Arc::clone(&beaconing.beacon),
-                self.events.clone(),
-            ));
-            self.tasks.spawn(beacon_rescan_loop(
-                Arc::clone(&beaconing.beacon),
-                self.clock,
-                self.config.interface_poll_ms,
-            ));
-        }
+        self.tasks
+            .spawn(beacon_send_loop(Arc::clone(&self.beacon), announce_rx));
+        self.tasks.spawn(beacon_recv_loop(
+            Arc::clone(&self.beacon),
+            self.events.clone(),
+        ));
+        self.tasks.spawn(beacon_rescan_loop(
+            Arc::clone(&self.beacon),
+            self.clock,
+            self.config.interface_poll_ms,
+        ));
         self.flush();
     }
 
@@ -964,7 +937,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn flush(&mut self) {
-        if !self.started {
+        if matches!(self.phase, Phase::Idle) {
             return;
         }
         loop {
@@ -994,37 +967,25 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     attachment: id,
                     bytes,
                 } => batch.push((attachment_of(id), bytes)),
-                CoreOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => self.dial(target, attachment, addr.as_deref()),
+                CoreOutput::Dial(dial) => self.dial(dial),
             }
         }
-        let queue = self
-            .beaconing
-            .as_ref()
-            .and_then(|beaconing| beaconing.announcements.as_ref());
         if !batch.is_empty()
-            && let Some(queue) = queue
-            && queue.try_send(batch).is_err()
+            && let Phase::Running { announcements } = &self.phase
+            && announcements.try_send(batch).is_err()
         {
             self.announcements_dropped += 1;
         }
         progressed
     }
 
-    fn dial(&mut self, target: DialTarget, attachment: Option<AttachmentId>, addr: Option<&[u8]>) {
-        let decoded = match (target, attachment, addr) {
-            (DialTarget::Static(id), _, _) => self.dial.get(&id).cloned(),
-            (DialTarget::Peer(_), Some(attachment), Some(bytes)) => {
-                self.beaconing.as_ref().and_then(|beaconing| {
-                    beaconing
-                        .beacon
-                        .decode_addr(attachment_of(attachment), bytes)
-                })
-            }
-            (DialTarget::Peer(_), _, _) => None,
+    fn dial(&mut self, dial: Dial) {
+        let target = dial.target();
+        let decoded = match dial {
+            Dial::Static(id) => self.dial.get(&id).cloned(),
+            Dial::Peer {
+                attachment, addr, ..
+            } => self.beacon.decode_addr(attachment_of(attachment), &addr),
         };
         let Some(addr) = decoded else {
             warn!(

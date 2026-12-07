@@ -5,12 +5,10 @@ mod typed;
 mod types;
 pub mod wire;
 
-pub use diagnostic::{
-    AnswerDrop, CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop,
-};
+pub use diagnostic::{CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop};
 pub use engine::{
     CancelError, Counters, CreateError, Engine, EntityRecord, Event, NewEntity, NewTask, Output,
-    PublishError, Purpose, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,
+    PublishError, Purpose, Reply, RequestTag, SubscribeError, TASK_CANCEL_DEADLINE_MS,
     TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskView, UpdateError,
 };
 pub use model::{MAX_SUBSCRIPTIONS, Pattern, Topic};

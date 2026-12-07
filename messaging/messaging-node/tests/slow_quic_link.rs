@@ -34,7 +34,7 @@ use std::time::Duration;
 use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link::{LaneSender, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
-use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
+use messaging_node::{Discovery, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
 use tokio::net::UdpSocket;
 
 const RATE_BPS: u64 = 9_600;
@@ -216,22 +216,20 @@ async fn play(load: Load) -> TestResult<Seen> {
     let front = UdpSocket::bind("127.0.0.1:0").await?;
     let back = UdpSocket::bind("127.0.0.1:0").await?;
 
-    let mut config_b = NodeConfig::new(
-        seeds[1],
-        "127.0.0.1:0".parse()?,
-        MESH,
-        issuer(),
-        members.clone(),
-    );
-    config_b.discovery = Discovery::Off;
-    let b = messaging_node::start(config_b)?;
-    let mut config_a = NodeConfig::new(seeds[0], "127.0.0.1:0".parse()?, MESH, issuer(), members);
-    config_a.discovery = Discovery::Off;
-    config_a.dial = vec![front.local_addr()?];
-    let a = messaging_node::start(config_a)?;
+    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_b.discovery = Discovery::Off;
+    let (b, b_local) = messaging_node::start(
+        &MeshConfig::new(seeds[1], MESH, issuer(), members.clone()),
+        quic_b,
+    )?;
+    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_a.discovery = Discovery::Off;
+    quic_a.dial = vec![front.local_addr()?];
+    let (a, _) =
+        messaging_node::start(&MeshConfig::new(seeds[0], MESH, issuer(), members), quic_a)?;
 
     let a_addr = Mutex::new(None);
-    let b_addr = Mutex::new(Some(b.local_addr));
+    let b_addr = Mutex::new(Some(b_local));
     let b_seen = Mutex::new(None);
     let air = Air::new();
     air.set_shape(0, 1, load.shape);

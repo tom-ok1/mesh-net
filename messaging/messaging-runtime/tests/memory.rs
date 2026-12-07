@@ -12,13 +12,14 @@ use std::time::Duration;
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, NoBeacon, PeerKey, Preference,
+    Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
     MAX_OPEN_CHANNELS, ORDERED, PeeringConfig, Run, Time,
 };
-use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
+use messaging_runtime::{LinkRuntime, Notice, Notices, RuntimeConfig};
 use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
 use model::{
     CandidateSource, CandidateState, ChannelId, Event, LinkOrigin, Messaging, NextEvent, Pattern,
@@ -549,7 +550,11 @@ struct Plan {
 impl Plan {
     /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
     /// links.
-    fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
+    fn runtime(
+        &self,
+        i: usize,
+        run: u64,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         let seed = *self.seeds.get(i).ok_or("no such node")?;
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         self.net
@@ -581,7 +586,9 @@ impl Plan {
             .filter(|(from, _)| *from == i)
             .map(|(_, to)| *to)
             .collect();
-        Ok(LinkRuntime::new(core, transport, dial, self.runtime))
+        let (runtime, _) =
+            LinkRuntime::new(core, transport, NoBeacon::default(), dial, self.runtime);
+        Ok(runtime)
     }
 }
 
@@ -1477,10 +1484,15 @@ impl Segment {
     }
 
     fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        self.start_with(i, Spec::on_attachment_1(start_seq))
+        let (runtime, _) = self.start_with(i, Spec::on_attachment_1(start_seq))?;
+        Ok(runtime)
     }
 
-    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+    fn start_with(
+        &self,
+        i: usize,
+        spec: Spec,
+    ) -> TestResult<(LinkRuntime<MemTransport, MemBeacon>, Notices)> {
         let (events, rx) = mpsc::unbounded_channel();
         self.bus.lock().map_err(|_| "poisoned")?.members.insert(
             i,
@@ -1503,24 +1515,30 @@ impl Segment {
             max_neighbors: spec.max_neighbors,
             ..FAST_PEERING
         };
-        Ok(LinkRuntime::with_beacon(
+        Ok(LinkRuntime::new(
             self.core(i, peering, spec.start_seq)?,
             self.transport(i)?,
-            spec.dial,
             beacon,
+            spec.dial,
             RuntimeConfig {
                 interface_poll_ms: spec.interface_poll_ms,
             },
         ))
     }
 
-    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
+    fn start_plain(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+        let (runtime, _) = LinkRuntime::new(
             self.core(i, PeeringConfig::default(), 1)?,
             self.transport(i)?,
+            NoBeacon::default(),
             dial,
             RuntimeConfig::default(),
-        ))
+        );
+        Ok(runtime)
     }
 
     fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {
@@ -1583,8 +1601,8 @@ async fn attachment_events_reach_discovery() -> TestResult {
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, quiet(vec![1])).unwrap());
-    running.start(segment.start_with(1, quiet(Vec::new())).unwrap());
+    running.start(segment.start_with(0, quiet(vec![1])).unwrap().0);
+    running.start(segment.start_with(1, quiet(Vec::new())).unwrap().0);
     let (id0, id1) = (segment.ids[0], segment.ids[1]);
     assert!(
         !running
@@ -1641,8 +1659,8 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2])).unwrap());
-    running.start(segment.start_with(1, on(vec![2])).unwrap());
+    running.start(segment.start_with(0, on(vec![1, 2])).unwrap().0);
+    running.start(segment.start_with(1, on(vec![2])).unwrap().0);
     let peer = segment.ids[1];
     assert!(
         running
@@ -1687,8 +1705,12 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?);
-    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?);
+    running.start(
+        segment
+            .start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?
+            .0,
+    );
+    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?.0);
     let peer = segment.ids[1];
     assert!(
         running
@@ -1729,7 +1751,7 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
 async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -> TestResult {
     let segment = Segment::new(4).unwrap();
     let ids = segment.ids.clone();
-    let mut r0 = segment
+    let (r0, mut notices) = segment
         .start_with(
             0,
             Spec {
@@ -1740,8 +1762,6 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
             },
         )
         .unwrap();
-    let mut notices = r0.take_notices().unwrap();
-    assert!(r0.take_notices().is_none(), "notices taken twice");
     let mut running = Running::default();
     running.start(r0);
     running.start(segment.start_plain(1, vec![0]).unwrap());
@@ -1789,7 +1809,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     let n = 12;
     let segment = Segment::new(n).unwrap();
     let ids = segment.ids.clone();
-    let mut r0 = segment
+    let (r0, mut notices) = segment
         .start_with(
             0,
             Spec {
@@ -1799,7 +1819,6 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
             },
         )
         .unwrap();
-    let mut notices = r0.take_notices().unwrap();
     let mut running = Running::default();
     running.start(r0);
     running.start(segment.start_plain(1, vec![0]).unwrap());
@@ -1864,8 +1883,8 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
         ..Spec::on_attachment_1(1)
     };
     let mut running = Running::default();
-    running.start(segment.start_with(0, on((1..=20).collect())).unwrap());
-    running.start(segment.start_with(1, on(vec![20])).unwrap());
+    running.start(segment.start_with(0, on((1..=20).collect())).unwrap().0);
+    running.start(segment.start_with(1, on(vec![20])).unwrap().0);
     let id0 = segment.ids[0];
     assert!(
         running

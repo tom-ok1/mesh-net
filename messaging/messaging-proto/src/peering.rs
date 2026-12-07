@@ -132,6 +132,26 @@ pub enum DialTarget {
     Peer(NodeId),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dial {
+    Static(StaticId),
+    Peer {
+        peer: NodeId,
+        attachment: AttachmentId,
+        addr: Vec<u8>,
+    },
+}
+
+impl Dial {
+    #[must_use]
+    pub fn target(&self) -> DialTarget {
+        match self {
+            Dial::Static(id) => DialTarget::Static(*id),
+            Dial::Peer { peer, .. } => DialTarget::Peer(*peer),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     Dialed(DialTarget),
@@ -144,11 +164,7 @@ pub(crate) enum PeeringOutput {
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
-    },
+    Dial(Dial),
     Close {
         link: LinkId,
     },

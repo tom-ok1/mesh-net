@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, NoBeacon, PeerKey,
     Preference, Transport,
 };
 use messaging_proto::{
@@ -306,7 +306,11 @@ impl Plan {
         )?)
     }
 
-    fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
+    fn plain(
+        &self,
+        i: usize,
+        dial: Vec<usize>,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         self.plain_with(i, dial, self.config)
     }
 
@@ -315,27 +319,35 @@ impl Plan {
         i: usize,
         dial: Vec<usize>,
         config: Config,
-    ) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
+        let (runtime, _) = LinkRuntime::new(
             self.core(i, config, FAST_PEERING)?,
             self.transport(i)?,
+            NoBeacon::default(),
             dial,
             RuntimeConfig::default(),
-        ))
+        );
+        Ok(runtime)
     }
 
     /// Node `i`, which refuses links beyond `max_neighbors`.
-    fn limited(&self, i: usize, max_neighbors: usize) -> TestResult<LinkRuntime<MemTransport>> {
+    fn limited(
+        &self,
+        i: usize,
+        max_neighbors: usize,
+    ) -> TestResult<LinkRuntime<MemTransport, NoBeacon<usize>>> {
         let config = PeeringConfig {
             max_neighbors,
             ..FAST_PEERING
         };
-        Ok(LinkRuntime::new(
+        let (runtime, _) = LinkRuntime::new(
             self.core(i, self.config, config)?,
             self.transport(i)?,
+            NoBeacon::default(),
             Vec::new(),
             RuntimeConfig::default(),
-        ))
+        );
+        Ok(runtime)
     }
 }
 

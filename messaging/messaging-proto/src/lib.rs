@@ -27,7 +27,7 @@ pub use node::{
     TooManySubscriptions,
 };
 pub use peering::{
-    AttachmentId, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
+    AttachmentId, Dial, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,
 };
 pub use seq::MAX_SEQ;
 pub use time::Time;

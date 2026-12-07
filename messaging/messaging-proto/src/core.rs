@@ -15,8 +15,8 @@ use crate::node::{
     self, CloseReason, LinkId, Node, Preference, Run, Sending, TooManySubscriptions,
 };
 use crate::peering::{
-    AttachmentId, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
-    StaticId,
+    AttachmentId, Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
+    PeeringOutput, StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
@@ -32,11 +32,7 @@ pub enum CoreOutput {
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
-    },
+    Dial(Dial),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,17 +462,7 @@ impl Core {
                 PeeringOutput::Announce { attachment, bytes } => self
                     .outputs
                     .push_back(CoreOutput::Announce { attachment, bytes }),
-                PeeringOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => {
-                    self.outputs.push_back(CoreOutput::Dial {
-                        target,
-                        attachment,
-                        addr,
-                    });
-                }
+                PeeringOutput::Dial(dial) => self.outputs.push_back(CoreOutput::Dial(dial)),
             }
         }
         drained

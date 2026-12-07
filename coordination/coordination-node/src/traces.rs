@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_proto::{
-    AnswerDrop, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop, EntityId,
+    CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop, EntityId,
     EntityRecord, Event, Outcome, Purpose, RequestTag, StatusDrop, TaskId, TaskState, TaskView,
 };
 use model::{NodeId, RequestError, RequestId};
@@ -148,12 +148,12 @@ impl Traces {
                 reason = status_drop(*reason),
                 "status dropped"
             ),
-            Diagnostic::AnswerDropped { tag, reason } => warn!(
+            Diagnostic::AnswerDropped { tag } => warn!(
                 target: TARGET,
                 parent: &self.open_span(&tag.task),
                 task = %tag.task,
                 purpose = purpose(tag.purpose),
-                reason = answer_drop(*reason),
+                reason = "not-an-answer",
                 "answer dropped"
             ),
             Diagnostic::Undecodable {
@@ -340,13 +340,6 @@ fn status_drop(reason: StatusDrop) -> &'static str {
         StatusDrop::Inconsistent => "inconsistent",
         StatusDrop::Behind => "behind",
         StatusDrop::AfterDone => "after-done",
-    }
-}
-
-fn answer_drop(reason: AnswerDrop) -> &'static str {
-    match reason {
-        AnswerDrop::NotWaiting => "not-waiting",
-        AnswerDrop::NotAnAnswer => "not-an-answer",
     }
 }
 
