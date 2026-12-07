@@ -587,7 +587,7 @@ mod tests {
                     )),
                     state: pb::CandidateState::Waiting.into(),
                     retry_in_ms: Some(1_250),
-                    last_failure: pb::DialFailure::Unreachable.into(),
+                    last_failure: Some(pb::DialFailure::Unreachable.into()),
                 },
                 pb::PeerCandidate {
                     peer: Some(4),
@@ -617,7 +617,7 @@ mod tests {
                     "discovered": {"attachment": null},
                     "state": "CANDIDATE_STATE_FULL",
                     "retry_in_ms": null,
-                    "last_failure": "DIAL_FAILURE_UNSPECIFIED"
+                    "last_failure": null
                 },
                 {
                     "peer": null,
@@ -625,7 +625,7 @@ mod tests {
                     "discovered": null,
                     "state": "CANDIDATE_STATE_UNSPECIFIED",
                     "retry_in_ms": null,
-                    "last_failure": "DIAL_FAILURE_UNSPECIFIED"
+                    "last_failure": null
                 }
             ]})
         );

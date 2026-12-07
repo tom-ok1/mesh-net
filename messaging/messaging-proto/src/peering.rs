@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
-use model::PeerCandidate;
+use model::{DialFailure, PeerCandidate};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
@@ -130,12 +130,6 @@ pub struct StaticId(u32);
 pub enum DialTarget {
     Static(StaticId),
     Peer(NodeId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialFailure {
-    Unreachable,
-    Untrusted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

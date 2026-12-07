@@ -601,7 +601,7 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
                 )),
                 state: pb::CandidateState::Linked.into(),
                 retry_in_ms: None,
-                last_failure: pb::DialFailure::Unspecified.into(),
+                last_failure: None,
             }]
         );
         let none = a

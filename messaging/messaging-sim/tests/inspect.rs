@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use messaging_proto::{
-    CandidateFailure, CandidateSource, CandidateState, Config, Core, LinkId, LinkInfo, LinkOrigin,
+    CandidateSource, CandidateState, Config, Core, DialFailure, LinkId, LinkInfo, LinkOrigin,
     PeerCandidate, PeeringConfig, Route,
 };
 use messaging_sim::{Sim, Violation};
@@ -292,7 +292,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
 
             sim.disconnect(*links.first().ok_or("no link")?);
             let waiting = run_until_candidate(&mut sim, 0, 5_000, |c| {
-                c.last_failure == Some(CandidateFailure::Unreachable)
+                c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
             .ok_or("the cut address never waited after a failed dial")?;
@@ -322,7 +322,7 @@ fn a_static_address_whose_handshake_fails_for_a_key_says_so() -> Result<(), Stri
             sim.distrust(0, 1);
             sim.unsilence(link);
             let refused = run_until_candidate(&mut sim, 0, 5_000, |c| {
-                c.last_failure == Some(CandidateFailure::Untrusted)
+                c.last_failure == Some(DialFailure::Untrusted)
             })?
             .ok_or("the candidate never named the failed handshake")?;
             assert_eq!(refused.source, CandidateSource::Static { index: 0 });
@@ -402,7 +402,7 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
             let (low_id, high_id) = (id(&sim, low)?, id(&sim, high)?);
             let waiting = run_until_candidate(&mut sim, low, 5_000, |c| {
                 c.peer == Some(high_id)
-                    && c.last_failure == Some(CandidateFailure::Unreachable)
+                    && c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
             .ok_or("the lower id never waited to dial again a peer it could not reach")?;

@@ -8,7 +8,7 @@ mod topic;
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};
 pub use messaging::{
-    CandidateFailure, CandidateSource, CandidateState, Counters, LinkInfo, LinkOrigin, LinkSample,
+    CandidateSource, CandidateState, Counters, DialFailure, LinkInfo, LinkOrigin, LinkSample,
     LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route, RuntimeError,
     Status,
 };

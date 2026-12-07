@@ -426,8 +426,6 @@ enum CandidateState {
 
 // Why a dial failed.
 enum DialFailure {
-  // None has failed since the candidate was last reached, or since something it
-  // waited for (an address, an attachment) made it due again.
   DIAL_FAILURE_UNSPECIFIED = 0;
   // It reached no node.
   DIAL_FAILURE_UNREACHABLE = 1;
@@ -454,8 +452,10 @@ message PeerCandidate {
   // With CANDIDATE_STATE_WAITING only: how long until it is dialed, in
   // milliseconds; 0 when it is due.
   optional uint64 retry_in_ms = 5;
-  // Why its last dial failed.
-  DialFailure last_failure = 6;
+  // Why its last dial failed. Absent when none has failed since the candidate
+  // was last reached, or since something it waited for (an address, an
+  // attachment) made it due again.
+  optional DialFailure last_failure = 6;
 }
 
 // A static address of this node.

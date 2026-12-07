@@ -809,7 +809,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
             "discovered": null,
             "state": "CANDIDATE_STATE_LINKED",
             "retry_in_ms": null,
-            "last_failure": "DIAL_FAILURE_UNSPECIFIED"
+            "last_failure": null
         }]})
     );
 

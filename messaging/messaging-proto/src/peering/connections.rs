@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use messaging_wire::NodeId;
-use model::{CandidateFailure, CandidateSource, CandidateState, PeerCandidate};
+use model::{CandidateSource, CandidateState, PeerCandidate};
 
 use super::announcements::{Accepted, Known};
 use super::{
@@ -11,13 +11,6 @@ use super::{
 };
 use crate::node::{Link, LinkId, Links};
 use crate::time::Time;
-
-fn failure(why: DialFailure) -> CandidateFailure {
-    match why {
-        DialFailure::Unreachable => CandidateFailure::Unreachable,
-        DialFailure::Untrusted => CandidateFailure::Untrusted,
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Schedule {
@@ -351,7 +344,7 @@ impl Connections {
                 peer: self.last_reached.get(&id).copied(),
                 source: CandidateSource::Static { index: id.0 },
                 state: self.state(now, *target, known, links),
-                last_failure: schedule.failed.map(failure),
+                last_failure: schedule.failed,
             })
         });
         let discovered = known.peers().map(|peer| {
@@ -365,8 +358,7 @@ impl Connections {
                 last_failure: self
                     .targets
                     .get(&target)
-                    .and_then(|schedule| schedule.failed)
-                    .map(failure),
+                    .and_then(|schedule| schedule.failed),
             }
         });
         statics.chain(discovered).collect()
@@ -379,23 +371,13 @@ impl Connections {
                 DialTarget::Peer(_) | DialTarget::Static(_) => CandidateState::NotSelected,
             };
         };
-        if let Some(held) = self.held(target, known, links) {
-            return held;
-        }
-        if matches!(target, DialTarget::Peer(_)) && !self.has_room(links) {
-            return CandidateState::Full;
-        }
-        CandidateState::Waiting {
-            retry_in: Duration::from_millis(schedule.next_attempt.millis_since(now)),
-        }
+        self.held(target, known, links)
+            .unwrap_or_else(|| CandidateState::Waiting {
+                retry_in: Duration::from_millis(schedule.next_attempt.millis_since(now)),
+            })
     }
 
     fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
-        self.may_dial(target, known, links)
-            && (matches!(target, DialTarget::Static(_)) || self.has_room(links))
-    }
-
-    fn may_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
         self.held(target, known, links).is_none()
     }
 
@@ -415,6 +397,8 @@ impl Connections {
             Some(CandidateState::NotSelected)
         } else if !known.is_addressed(peer) {
             Some(CandidateState::NoAddress)
+        } else if !self.has_room(links) {
+            Some(CandidateState::Full)
         } else {
             None
         }

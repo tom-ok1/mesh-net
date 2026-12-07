@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
-    CancelError, CandidateFailure, CandidateSource, CandidateState, Cause, Counters, CreateError,
+    CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure,
     EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
     MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
     TaskId, TaskKind, TaskState, TaskView, UpdateError,
@@ -152,17 +152,16 @@ pub(crate) fn peer_candidate(candidate: PeerCandidate) -> pb::PeerCandidate {
         CandidateState::NoAddress => (pb::CandidateState::NoAddress, None),
         CandidateState::NotSelected => (pb::CandidateState::NotSelected, None),
     };
-    let last_failure = match candidate.last_failure {
-        None => pb::DialFailure::Unspecified,
-        Some(CandidateFailure::Unreachable) => pb::DialFailure::Unreachable,
-        Some(CandidateFailure::Untrusted) => pb::DialFailure::Untrusted,
-    };
+    let last_failure = candidate.last_failure.map(|why| match why {
+        DialFailure::Unreachable => pb::DialFailure::Unreachable,
+        DialFailure::Untrusted => pb::DialFailure::Untrusted,
+    });
     pb::PeerCandidate {
         peer: candidate.peer.map(node),
         source: Some(source),
         state: state.into(),
         retry_in_ms,
-        last_failure: last_failure.into(),
+        last_failure: last_failure.map(Into::into),
     }
 }
 
@@ -674,7 +673,7 @@ mod tests {
             state: CandidateState::Waiting {
                 retry_in: Duration::from_millis(1_250),
             },
-            last_failure: Some(CandidateFailure::Unreachable),
+            last_failure: Some(DialFailure::Unreachable),
         };
         assert_eq!(
             peer_candidate(unreached),
@@ -685,7 +684,7 @@ mod tests {
                 )),
                 state: pb::CandidateState::Waiting.into(),
                 retry_in_ms: Some(1_250),
-                last_failure: pb::DialFailure::Unreachable.into(),
+                last_failure: Some(pb::DialFailure::Unreachable.into()),
             }
         );
         let distrusted = PeerCandidate {
@@ -694,7 +693,7 @@ mod tests {
                 attachment: Some(0),
             },
             state: CandidateState::Dialing,
-            last_failure: Some(CandidateFailure::Untrusted),
+            last_failure: Some(DialFailure::Untrusted),
         };
         assert_eq!(
             peer_candidate(distrusted),
@@ -705,7 +704,7 @@ mod tests {
                 })),
                 state: pb::CandidateState::Dialing.into(),
                 retry_in_ms: None,
-                last_failure: pb::DialFailure::Untrusted.into(),
+                last_failure: Some(pb::DialFailure::Untrusted.into()),
             }
         );
         let linked = PeerCandidate {
@@ -713,10 +712,7 @@ mod tests {
             state: CandidateState::Linked,
             ..distrusted
         };
-        assert_eq!(
-            peer_candidate(linked).last_failure(),
-            pb::DialFailure::Unspecified
-        );
+        assert_eq!(peer_candidate(linked).last_failure, None);
     }
 
     #[test]

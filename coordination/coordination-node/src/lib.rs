@@ -25,7 +25,7 @@ pub use messaging_node::{
 };
 use messaging_node::{Discovery, NodeConfig};
 pub use model::{
-    CandidateFailure, CandidateSource, CandidateState, Counters as MessagingCounters, LinkInfo,
+    CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
     LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
     Status as MessagingStatus,
 };

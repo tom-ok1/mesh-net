@@ -6,15 +6,15 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::{Counters, LinkInfo, LinkStateRecord, PeerCandidate, Route};
+use model::{Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Route};
 
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
 use crate::node::{self, CloseReason, LinkId, Node, Run, Sending, TooManySubscriptions};
 use crate::peering::{
-    AttachmentId, DialFailure, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
-    PeeringOutput, StaticId,
+    AttachmentId, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+    StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;

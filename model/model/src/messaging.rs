@@ -81,7 +81,7 @@ pub struct PeerCandidate {
     pub peer: Option<NodeId>,
     pub source: CandidateSource,
     pub state: CandidateState,
-    pub last_failure: Option<CandidateFailure>,
+    pub last_failure: Option<DialFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub enum CandidateState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidateFailure {
+pub enum DialFailure {
     Unreachable,
     Untrusted,
 }
