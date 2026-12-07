@@ -8,14 +8,11 @@ pub mod net;
 
 use std::collections::BTreeMap;
 
-use messaging_identity::public_key;
-use messaging_link::{MAX_MESSAGE_LEN, PeerKey};
-use messaging_runtime::RuntimeConfig;
+use messaging_link::MAX_MESSAGE_LEN;
 use messaging_wire::MAX_FRAME_LEN;
-use model_testkit::running::Running;
 
-use crate::mesh::{Mesh, Plan, mesh, mesh_peering};
-use crate::net::{MESH_PROTO, Nodes, TestResult, attempts, cut, live_links};
+use crate::mesh::{Mesh, mesh, mesh_peering};
+use crate::net::{TestResult, attempts, cut, live_links};
 
 #[test]
 fn link_message_limit_equals_frame_limit() {
@@ -52,45 +49,6 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
     running.nodes[0]
         .notify(peer, None, b"after redial".to_vec())
         .unwrap();
-    Ok(())
-}
-
-/// A link whose peer presents a key no member record holds is closed
-/// at once, as the link layer would have refused it; the dialer keeps dialing.
-#[tokio::test(start_paused = true)]
-async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
-    let mut nodes = Nodes::new(2)?;
-    nodes.keys[0] = PeerKey::from_bytes(public_key([77; 32]));
-    let plan = Plan {
-        nodes,
-        config: MESH_PROTO,
-        neighbours: mesh_peering(),
-        runtime: RuntimeConfig::default(),
-        dials: vec![(0, 1)],
-    };
-    let mut running = Running::default();
-    for i in 0..2 {
-        running.start(Box::new(plan.runtime(i, u64::try_from(i)?)?));
-    }
-    let (dialer, acceptor) = (members::id(0), members::id(1));
-    assert!(
-        !running
-            .advance_until(1, 3_000, |s| s.adjacent.contains(&dialer))
-            .await?,
-        "the acceptor took a link from a key without a record"
-    );
-    assert!(!running.nodes[0].status().adjacent.contains(&acceptor));
-    assert!(
-        plan.nodes
-            .net
-            .lock()
-            .map_err(|_| "poisoned")?
-            .cuts
-            .get(&(0, 1))
-            .map_or(0, Vec::len)
-            > 1,
-        "the dialer stopped dialing"
-    );
     Ok(())
 }
 

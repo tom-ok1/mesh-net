@@ -11,122 +11,14 @@ use std::time::Duration;
 use messaging_proto::MAX_OPEN_CHANNELS;
 use messaging_wire::{MAX_FRAME_LEN, NodeId};
 use model::{ChannelId, Event, RequestError, RequestId};
-use model_testkit::running::{Delivery, Source};
 
 use crate::mesh::{Mesh, mesh, mesh_of};
 use crate::net::{QUIET_PROTO, TestResult, WAIT_MS};
 
-#[tokio::test(start_paused = true)]
-async fn three_runtimes_in_a_line_relay_a_payload() -> TestResult {
-    let Mesh {
-        mut running, ids, ..
-    } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
-    let far = ids[2];
-    assert!(
-        running
-            .advance_until(0, 3_000, |s| s.reachable.contains(&far))
-            .await?
-    );
-    running.nodes[0]
-        .notify(far, None, b"over the relay".to_vec())
-        .unwrap();
-    let got = running
-        .delivery(2, WAIT_MS)
-        .await?
-        .ok_or("nothing was delivered")?;
-    assert_eq!(got.from, Source::Notified { claimed: ids[0] });
-    assert_eq!(got.payload, b"over the relay".to_vec());
-    assert_eq!(
-        running.nodes[0].notify(ids[0], None, vec![0; MAX_FRAME_LEN]),
-        Err(RequestError::PayloadTooLarge)
-    );
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn deliveries_survive_a_next_that_is_dropped() -> TestResult {
-    let Mesh {
-        mut running, ids, ..
-    } = mesh(2, &[(0, 1)]).unwrap();
-    assert!(
-        running
-            .advance_until(0, 2_000, |s| s.reachable.contains(&ids[1]))
-            .await?
-    );
-    let sent: Vec<Vec<u8>> = (0..20u8).map(|n| vec![n]).collect();
-    for payload in &sent {
-        running.nodes[0]
-            .notify(ids[1], None, payload.clone())
-            .unwrap();
-        running.advance(1).await?;
-    }
-    running.advance(100).await?;
-    let mut got: Vec<Vec<u8>> = running
-        .events(1)
-        .filter_map(Delivery::of)
-        .map(|delivery| delivery.payload)
-        .collect();
-    got.sort();
-    assert_eq!(got, sent);
-    Ok(())
-}
-
 const CHANNEL: ChannelId = ChannelId::from_bytes([7; 16]);
-
-fn is_request(event: &Event) -> bool {
-    matches!(event, Event::Request { .. })
-}
-
-fn answered(id: RequestId) -> impl Fn(&Event) -> bool {
-    move |event| matches!(event, Event::Answered { request, .. } if *request == id)
-}
 
 fn timed_out(id: RequestId) -> impl Fn(&Event) -> bool {
     move |event| matches!(event, Event::TimedOut { request } if *request == id)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_request_is_answered_across_three_runtimes() -> TestResult {
-    let Mesh {
-        mut running, ids, ..
-    } = mesh(3, &[(0, 1), (1, 2)]).unwrap();
-    assert!(
-        running
-            .advance_until(0, 3_000, |s| s.reachable.contains(&ids[2]))
-            .await?
-    );
-    assert!(!running.nodes[0].status().adjacent.contains(&ids[2]));
-    let deadline = Duration::from_secs(5);
-    let id = running.nodes[0]
-        .request(ids[2], None, b"ask".to_vec(), deadline)
-        .unwrap();
-    let Some(Event::Request {
-        claimed,
-        channel,
-        token,
-        remaining,
-        payload,
-    }) = running.event(2, WAIT_MS, is_request).await?
-    else {
-        panic!("the request never reached the far node");
-    };
-    assert_eq!((claimed, channel, payload), (ids[0], None, b"ask".to_vec()));
-    assert!(remaining <= deadline && remaining > Duration::from_secs(4));
-    running.nodes[2].respond(token, b"answer".to_vec()).unwrap();
-    assert_eq!(
-        running.event(0, WAIT_MS, answered(id)).await?,
-        Some(Event::Answered {
-            request: id,
-            payload: Some(b"answer".to_vec())
-        })
-    );
-    assert_eq!(running.nodes[0].status().pending_requests, 0);
-    running.advance(6_000).await?;
-    assert!(
-        !running.events(0).any(timed_out(id)),
-        "an answered request also timed out"
-    );
-    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,281 +1,25 @@
 //! Runtimes on a segment, an in-memory beacon that carries the announcements of
 //! each node to the others on the same attachment, with tokio's clock paused:
-//! discovery without static dials, attachments that come and go, a second link to a
-//! peer heard on a preferred attachment, the neighbour limit, and the notices and
-//! announcements a node drops when its owner or its beacon cannot keep up.
+//! attachments that come and go, a second link to a peer heard on a preferred
+//! attachment, and the notices and announcements a node drops when its owner or its
+//! beacon cannot keep up.
 
 mod members;
 pub mod net;
+pub mod segment;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use messaging_link::{Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
-use messaging_proto::{Core, ORDERED, PeeringConfig};
-use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
+use messaging_link::Preference;
+use messaging_proto::ORDERED;
+use messaging_runtime::Notice;
 use model_testkit::running::Running;
-use tokio::sync::mpsc;
 
 use crate::net::{
-    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult, WAIT_MS, attempts,
-    data_begun_on_each, lane_logs_of, link_lane, live_links,
+    TestResult, WAIT_MS, attempts, data_begun_on_each, lane_logs_of, link_lane, live_links,
 };
-
-struct Member {
-    events: mpsc::UnboundedSender<BeaconEvent>,
-    wanted: BTreeSet<u32>,
-    reported: BTreeSet<u32>,
-    preferences: BTreeMap<u32, Preference>,
-    dialable: bool,
-    sent: BTreeMap<u32, u64>,
-    stalled: bool,
-}
-
-#[derive(Default)]
-struct Bus {
-    members: BTreeMap<usize, Member>,
-}
-
-struct MemBeacon {
-    me: usize,
-    bus: Arc<Mutex<Bus>>,
-    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
-}
-
-fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
-    let mut bytes = attachment.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&node.to_be_bytes());
-    bytes
-}
-
-impl Beacon for MemBeacon {
-    type Addr = usize;
-
-    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
-        let (scope, node) = bytes.split_at_checked(4)?;
-        if scope != attachment.index().to_be_bytes() {
-            return None;
-        }
-        Some(usize::from_be_bytes(node.try_into().ok()?))
-    }
-
-    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
-        let stalled = self
-            .bus
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
-            .members
-            .get(&self.me)
-            .is_some_and(|m| m.stalled);
-        if stalled {
-            std::future::pending::<()>().await;
-        }
-        let mut bus = self
-            .bus
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        let index = attachment.index();
-        let me = bus
-            .members
-            .get_mut(&self.me)
-            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
-        *me.sent.entry(index).or_default() += 1;
-        if !me.reported.contains(&index) {
-            return Ok(());
-        }
-        let hearers = bus
-            .members
-            .iter()
-            .filter(|(i, m)| **i != self.me && m.reported.contains(&index));
-        for (_, member) in hearers {
-            drop(member.events.send(BeaconEvent::Datagram {
-                attachment,
-                bytes: datagram.clone(),
-            }));
-        }
-        Ok(())
-    }
-
-    async fn rescan(&self) -> Result<(), LinkError> {
-        let mut bus = self
-            .bus
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        let me = bus
-            .members
-            .get_mut(&self.me)
-            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
-        for index in me.wanted.difference(&me.reported) {
-            let addrs = if me.dialable {
-                vec![addr_on(*index, self.me)]
-            } else {
-                Vec::new()
-            };
-            drop(me.events.send(BeaconEvent::AttachmentUp {
-                attachment: Attachment::from_index(*index),
-                addrs,
-                preference: me.preferences.get(index).copied().unwrap_or_default(),
-            }));
-        }
-        for index in me.reported.difference(&me.wanted) {
-            drop(me.events.send(BeaconEvent::AttachmentDown {
-                attachment: Attachment::from_index(*index),
-            }));
-        }
-        me.reported = me.wanted.clone();
-        Ok(())
-    }
-
-    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        self.rx
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))
-    }
-}
-
-struct Spec {
-    start_seq: u64,
-    attachments: Vec<u32>,
-    /// The preference the beacon reports each attachment with, the default if absent.
-    preferences: BTreeMap<u32, Preference>,
-    dialable: bool,
-    max_neighbors: usize,
-    dial: Vec<usize>,
-    interface_poll_ms: u64,
-}
-
-impl Spec {
-    fn on_attachment_1(start_seq: u64) -> Self {
-        Self {
-            start_seq,
-            attachments: vec![1],
-            preferences: BTreeMap::new(),
-            dialable: true,
-            max_neighbors: FAST_PEERING.max_neighbors,
-            dial: Vec::new(),
-            interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
-        }
-    }
-}
-
-struct Segment {
-    nodes: Nodes,
-    bus: Arc<Mutex<Bus>>,
-}
-
-impl Segment {
-    fn new(n: usize) -> TestResult<Self> {
-        Ok(Self {
-            nodes: Nodes::new(n)?,
-            bus: Arc::new(Mutex::new(Bus::default())),
-        })
-    }
-
-    fn core(&self, i: usize, peering: PeeringConfig, started_ms: u64) -> TestResult<Core> {
-        self.nodes
-            .core(i, u64::try_from(i)?, started_ms, MESH_PROTO, peering)
-    }
-
-    fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        self.start_with(i, Spec::on_attachment_1(start_seq))
-    }
-
-    fn start_with(&self, i: usize, spec: Spec) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
-        let (events, rx) = mpsc::unbounded_channel();
-        self.bus.lock().map_err(|_| "poisoned")?.members.insert(
-            i,
-            Member {
-                events,
-                wanted: spec.attachments.into_iter().collect(),
-                reported: BTreeSet::new(),
-                preferences: spec.preferences,
-                dialable: spec.dialable,
-                sent: BTreeMap::new(),
-                stalled: false,
-            },
-        );
-        let beacon = MemBeacon {
-            me: i,
-            bus: Arc::clone(&self.bus),
-            rx: tokio::sync::Mutex::new(rx),
-        };
-        let peering = PeeringConfig {
-            max_neighbors: spec.max_neighbors,
-            ..FAST_PEERING
-        };
-        Ok(LinkRuntime::with_beacon(
-            self.core(i, peering, spec.start_seq)?,
-            self.nodes.transport(i)?,
-            spec.dial,
-            beacon,
-            RuntimeConfig {
-                interface_poll_ms: spec.interface_poll_ms,
-            },
-        ))
-    }
-
-    fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
-        Ok(LinkRuntime::new(
-            self.core(i, PeeringConfig::default(), 1)?,
-            self.nodes.transport(i)?,
-            dial,
-            RuntimeConfig::default(),
-        ))
-    }
-
-    fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {
-        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
-        let member = bus.members.get_mut(&i).ok_or("no such member")?;
-        if up {
-            member.wanted.insert(attachment);
-        } else {
-            member.wanted.remove(&attachment);
-        }
-        Ok(())
-    }
-
-    /// Makes every later send of node `i`'s beacon wait forever.
-    fn stall_beacon(&self, i: usize) -> TestResult {
-        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
-        bus.members.get_mut(&i).ok_or("no such member")?.stalled = true;
-        Ok(())
-    }
-
-    fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {
-        let bus = self.bus.lock().map_err(|_| "poisoned")?;
-        let member = bus.members.get(&i).ok_or("no such member")?;
-        Ok(member.sent.get(&attachment).copied().unwrap_or(0))
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn runtimes_on_a_segment_find_each_other_without_static_dials() -> TestResult {
-    let segment = Segment::new(4).unwrap();
-    let mut running = Running::default();
-    for i in 0..4 {
-        running.start(Box::new(segment.start(i, 1).unwrap()));
-    }
-    let everyone = segment.nodes.ids.clone();
-    for i in 0..4 {
-        assert!(
-            running
-                .advance_until(i, 5_000, |s| {
-                    s.discovered.len() == 3
-                        && everyone
-                            .iter()
-                            .all(|id| *id == s.node_id || s.reachable.contains(id))
-                })
-                .await?,
-            "{:?} did not find and reach everyone",
-            running.nodes[i].status()
-        );
-    }
-    Ok(())
-}
+use crate::segment::{Segment, Spec};
 
 #[tokio::test(start_paused = true)]
 async fn attachment_events_reach_discovery() -> TestResult {
@@ -419,63 +163,6 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -> TestResult {
-    let segment = Segment::new(4).unwrap();
-    let ids = segment.nodes.ids.clone();
-    let mut r0 = segment
-        .start_with(
-            0,
-            Spec {
-                attachments: Vec::new(),
-                max_neighbors: 1,
-                dial: vec![3],
-                ..Spec::on_attachment_1(1)
-            },
-        )
-        .unwrap();
-    let mut notices = r0.take_notices().unwrap();
-    assert!(r0.take_notices().is_none(), "notices taken twice");
-    let mut running = Running::default();
-    running.start(Box::new(r0));
-    running.start(Box::new(segment.start_plain(1, vec![0]).unwrap()));
-    assert!(
-        running
-            .advance_until(0, 2_000, |s| s.adjacent == vec![ids[1]])
-            .await?
-    );
-    running.start(Box::new(segment.start_plain(2, vec![0]).unwrap()));
-    assert!(
-        running
-            .advance_until(0, 2_000, |s| s.links_refused > 0)
-            .await?,
-        "the second inbound link was not refused"
-    );
-    assert_eq!(
-        notices.next().await,
-        Some(Notice::LinkRefused { peer: ids[2] })
-    );
-    assert!(
-        running
-            .advance_until(0, 2_000, |s| s.links_refused >= 2)
-            .await?,
-        "a re-dial was not refused"
-    );
-    assert_eq!(running.nodes[0].status().adjacent, vec![ids[1]]);
-
-    running.start(Box::new(segment.start_plain(3, Vec::new()).unwrap()));
-    assert!(
-        running
-            .advance_until(0, 2_000, |s| s.adjacent.contains(&ids[3]))
-            .await?,
-        "the static link was refused at the limit"
-    );
-    let status = running.nodes[0].status();
-    assert!(status.adjacent.contains(&ids[1]));
-    assert!(!status.adjacent.contains(&ids[2]));
-    Ok(())
-}
-
 /// N5: a node at its neighbour limit whose owner does not read its
 /// notices counts every notice it could not queue, and drops no other.
 #[tokio::test(start_paused = true)]
@@ -494,6 +181,7 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
         )
         .unwrap();
     let mut notices = r0.take_notices().unwrap();
+    assert!(r0.take_notices().is_none(), "notices taken twice");
     let mut running = Running::default();
     running.start(Box::new(r0));
     running.start(Box::new(segment.start_plain(1, vec![0]).unwrap()));
@@ -514,7 +202,13 @@ async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult
     );
     let status = running.nodes[0].status();
     let mut read = 0u64;
-    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(1), notices.next()).await {
+    while let Ok(Some(notice)) =
+        tokio::time::timeout(Duration::from_millis(1), notices.next()).await
+    {
+        assert!(
+            matches!(notice, Notice::LinkRefused { peer } if ids[2..].contains(&peer)),
+            "{notice:?}"
+        );
         read += 1;
     }
     assert!(read > 0);

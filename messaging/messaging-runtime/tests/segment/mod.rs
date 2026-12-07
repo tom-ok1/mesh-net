@@ -1,0 +1,256 @@
+//! A segment: an in-memory beacon that carries the announcements of each node to
+//! the others on the same attachment, and the runtimes that discover each other on
+//! it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use messaging_link::{Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
+use messaging_proto::{Core, PeeringConfig};
+use messaging_runtime::{LinkRuntime, RuntimeConfig};
+use tokio::sync::mpsc;
+
+use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult};
+
+#[derive(Debug)]
+pub struct Member {
+    pub events: mpsc::UnboundedSender<BeaconEvent>,
+    pub wanted: BTreeSet<u32>,
+    pub reported: BTreeSet<u32>,
+    pub preferences: BTreeMap<u32, Preference>,
+    pub dialable: bool,
+    pub sent: BTreeMap<u32, u64>,
+    pub stalled: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Bus {
+    pub members: BTreeMap<usize, Member>,
+}
+
+#[derive(Debug)]
+pub struct MemBeacon {
+    pub me: usize,
+    pub bus: Arc<Mutex<Bus>>,
+    pub rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<BeaconEvent>>,
+}
+
+fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
+    let mut bytes = attachment.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&node.to_be_bytes());
+    bytes
+}
+
+impl Beacon for MemBeacon {
+    type Addr = usize;
+
+    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
+        let (scope, node) = bytes.split_at_checked(4)?;
+        if scope != attachment.index().to_be_bytes() {
+            return None;
+        }
+        Some(usize::from_be_bytes(node.try_into().ok()?))
+    }
+
+    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
+        let stalled = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
+            .members
+            .get(&self.me)
+            .is_some_and(|m| m.stalled);
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+        let mut bus = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        let index = attachment.index();
+        let me = bus
+            .members
+            .get_mut(&self.me)
+            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
+        *me.sent.entry(index).or_default() += 1;
+        if !me.reported.contains(&index) {
+            return Ok(());
+        }
+        let hearers = bus
+            .members
+            .iter()
+            .filter(|(i, m)| **i != self.me && m.reported.contains(&index));
+        for (_, member) in hearers {
+            drop(member.events.send(BeaconEvent::Datagram {
+                attachment,
+                bytes: datagram.clone(),
+            }));
+        }
+        Ok(())
+    }
+
+    async fn rescan(&self) -> Result<(), LinkError> {
+        let mut bus = self
+            .bus
+            .lock()
+            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
+        let me = bus
+            .members
+            .get_mut(&self.me)
+            .ok_or(LinkError::new(LinkErrorKind::Closed))?;
+        for index in me.wanted.difference(&me.reported) {
+            let addrs = if me.dialable {
+                vec![addr_on(*index, self.me)]
+            } else {
+                Vec::new()
+            };
+            drop(me.events.send(BeaconEvent::AttachmentUp {
+                attachment: Attachment::from_index(*index),
+                addrs,
+                preference: me.preferences.get(index).copied().unwrap_or_default(),
+            }));
+        }
+        for index in me.reported.difference(&me.wanted) {
+            drop(me.events.send(BeaconEvent::AttachmentDown {
+                attachment: Attachment::from_index(*index),
+            }));
+        }
+        me.reported = me.wanted.clone();
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<BeaconEvent, LinkError> {
+        self.rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(LinkError::new(LinkErrorKind::Closed))
+    }
+}
+
+#[derive(Debug)]
+pub struct Spec {
+    pub start_seq: u64,
+    pub attachments: Vec<u32>,
+    /// The preference the beacon reports each attachment with, the default if absent.
+    pub preferences: BTreeMap<u32, Preference>,
+    pub dialable: bool,
+    pub max_neighbors: usize,
+    pub dial: Vec<usize>,
+    pub interface_poll_ms: u64,
+}
+
+impl Spec {
+    #[must_use]
+    pub fn on_attachment_1(start_seq: u64) -> Self {
+        Self {
+            start_seq,
+            attachments: vec![1],
+            preferences: BTreeMap::new(),
+            dialable: true,
+            max_neighbors: FAST_PEERING.max_neighbors,
+            dial: Vec::new(),
+            interface_poll_ms: RuntimeConfig::default().interface_poll_ms,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Segment {
+    pub nodes: Nodes,
+    pub bus: Arc<Mutex<Bus>>,
+}
+
+impl Segment {
+    pub fn new(n: usize) -> TestResult<Self> {
+        Ok(Self {
+            nodes: Nodes::new(n)?,
+            bus: Arc::new(Mutex::new(Bus::default())),
+        })
+    }
+
+    pub fn core(&self, i: usize, peering: PeeringConfig, started_ms: u64) -> TestResult<Core> {
+        self.nodes
+            .core(i, u64::try_from(i)?, started_ms, MESH_PROTO, peering)
+    }
+
+    pub fn start(
+        &self,
+        i: usize,
+        start_seq: u64,
+    ) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+        self.start_with(i, Spec::on_attachment_1(start_seq))
+    }
+
+    pub fn start_with(
+        &self,
+        i: usize,
+        spec: Spec,
+    ) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
+        let (events, rx) = mpsc::unbounded_channel();
+        self.bus.lock().map_err(|_| "poisoned")?.members.insert(
+            i,
+            Member {
+                events,
+                wanted: spec.attachments.into_iter().collect(),
+                reported: BTreeSet::new(),
+                preferences: spec.preferences,
+                dialable: spec.dialable,
+                sent: BTreeMap::new(),
+                stalled: false,
+            },
+        );
+        let beacon = MemBeacon {
+            me: i,
+            bus: Arc::clone(&self.bus),
+            rx: tokio::sync::Mutex::new(rx),
+        };
+        let peering = PeeringConfig {
+            max_neighbors: spec.max_neighbors,
+            ..FAST_PEERING
+        };
+        Ok(LinkRuntime::with_beacon(
+            self.core(i, peering, spec.start_seq)?,
+            self.nodes.transport(i)?,
+            spec.dial,
+            beacon,
+            RuntimeConfig {
+                interface_poll_ms: spec.interface_poll_ms,
+            },
+        ))
+    }
+
+    pub fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
+        Ok(LinkRuntime::new(
+            self.core(i, PeeringConfig::default(), 1)?,
+            self.nodes.transport(i)?,
+            dial,
+            RuntimeConfig::default(),
+        ))
+    }
+
+    pub fn set_attachment(&self, i: usize, attachment: u32, up: bool) -> TestResult {
+        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get_mut(&i).ok_or("no such member")?;
+        if up {
+            member.wanted.insert(attachment);
+        } else {
+            member.wanted.remove(&attachment);
+        }
+        Ok(())
+    }
+
+    /// Makes every later send of node `i`'s beacon wait forever.
+    pub fn stall_beacon(&self, i: usize) -> TestResult {
+        let mut bus = self.bus.lock().map_err(|_| "poisoned")?;
+        bus.members.get_mut(&i).ok_or("no such member")?.stalled = true;
+        Ok(())
+    }
+
+    pub fn sent(&self, i: usize, attachment: u32) -> TestResult<u64> {
+        let bus = self.bus.lock().map_err(|_| "poisoned")?;
+        let member = bus.members.get(&i).ok_or("no such member")?;
+        Ok(member.sent.get(&attachment).copied().unwrap_or(0))
+    }
+}
