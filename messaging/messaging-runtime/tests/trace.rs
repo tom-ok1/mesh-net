@@ -4,30 +4,23 @@
 //! an in-memory transport with tokio's clock paused.
 
 mod members;
+pub mod net;
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use messaging_identity::{Membership, NodeKey, public_key};
-use messaging_link::{
-    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey,
-    Preference, Transport,
-};
-use messaging_proto::{
-    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS,
-    PeeringConfig, Run, Time,
-};
+use messaging_link::{LaneSender, Transport};
+use messaging_proto::{Config, Core, MAX_PENDING_REQUESTS, PeeringConfig};
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
-use messaging_wire::{Class, Data, Payload, Publish, PublishBody, Signature};
+use messaging_wire::{Class, Payload, Publish, PublishBody, Signature};
 use model::{ChannelId, Event, NodeId, Pattern, Topic};
 use model_testkit::capture::{Capture, Seen, SpanSeen};
 use model_testkit::running::Running;
-use tokio::sync::{mpsc, watch};
 use tracing::Level;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use crate::net::{
+    FAST_PEERING, MESH_PROTO, MemTransport, Nodes, QUIET_PROTO, TestResult, cut, data_len,
+    fail_dialed_sends_over, stall_dialed_links_of,
+};
 
 /// What the spans of the runtime say about where a span or an event was.
 trait RuntimeSpans {
@@ -49,265 +42,23 @@ impl RuntimeSpans for Seen {
     }
 }
 
-#[derive(Clone)]
-struct MemSender {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-    cut: watch::Receiver<bool>,
-    stalled: Arc<AtomicBool>,
-    fail_over: Arc<AtomicUsize>,
-}
-
-struct MemReceiver {
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cut: watch::Receiver<bool>,
-}
-
-impl LinkSender for MemSender {
-    type Lane = Self;
-
-    fn lane(&self, _lane: Lane) -> Self {
-        self.clone()
-    }
-}
-
-impl LaneSender for MemSender {
-    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
-        if *self.cut.borrow() {
-            return Err(LinkError::new(LinkErrorKind::Closed));
-        }
-        if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        if message.len() > self.fail_over.load(Ordering::SeqCst) {
-            return Err(LinkError::new(LinkErrorKind::Transport));
-        }
-        self.tx
-            .send(message)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))
-    }
-}
-
-impl LinkReceiver for MemReceiver {
-    async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-        if *self.cut.borrow() {
-            return Err(LinkError::new(LinkErrorKind::Closed));
-        }
-        tokio::select! {
-            message = self.rx.recv() => message.ok_or(LinkError::new(LinkErrorKind::Closed)),
-            _ = self.cut.wait_for(|cut| *cut) => Err(LinkError::new(LinkErrorKind::Closed)),
-        }
-    }
-}
-
-type MemLink = Link<MemSender, MemReceiver>;
-
-#[derive(Default)]
-struct Net {
-    inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
-    cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
-    stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
-    fail_overs: BTreeMap<usize, Vec<Arc<AtomicUsize>>>,
-}
-
-struct MemTransport {
-    me: usize,
-    keys: Vec<PeerKey>,
-    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<MemLink>>,
-    net: Arc<Mutex<Net>>,
-}
-
-impl Transport for MemTransport {
-    type Addr = usize;
-    type Sender = MemSender;
-    type Receiver = MemReceiver;
-
-    async fn accept(&self) -> Result<MemLink, LinkError> {
-        self.inbox
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))
-    }
-
-    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
-        let transport = || LinkError::new(LinkErrorKind::Transport);
-        let peer = *self.keys.get(*addr).ok_or_else(transport)?;
-        let me = *self.keys.get(self.me).ok_or_else(transport)?;
-        let (to_peer, from_me) = mpsc::unbounded_channel();
-        let (to_me, from_peer) = mpsc::unbounded_channel();
-        let (cut_tx, cut) = watch::channel(false);
-        let stalled = Arc::new(AtomicBool::new(false));
-        let fail_over = Arc::new(AtomicUsize::new(usize::MAX));
-        let mut net = self.net.lock().map_err(|_| transport())?;
-        let remote = Link {
-            peer: me,
-            attachment: None,
-            preference: Preference::default(),
-            sender: MemSender {
-                tx: to_me,
-                cut: cut.clone(),
-                stalled: Arc::new(AtomicBool::new(false)),
-                fail_over: Arc::new(AtomicUsize::new(usize::MAX)),
-            },
-            receiver: MemReceiver {
-                rx: from_me,
-                cut: cut.clone(),
-            },
-        };
-        net.inboxes
-            .get(addr)
-            .ok_or_else(transport)?
-            .send(remote)
-            .map_err(|_| transport())?;
-        let pair = (self.me.min(*addr), self.me.max(*addr));
-        net.cuts.entry(pair).or_default().push(cut_tx);
-        net.stalls
-            .entry(self.me)
-            .or_default()
-            .push(Arc::clone(&stalled));
-        net.fail_overs
-            .entry(self.me)
-            .or_default()
-            .push(Arc::clone(&fail_over));
-        Ok(Link {
-            peer,
-            attachment: None,
-            preference: Preference::default(),
-            sender: MemSender {
-                tx: to_peer,
-                cut: cut.clone(),
-                stalled,
-                fail_over,
-            },
-            receiver: MemReceiver { rx: from_peer, cut },
-        })
-    }
-}
-
-fn cut(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
-    let mut net = net.lock().map_err(|_| "poisoned")?;
-    for tx in net.cuts.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
-        tx.send_replace(true);
-    }
-    Ok(())
-}
-
-fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
-    let mut net = net.lock().map_err(|_| "poisoned")?;
-    for flag in net.stalls.remove(&dialer).unwrap_or_default() {
-        flag.store(true, Ordering::SeqCst);
-    }
-    Ok(())
-}
-
-/// From now on, every lane of the links `dialer` dialed fails to send a message longer
-/// than `over` bytes, with a transport error.
-fn fail_dialed_sends_over(net: &Arc<Mutex<Net>>, dialer: usize, over: usize) -> TestResult {
-    let net = net.lock().map_err(|_| "poisoned")?;
-    for limit in net.fail_overs.get(&dialer).into_iter().flatten() {
-        limit.store(over, Ordering::SeqCst);
-    }
-    Ok(())
-}
-
-const MESH_PROTO: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 16,
-    link_message_bytes: LINK_MESSAGE_BYTES,
-    link_publish_bytes: LINK_PUBLISH_BYTES,
-};
-
-const QUIET_PROTO: Config = Config {
-    hello_interval_ms: 20_000,
-    dead_interval_ms: 40_000,
-    lsa_refresh_ms: 30_000,
-    lsa_lifetime_ms: 60_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 16,
-    link_message_bytes: LINK_MESSAGE_BYTES,
-    link_publish_bytes: LINK_PUBLISH_BYTES,
-};
-
-const FAST_PEERING: PeeringConfig = PeeringConfig {
-    announce_interval_ms: 500,
-    startup_announces: 3,
-    startup_interval_ms: 100,
-    expiry_ms: 2_000,
-    backoff_min_ms: 100,
-    backoff_max_ms: 1_000,
-    probe_max_ms: 400,
-    select_hold_ms: 200,
-    max_neighbors: 10,
-    stable_link_ms: 1_000,
-};
-
 /// What the nodes of one test are built from. Node `i` runs with run `i + 1`.
 struct Plan {
-    seeds: Vec<[u8; 32]>,
-    ids: Vec<NodeId>,
-    keys: Vec<PeerKey>,
-    trusted: Membership,
-    net: Arc<Mutex<Net>>,
+    nodes: Nodes,
     config: Config,
 }
 
 impl Plan {
     fn new(n: usize, config: Config) -> TestResult<Self> {
-        let seeds: Vec<[u8; 32]> = (0..n)
-            .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
-            .collect();
-        let ids: Vec<NodeId> = (0..n).map(members::id).collect();
-        let keys = seeds
-            .iter()
-            .map(|s| PeerKey::from_bytes(public_key(*s)))
-            .collect();
-        let trusted = members::members(&seeds)?;
         Ok(Self {
-            seeds,
-            ids,
-            keys,
-            trusted,
-            net: Arc::new(Mutex::new(Net::default())),
+            nodes: Nodes::new(n)?,
             config,
         })
     }
 
-    fn transport(&self, i: usize) -> TestResult<MemTransport> {
-        let (inbox_tx, inbox) = mpsc::unbounded_channel();
-        self.net
-            .lock()
-            .map_err(|_| "poisoned")?
-            .inboxes
-            .insert(i, inbox_tx);
-        Ok(MemTransport {
-            me: i,
-            keys: self.keys.clone(),
-            inbox: tokio::sync::Mutex::new(inbox),
-            net: Arc::clone(&self.net),
-        })
-    }
-
     fn core(&self, i: usize, config: Config, peering: PeeringConfig) -> TestResult<Core> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Core::new(
-            CoreConfig {
-                key: NodeKey::new(seed, &self.trusted)?,
-                members: self.trusted.clone(),
-                protocol: config,
-                peering,
-                started_ms: 1,
-                run: Run::from_raw(u64::try_from(i)? + 1),
-                rng_seed: u64::try_from(i)?,
-            },
-            Time::ZERO,
-        )?)
+        self.nodes
+            .core(i, u64::try_from(i)? + 1, 1, config, peering)
     }
 
     fn plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
@@ -322,7 +73,7 @@ impl Plan {
     ) -> TestResult<LinkRuntime<MemTransport>> {
         Ok(LinkRuntime::new(
             self.core(i, config, FAST_PEERING)?,
-            self.transport(i)?,
+            self.nodes.transport(i)?,
             dial,
             RuntimeConfig::default(),
         ))
@@ -336,7 +87,7 @@ impl Plan {
         };
         Ok(LinkRuntime::new(
             self.core(i, self.config, config)?,
-            self.transport(i)?,
+            self.nodes.transport(i)?,
             Vec::new(),
             RuntimeConfig::default(),
         ))
@@ -366,7 +117,7 @@ async fn linked_with(
     config_of: impl Fn(usize) -> Config,
 ) -> TestResult<Running> {
     let mut running = Running::default();
-    for i in 0..plan.seeds.len() {
+    for i in 0..plan.nodes.seeds.len() {
         let dial = dials
             .iter()
             .filter(|(from, _)| *from == i)
@@ -374,7 +125,7 @@ async fn linked_with(
             .collect();
         running.start(Box::new(plan.plain_with(i, dial, config_of(i))?));
     }
-    let everyone = plan.ids.clone();
+    let everyone = plan.nodes.ids.clone();
     let reached = running
         .until(5_000, |r| {
             (0..everyone.len()).all(|i| {
@@ -396,7 +147,7 @@ async fn linked_with(
 async fn an_answered_request_is_a_span_from_the_call_until_next_returns_answered() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
     let id = running.nodes[0]
         .request(ids[1], None, b"ask".to_vec(), Duration::from_secs(5))
@@ -465,7 +216,7 @@ async fn a_request_that_times_out_warns_inside_its_span_and_closes_it() -> TestR
     running.start(Box::new(plan.plain(1, Vec::new())?));
     let id = running.nodes[0]
         .request(
-            plan.ids[1],
+            plan.nodes.ids[1],
             None,
             b"anyone".to_vec(),
             Duration::from_millis(500),
@@ -495,10 +246,12 @@ async fn a_request_is_a_child_of_the_callers_span_or_else_of_its_node_span() -> 
     running.start(Box::new(plan.plain(0, Vec::new())?));
     let caller = tracing::info_span!("caller");
     let under_caller = caller
-        .in_scope(|| running.nodes[0].request(plan.ids[1], None, vec![1], Duration::from_secs(9)))
+        .in_scope(|| {
+            running.nodes[0].request(plan.nodes.ids[1], None, vec![1], Duration::from_secs(9))
+        })
         .unwrap();
     let alone = running.nodes[0]
-        .request(plan.ids[1], None, vec![2], Duration::from_secs(9))
+        .request(plan.nodes.ids[1], None, vec![2], Duration::from_secs(9))
         .unwrap();
 
     let seen = capture.seen();
@@ -508,7 +261,10 @@ async fn a_request_is_a_child_of_the_callers_span_or_else_of_its_node_span() -> 
     let (_, span) = seen.request_span(alone.as_raw()).unwrap();
     let parent = &seen.spans[span.parent.expect("a request span without a parent")];
     assert_eq!(parent.name, "node");
-    assert_eq!(parent.field("node"), Some(plan.ids[0].to_string().as_str()));
+    assert_eq!(
+        parent.field("node"),
+        Some(plan.nodes.ids[0].to_string().as_str())
+    );
     assert_eq!(parent.field("run"), Some("1"));
     Ok(())
 }
@@ -532,7 +288,7 @@ async fn asked_beyond_its_ttl(
     capture: &Capture,
 ) -> TestResult<(Vec<String>, model::RequestId, Seen)> {
     let (plan, mut running) = four_in_a_line().await?;
-    let far = *plan.ids.first().ok_or("no node 0")?;
+    let far = *plan.nodes.ids.first().ok_or("no node 0")?;
     let id = running.nodes.get_mut(3).ok_or("no node 3")?.request(
         far,
         None,
@@ -541,7 +297,7 @@ async fn asked_beyond_its_ttl(
     )?;
     let ended = |r: &Running| r.events(3).any(|e| *e == Event::TimedOut { request: id });
     assert!(running.until(3_000, ended).await?);
-    let ids = plan.ids.iter().map(ToString::to_string).collect();
+    let ids = plan.nodes.ids.iter().map(ToString::to_string).collect();
     Ok((ids, id, capture.seen()))
 }
 
@@ -615,10 +371,10 @@ async fn a_response_relayed_or_dropped_names_the_src_of_its_request_not_the_resp
 {
     let (capture, _guard) = Capture::install();
     let (plan, mut running) = four_in_a_line().await?;
-    let ids: Vec<String> = plan.ids.iter().map(ToString::to_string).collect();
+    let ids: Vec<String> = plan.nodes.ids.iter().map(ToString::to_string).collect();
     let id = running.nodes[0]
         .request(
-            plan.ids[3],
+            plan.nodes.ids[3],
             None,
             b"near".to_vec(),
             Duration::from_millis(900),
@@ -695,7 +451,7 @@ async fn a_request_ended_to_make_room_warns_once_with_the_reason_make_room() -> 
     for i in 0..=MAX_PENDING_REQUESTS {
         let deadline = Duration::from_mins(1) + Duration::from_millis(u64::try_from(i)?);
         let id = running.nodes[0]
-            .request(plan.ids[1], None, vec![1], deadline)
+            .request(plan.nodes.ids[1], None, vec![1], deadline)
             .unwrap();
         first.get_or_insert(id);
     }
@@ -725,14 +481,14 @@ async fn a_frame_that_does_not_decode_warns_inside_the_span_of_its_link() -> Tes
     let plan = Plan::new(2, QUIET_PROTO)?;
     let mut running = Running::default();
     running.start(Box::new(plan.plain(0, Vec::new())?));
-    let impostor = plan.transport(1)?;
+    let impostor = plan.nodes.transport(1)?;
     let mut link = impostor.connect(&0).await?;
     running.advance(100).await?;
     link.sender.send(vec![0xff, 0x00]).await?;
     running.advance(100).await?;
 
     let seen = capture.seen();
-    let (at, _) = link_span(&seen, plan.ids[0], plan.ids[1], 0).expect("no link span");
+    let (at, _) = link_span(&seen, plan.nodes.ids[0], plan.nodes.ids[1], 0).expect("no link span");
     let dropped: Vec<_> = seen.events_saying("frame dropped").collect();
     assert_eq!(dropped.len(), 1);
     assert_eq!(
@@ -769,7 +525,7 @@ fn link_span(seen: &Seen, of: NodeId, peer: NodeId, nth: usize) -> Option<(usize
 async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
 
     let seen = capture.seen();
@@ -789,7 +545,7 @@ async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResu
         assert_eq!(up[0].level, Level::INFO);
     }
 
-    cut(&plan.net, 0, 1)?;
+    cut(&plan.nodes.net, 0, 1)?;
     assert!(
         running
             .until(2_000, |r| r
@@ -822,9 +578,9 @@ async fn a_link_that_is_cut_closes_its_span_with_the_reason_closed() -> TestResu
 async fn a_lane_whose_send_fails_ends_its_link_once_and_the_peer_sees_it_closed() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
-    fail_dialed_sends_over(&plan.net, 0, 1_024)?;
+    fail_dialed_sends_over(&plan.nodes.net, 0, 1_024)?;
     running.nodes[0]
         .notify(ids[1], None, vec![7; 4_096])
         .unwrap();
@@ -864,9 +620,9 @@ async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> 
             ..MESH_PROTO
         },
     )?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
-    stall_dialed_links_of(&plan.net, 0)?;
+    stall_dialed_links_of(&plan.nodes.net, 0)?;
     for _ in 0..8 {
         drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
     }
@@ -884,19 +640,6 @@ async fn a_link_ended_behind_a_stalled_lane_is_closed_at_once_for_the_peer() -> 
     let (_, span) = link_span(&seen, ids[1], ids[0], 0).ok_or("no link span on 1")?;
     assert_eq!(span.field("reason"), Some("closed"), "{span:?}");
     Ok(())
-}
-
-/// The length of a Data frame of `class` with `payload` bytes and no channel.
-fn data_len(class: Class, payload: usize) -> usize {
-    Data {
-        src: NodeId::from_raw(0),
-        dst: NodeId::from_raw(0),
-        ttl: 0,
-        class,
-        channel: None,
-        payload: Payload::new(vec![0; payload]).unwrap_or_default(),
-    }
-    .encoded_len()
 }
 
 /// The length of a publish of one byte on `topic`.
@@ -926,9 +669,9 @@ async fn a_link_ended_at_a_full_writer_queue_warns_and_closes_with_full_queue() 
             ..MESH_PROTO
         },
     )?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
-    stall_dialed_links_of(&plan.net, 0)?;
+    stall_dialed_links_of(&plan.nodes.net, 0)?;
     for _ in 0..8 {
         drop(running.nodes[0].notify(ids[1], None, b"x".to_vec()));
     }
@@ -961,7 +704,7 @@ async fn stalled_toward_a_subscriber(plan: &Plan) -> TestResult<Running> {
         .ok_or("no node 1")?
         .subscribe("**".parse::<Pattern>()?)?;
     running.advance(1_000).await?;
-    stall_dialed_links_of(&plan.net, 0)?;
+    stall_dialed_links_of(&plan.nodes.net, 0)?;
     Ok(running)
 }
 
@@ -973,7 +716,7 @@ async fn a_publish_replaced_while_it_waited_for_a_peer_debugs_naming_the_peer_an
 -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = stalled_toward_a_subscriber(&plan).await?;
     for _ in 0..8 {
         running.nodes[0]
@@ -1033,7 +776,7 @@ async fn a_publish_dropped_at_the_byte_limit_for_a_peer_warns_with_full_queue() 
             ..MESH_PROTO
         },
     )?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = stalled_toward_a_subscriber(&plan).await?;
     for i in 0..8 {
         running.nodes[0]
@@ -1081,16 +824,16 @@ async fn a_publish_dropped_at_the_byte_limit_for_a_peer_warns_with_full_queue() 
 async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
-    stall_dialed_links_of(&plan.net, 0)?;
+    stall_dialed_links_of(&plan.nodes.net, 0)?;
     for _ in 0..3 {
         running.nodes[0]
             .notify(ids[1], None, b"n".to_vec())
             .unwrap();
     }
     running.advance_only(0, 50).await?;
-    cut(&plan.net, 0, 1)?;
+    cut(&plan.nodes.net, 0, 1)?;
     running.advance_only(0, 100).await?;
     let status = running.status(0).ok_or("no node")?;
     assert!(!status.adjacent.contains(&ids[1]), "the link did not end");
@@ -1134,9 +877,9 @@ async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> 
 async fn an_abandoned_request_closes_its_span_without_a_timeout() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1)]).await?;
-    stall_dialed_links_of(&plan.net, 0)?;
+    stall_dialed_links_of(&plan.nodes.net, 0)?;
     running.nodes[0]
         .notify(ids[1], None, b"n".to_vec())
         .unwrap();
@@ -1186,7 +929,7 @@ async fn an_abandoned_request_closes_its_span_without_a_timeout() -> TestResult 
 async fn a_link_refused_at_the_neighbour_limit_warns_and_the_refused_end_closes() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(3, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = Running::default();
     running.start(Box::new(plan.limited(0, 1)?));
     running.start(Box::new(plan.plain(1, vec![0])?));
@@ -1242,7 +985,7 @@ async fn a_dial_that_fails_warns_with_the_reason_inside_its_dial_span() -> TestR
         assert!(dial.closed, "a failed dial kept its span open");
         assert_eq!(
             seen.node_of(event.span),
-            Some(plan.ids[0].to_string().as_str())
+            Some(plan.nodes.ids[0].to_string().as_str())
         );
     }
     Ok(())
@@ -1255,7 +998,7 @@ const UNOPENED: ChannelId = ChannelId::from_bytes([8; 16]);
 async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_it() -> TestResult {
     let (capture, _guard) = Capture::install();
     let plan = Plan::new(2, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = Running::default();
     running.start(Box::new(plan.plain(0, vec![1, 9])?));
     running.start(Box::new(plan.plain(1, Vec::new())?));
@@ -1291,7 +1034,7 @@ async fn every_span_and_event_is_inside_the_node_span_of_the_node_that_emitted_i
             .until(5_000, |r| r.events(0).any(answered(id)))
             .await?
     );
-    cut(&plan.net, 0, 1)?;
+    cut(&plan.nodes.net, 0, 1)?;
     running.advance(2_000).await?;
 
     assert_each_inside_the_node_that_emitted_it(
@@ -1380,7 +1123,7 @@ async fn no_payload_reaches_a_field_or_a_message() -> TestResult {
     let (capture, _guard) = Capture::install();
     let mark: &[u8] = b"mark-8d1f6c";
     let plan = Plan::new(3, MESH_PROTO)?;
-    let ids = plan.ids.clone();
+    let ids = plan.nodes.ids.clone();
     let mut running = linked(&plan, &[(0, 1), (1, 2)]).await?;
     running.nodes[2]
         .subscribe("**".parse::<Pattern>()?)

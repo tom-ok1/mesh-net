@@ -2,301 +2,28 @@
 //! deterministic and fast. Each test owns its runtimes and turns them itself.
 
 mod members;
+pub mod net;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use messaging_identity::{Membership, NodeKey, public_key};
+use messaging_identity::public_key;
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, MAX_MESSAGE_LEN, PeerKey, Preference,
 };
-use messaging_proto::{
-    Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
-    MAX_OPEN_CHANNELS, ORDERED, PeeringConfig, Run, Time,
-};
+use messaging_proto::{Config, Core, LIVENESS, MAX_OPEN_CHANNELS, ORDERED, PeeringConfig};
 use messaging_runtime::{LinkRuntime, Notice, RuntimeConfig};
-use messaging_wire::{Class, Data, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId, Payload};
+use messaging_wire::{Class, Frame, MAX_FRAME_LEN, MAX_SUBSCRIPTIONS, NodeId};
 use model::{ChannelId, Event, Pattern, RequestError, RequestId, Topic};
 use model_testkit::running::{Delivery, Running, Source};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-#[derive(Clone)]
-struct MemSender {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-    cut: watch::Receiver<bool>,
-    stalled: Arc<AtomicBool>,
-    lane: Option<Lane>,
-    lanes: Arc<LaneLog>,
-}
-
-/// What the lanes of one end of a link began to send, each message with the lane
-/// it began on, and how long a message may be before its lane, once it has begun
-/// to send it, waits until the test releases it.
-struct LaneLog {
-    begun: Mutex<Vec<(Option<Lane>, Vec<u8>)>>,
-    hold_over: AtomicUsize,
-    released: watch::Sender<bool>,
-}
-
-impl Default for LaneLog {
-    fn default() -> Self {
-        Self {
-            begun: Mutex::default(),
-            hold_over: AtomicUsize::new(usize::MAX),
-            released: watch::channel(false).0,
-        }
-    }
-}
-
-struct MemReceiver {
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cut: watch::Receiver<bool>,
-}
-
-impl LinkSender for MemSender {
-    type Lane = Self;
-
-    fn lane(&self, lane: Lane) -> Self {
-        Self {
-            lane: Some(lane),
-            ..self.clone()
-        }
-    }
-}
-
-impl LaneSender for MemSender {
-    async fn send(&mut self, message: Vec<u8>) -> Result<(), LinkError> {
-        if *self.cut.borrow() {
-            return Err(LinkError::new(LinkErrorKind::Closed));
-        }
-        if message.len() > MAX_MESSAGE_LEN {
-            return Err(LinkError::new(LinkErrorKind::MessageTooLarge));
-        }
-        if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        self.lanes
-            .begun
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?
-            .push((self.lane, message.clone()));
-        if message.len() > self.lanes.hold_over.load(Ordering::SeqCst) {
-            let mut released = self.lanes.released.subscribe();
-            released
-                .wait_for(|released| *released)
-                .await
-                .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        }
-        self.tx
-            .send(message)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))
-    }
-}
-
-impl LinkReceiver for MemReceiver {
-    async fn recv(&mut self) -> Result<Vec<u8>, LinkError> {
-        if *self.cut.borrow() {
-            return Err(LinkError::new(LinkErrorKind::Closed));
-        }
-        tokio::select! {
-            message = self.rx.recv() => message.ok_or(LinkError::new(LinkErrorKind::Closed)),
-            _ = self.cut.wait_for(|cut| *cut) => Err(LinkError::new(LinkErrorKind::Closed)),
-        }
-    }
-}
-
-type MemLink = Link<MemSender, MemReceiver>;
-
-#[derive(Default)]
-struct Net {
-    inboxes: BTreeMap<usize, mpsc::UnboundedSender<MemLink>>,
-    cuts: BTreeMap<(usize, usize), Vec<watch::Sender<bool>>>,
-    stalls: BTreeMap<usize, Vec<Arc<AtomicBool>>>,
-    /// The lanes of the links each node dialed, at its end.
-    lane_logs: BTreeMap<usize, Vec<Arc<LaneLog>>>,
-    /// The pairs out of range: a dial between them fails.
-    apart: BTreeSet<(usize, usize)>,
-    /// The pairs whose dial the link layer refuses as untrusted, as TLS refuses a key
-    /// no member record holds.
-    untrusted: BTreeSet<(usize, usize)>,
-    /// How often each node dialed each address, failed dials included.
-    attempts: BTreeMap<(usize, usize), u64>,
-    /// The attachment both ends of every new link are on, if any.
-    attachment: Option<u32>,
-    /// The preference both ends of every new link have.
-    preference: Preference,
-}
-
-struct MemTransport {
-    me: usize,
-    keys: Vec<PeerKey>,
-    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<MemLink>>,
-    net: Arc<Mutex<Net>>,
-}
-
-impl Transport for MemTransport {
-    type Addr = usize;
-    type Sender = MemSender;
-    type Receiver = MemReceiver;
-
-    async fn accept(&self) -> Result<MemLink, LinkError> {
-        self.inbox
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(LinkError::new(LinkErrorKind::Closed))
-    }
-
-    async fn connect(&self, addr: &usize) -> Result<MemLink, LinkError> {
-        let peer = *self
-            .keys
-            .get(*addr)
-            .ok_or(LinkError::new(LinkErrorKind::Transport))?;
-        let me = *self
-            .keys
-            .get(self.me)
-            .ok_or(LinkError::new(LinkErrorKind::Transport))?;
-        let (to_peer, from_me) = mpsc::unbounded_channel();
-        let (to_me, from_peer) = mpsc::unbounded_channel();
-        let (cut_tx, cut) = watch::channel(false);
-        let stalled = Arc::new(AtomicBool::new(false));
-        let lanes = Arc::new(LaneLog::default());
-        let mut net = self
-            .net
-            .lock()
-            .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        *net.attempts.entry((self.me, *addr)).or_default() += 1;
-        let pair = (self.me.min(*addr), self.me.max(*addr));
-        if net.apart.contains(&pair) {
-            return Err(LinkError::new(LinkErrorKind::Transport));
-        }
-        if net.untrusted.contains(&pair) {
-            return Err(LinkError::new(LinkErrorKind::Untrusted));
-        }
-        let attachment = net.attachment.map(Attachment::from_index);
-        let preference = net.preference;
-        let remote = Link {
-            peer: me,
-            attachment,
-            preference,
-            sender: MemSender {
-                tx: to_me,
-                cut: cut.clone(),
-                stalled: Arc::new(AtomicBool::new(false)),
-                lane: None,
-                lanes: Arc::new(LaneLog::default()),
-            },
-            receiver: MemReceiver {
-                rx: from_me,
-                cut: cut.clone(),
-            },
-        };
-        net.inboxes
-            .get(addr)
-            .ok_or(LinkError::new(LinkErrorKind::Transport))?
-            .send(remote)
-            .map_err(|_| LinkError::new(LinkErrorKind::Closed))?;
-        net.cuts.entry(pair).or_default().push(cut_tx);
-        net.stalls
-            .entry(self.me)
-            .or_default()
-            .push(Arc::clone(&stalled));
-        net.lane_logs
-            .entry(self.me)
-            .or_default()
-            .push(Arc::clone(&lanes));
-        Ok(Link {
-            peer,
-            attachment,
-            preference,
-            sender: MemSender {
-                tx: to_peer,
-                cut: cut.clone(),
-                stalled,
-                lane: None,
-                lanes,
-            },
-            receiver: MemReceiver { rx: from_peer, cut },
-        })
-    }
-}
-
-fn cut(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult {
-    let mut net = net.lock().map_err(|_| "poisoned")?;
-    for tx in net.cuts.remove(&(a.min(b), a.max(b))).unwrap_or_default() {
-        tx.send_replace(true);
-    }
-    Ok(())
-}
-
-fn attempts(net: &Arc<Mutex<Net>>, dialer: usize, addr: usize) -> TestResult<u64> {
-    let net = net.lock().map_err(|_| "poisoned")?;
-    Ok(net.attempts.get(&(dialer, addr)).copied().unwrap_or(0))
-}
-
-/// How many links between `a` and `b` some end still holds.
-fn live_links(net: &Arc<Mutex<Net>>, a: usize, b: usize) -> TestResult<usize> {
-    let net = net.lock().map_err(|_| "poisoned")?;
-    Ok(net.cuts.get(&(a.min(b), a.max(b))).map_or(0, |cuts| {
-        cuts.iter().filter(|cut| cut.receiver_count() > 0).count()
-    }))
-}
-
-fn stall_dialed_links_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
-    let mut net = net.lock().map_err(|_| "poisoned")?;
-    for flag in net.stalls.remove(&dialer).unwrap_or_default() {
-        flag.store(true, Ordering::SeqCst);
-    }
-    Ok(())
-}
-
-fn lane_logs_of(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult<Vec<Arc<LaneLog>>> {
-    let net = net.lock().map_err(|_| "poisoned")?;
-    Ok(net.lane_logs.get(&dialer).cloned().unwrap_or_default())
-}
-
-/// From now on, a lane of a link `dialer` dialed that begins to send a message longer
-/// than `over` bytes waits until [`release_held`]; what the lanes began before is
-/// forgotten.
-fn hold_messages_over(net: &Arc<Mutex<Net>>, dialer: usize, over: usize) -> TestResult {
-    for log in lane_logs_of(net, dialer)? {
-        log.begun.lock().map_err(|_| "poisoned")?.clear();
-        log.hold_over.store(over, Ordering::SeqCst);
-    }
-    Ok(())
-}
-
-fn release_held(net: &Arc<Mutex<Net>>, dialer: usize) -> TestResult {
-    for log in lane_logs_of(net, dialer)? {
-        log.hold_over.store(usize::MAX, Ordering::SeqCst);
-        log.released.send_replace(true);
-    }
-    Ok(())
-}
-
-/// The frames the lane `lane` of the links `dialer` dialed began to send.
-fn begun_on(net: &Arc<Mutex<Net>>, dialer: usize, lane: Lane) -> TestResult<Vec<Frame>> {
-    let mut frames = Vec::new();
-    for log in lane_logs_of(net, dialer)? {
-        for (on, bytes) in log.begun.lock().map_err(|_| "poisoned")?.iter() {
-            if *on == Some(lane) {
-                frames.push(Frame::decode(bytes)?);
-            }
-        }
-    }
-    Ok(frames)
-}
-
-/// The link lane a lane of messaging-proto rides.
-fn link_lane(lane: LaneIndex) -> TestResult<Lane> {
-    Ok(Lane::new(lane.index()).ok_or("a lane past the link's last")?)
-}
+use crate::net::{
+    FAST_PEERING, MESH_PROTO, MemTransport, Net, Nodes, QUIET_PROTO, TestResult, attempts,
+    begun_on, cut, data_begun_on_each, data_len, hold_messages_over, lane_logs_of, link_lane,
+    live_links, release_held, stall_dialed_links_of,
+};
 
 struct Mesh {
     running: Running,
@@ -306,45 +33,19 @@ struct Mesh {
 
 /// What a node of a [`Mesh`] is built from, so that a test can start it again.
 struct Plan {
-    seeds: Vec<[u8; 32]>,
-    keys: Vec<PeerKey>,
-    trusted: Membership,
+    nodes: Nodes,
     config: Config,
     neighbours: PeeringConfig,
     runtime: RuntimeConfig,
     dials: Vec<(usize, usize)>,
-    net: Arc<Mutex<Net>>,
 }
 
 impl Plan {
     /// Node `i` in its run `run`, on a fresh transport that takes over its inbound
     /// links.
     fn runtime(&self, i: usize, run: u64) -> TestResult<LinkRuntime<MemTransport>> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        let (inbox_tx, inbox) = mpsc::unbounded_channel();
-        self.net
-            .lock()
-            .map_err(|_| "poisoned")?
-            .inboxes
-            .insert(i, inbox_tx);
-        let transport = MemTransport {
-            me: i,
-            keys: self.keys.clone(),
-            inbox: tokio::sync::Mutex::new(inbox),
-            net: Arc::clone(&self.net),
-        };
-        let core = Core::new(
-            CoreConfig {
-                key: NodeKey::new(seed, &self.trusted)?,
-                members: self.trusted.clone(),
-                protocol: self.config,
-                peering: self.neighbours,
-                started_ms: 1,
-                run: Run::from_raw(run),
-                rng_seed: u64::try_from(i)?,
-            },
-            Time::ZERO,
-        )?;
+        let transport = self.nodes.transport(i)?;
+        let core = self.nodes.core(i, run, 1, self.config, self.neighbours)?;
         let dial = self
             .dials
             .iter()
@@ -366,18 +67,6 @@ fn mesh_peering() -> PeeringConfig {
     }
 }
 
-const MESH_PROTO: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 16,
-    link_message_bytes: LINK_MESSAGE_BYTES,
-    link_publish_bytes: LINK_PUBLISH_BYTES,
-};
-
 fn mesh(n: usize, dials: &[(usize, usize)]) -> TestResult<Mesh> {
     mesh_of(n, dials, MESH_PROTO)
 }
@@ -395,19 +84,6 @@ fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> T
     )
 }
 
-/// The length of a Data frame of `class` with `payload` bytes and no channel.
-fn data_len(class: Class, payload: usize) -> usize {
-    Data {
-        src: NodeId::from_raw(0),
-        dst: NodeId::from_raw(0),
-        ttl: 0,
-        class,
-        channel: None,
-        payload: Payload::new(vec![0; payload]).unwrap_or_default(),
-    }
-    .encoded_len()
-}
-
 /// The length of a notification of one byte.
 fn note_len() -> usize {
     data_len(Class::Notification, 1)
@@ -423,25 +99,15 @@ fn mesh_on(
     config: Config,
     neighbours: PeeringConfig,
 ) -> TestResult<Mesh> {
-    let seeds: Vec<[u8; 32]> = (0..n)
-        .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
-        .collect();
-    let ids: Vec<NodeId> = (0..n).map(members::id).collect();
-    let keys: Vec<PeerKey> = seeds
-        .iter()
-        .map(|s| PeerKey::from_bytes(public_key(*s)))
-        .collect();
-    let trusted = members::members(&seeds)?;
-    let net = Arc::new(Mutex::new(Net::default()));
+    let nodes = Nodes::new(n)?;
+    let ids = nodes.ids.clone();
+    let net = Arc::clone(&nodes.net);
     let plan = Plan {
-        seeds,
-        keys,
-        trusted,
+        nodes,
         config,
         neighbours,
         runtime: RuntimeConfig::default(),
         dials: dials.to_vec(),
-        net: Arc::clone(&net),
     };
     let mut running = Running::default();
     for i in 0..n {
@@ -519,21 +185,14 @@ async fn lost_link_is_detected_and_redialed() -> TestResult {
 /// at once, as the link layer would have refused it; the dialer keeps dialing.
 #[tokio::test(start_paused = true)]
 async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
-    let seeds = vec![[1; 32], [2; 32]];
-    let trusted = members::members(&seeds)?;
-    let keys = vec![
-        PeerKey::from_bytes(public_key([77; 32])),
-        PeerKey::from_bytes(public_key([2; 32])),
-    ];
+    let mut nodes = Nodes::new(2)?;
+    nodes.keys[0] = PeerKey::from_bytes(public_key([77; 32]));
     let plan = Plan {
-        seeds,
-        keys,
-        trusted,
+        nodes,
         config: MESH_PROTO,
         neighbours: mesh_peering(),
         runtime: RuntimeConfig::default(),
         dials: vec![(0, 1)],
-        net: Arc::new(Mutex::new(Net::default())),
     };
     let mut running = Running::default();
     for i in 0..2 {
@@ -548,7 +207,8 @@ async fn a_link_from_a_key_without_a_record_is_refused() -> TestResult {
     );
     assert!(!running.nodes[0].status().adjacent.contains(&acceptor));
     assert!(
-        plan.net
+        plan.nodes
+            .net
             .lock()
             .map_err(|_| "poisoned")?
             .cuts
@@ -982,31 +642,6 @@ impl Beacon for MemBeacon {
     }
 }
 
-const FAST_PEERING: PeeringConfig = PeeringConfig {
-    announce_interval_ms: 500,
-    startup_announces: 3,
-    startup_interval_ms: 100,
-    expiry_ms: 2_000,
-    backoff_min_ms: 100,
-    backoff_max_ms: 1_000,
-    probe_max_ms: 400,
-    select_hold_ms: 200,
-    max_neighbors: 10,
-    stable_link_ms: 1_000,
-};
-
-const FAST_PROTO: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 16,
-    link_message_bytes: LINK_MESSAGE_BYTES,
-    link_publish_bytes: LINK_PUBLISH_BYTES,
-};
-
 struct Spec {
     start_seq: u64,
     attachments: Vec<u32>,
@@ -1033,64 +668,21 @@ impl Spec {
 }
 
 struct Segment {
-    seeds: Vec<[u8; 32]>,
-    ids: Vec<NodeId>,
-    keys: Vec<PeerKey>,
-    trusted: Membership,
-    net: Arc<Mutex<Net>>,
+    nodes: Nodes,
     bus: Arc<Mutex<Bus>>,
 }
 
 impl Segment {
     fn new(n: usize) -> TestResult<Self> {
-        let seeds: Vec<[u8; 32]> = (0..n)
-            .map(|i| [u8::try_from(i + 1).unwrap_or(u8::MAX); 32])
-            .collect();
-        let ids: Vec<NodeId> = (0..n).map(members::id).collect();
-        let keys = seeds
-            .iter()
-            .map(|s| PeerKey::from_bytes(public_key(*s)))
-            .collect();
-        let trusted = members::members(&seeds)?;
         Ok(Self {
-            seeds,
-            ids,
-            keys,
-            trusted,
-            net: Arc::new(Mutex::new(Net::default())),
+            nodes: Nodes::new(n)?,
             bus: Arc::new(Mutex::new(Bus::default())),
         })
     }
 
-    fn transport(&self, i: usize) -> TestResult<MemTransport> {
-        let (inbox_tx, inbox) = mpsc::unbounded_channel();
-        self.net
-            .lock()
-            .map_err(|_| "poisoned")?
-            .inboxes
-            .insert(i, inbox_tx);
-        Ok(MemTransport {
-            me: i,
-            keys: self.keys.clone(),
-            inbox: tokio::sync::Mutex::new(inbox),
-            net: Arc::clone(&self.net),
-        })
-    }
-
     fn core(&self, i: usize, peering: PeeringConfig, started_ms: u64) -> TestResult<Core> {
-        let seed = *self.seeds.get(i).ok_or("no such node")?;
-        Ok(Core::new(
-            CoreConfig {
-                key: NodeKey::new(seed, &self.trusted)?,
-                members: self.trusted.clone(),
-                protocol: FAST_PROTO,
-                peering,
-                started_ms,
-                run: Run::from_raw(u64::try_from(i)?),
-                rng_seed: u64::try_from(i)?,
-            },
-            Time::ZERO,
-        )?)
+        self.nodes
+            .core(i, u64::try_from(i)?, started_ms, MESH_PROTO, peering)
     }
 
     fn start(&self, i: usize, start_seq: u64) -> TestResult<LinkRuntime<MemTransport, MemBeacon>> {
@@ -1122,7 +714,7 @@ impl Segment {
         };
         Ok(LinkRuntime::with_beacon(
             self.core(i, peering, spec.start_seq)?,
-            self.transport(i)?,
+            self.nodes.transport(i)?,
             spec.dial,
             beacon,
             RuntimeConfig {
@@ -1134,7 +726,7 @@ impl Segment {
     fn start_plain(&self, i: usize, dial: Vec<usize>) -> TestResult<LinkRuntime<MemTransport>> {
         Ok(LinkRuntime::new(
             self.core(i, PeeringConfig::default(), 1)?,
-            self.transport(i)?,
+            self.nodes.transport(i)?,
             dial,
             RuntimeConfig::default(),
         ))
@@ -1172,7 +764,7 @@ async fn runtimes_on_a_segment_find_each_other_without_static_dials() -> TestRes
     for i in 0..4 {
         running.start(Box::new(segment.start(i, 1).unwrap()));
     }
-    let everyone = segment.ids.clone();
+    let everyone = segment.nodes.ids.clone();
     for i in 0..4 {
         assert!(
             running
@@ -1202,7 +794,7 @@ async fn attachment_events_reach_discovery() -> TestResult {
     let mut running = Running::default();
     running.start(Box::new(segment.start_with(0, quiet(vec![1])).unwrap()));
     running.start(Box::new(segment.start_with(1, quiet(Vec::new())).unwrap()));
-    let (id0, id1) = (segment.ids[0], segment.ids[1]);
+    let (id0, id1) = (segment.nodes.ids[0], segment.nodes.ids[1]);
     assert!(
         !running
             .advance_until(1, 2_000, |s| !s.discovered.is_empty())
@@ -1260,7 +852,7 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
     let mut running = Running::default();
     running.start(Box::new(segment.start_with(0, on(vec![1, 2])).unwrap()));
     running.start(Box::new(segment.start_with(1, on(vec![2])).unwrap()));
-    let peer = segment.ids[1];
+    let peer = segment.nodes.ids[1];
     assert!(
         running
             .advance_until(0, 5_000, |s| s.reachable.contains(&peer))
@@ -1269,23 +861,6 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         running.nodes[0].status()
     );
     Ok(())
-}
-
-/// Data frames among the messages the lane `lane` of the links `dialer` dialed began
-/// to send, counted for each link in the order it was dialed.
-fn data_begun_on_each(net: &Arc<Mutex<Net>>, dialer: usize, lane: Lane) -> TestResult<Vec<usize>> {
-    lane_logs_of(net, dialer)?
-        .iter()
-        .map(|log| {
-            let begun = log.begun.lock().map_err(|_| "poisoned")?;
-            Ok(begun
-                .iter()
-                .filter(|(on, bytes)| {
-                    *on == Some(lane) && matches!(Frame::decode(bytes), Ok(Frame::Data(_)))
-                })
-                .count())
-        })
-        .collect()
 }
 
 /// Node 0, whose beacon reports attachment 2 at a higher preference than attachment
@@ -1310,19 +885,19 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
     running.start(Box::new(
         segment.start_with(1, on(vec![1], BTreeMap::new()))?,
     ));
-    let peer = segment.ids[1];
+    let peer = segment.nodes.ids[1];
     assert!(
         running
             .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
             .await?
     );
     running.advance(1_000).await?;
-    assert_eq!(live_links(&segment.net, 0, 1)?, 1);
+    assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 1);
 
-    segment.net.lock().map_err(|_| "poisoned")?.preference = preferred;
+    segment.nodes.net.lock().map_err(|_| "poisoned")?.preference = preferred;
     segment.set_attachment(1, 2, true)?;
     let mut waited = 0;
-    while live_links(&segment.net, 0, 1)? < 2 {
+    while live_links(&segment.nodes.net, 0, 1)? < 2 {
         if waited >= 5_000 {
             return Err("node 0 never dialed node 1 on attachment 2".into());
         }
@@ -1330,9 +905,9 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         waited += 100;
     }
     running.advance(1_000).await?;
-    assert_eq!(attempts(&segment.net, 0, 1)?, 2);
+    assert_eq!(attempts(&segment.nodes.net, 0, 1)?, 2);
 
-    for log in lane_logs_of(&segment.net, 0)? {
+    for log in lane_logs_of(&segment.nodes.net, 0)? {
         log.begun.lock().map_err(|_| "poisoned")?.clear();
     }
     running.nodes[0].notify(peer, None, b"after".to_vec())?;
@@ -1341,18 +916,18 @@ async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_car
         Some(b"after".to_vec())
     );
     assert_eq!(
-        data_begun_on_each(&segment.net, 0, link_lane(ORDERED)?)?,
+        data_begun_on_each(&segment.nodes.net, 0, link_lane(ORDERED)?)?,
         [0, 1],
         "the notification did not leave on the link over attachment 2"
     );
-    assert_eq!(live_links(&segment.net, 0, 1)?, 2);
+    assert_eq!(live_links(&segment.nodes.net, 0, 1)?, 2);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -> TestResult {
     let segment = Segment::new(4).unwrap();
-    let ids = segment.ids.clone();
+    let ids = segment.nodes.ids.clone();
     let mut r0 = segment
         .start_with(
             0,
@@ -1412,7 +987,7 @@ async fn a_runtime_at_its_limit_refuses_inbound_links_but_admits_static_ones() -
 async fn notices_the_owner_does_not_read_are_dropped_and_counted() -> TestResult {
     let n = 12;
     let segment = Segment::new(n).unwrap();
-    let ids = segment.ids.clone();
+    let ids = segment.nodes.ids.clone();
     let mut r0 = segment
         .start_with(
             0,
@@ -1492,7 +1067,7 @@ async fn a_node_on_twenty_attachments_is_announced_on_every_one() -> TestResult 
         segment.start_with(0, on((1..=20).collect())).unwrap(),
     ));
     running.start(Box::new(segment.start_with(1, on(vec![20])).unwrap()));
-    let id0 = segment.ids[0];
+    let id0 = segment.nodes.ids[0];
     assert!(
         running
             .advance_until(1, 10_000, |s| s.discovered.contains(&id0))
@@ -1702,18 +1277,6 @@ async fn a_request_is_answered_across_three_runtimes() -> TestResult {
     );
     Ok(())
 }
-
-const QUIET_PROTO: Config = Config {
-    hello_interval_ms: 20_000,
-    dead_interval_ms: 40_000,
-    lsa_refresh_ms: 30_000,
-    lsa_lifetime_ms: 60_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 16,
-    link_message_bytes: LINK_MESSAGE_BYTES,
-    link_publish_bytes: LINK_PUBLISH_BYTES,
-};
 
 #[tokio::test(start_paused = true)]
 async fn a_request_times_out_at_its_deadline_when_nobody_answers() -> TestResult {
