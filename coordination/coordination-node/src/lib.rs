@@ -17,17 +17,17 @@ pub use coordination_proto::{
     TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
     UpdateError, accepts, decode_body, encode_body,
 };
-use coordination_proto::{Engine, Output, RequestTag};
+use coordination_proto::{Engine, Output};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, HexError, Issuer, MemberRecord, MeshId, Notice,
     Notices, PeeringConfig, Preference, RecordTextError, RuntimeConfig,
     StartError as MessagingStartError, public_key,
 };
-use messaging_node::{Discovery, NodeConfig};
+use messaging_node::{Discovery, MeshConfig, QuicConfig};
+use model::Event as MessagingEvent;
 pub use model::{
     Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
 };
-use model::{Event as MessagingEvent, RequestId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
@@ -238,23 +238,19 @@ impl Runner {
 }
 
 pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut node = NodeConfig::new(
-        config.seed,
-        config.listen,
-        config.mesh,
-        config.issuer,
-        config.members,
-    );
-    node.dial = config.dial;
-    node.neighbours = config.tuning.neighbours;
-    node.protocol = config.tuning.protocol;
-    node.runtime = config.tuning.runtime;
-    node.link_send_window = config.tuning.link_send_window;
-    node.interface_preference = config.tuning.interface_preference;
+    let mut mesh = MeshConfig::new(config.seed, config.mesh, config.issuer, config.members);
+    mesh.neighbours = config.tuning.neighbours;
+    mesh.protocol = config.tuning.protocol;
+    mesh.runtime = config.tuning.runtime;
+    let mut quic = QuicConfig::new(config.listen);
+    quic.dial = config.dial;
+    quic.send_window = config.tuning.link_send_window;
+    quic.interface_preference = config.tuning.interface_preference;
     if !config.discover {
-        node.discovery = Discovery::Off;
+        quic.discovery = Discovery::Off;
     }
-    let started = messaging_node::start(node).map_err(StartError::Messaging)?;
+    let (started, local_addr) =
+        messaging_node::start(&mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
@@ -262,7 +258,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     } = start_on(started.node)?;
     Ok(Started {
         node_id,
-        local_addr: started.local_addr,
+        local_addr,
         handle,
         notices: started.notices,
         runner,
@@ -286,7 +282,6 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
         closed,
         served: BTreeMap::new(),
         generation: 0,
-        requests: BTreeMap::new(),
         traces,
     };
     driver.seed_reachable();
@@ -793,7 +788,6 @@ struct Driver {
     closed: mpsc::UnboundedSender<Closed>,
     served: BTreeMap<EntityId, ServedEntity>,
     generation: u64,
-    requests: BTreeMap<RequestId, RequestTag>,
     traces: Traces,
 }
 
@@ -866,49 +860,9 @@ impl Driver {
 
     fn handle(&mut self, event: MessagingEvent) {
         let now = self.clock.now();
-        match event {
-            MessagingEvent::Published {
-                origin,
-                topic,
-                payload,
-            } => self.engine.handle_published(now, origin, &topic, &payload),
-            MessagingEvent::Request {
-                claimed,
-                channel,
-                token,
-                remaining,
-                payload,
-            } => {
-                let response = self
-                    .engine
-                    .handle_request(now, claimed, channel, remaining, &payload);
-                self.flush();
-                drop(self.messaging.respond(token, response));
-            }
-            MessagingEvent::Notification {
-                claimed,
-                channel,
-                payload,
-            } => self
-                .engine
-                .handle_notification(now, claimed, channel, &payload),
-            MessagingEvent::Answered { request, payload } => {
-                if let Some(tag) = self.requests.remove(&request) {
-                    self.engine.handle_answered(now, tag, payload.as_deref());
-                }
-            }
-            MessagingEvent::TimedOut { request } => {
-                if let Some(tag) = self.requests.remove(&request) {
-                    self.engine.handle_timed_out(now, tag);
-                }
-            }
-            MessagingEvent::Unreachable(node) => self.engine.handle_unreachable(now, node),
-            MessagingEvent::Reachable(node) => self.engine.handle_reachable(now, node),
-            MessagingEvent::Restarted(node) => self.engine.handle_restarted(now, node),
-            MessagingEvent::ChannelPeerRestarted { peer, channel } => {
-                self.engine.handle_peer_restarted(now, peer, channel);
-            }
-            _ => {}
+        if let Some(reply) = self.engine.handle_event(now, event) {
+            self.flush();
+            drop(self.messaging.respond(reply.token, reply.payload));
         }
     }
 
@@ -1155,26 +1109,16 @@ impl Driver {
                     match sent {
                         Ok(request) => {
                             self.traces.request_made(&span, tag, request);
-                            self.requests.insert(request, tag);
+                            self.engine.request_sent(tag, request);
                         }
                         Err(error) => {
                             Traces::request_refused(&span, tag, &error);
                             let now = self.clock.now();
-                            self.engine.handle_timed_out(now, tag);
+                            self.engine.request_refused(now, tag);
                         }
                     }
                 }
-                Output::Abandon { tag } => {
-                    let request = self
-                        .requests
-                        .iter()
-                        .find(|(_, t)| **t == tag)
-                        .map(|(id, _)| *id);
-                    if let Some(request) = request {
-                        self.requests.remove(&request);
-                        self.messaging.abandon(request);
-                    }
-                }
+                Output::Abandon { request, .. } => self.messaging.abandon(request),
                 Output::Notify {
                     dst,
                     channel,

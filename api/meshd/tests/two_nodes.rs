@@ -16,7 +16,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
 use messaging_link_memory::Air;
-use messaging_node::{Config, Issuer, LinkConfig, MeshId, NodeId, public_key, start_with_static};
+use messaging_node::{Config, Issuer, MeshConfig, MeshId, NodeId, public_key, start_with_static};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -96,7 +96,7 @@ async fn connect(path: &Path) -> TestResult<Client> {
     Ok(MeshClient::new(channel))
 }
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut MeshConfig) {
     config.protocol = Config {
         hello_interval_ms: 200,
         dead_interval_ms: 3_000,
@@ -139,13 +139,14 @@ where
         issuer.issue(mesh, NodeId::from_raw(1), public_key(sa), 1)?,
         issuer.issue(mesh, NodeId::from_raw(2), public_key(sb), 1)?,
     ];
-    let mut a_config = LinkConfig::new(sa, mesh, issuer.public_key(), members.clone());
+    let mut a_config = MeshConfig::new(sa, mesh, issuer.public_key(), members.clone());
     fast(&mut a_config);
-    let mut b_config = LinkConfig::new(sb, mesh, issuer.public_key(), members);
+    let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
-    b_config.dial = vec![1];
-    let a = coordination_node::start_on(start_with_static(a_config, air.radio(1).0)?.node)?;
-    let b = coordination_node::start_on(start_with_static(b_config, air.radio(2).0)?.node)?;
+    let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
+    let a = coordination_node::start_on(a.node)?;
+    let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
+    let b = coordination_node::start_on(b.node)?;
     let a_socket = meshd::Socket::bind(dir.join("a.sock"))?;
     let b_socket = meshd::Socket::bind(dir.join("b.sock"))?;
     let mesh = Mesh {

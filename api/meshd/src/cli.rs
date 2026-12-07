@@ -5,7 +5,7 @@ use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
 
 use crate::Failure;
 use crate::members::{parse_members, record};
-use crate::settings::LogFormat;
+use crate::settings::{Layer, LogFilter, LogFormat};
 use crate::text::{bytes32, hex};
 
 pub const USAGE: &str = "\
@@ -65,34 +65,23 @@ node could never be rotated.";
 pub enum Command {
     Run(RunArgs),
     CheckConfig(RunArgs),
-    Keygen {
-        out: PathBuf,
-    },
-    Status {
-        socket: Option<PathBuf>,
-        config: Option<PathBuf>,
-    },
-    PublicKey {
-        seed_file: PathBuf,
-    },
+    Keygen { out: PathBuf },
+    Status(StatusTarget),
+    PublicKey { seed_file: PathBuf },
     Issue(Issue),
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusTarget {
+    Socket(PathBuf),
+    Config(PathBuf),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunArgs {
     pub config: Option<PathBuf>,
-    pub seed_file: Option<PathBuf>,
-    pub listen: Option<SocketAddr>,
-    pub socket: Option<PathBuf>,
-    pub mesh: Option<MeshId>,
-    pub issuer: Option<[u8; 32]>,
-    pub members: Vec<MemberRecord>,
-    pub members_files: Vec<PathBuf>,
-    pub dial: Vec<SocketAddr>,
-    pub discover: Option<bool>,
-    pub log_filter: Option<String>,
-    pub log_format: Option<LogFormat>,
+    pub flags: Layer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,17 +99,7 @@ pub struct Issue {
 struct Flags {
     config: Option<PathBuf>,
     out: Option<PathBuf>,
-    seed_file: Option<PathBuf>,
-    listen: Option<SocketAddr>,
-    socket: Option<PathBuf>,
-    mesh: Option<MeshId>,
-    issuer: Option<[u8; 32]>,
-    members: Vec<MemberRecord>,
-    members_files: Vec<PathBuf>,
-    dial: Vec<SocketAddr>,
-    discover: Option<bool>,
-    log_filter: Option<String>,
-    log_format: Option<LogFormat>,
+    layer: Layer,
     issuer_seed_file: Option<PathBuf>,
     node: Option<NodeId>,
     key: Option<[u8; 32]>,
@@ -167,20 +146,26 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         match flag.as_str() {
             "--config" => flags.config = Some(PathBuf::from(value()?)),
             "--out" => flags.out = Some(PathBuf::from(value()?)),
-            "--seed-file" => flags.seed_file = Some(PathBuf::from(value()?)),
-            "--listen" => flags.listen = Some(address(&value()?)?),
-            "--socket" => flags.socket = Some(PathBuf::from(value()?)),
-            "--mesh" => flags.mesh = Some(mesh(&value()?)?),
-            "--issuer" => flags.issuer = Some(key(&flag, &value()?)?),
+            "--seed-file" => flags.layer.seed_file = Some(PathBuf::from(value()?)),
+            "--listen" => flags.layer.listen = Some(address(&value()?)?),
+            "--socket" => flags.layer.socket = Some(PathBuf::from(value()?)),
+            "--mesh" => flags.layer.mesh = Some(mesh(&value()?)?),
+            "--issuer" => flags.layer.issuer = Some(key(&flag, &value()?)?),
             "--member" => flags
+                .layer
                 .members
                 .push(record(&value()?).map_err(|e| usage(&e.to_string()))?),
-            "--members-file" => flags.members_files.push(PathBuf::from(value()?)),
-            "--dial" => flags.dial.push(address(&value()?)?),
-            "--discover" => flags.discover = Some(true),
-            "--no-discover" => flags.discover = Some(false),
-            "--log-filter" => flags.log_filter = Some(value()?),
-            "--log-format" => flags.log_format = Some(format(&value()?)?),
+            "--members-file" => flags.layer.members_files.push(PathBuf::from(value()?)),
+            "--dial" => flags.layer.dial.push(address(&value()?)?),
+            "--discover" => flags.layer.discover = Some(true),
+            "--no-discover" => flags.layer.discover = Some(false),
+            "--log-filter" => {
+                flags.layer.log_filter = Some(LogFilter {
+                    said_by: "--log-filter",
+                    directives: value()?,
+                });
+            }
+            "--log-format" => flags.layer.log_format = Some(format(&value()?)?),
             "--issuer-seed-file" => flags.issuer_seed_file = Some(PathBuf::from(value()?)),
             "--node" => flags.node = Some(node(&value()?)?),
             "--key" => flags.key = Some(key(&flag, &value()?)?),
@@ -203,18 +188,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         }
         Some("status") => {
             flags.only("status", &["--socket", "--config"])?;
-            if flags.socket.is_none() && flags.config.is_none() {
-                return Err(usage("status needs --socket or --config"));
+            match (flags.layer.socket, flags.config) {
+                (Some(socket), _) => Ok(Command::Status(StatusTarget::Socket(socket))),
+                (None, Some(config)) => Ok(Command::Status(StatusTarget::Config(config))),
+                (None, None) => Err(usage("status needs --socket or --config")),
             }
-            Ok(Command::Status {
-                socket: flags.socket,
-                config: flags.config,
-            })
         }
         Some("public-key") => {
             flags.only("public-key", &["--seed-file"])?;
             Ok(Command::PublicKey {
-                seed_file: required(flags.seed_file, "--seed-file")?,
+                seed_file: required(flags.layer.seed_file, "--seed-file")?,
             })
         }
         Some("issue") => issue(flags),
@@ -243,32 +226,9 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
             "--log-format",
         ],
     )?;
-    if flags.config.is_none() {
-        for (flag, given) in [
-            ("--seed-file", flags.seed_file.is_some()),
-            ("--listen", flags.listen.is_some()),
-            ("--socket", flags.socket.is_some()),
-            ("--mesh", flags.mesh.is_some()),
-            ("--issuer", flags.issuer.is_some()),
-        ] {
-            if !given {
-                return Err(usage(&format!("{flag} is required without --config")));
-            }
-        }
-    }
     Ok(RunArgs {
         config: flags.config,
-        seed_file: flags.seed_file,
-        listen: flags.listen,
-        socket: flags.socket,
-        mesh: flags.mesh,
-        issuer: flags.issuer,
-        members: flags.members,
-        members_files: flags.members_files,
-        dial: flags.dial,
-        discover: flags.discover,
-        log_filter: flags.log_filter,
-        log_format: flags.log_format,
+        flags: flags.layer,
     })
 }
 
@@ -287,7 +247,7 @@ fn issue(flags: Flags) -> Result<Command, Failure> {
     )?;
     Ok(Command::Issue(Issue {
         issuer_seed_file: required(flags.issuer_seed_file, "--issuer-seed-file")?,
-        mesh: required(flags.mesh, "--mesh")?,
+        mesh: required(flags.layer.mesh, "--mesh")?,
         node: required(flags.node, "--node")?,
         key: required(flags.key, "--key")?,
         ledger: required(flags.ledger, "--ledger")?,
@@ -300,7 +260,7 @@ fn required<T>(value: Option<T>, flag: &str) -> Result<T, Failure> {
     value.ok_or_else(|| usage(&format!("{flag} is required")))
 }
 
-fn usage(what: &str) -> Failure {
+pub(crate) fn usage(what: &str) -> Failure {
     Failure::new(format!("{what}\n\n{USAGE}"))
 }
 
@@ -413,6 +373,14 @@ mod tests {
         line.split_whitespace().map(String::from).collect()
     }
 
+    fn taken(line: &str) -> Result<Command, Failure> {
+        let command = parse(args(line))?;
+        if let Command::Run(run) | Command::CheckConfig(run) = &command {
+            crate::config::load(run.clone(), None)?;
+        }
+        Ok(command)
+    }
+
     const ISSUER_SEED: [u8; 32] = [0xee; 32];
 
     fn mesh_id() -> MeshId {
@@ -460,19 +428,22 @@ mod tests {
         assert_eq!(
             parse(args(&line)),
             Ok(Command::Run(RunArgs {
-                seed_file: Some("/s".into()),
-                listen: Some("[::]:7300".parse().unwrap()),
-                socket: Some("/m.sock".into()),
-                mesh: Some(mesh_id()),
-                issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
-                members: vec![a, b],
-                members_files: vec!["/members".into()],
-                dial: vec![
-                    "10.0.0.1:7300".parse().unwrap(),
-                    "[::1]:7301".parse().unwrap()
-                ],
-                discover: Some(false),
-                ..RunArgs::default()
+                config: None,
+                flags: Layer {
+                    seed_file: Some("/s".into()),
+                    listen: Some("[::]:7300".parse().unwrap()),
+                    socket: Some("/m.sock".into()),
+                    mesh: Some(mesh_id()),
+                    issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
+                    members: vec![a, b],
+                    members_files: vec!["/members".into()],
+                    dial: vec![
+                        "10.0.0.1:7300".parse().unwrap(),
+                        "[::1]:7301".parse().unwrap()
+                    ],
+                    discover: Some(false),
+                    ..Layer::default()
+                },
             }))
         );
     }
@@ -487,8 +458,14 @@ mod tests {
         let Ok(Command::Run(run)) = parse(args(&line)) else {
             panic!("not a run");
         };
-        assert_eq!(run.log_filter.as_deref(), Some("meshd=debug,warn"));
-        assert_eq!(run.log_format, Some(LogFormat::Json));
+        assert_eq!(
+            run.flags.log_filter,
+            Some(LogFilter {
+                said_by: "--log-filter",
+                directives: "meshd=debug,warn".to_owned()
+            })
+        );
+        assert_eq!(run.flags.log_format, Some(LogFormat::Json));
     }
 
     #[test]
@@ -506,9 +483,11 @@ mod tests {
             parse(args(line)),
             Ok(Command::CheckConfig(RunArgs {
                 config: Some("m.toml".into()),
-                listen: Some("[::]:7301".parse().unwrap()),
-                discover: Some(true),
-                ..RunArgs::default()
+                flags: Layer {
+                    listen: Some("[::]:7301".parse().unwrap()),
+                    discover: Some(true),
+                    ..Layer::default()
+                },
             }))
         );
     }
@@ -523,17 +502,21 @@ mod tests {
         );
         assert_eq!(
             parse(args("status --socket /run/meshd/meshd.sock")),
-            Ok(Command::Status {
-                socket: Some("/run/meshd/meshd.sock".into()),
-                config: None
-            })
+            Ok(Command::Status(StatusTarget::Socket(
+                "/run/meshd/meshd.sock".into()
+            )))
         );
         assert_eq!(
             parse(args("status --config /etc/meshd/meshd.toml")),
-            Ok(Command::Status {
-                socket: None,
-                config: Some("/etc/meshd/meshd.toml".into())
-            })
+            Ok(Command::Status(StatusTarget::Config(
+                "/etc/meshd/meshd.toml".into()
+            )))
+        );
+        assert_eq!(
+            parse(args(
+                "status --config /etc/meshd/meshd.toml --socket /m.sock"
+            )),
+            Ok(Command::Status(StatusTarget::Socket("/m.sock".into())))
         );
     }
 
@@ -578,11 +561,98 @@ mod tests {
             "status --socket m --listen [::]:1".to_owned(),
         ];
         for line in bad {
-            let failure = parse(args(&line)).expect_err(&line);
+            let failure = taken(&line).expect_err(&line);
             assert!(failure.to_string().ends_with(USAGE), "{line}: {failure}");
         }
         assert_eq!(parse(args("--help")), Ok(Command::Help));
         assert_eq!(parse(args("run -h")), Ok(Command::Help));
+    }
+
+    #[test]
+    fn a_command_line_parse_refuses_is_refused_with_the_reason_of_its_first_fault_then_the_usage() {
+        let issue = format!(
+            "issue --issuer-seed-file /i --mesh {} --node 1 --key {} --ledger /l",
+            "4d".repeat(16),
+            "ab".repeat(32)
+        );
+        for (line, reason) in [
+            (String::new(), "no command".to_owned()),
+            ("start".to_owned(), "unknown command \"start\"".to_owned()),
+            (
+                "start --colour".to_owned(),
+                "unknown argument \"--colour\"".to_owned(),
+            ),
+            (
+                "keygen --out k --listen nowhere".to_owned(),
+                "\"nowhere\" is not a socket address: invalid socket address syntax".to_owned(),
+            ),
+            (
+                "keygen --out k --listen [::]:1".to_owned(),
+                "keygen does not take --listen".to_owned(),
+            ),
+            (
+                "status --config c --rotate".to_owned(),
+                "status does not take --rotate".to_owned(),
+            ),
+            (
+                "run --config c --out k".to_owned(),
+                "run does not take --out".to_owned(),
+            ),
+            (
+                "check-config --config c --node 1".to_owned(),
+                "check-config does not take --node".to_owned(),
+            ),
+            (
+                "public-key --seed-file s --socket m".to_owned(),
+                "public-key does not take --socket".to_owned(),
+            ),
+            (
+                format!("{issue} --dial [::]:1"),
+                "issue does not take --dial".to_owned(),
+            ),
+            (
+                "status --socket a --socket b".to_owned(),
+                "--socket is given twice".to_owned(),
+            ),
+            ("keygen --out".to_owned(), "--out needs a value".to_owned()),
+            (
+                "status".to_owned(),
+                "status needs --socket or --config".to_owned(),
+            ),
+            ("keygen".to_owned(), "--out is required".to_owned()),
+            (
+                "public-key".to_owned(),
+                "--seed-file is required".to_owned(),
+            ),
+            (
+                issue.replace("--ledger /l", ""),
+                "--ledger is required".to_owned(),
+            ),
+            (
+                "run --config c --log-format yaml".to_owned(),
+                "--log-format is text or json, not \"yaml\"".to_owned(),
+            ),
+            (
+                "run --config c --issuer abcd".to_owned(),
+                "--issuer \"abcd\" is not 64 hex digits".to_owned(),
+            ),
+            (
+                format!("{issue} --node 65536").replace("--node 1 ", ""),
+                "--node \"65536\" is not a number from 0 to 65535".to_owned(),
+            ),
+            (
+                format!("{issue} --revision x"),
+                "--revision \"x\" is not a number".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                parse(args(&line)),
+                Err(Failure::new(format!("{reason}\n\n{USAGE}"))),
+                "{line}"
+            );
+        }
+        assert_eq!(parse(args("start -h")), Ok(Command::Help));
+        assert_eq!(parse(args("help")), Ok(Command::Help));
     }
 
     #[test]
@@ -630,9 +700,9 @@ mod tests {
         let Ok(Command::Run(taken)) = parse(args(&repeated)) else {
             panic!("{repeated}");
         };
-        assert_eq!(taken.dial.len(), 2);
-        assert_eq!(taken.members_files.len(), 2);
-        assert_eq!(taken.discover, Some(true));
+        assert_eq!(taken.flags.dial.len(), 2);
+        assert_eq!(taken.flags.members_files.len(), 2);
+        assert_eq!(taken.flags.discover, Some(true));
     }
 
     #[test]

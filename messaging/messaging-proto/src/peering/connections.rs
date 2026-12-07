@@ -5,7 +5,8 @@ use messaging_wire::{AddrList, NodeId};
 
 use super::announcements::{Accepted, Known};
 use super::{
-    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, Rng, StaticId,
+    AttachmentId, Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, Rng,
+    StaticId,
 };
 use crate::node::{Link, LinkId, Links, Preference};
 use crate::time::Time;
@@ -172,14 +173,15 @@ impl Connections {
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
         let rest = self.in_flight.remove(&target);
-        if let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
-            && let Some((attachment, addr)) = self.next_address(target, &mut dial, known, links)
+        if let DialTarget::Peer(peer) = target
+            && let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
+            && let Some((attachment, addr)) = self.next_address(peer, &mut dial, known, links)
         {
-            outputs.push_back(PeeringOutput::Dial {
-                target,
-                attachment: Some(attachment),
-                addr: Some(addr),
-            });
+            outputs.push_back(PeeringOutput::Dial(Dial::Peer {
+                peer,
+                attachment,
+                addr,
+            }));
             dial.on = Some(attachment);
             self.in_flight.insert(target, dial);
             return;
@@ -247,14 +249,13 @@ impl Connections {
             if !self.can_dial(target, known, links) {
                 continue;
             }
-            let DialTarget::Peer(peer) = target else {
-                outputs.push_back(PeeringOutput::Dial {
-                    target,
-                    attachment: None,
-                    addr: None,
-                });
-                self.in_flight.insert(target, InFlight::default());
-                continue;
+            let peer = match target {
+                DialTarget::Static(id) => {
+                    outputs.push_back(PeeringOutput::Dial(Dial::Static(id)));
+                    self.in_flight.insert(target, InFlight::default());
+                    continue;
+                }
+                DialTarget::Peer(peer) => peer,
             };
             let mut heard: Vec<_> = self.dialable(peer, known, links).collect();
             heard.sort_by_key(|(attachment, _, last_heard, preference)| {
@@ -272,11 +273,11 @@ impl Connections {
             let Some((attachment, addr)) = next.pop_front() else {
                 continue;
             };
-            outputs.push_back(PeeringOutput::Dial {
-                target,
-                attachment: Some(attachment),
-                addr: Some(addr),
-            });
+            outputs.push_back(PeeringOutput::Dial(Dial::Peer {
+                peer,
+                attachment,
+                addr,
+            }));
             self.in_flight.insert(
                 target,
                 InFlight {
@@ -360,19 +361,17 @@ impl Connections {
 
     fn next_address(
         &self,
-        target: DialTarget,
+        peer: NodeId,
         dial: &mut InFlight,
         known: &Known,
         links: &Links,
     ) -> Option<(AttachmentId, Vec<u8>)> {
-        if let DialTarget::Peer(peer) = target {
-            let dialable: BTreeSet<AttachmentId> = self
-                .dialable(peer, known, links)
-                .map(|(attachment, ..)| attachment)
-                .collect();
-            dial.next
-                .retain(|(attachment, _)| dialable.contains(attachment));
-        }
+        let dialable: BTreeSet<AttachmentId> = self
+            .dialable(peer, known, links)
+            .map(|(attachment, ..)| attachment)
+            .collect();
+        dial.next
+            .retain(|(attachment, _)| dialable.contains(attachment));
         dial.next.pop_front()
     }
 

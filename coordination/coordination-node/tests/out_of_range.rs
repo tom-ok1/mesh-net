@@ -18,7 +18,7 @@ use coordination_node::{
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{Config, LinkConfig, MAX_OPEN_CHANNELS, Messaging, NodeId, start_with_static};
+use messaging_node::{Config, MAX_OPEN_CHANNELS, MeshConfig, Messaging, NodeId, start_with_static};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -51,7 +51,7 @@ impl TaskType for Start {
 
 accepts!(Pump: Start);
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut MeshConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -79,11 +79,11 @@ fn messaging(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = members::link_config(seed, trust);
+    let mut config = members::mesh_config(seed, trust);
     fast(&mut config);
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(&config, dial, transport)?.node)
 }
 
 fn start(

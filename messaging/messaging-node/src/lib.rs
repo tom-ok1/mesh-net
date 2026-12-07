@@ -40,45 +40,52 @@ pub enum Discovery {
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct NodeConfig {
+pub struct MeshConfig {
     pub seed: [u8; 32],
-    pub listen: SocketAddr,
     pub mesh: MeshId,
     pub issuer: [u8; 32],
     pub members: Vec<MemberRecord>,
-    pub dial: Vec<SocketAddr>,
-    pub discovery: Discovery,
     pub neighbours: PeeringConfig,
     pub protocol: Config,
     pub runtime: RuntimeConfig,
-    pub link_send_window: u64,
-    pub interface_preference: BTreeMap<String, Preference>,
 }
 
-impl NodeConfig {
+impl MeshConfig {
     #[must_use]
-    pub fn new(
-        seed: [u8; 32],
-        listen: SocketAddr,
-        mesh: MeshId,
-        issuer: [u8; 32],
-        members: Vec<MemberRecord>,
-    ) -> Self {
+    pub fn new(seed: [u8; 32], mesh: MeshId, issuer: [u8; 32], members: Vec<MemberRecord>) -> Self {
         Self {
             seed,
-            listen,
             mesh,
             issuer,
             members,
+            neighbours: PeeringConfig::default(),
+            protocol: Config::default(),
+            runtime: RuntimeConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct QuicConfig {
+    pub listen: SocketAddr,
+    pub dial: Vec<SocketAddr>,
+    pub discovery: Discovery,
+    pub send_window: u64,
+    pub interface_preference: BTreeMap<String, Preference>,
+}
+
+impl QuicConfig {
+    #[must_use]
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
             dial: Vec::new(),
             discovery: Discovery::LinkLocal {
                 interfaces: InterfaceSelection::All,
                 port: DEFAULT_BEACON_PORT,
             },
-            neighbours: PeeringConfig::default(),
-            protocol: Config::default(),
-            runtime: RuntimeConfig::default(),
-            link_send_window: DEFAULT_SEND_WINDOW,
+            send_window: DEFAULT_SEND_WINDOW,
             interface_preference: BTreeMap::new(),
         }
     }
@@ -88,7 +95,6 @@ impl NodeConfig {
 #[non_exhaustive]
 pub struct Started {
     pub node_id: NodeId,
-    pub local_addr: SocketAddr,
     pub node: Box<dyn Messaging>,
     pub notices: Notices,
 }
@@ -118,157 +124,79 @@ impl std::error::Error for StartError {
     }
 }
 
-pub fn start(config: NodeConfig) -> Result<Started, StartError> {
-    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
+pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAddr), StartError> {
+    let trusted = membership(config)?;
     let mut link = QuinnConfig::default();
-    link.send_window = config.link_send_window;
-    link.interface_preference = config.interface_preference.clone();
-    let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
+    link.send_window = quic.send_window;
+    link.interface_preference = quic.interface_preference.clone();
+    let transport = QuinnTransport::bind_with(quic.listen, config.seed, &trusted, link)
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
-    let settings = Settings {
-        seed: config.seed,
-        trusted,
-        dial: config.dial,
-        neighbours: config.neighbours,
-        protocol: config.protocol,
-        runtime: config.runtime,
-    };
-    let node = match config.discovery {
-        Discovery::Off => compose::<_, LinkLocalBeacon>(settings, transport, None)?,
+    let started = match quic.discovery {
+        Discovery::Off => compose(config, trusted, transport, quic.dial, NoBeacon::default())?,
         Discovery::LinkLocal { interfaces, port } => {
             let beacon = LinkLocalBeacon::bind(BeaconConfig {
                 interfaces,
                 port,
                 quic_port: local_addr.port(),
-                interface_preference: config.interface_preference,
+                interface_preference: quic.interface_preference,
             })
             .map_err(StartError::new)?;
-            compose(settings, transport, Some(beacon))?
+            compose(config, trusted, transport, quic.dial, beacon)?
         }
     };
-    Ok(Started {
-        node_id: node.node_id,
-        local_addr,
-        node: node.node,
-        notices: node.notices,
-    })
-}
-
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct LinkConfig<A> {
-    pub seed: [u8; 32],
-    pub mesh: MeshId,
-    pub issuer: [u8; 32],
-    pub members: Vec<MemberRecord>,
-    pub dial: Vec<A>,
-    pub neighbours: PeeringConfig,
-    pub protocol: Config,
-    pub runtime: RuntimeConfig,
-    pub link_send_window: u64,
-}
-
-impl<A> LinkConfig<A> {
-    #[must_use]
-    pub fn new(seed: [u8; 32], mesh: MeshId, issuer: [u8; 32], members: Vec<MemberRecord>) -> Self {
-        Self {
-            seed,
-            mesh,
-            issuer,
-            members,
-            dial: Vec::new(),
-            neighbours: PeeringConfig::default(),
-            protocol: Config::default(),
-            runtime: RuntimeConfig::default(),
-            link_send_window: DEFAULT_SEND_WINDOW,
-        }
-    }
-}
-
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct StartedWith {
-    pub node_id: NodeId,
-    pub node: Box<dyn Messaging>,
-    pub notices: Notices,
+    Ok((started, local_addr))
 }
 
 pub fn start_with<R, B>(
-    config: LinkConfig<R::Addr>,
+    config: &MeshConfig,
+    dial: Vec<R::Addr>,
     raw: R,
     beacon: B,
-) -> Result<StartedWith, StartError>
+) -> Result<Started, StartError>
 where
     R: RawTransport,
     B: Beacon<Addr = R::Addr>,
 {
-    let (settings, transport) = secure(config, raw)?;
-    compose(settings, transport, Some(beacon))
+    let trusted = membership(config)?;
+    let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
+    compose(config, trusted, transport, dial, beacon)
 }
 
 pub fn start_with_static<R: RawTransport>(
-    config: LinkConfig<R::Addr>,
+    config: &MeshConfig,
+    dial: Vec<R::Addr>,
     raw: R,
-) -> Result<StartedWith, StartError> {
-    let (settings, transport) = secure(config, raw)?;
-    compose::<_, NoBeacon<R::Addr>>(settings, transport, None)
+) -> Result<Started, StartError> {
+    start_with(config, dial, raw, NoBeacon::default())
 }
 
-struct Settings<A> {
-    seed: [u8; 32],
-    trusted: Membership,
-    dial: Vec<A>,
-    neighbours: PeeringConfig,
-    protocol: Config,
-    runtime: RuntimeConfig,
-}
-
-fn membership(
-    seed: [u8; 32],
-    mesh: MeshId,
-    issuer: [u8; 32],
-    members: Vec<MemberRecord>,
-) -> Result<Membership, StartError> {
-    let members = Membership::new(issuer, mesh, members).map_err(StartError::new)?;
-    NodeKey::new(seed, &members).map_err(StartError::new)?;
+fn membership(config: &MeshConfig) -> Result<Membership, StartError> {
+    let members = Membership::new(config.issuer, config.mesh, config.members.iter().copied())
+        .map_err(StartError::new)?;
+    NodeKey::new(config.seed, &members).map_err(StartError::new)?;
     Ok(members)
 }
 
-fn secure<R: RawTransport>(
-    config: LinkConfig<R::Addr>,
-    raw: R,
-) -> Result<(Settings<R::Addr>, Secured<R>), StartError> {
-    let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
-    let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
-    let settings = Settings {
-        seed: config.seed,
-        trusted,
-        dial: config.dial,
-        neighbours: config.neighbours,
-        protocol: config.protocol,
-        runtime: config.runtime,
-    };
-    Ok((settings, transport))
-}
-
 fn compose<T, B>(
-    settings: Settings<T::Addr>,
+    config: &MeshConfig,
+    trusted: Membership,
     transport: T,
-    beacon: Option<B>,
-) -> Result<StartedWith, StartError>
+    dial: Vec<T::Addr>,
+    beacon: B,
+) -> Result<Started, StartError>
 where
     T: Transport,
     B: Beacon<Addr = T::Addr>,
 {
-    let key = NodeKey::new(settings.seed, &settings.trusted).map_err(StartError::new)?;
+    let key = NodeKey::new(config.seed, &trusted).map_err(StartError::new)?;
     let me = key.node_id();
     let core = Core::new(
         CoreConfig {
             key,
-            members: settings.trusted,
-            protocol: settings.protocol,
-            peering: settings.neighbours,
+            members: trusted,
+            protocol: config.protocol,
+            peering: config.neighbours,
             started_ms: wall_clock_ms(),
             run: Run::from_raw(random_run().map_err(StartError::new)?),
             rng_seed: u64::from(me.as_raw()),
@@ -276,23 +204,10 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
-    let (mut runtime_notices, node): (Option<Notices>, Box<dyn Messaging>) = match beacon {
-        None => {
-            let mut runtime = LinkRuntime::new(core, transport, settings.dial, settings.runtime);
-            (runtime.take_notices(), Box::new(runtime))
-        }
-        Some(beacon) => {
-            let mut runtime =
-                LinkRuntime::with_beacon(core, transport, settings.dial, beacon, settings.runtime);
-            (runtime.take_notices(), Box::new(runtime))
-        }
-    };
-    let notices = runtime_notices
-        .take()
-        .ok_or_else(|| StartError::new("notices were already taken"))?;
-    Ok(StartedWith {
+    let (runtime, notices) = LinkRuntime::new(core, transport, beacon, dial, config.runtime);
+    Ok(Started {
         node_id: me,
-        node,
+        node: Box::new(runtime),
         notices,
     })
 }
