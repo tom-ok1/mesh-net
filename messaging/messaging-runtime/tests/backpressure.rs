@@ -1,0 +1,256 @@
+//! What a runtime does when a link cannot keep up, over the in-memory net with
+//! tokio's clock paused: a lane that holds a long frame while the other goes on, a
+//! writer that stalls, the messages for a peer past their limit, and the frames a
+//! link that ends leaves unsent.
+
+mod members;
+pub mod mesh;
+pub mod net;
+
+use messaging_proto::{Config, LIVENESS, ORDERED};
+use messaging_wire::{Class, Frame};
+use model::Topic;
+use model_testkit::running::{Delivery, Source};
+
+use crate::mesh::{Mesh, mesh, mesh_of, pattern, published};
+use crate::net::{
+    MESH_PROTO, TestResult, WAIT_MS, begun_on, cut, data_len, hold_messages_over, link_lane,
+    release_held, stall_dialed_links_of,
+};
+
+/// A mesh whose links to a peer end once the messages waiting for the peer pass
+/// `link_message_bytes` (S7).
+fn mesh_with(n: usize, dials: &[(usize, usize)], link_message_bytes: usize) -> TestResult<Mesh> {
+    mesh_of(
+        n,
+        dials,
+        Config {
+            link_message_bytes,
+            ..MESH_PROTO
+        },
+    )
+}
+
+/// The length of a notification of one byte.
+fn note_len() -> usize {
+    data_len(Class::Notification, 1)
+}
+
+/// L19: while a large frame is being written on the ORDERED lane of a link,
+/// Hellos still go out on its LIVENESS lane, so both ends stay adjacent through five
+/// dead intervals. The ORDERED lane is asked for nothing more until that frame is
+/// written: of two publishes of one topic made behind it, the older waits for the
+/// peer and is replaced by the newer, which alone crosses once the lane is free.
+#[tokio::test(start_paused = true)]
+async fn hellos_go_out_on_the_liveness_lane_while_a_large_frame_holds_the_ordered_lane()
+-> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let (liveness, ordered) = (link_lane(LIVENESS)?, link_lane(ORDERED)?);
+    let topic = Topic::new(b"lanes".to_vec())?;
+    running.nodes[1].subscribe(pattern("lanes")?)?;
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&ids[1]))
+            .await?
+    );
+    running.advance(1_000).await?;
+    hold_messages_over(&net, 0, 1_024)?;
+    let large = vec![7; 4_096];
+    running.nodes[0].notify(ids[1], None, large.clone())?;
+    running.nodes[0].publish(topic.clone(), b"older".to_vec())?;
+    running.nodes[0].publish(topic.clone(), b"newer".to_vec())?;
+    for step in 1..=20 {
+        running.advance(100).await?;
+        for (i, peer) in [(0, ids[1]), (1, ids[0])] {
+            assert!(
+                running.nodes[i].status().adjacent.contains(&peer),
+                "node {i} lost its adjacency {} ms into the hold",
+                step * 100
+            );
+        }
+    }
+    let held = begun_on(&net, 0, ordered)?;
+    assert!(
+        matches!(held.as_slice(), [Frame::Data(data)] if data.payload.as_bytes() == large),
+        "the ORDERED lane began {held:?}"
+    );
+    let hellos = begun_on(&net, 0, liveness)?
+        .into_iter()
+        .filter(|frame| matches!(frame, Frame::Hello(_)))
+        .count();
+    assert!(hellos >= 10, "{hellos} Hellos in 2 s at one every 100 ms");
+    let status = running.nodes[0].status();
+    assert_eq!(
+        (
+            status.publishes_without_subscriber,
+            status.publishes_dropped
+        ),
+        (0, 1),
+        "{status:?}"
+    );
+    assert_eq!(running.events(1).find_map(Delivery::of), None);
+
+    release_held(&net, 0)?;
+    assert_eq!(
+        running.delivery(1, WAIT_MS).await?,
+        Some(Delivery {
+            from: Source::Notified { claimed: ids[0] },
+            payload: large,
+        })
+    );
+    assert_eq!(
+        running.delivery(1, WAIT_MS).await?,
+        Some(Delivery {
+            from: published(ids[0], &topic),
+            payload: b"newer".to_vec(),
+        })
+    );
+    running.advance(1_000).await?;
+    assert_eq!(
+        running.events(1).find_map(Delivery::of),
+        None,
+        "the older publish crossed too"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 4 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    assert_eq!(running.nodes[0].status().links_ended_full_queue, 0);
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
+    }
+    let status = running.nodes[0].status();
+    assert!(
+        !status.adjacent.contains(&peer),
+        "a link whose queue was full for a notification was kept"
+    );
+    assert_eq!(status.links_ended_full_queue, 1);
+    assert_eq!(status.publishes_dropped, 0);
+    assert!(
+        running
+            .advance_until(0, 3_000, |s| s.adjacent.contains(&peer)
+                && s.reachable.contains(&peer))
+            .await?,
+        "the link was not made again"
+    );
+    running.nodes[0]
+        .notify(peer, None, b"again".to_vec())
+        .unwrap();
+    assert_eq!(
+        running.delivery(1, WAIT_MS).await?.map(|d| d.payload),
+        Some(b"again".to_vec())
+    );
+    assert_eq!(running.nodes[0].status().links_ended_full_queue, 1);
+    Ok(())
+}
+
+/// N5: a link cut with nothing waiting to be sent leaves nothing unsent.
+#[tokio::test(start_paused = true)]
+async fn a_link_cut_with_nothing_waiting_counts_no_unsent_frame() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh(2, &[(0, 1)]).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    cut(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?,
+        "the cut link was kept"
+    );
+    assert_eq!(running.nodes[0].status().frames_unsent_at_link_end, 0);
+    assert_eq!(running.nodes[1].status().frames_unsent_at_link_end, 0);
+    Ok(())
+}
+
+/// N5: notifications taken for a stalled link, one of them being handed to
+/// it and the others waiting in its queue, are all counted when the link is cut.
+#[tokio::test(start_paused = true)]
+async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..3 {
+        running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    }
+    running.advance(10).await?;
+    cut(&net, 0, 1).unwrap();
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| !s.adjacent.contains(&peer))
+            .await?,
+        "the cut link was kept"
+    );
+    let status = running.nodes[0].status();
+    assert_eq!(status.frames_unsent_at_link_end, 3, "{status:?}");
+    assert_eq!(status.links_ended_full_queue, 0);
+    Ok(())
+}
+
+/// N5, S14: a link ended because the messages for its peer passed their
+/// limit counts the frames waiting for the peer, the one that passed the limit among
+/// them, and the one being handed to the link.
+#[tokio::test(start_paused = true)]
+async fn a_full_writer_queue_counts_the_frames_it_had_not_sent() -> TestResult {
+    let Mesh {
+        mut running,
+        ids,
+        net,
+        ..
+    } = mesh_with(2, &[(0, 1)], 3 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    stall_dialed_links_of(&net, 0).unwrap();
+    for _ in 0..8 {
+        drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
+    }
+    let status = running.nodes[0].status();
+    assert_eq!(status.links_ended_full_queue, 1, "{status:?}");
+    assert_eq!(status.publishes_dropped, 0);
+    assert_eq!(status.frames_unsent_at_link_end, 5, "{status:?}");
+    Ok(())
+}

@@ -417,6 +417,9 @@ impl Nodes {
     }
 }
 
+/// How long a test waits for what it expects to arrive.
+pub const WAIT_MS: u64 = 10_000;
+
 pub const MESH_PROTO: Config = Config {
     hello_interval_ms: 100,
     dead_interval_ms: 400,
