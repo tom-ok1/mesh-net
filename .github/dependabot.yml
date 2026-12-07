@@ -1,11 +1,19 @@
 version: 2
 updates:
   # The workflows and .github/actions/setup, whose actions are pinned to commits.
+  # Each ecosystem opens one pull request a week, with every update it has: each
+  # pull request runs the whole of ci.
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]

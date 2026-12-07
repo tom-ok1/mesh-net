@@ -1,8 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
-//! request and push to main CI runs `ci-gate` and the shares of `simulations`, which
-//! together are `ci`, the cells and the table of `ddil`, and `client-python`; on every
-//! pull request also the shares of `ddil-netns`, and `guard`.
+//! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
+//! `simulations`, which together are `ci`, `ddil`, and `client-python`; on every pull
+//! request also the shares of `ddil-netns`, and `guard`.
 
 mod arch;
 mod ddil;
@@ -14,6 +14,7 @@ mod hooks;
 mod ratchet;
 mod run;
 mod selftest;
+mod shares;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,18 +27,21 @@ Gates:
                    (agent Stop hook)
   check            fast gate: lint + tests but the 100-node simulations (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
-                   (what CI runs as `ci-gate` and `simulations`)
-  ci-gate          ci but the 100-node simulations (the CI job `gate`)
+                   (what CI runs as `ci-gate`, `real-clock` and `simulations`)
+  ci-gate          ci but the 100-node simulations and the real-clock tests (the CI job `gate`)
+  real-clock       the tests of the nextest group real-clock that ci-gate leaves out
+                   (the CI job `real-clock`)
   simulations [--partition K/N]
-                   the 100-node simulations, or share K of N (the CI jobs `simulations`)
+                   the 100-node simulations, or share K of N, dealt by how long each takes
+                   (the CI jobs `simulations`)
 
 DDIL runs:
   ddil [--seeds N] the in-process run, every profile and scenario over N seeds (3);
                    prints the table, fails where it differs from harness/ddil-expectations.txt
+                   (the CI job `ddil`)
   ddil [--seeds N] --partition K/N
                    share K of N of its cells, added to target/verify/ddil; no table
-                   (the CI jobs `ddil-cells`)
-  ddil --table     the table of the cells already in target/verify/ddil (the CI job `ddil`)
+  ddil --table     the table of the cells already in target/verify/ddil
   ddil-netns       builds the examples ddil_node and ddil_netns and runs the netns harness
                    (Linux, sudo -E when not root)
   ddil-netns --partition K/N
@@ -81,6 +85,7 @@ fn main() -> ExitCode {
         ["check"] => run::check(&root),
         ["ci"] => run::ci(&root),
         ["ci-gate"] => run::ci_gate(&root),
+        ["real-clock"] => run::real_clock(&root),
         ["simulations", rest @ ..] => run::simulations_command(&root, rest),
         ["fmt"] => run::fmt(&root),
         ["arch-check"] => arch::run(&root),

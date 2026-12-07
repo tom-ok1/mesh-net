@@ -8,7 +8,9 @@ inputs:
     description: The rust-cache shared key; empty keys the cache by job.
     default: ""
   save-if:
-    description: Whether this job saves the cache.
+    description: >
+      Whether this job saves the cache when it runs for a push to main; no other run
+      saves one. Pull requests restore what main saved.
     default: "true"
   nextest:
     description: Install cargo-nextest.
@@ -29,7 +31,8 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.shared-key }}
-        save-if: ${{ inputs.save-if }}
+        save-if: ${{ inputs.save-if == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        cache-on-failure: "true"
     - if: inputs.nextest == 'true'
       uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
       with:
