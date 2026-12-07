@@ -3,7 +3,7 @@ use std::sync::Arc;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
-use super::{AttachmentId, DialFailure, DialTarget, Peering, PeeringConfig, PeeringOutput};
+use super::{AttachmentId, Dial, DialFailure, DialTarget, Peering, PeeringConfig, PeeringOutput};
 use crate::node::{Links, Preference};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -92,19 +92,11 @@ fn dials(outputs: &[PeeringOutput]) -> Vec<(NodeId, AddrList)> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(peer),
-                addr,
-                ..
-            } => addr
-                .clone()
-                .and_then(|addr| AddrList::new([addr]).ok())
-                .map(|list| (*peer, list)),
-            PeeringOutput::Announce { .. }
-            | PeeringOutput::Dial {
-                target: DialTarget::Static(_),
-                ..
+            PeeringOutput::Dial(Dial::Peer { peer, addr, .. }) => {
+                AddrList::new([addr.clone()]).ok().map(|list| (*peer, list))
             }
+            PeeringOutput::Announce { .. }
+            | PeeringOutput::Dial(Dial::Static(_))
             | PeeringOutput::Close { .. } => None,
         })
         .collect()
@@ -114,11 +106,11 @@ fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(AttachmentId, Vec<
     outputs
         .iter()
         .filter_map(|o| match o {
-            PeeringOutput::Dial {
-                target: DialTarget::Peer(dialed),
-                attachment: Some(attachment),
-                addr: Some(addr),
-            } if *dialed == peer => Some((*attachment, addr.clone())),
+            PeeringOutput::Dial(Dial::Peer {
+                peer: dialed,
+                attachment,
+                addr,
+            }) if *dialed == peer => Some((*attachment, addr.clone())),
             _ => None,
         })
         .collect()

@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_proto::{
-    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LaneIndex, LinkKind,
+    AttachmentId, Core, CoreConfig, CoreOutput, Dial, DialFailure, DialTarget, LaneIndex, LinkKind,
     Sending, StaticId,
 };
 pub use messaging_proto::{
@@ -155,9 +155,7 @@ enum Datagram {
     },
     Dial {
         from: usize,
-        target: DialTarget,
-        attachment: Option<AttachmentId>,
-        addr: Option<Vec<u8>>,
+        dial: Dial,
     },
     Expire {
         link: WireId,
@@ -1681,7 +1679,7 @@ impl Sim {
                     });
                     self.on_diagnostic(i, diagnostic);
                 }
-                output @ (CoreOutput::Announce { .. } | CoreOutput::Dial { .. }) => {
+                output @ (CoreOutput::Announce { .. } | CoreOutput::Dial(_)) => {
                     scheduled.push(output);
                 }
             }
@@ -1866,12 +1864,8 @@ impl Sim {
                     self.next_event += 1;
                 }
             }
-            CoreOutput::Dial {
-                target,
-                attachment,
-                addr,
-            } => {
-                let to = match target {
+            CoreOutput::Dial(dial) => {
+                let to = match dial.target() {
                     DialTarget::Peer(peer) => self.index_of.get(&peer).copied(),
                     DialTarget::Static(index) => self
                         .fixture_of(from, index)
@@ -1881,15 +1875,8 @@ impl Sim {
                     *self.dial_attempts.entry((from, to)).or_default() += 1;
                 }
                 let arrival = self.now.plus_millis(DIAL_MS);
-                self.datagrams.insert(
-                    (arrival, self.next_event),
-                    Datagram::Dial {
-                        from,
-                        target,
-                        attachment,
-                        addr,
-                    },
-                );
+                self.datagrams
+                    .insert((arrival, self.next_event), Datagram::Dial { from, dial });
                 self.next_event += 1;
             }
             CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) => {}
@@ -1931,18 +1918,10 @@ impl Sim {
         }
     }
 
-    fn dial_peer(
-        &mut self,
-        from: usize,
-        peer: NodeId,
-        attachment: Option<AttachmentId>,
-        addr: Option<&[u8]>,
-    ) {
+    fn dial_peer(&mut self, from: usize, peer: NodeId, attachment: AttachmentId, addr: &[u8]) {
         let target = DialTarget::Peer(peer);
-        let reached = attachment
-            .and_then(medium_of)
-            .zip(addr)
-            .and_then(|(medium, addr)| Some((self.node_at(medium, addr)?, medium)))
+        let reached = medium_of(attachment)
+            .and_then(|medium| Some((self.node_at(medium, addr)?, medium)))
             .filter(|(to, medium)| {
                 self.is_running(from)
                     && self.is_running(*to)
@@ -1994,15 +1973,17 @@ impl Sim {
             }
             Datagram::Dial {
                 from,
-                target: DialTarget::Static(index),
-                ..
+                dial: Dial::Static(index),
             } => self.dial_static(from, index),
             Datagram::Dial {
                 from,
-                target: DialTarget::Peer(peer),
-                attachment,
-                addr,
-            } => self.dial_peer(from, peer, attachment, addr.as_deref()),
+                dial:
+                    Dial::Peer {
+                        peer,
+                        attachment,
+                        addr,
+                    },
+            } => self.dial_peer(from, peer, attachment, &addr),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links

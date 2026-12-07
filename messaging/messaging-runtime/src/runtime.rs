@@ -10,7 +10,7 @@ use messaging_link::{
     LinkReceiver, LinkSender, NoBeacon, Preference, Transport,
 };
 use messaging_proto::{
-    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, DialFailure, DialTarget, LANES,
+    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, Dial, DialFailure, DialTarget, LANES,
     LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, PublishDrop, Refused,
     Sending, StaticId, Timeout, Unroutable,
 };
@@ -870,11 +870,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     attachment: id,
                     bytes,
                 } => batch.push((attachment_of(id), bytes)),
-                CoreOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => self.dial(target, attachment, addr.as_deref()),
+                CoreOutput::Dial(dial) => self.dial(dial),
             }
         }
         let queue = self
@@ -890,17 +886,17 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         progressed
     }
 
-    fn dial(&mut self, target: DialTarget, attachment: Option<AttachmentId>, addr: Option<&[u8]>) {
-        let decoded = match (target, attachment, addr) {
-            (DialTarget::Static(id), _, _) => self.dial.get(&id).cloned(),
-            (DialTarget::Peer(_), Some(attachment), Some(bytes)) => {
-                self.beaconing.as_ref().and_then(|beaconing| {
-                    beaconing
-                        .beacon
-                        .decode_addr(attachment_of(attachment), bytes)
-                })
-            }
-            (DialTarget::Peer(_), _, _) => None,
+    fn dial(&mut self, dial: Dial) {
+        let target = dial.target();
+        let decoded = match dial {
+            Dial::Static(id) => self.dial.get(&id).cloned(),
+            Dial::Peer {
+                attachment, addr, ..
+            } => self.beaconing.as_ref().and_then(|beaconing| {
+                beaconing
+                    .beacon
+                    .decode_addr(attachment_of(attachment), &addr)
+            }),
         };
         let Some(addr) = decoded else {
             warn!(
