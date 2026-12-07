@@ -8,6 +8,7 @@ use coordination_proto::{
     NewEntity, NewTask, Output, Pattern, PublishError, RequestTag, SubscribeError, TaskId,
     TaskState, TaskView, Time, UpdateError,
 };
+use messaging_sim::SplitMix64;
 pub use messaging_sim::{
     Arrival, Config, DataArrival, DataClass, DataFault, Sim, Time as MessagingTime, Violation,
 };
@@ -106,8 +107,8 @@ impl fmt::Debug for CoordinationSim {
 impl CoordinationSim {
     pub fn new(seed: u64, n: usize, config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let mesh = Sim::new(seed, n, config)?;
-        let mut rng = SplitMix64(seed ^ 0x6d65_7373_6167_696e);
-        let offsets: Vec<u64> = (0..n).map(|_| rng.next() % MAX_OFFSET_MS).collect();
+        let mut rng = SplitMix64::new(seed ^ 0x6d65_7373_6167_696e);
+        let offsets: Vec<u64> = (0..n).map(|_| rng.next_u64() % MAX_OFFSET_MS).collect();
         let ids: Vec<NodeId> = (0..n).filter_map(|i| mesh.id(i)).collect();
         let index_of = ids.iter().copied().zip(0..).collect();
         let mut sim = Self {
@@ -421,16 +422,12 @@ impl CoordinationSim {
 
     fn fresh_engine(&self, i: usize, id: NodeId) -> Engine {
         let start = self.starts.get(i).copied().unwrap_or(0);
-        let mut rng = SplitMix64(
+        let mut rng = SplitMix64::new(
             self.seed
                 ^ u64::try_from(i).unwrap_or(u64::MAX).rotate_left(32)
                 ^ start.rotate_left(16),
         );
-        let mut seed = [0u8; 32];
-        for chunk in seed.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&rng.next().to_le_bytes());
-        }
-        Engine::new(id, self.wall_clock_ms(i), seed)
+        Engine::new(id, self.wall_clock_ms(i), rng.seed32())
     }
 
     fn wall_clock_ms(&self, i: usize) -> u64 {
@@ -731,17 +728,5 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::StatusDropped { .. } => tally.statuses_dropped += 1,
         Diagnostic::AnswerDropped { .. } => tally.answers_dropped += 1,
         Diagnostic::Undecodable { .. } => tally.undecodable += 1,
-    }
-}
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
     }
 }

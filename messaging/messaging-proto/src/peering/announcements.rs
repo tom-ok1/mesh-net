@@ -4,7 +4,8 @@ use std::sync::Arc;
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
 
-use super::{AttachmentId, PeeringConfig, PeeringOutput, Rng};
+use super::{AttachmentId, PeeringConfig, PeeringOutput};
+use crate::rng::SplitMix64;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;
 
@@ -78,7 +79,7 @@ pub(super) struct Announcements {
     capacity_announce_allowed_at: Time,
     startup_left: u8,
     signature_checks: u64,
-    rng: Rng,
+    rng: SplitMix64,
 }
 
 impl Announcements {
@@ -87,7 +88,7 @@ impl Announcements {
         members: Membership,
         config: PeeringConfig,
         start_seq: u64,
-        rng: Rng,
+        rng: SplitMix64,
         now: Time,
     ) -> Self {
         Self {

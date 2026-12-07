@@ -1,5 +1,3 @@
-mod rng;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -13,11 +11,9 @@ use messaging_proto::{
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestId, ResponseToken,
-    Run, Time, Timeout, TooManySubscriptions, Unroutable,
+    Run, SplitMix64, Time, Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
-
-use crate::rng::SplitMix64;
 
 const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
 const EVENTS_PER_NODE_MS: u64 = 1;
@@ -313,7 +309,6 @@ pub struct Sim {
     distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
     dial_attempts: BTreeMap<(usize, usize), u64>,
-    refusals: u64,
     lsa_originations: Vec<u64>,
     last_own_lsa: Vec<Option<u64>>,
     alive: Vec<bool>,
@@ -397,7 +392,6 @@ impl Sim {
             distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
             dial_attempts: BTreeMap::new(),
-            refusals: 0,
             lsa_originations: vec![0; n],
             last_own_lsa: vec![None; n],
             alive: vec![true; n],
@@ -604,11 +598,6 @@ impl Sim {
         let one = self.dial_attempts.get(&(a, b)).copied().unwrap_or(0);
         let other = self.dial_attempts.get(&(b, a)).copied().unwrap_or(0);
         if a == b { one } else { one + other }
-    }
-
-    #[must_use]
-    pub fn refusals(&self) -> u64 {
-        self.refusals
     }
 
     #[must_use]
@@ -982,11 +971,6 @@ impl Sim {
         self.seeds
             .get(i)
             .and_then(|s| NodeKey::new(*s, &self.trusted).ok())
-    }
-
-    #[must_use]
-    pub fn membership(&self) -> &Membership {
-        &self.trusted
     }
 
     pub fn inject(&mut self, to: usize, link: LinkId, bytes: &[u8]) {
@@ -1503,9 +1487,9 @@ impl Sim {
                 continue;
             };
             let kind = LinkKind::Dialed(DialTarget::Static(index));
-            match core.link_up(now, &key, attachment, l.preference_at(end), kind) {
-                Ok((local, _)) => *slot = Some(local),
-                Err(_) => self.refusals += 1,
+            if let Ok((local, _)) = core.link_up(now, &key, attachment, l.preference_at(end), kind)
+            {
+                *slot = Some(local);
             }
         }
         self.open(link, ends);
@@ -2047,7 +2031,6 @@ impl Sim {
             .get_mut(from)
             .map(|core| core.link_up(now, &to_key, attachment, at_from_preference, kind))
         else {
-            self.refusals += 1;
             self.drain(from);
             return;
         };
@@ -2062,7 +2045,6 @@ impl Sim {
                 LinkKind::Accepted,
             )
         }) else {
-            self.refusals += 1;
             if let Some(core) = self.nodes.get_mut(from) {
                 core.link_down(now, at_from);
             }
@@ -2125,14 +2107,13 @@ impl Sim {
                 continue;
             }
             let kind = LinkKind::Dialed(DialTarget::Static(index));
-            match key.map(|key| core.link_up(now, &key, None, preference, kind)) {
-                Some(Ok((local, _))) => {
-                    if let Some(slot) = l.ends.get_mut(side) {
-                        *slot = Some(local);
-                    }
-                    self.wires.insert((i, local), link);
+            if let Some(Ok((local, _))) =
+                key.map(|key| core.link_up(now, &key, None, preference, kind))
+            {
+                if let Some(slot) = l.ends.get_mut(side) {
+                    *slot = Some(local);
                 }
-                Some(Err(_)) | None => self.refusals += 1,
+                self.wires.insert((i, local), link);
             }
         }
         for (index, medium) in self.media.iter().enumerate() {

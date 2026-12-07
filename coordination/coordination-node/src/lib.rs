@@ -12,10 +12,9 @@ use std::time::Duration;
 
 pub use coordination_proto::{
     Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
-    EntityRecord, EntityType, Event, InvalidEntityId, MAX_SUBSCRIPTIONS, NewEntity, NewTask,
-    Outcome, Pattern, PublishError, SubscribeError, TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS,
-    TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind, TaskState, TaskType, TaskView,
-    UpdateError, accepts, decode_body, encode_body,
+    EntityRecord, EntityType, Event, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern,
+    PublishError, SubscribeError, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState, TaskType,
+    TaskView, UpdateError, accepts, decode_body, encode_body,
 };
 use coordination_proto::{Engine, Output, RequestTag};
 pub use messaging_node::{

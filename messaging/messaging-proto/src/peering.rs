@@ -13,6 +13,7 @@ use messaging_wire::{AddrList, NodeId};
 use self::announcements::Announcements;
 use self::connections::Connections;
 use crate::node::{Link, LinkId, Links, Preference};
+use crate::rng::SplitMix64;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -182,8 +183,19 @@ impl Peering {
             });
         }
         Ok(Self {
-            connections: Connections::new(key.node_id(), config, Rng(rng_seed ^ DIAL_STREAM)),
-            announcements: Announcements::new(key, members, config, start_seq, Rng(rng_seed), now),
+            connections: Connections::new(
+                key.node_id(),
+                config,
+                SplitMix64::new(rng_seed ^ DIAL_STREAM),
+            ),
+            announcements: Announcements::new(
+                key,
+                members,
+                config,
+                start_seq,
+                SplitMix64::new(rng_seed),
+                now,
+            ),
             outputs: VecDeque::new(),
         })
     }
@@ -334,23 +346,5 @@ impl Peering {
     fn dial_due(&mut self, now: Time, links: &Links) {
         self.connections
             .dial_due(now, self.announcements.known(), links, &mut self.outputs);
-    }
-}
-
-#[derive(Debug)]
-struct Rng(u64);
-
-impl Rng {
-    fn draw(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn jittered(&mut self, base_ms: u64) -> u64 {
-        let half = base_ms / 2;
-        half + self.draw() % (base_ms - half).max(1)
     }
 }

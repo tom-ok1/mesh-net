@@ -2,10 +2,10 @@ use std::fmt;
 
 use messaging_wire::{ChannelId, NodeId};
 
-pub const RETRY_FIRST_MS: u64 = 1_000;
-pub const RETRY_MAX_MS: u64 = 30_000;
+pub(crate) const RETRY_FIRST_MS: u64 = 1_000;
+pub(crate) const RETRY_MAX_MS: u64 = 30_000;
 pub const RETRY_BURST: usize = 64;
-pub const RETRY_PACE_MS: u64 = 100;
+pub(crate) const RETRY_PACE_MS: u64 = 100;
 pub const MAX_PENDING_REQUESTS: usize = 1_024;
 pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OPEN_CHANNELS: usize = 4_096;

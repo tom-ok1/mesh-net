@@ -5,9 +5,10 @@ use messaging_wire::{AddrList, NodeId};
 
 use super::announcements::{Accepted, Known};
 use super::{
-    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, Rng, StaticId,
+    AttachmentId, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId,
 };
 use crate::node::{Link, LinkId, Links, Preference};
+use crate::rng::SplitMix64;
 use crate::time::Time;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +35,11 @@ pub(super) struct Connections {
     statics: u32,
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
-    rng: Rng,
+    rng: SplitMix64,
 }
 
 impl Connections {
-    pub(super) fn new(me: NodeId, config: PeeringConfig, rng: Rng) -> Self {
+    pub(super) fn new(me: NodeId, config: PeeringConfig, rng: SplitMix64) -> Self {
         Self {
             me,
             config,
