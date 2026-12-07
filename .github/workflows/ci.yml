@@ -214,3 +214,13 @@ jobs:
         run: cargo nextest run --locked -p messaging-link-quinn --test beacon
       - name: embed of messaging-node
         run: cargo nextest run --locked -p messaging-node --test embed
+
+  ci-passed:
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [gate, simulations, ddil-cells, ddil, ddil-netns, client-python]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All required CI jobs passed
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$JOBS"
