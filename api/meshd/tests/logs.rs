@@ -1,6 +1,8 @@
 //! `meshd run` logs on stderr, through a `tracing_subscriber::fmt`
-//! subscriber whose filter is `--log-filter`, else `RUST_LOG`, else `info`, as text
-//! or, with `--log-format json`, as one JSON object a line.
+//! layer whose filter is `--log-filter`, else `RUST_LOG`, else `info`, as text
+//! or, with `--log-format json`, as one JSON object a line; and `meshd logs`
+//! streams a running meshd's log, at the level its own filter asks for, while it
+//! runs and no longer.
 
 mod common;
 
@@ -10,10 +12,13 @@ use std::time::Duration;
 
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use serde_json::Value;
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines,
+};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStderr, Command};
-use tonic::transport::Endpoint;
+use tonic::transport::{Channel, Endpoint};
 
 use common::{SEED, TestResult, hex, scratch};
 
@@ -23,24 +28,33 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// process has open to read.
 const NO_READER: i32 = 6;
 
+const OTHER_SEED: [u8; 32] = [0x42; 32];
+
 /// The arguments that make the node of [`SEED`] node 7 of a mesh of its own.
 fn membership() -> TestResult<Vec<String>> {
+    membership_of(&[(SEED, 7)])
+}
+
+/// The arguments that make each seed of `nodes` the node of its number in one mesh.
+fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
     let issuer = coordination_node::Issuer::from_seed([0xee; 32]);
     let mesh = coordination_node::MeshId::from_bytes([0x4d; 16]);
-    let record = issuer.issue(
-        mesh,
-        coordination_node::NodeId::from_raw(7),
-        coordination_node::public_key(SEED),
-        1,
-    )?;
-    Ok(vec![
+    let mut args = vec![
         "--mesh".to_owned(),
         mesh.to_string(),
         "--issuer".to_owned(),
         hex(&issuer.public_key()),
-        "--member".to_owned(),
-        record.to_string(),
-    ])
+    ];
+    for (seed, node) in nodes {
+        let record = issuer.issue(
+            mesh,
+            coordination_node::NodeId::from_raw(*node),
+            coordination_node::public_key(*seed),
+            1,
+        )?;
+        args.extend(["--member".to_owned(), record.to_string()]);
+    }
+    Ok(args)
 }
 
 /// A `meshd run` on a socket in its own scratch directory, its stderr piped.
@@ -55,7 +69,14 @@ impl Daemon {
     fn start(name: &str, rust_log: Option<&str>, extra: &[&str]) -> TestResult<Self> {
         let dir = scratch(name)?;
         std::fs::write(dir.join("seed"), hex(&SEED))?;
-        Self::spawn(dir, rust_log, extra)
+        Self::spawn(dir, rust_log, &membership()?, extra)
+    }
+
+    /// Starts the node of `seed` with the records `members`, logging at `info`.
+    fn member(name: &str, seed: [u8; 32], members: &[String], extra: &[&str]) -> TestResult<Self> {
+        let dir = scratch(name)?;
+        std::fs::write(dir.join("seed"), hex(&seed))?;
+        Self::spawn(dir, None, members, extra)
     }
 
     /// Starts meshd on a seed file that is a FIFO: meshd reads its seed until the
@@ -66,10 +87,15 @@ impl Daemon {
             .arg(dir.join("seed"))
             .status()?;
         assert!(made.success());
-        Self::spawn(dir, None, &[])
+        Self::spawn(dir, None, &membership()?, &[])
     }
 
-    fn spawn(dir: PathBuf, rust_log: Option<&str>, extra: &[&str]) -> TestResult<Self> {
+    fn spawn(
+        dir: PathBuf,
+        rust_log: Option<&str>,
+        members: &[String],
+        extra: &[&str],
+    ) -> TestResult<Self> {
         let seed = dir.join("seed");
         let socket = dir.join("meshd.sock");
         let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
@@ -79,7 +105,7 @@ impl Daemon {
             .args(["--listen", "127.0.0.1:0", "--socket"])
             .arg(&socket)
             .arg("--no-discover")
-            .args(membership()?)
+            .args(members)
             .args(extra)
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
@@ -101,24 +127,7 @@ impl Daemon {
 
     /// Reads stderr until a line holds every one of `needles`, and returns it.
     async fn line_with(&mut self, needles: &[&str]) -> TestResult<String> {
-        let mut seen = String::new();
-        let found = tokio::time::timeout(DEADLINE, async {
-            while let Some(line) = self.stderr.next_line().await? {
-                if needles.iter().all(|n| line.contains(n)) {
-                    return Ok(Some(line));
-                }
-                seen.push_str(&line);
-                seen.push('\n');
-            }
-            Ok::<_, std::io::Error>(None)
-        })
-        .await;
-        match found {
-            Ok(Ok(Some(line))) => Ok(line),
-            Ok(Ok(None)) => Err(format!("stderr ended without {needles:?}:\n{seen}").into()),
-            Ok(Err(e)) => Err(e.into()),
-            Err(_) => Err(format!("no line with {needles:?} in time:\n{seen}").into()),
-        }
+        line_with(&mut self.stderr, needles).await
     }
 
     /// Opens the seed FIFO of [`Daemon::start_on_a_fifo`] and writes the seed in it.
@@ -169,6 +178,31 @@ impl Daemon {
     async fn terminate(self) -> TestResult<String> {
         self.kill("TERM")?;
         self.exit().await
+    }
+}
+
+/// Reads `lines` until one holds every one of `needles`, and returns it.
+async fn line_with<R: AsyncRead + Unpin>(
+    lines: &mut Lines<BufReader<R>>,
+    needles: &[&str],
+) -> TestResult<String> {
+    let mut seen = String::new();
+    let found = tokio::time::timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if needles.iter().all(|n| line.contains(n)) {
+                return Ok(Some(line));
+            }
+            seen.push_str(&line);
+            seen.push('\n');
+        }
+        Ok::<_, std::io::Error>(None)
+    })
+    .await;
+    match found {
+        Ok(Ok(Some(line))) => Ok(line),
+        Ok(Ok(None)) => Err(format!("the output ended without {needles:?}:\n{seen}").into()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(format!("no line with {needles:?} in time:\n{seen}").into()),
     }
 }
 
@@ -280,5 +314,351 @@ async fn a_filter_meshd_cannot_read_ends_it_with_the_reason() -> TestResult {
     assert!(!status.success());
     assert!(reason.contains("--log-filter"), "{reason}");
     assert!(!daemon.socket.exists());
+    Ok(())
+}
+
+/// `meshd logs <args>` with its stdout and stderr piped; killed when dropped.
+fn logs(args: &[&str]) -> TestResult<Child> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .arg("logs")
+        .args(args)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?)
+}
+
+/// What a `meshd logs --json` that ended printed, each line one JSON value.
+fn printed(output: &std::process::Output) -> TestResult<Vec<Value>> {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+fn named<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event.pointer("/record/name").and_then(Value::as_str) == Some(name))
+        .collect()
+}
+
+async fn client(socket: &Path) -> TestResult<MeshClient<Channel>> {
+    let channel = Endpoint::from_shared(format!("unix:{}", socket.display()))?
+        .connect()
+        .await?;
+    Ok(MeshClient::new(channel))
+}
+
+/// Two meshd of one mesh, B dialing A, each logging at info, once B holds a record
+/// A published, so that A knows B subscribes; and B's subscription.
+struct Pair {
+    a: Daemon,
+    b: Daemon,
+    _subscription: tonic::Streaming<pb::EntityEvent>,
+}
+
+impl Pair {
+    async fn start(name: &str) -> TestResult<Self> {
+        let members = membership_of(&[(SEED, 7), (OTHER_SEED, 8)])?;
+        let mut a = Daemon::member(&format!("{name}-a"), SEED, &members, &[])?;
+        let serving = a.line_with(&["meshd is serving"]).await?;
+        let listen = serving
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("listen="))
+            .ok_or_else(|| format!("no listen address in {serving}"))?
+            .to_owned();
+        let mut b = Daemon::member(
+            &format!("{name}-b"),
+            OTHER_SEED,
+            &members,
+            &["--dial", &listen],
+        )?;
+        b.line_with(&["link up"]).await?;
+        let mut subscription = client(&b.socket)
+            .await?
+            .subscribe(pb::SubscribeRequest {
+                pattern: "drone/**".into(),
+                known_types: vec![],
+            })
+            .await?
+            .into_inner();
+        let mut publisher = client(&a.socket).await?;
+        let mut probe = tokio::time::interval(Duration::from_millis(100));
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                tokio::select! {
+                    _ = probe.tick() => {
+                        publisher.publish_entity(drone()).await?;
+                    }
+                    event = subscription.message() => {
+                        if let Some(pb::EntityEvent { event: Some(pb::entity_event::Event::Changed(_)) }) = event? {
+                            return TestResult::Ok(());
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| "B never received what A published")??;
+        Ok(Self {
+            a,
+            b,
+            _subscription: subscription,
+        })
+    }
+}
+
+fn drone() -> pb::PublishEntityRequest {
+    pb::PublishEntityRequest {
+        id: "drone/7".into(),
+        r#type: "acme.Drone".into(),
+        lifetime_ms: 5_000,
+        ..pb::PublishEntityRequest::default()
+    }
+}
+
+/// What an agent runs to read DEBUG of one crate for a bounded time: the stream
+/// holds A's DEBUG publish and nothing of another target, and A's stderr, at info,
+/// holds no DEBUG line over the same time. Afterwards the events A kept from
+/// before, its link up among them, are still there to read.
+#[tokio::test]
+async fn logs_prints_debug_of_its_filter_for_its_time_while_stderr_stays_at_info() -> TestResult {
+    let pair = Pair::start("watch").await?;
+    let a_socket = path(&pair.a.socket);
+    let watching = logs(&[
+        "--socket",
+        &a_socket,
+        "--filter",
+        "messaging_runtime=debug",
+        "--for",
+        "3s",
+        "--json",
+    ])?;
+    let mut publisher = client(&pair.a.socket).await?;
+    let mut every = tokio::time::interval(Duration::from_millis(100));
+    let output = tokio::time::timeout(DEADLINE, async {
+        let ended = watching.wait_with_output();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                output = &mut ended => return TestResult::Ok(output?),
+                _ = every.tick() => {
+                    publisher.publish_entity(drone()).await?;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "meshd logs --for 3s did not end")??;
+    let events = printed(&output)?;
+    let sent = named(&events, "publish sent");
+    let first = sent.first().ok_or_else(|| {
+        format!(
+            "no publish sent in {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })?;
+    assert_eq!(first["record"]["level"], "LOG_LEVEL_DEBUG", "{first}");
+    assert_eq!(first["record"]["target"], "messaging_runtime", "{first}");
+    assert_eq!(first["skipped"], Value::Null, "{first}");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["record"]["target"] == "messaging_runtime"),
+        "{events:?}"
+    );
+
+    let recent = logs(&[
+        "--socket", &a_socket, "--recent", "50", "--for", "1s", "--json",
+    ])?
+    .wait_with_output()
+    .await?;
+    let kept = printed(&recent)?;
+    let up = named(&kept, "link up");
+    let [up] = up.as_slice() else {
+        return Err(format!("not one link up in {kept:?}").into());
+    };
+    assert_eq!(up["record"]["level"], "LOG_LEVEL_INFO", "{up}");
+    assert!(
+        up["record"]["spans"]
+            .as_array()
+            .is_some_and(|spans| spans.iter().any(|span| span["name"] == "link")),
+        "{up}"
+    );
+    assert!(
+        kept.iter()
+            .all(|event| event["record"]["level"] != "LOG_LEVEL_DEBUG"),
+        "the node keeps nothing below INFO: {kept:?}"
+    );
+
+    drop(pair.b);
+    let stderr = pair.a.terminate().await?;
+    assert!(
+        !stderr.contains("DEBUG") && !stderr.contains("publish sent"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// A `meshd logs` killed outright mid-stream leaves nothing behind: the node ends
+/// its stream at once, which another client watching `meshd=debug` reads as the
+/// stream closing, and a client that comes after at info reads no DEBUG.
+#[tokio::test]
+async fn a_logs_client_killed_mid_stream_takes_its_filter_with_it() -> TestResult {
+    let mut daemon = Daemon::start("killed", None, &[])?;
+    let socket = path(&daemon.socket);
+    daemon.line_with(&["serving", &socket]).await?;
+    let mut watcher = logs(&[
+        "--socket",
+        &socket,
+        "--filter",
+        "meshd=debug",
+        "--for",
+        "20s",
+    ])?;
+    let mut heard = BufReader::new(watcher.stdout.take().ok_or("no stdout")?).lines();
+    line_with(
+        &mut heard,
+        &["DEBUG", "stream opened", "call=WatchLog", "on=meshd=debug"],
+    )
+    .await?;
+
+    let mut victim = logs(&["--socket", &socket, "--filter", "messaging_runtime=debug"])?;
+    line_with(
+        &mut heard,
+        &[
+            "stream opened",
+            "call=WatchLog",
+            "on=messaging_runtime=debug",
+        ],
+    )
+    .await?;
+    victim.start_kill()?;
+    let killed = victim.wait().await?;
+    assert!(!killed.success(), "{killed}");
+    line_with(
+        &mut heard,
+        &[
+            "stream closed",
+            "call=WatchLog",
+            "on=messaging_runtime=debug",
+        ],
+    )
+    .await?;
+    drop(watcher);
+
+    let after = logs(&[
+        "--socket", &socket, "--recent", "50", "--for", "1s", "--json",
+    ])?
+    .wait_with_output()
+    .await?;
+    let events = printed(&after)?;
+    assert!(!named(&events, "meshd is serving").is_empty(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["record"]["level"] != "LOG_LEVEL_DEBUG"),
+        "{events:?}"
+    );
+    daemon.terminate().await?;
+    Ok(())
+}
+
+/// The crates of the gRPC stack a `WatchLog` stream is sent over.
+const CARRIERS: [&str; 5] = ["h2", "hyper", "hyper_util", "tonic", "tower"];
+
+fn carried(target: &str) -> bool {
+    CARRIERS.iter().any(|krate| {
+        target
+            .strip_prefix(krate)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
+}
+
+/// The most lines an idle node may print at a bare level in 2 s: the stream's own
+/// `stream opened` and what the node's timers emit. A stream that matched the events
+/// of its own transport printed hundreds of thousands, one for each frame it sent.
+const IDLE_AT_MOST: usize = 50;
+
+/// What an agent runs first to see everything a node says: a bare level. On an idle
+/// node it prints a handful of lines and none from the gRPC stack it is carried over,
+/// and the node keeps serving.
+#[tokio::test]
+async fn logs_at_a_bare_level_on_an_idle_node_prints_a_few_lines_and_none_of_the_stack_carrying_it()
+-> TestResult {
+    let mut daemon = Daemon::start("bare-level", None, &[])?;
+    let socket = path(&daemon.socket);
+    daemon.line_with(&["serving", &socket]).await?;
+    for level in ["debug", "trace"] {
+        let output = tokio::time::timeout(
+            DEADLINE,
+            logs(&[
+                "--socket", &socket, "--filter", level, "--for", "2s", "--json",
+            ])?
+            .wait_with_output(),
+        )
+        .await
+        .map_err(|_| format!("meshd logs --filter {level} --for 2s did not end"))??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        let carriers = lines
+            .iter()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                    event
+                        .pointer("/record/target")
+                        .and_then(Value::as_str)
+                        .is_some_and(carried)
+                })
+            })
+            .count();
+        let first: Vec<&&str> = lines.iter().take(5).collect();
+        assert!(
+            lines.len() <= IDLE_AT_MOST && carriers == 0,
+            "{level}: {} lines, {carriers} of them from the gRPC stack; the first: {first:#?}",
+            lines.len()
+        );
+        let events = printed(&output)?;
+        assert_eq!(
+            named(&events, "stream opened").len(),
+            1,
+            "{level}: {events:?}"
+        );
+    }
+    daemon.terminate().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logs_with_a_filter_the_node_cannot_read_fails_with_one_line_naming_the_directive()
+-> TestResult {
+    let mut daemon = Daemon::start("logs-bad-filter", None, &[])?;
+    let socket = path(&daemon.socket);
+    daemon.line_with(&["serving", &socket]).await?;
+    for (filter, said) in [
+        ("messaging_runtime=loud", "\"messaging_runtime=loud\""),
+        ("messaging_runtime[link]=debug", "names a span or a field"),
+    ] {
+        let refused = logs(&["--socket", &socket, "--filter", filter, "--for", "1s"])?
+            .wait_with_output()
+            .await?;
+        assert!(!refused.status.success(), "{filter}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "{filter}: {refused:?}");
+        let reason = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            reason.ends_with('\n') && reason.lines().count() == 1,
+            "{filter}: {reason}"
+        );
+        assert!(
+            reason.contains("WatchLog") && reason.contains(said),
+            "{filter}: {reason}"
+        );
+    }
+    daemon.terminate().await?;
     Ok(())
 }

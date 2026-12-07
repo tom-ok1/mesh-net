@@ -19,7 +19,7 @@ use coordination_node::{
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
-use messaging_node::{LinkConfig, start_with_static};
+use messaging_node::{MeshConfig, start_with_static};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -76,16 +76,16 @@ async fn publish_pump(
     Ok(seen)
 }
 
-fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> LinkConfig<usize> {
-    members::link_config(seed, trust)
+fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
+    members::mesh_config(seed, trust)
 }
 
-/// Starts a node on the station of `air` named by the first byte of its seed, and
-/// returns the station's address for others to dial.
-fn start(air: &Air, config: LinkConfig<usize>) -> TestResult<(StartedOn, usize)> {
+/// Starts a node on the station of `air` named by the first byte of its seed, dialing
+/// the stations of `dial`, and returns the station's address for others to dial.
+fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, transport)?.node)?;
+    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
     Ok((node, station))
 }
 
@@ -128,13 +128,9 @@ async fn until_seen(
 async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     let air = Air::new();
     let (sa, sb, sc) = ([31; 32], [32; 32], [33; 32]);
-    let (c, c_addr) = start(&air, config(sc, &[sa, sb]))?;
-    let mut b_config = config(sb, &[sa, sc]);
-    b_config.dial = vec![c_addr];
-    let (b, b_addr) = start(&air, b_config)?;
-    let mut a_config = config(sa, &[sb, sc]);
-    a_config.dial = vec![b_addr];
-    let (a, _) = start(&air, a_config)?;
+    let (c, c_addr) = start(&air, &config(sc, &[sa, sb]), Vec::new())?;
+    let (b, b_addr) = start(&air, &config(sb, &[sa, sc]), vec![c_addr])?;
+    let (a, _) = start(&air, &config(sa, &[sb, sc]), vec![b_addr])?;
 
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let keep_b = b.handle.clone();
@@ -200,10 +196,8 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
 async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -> TestResult {
     let air = Air::new();
     let (sa, sb) = ([35; 32], [36; 32]);
-    let (b, b_addr) = start(&air, config(sb, &[sa]))?;
-    let mut a_config = config(sa, &[sb]);
-    a_config.dial = vec![b_addr];
-    let (a, _) = start(&air, a_config)?;
+    let (b, b_addr) = start(&air, &config(sb, &[sa]), Vec::new())?;
+    let (a, _) = start(&air, &config(sa, &[sb]), vec![b_addr])?;
     let (ma, mb) = (a.handle.clone(), b.handle.clone());
     let runners = async {
         let (ra, rb) = tokio::join!(a.runner.run(), b.runner.run());
@@ -271,7 +265,7 @@ async fn a_dropped_subscription_is_closed_before_the_next_call_of_its_caller() -
 #[tokio::test(start_paused = true)]
 async fn a_subscribe_call_cancelled_before_its_reply_leaves_nothing_subscribed() -> TestResult {
     let air = Air::new();
-    let (node, _) = start(&air, config([37; 32], &[[38; 32]]))?;
+    let (node, _) = start(&air, &config([37; 32], &[[38; 32]]), Vec::new())?;
     let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
@@ -307,7 +301,7 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
     let seed = [34; 32];
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let (node, _) = start(&air, config(seed, &[]))?;
+        let (node, _) = start(&air, &config(seed, &[]), Vec::new())?;
         let coordination = node.handle.clone();
         let runner = node.runner.run();
         let first = async {
@@ -331,7 +325,7 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> TestResult {
     let air = Air::new();
-    let (node, _) = start(&air, config([51; 32], &[]))?;
+    let (node, _) = start(&air, &config([51; 32], &[]), Vec::new())?;
     let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
@@ -359,7 +353,7 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
 #[tokio::test(start_paused = true)]
 async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
     let air = Air::new();
-    let (node, _) = start(&air, config([53; 32], &[]))?;
+    let (node, _) = start(&air, &config([53; 32], &[]), Vec::new())?;
     let m = node.handle.clone();
     let runner = node.runner.run();
     let body = async {
@@ -389,7 +383,7 @@ async fn an_undecodable_record_is_returned_and_counted() -> TestResult {
 async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
-    let mesh = start_with_static(config([63; 32], &[]), transport)?;
+    let mesh = start_with_static(&config([63; 32], &[]), Vec::new(), transport)?;
     let node = coordination_node::start_on(mesh.node)?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;

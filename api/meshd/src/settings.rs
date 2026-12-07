@@ -5,6 +5,63 @@ use coordination_node::{MemberRecord, MeshId, Tuning, public_key};
 
 use crate::{Failure, keys, members};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layer {
+    pub seed_file: Option<PathBuf>,
+    pub listen: Option<SocketAddr>,
+    pub socket: Option<PathBuf>,
+    pub mesh: Option<MeshId>,
+    pub issuer: Option<[u8; 32]>,
+    pub members: Vec<MemberRecord>,
+    pub members_files: Vec<PathBuf>,
+    pub dial: Vec<SocketAddr>,
+    pub discover: Option<bool>,
+    pub log_filter: Option<LogFilter>,
+    pub log_format: Option<LogFormat>,
+}
+
+impl Layer {
+    #[must_use]
+    pub fn rust_log(value: Option<&str>) -> Self {
+        Self {
+            log_filter: value
+                .filter(|directives| !directives.trim().is_empty())
+                .map(|directives| LogFilter {
+                    said_by: "RUST_LOG",
+                    directives: directives.to_owned(),
+                }),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn over(self, below: Self) -> Self {
+        Self {
+            seed_file: self.seed_file.or(below.seed_file),
+            listen: self.listen.or(below.listen),
+            socket: self.socket.or(below.socket),
+            mesh: self.mesh.or(below.mesh),
+            issuer: self.issuer.or(below.issuer),
+            members: append(below.members, self.members),
+            members_files: append(below.members_files, self.members_files),
+            dial: append(below.dial, self.dial),
+            discover: self.discover.or(below.discover),
+            log_filter: self.log_filter.or(below.log_filter),
+            log_format: self.log_format.or(below.log_format),
+        }
+    }
+}
+
+fn append<T: PartialEq>(below: Vec<T>, above: Vec<T>) -> Vec<T> {
+    let mut all = Vec::with_capacity(below.len().saturating_add(above.len()));
+    for item in below.into_iter().chain(above) {
+        if !all.contains(&item) {
+            all.push(item);
+        }
+    }
+    all
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub seed_file: PathBuf,
@@ -16,10 +73,15 @@ pub struct Run {
     pub members_files: Vec<PathBuf>,
     pub dial: Vec<SocketAddr>,
     pub discover: bool,
-    pub log_filter: Option<String>,
-    pub file_log_filter: Option<String>,
+    pub log_filter: LogFilter,
     pub log_format: LogFormat,
     pub tuning: Tuning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFilter {
+    pub said_by: &'static str,
+    pub directives: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,28 +119,6 @@ impl Run {
             seed_exposed,
             members: self.members()?,
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogFilter<'a> {
-    pub said_by: &'static str,
-    pub directives: &'a str,
-}
-
-impl Run {
-    #[must_use]
-    pub fn log_filter<'a>(&'a self, rust_log: Option<&'a str>) -> LogFilter<'a> {
-        let from = |said_by, directives| LogFilter {
-            said_by,
-            directives,
-        };
-        match (&self.log_filter, rust_log, &self.file_log_filter) {
-            (Some(flag), _, _) => from("--log-filter", flag),
-            (None, Some(env), _) if !env.trim().is_empty() => from("RUST_LOG", env),
-            (None, _, Some(file)) => from("filter under [log] in the configuration file", file),
-            (None, _, None) => from("the default filter", "info"),
-        }
     }
 }
 
@@ -120,8 +160,10 @@ mod tests {
             members_files: vec![dir.join("members")],
             dial: Vec::new(),
             discover: false,
-            log_filter: None,
-            file_log_filter: None,
+            log_filter: LogFilter {
+                said_by: "the default filter",
+                directives: "info".to_owned(),
+            },
             log_format: LogFormat::Text,
             tuning: Tuning::default(),
         }
@@ -154,37 +196,6 @@ mod tests {
 
         run.mesh = MeshId::from_bytes([0x4e; 16]);
         assert_eq!(loaded.own(&run), None);
-    }
-
-    #[test]
-    fn the_flag_says_what_to_log_then_rust_log_then_the_file_then_info() {
-        let issuer = Issuer::from_seed([0xee; 32]);
-        let mut run = run(
-            std::path::Path::new("/"),
-            MeshId::from_bytes([0x4d; 16]),
-            &issuer,
-        );
-        let said = |run: &Run, env| {
-            let filter = run.log_filter(env);
-            (filter.said_by, filter.directives.to_owned())
-        };
-        assert_eq!(said(&run, None).1, "info");
-        assert_eq!(said(&run, Some("  ")).1, "info");
-        run.file_log_filter = Some("warn".to_owned());
-        assert_eq!(
-            said(&run, None),
-            (
-                "filter under [log] in the configuration file",
-                "warn".to_owned()
-            )
-        );
-        assert_eq!(said(&run, Some(" ")).1, "warn");
-        assert_eq!(said(&run, Some("debug")), ("RUST_LOG", "debug".to_owned()));
-        run.log_filter = Some("error".to_owned());
-        assert_eq!(
-            said(&run, Some("debug")),
-            ("--log-filter", "error".to_owned())
-        );
     }
 
     #[test]

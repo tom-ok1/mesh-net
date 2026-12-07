@@ -67,7 +67,7 @@ proptest! {
                     let expected = if from_owner { Message::Receipt(id) } else { Message::Unknown(id) };
                     prop_assert_eq!(decode(&response).unwrap(), expected);
                 }
-                _ => p.author.handle_answered(at(1), tag(id, Purpose::Create), Some(&bytes)),
+                _ => p.author.handle_answered(at(1), id_of(tag(id, Purpose::Create)), Some(&bytes)),
             }
             let now = p.author.task(&id).unwrap().state;
             prop_assert!(now >= held);
@@ -98,7 +98,7 @@ proptest! {
                 }
                 1 => if let Some(req) = to_owner.first().cloned() {
                     let response = p.owner.handle_request(at(now), node(1), Some(req.channel), ms(arg), &req.payload);
-                    p.author.handle_answered(at(now), req.tag, Some(&response));
+                    p.author.handle_answered(at(now), req.id(), Some(&response));
                     to_owner.remove(0);
                 },
                 2 => if let Some(id) = pick(&ids) {
@@ -114,7 +114,7 @@ proptest! {
                 6 => p.author.handle_reachable(at(now), node(2)),
                 7 => p.author.handle_restarted(at(now), node(2)),
                 8 => if let Some(req) = to_owner.first().cloned() {
-                    p.author.handle_timed_out(at(now), req.tag);
+                    p.author.handle_timed_out(at(now), req.id());
                     to_owner.remove(0);
                 },
                 _ => {
@@ -140,7 +140,7 @@ proptest! {
             let owner_out = outputs(&mut p.owner);
             for req in requests(&owner_out) {
                 let response = p.author.handle_request(at(now), node(2), Some(req.channel), req.deadline, &req.payload);
-                p.owner.handle_answered(at(now), req.tag, Some(&response));
+                p.owner.handle_answered(at(now), req.id(), Some(&response));
             }
             outputs(&mut p.author);
             outputs(&mut p.owner);

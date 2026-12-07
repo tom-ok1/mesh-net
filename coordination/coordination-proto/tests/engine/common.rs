@@ -5,7 +5,7 @@ use coordination_proto::{
     Diagnostic, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Output, Purpose,
     RequestTag, TaskId, TaskKind, TaskState, TaskView, Time,
 };
-use model::{ChannelId, NodeId, Pattern, Topic};
+use model::{ChannelId, NodeId, Pattern, RequestId, Topic};
 
 pub(crate) const KIND: TaskKind = TaskKind::from_raw(7);
 
@@ -65,7 +65,29 @@ pub(crate) fn new_task(lifetime_ms: u64) -> TestResult<NewTask> {
 }
 
 pub(crate) fn outputs(e: &mut Engine) -> Vec<Output> {
-    std::iter::from_fn(|| e.poll_output()).collect()
+    let mut out = Vec::new();
+    while let Some(o) = e.poll_output() {
+        if let Output::Request { tag, .. } = &o {
+            e.request_sent(*tag, id_of(*tag));
+        }
+        out.push(o);
+    }
+    out
+}
+
+pub(crate) fn id_of(tag: RequestTag) -> RequestId {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&tag.task.as_bytes()[..8]);
+    let purpose = match tag.purpose {
+        Purpose::Create => 0,
+        Purpose::Cancel => 1,
+        Purpose::Done => 2,
+    };
+    RequestId::from_raw(
+        u64::from_le_bytes(first)
+            .wrapping_mul(3)
+            .wrapping_add(purpose),
+    )
 }
 
 pub(crate) fn published(e: &mut Engine) -> Vec<(Topic, Vec<u8>)> {
@@ -85,6 +107,12 @@ pub(crate) struct Req {
     pub(crate) payload: Vec<u8>,
     pub(crate) deadline: Duration,
     pub(crate) tag: RequestTag,
+}
+
+impl Req {
+    pub(crate) fn id(&self) -> RequestId {
+        id_of(self.tag)
+    }
 }
 
 pub(crate) fn requests(out: &[Output]) -> Vec<Req> {
@@ -262,7 +290,7 @@ impl Pair {
 
     pub(crate) fn answer(&mut self, now: u64, req: &Req, response: &[u8]) -> Vec<Output> {
         self.author
-            .handle_answered(at(now), req.tag, Some(response));
+            .handle_answered(at(now), req.id(), Some(response));
         outputs(&mut self.author)
     }
 
@@ -302,7 +330,8 @@ impl Pair {
                         deadline,
                         &payload,
                     );
-                    self.owner.handle_answered(at(now), tag, Some(&response));
+                    self.owner
+                        .handle_answered(at(now), id_of(tag), Some(&response));
                 }
                 _ => {}
             }

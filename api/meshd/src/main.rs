@@ -5,12 +5,19 @@ use std::io::Write as _;
 use coordination_node::Config;
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
-use meshd::{Failure, Socket, config, keys, serve, status};
+use meshd::tap::Tap;
+use meshd::{Failure, Socket, config, inspect, keys, logs, serve};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+const TARGET: &str = "meshd";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let rust_log = std::env::var("RUST_LOG").ok();
     match cli::parse(std::env::args().skip(1))? {
         Command::Help => writeln!(std::io::stdout().lock(), "{}", cli::USAGE)?,
         Command::PublicKey { seed_file } => {
@@ -25,21 +32,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let key = cli::key_text(&keys::generate(&out)?);
             writeln!(std::io::stdout().lock(), "{key}")?;
         }
-        Command::CheckConfig(args) => check(&config::load(args)?)?,
-        Command::Status { socket, config } => {
-            let socket = match (socket, config) {
-                (Some(socket), _) => socket,
-                (None, Some(file)) => config::read(&file)?.socket().ok_or_else(|| {
-                    Failure::new(format!("no socket under [node] in {}", file.display()))
-                })?,
-                (None, None) => {
-                    return Err(Failure::new("status needs --socket or --config").into());
-                }
-            };
-            let status = status::fetch(&socket).await?;
-            write!(std::io::stdout().lock(), "{}", status::render(&status))?;
+        Command::CheckConfig(args) => check(&config::load(args, rust_log.as_deref())?)?,
+        Command::Inspect { target, view } => {
+            let answer = inspect::answer(target, view).await?;
+            write!(std::io::stdout().lock(), "{answer}")?;
         }
-        Command::Run(args) => self::run(config::load(args)?, Stop::catch()?).await?,
+        Command::Logs(watched) => logs::print(watched, &mut std::io::stdout().lock()).await?,
+        Command::Run(args) => {
+            self::run(config::load(args, rust_log.as_deref())?, Stop::catch()?).await?;
+        }
     }
     Ok(())
 }
@@ -94,20 +95,21 @@ impl Stop {
 }
 
 fn log_filter(run: &Run) -> Result<EnvFilter, Failure> {
-    let rust_log = std::env::var("RUST_LOG").ok();
-    let filter = run.log_filter(rust_log.as_deref());
-    EnvFilter::try_new(filter.directives).map_err(|e| failed(filter.said_by, &e))
+    let filter = &run.log_filter;
+    EnvFilter::try_new(&filter.directives).map_err(|e| failed(filter.said_by, &e))
 }
 
-fn install_logs(run: &Run) -> Result<(), Failure> {
-    let logs = tracing_subscriber::fmt()
-        .with_env_filter(log_filter(run)?)
-        .with_writer(std::io::stderr);
-    let installed = match run.log_format {
-        LogFormat::Text => logs.try_init(),
-        LogFormat::Json => logs.json().try_init(),
+fn install_logs(run: &Run, log: &Tap) -> Result<(), Failure> {
+    let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let stderr = match run.log_format {
+        LogFormat::Text => stderr.boxed(),
+        LogFormat::Json => stderr.json().boxed(),
     };
-    installed.map_err(|e| failed("cannot install the log subscriber", &e))
+    tracing_subscriber::registry()
+        .with(stderr.with_filter(log_filter(run)?))
+        .with(log.layer())
+        .try_init()
+        .map_err(|e| failed("cannot install the log subscriber", &e))
 }
 
 fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
@@ -136,10 +138,12 @@ fn issue(issue: &Issue) -> Result<coordination_node::MemberRecord, Failure> {
 }
 
 async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
-    install_logs(&run)?;
+    let log = Tap::default();
+    install_logs(&run, &log)?;
     let (seed, exposed) = run.seed()?;
     if let Some(mode) = exposed {
         tracing::warn!(
+            target: TARGET,
             seed_file = %run.seed_file.display(),
             mode = %format_args!("{mode:04o}"),
             "others than its owner can read the node's key"
@@ -154,6 +158,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     config.tuning = run.tuning;
     let node = coordination_node::start(config).map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
+        target: TARGET,
         node_id = %node.node_id,
         listen = %node.local_addr,
         socket = %socket.path().display(),
@@ -164,14 +169,14 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         ran = node.runner.run() => ran
             .map_err(|e| failed("the node failed", &e))
             .map(|()| "the node stopped"),
-        served = serve(node.handle, socket, std::future::pending()) => served
+        served = serve(node.handle, log, socket, std::future::pending()) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
         caught = stop.recv() => Ok(caught),
     };
     match &stopped {
-        Ok(reason) => tracing::info!(reason, "meshd is stopping"),
-        Err(failure) => tracing::error!(%failure, "meshd is stopping"),
+        Ok(reason) => tracing::info!(target: TARGET, reason, "meshd is stopping"),
+        Err(failure) => tracing::error!(target: TARGET, %failure, "meshd is stopping"),
     }
     stopped.map(drop)
 }

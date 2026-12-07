@@ -25,6 +25,85 @@ pub struct Status {
     pub counters: Counters,
     pub pending_requests: usize,
     pub open_channels: usize,
+    pub link_state_digest: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkOrigin {
+    Accepted,
+    DialedStatic,
+    DialedDiscovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkSample {
+    pub rtt: Duration,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_window: u64,
+    pub mtu: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub link: u64,
+    pub peer: NodeId,
+    pub origin: LinkOrigin,
+    pub attachment: Option<u32>,
+    pub heard: bool,
+    pub two_way: bool,
+    pub up_for: Duration,
+    pub heard_ago: Option<Duration>,
+    pub queued_frames: u64,
+    pub queued_bytes: u64,
+    pub transport: Option<LinkSample>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub dst: NodeId,
+    pub via: NodeId,
+    pub link: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStateRecord {
+    pub origin: NodeId,
+    pub seq: u64,
+    pub run: u64,
+    pub neighbors: Vec<NodeId>,
+    pub subscriptions: Vec<Pattern>,
+    pub age: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCandidate {
+    pub peer: Option<NodeId>,
+    pub source: CandidateSource,
+    pub state: CandidateState,
+    pub last_failure: Option<DialFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSource {
+    Static { index: u32 },
+    Discovered { attachment: Option<u32> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateState {
+    Linked,
+    Dialing,
+    Waiting { retry_in: Duration },
+    Full,
+    NoAddress,
+    NotSelected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFailure {
+    Unreachable,
+    Untrusted,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,6 +226,14 @@ pub trait Messaging: Send {
     fn unsubscribe(&mut self, pattern: &Pattern);
 
     fn status(&self) -> Status;
+
+    fn links(&self) -> Vec<LinkInfo>;
+
+    fn routes(&self) -> Vec<Route>;
+
+    fn link_state(&self) -> Vec<LinkStateRecord>;
+
+    fn peering(&self) -> Vec<PeerCandidate>;
 
     fn next(&mut self) -> NextEvent<'_>;
 }

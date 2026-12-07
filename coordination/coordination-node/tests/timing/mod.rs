@@ -1,9 +1,9 @@
 //! Messaging timing for tests that take stations out of range.
 
-use messaging_node::{Config, LinkConfig};
+use messaging_node::{Config, MeshConfig};
 
 /// Messaging timing fast enough that a link out of range is noticed within a second.
-pub(crate) fn fast(config: &mut LinkConfig<usize>) {
+pub(crate) fn fast(config: &mut MeshConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,

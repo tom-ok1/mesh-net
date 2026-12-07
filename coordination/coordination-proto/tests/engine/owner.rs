@@ -357,7 +357,7 @@ fn the_owner_notifies_each_change_while_running_and_requests_done_once() {
     assert_eq!(p.owner.requests(), vec![done.tag]);
     p.owner.handle_answered(
         at(3),
-        done.tag,
+        done.id(),
         Some(&encode(&Message::Receipt(id)).unwrap()),
     );
     assert!(p.owner.requests().is_empty());
@@ -398,7 +398,7 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
     assert!(p.owner.task(&id).is_some());
     p.owner.handle_answered(
         at(100_001),
-        done.tag,
+        done.id(),
         Some(&encode(&Message::Receipt(id)).unwrap()),
     );
     assert_eq!(p.owner.poll_timeout(), Some(at(100_000)));
@@ -419,7 +419,7 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
         .update_task(at(10), id, TaskState::Done(Outcome::Ok), Vec::new())
         .unwrap();
     let [done] = requests(&outputs(&mut q.owner)).try_into().unwrap();
-    q.owner.handle_timed_out(at(20), done.tag);
+    q.owner.handle_timed_out(at(20), done.id());
     q.owner.handle_timeout(at(99_999));
     assert!(q.owner.task(&id).is_some());
     q.owner.handle_timeout(at(100_000));

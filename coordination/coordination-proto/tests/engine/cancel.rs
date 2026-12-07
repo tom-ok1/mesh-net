@@ -70,7 +70,7 @@ fn a_cancel_that_times_out_changes_nothing() {
     let mut p = Pair::new().unwrap();
     let id = p.created(0, 600_000).unwrap();
     let req = p.cancel(1, id).unwrap();
-    p.author.handle_timed_out(at(60_001), req.tag);
+    p.author.handle_timed_out(at(60_001), req.id());
     assert!(outputs(&mut p.author).is_empty());
     let view = p.author.task(&id).unwrap();
     assert!(view.cancel_requested);
@@ -151,7 +151,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     let [done] = requests(&out).try_into().unwrap();
     p.owner.handle_answered(
         at(3),
-        done.tag,
+        done.id(),
         Some(&encode(&Message::Receipt(id)).unwrap()),
     );
     assert_eq!(p.owner.poll_timeout(), Some(at(300_001)));
@@ -183,7 +183,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     let [done] = requests(&out).try_into().unwrap();
     q.owner.handle_answered(
         at(3),
-        done.tag,
+        done.id(),
         Some(&encode(&Message::Receipt(id)).unwrap()),
     );
     q.owner.handle_timeout(at(1 + TASK_RETENTION_MS));
@@ -539,7 +539,7 @@ fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() {
 fn a_lost_task_can_be_cancelled() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 600_000).unwrap();
-    p.author.handle_timed_out(at(1), create.tag);
+    p.author.handle_timed_out(at(1), create.id());
     assert!(p.author.task(&id).unwrap().lost);
     outputs(&mut p.author);
     let view = p.author.cancel_task(at(2), id).unwrap();

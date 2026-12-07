@@ -66,11 +66,11 @@ fn messaging(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = members::link_config(seed, trust);
+    let mut config = members::mesh_config(seed, trust);
     fast(&mut config);
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(&config, dial, transport)?.node)
 }
 
 fn start(

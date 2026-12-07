@@ -229,3 +229,133 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
     assert!(kept, "meshd removed a file it did not create");
     Ok(())
 }
+
+#[test]
+fn status_asks_the_socket_it_is_given_over_the_one_a_config_file_names() -> TestResult {
+    let dir = scratch("status-both")?;
+    let socket = dir.join("nobody.sock").to_string_lossy().into_owned();
+    let config = dir.join("absent.toml").to_string_lossy().into_owned();
+    let no_socket = dir.join("no-socket.toml");
+    std::fs::write(&no_socket, "[node]\nlisten = \"[::]:1\"\n")?;
+    let no_socket = no_socket.to_string_lossy().into_owned();
+    let asked = [
+        meshd(&["status", "--socket", &socket, "--config", &config])?,
+        meshd(&["status", "--config", &config, "--socket", &socket])?,
+        meshd(&["status", "--config", &config])?,
+        meshd(&["status", "--config", &no_socket])?,
+    ];
+    std::fs::remove_dir_all(&dir)?;
+
+    for (asked, reason) in asked.into_iter().zip([
+        format!("Error: no meshd answers on {socket}: "),
+        format!("Error: no meshd answers on {socket}: "),
+        format!("Error: cannot read {config}: "),
+        format!("Error: no socket under [node] in {no_socket}\n"),
+    ]) {
+        assert!(!asked.status.success(), "{asked:?}");
+        assert!(asked.stdout.is_empty(), "{asked:?}");
+        let said = String::from_utf8(asked.stderr)?;
+        assert!(said.starts_with(&reason), "{reason}: {said}");
+    }
+    Ok(())
+}
+
+#[test]
+fn run_and_check_config_without_a_config_file_name_the_first_flag_they_miss_then_the_usage()
+-> TestResult {
+    let mesh = "4d".repeat(16);
+    for (args, flag) in [
+        (vec!["run", "--seed-file", "s"], "--listen"),
+        (vec!["check-config"], "--seed-file"),
+        (
+            vec![
+                "check-config",
+                "--seed-file",
+                "s",
+                "--listen",
+                "[::]:1",
+                "--socket",
+                "m",
+                "--mesh",
+                &mesh,
+            ],
+            "--issuer",
+        ),
+        (
+            vec![
+                "run", "--listen", "[::]:1", "--socket", "m", "--mesh", &mesh,
+            ],
+            "--seed-file",
+        ),
+    ] {
+        let refused = meshd(&args)?;
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(refused.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8(refused.stderr)?,
+            format!(
+                "Error: {flag} is required without --config\n\n{}\n",
+                meshd::cli::USAGE
+            ),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_log_filter_meshd_cannot_read_is_blamed_on_the_flag_then_rust_log_then_the_file() -> TestResult
+{
+    let dir = scratch("filter-blame")?;
+    let config = dir.join("meshd.toml");
+    let seed = dir.join("absent.seed");
+    std::fs::write(
+        &config,
+        format!(
+            "[node]\nseed_file = \"{}\"\nlisten = \"[::]:1\"\nsocket = \"m\"\nmesh = \"{}\"\nissuer = \"{}\"\n\
+             [log]\nfilter = \"meshd=bogus\"\n",
+            seed.display(),
+            "4d".repeat(16),
+            hex(&coordination_node::public_key([0xee; 32]))
+        ),
+    )?;
+    let config = config.to_string_lossy().into_owned();
+    let check = |flag: Option<&str>, rust_log: Option<&str>| -> TestResult<String> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meshd"));
+        command
+            .args(["check-config", "--config", &config])
+            .env_remove("RUST_LOG");
+        if let Some(filter) = flag {
+            command.args(["--log-filter", filter]);
+        }
+        if let Some(filter) = rust_log {
+            command.env("RUST_LOG", filter);
+        }
+        let checked = command.output()?;
+        assert!(!checked.status.success(), "{checked:?}");
+        assert!(checked.stdout.is_empty(), "{checked:?}");
+        Ok(String::from_utf8(checked.stderr)?)
+    };
+    let said = [
+        check(Some("meshd=loud"), Some("meshd=noisy"))?,
+        check(None, Some("meshd=noisy"))?,
+        check(None, Some("  "))?,
+        check(None, None)?,
+        check(Some("info"), Some("meshd=noisy"))?,
+        check(None, Some("info"))?,
+    ];
+    std::fs::remove_dir_all(&dir)?;
+
+    let cannot_read_the_seed = format!("Error: cannot read {}: ", seed.display());
+    for (reason, blamed) in said.iter().zip([
+        "Error: --log-filter: ",
+        "Error: RUST_LOG: ",
+        "Error: filter under [log] in the configuration file: ",
+        "Error: filter under [log] in the configuration file: ",
+        &cannot_read_the_seed,
+        &cannot_read_the_seed,
+    ]) {
+        assert!(reason.starts_with(blamed), "{blamed}: {reason}");
+    }
+    Ok(())
+}

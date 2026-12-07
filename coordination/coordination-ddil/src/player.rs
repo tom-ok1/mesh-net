@@ -10,7 +10,7 @@ use coordination_node::{
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
-use messaging_node::LinkConfig;
+use messaging_node::MeshConfig;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -55,7 +55,8 @@ pub trait Radio {
     fn start(
         &self,
         node: usize,
-        config: LinkConfig<usize>,
+        config: &MeshConfig,
+        dial: Vec<usize>,
     ) -> Result<Box<dyn Messaging>, MessagingStartError>;
 }
 
@@ -221,8 +222,8 @@ impl Stage<'_> {
             .seeds
             .get(node)
             .ok_or_else(|| failed("no such node".into()))?;
-        let mut config = LinkConfig::new(seed, MESH, issuer(), self.members.clone());
-        config.dial = self
+        let config = MeshConfig::new(seed, MESH, issuer(), self.members.clone());
+        let dial = self
             .scenario
             .links
             .iter()
@@ -231,7 +232,7 @@ impl Stage<'_> {
             .collect();
         let messaging = self
             .radio
-            .start(node, config)
+            .start(node, &config, dial)
             .map_err(|e| failed(e.to_string()))?;
         let StartedOn { handle, runner, .. } =
             coordination_node::start_on(messaging).map_err(|e| failed(e.to_string()))?;

@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use coordination_proto::wire::{Create, Entity, Message, TaskStatus};
 use coordination_proto::{
-    AnswerDrop, Cause, CreateError, Diagnostic, Engine, EntityKind, NewTask, Outcome, Output,
-    PublishError, Purpose, RequestTag, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
-    TaskKind, TaskState, UpdateError,
+    Cause, CreateError, Diagnostic, Engine, EntityKind, NewTask, Outcome, Output, PublishError,
+    Purpose, RequestTag, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind,
+    TaskState, UpdateError,
 };
-use model::{ChannelId, MAX_PAYLOAD_LEN};
+use model::{ChannelId, MAX_PAYLOAD_LEN, RequestId};
 
 use crate::common::*;
 
@@ -97,7 +97,7 @@ fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
 fn an_answer_with_no_payload_changes_nothing() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.author.handle_answered(at(1), create.tag, None);
+    p.author.handle_answered(at(1), create.id(), None);
     assert!(outputs(&mut p.author).is_empty());
     assert!(p.author.requests().is_empty());
     let view = p.author.task(&id).unwrap();
@@ -187,7 +187,7 @@ fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
 fn a_create_that_times_out_without_any_status_makes_the_task_lost() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.author.handle_timed_out(at(10_000), create.tag);
+    p.author.handle_timed_out(at(10_000), create.id());
     assert_eq!(lost(&outputs(&mut p.author)).len(), 1);
     assert!(p.author.task(&id).unwrap().lost);
     assert!(p.author.requests().is_empty());
@@ -203,7 +203,7 @@ fn a_create_that_times_out_after_a_status_changes_nothing() {
         .unwrap();
     p.relay_from_owner(3);
     outputs(&mut p.author);
-    p.author.handle_timed_out(at(10_000), create.tag);
+    p.author.handle_timed_out(at(10_000), create.id());
     assert!(outputs(&mut p.author).is_empty());
     let view = p.author.task(&id).unwrap();
     assert!(!view.lost);
@@ -213,7 +213,7 @@ fn a_create_that_times_out_after_a_status_changes_nothing() {
 fn abandoned(out: &[Output]) -> Vec<RequestTag> {
     out.iter()
         .filter_map(|o| match o {
-            Output::Abandon { tag } => Some(*tag),
+            Output::Abandon { tag, .. } => Some(*tag),
             _ => None,
         })
         .collect()
@@ -280,9 +280,39 @@ fn a_status_that_answers_the_create_abandons_nothing() -> TestResult {
     Ok(())
 }
 
+/// A11: a Create given up before messaging named its request is abandoned once named.
+#[test]
+fn a_create_given_up_before_its_request_was_named_is_abandoned_once_named() -> TestResult {
+    let mut p = Pair::new()?;
+    let view = p.author.create_task(at(0), new_task(600_000)?)?;
+    let create = tag(view.id, Purpose::Create);
+    p.author.handle_notification(
+        at(10),
+        node(2),
+        Some(view.id.channel()),
+        &status(view.id, TaskState::Running, b"")?,
+    );
+    assert!(p.author.requests().is_empty());
+    let request = RequestId::from_raw(7);
+    p.author.request_sent(create, request);
+    let out: Vec<Output> = std::iter::from_fn(|| p.author.poll_output()).collect();
+    let abandons: Vec<&Output> = out
+        .iter()
+        .filter(|o| matches!(o, Output::Abandon { .. }))
+        .collect();
+    assert_eq!(
+        abandons,
+        [&Output::Abandon {
+            request,
+            tag: create
+        }]
+    );
+    Ok(())
+}
+
 /// A11, A10: once the Create is abandoned the author treats it as ended: it forgets a
 /// DONE task 60 s later without a result of the Create, and a result that still comes
-/// changes nothing and is counted.
+/// changes nothing and is not counted, as messaging names no request it gave up.
 #[test]
 fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() -> TestResult {
     let mut p = Pair::new()?;
@@ -299,15 +329,12 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() -> Tes
     let before = p.author.counters();
     p.author.handle_answered(
         at(20),
-        create.tag,
+        create.id(),
         Some(&status(id, TaskState::Pending, b"")?),
     );
-    p.author.handle_timed_out(at(30), create.tag);
+    p.author.handle_timed_out(at(30), create.id());
     assert!(changed(&outputs(&mut p.author)).is_empty());
-    assert_eq!(
-        p.author.counters().answers_dropped,
-        before.answers_dropped + 1
-    );
+    assert_eq!(p.author.counters().answers_dropped, before.answers_dropped);
     p.author.handle_timeout(at(10 + TASK_RETENTION_MS));
     assert!(p.author.task(&id).is_none());
     assert_eq!(
@@ -330,7 +357,7 @@ fn lost_is_reported_once_per_transition() {
     p.author.handle_peer_restarted(at(3), node(2), id.channel());
     p.author.handle_unreachable(at(4), node(2));
     p.author.handle_timeout(at(30_000));
-    p.author.handle_timed_out(at(30_000), create.tag);
+    p.author.handle_timed_out(at(30_000), create.id());
     assert!(outputs(&mut p.author).is_empty());
     p.author.handle_notification(
         at(30_000),
@@ -366,10 +393,10 @@ fn a_done_task_is_never_made_lost() {
     p.author.handle_restarted(at(4), node(2));
     p.author.handle_peer_restarted(at(5), node(2), id.channel());
     p.author.handle_unreachable(at(6), node(2));
-    p.author.handle_timed_out(at(7), cancel_tag);
+    p.author.handle_timed_out(at(7), id_of(cancel_tag));
     p.author.handle_answered(
         at(8),
-        tag(id, Purpose::Create),
+        id_of(tag(id, Purpose::Create)),
         Some(&encode(&Message::Unknown(id)).unwrap()),
     );
     let view = p.author.task(&id).unwrap();
@@ -430,13 +457,13 @@ fn a_status_in_the_same_state_replaces_the_detail() {
 }
 
 #[test]
-fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
+fn an_answer_naming_another_task_is_counted_and_one_for_an_unknown_request_is_ignored() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
     let other = TaskId::from_bytes([0xee; 16]);
     p.author.handle_answered(
         at(1),
-        create.tag,
+        create.id(),
         Some(&status(other, TaskState::Running, b"").unwrap()),
     );
     assert_eq!(p.author.counters().answers_dropped, 1);
@@ -445,21 +472,21 @@ fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
 
     p.author.handle_answered(
         at(2),
-        tag(other, Purpose::Create),
+        id_of(tag(other, Purpose::Create)),
         Some(&status(other, TaskState::Running, b"").unwrap()),
     );
     p.author.handle_answered(
         at(3),
-        create.tag,
+        create.id(),
         Some(&status(id, TaskState::Running, b"").unwrap()),
     );
-    assert_eq!(p.author.counters().answers_dropped, 3);
+    assert_eq!(p.author.counters().answers_dropped, 1);
     assert_eq!(p.author.task(&id).unwrap().state, TaskState::Pending);
 
     let mut q = Pair::new().unwrap();
     let (id, create) = q.create(0, 10_000).unwrap();
     q.author
-        .handle_answered(at(1), create.tag, Some(&[0xde, 0xad]));
+        .handle_answered(at(1), create.id(), Some(&[0xde, 0xad]));
     assert_eq!(q.author.counters().answers_dropped, 1);
     assert!(q.author.task(&id).unwrap().lost);
 
@@ -471,7 +498,7 @@ fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
     let [done] = requests(&outputs(&mut r.owner)).try_into().unwrap();
     r.owner.handle_answered(
         at(2),
-        done.tag,
+        done.id(),
         Some(&status(id, TaskState::Done(Outcome::Ok), b"").unwrap()),
     );
     assert_eq!(r.owner.counters().answers_dropped, 1);
@@ -479,32 +506,25 @@ fn an_answer_for_another_or_a_forgotten_task_is_ignored_and_counted() {
 }
 
 #[test]
-fn a_dropped_answer_names_its_request_and_why() -> TestResult {
+fn a_dropped_answer_names_its_request() -> TestResult {
     let mut p = Pair::new()?;
     let (id, create) = p.create(0, 10_000)?;
     let other = TaskId::from_bytes([0xee; 16]);
     p.author.handle_answered(
         at(1),
-        create.tag,
+        create.id(),
         Some(&status(other, TaskState::Running, b"")?),
     );
     p.author.handle_answered(
         at(2),
-        tag(other, Purpose::Cancel),
+        id_of(tag(other, Purpose::Cancel)),
         Some(&status(other, TaskState::Running, b"")?),
     );
     assert_eq!(
         diagnostics(&outputs(&mut p.author)),
-        vec![
-            Diagnostic::AnswerDropped {
-                tag: tag(id, Purpose::Create),
-                reason: AnswerDrop::NotAnAnswer,
-            },
-            Diagnostic::AnswerDropped {
-                tag: tag(other, Purpose::Cancel),
-                reason: AnswerDrop::NotWaiting,
-            },
-        ]
+        vec![Diagnostic::AnswerDropped {
+            tag: tag(id, Purpose::Create),
+        }]
     );
     Ok(())
 }
@@ -531,7 +551,7 @@ fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_reque
             .is_none_or(|t| t > at(100 + TASK_RETENTION_MS))
     );
     p.author
-        .handle_answered(at(200 + TASK_RETENTION_MS), cancel.tag, None);
+        .handle_answered(at(200 + TASK_RETENTION_MS), cancel.id(), None);
     let due = p.author.poll_timeout().unwrap();
     assert!(due <= at(200 + TASK_RETENTION_MS));
     p.author.handle_timeout(at(200 + TASK_RETENTION_MS));
@@ -553,7 +573,7 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
     outputs(&mut p.author);
     p.author.handle_timeout(at(10 + 2 * TASK_RETENTION_MS));
     assert!(p.author.task(&id).is_some());
-    p.author.handle_timed_out(at(600_000), create.tag);
+    p.author.handle_timed_out(at(600_000), create.id());
     p.author.handle_timeout(at(600_000));
     assert!(p.author.task(&id).is_none());
     assert_eq!(
@@ -569,7 +589,7 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
 fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
     let mut p = Pair::new().unwrap();
     let (id, create) = p.create(0, 10_000).unwrap();
-    p.author.handle_timed_out(at(10_000), create.tag);
+    p.author.handle_timed_out(at(10_000), create.id());
     assert!(p.author.task(&id).unwrap().lost);
     outputs(&mut p.author);
     assert_eq!(
@@ -706,17 +726,14 @@ fn a_status_not_applied_names_its_task_its_sender_and_why() -> TestResult {
         vec![dropped(Some(2), StatusDrop::Inconsistent)]
     );
     assert!(notify(&mut p, 2, &running).is_empty());
-    p.author.handle_answered(at(2), create.tag, Some(&pending));
+    p.author.handle_answered(at(2), create.id(), Some(&pending));
     assert_eq!(
         diagnostics(&outputs(&mut p.author)),
-        vec![Diagnostic::AnswerDropped {
-            tag: create.tag,
-            reason: AnswerDrop::NotWaiting,
-        }],
+        vec![],
         "the Create was answered after the first Status abandoned it (A11)"
     );
     let cancel = p.cancel(2, id)?;
-    p.author.handle_answered(at(2), cancel.tag, Some(&pending));
+    p.author.handle_answered(at(2), cancel.id(), Some(&pending));
     assert_eq!(
         diagnostics(&outputs(&mut p.author)),
         vec![dropped(None, StatusDrop::Behind)],

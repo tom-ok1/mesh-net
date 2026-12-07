@@ -956,7 +956,7 @@ mod tests {
             .lines()
             .filter(|l| l.contains(" DEBUG ") || l.contains(" TRACE "));
         for l in below_warn {
-            assert!(CRATES.iter().any(|c| l.contains(&format!(" {c}::"))), "{l}");
+            assert!(CRATES.iter().any(|c| l.contains(&format!(" {c}: "))), "{l}");
         }
         let stamp: Millis = task.split(' ').next().unwrap().parse().unwrap();
         assert!(stamp <= offered.at && offered.at - stamp < 1_000, "{task}");

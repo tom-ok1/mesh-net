@@ -40,6 +40,10 @@ pub(crate) fn wall_clock_ms() -> u64 {
     u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "R-004: the coordination runtime is the one place the coordination layer reads OS randomness, for a seed"
+)]
 pub(crate) fn os_seed() -> Result<[u8; 32], getrandom::Error> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed)?;
