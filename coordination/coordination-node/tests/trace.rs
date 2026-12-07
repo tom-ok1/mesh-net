@@ -1082,7 +1082,7 @@ mod lo0 {
     const SH: [u8; 32] = [82; 32];
 
     fn ranking_lo0() -> BTreeMap<String, Preference> {
-        BTreeMap::from([("lo0".to_owned(), Preference::new(7))])
+        BTreeMap::from([("lo0".to_owned(), Preference::from_raw(7))])
     }
 
     fn any_port() -> SocketAddr {

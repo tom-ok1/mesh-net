@@ -248,7 +248,7 @@ async fn a_link_to_a_scoped_link_local_address_reports_the_scope_as_its_attachme
         tokio::time::timeout(PATIENCE, from.connect(&scoped)),
         tokio::time::timeout(PATIENCE, listener.accept())
     );
-    let on_lo0 = Some(messaging_link::Attachment::from_index(lo0));
+    let on_lo0 = Some(messaging_link::AttachmentId::from_raw(lo0));
     assert_eq!(dialed.unwrap().unwrap().attachment, on_lo0, "dialer");
     assert_eq!(accepted.unwrap().unwrap().attachment, on_lo0, "listener");
 }

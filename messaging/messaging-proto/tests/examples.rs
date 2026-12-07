@@ -3,8 +3,8 @@ mod lanes;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
-    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestId,
-    Run, Time, Timeout, TooManySubscriptions, Unroutable,
+    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, Preference, PublishDrop,
+    RequestError, RequestId, Run, Time, Timeout, Unroutable,
 };
 use messaging_wire::{
     CapacityError, Frame, LsaBody, MeshId, NeighborList, NodeId, Pattern, Subscriptions, Topic,
@@ -131,7 +131,11 @@ fn a_run_gives_back_its_raw_value() {
 
 #[test]
 fn too_many_subscriptions_names_the_limit_of_64() {
-    assert!(TooManySubscriptions.to_string().contains("64"));
+    assert!(
+        RequestError::TooManySubscriptions
+            .to_string()
+            .contains("64")
+    );
 }
 
 #[test]

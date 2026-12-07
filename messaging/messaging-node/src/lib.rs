@@ -9,17 +9,15 @@ use messaging_link_tls::Secured;
 use messaging_proto::{Core, CoreConfig, Run, Time};
 use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 
-pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
+pub use messaging_identity::{Issuer, public_key};
 pub use messaging_link::{
-    Attachment, Beacon as LinkBeacon, BeaconEvent, Lane, LaneSender, LinkError, LinkErrorKind,
+    AttachmentId, Beacon as LinkBeacon, BeaconEvent, Lane, LaneSender, LinkError, LinkErrorKind,
     LinkReceiver, LinkSender, MAX_MESSAGE_LEN, Preference, RawTransport,
 };
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
 };
-pub use messaging_proto::{
-    Config, MAX_OPEN_CHANNELS, MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, PeeringConfig,
-};
+pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{

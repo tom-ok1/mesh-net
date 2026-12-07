@@ -3,8 +3,10 @@ use std::sync::Arc;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_wire::{AddrList, Announce, MeshId, NodeId};
 
-use super::{AttachmentId, Peering, PeeringConfig, PeeringOutput};
-use crate::node::{Links, Preference};
+use model::{AttachmentId, Preference};
+
+use super::{Peering, PeeringConfig, PeeringOutput};
+use crate::node::Links;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 

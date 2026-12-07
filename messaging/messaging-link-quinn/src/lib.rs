@@ -21,7 +21,7 @@ use futures_util::stream::FuturesUnordered;
 
 use messaging_identity::Membership;
 use messaging_link::{
-    Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
+    AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
     LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
@@ -169,10 +169,6 @@ impl QuinnTransport {
     pub fn local_addr(&self) -> Result<SocketAddr, SetupError> {
         self.endpoint.local_addr().map_err(SetupError::new)
     }
-
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
-    }
 }
 
 #[derive(Clone)]
@@ -187,7 +183,7 @@ struct Links {
 impl Links {
     fn preference(&self, connection: &Connection) -> Preference {
         attachment_of(connection.remote_address()).map_or_else(Preference::default, |attachment| {
-            interfaces::preference(&self.interface_preference, attachment.index())
+            interfaces::preference(&self.interface_preference, attachment.as_raw())
         })
     }
 
@@ -395,10 +391,10 @@ fn link(
     }
 }
 
-fn attachment_of(remote: SocketAddr) -> Option<Attachment> {
+fn attachment_of(remote: SocketAddr) -> Option<AttachmentId> {
     match remote {
         SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() && addr.scope_id() != 0 => {
-            Some(Attachment::from_index(addr.scope_id()))
+            Some(AttachmentId::from_raw(addr.scope_id()))
         }
         _ => None,
     }

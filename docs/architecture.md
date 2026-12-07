@@ -35,7 +35,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-wire | Frame encoding/decoding, `MeshId` and the encoding of a `MemberRecord`. Pure. | model |
 | messaging-identity | Node keys, the `Issuer` that signs member records, and `Membership`, the members of one mesh, which checks what a member signs. Pure. | messaging-wire |
 | messaging-proto | Protocol state machines. Sans-IO. | model, messaging-wire, messaging-identity |
-| messaging-link | Link contract (traits/types) every transport implements | — |
+| messaging-link | Link contract (traits/types) every transport implements; the plain values it shares with messaging-proto, `LinkSample`, `AttachmentId` and `Preference`, are model's | model |
 | messaging-link-tls | TLS 1.3 for links: the config QUIC uses, and `Secured`, which turns any raw channel into an authenticated, encrypted link with lanes | messaging-link, messaging-identity |
 | messaging-link-quinn | QUIC implementation of messaging-link | messaging-link, messaging-link-tls, messaging-wire, messaging-identity |
 | messaging-link-memory | In-memory implementation of messaging-link for tests: raw channels and a beacon between nodes of one process, with a range table that can change while they run. No socket, no keys, no seed | messaging-link |
@@ -49,7 +49,7 @@ model ← messaging-wire ← messaging-identity ← messaging-proto ← messagin
                                                messaging-sim     messaging-link ← messaging-link-tls ← messaging-link-quinn
                                                                         ↑
                                                               messaging-link-memory   (tests: through start_with)
-model ← messaging-proto (Counters), messaging-runtime and messaging-node (the port Messaging)
+model ← messaging-proto (Counters), messaging-link (LinkSample, AttachmentId, Preference), messaging-runtime and messaging-node (the port Messaging)
 ```
 
 ## Coordination crates (`coordination/`)
@@ -404,7 +404,7 @@ A *link* is a point-to-point connection between two neighbouring nodes. QUIC (qu
 is the first implementation; others (raw UDP, radio, serial, in-memory) must be addable
 without touching messaging-proto or messaging-runtime.
 
-- messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there).
+- messaging-link defines the contract and knows no transport (R-012 forbids quinn/rustls/socket2 there); its one workspace dependency is model.
 - messaging-runtime is generic over the contract and may not depend on any concrete link (R-012).
 - Only messaging-node (the composition) names a concrete link.
 - messaging-sim does not use links at all; it models the network below messaging-proto (R-013).

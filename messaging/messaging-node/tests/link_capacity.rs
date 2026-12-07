@@ -378,7 +378,7 @@ async fn drive(running: &mut Running, to: NodeId, relayed: Option<&Relayed>) -> 
         links_ended_full_queue: running
             .nodes
             .first()
-            .map_or(0, |n| n.status().links_ended_full_queue),
+            .map_or(0, |n| n.status().counters.links_ended_full_queue),
     })
 }
 

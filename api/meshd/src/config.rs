@@ -125,7 +125,7 @@ fn interface_preference<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(name, preference)| {
             if can_name_an_interface(&name) {
-                Ok((name, Preference::new(preference)))
+                Ok((name, Preference::from_raw(preference)))
             } else {
                 Err(D::Error::custom(format!(
                     "{name:?} cannot name an interface: 1 to {LONGEST_INTERFACE_NAME} bytes, \
@@ -476,7 +476,8 @@ mod tests {
         protocol.link_message_bytes = 4_194_305;
         protocol.link_publish_bytes = 1_048_577;
         tuning.link_send_window = 1_048_578;
-        tuning.interface_preference = BTreeMap::from([("eth0".to_owned(), Preference::new(7))]);
+        tuning.interface_preference =
+            BTreeMap::from([("eth0".to_owned(), Preference::from_raw(7))]);
         assert_eq!(
             resolved(Layer::default(), &text).map(|run| run.tuning),
             Ok(tuning)
@@ -491,9 +492,9 @@ mod tests {
         let header =
             format!("{NODE}[link.interface_preference]\neth0 = 10\nwlan0 = -5\n\"eth0.100\" = 3\n");
         let expected = BTreeMap::from([
-            ("eth0".to_owned(), Preference::new(10)),
-            ("eth0.100".to_owned(), Preference::new(3)),
-            ("wlan0".to_owned(), Preference::new(-5)),
+            ("eth0".to_owned(), Preference::from_raw(10)),
+            ("eth0.100".to_owned(), Preference::from_raw(3)),
+            ("wlan0".to_owned(), Preference::from_raw(-5)),
         ]);
         for text in [inline, header] {
             let run = resolved(Layer::default(), &text).unwrap();

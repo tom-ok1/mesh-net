@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
-    LinkId, LinkKind, MessageError, PeeringConfig, Preference, Run, Sending, Time,
-    TooManySubscriptions,
+    LinkId, LinkKind, MessageError, PeeringConfig, Preference, RequestError, Run, Sending, Time,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -243,7 +242,7 @@ impl NodeSide {
         self.core.publish(now, topic, payload)
     }
 
-    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), RequestError> {
         self.core.subscribe(now, pattern)
     }
 

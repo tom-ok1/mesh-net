@@ -64,7 +64,7 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 [crate.messaging-link]
 rule = "R-012"
 why = "messaging-link is the transport-agnostic link contract; it must not know any concrete transport (docs/architecture.md#links)."
-workspace-deps = []
+workspace-deps = ["model"]
 forbid-transitive = ["quinn", "rustls", "socket2"]
 
 [crate.messaging-link-tls]

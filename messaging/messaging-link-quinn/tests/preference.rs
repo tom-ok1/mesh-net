@@ -17,7 +17,7 @@ fn transport(seed: u8, table: &[(&str, i32)]) -> TestResult<QuinnTransport> {
     let mut config = QuinnConfig::default();
     config.interface_preference = table
         .iter()
-        .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
+        .map(|&(name, preference)| (name.to_owned(), Preference::from_raw(preference)))
         .collect();
     let trusted = common::members(&[1, 2])?;
     Ok(QuinnTransport::bind_with(
@@ -50,12 +50,12 @@ async fn a_link_over_a_listed_interface_carries_its_preference_and_one_over_an_u
         (
             &[("en0", 3)][..],
             &[("lo0", 7), ("en0", 3)][..],
-            (Preference::default(), Preference::new(7)),
+            (Preference::default(), Preference::from_raw(7)),
         ),
         (
             &[("lo0", -4)][..],
             &[][..],
-            (Preference::new(-4), Preference::default()),
+            (Preference::from_raw(-4), Preference::default()),
         ),
     ] {
         let dialer = transport(1, dialer_table)?;

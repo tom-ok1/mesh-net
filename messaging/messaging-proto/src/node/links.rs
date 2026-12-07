@@ -3,28 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use messaging_wire::NodeId;
-use model::{LinkInfo, LinkOrigin};
+use model::{AttachmentId, LinkInfo, LinkOrigin, Preference};
 
 use super::LinkId;
 use super::lane::LaneIndex;
 use super::queue::Queue;
-use crate::peering::{AttachmentId, DialTarget, LinkKind};
+use crate::peering::{DialTarget, LinkKind};
 use crate::time::Time;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Preference(i32);
-
-impl Preference {
-    #[must_use]
-    pub const fn from_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn as_raw(self) -> i32 {
-        self.0
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct Link {

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use messaging_wire::{ChannelId, NodeId};
+use model::RequestError;
 
 pub(crate) const RETRY_FIRST_MS: u64 = 1_000;
 pub(crate) const RETRY_MAX_MS: u64 = 30_000;
@@ -35,3 +36,16 @@ impl fmt::Display for MessageError {
 }
 
 impl std::error::Error for MessageError {}
+
+impl From<MessageError> for RequestError {
+    fn from(error: MessageError) -> Self {
+        match error {
+            MessageError::NotFound(node) => RequestError::NotFound(node),
+            MessageError::NoRoute(node) => RequestError::NoRoute(node),
+            MessageError::ChannelNotOpen { peer, channel } => {
+                RequestError::ChannelNotOpen { peer, channel }
+            }
+            MessageError::TooManyChannels => RequestError::TooManyChannels,
+        }
+    }
+}

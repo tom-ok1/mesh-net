@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, Announce, NodeId};
+use model::AttachmentId;
 
-use super::{AttachmentId, PeeringConfig, PeeringOutput};
+use super::{PeeringConfig, PeeringOutput};
 use crate::rng::SplitMix64;
 use crate::seq::{MAX_SEQ, OwnSeq};
 use crate::time::Time;

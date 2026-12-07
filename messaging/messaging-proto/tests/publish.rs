@@ -11,8 +11,7 @@ use std::collections::BTreeSet;
 use common::{Harness, Output, RUN, TestResult, pattern, topic};
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW,
-    TooManySubscriptions,
+    Config, Diagnostic, Event, LinkId, PUBLISH_ORIGIN_EXPIRY_MS, PUBLISH_WINDOW, RequestError,
 };
 use messaging_wire::{
     Frame, LsaBody, MAX_SUBSCRIPTIONS, NodeId, Pattern, Payload, Publish, Signature, Subscriptions,
@@ -542,7 +541,7 @@ fn the_limit_counts_held_patterns_and_subscribing_twice_holds_one() -> TestResul
     assert_eq!(h.node.subscriptions().count(), MAX_SUBSCRIPTIONS);
     assert_eq!(
         h.node.subscribe(h.now, pattern("one-more")?),
-        Err(TooManySubscriptions)
+        Err(RequestError::TooManySubscriptions)
     );
     h.settle();
     let advertised = sent_lsas(&h.drain());

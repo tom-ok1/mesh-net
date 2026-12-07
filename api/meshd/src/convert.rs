@@ -38,11 +38,11 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
         pending_requests: count(messaging.pending_requests),
         open_channels: count(messaging.open_channels),
         messaging: Some(pb::MessagingCounters {
-            publishes_without_subscriber: messaging.publishes_without_subscriber,
-            links_refused: messaging.links_refused,
+            publishes_without_subscriber: counters.publishes_without_subscriber,
+            links_refused: counters.links_refused,
             notices_dropped: messaging.notices_dropped,
             announcements_dropped: messaging.announcements_dropped,
-            frames_unsent_at_link_end: messaging.frames_unsent_at_link_end,
+            frames_unsent_at_link_end: counters.frames_unsent_at_link_end,
             links_ended_full_queue: counters.links_ended_full_queue,
             publishes_dropped: counters.publishes_dropped,
             requests_timed_out: counters.requests_timed_out,
@@ -378,19 +378,16 @@ mod tests {
             known: ids(&[31, 32, 33]),
             discovered: ids(&[41, 42, 43, 44]),
             subscriptions: 101,
-            publishes_without_subscriber: 102,
-            publishes_dropped: 109,
-            links_refused: 103,
             notices_dropped: 104,
             announcements_dropped: 105,
-            links_ended_full_queue: 110,
-            frames_unsent_at_link_end: 106,
             counters: coordination_node::MessagingCounters::default(),
             pending_requests: 107,
             open_channels: 108,
             link_state_digest: 111,
         };
         let c = &mut messaging.counters;
+        c.publishes_without_subscriber = 102;
+        c.links_refused = 103;
         c.links_ended_full_queue = 201;
         c.publishes_dropped = 202;
         c.requests_timed_out = 203;
@@ -414,7 +411,7 @@ mod tests {
         c.lsa_requests_answered = 221;
         c.lsa_requests_forwarded = 222;
         c.lsa_requests_dropped = 223;
-        c.frames_unsent_at_link_end = 224;
+        c.frames_unsent_at_link_end = 106;
         messaging
     }
 

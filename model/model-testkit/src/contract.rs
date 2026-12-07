@@ -108,7 +108,7 @@ pub async fn a_publish_crosses_a_relay_that_does_not_subscribe(line: &mut Runnin
         Some(b"marker".to_vec()),
         "the relay's owner was handed a publish it does not subscribe to"
     );
-    assert_eq!(status(line, 0)?.publishes_without_subscriber, 1);
+    assert_eq!(status(line, 0)?.counters.publishes_without_subscriber, 1);
     assert_eq!(status(line, 2)?.subscriptions, 1);
     assert_eq!(
         node(line, 0)?.publish(drone, too_large()),

@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
-use model::{DialFailure, PeerCandidate};
+use model::{AttachmentId, DialFailure, PeerCandidate, Preference};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
-use crate::node::{Link, LinkId, Links, Preference};
+use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -108,21 +108,6 @@ impl fmt::Display for PeeringConfigError {
 }
 
 impl std::error::Error for PeeringConfigError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AttachmentId(u32);
-
-impl AttachmentId {
-    #[must_use]
-    pub const fn from_raw(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn as_raw(self) -> u32 {
-        self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StaticId(u32);

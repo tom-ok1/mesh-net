@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use messaging_link::{
-    Attachment, Beacon, BeaconEvent, LinkError, LinkErrorKind, NoBeacon, Preference,
+    AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NoBeacon, Preference,
 };
 use messaging_proto::{Core, PeeringConfig};
 use messaging_runtime::{LinkRuntime, Notices, RuntimeConfig};
@@ -46,15 +46,15 @@ fn addr_on(attachment: u32, node: usize) -> Vec<u8> {
 impl Beacon for MemBeacon {
     type Addr = usize;
 
-    fn decode_addr(&self, attachment: Attachment, bytes: &[u8]) -> Option<usize> {
+    fn decode_addr(&self, attachment: AttachmentId, bytes: &[u8]) -> Option<usize> {
         let (scope, node) = bytes.split_at_checked(4)?;
-        if scope != attachment.index().to_be_bytes() {
+        if scope != attachment.as_raw().to_be_bytes() {
             return None;
         }
         Some(usize::from_be_bytes(node.try_into().ok()?))
     }
 
-    async fn send(&self, attachment: Attachment, datagram: Vec<u8>) -> Result<(), LinkError> {
+    async fn send(&self, attachment: AttachmentId, datagram: Vec<u8>) -> Result<(), LinkError> {
         let stalled = self
             .bus
             .lock()
@@ -69,7 +69,7 @@ impl Beacon for MemBeacon {
             .bus
             .lock()
             .map_err(|_| LinkError::new(LinkErrorKind::Transport))?;
-        let index = attachment.index();
+        let index = attachment.as_raw();
         let me = bus
             .members
             .get_mut(&self.me)
@@ -107,14 +107,14 @@ impl Beacon for MemBeacon {
                 Vec::new()
             };
             drop(me.events.send(BeaconEvent::AttachmentUp {
-                attachment: Attachment::from_index(*index),
+                attachment: AttachmentId::from_raw(*index),
                 addrs,
                 preference: me.preferences.get(index).copied().unwrap_or_default(),
             }));
         }
         for index in me.reported.difference(&me.wanted) {
             drop(me.events.send(BeaconEvent::AttachmentDown {
-                attachment: Attachment::from_index(*index),
+                attachment: AttachmentId::from_raw(*index),
             }));
         }
         me.reported = me.wanted.clone();

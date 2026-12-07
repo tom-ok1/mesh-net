@@ -6,17 +6,17 @@ use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::{Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Route};
+use model::{
+    AttachmentId, Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Preference,
+    RequestError, Route,
+};
 
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
-use crate::node::{
-    self, CloseReason, LinkId, Node, Preference, Run, Sending, TooManySubscriptions,
-};
+use crate::node::{self, CloseReason, LinkId, Node, Run, Sending};
 use crate::peering::{
-    AttachmentId, Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError,
-    PeeringOutput, StaticId,
+    Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput, StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
@@ -303,7 +303,7 @@ impl Core {
         seq
     }
 
-    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), TooManySubscriptions> {
+    pub fn subscribe(&mut self, now: Time, pattern: Pattern) -> Result<(), RequestError> {
         let result = self.node.subscribe(now, pattern);
         self.settle(now);
         result

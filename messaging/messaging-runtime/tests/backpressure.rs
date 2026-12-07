@@ -87,8 +87,8 @@ async fn hellos_go_out_on_the_liveness_lane_while_a_large_frame_holds_the_ordere
     let status = running.nodes[0].status();
     assert_eq!(
         (
-            status.publishes_without_subscriber,
-            status.publishes_dropped
+            status.counters.publishes_without_subscriber,
+            status.counters.publishes_dropped
         ),
         (0, 1),
         "{status:?}"
@@ -133,7 +133,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
             .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
             .await?
     );
-    assert_eq!(running.nodes[0].status().links_ended_full_queue, 0);
+    assert_eq!(running.nodes[0].status().counters.links_ended_full_queue, 0);
     stall_dialed_links_of(&net, 0).unwrap();
     for _ in 0..8 {
         drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
@@ -143,8 +143,8 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
         !status.adjacent.contains(&peer),
         "a link whose queue was full for a notification was kept"
     );
-    assert_eq!(status.links_ended_full_queue, 1);
-    assert_eq!(status.publishes_dropped, 0);
+    assert_eq!(status.counters.links_ended_full_queue, 1);
+    assert_eq!(status.counters.publishes_dropped, 0);
     assert!(
         running
             .advance_until(0, 3_000, |s| s.adjacent.contains(&peer)
@@ -159,7 +159,7 @@ async fn a_full_writer_queue_ends_the_link_for_a_notification() -> TestResult {
         running.delivery(1, WAIT_MS).await?.map(|d| d.payload),
         Some(b"again".to_vec())
     );
-    assert_eq!(running.nodes[0].status().links_ended_full_queue, 1);
+    assert_eq!(running.nodes[0].status().counters.links_ended_full_queue, 1);
     Ok(())
 }
 
@@ -186,8 +186,14 @@ async fn a_link_cut_with_nothing_waiting_counts_no_unsent_frame() -> TestResult 
             .await?,
         "the cut link was kept"
     );
-    assert_eq!(running.nodes[0].status().frames_unsent_at_link_end, 0);
-    assert_eq!(running.nodes[1].status().frames_unsent_at_link_end, 0);
+    assert_eq!(
+        running.nodes[0].status().counters.frames_unsent_at_link_end,
+        0
+    );
+    assert_eq!(
+        running.nodes[1].status().counters.frames_unsent_at_link_end,
+        0
+    );
     Ok(())
 }
 
@@ -221,8 +227,8 @@ async fn a_link_cut_behind_a_stall_counts_every_frame_it_had_not_sent() -> TestR
         "the cut link was kept"
     );
     let status = running.nodes[0].status();
-    assert_eq!(status.frames_unsent_at_link_end, 3, "{status:?}");
-    assert_eq!(status.links_ended_full_queue, 0);
+    assert_eq!(status.counters.frames_unsent_at_link_end, 3, "{status:?}");
+    assert_eq!(status.counters.links_ended_full_queue, 0);
     Ok(())
 }
 
@@ -283,8 +289,8 @@ async fn a_full_writer_queue_counts_the_frames_it_had_not_sent() -> TestResult {
         drop(running.nodes[0].notify(peer, None, b"x".to_vec()));
     }
     let status = running.nodes[0].status();
-    assert_eq!(status.links_ended_full_queue, 1, "{status:?}");
-    assert_eq!(status.publishes_dropped, 0);
-    assert_eq!(status.frames_unsent_at_link_end, 5, "{status:?}");
+    assert_eq!(status.counters.links_ended_full_queue, 1, "{status:?}");
+    assert_eq!(status.counters.publishes_dropped, 0);
+    assert_eq!(status.counters.frames_unsent_at_link_end, 5, "{status:?}");
     Ok(())
 }
