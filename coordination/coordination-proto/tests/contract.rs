@@ -7,7 +7,7 @@ use coordination_proto::{
     Cause, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Output, Purpose,
     RequestTag, TaskId, TaskKind, TaskState, Time,
 };
-use model::{ChannelId, NodeId, Pattern};
+use model::{ChannelId, NodeId, Pattern, RequestId};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -21,6 +21,21 @@ fn ok<T, E: Debug>(result: Result<T, E>) -> Check<T> {
 
 fn at(ms: u64) -> Time {
     Time::from_millis(ms)
+}
+
+fn id_of(tag: RequestTag) -> RequestId {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&tag.task.as_bytes()[..8]);
+    let purpose = match tag.purpose {
+        Purpose::Create => 0,
+        Purpose::Cancel => 1,
+        Purpose::Done => 2,
+    };
+    RequestId::from_raw(
+        u64::from_le_bytes(first)
+            .wrapping_mul(3)
+            .wrapping_add(purpose),
+    )
 }
 
 fn task_of(channel: ChannelId) -> TaskId {
@@ -111,7 +126,14 @@ impl Side {
     }
 
     fn outputs(&mut self) -> Vec<Output> {
-        std::iter::from_fn(|| self.engine.poll_output()).collect()
+        let mut out = Vec::new();
+        while let Some(o) = self.engine.poll_output() {
+            if let Output::Request { tag, .. } = &o {
+                self.engine.request_sent(*tag, id_of(*tag));
+            }
+            out.push(o);
+        }
+        out
     }
 }
 
@@ -237,7 +259,10 @@ impl Model {
                     prop_assert_eq!(channel, tag.task.channel());
                     self.on_request(who, from_timer, payload, deadline, tag)?;
                 }
-                Output::Abandon { tag } => self.on_abandon(who, tag)?,
+                Output::Abandon { request, tag } => {
+                    prop_assert_eq!(request, id_of(tag));
+                    self.on_abandon(who, tag)?;
+                }
                 Output::Notify {
                     dst,
                     channel,
@@ -500,7 +525,7 @@ impl Model {
         let now = at(self.now);
         self.side(from)
             .engine
-            .handle_answered(now, tag, delivered.as_deref());
+            .handle_answered(now, id_of(tag), delivered.as_deref());
         self.flush(from, false)
     }
 
@@ -514,7 +539,7 @@ impl Model {
         f.ended = true;
         let (from, tag) = (f.from, f.tag);
         let now = at(self.now);
-        self.side(from).engine.handle_timed_out(now, tag);
+        self.side(from).engine.handle_timed_out(now, id_of(tag));
         self.flush(from, false)
     }
 

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_proto::{
-    AnswerDrop, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop, EntityId,
+    CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop, EntityId,
     EntityRecord, Event, Outcome, Purpose, RequestTag, StatusDrop, TaskId, TaskState, TaskView,
 };
 use model::{NodeId, RequestError, RequestId};
 use tracing::{Span, debug, info, info_span, warn};
+
+use crate::TARGET;
 
 struct Traced {
     span: Option<Span>,
@@ -25,7 +27,7 @@ impl Traces {
     pub(crate) fn new(node: NodeId) -> Self {
         Self {
             node,
-            coordination: info_span!("coordination", node = %node),
+            coordination: info_span!(target: TARGET, "coordination", node = %node),
             tasks: BTreeMap::new(),
             touched: BTreeSet::new(),
         }
@@ -60,6 +62,7 @@ impl Traces {
             .span
             .get_or_insert_with(|| {
                 info_span!(
+                    target: TARGET,
                     parent: &self.coordination,
                     "task",
                     task = %view.id,
@@ -74,6 +77,7 @@ impl Traces {
 
     pub(crate) fn request_made(&self, span: &Span, tag: RequestTag, request: RequestId) {
         debug!(
+            target: TARGET,
             parent: span,
             src = %self.node,
             request = request.as_raw(),
@@ -84,6 +88,7 @@ impl Traces {
 
     pub(crate) fn request_refused(span: &Span, tag: RequestTag, error: &RequestError) {
         warn!(
+            target: TARGET,
             parent: span,
             purpose = purpose(tag.purpose),
             error = %error,
@@ -104,6 +109,7 @@ impl Traces {
                 held,
                 reason,
             } => warn!(
+                target: TARGET,
                 entity = %entity,
                 origin = %origin,
                 version,
@@ -112,12 +118,14 @@ impl Traces {
                 "entity dropped"
             ),
             Diagnostic::Unsubscribed { entity, origin } => warn!(
+                target: TARGET,
                 entity = %entity,
                 origin = %origin,
                 reason = "unsubscribed",
                 "entity dropped"
             ),
             Diagnostic::CreateDropped { task, src, reason } => warn!(
+                target: TARGET,
                 parent: &self.open_span(task),
                 task = %task,
                 src = %src,
@@ -125,6 +133,7 @@ impl Traces {
                 "create dropped"
             ),
             Diagnostic::CancelDropped { task, src, reason } => warn!(
+                target: TARGET,
                 parent: &self.open_span(task),
                 task = %task,
                 src = %src,
@@ -132,23 +141,26 @@ impl Traces {
                 "cancel dropped"
             ),
             Diagnostic::StatusDropped { task, src, reason } => warn!(
+                target: TARGET,
                 parent: &self.open_span(task),
                 task = %task,
                 src = src.map(display),
                 reason = status_drop(*reason),
                 "status dropped"
             ),
-            Diagnostic::AnswerDropped { tag, reason } => warn!(
+            Diagnostic::AnswerDropped { tag } => warn!(
+                target: TARGET,
                 parent: &self.open_span(&tag.task),
                 task = %tag.task,
                 purpose = purpose(tag.purpose),
-                reason = answer_drop(*reason),
+                reason = "not-an-answer",
                 "answer dropped"
             ),
             Diagnostic::Undecodable {
                 delivery: Delivery::Publish,
                 src,
             } => warn!(
+                target: TARGET,
                 origin = %src,
                 class = "publish",
                 reason = "undecodable",
@@ -158,6 +170,7 @@ impl Traces {
                 delivery: Delivery::Request,
                 src,
             } => warn!(
+                target: TARGET,
                 src = %src,
                 class = "request",
                 reason = "undecodable",
@@ -167,6 +180,7 @@ impl Traces {
                 delivery: Delivery::Notification,
                 src,
             } => warn!(
+                target: TARGET,
                 src = %src,
                 class = "notification",
                 reason = "undecodable",
@@ -184,7 +198,7 @@ impl Traces {
 
     pub(crate) fn undecodable(bodies: &[(EntityId, NodeId)]) {
         for (entity, origin) in bodies {
-            warn!(entity = %entity, origin = %origin, "entity body undecodable");
+            warn!(target: TARGET, entity = %entity, origin = %origin, "entity body undecodable");
         }
     }
 
@@ -192,12 +206,12 @@ impl Traces {
         match event {
             Event::EntityChanged(record) => self.entity(record),
             Event::EntityExpired { id, owner } => {
-                debug!(entity = %id, origin = %owner, "entity expired");
+                debug!(target: TARGET, entity = %id, origin = %owner, "entity expired");
             }
             Event::TaskChanged(view) => self.changed(view),
             Event::TaskOffered(view) => {
                 let span = self.span_for(view);
-                info!(parent: &span, len = view.spec.len(), "task offered");
+                info!(target: TARGET, parent: &span, len = view.spec.len(), "task offered");
             }
             Event::TaskCancelRequested(_) => {}
             Event::TaskLost(view) => {
@@ -205,7 +219,7 @@ impl Traces {
                 if let Some(traced) = self.tasks.get_mut(&view.id) {
                     traced.lost = true;
                 }
-                warn!(parent: &span, "task lost");
+                warn!(target: TARGET, parent: &span, "task lost");
             }
         }
     }
@@ -231,6 +245,7 @@ impl Traces {
         let entity = &record.entity;
         if record.owner == self.node {
             debug!(
+                target: TARGET,
                 entity = %record.id,
                 version = entity.version,
                 origin = %record.owner,
@@ -240,6 +255,7 @@ impl Traces {
             );
         } else {
             debug!(
+                target: TARGET,
                 entity = %record.id,
                 version = entity.version,
                 origin = %record.owner,
@@ -259,13 +275,14 @@ impl Traces {
         if traced.lost && !view.lost {
             traced.lost = false;
             said = true;
-            info!(parent: &span, "task found");
+            info!(target: TARGET, parent: &span, "task found");
         }
         if traced.state != Some(view.state) {
             traced.state = Some(view.state);
             said = true;
             let (state, outcome, cause) = names(view.state);
             info!(
+                target: TARGET,
                 parent: &span,
                 state,
                 outcome,
@@ -277,10 +294,10 @@ impl Traces {
         if view.cancel_requested && !traced.cancel_requested {
             traced.cancel_requested = true;
             said = true;
-            info!(parent: &span, "task cancel requested");
+            info!(target: TARGET, parent: &span, "task cancel requested");
         }
         if !said {
-            debug!(parent: &span, len = view.detail.len(), "task detail changed");
+            debug!(target: TARGET, parent: &span, len = view.detail.len(), "task detail changed");
         }
     }
 }
@@ -323,13 +340,6 @@ fn status_drop(reason: StatusDrop) -> &'static str {
         StatusDrop::Inconsistent => "inconsistent",
         StatusDrop::Behind => "behind",
         StatusDrop::AfterDone => "after-done",
-    }
-}
-
-fn answer_drop(reason: AnswerDrop) -> &'static str {
-    match reason {
-        AnswerDrop::NotWaiting => "not-waiting",
-        AnswerDrop::NotAnAnswer => "not-an-answer",
     }
 }
 

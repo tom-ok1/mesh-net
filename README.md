@@ -2,13 +2,14 @@
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
 Status: entities and tasks over a mesh that is checked on DDIL links, served by
-the daemon meshd; what is built and what comes next is in docs/roadmap.md.
+the daemon meshd; what comes next is in docs/roadmap.md.
 
 ## Use it
 
 A Rust application depends on coordination-node and starts a node with one call,
-from a key, a listen address and the nodes it trusts; the example at the
-top of `coordination/coordination-node/src/lib.rs` is compiled with the tests. Nodes
+from a key, a listen address and the nodes it trusts;
+`coordination/coordination-node/tests/examples.rs` starts one from a file of member
+records and publishes an entity, and is compiled with the tests. Nodes
 that trust each other find each other on the segment by IPv6 link-local multicast
 and relay for the ones out of reach.
 
@@ -75,7 +76,12 @@ to its lists. A key meshd does not know, or timing that cannot work, ends `run` 
 the records give the node, or that none holds its key. `meshd status` prints what the node sees: each other
 node with whether it is adjacent and reachable, and every count of what was
 dropped, timed out or sent again that is not zero; a program reads the same from the
-rpc `GetStatus`.
+rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
+first hop toward each node, the link state it holds and the peers it may link to,
+with what holds each dial back. These four and `status` take `--json`, and then print
+the answer of their rpc as one JSON value, its fields named as in mesh.proto, for a
+program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
+report.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
 interrupted or terminated. It warns when others than its owner can read the seed
@@ -83,7 +89,19 @@ file. It logs on stderr: its node id, listen address and
 socket once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
 `info`) chooses what, in `RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and
-`--log-format json` writes one JSON object a line.
+`--log-format json` writes one JSON object a line. To read a running node's DEBUG
+without restarting it or changing its file, ask it for a while:
+
+    meshd logs --config /etc/meshd/meshd.toml --filter messaging_runtime=debug --for 30s
+    meshd logs --config /etc/meshd/meshd.toml --recent 200 --for 1s --json
+
+`meshd logs` prints the events `--filter` matches (`info` without it), DEBUG and
+TRACE included, until `--for` has passed or it is interrupted; `--recent <n>` first
+prints the last `n` of the 1024 events at `info` and above the node keeps. The filter
+lasts as long as the command: the node's stderr does not change, and when the command
+ends, killed or not, the node stops evaluating what it asked for. `--json` prints each
+event as the `LogEvent` of the rpc `WatchLog`, one JSON value a line. The targets a
+filter names, and every event they emit, are listed in docs/architecture.md.
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
@@ -107,9 +125,11 @@ holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refus
 
 A release holds meshd for x86_64 and aarch64 Linux (glibc 2.35 or later), with a
 systemd unit, and a Python client. None is tagged yet; `cargo xtask
-dist` builds the same archive from a checkout, into `target/dist/`.
+dist` builds the same archive from a checkout, into `target/dist/`. A tag `vX.Y.Z`
+is the workspace version in Cargo.toml, and `V` below is the tag
+without its `v`.
 
-    V=0.1.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
+    V=0.0.0; T=x86_64-unknown-linux-gnu     # or aarch64-unknown-linux-gnu
     curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/meshd-$V-$T.tar.gz
     curl -LO https://github.com/tom-ok1/mesh-net/releases/download/v$V/SHA256SUMS
     sha256sum -c --ignore-missing SHA256SUMS

@@ -27,7 +27,22 @@ allow = [
 ]
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
+# The duplicates the lock file holds today, each the older of its pair; a version
+# requirement without an operator is `=`, so `@0.2` is every 0.2.x. A new duplicate
+# fails until it is removed or added here with who pulls it.
+skip = [
+    { crate = "getrandom@0.2", reason = "ring" },
+    { crate = "getrandom@0.3", reason = "coordination-node, messaging-runtime, rand_core 0.9; quinn-proto and rand 0.10 take 0.4" },
+    { crate = "hashbrown@0.15", reason = "petgraph" },
+    { crate = "prettyplease@0.2", reason = "tonic-build, tonic-prost-build" },
+    { crate = "r-efi@5", reason = "getrandom 0.3" },
+    { crate = "rand@0.9", reason = "harness-canary; proptest takes 0.10" },
+    { crate = "rand_core@0.9", reason = "rand 0.9" },
+    { crate = "syn@2", reason = "proc macros and tonic-build; prettyplease 0.3 takes 3" },
+    { crate = "windows-sys@0.52", reason = "ring" },
+    { crate = "winnow@0.7", reason = "toml 0.9" },
+]
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [

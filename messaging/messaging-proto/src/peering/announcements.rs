@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -46,6 +47,14 @@ impl Known {
 
     pub(super) fn is_addressed(&self, peer: NodeId) -> bool {
         self.addresses(peer).next().is_some()
+    }
+
+    pub(super) fn latest_attachment(&self, peer: NodeId) -> Option<AttachmentId> {
+        self.by_peer
+            .get(&peer)?
+            .iter()
+            .min_by_key(|(attachment, heard)| (Reverse(heard.last_heard), **attachment))
+            .map(|(attachment, _)| *attachment)
     }
 }
 

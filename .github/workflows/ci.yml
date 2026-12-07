@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release.yml runs every job here on the tagged commit before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -21,15 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
         with:
-          tool: cargo-nextest,cargo-deny
-      - name: ast-grep
-        run: npm install -g @ast-grep/cli
+          nextest: "true"
+          deny: "true"
+          ast-grep: "true"
       - name: cargo xtask ci-gate
         run: cargo xtask ci-gate
 
@@ -43,16 +42,12 @@ jobs:
       matrix:
         share: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The shares build the same thing, so they share one cache and one of them saves it.
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
         with:
           save-if: ${{ matrix.share == 1 }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
+          nextest: "true"
       - name: cargo xtask simulations --partition ${{ matrix.share }}/4
         run: cargo xtask simulations --partition ${{ matrix.share }}/4
 
@@ -65,21 +60,17 @@ jobs:
       matrix:
         share: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The shares and the job `ddil` build the same thing, so they share one cache and
       # one of them saves it.
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
         with:
           shared-key: ddil
           save-if: ${{ matrix.share == 1 }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
+          nextest: "true"
       - name: cargo xtask ddil --partition ${{ matrix.share }}/4
         run: cargo xtask ddil --partition ${{ matrix.share }}/4
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ddil-share-${{ matrix.share }}
@@ -96,24 +87,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
         with:
           shared-key: ddil
-          save-if: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: actions/download-artifact@v4
+          save-if: "false"
+          nextest: "true"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ddil-share-*
           path: target/verify/ddil
           merge-multiple: true
       - name: cargo xtask ddil --table
         run: cargo xtask ddil --table
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ddil
@@ -136,15 +123,13 @@ jobs:
       matrix:
         share: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # It builds the examples from the dependencies `ddil-cells` builds, so it
       # restores the cache share 1 of `ddil-cells` saves, and saves none.
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup
         with:
           shared-key: ddil
-          save-if: false
+          save-if: "false"
       - name: iproute2, netem and nftables
         run: |
           command -v ip && command -v tc || { sudo apt-get update && sudo apt-get install -y iproute2; }
@@ -179,7 +164,7 @@ jobs:
       - name: Give the report back to the runner's user
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target/verify || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ddil-netns-share-${{ matrix.share }}
@@ -187,17 +172,45 @@ jobs:
           if-no-files-found: warn
 
   # The Python client as a release builds it: the sdist, the wheel from that sdist,
-  # installed and driven against a meshd built here.
+  # installed and driven against a meshd built here, on the oldest Python
+  # pyproject.toml admits and on the one a release builds with. setup-python has no
+  # 3.9 for Ubuntu after 24.04.
   client-python:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.9"
+            runner: ubuntu-24.04
+          - python: "3.12"
+            runner: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The rows run on different images, so each keeps a cache of its own.
+      - uses: ./.github/actions/setup
         with:
-          python-version: "3.12"
+          shared-key: client-python-${{ matrix.runner }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
       - name: cargo xtask client-python
         run: cargo xtask client-python
+
+  # The tests that only macOS compiles: the link-local beacon on lo0, alone and under
+  # a node. Only these run here, so a failure elsewhere on macOS does not show up as
+  # theirs; the job reports and blocks nothing.
+  macos-beacon:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup
+        with:
+          nextest: "true"
+      - name: beacon of messaging-link-quinn
+        run: cargo nextest run --locked -p messaging-link-quinn --test beacon
+      - name: embed of messaging-node
+        run: cargo nextest run --locked -p messaging-node --test embed

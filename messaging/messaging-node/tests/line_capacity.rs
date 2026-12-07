@@ -28,7 +28,7 @@ use std::time::Duration;
 use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link::{LaneSender, LinkReceiver, RawTransport};
 use messaging_link_memory::{Air, Shape};
-use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
+use messaging_node::{Discovery, MeshConfig, NodeId, Pattern, QuicConfig, Topic};
 use tokio::net::UdpSocket;
 
 const NODES: usize = 3;
@@ -222,19 +222,16 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     let mut running = Running::default();
     let mut addrs = Vec::new();
     for (node, seed) in seeds.iter().enumerate() {
-        let mut config = NodeConfig::new(
-            *seed,
-            "127.0.0.1:0".parse()?,
-            MESH,
-            issuer(),
-            members.clone(),
-        );
-        config.discovery = Discovery::Off;
+        let mut quic = QuicConfig::new("127.0.0.1:0".parse()?);
+        quic.discovery = Discovery::Off;
         if let Some(hop) = hops.get(node) {
-            config.dial = vec![hop.front.local_addr()?];
+            quic.dial = vec![hop.front.local_addr()?];
         }
-        let started = messaging_node::start(config)?;
-        addrs.push(started.local_addr);
+        let (started, local_addr) = messaging_node::start(
+            &MeshConfig::new(*seed, MESH, issuer(), members.clone()),
+            quic,
+        )?;
+        addrs.push(local_addr);
         running.start(started.node);
     }
     let (first, second) = match (hops.first(), hops.get(1), addrs.get(1), addrs.get(2)) {
