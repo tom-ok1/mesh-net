@@ -415,6 +415,61 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
 }
 
 #[tokio::test]
+async fn check_config_and_run_refuse_the_same_member_records_with_the_same_reason() -> TestResult {
+    let other_issuer = Scratch::new("check-other-issuer")?;
+    other_issuer.admit("a", 1).await?;
+    let stranger = keygen(&other_issuer.path("stranger.seed")).await?;
+    other_issuer.write("issuer.pub", &stranger)?;
+
+    let conflicting = Scratch::new("check-conflicting")?;
+    conflicting.admit("a", 1).await?;
+    conflicting.admit("b", 2).await?;
+    let second_key = keygen(&conflicting.path("c.seed")).await?;
+    let aside = meshd(&[
+        "issue",
+        "--issuer-seed-file",
+        &conflicting.path("issuer.seed"),
+        "--mesh",
+        MESH,
+        "--node",
+        "2",
+        "--key",
+        &second_key,
+        "--ledger",
+        &conflicting.path("aside"),
+    ])
+    .await?;
+    assert!(aside.status.success(), "{aside:?}");
+    let ledger = std::fs::read_to_string(conflicting.path("ledger"))?;
+    conflicting.write("ledger", &format!("{ledger}{}", text(&aside.stdout)))?;
+
+    for (dir, cause) in [
+        (
+            &other_issuer,
+            "the record of node 1 revision 1 is not signed by the issuer",
+        ),
+        (
+            &conflicting,
+            "two records of node 2 revision 1 hold different keys",
+        ),
+    ] {
+        let config = dir.config("a", "", FAST)?;
+        let checked = meshd(&["check-config", "--config", &config]).await?;
+        let run = meshd(&["run", "--config", &config]).await?;
+        for refused in [&checked, &run] {
+            assert!(!refused.status.success(), "{cause}: {refused:?}");
+            assert!(refused.stdout.is_empty(), "{cause}: {refused:?}");
+            let reason = text(&refused.stderr);
+            assert_eq!(reason.lines().count(), 1, "{cause}: {reason}");
+            assert!(reason.contains(cause), "{cause}: {reason}");
+        }
+        assert_eq!(text(&checked.stderr), text(&run.stderr), "{cause}");
+        assert!(!Path::new(&dir.path("a.sock")).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts() -> TestResult {
     let dir = Scratch::new("exposed")?;
     let seed = dir.path("a.seed");
