@@ -120,8 +120,9 @@ path, on its command line, in the TOML file `--config` names, or both: a flag wi
 over the file, the file over the defaults, and `--member`, `--members-file` and `--dial` add to the file's
 lists. A key the file may not hold is an error, and
 `api/meshd/examples/meshd.toml` holds every key at its default. `meshd check-config`
-reads what `run` would, says which number the records give the node and whether
-`run` would take the rest, without starting a node and without checking a signature;
+reads what `run` would, checks the member records as `run` does at startup (the
+issuer's signature, the mesh, conflicting records, a key of two nodes), says which
+number they give the node and whether `run` would take the rest, without starting a node;
 `meshd keygen` writes a fresh seed in a file of mode 0600 that must not exist, and
 prints its public key; `meshd public-key` prints the public key of a seed, and
 `meshd issue` signs a member record and keeps it in a ledger, which refuses a number

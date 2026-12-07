@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use coordination_node::{
-    MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, public_key,
+    MemberRecord, MeshConfig, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
 };
 
 use crate::{Failure, keys, members};
@@ -93,51 +93,28 @@ pub enum LogFormat {
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Loaded {
-    pub seed: [u8; 32],
-    pub seed_exposed: Option<u32>,
-    pub members: Vec<MemberRecord>,
-}
-
 impl Run {
     pub fn seed(&self) -> Result<([u8; 32], Option<u32>), Failure> {
         let seed = keys::read_seed(&self.seed_file)?;
         Ok((seed, keys::exposed(&self.seed_file)))
     }
 
-    pub fn members(&self) -> Result<Vec<MemberRecord>, Failure> {
+    pub fn mesh_config(&self, seed: [u8; 32]) -> Result<MeshConfig, Failure> {
         let mut members = self.members.clone();
         for file in &self.members_files {
             members.extend(members::read_members(file)?);
         }
-        Ok(members)
-    }
-
-    pub fn load(&self) -> Result<Loaded, Failure> {
-        let (seed, seed_exposed) = self.seed()?;
-        Ok(Loaded {
-            seed,
-            seed_exposed,
-            members: self.members()?,
-        })
-    }
-}
-
-impl Loaded {
-    #[must_use]
-    pub fn own(&self, run: &Run) -> Option<&MemberRecord> {
-        let key = public_key(self.seed);
-        self.members
-            .iter()
-            .filter(|record| record.mesh == run.mesh && record.public_key == key)
-            .max_by_key(|record| record.revision)
+        let mut mesh = MeshConfig::new(seed, self.mesh, self.issuer, members);
+        mesh.neighbours = self.neighbours;
+        mesh.protocol = self.protocol;
+        mesh.runtime = self.runtime;
+        Ok(mesh)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use coordination_node::{Discovery, Issuer, NodeId};
+    use coordination_node::{Discovery, Issuer, NodeId, public_key};
     use messaging_testkit::MESH;
 
     use super::*;
@@ -175,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_loads_its_seed_and_its_records_and_finds_its_own_at_the_highest_revision() {
+    fn a_run_loads_the_mesh_config_it_starts_with_from_its_seed_records_and_tuning() {
         let dir = scratch("load");
         let mesh = MESH;
         let issuer = messaging_testkit::issuer();
@@ -192,15 +169,20 @@ mod tests {
         )
         .unwrap();
         run.members = vec![issue(1, SEED, 1)];
+        run.protocol.hello_interval_ms = 250;
 
-        let loaded = run.load().unwrap();
+        assert_eq!(run.seed().unwrap().0, SEED);
+        let loaded = run.mesh_config(SEED).unwrap();
         assert_eq!(loaded.seed, SEED);
-        assert_eq!(loaded.members.len(), 3);
-        assert_eq!(loaded.members[0], run.members[0]);
-        assert_eq!(loaded.own(&run).map(|own| own.revision), Some(2));
-
-        run.mesh = MeshId::from_bytes([0x4e; 16]);
-        assert_eq!(loaded.own(&run), None);
+        assert_eq!(loaded.mesh, mesh);
+        assert_eq!(loaded.issuer, issuer.public_key());
+        assert_eq!(
+            loaded.members,
+            vec![run.members[0], issue(2, [8; 32], 1), issue(1, SEED, 2)]
+        );
+        assert_eq!(loaded.protocol, run.protocol);
+        assert_eq!(loaded.neighbours, run.neighbours);
+        assert_eq!(loaded.runtime, run.runtime);
     }
 
     #[test]
@@ -208,11 +190,10 @@ mod tests {
         let dir = scratch("unreadable");
         let issuer = messaging_testkit::issuer();
         let run = run(&dir, MESH, &issuer);
-        let refused = run.load().unwrap_err().to_string();
+        let refused = run.seed().unwrap_err().to_string();
         assert!(refused.contains("seed"), "{refused}");
 
-        std::fs::write(&run.seed_file, "07".repeat(32)).unwrap();
-        let refused = run.load().unwrap_err().to_string();
+        let refused = run.mesh_config(SEED).unwrap_err().to_string();
         assert!(refused.contains("members"), "{refused}");
     }
 }

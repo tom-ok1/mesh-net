@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use coordination_node::{Discovery, MeshConfig, Notices};
+use coordination_node::{Discovery, Notices};
 use meshd::cli::{self, Command, Issue};
 use meshd::settings::{LogFormat, Run};
 use meshd::tap::Tap;
@@ -15,6 +15,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 const TARGET: &str = "meshd";
+const CANNOT_START: &str = "cannot start the node";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -48,16 +49,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 fn check(run: &Run) -> Result<(), Box<dyn Error>> {
     log_filter(run)?;
-    let loaded = run.load()?;
-    let own = loaded.own(run).ok_or_else(|| {
-        Failure::new(format!(
-            "no member record of the mesh {} holds the key {} of {}: `meshd issue --key` makes one",
-            run.mesh,
-            cli::key_text(&coordination_node::public_key(loaded.seed)),
-            run.seed_file.display()
-        ))
+    let (seed, exposed) = run.seed()?;
+    let node = coordination_node::check_membership(&run.mesh_config(seed)?).map_err(|e| {
+        if e.is_not_a_member() {
+            Failure::new(format!(
+                "no member record of the mesh {} holds the key {} of {}: `meshd issue --key` makes one",
+                run.mesh,
+                cli::key_text(&coordination_node::public_key(seed)),
+                run.seed_file.display()
+            ))
+        } else {
+            failed(CANNOT_START, &e)
+        }
     })?;
-    if let Some(mode) = loaded.seed_exposed {
+    if let Some(mode) = exposed {
         writeln!(
             std::io::stderr().lock(),
             "warning: {} has mode {mode:04o}: others than its owner can read the node's key",
@@ -67,7 +72,7 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
     writeln!(
         std::io::stdout().lock(),
         "ok: node {} would listen on {} and serve on {}",
-        own.node,
+        node,
         run.quic.listen,
         run.socket.display()
     )?;
@@ -150,16 +155,11 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
             "others than its owner can read the node's key"
         );
     }
-    let members = run.members()?;
+    let config = run.mesh_config(seed)?;
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
-    let mut config = MeshConfig::new(seed, run.mesh, run.issuer, members);
-    config.neighbours = run.neighbours;
-    config.protocol = run.protocol;
-    config.runtime = run.runtime;
     let discover = run.quic.discovery != Discovery::Off;
-    let node = coordination_node::start(&config, run.quic)
-        .map_err(|e| failed("cannot start the node", &e))?;
+    let node = coordination_node::start(&config, run.quic).map_err(|e| failed(CANNOT_START, &e))?;
     tracing::info!(
         target: TARGET,
         node_id = %node.node_id,

@@ -3,7 +3,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 
-use messaging_identity::{Membership, NodeKey};
+use messaging_identity::{Membership, NodeKey, NotAMemberError};
 use messaging_link::{Beacon, NoBeacon, Transport};
 use messaging_link_quinn::{BeaconConfig, LinkLocalBeacon, QuinnConfig, QuinnTransport};
 use messaging_link_tls::Secured;
@@ -110,6 +110,11 @@ impl StartError {
             source: source.into(),
         }
     }
+
+    #[must_use]
+    pub fn is_not_a_member(&self) -> bool {
+        self.source.is::<NotAMemberError>()
+    }
 }
 
 impl fmt::Display for StartError {
@@ -125,7 +130,7 @@ impl std::error::Error for StartError {
 }
 
 pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAddr), StartError> {
-    let trusted = membership(config)?;
+    let (trusted, key) = trust(config)?;
     let mut link = QuinnConfig::default();
     link.send_window = quic.send_window;
     link.interface_preference = quic.interface_preference.clone();
@@ -133,7 +138,14 @@ pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAd
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
     let started = match quic.discovery {
-        Discovery::Off => compose(config, trusted, transport, quic.dial, NoBeacon::default())?,
+        Discovery::Off => compose(
+            config,
+            trusted,
+            key,
+            transport,
+            quic.dial,
+            NoBeacon::default(),
+        )?,
         Discovery::LinkLocal { interfaces, port } => {
             let beacon = LinkLocalBeacon::bind(BeaconConfig {
                 interfaces,
@@ -142,7 +154,7 @@ pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAd
                 interface_preference: quic.interface_preference,
             })
             .map_err(StartError::new)?;
-            compose(config, trusted, transport, quic.dial, beacon)?
+            compose(config, trusted, key, transport, quic.dial, beacon)?
         }
     };
     Ok((started, local_addr))
@@ -158,9 +170,9 @@ where
     R: RawTransport,
     B: Beacon<Addr = R::Addr>,
 {
-    let trusted = membership(config)?;
+    let (trusted, key) = trust(config)?;
     let transport = Secured::new(raw, config.seed, &trusted).map_err(StartError::new)?;
-    compose(config, trusted, transport, dial, beacon)
+    compose(config, trusted, key, transport, dial, beacon)
 }
 
 pub fn start_with_static<R: RawTransport>(
@@ -171,16 +183,21 @@ pub fn start_with_static<R: RawTransport>(
     start_with(config, dial, raw, NoBeacon::default())
 }
 
-fn membership(config: &MeshConfig) -> Result<Membership, StartError> {
+pub fn check_membership(config: &MeshConfig) -> Result<NodeId, StartError> {
+    trust(config).map(|(_, key)| key.node_id())
+}
+
+fn trust(config: &MeshConfig) -> Result<(Membership, NodeKey), StartError> {
     let members = Membership::new(config.issuer, config.mesh, config.members.iter().copied())
         .map_err(StartError::new)?;
-    NodeKey::new(config.seed, &members).map_err(StartError::new)?;
-    Ok(members)
+    let key = NodeKey::new(config.seed, &members).map_err(StartError::new)?;
+    Ok((members, key))
 }
 
 fn compose<T, B>(
     config: &MeshConfig,
     trusted: Membership,
+    key: NodeKey,
     transport: T,
     dial: Vec<T::Addr>,
     beacon: B,
@@ -189,7 +206,6 @@ where
     T: Transport,
     B: Beacon<Addr = T::Addr>,
 {
-    let key = NodeKey::new(config.seed, &trusted).map_err(StartError::new)?;
     let me = key.node_id();
     let core = Core::new(
         CoreConfig {
