@@ -23,7 +23,8 @@ pub use model::{
     PeerCandidate, Route,
 };
 pub use node::{
-    CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Run, Sending, TooManySubscriptions,
+    CloseReason, LANES, LIVENESS, LaneIndex, LinkId, ORDERED, Preference, Run, Sending,
+    TooManySubscriptions,
 };
 pub use peering::{
     AttachmentId, DialTarget, LinkKind, PeeringConfig, PeeringConfigError, StaticId,

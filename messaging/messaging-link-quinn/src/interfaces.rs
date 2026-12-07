@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 
+use messaging_link::Preference;
 use nix::ifaddrs::getifaddrs;
-use nix::net::if_::{InterfaceFlags, if_nametoindex};
+use nix::net::if_::{InterfaceFlags, if_indextoname, if_nametoindex};
 
 use crate::beacon::InterfaceSelection;
 
@@ -40,6 +41,13 @@ pub(crate) fn usable(selection: &InterfaceSelection) -> nix::Result<BTreeMap<u32
             .or_insert(ip);
     }
     Ok(found)
+}
+
+pub(crate) fn preference(table: &BTreeMap<String, Preference>, index: u32) -> Preference {
+    if_indextoname(index)
+        .ok()
+        .and_then(|name| table.get(name.to_str().ok()?).copied())
+        .unwrap_or_default()
 }
 
 pub(crate) fn without_embedded_scope(ip: Ipv6Addr) -> Ipv6Addr {

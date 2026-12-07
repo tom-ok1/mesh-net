@@ -4,7 +4,8 @@
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.
 //! The subscriber is the one of messaging-runtime's tests, taken by `#[path]`. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
-//! or A and C alone.
+//! or A and C alone, but for the tests on macOS that run QUIC nodes over `lo0` to
+//! read the preference each link is given.
 
 #[path = "../../../messaging/messaging-runtime/tests/capture/mod.rs"]
 mod capture;
@@ -1060,4 +1061,201 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
         }
     }
     Ok(())
+}
+
+/// The preference each QUIC link is given, read from the link spans of nodes on macOS
+/// `lo0`, which has `fe80::1` and the interface index 1.
+#[cfg(target_os = "macos")]
+mod lo0 {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::time::Duration;
+
+    use coordination_node::RuntimeError;
+    use messaging_node::{Discovery, InterfaceSelection, NodeConfig, PeeringConfig, Preference};
+
+    use super::{TestResult, members, node_id, node_in, pass};
+    use crate::capture::{Capture, Seen};
+
+    const LO0: u32 = 1;
+    const BEACON_PORT: u16 = 47_727;
+    const SL: [u8; 32] = [81; 32];
+    const SH: [u8; 32] = [82; 32];
+
+    fn ranking_lo0() -> BTreeMap<String, Preference> {
+        BTreeMap::from([("lo0".to_owned(), Preference::new(7))])
+    }
+
+    fn any_port() -> SocketAddr {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    }
+
+    type LinkFields<'a> = (Option<&'a str>, Option<&'a str>, bool);
+
+    /// The source, preference and closing of each link span of node `of` toward
+    /// `peer`, in the order they opened.
+    fn links(seen: &Seen, of: [u8; 32], peer: [u8; 32]) -> Vec<LinkFields<'_>> {
+        let (of, peer) = (node_id(of).to_string(), node_id(peer).to_string());
+        seen.spans_named("link")
+            .filter(|(at, span)| {
+                span.field("peer") == Some(peer.as_str())
+                    && node_in(seen, Some(*at), "node") == Some(of.as_str())
+            })
+            .map(|(_, span)| (span.field("source"), span.field("preference"), span.closed))
+            .collect()
+    }
+
+    /// What was captured once `done` holds of it, within ten seconds.
+    async fn until(capture: &Capture, done: impl Fn(&Seen) -> bool) -> TestResult<Seen> {
+        for _ in 0..500 {
+            let seen = capture.seen();
+            if done(&seen) {
+                return Ok(seen);
+            }
+            pass(Duration::from_millis(20)).await;
+        }
+        let seen = capture.seen();
+        let spans: Vec<_> = seen
+            .spans_named("link")
+            .map(|(_, span)| &span.fields)
+            .collect();
+        Err(format!("not seen within ten seconds, with the link spans {spans:?}").into())
+    }
+
+    /// What `test` gives, with `runners` running beside it; one that stops first is an
+    /// error.
+    async fn beside<T>(
+        runners: impl Future<Output = Result<(), RuntimeError>>,
+        test: impl Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        tokio::select! {
+            stopped = runners => Err(format!("a node stopped: {stopped:?}").into()),
+            tested = test => tested,
+        }
+    }
+
+    /// The table of `Tuning::interface_preference` reaches the QUIC transport
+    /// `coordination_node::start` builds: a link the node dials to `fe80::1%lo0` gets
+    /// what the table gives lo0, and the peer, whose table is empty, gives its end of
+    /// the link the default.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_dialed_over_lo0_gets_the_preference_the_tuning_gives_lo0() -> TestResult {
+        let (capture, _guard) = Capture::install();
+        let records = members::records(&[SL, SH]);
+        let mut h_config = coordination_node::Config::new(
+            SH,
+            any_port(),
+            members::MESH,
+            members::issuer(),
+            records.clone(),
+        );
+        h_config.discover = false;
+        let h = coordination_node::start(h_config)?;
+        let mut l_config = coordination_node::Config::new(
+            SL,
+            any_port(),
+            members::MESH,
+            members::issuer(),
+            records,
+        );
+        l_config.discover = false;
+        l_config.tuning.interface_preference = ranking_lo0();
+        let fe80_1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        l_config.dial = vec![SocketAddr::V6(SocketAddrV6::new(
+            fe80_1,
+            h.local_addr.port(),
+            0,
+            LO0,
+        ))];
+        let l = coordination_node::start(l_config)?;
+        let runners = async {
+            let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
+            h.and(l)
+        };
+
+        let seen = beside(
+            runners,
+            until(&capture, |seen| {
+                !links(seen, SL, SH).is_empty() && !links(seen, SH, SL).is_empty()
+            }),
+        )
+        .await?;
+        assert_eq!(links(&seen, SL, SH), [(Some("static"), Some("7"), false)]);
+        assert_eq!(links(&seen, SH, SL), [(Some("accepted"), Some("0"), false)]);
+        Ok(())
+    }
+
+    /// The table reaches the beacon messaging-node builds. Linked to a peer over
+    /// `::1`, which no table ranks, the node whose table ranks lo0 higher dials the
+    /// peer again over lo0 once it hears the peer there, though its id is the higher
+    /// one, which dials no peer it has no link to, and keeps the first link. The
+    /// announcements come a minute apart, so the peer, started after the node's first
+    /// announcements, hears none before it is linked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_node_linked_over_loopback_dials_a_peer_again_on_lo0_which_its_table_ranks_higher()
+    -> TestResult {
+        let (capture, _guard) = Capture::install();
+        let records = members::records(&[SL, SH]);
+        let node = |seed, dial, interface_preference| -> TestResult<_> {
+            let mut config = NodeConfig::new(
+                seed,
+                any_port(),
+                members::MESH,
+                members::issuer(),
+                records.clone(),
+            );
+            config.dial = dial;
+            config.discovery = Discovery::LinkLocal {
+                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
+                port: BEACON_PORT,
+            };
+            config.neighbours = PeeringConfig {
+                announce_interval_ms: 60_000,
+                expiry_ms: 120_000,
+                ..PeeringConfig::default()
+            };
+            config.interface_preference = interface_preference;
+            let started = messaging_node::start(config)?;
+            let port = started.local_addr.port();
+            Ok((coordination_node::start_on(started.node)?, port))
+        };
+        let (h, h_port) = node(SH, Vec::new(), ranking_lo0())?;
+        let h_runner = h.runner.run();
+        tokio::pin!(h_runner);
+        beside(&mut h_runner, async {
+            pass(Duration::from_secs(1)).await;
+            Ok(())
+        })
+        .await?;
+        let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, h_port));
+        let (l, _) = node(SL, vec![loopback], BTreeMap::new())?;
+        let runners = async {
+            let (h, l) = tokio::join!(h_runner, l.runner.run());
+            h.and(l)
+        };
+
+        let seen = beside(
+            runners,
+            until(&capture, |seen| {
+                links(seen, SH, SL).len() == 2 && links(seen, SL, SH).len() == 2
+            }),
+        )
+        .await?;
+        assert_eq!(
+            links(&seen, SH, SL),
+            [
+                (Some("accepted"), Some("0"), false),
+                (Some("discovered"), Some("7"), false)
+            ]
+        );
+        assert_eq!(
+            links(&seen, SL, SH),
+            [
+                (Some("static"), Some("0"), false),
+                (Some("accepted"), Some("0"), false)
+            ]
+        );
+        Ok(())
+    }
 }

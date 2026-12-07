@@ -9,7 +9,7 @@ mod members;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Run, Time,
+    Config, Core, CoreConfig, DeliveryTree, LinkId, LinkKind, PeeringConfig, Preference, Run, Time,
 };
 use messaging_wire::{
     Event, Frame, LsaBody, NeighborList, NodeId, Pattern, Payload, Subscriptions, Topic,
@@ -109,7 +109,13 @@ impl Net {
         let node = self.node(end)?;
         let key = node.membership().key_of(peer).ok_or("no member record")?;
         let (link, _) = node
-            .link_up(Time::ZERO, &key, None, LinkKind::Accepted)
+            .link_up(
+                Time::ZERO,
+                &key,
+                None,
+                Preference::default(),
+                LinkKind::Accepted,
+            )
             .map_err(|refused| format!("{refused:?}"))?;
         Ok(link)
     }

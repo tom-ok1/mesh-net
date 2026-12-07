@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -10,6 +11,21 @@ use super::queue::Queue;
 use crate::peering::{AttachmentId, DialTarget, LinkKind};
 use crate::time::Time;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Preference(i32);
+
+impl Preference {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Link {
     pub(crate) peer: NodeId,
@@ -17,6 +33,7 @@ pub(crate) struct Link {
     kind: LinkKind,
     up_at: Time,
     pub(crate) adjacent_at: Option<Time>,
+    pub(crate) preference: Preference,
     hello: Option<Hello>,
     sending: BTreeSet<LaneIndex>,
     carried_lsa: bool,
@@ -35,6 +52,7 @@ impl Link {
             kind,
             up_at,
             adjacent_at: None,
+            preference: Preference::default(),
             hello: None,
             sending: BTreeSet::new(),
             carried_lsa: false,
@@ -46,6 +64,10 @@ impl Link {
             LinkKind::Dialed(_) => me,
             LinkKind::Accepted => self.peer,
         }
+    }
+
+    pub(crate) fn with_preference(self, preference: Preference) -> Self {
+        Self { preference, ..self }
     }
 
     fn is_two_way(&self) -> bool {
@@ -134,6 +156,7 @@ pub(super) struct Heard {
 pub(super) struct Adjacency {
     pub(super) queue: Queue,
     pub(super) asked: BTreeMap<NodeId, Time>,
+    current: Option<LinkId>,
 }
 
 #[derive(Debug, Default)]
@@ -189,6 +212,7 @@ impl Links {
                 .or_insert_with(|| Adjacency {
                     queue: Queue::new(link.peer),
                     asked: BTreeMap::new(),
+                    current: None,
                 });
         }
         self.by_id.insert(id, link);
@@ -208,6 +232,7 @@ impl Links {
         let link = self.by_id.get_mut(&id)?;
         let hello = link.hello.take()?;
         let carried_lsa = link.carried_lsa;
+        self.reselect(peer);
         let peers = Peers::between(was_up, self.is_up(peer));
         let queue = if self.links_to(peer).is_empty() {
             self.adjacencies
@@ -239,6 +264,7 @@ impl Links {
         } else {
             HelloState::OneWay
         };
+        self.reselect(peer);
         let is_up = self.is_up(peer);
         Some(Heard {
             came_up: !was_up && is_up,
@@ -317,10 +343,7 @@ impl Links {
     }
 
     pub(super) fn link(&self, peer: NodeId) -> Option<LinkId> {
-        self.by_id
-            .iter()
-            .find(|(_, link)| link.peer == peer && link.is_two_way())
-            .map(|(id, _)| *id)
+        self.adjacencies.get(&peer)?.current
     }
 
     pub(super) fn links_to(&self, peer: NodeId) -> Vec<LinkId> {
@@ -346,5 +369,17 @@ impl Links {
 
     fn hello_mut(&mut self, id: LinkId) -> Option<&mut Hello> {
         self.by_id.get_mut(&id)?.hello.as_mut()
+    }
+
+    fn reselect(&mut self, peer: NodeId) {
+        let Self { by_id, adjacencies } = self;
+        if let Some(adjacency) = adjacencies.get_mut(&peer) {
+            let current = adjacency.current;
+            adjacency.current = by_id
+                .iter()
+                .filter(|(_, link)| link.peer == peer && link.is_two_way())
+                .max_by_key(|(id, link)| (link.preference, Some(**id) == current, Reverse(**id)))
+                .map(|(id, _)| *id);
+        }
     }
 }

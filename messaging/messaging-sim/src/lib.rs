@@ -12,8 +12,8 @@ use messaging_proto::{
 };
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
-    MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, ResponseToken, Run, Time,
-    Timeout, TooManySubscriptions, Unroutable,
+    MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestId, ResponseToken,
+    Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
@@ -59,7 +59,14 @@ pub enum MediumKind {
 struct Medium {
     kind: MediumKind,
     attached: BTreeSet<usize>,
+    preferences: BTreeMap<usize, Preference>,
     in_range: BTreeSet<(usize, usize)>,
+}
+
+impl Medium {
+    fn preference_at(&self, node: usize) -> Preference {
+        self.preferences.get(&node).copied().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +88,7 @@ struct SimLink {
     silent: bool,
     origin: Origin,
     medium: Option<usize>,
+    preferences: [Preference; 2],
     ends: [Option<LinkId>; 2],
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
@@ -114,6 +122,12 @@ impl SimLink {
         } else {
             None
         }
+    }
+
+    fn preference_at(&self, end: usize) -> Preference {
+        self.side(end)
+            .and_then(|side| self.preferences.get(side).copied())
+            .unwrap_or_default()
     }
 
     fn static_at(&self, end: usize) -> Option<StaticId> {
@@ -446,12 +460,17 @@ impl Sim {
         self.media.push(Medium {
             kind,
             attached: BTreeSet::new(),
+            preferences: BTreeMap::new(),
             in_range: BTreeSet::new(),
         });
         self.media.len().saturating_sub(1)
     }
 
     pub fn attach(&mut self, node: usize, medium: usize) {
+        self.attach_with_preference(node, medium, Preference::default());
+    }
+
+    pub fn attach_with_preference(&mut self, node: usize, medium: usize, preference: Preference) {
         if node >= self.nodes.len() {
             return;
         }
@@ -461,6 +480,7 @@ impl Sim {
         if !m.attached.insert(node) {
             return;
         }
+        m.preferences.insert(node, preference);
         if self.is_running(node) {
             let now = self.now;
             if let (Some(core), Some(attachment), Some(addrs)) = (
@@ -468,7 +488,7 @@ impl Sim {
                 attachment_of(medium),
                 node_addrs(node, medium),
             ) {
-                core.attachment_up(now, attachment, addrs);
+                core.attachment_up(now, attachment, preference, addrs);
             }
             self.drain(node);
         }
@@ -481,6 +501,7 @@ impl Sim {
         if !m.attached.remove(&node) {
             return;
         }
+        m.preferences.remove(&node);
         if self.is_running(node) {
             let now = self.now;
             if let (Some(core), Some(attachment)) =
@@ -601,6 +622,15 @@ impl Sim {
     }
 
     #[must_use]
+    pub fn links_between(&self, a: usize, b: usize) -> Vec<(LinkId, Option<usize>)> {
+        self.links
+            .iter()
+            .filter(|(_, l)| self.carries(l) && l.other(a) == Some(b))
+            .map(|(id, l)| (*id, l.medium))
+            .collect()
+    }
+
+    #[must_use]
     pub fn linked_peers(&self, i: usize) -> BTreeSet<usize> {
         self.links
             .values()
@@ -676,14 +706,27 @@ impl Sim {
 
     pub fn check_links_maximal(&self) -> Result<(), Violation> {
         let n = self.nodes.len();
-        let mut pairs = BTreeSet::new();
+        let mut pairs: BTreeMap<(usize, usize), Vec<&SimLink>> = BTreeMap::new();
         let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         let mut static_peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
         for l in self.links.values().filter(|l| l.usable()) {
             let (a, b) = (l.a, l.b);
-            if !pairs.insert(pair(a, b)) {
-                return Err(Violation(format!("two links between {a} and {b}")));
+            let between = pairs.entry(pair(a, b)).or_default();
+            let ranks = |l: &SimLink| [a, b].map(|end| l.preference_at(end));
+            if let Some(other) = between
+                .iter()
+                .find(|other| other.medium == l.medium || ranks(other) == ranks(l))
+            {
+                return Err(Violation(format!(
+                    "two links between {a} and {b}, on media {:?} and {:?}, which their ends \
+                     prefer as {:?} and {:?}",
+                    other.medium,
+                    l.medium,
+                    ranks(other),
+                    ranks(l)
+                )));
             }
+            between.push(l);
             if let Some(m) = l.medium {
                 if !self.hears(m, a, b) {
                     return Err(Violation(format!(
@@ -720,7 +763,7 @@ impl Sim {
         }
         for a in (0..n).filter(|i| self.is_running(*i) && count(*i) < max) {
             for b in (a + 1..n).filter(|i| self.is_running(*i) && count(*i) < max) {
-                if pairs.contains(&(a, b))
+                if pairs.contains_key(&(a, b))
                     || self.blocked.contains(&(a, b))
                     || self.lifetimes.contains_key(&(a, b))
                 {
@@ -818,6 +861,15 @@ impl Sim {
     }
 
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
+        self.connect_with_preference(a, b, Preference::default())
+    }
+
+    pub fn connect_with_preference(
+        &mut self,
+        a: usize,
+        b: usize,
+        preference: Preference,
+    ) -> LinkId {
         let now = self.now;
         let statics = [a, b].map(|end| self.nodes.get_mut(end).map(|core| core.add_static(now)));
         let link = self.new_link(
@@ -828,12 +880,20 @@ impl Sim {
                 cut: false,
             },
             None,
+            [preference; 2],
         );
         self.set_up(link);
         link
     }
 
-    fn new_link(&mut self, a: usize, b: usize, origin: Origin, medium: Option<usize>) -> LinkId {
+    fn new_link(
+        &mut self,
+        a: usize,
+        b: usize,
+        origin: Origin,
+        medium: Option<usize>,
+        preferences: [Preference; 2],
+    ) -> LinkId {
         let id = LinkId::from_raw(self.next_link);
         self.next_link += 1;
         let latency_ms = 1 + self.rng.below(10);
@@ -848,6 +908,7 @@ impl Sim {
                 silent: false,
                 origin,
                 medium,
+                preferences,
                 ends: [None, None],
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
@@ -1442,7 +1503,7 @@ impl Sim {
                 continue;
             };
             let kind = LinkKind::Dialed(DialTarget::Static(index));
-            match core.link_up(now, &key, attachment, kind) {
+            match core.link_up(now, &key, attachment, l.preference_at(end), kind) {
                 Ok((local, _)) => *slot = Some(local),
                 Err(_) => self.refusals += 1,
             }
@@ -1973,11 +2034,18 @@ impl Sim {
             return;
         };
         let attachment = attachment_of(medium);
+        let preferences = self
+            .media
+            .get(medium)
+            .map_or([Preference::default(); 2], |m| {
+                [from, to].map(|end| m.preference_at(end))
+            });
+        let [at_from_preference, at_to_preference] = preferences;
         let kind = LinkKind::Dialed(DialTarget::Peer(peer));
         let Some(Ok((at_from, _))) = self
             .nodes
             .get_mut(from)
-            .map(|core| core.link_up(now, &to_key, attachment, kind))
+            .map(|core| core.link_up(now, &to_key, attachment, at_from_preference, kind))
         else {
             self.refusals += 1;
             self.drain(from);
@@ -1985,11 +2053,15 @@ impl Sim {
         };
         self.wires
             .insert((from, at_from), LinkId::from_raw(self.next_link));
-        let Some(Ok((at_to, _))) = self
-            .nodes
-            .get_mut(to)
-            .map(|core| core.link_up(now, &from_key, attachment, LinkKind::Accepted))
-        else {
+        let Some(Ok((at_to, _))) = self.nodes.get_mut(to).map(|core| {
+            core.link_up(
+                now,
+                &from_key,
+                attachment,
+                at_to_preference,
+                LinkKind::Accepted,
+            )
+        }) else {
             self.refusals += 1;
             if let Some(core) = self.nodes.get_mut(from) {
                 core.link_down(now, at_from);
@@ -1998,7 +2070,7 @@ impl Sim {
             self.drain(to);
             return;
         };
-        let link = self.new_link(from, to, Origin::Dialed, Some(medium));
+        let link = self.new_link(from, to, Origin::Dialed, Some(medium), preferences);
         self.open(link, [Some(at_from), Some(at_to)]);
     }
 
@@ -2045,6 +2117,7 @@ impl Sim {
                 *slot = Some(index);
             }
             let up = l.up;
+            let preference = l.preference_at(i);
             if let Some(slot) = l.ends.get_mut(side) {
                 *slot = None;
             }
@@ -2052,7 +2125,7 @@ impl Sim {
                 continue;
             }
             let kind = LinkKind::Dialed(DialTarget::Static(index));
-            match key.map(|key| core.link_up(now, &key, None, kind)) {
+            match key.map(|key| core.link_up(now, &key, None, preference, kind)) {
                 Some(Ok((local, _))) => {
                     if let Some(slot) = l.ends.get_mut(side) {
                         *slot = Some(local);
@@ -2067,7 +2140,7 @@ impl Sim {
                 && let (Some(attachment), Some(addrs)) =
                     (attachment_of(index), node_addrs(i, index))
             {
-                core.attachment_up(now, attachment, addrs);
+                core.attachment_up(now, attachment, medium.preference_at(i), addrs);
             }
         }
         if let Some(slot) = self.nodes.get_mut(i) {

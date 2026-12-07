@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -11,7 +12,7 @@ use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 pub use messaging_identity::{Issuer, MembershipError, NotAMemberError, public_key};
 pub use messaging_link::{
     Attachment, Beacon as LinkBeacon, BeaconEvent, Lane, LaneSender, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, RawTransport,
+    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, Preference, RawTransport,
 };
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
@@ -52,6 +53,7 @@ pub struct NodeConfig {
     pub protocol: Config,
     pub runtime: RuntimeConfig,
     pub link_send_window: u64,
+    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl NodeConfig {
@@ -78,6 +80,7 @@ impl NodeConfig {
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
             link_send_window: DEFAULT_SEND_WINDOW,
+            interface_preference: BTreeMap::new(),
         }
     }
 }
@@ -120,6 +123,7 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
     let trusted = membership(config.seed, config.mesh, config.issuer, config.members)?;
     let mut link = QuinnConfig::default();
     link.send_window = config.link_send_window;
+    link.interface_preference = config.interface_preference.clone();
     let transport = QuinnTransport::bind_with(config.listen, config.seed, &trusted, link)
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
@@ -138,6 +142,7 @@ pub fn start(config: NodeConfig) -> Result<Started, StartError> {
                 interfaces,
                 port,
                 quic_port: local_addr.port(),
+                interface_preference: config.interface_preference,
             })
             .map_err(StartError::new)?;
             compose(settings, transport, Some(beacon))?

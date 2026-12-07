@@ -8,8 +8,8 @@ pub mod node_side;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{
-    Config, Counters, Diagnostic, Event, LIVENESS, LinkId, ORDERED, PublishDrop, Run, Sending,
-    Time, Timeout,
+    Config, Counters, Diagnostic, Event, LIVENESS, LinkId, ORDERED, Preference, PublishDrop, Run,
+    Sending, Time, Timeout,
 };
 use messaging_wire::{
     Class, Data, Frame, Hello, LsaRequest, NeighborList, NodeId, Pattern, Payload, Publish,
@@ -1213,8 +1213,9 @@ fn what_waited_for_a_peer_leaves_on_its_other_link_when_the_selected_one_ends() 
     Ok(())
 }
 
-/// S15: of the links to one peer only the selected one, the lowest two-way, takes
-/// what waits for the peer; another two-way link takes its own Hellos only.
+/// S15: of the links to one peer only the selected one takes what waits for the peer,
+/// and another two-way link takes its own Hellos only; of two links of one preference,
+/// the lowest is selected when it became two-way first.
 #[test]
 fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     let mut h = with_a_second_link_to_1(3, config(), &[])?;
@@ -1226,6 +1227,127 @@ fn a_two_way_link_that_is_not_selected_takes_its_hellos_only() -> TestResult {
     assert_eq!(
         h.take_all(1)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "data"]
+    );
+    Ok(())
+}
+
+/// The payloads of the messages among `frames`, in order.
+fn message_payloads(frames: &[Frame]) -> Vec<String> {
+    datas(frames)
+        .iter()
+        .map(|data| String::from_utf8_lossy(data.payload.as_bytes()).into_owned())
+        .collect()
+}
+
+/// Brings up link `raw` to peer 1 with `preference`; the link has heard no Hello yet.
+fn link_to_1(h: &mut Harness, raw: u64, preference: i32) {
+    let peer = h.id(1);
+    h.node
+        .link_up_with_preference(h.now, link(raw), peer, Preference::from_raw(preference));
+}
+
+/// Lets every link owe a Hello again.
+fn owe_hellos(h: &mut Harness) {
+    h.now = h.now.plus_millis(HELLO_MS);
+    h.node.handle_timeout(h.now);
+}
+
+/// A link of a higher preference that becomes two-way is selected at once: it takes
+/// what waits for the peer, what waited before it came up included, and the link
+/// selected before takes its own Hellos only.
+#[test]
+fn a_link_of_a_higher_preference_takes_what_waits_for_the_peer_once_it_is_two_way() -> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    h.node.notify(h.now, h.id(1), None, payload(b"before"))?;
+    link_to_1(&mut h, 5, 1);
+    h.hello(5, true);
+    h.node.notify(h.now, h.id(1), None, payload(b"after"))?;
+    owe_hellos(&mut h);
+    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
+    let frames = h.take_all(5)?;
+    assert_eq!(
+        frames.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "data", "data"]
+    );
+    assert_eq!(message_payloads(&frames), ["before", "after"]);
+    Ok(())
+}
+
+/// The selection does not wait for the link it leaves to finish the frame that link is
+/// sending on the ordered lane: the new link takes what waits meanwhile, and once the
+/// frame is sent the link left takes its own Hellos only.
+#[test]
+fn a_link_of_a_higher_preference_takes_over_while_the_one_it_replaces_is_still_sending()
+-> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    h.node.notify(h.now, h.id(1), None, payload(b"long"))?;
+    h.node.notify(h.now, h.id(1), None, payload(b"next"))?;
+    let (long, taken) = h.start(1)?.ok_or("link 1 took nothing")?;
+    assert_eq!((long.lane(), taken), (ORDERED, "data"));
+
+    link_to_1(&mut h, 5, 1);
+    h.hello(5, true);
+    let frames = h.take_all(5)?;
+    assert_eq!(
+        frames.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "data"]
+    );
+    assert_eq!(message_payloads(&frames), ["next"]);
+
+    h.sent(long);
+    h.node.notify(h.now, h.id(1), None, payload(b"later"))?;
+    owe_hellos(&mut h);
+    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(message_payloads(&h.take_all(5)?), ["later"]);
+    Ok(())
+}
+
+/// A link that becomes two-way leaves the selection where it is when its preference is
+/// no higher, though its number is lower: the selected link keeps taking what waits for
+/// the peer, and the new one takes its own Hellos only.
+#[test]
+fn a_link_of_an_equal_preference_that_becomes_two_way_leaves_the_selection_where_it_is()
+-> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    h.node.link_down(h.now, link(1));
+    link_to_1(&mut h, 5, 0);
+    link_to_1(&mut h, 6, 0);
+    h.hello(6, true);
+    h.flush();
+    h.hello(5, true);
+    h.flush();
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    owe_hellos(&mut h);
+    assert_eq!(h.take_all(5)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "data"]
+    );
+    Ok(())
+}
+
+/// When the selected link ends, the two-way link of the highest preference among those
+/// left takes over what waits for the peer, the lowest of them on a tie, though a link
+/// of a lower preference has a lower number still.
+#[test]
+fn when_the_selected_link_ends_the_two_way_link_of_the_highest_preference_left_takes_over()
+-> TestResult {
+    let mut h = Harness::star(3, config(), &[])?;
+    link_to_1(&mut h, 5, 2);
+    link_to_1(&mut h, 6, 1);
+    link_to_1(&mut h, 7, 1);
+    h.hello(7, true);
+    h.hello(6, true);
+    h.hello(5, true);
+    h.flush();
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    h.node.link_down(h.now, link(5));
+    owe_hellos(&mut h);
+    assert_eq!(h.take_all(1)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(h.take_all(7)?, [Frame::Hello(Hello { heard: true })]);
+    assert_eq!(
+        h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
+        ["hello", "data"]
     );
     Ok(())
 }

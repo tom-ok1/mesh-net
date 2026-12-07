@@ -12,7 +12,7 @@ use std::time::Duration;
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, PeerKey, Transport,
+    LinkReceiver, LinkSample, LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LIVENESS, LaneIndex,
@@ -139,6 +139,8 @@ struct Net {
     /// What the transport of every link samples when asked, `None` while it measures
     /// nothing.
     sample: Arc<Mutex<Option<LinkSample>>>,
+    /// The preference both ends of every new link have.
+    preference: Preference,
 }
 
 struct MemTransport {
@@ -189,9 +191,11 @@ impl Transport for MemTransport {
             return Err(LinkError::new(LinkErrorKind::Untrusted));
         }
         let attachment = net.attachment.map(Attachment::from_index);
+        let preference = net.preference;
         let remote = Link {
             peer: me,
             attachment,
+            preference,
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -222,6 +226,7 @@ impl Transport for MemTransport {
         Ok(Link {
             peer,
             attachment,
+            preference,
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),
@@ -1249,6 +1254,7 @@ struct Member {
     events: mpsc::UnboundedSender<BeaconEvent>,
     wanted: BTreeSet<u32>,
     reported: BTreeSet<u32>,
+    preferences: BTreeMap<u32, Preference>,
     dialable: bool,
     sent: BTreeMap<u32, u64>,
     stalled: bool,
@@ -1337,6 +1343,7 @@ impl Beacon for MemBeacon {
             drop(me.events.send(BeaconEvent::AttachmentUp {
                 attachment: Attachment::from_index(*index),
                 addrs,
+                preference: me.preferences.get(index).copied().unwrap_or_default(),
             }));
         }
         for index in me.reported.difference(&me.wanted) {
@@ -1386,6 +1393,8 @@ const FAST_PROTO: Config = Config {
 struct Spec {
     start_seq: u64,
     attachments: Vec<u32>,
+    /// The preference the beacon reports each attachment with, the default if absent.
+    preferences: BTreeMap<u32, Preference>,
     dialable: bool,
     max_neighbors: usize,
     dial: Vec<usize>,
@@ -1397,6 +1406,7 @@ impl Spec {
         Self {
             start_seq,
             attachments: vec![1],
+            preferences: BTreeMap::new(),
             dialable: true,
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
@@ -1478,6 +1488,7 @@ impl Segment {
                 events,
                 wanted: spec.attachments.into_iter().collect(),
                 reported: BTreeSet::new(),
+                preferences: spec.preferences,
                 dialable: spec.dialable,
                 sent: BTreeMap::new(),
                 stalled: false,
@@ -1640,6 +1651,77 @@ async fn a_peer_heard_on_a_second_attachment_is_dialed_with_that_scope() -> Test
         "{:?}: never linked over attachment 2",
         running.nodes[0].status()
     );
+    Ok(())
+}
+
+/// Data frames among the messages the lane `lane` of the links `dialer` dialed began
+/// to send, counted for each link in the order it was dialed.
+fn data_begun_on_each(net: &Arc<Mutex<Net>>, dialer: usize, lane: Lane) -> TestResult<Vec<usize>> {
+    lane_logs_of(net, dialer)?
+        .iter()
+        .map(|log| {
+            let begun = log.begun.lock().map_err(|_| "poisoned")?;
+            Ok(begun
+                .iter()
+                .filter(|(on, bytes)| {
+                    *on == Some(lane) && matches!(Frame::decode(bytes), Ok(Frame::Data(_)))
+                })
+                .count())
+        })
+        .collect()
+}
+
+/// Node 0, whose beacon reports attachment 2 at a higher preference than attachment
+/// 1, is linked to node 1 over attachment 1 and then hears it on attachment 2: it
+/// dials node 1 there too, the transport hands the new link with that preference,
+/// and what waits for node 1 leaves on it, the link over attachment 1 staying up.
+#[tokio::test(start_paused = true)]
+async fn a_peer_heard_on_a_more_preferred_attachment_gets_a_second_link_that_carries_its_queue()
+-> TestResult {
+    let preferred = Preference::new(5);
+    let segment = Segment::new(2)?;
+    let on = |attachments: Vec<u32>, preferences: BTreeMap<u32, Preference>| Spec {
+        attachments,
+        preferences,
+        interface_poll_ms: 100,
+        ..Spec::on_attachment_1(1)
+    };
+    let mut running = Running::default();
+    running.start(segment.start_with(0, on(vec![1, 2], BTreeMap::from([(2, preferred)])))?);
+    running.start(segment.start_with(1, on(vec![1], BTreeMap::new()))?);
+    let peer = segment.ids[1];
+    assert!(
+        running
+            .advance_until(0, 5_000, |s| s.adjacent.contains(&peer))
+            .await?
+    );
+    running.advance(1_000).await?;
+    assert_eq!(live_links(&segment.net, 0, 1)?, 1);
+
+    segment.net.lock().map_err(|_| "poisoned")?.preference = preferred;
+    segment.set_attachment(1, 2, true)?;
+    let mut waited = 0;
+    while live_links(&segment.net, 0, 1)? < 2 {
+        if waited >= 5_000 {
+            return Err("node 0 never dialed node 1 on attachment 2".into());
+        }
+        running.advance(100).await?;
+        waited += 100;
+    }
+    running.advance(1_000).await?;
+    assert_eq!(attempts(&segment.net, 0, 1)?, 2);
+
+    for log in lane_logs_of(&segment.net, 0)? {
+        log.begun.lock().map_err(|_| "poisoned")?.clear();
+    }
+    running.nodes[0].notify(peer, None, b"after".to_vec())?;
+    assert_eq!(running.next_delivery(1).await?.payload, b"after".to_vec());
+    assert_eq!(
+        data_begun_on_each(&segment.net, 0, link_lane(ORDERED)?)?,
+        [0, 1],
+        "the notification did not leave on the link over attachment 2"
+    );
+    assert_eq!(live_links(&segment.net, 0, 1)?, 2);
     Ok(())
 }
 

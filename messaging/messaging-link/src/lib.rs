@@ -139,6 +139,7 @@ pub trait LinkReceiver: Send + 'static {
 pub struct Link<S, R> {
     pub peer: PeerKey,
     pub attachment: Option<Attachment>,
+    pub preference: Preference,
     pub sender: S,
     pub receiver: R,
 }
@@ -196,6 +197,21 @@ impl Attachment {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Preference(i32);
+
+impl Preference {
+    #[must_use]
+    pub const fn new(value: i32) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> i32 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BeaconEvent {
@@ -206,6 +222,7 @@ pub enum BeaconEvent {
     AttachmentUp {
         attachment: Attachment,
         addrs: Vec<Vec<u8>>,
+        preference: Preference,
     },
     AttachmentDown {
         attachment: Attachment,

@@ -68,7 +68,7 @@ again.
 The file is TOML. `[node]` holds what the flags say (`seed_file`,
 `listen`, `socket`, `mesh`, `issuer`, `members`, `members_files`, `dial`); `[discovery]`, `[protocol]` and `[link]` tune
 the node (the neighbour limit, the Hello and dead intervals, the send window of a
-link and the rest, each with its default when absent); `[log]` holds the filter and
+link, the preference of each interface and the rest, each with its default when absent); `[log]` holds the filter and
 the format. A flag wins over the file, and `--member`, `--members-file` and `--dial` add
 to its lists. A key meshd does not know, or timing that cannot work, ends `run` and
 `check-config` with the reason and the line; `check-config` also says which number

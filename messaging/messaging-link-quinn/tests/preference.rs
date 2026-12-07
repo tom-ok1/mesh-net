@@ -1,0 +1,97 @@
+//! The preference a QUIC link carries: what the table of the end that holds the link
+//! gives the interface the link runs over, else the default, 0. Each end reads its own
+//! table. The scoped links run over macOS `lo0`, which has `fe80::1`.
+
+mod common;
+
+use std::net::{Ipv6Addr, SocketAddr};
+
+use messaging_link::{Preference, Transport};
+use messaging_link_quinn::{QuinnConfig, QuinnTransport};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn transport(seed: u8, table: &[(&str, i32)]) -> TestResult<QuinnTransport> {
+    let mut config = QuinnConfig::default();
+    config.interface_preference = table
+        .iter()
+        .map(|&(name, preference)| (name.to_owned(), Preference::new(preference)))
+        .collect();
+    let trusted = common::members(&[1, 2])?;
+    Ok(QuinnTransport::bind_with(
+        "[::]:0".parse()?,
+        [seed; 32],
+        &trusted,
+        config,
+    )?)
+}
+
+/// The preference of the link `from` dials to `to`, at the dialer and at `listener`.
+async fn preferences(
+    from: &QuinnTransport,
+    listener: &QuinnTransport,
+    to: SocketAddr,
+) -> TestResult<(Preference, Preference)> {
+    let (dialed, accepted) = tokio::join!(
+        tokio::time::timeout(PATIENCE, from.connect(&to)),
+        tokio::time::timeout(PATIENCE, listener.accept())
+    );
+    Ok((dialed??.preference, accepted??.preference))
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_link_over_a_listed_interface_carries_its_preference_and_one_over_an_unlisted_interface_the_default()
+-> TestResult {
+    let lo0 = nix::net::if_::if_nametoindex("lo0")?;
+    for (dialer_table, listener_table, expected) in [
+        (
+            &[("en0", 3)][..],
+            &[("lo0", 7), ("en0", 3)][..],
+            (Preference::default(), Preference::new(7)),
+        ),
+        (
+            &[("lo0", -4)][..],
+            &[][..],
+            (Preference::new(-4), Preference::default()),
+        ),
+    ] {
+        let dialer = transport(1, dialer_table)?;
+        let listener = transport(2, listener_table)?;
+        let port = listener.local_addr()?.port();
+        let on_lo0 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            port,
+            0,
+            lo0,
+        ));
+        assert_eq!(
+            preferences(&dialer, &listener, on_lo0).await?,
+            expected,
+            "(dialer, listener) with tables {dialer_table:?} and {listener_table:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_link_to_an_address_without_a_scope_has_the_default_preference_whatever_the_table_lists()
+-> TestResult {
+    let every_loopback = [("lo0", 7), ("lo", 7)];
+    let dialer = transport(1, &every_loopback)?;
+    let listener = transport(2, &every_loopback)?;
+    let port = listener.local_addr()?.port();
+    for to in [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ] {
+        assert_eq!(
+            preferences(&dialer, &listener, to).await?,
+            (Preference::default(), Preference::default()),
+            "(dialer, listener) to {to}"
+        );
+    }
+    Ok(())
+}

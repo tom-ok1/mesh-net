@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use messaging_identity::{Membership, NodeKey, public_key};
 use messaging_link::{
-    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey, Transport,
+    Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender, PeerKey,
+    Preference, Transport,
 };
 use messaging_proto::{
     Config, Core, CoreConfig, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, MAX_PENDING_REQUESTS,
@@ -138,6 +139,7 @@ impl Transport for MemTransport {
         let remote = Link {
             peer: me,
             attachment: None,
+            preference: Preference::default(),
             sender: MemSender {
                 tx: to_me,
                 cut: cut.clone(),
@@ -167,6 +169,7 @@ impl Transport for MemTransport {
         Ok(Link {
             peer,
             attachment: None,
+            preference: Preference::default(),
             sender: MemSender {
                 tx: to_peer,
                 cut: cut.clone(),

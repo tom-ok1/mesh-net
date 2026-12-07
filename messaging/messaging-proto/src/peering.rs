@@ -13,7 +13,7 @@ use model::{DialFailure, PeerCandidate};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
-use crate::node::{Link, LinkId, Links};
+use crate::node::{Link, LinkId, Links, Preference};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -193,9 +193,11 @@ impl Peering {
         &mut self,
         now: Time,
         attachment: AttachmentId,
+        preference: Preference,
         addrs: AddrList,
         links: &Links,
     ) {
+        self.connections.attachment_up(attachment, preference);
         if self.announcements.attachment_up(now, attachment, addrs) {
             self.connections.attachment_changed(now);
             self.handle_timeout(now, links);
@@ -203,6 +205,7 @@ impl Peering {
     }
 
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
+        self.connections.attachment_down(attachment);
         let connections = &self.connections;
         if self
             .announcements
@@ -227,7 +230,7 @@ impl Peering {
             return;
         };
         self.connections
-            .heard(now, accepted, self.announcements.known());
+            .heard(now, accepted, self.announcements.known(), links);
         self.dial_due(now, links);
     }
 
