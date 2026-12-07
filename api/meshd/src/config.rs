@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use coordination_node::{MemberRecord, MeshId, Preference, Tuning};
+use coordination_node::{
+    MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, RuntimeConfig, Tuning,
+};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
@@ -192,44 +194,53 @@ impl File {
 
     fn tuning(&self) -> Tuning {
         let mut tuning = Tuning::default();
-        let neighbours = &mut tuning.neighbours;
         let discovery = &self.discovery;
-        set(&mut neighbours.max_neighbors, discovery.max_neighbors);
-        set(
-            &mut neighbours.announce_interval_ms,
-            discovery.announce_interval_ms,
-        );
-        set(
-            &mut neighbours.startup_announces,
-            discovery.startup_announces,
-        );
-        set(
-            &mut neighbours.startup_interval_ms,
-            discovery.startup_interval_ms,
-        );
-        set(&mut neighbours.expiry_ms, discovery.expiry_ms);
-        set(&mut neighbours.backoff_min_ms, discovery.backoff_min_ms);
-        set(&mut neighbours.backoff_max_ms, discovery.backoff_max_ms);
-        let probe_max_ms = neighbours
-            .probe_max_ms
-            .max(neighbours.backoff_min_ms)
-            .min(neighbours.backoff_max_ms);
-        neighbours.probe_max_ms = discovery.probe_max_ms.unwrap_or(probe_max_ms);
-        set(&mut neighbours.select_hold_ms, discovery.select_hold_ms);
-        set(&mut neighbours.stable_link_ms, discovery.stable_link_ms);
-        let protocol = &mut tuning.protocol;
-        let file = &self.protocol;
-        set(&mut protocol.hello_interval_ms, file.hello_interval_ms);
-        set(&mut protocol.dead_interval_ms, file.dead_interval_ms);
-        set(&mut protocol.lsa_refresh_ms, file.lsa_refresh_ms);
-        set(&mut protocol.lsa_lifetime_ms, file.lsa_lifetime_ms);
-        set(&mut protocol.hop_decrement_ms, file.hop_decrement_ms);
-        set(&mut protocol.lsa_holddown_ms, file.lsa_holddown_ms);
-        set(&mut protocol.default_ttl, file.default_ttl);
-        set(&mut protocol.link_message_bytes, file.link_message_bytes);
-        set(&mut protocol.link_publish_bytes, file.link_publish_bytes);
-        let runtime = &mut tuning.runtime;
-        set(&mut runtime.interface_poll_ms, discovery.interface_poll_ms);
+        let PeeringConfig {
+            announce_interval_ms,
+            startup_announces,
+            startup_interval_ms,
+            expiry_ms,
+            backoff_min_ms,
+            backoff_max_ms,
+            probe_max_ms,
+            select_hold_ms,
+            max_neighbors,
+            stable_link_ms,
+        } = &mut tuning.neighbours;
+        set(max_neighbors, discovery.max_neighbors);
+        set(announce_interval_ms, discovery.announce_interval_ms);
+        set(startup_announces, discovery.startup_announces);
+        set(startup_interval_ms, discovery.startup_interval_ms);
+        set(expiry_ms, discovery.expiry_ms);
+        set(backoff_min_ms, discovery.backoff_min_ms);
+        set(backoff_max_ms, discovery.backoff_max_ms);
+        let within_backoffs = (*probe_max_ms).max(*backoff_min_ms).min(*backoff_max_ms);
+        *probe_max_ms = discovery.probe_max_ms.unwrap_or(within_backoffs);
+        set(select_hold_ms, discovery.select_hold_ms);
+        set(stable_link_ms, discovery.stable_link_ms);
+        let ProtocolConfig {
+            hello_interval_ms,
+            dead_interval_ms,
+            lsa_refresh_ms,
+            lsa_lifetime_ms,
+            hop_decrement_ms,
+            lsa_holddown_ms,
+            default_ttl,
+            link_message_bytes,
+            link_publish_bytes,
+        } = &mut tuning.protocol;
+        let protocol = &self.protocol;
+        set(hello_interval_ms, protocol.hello_interval_ms);
+        set(dead_interval_ms, protocol.dead_interval_ms);
+        set(lsa_refresh_ms, protocol.lsa_refresh_ms);
+        set(lsa_lifetime_ms, protocol.lsa_lifetime_ms);
+        set(hop_decrement_ms, protocol.hop_decrement_ms);
+        set(lsa_holddown_ms, protocol.lsa_holddown_ms);
+        set(default_ttl, protocol.default_ttl);
+        set(link_message_bytes, protocol.link_message_bytes);
+        set(link_publish_bytes, protocol.link_publish_bytes);
+        let RuntimeConfig { interface_poll_ms } = &mut tuning.runtime;
+        set(interface_poll_ms, discovery.interface_poll_ms);
         set(&mut tuning.link_send_window, self.link.send_window);
         set(
             &mut tuning.interface_preference,
