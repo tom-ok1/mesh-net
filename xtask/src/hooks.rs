@@ -35,11 +35,11 @@ fn read_input() -> HookInput {
 pub(crate) fn post_edit(root: &Path) -> Outcome {
     let input = read_input();
     let file = input.tool_input.and_then(|t| t.file_path);
-    if file
+    let check = file
         .as_deref()
-        .is_none_or(|f| can_affect_gate(root, Path::new(f)))
-    {
-        mark_edited(root, input.session_id.as_deref());
+        .map_or(Some(StopCheck::Lint), |f| stop_check(root, Path::new(f)));
+    if let Some(check) = check {
+        mark_edited(root, input.session_id.as_deref(), check);
     }
     let Some(file) = file else {
         return Ok(());
@@ -85,15 +85,36 @@ pub(crate) fn post_edit(root: &Path) -> Outcome {
     )))
 }
 
-/// Whether changing `path` can change the outcome of the Stop gate. Fail-safe: only
-/// an absolute path outside `root` or a Markdown file is known not to; anything
-/// else, a relative path included, arms the gate, so a wrong answer costs an
-/// unnecessary run, never a skipped one.
-fn can_affect_gate(root: &Path, path: &Path) -> bool {
-    if path.is_absolute() && !path.starts_with(root) {
-        return false;
+/// What the Stop hook runs for a session: the gate, `cargo xtask lint`, or after edits of
+/// Markdown only `cargo xtask documents` (R-104), the step of the gate that reads them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StopCheck {
+    Documents,
+    Lint,
+}
+
+impl StopCheck {
+    fn command(self) -> &'static str {
+        match self {
+            StopCheck::Documents => "documents",
+            StopCheck::Lint => "lint",
+        }
     }
-    path.extension().is_none_or(|e| e != "md")
+}
+
+/// What changing `path` asks of the Stop hook. Fail-safe: only an absolute path outside
+/// `root` asks nothing and only a Markdown file asks for documents alone; anything else,
+/// a relative path included, arms the gate, so a wrong answer costs an unnecessary run,
+/// never a skipped one.
+fn stop_check(root: &Path, path: &Path) -> Option<StopCheck> {
+    if path.is_absolute() && !path.starts_with(root) {
+        return None;
+    }
+    if path.extension().is_some_and(|e| e == "md") {
+        Some(StopCheck::Documents)
+    } else {
+        Some(StopCheck::Lint)
+    }
 }
 
 const MAX_STOP_BLOCKS: u32 = 3;
@@ -112,20 +133,24 @@ const NOISE: [&str; 9] = [
 pub(crate) fn stop(root: &Path) -> Outcome {
     let input = read_input();
     let session = input.session_id.as_deref();
-    if !edited_by(root, session) || !has_changes(root) {
+    let Some(check) = armed(root, session) else {
+        return Ok(());
+    };
+    if !has_changes(root) {
         return Ok(());
     }
     let counter = root.join("target/.harness").join(format!(
         "stop-blocks-{}",
         input.session_id.as_deref().unwrap_or("unknown")
     ));
+    let command = check.command();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let output = Command::new(cargo)
-        .args(["xtask", "lint"])
+        .args(["xtask", command])
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| Failure::Gate(format!("cannot run cargo xtask lint: {e}")))?;
+        .map_err(|e| Failure::Gate(format!("cannot run cargo xtask {command}: {e}")))?;
     if output.status.success() {
         let _ = std::fs::remove_file(&counter);
         clear_edited(root, session);
@@ -139,7 +164,7 @@ pub(crate) fn stop(root: &Path) -> Outcome {
     if blocks >= MAX_STOP_BLOCKS {
         let _ = std::fs::remove_file(&counter);
         println!(
-            "harness: `cargo xtask lint` still fails after {MAX_STOP_BLOCKS} attempts; \
+            "harness: `cargo xtask {command}` still fails after {MAX_STOP_BLOCKS} attempts; \
              letting the agent stop so a human can look. Do not merge this state."
         );
         return Ok(());
@@ -151,8 +176,8 @@ pub(crate) fn stop(root: &Path) -> Outcome {
 
     let log = String::from_utf8_lossy(&output.stderr);
     Err(Failure::Blocking(format!(
-        "{}\n\n`cargo xtask lint` must pass before you finish (attempt {} of {MAX_STOP_BLOCKS}). \
-         It runs no tests: run `cargo xtask check` for those; CI runs `cargo xtask ci` on the pull request and on main. \
+        "{}\n\n`cargo xtask {command}` must pass before you finish (attempt {} of {MAX_STOP_BLOCKS}). \
+         It runs no tests: run `cargo xtask check` for those; CI runs them on every pull request and push to main. \
          Fix the cause; never weaken a lint, rule or test to get green. \
          If a check itself is wrong, stop and explain why to the human instead.",
         relevant_tail(&log, 120),
@@ -169,10 +194,10 @@ fn relevant_tail(log: &str, max_lines: usize) -> String {
     lines.get(skip..).unwrap_or_default().join("\n")
 }
 
-/// Where the post-edit hook records that `session` edited a file. Only those
-/// sessions are gated on stop, so a session that only read code is not blocked
-/// by another session's half-finished edits in the shared working tree.
-fn edit_mark(root: &Path, session: &str) -> PathBuf {
+/// Where the post-edit hook records that `session` made an edit that asks for `check`.
+/// Only those sessions are gated on stop, so a session that only read code is not
+/// blocked by another session's half-finished edits in the shared working tree.
+fn edit_mark(root: &Path, session: &str, check: StopCheck) -> PathBuf {
     let safe: String = session
         .chars()
         .map(|c| {
@@ -183,12 +208,16 @@ fn edit_mark(root: &Path, session: &str) -> PathBuf {
             }
         })
         .collect();
-    root.join("target/.harness").join(format!("edited-{safe}"))
+    let name = match check {
+        StopCheck::Lint => format!("edited-{safe}"),
+        StopCheck::Documents => format!("markdown-edited-{safe}"),
+    };
+    root.join("target/.harness").join(name)
 }
 
-fn mark_edited(root: &Path, session: Option<&str>) {
+fn mark_edited(root: &Path, session: Option<&str>, check: StopCheck) {
     let Some(session) = session else { return };
-    let mark = edit_mark(root, session);
+    let mark = edit_mark(root, session, check);
     if let Some(dir) = mark.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -197,13 +226,22 @@ fn mark_edited(root: &Path, session: Option<&str>) {
 
 fn clear_edited(root: &Path, session: Option<&str>) {
     if let Some(session) = session {
-        let _ = std::fs::remove_file(edit_mark(root, session));
+        for check in [StopCheck::Lint, StopCheck::Documents] {
+            let _ = std::fs::remove_file(edit_mark(root, session, check));
+        }
     }
 }
 
-/// Without a session id we cannot tell whose edits these are, so gate.
-fn edited_by(root: &Path, session: Option<&str>) -> bool {
-    session.is_none_or(|s| edit_mark(root, s).exists())
+/// What the Stop hook runs for `session`: the gate if any of its edits armed it, else
+/// documents if one asked for that. Without a session id we cannot tell whose edits
+/// these are, so the gate.
+fn armed(root: &Path, session: Option<&str>) -> Option<StopCheck> {
+    let Some(session) = session else {
+        return Some(StopCheck::Lint);
+    };
+    [StopCheck::Lint, StopCheck::Documents]
+        .into_iter()
+        .find(|&check| edit_mark(root, session, check).exists())
 }
 
 fn has_changes(root: &Path) -> bool {
@@ -236,54 +274,70 @@ mod tests {
     #[test]
     fn a_session_that_never_edited_is_not_gated() {
         let root = scratch("never-edited");
-        assert!(!edited_by(&root, Some("reader")));
+        assert_eq!(armed(&root, Some("reader")), None);
     }
 
     #[test]
     fn an_edit_gates_only_the_session_that_made_it() {
         let root = scratch("one-writer");
-        mark_edited(&root, Some("writer"));
-        assert!(edited_by(&root, Some("writer")));
-        assert!(!edited_by(&root, Some("reader")));
+        mark_edited(&root, Some("writer"), StopCheck::Lint);
+        assert_eq!(armed(&root, Some("writer")), Some(StopCheck::Lint));
+        assert_eq!(armed(&root, Some("reader")), None);
     }
 
     #[test]
     fn a_passing_check_clears_the_mark() {
         let root = scratch("cleared");
-        mark_edited(&root, Some("writer"));
+        mark_edited(&root, Some("writer"), StopCheck::Lint);
+        mark_edited(&root, Some("writer"), StopCheck::Documents);
         clear_edited(&root, Some("writer"));
-        assert!(!edited_by(&root, Some("writer")));
+        assert_eq!(armed(&root, Some("writer")), None);
     }
 
     #[test]
     fn without_a_session_id_every_stop_is_gated() {
         let root = scratch("no-id");
-        assert!(edited_by(&root, None));
+        assert_eq!(armed(&root, None), Some(StopCheck::Lint));
+    }
+
+    #[test]
+    fn a_session_that_edited_only_markdown_runs_documents_and_one_more_edit_runs_the_gate() {
+        let root = scratch("markdown-then-source");
+        mark_edited(&root, Some("writer"), StopCheck::Documents);
+        assert_eq!(armed(&root, Some("writer")), Some(StopCheck::Documents));
+        mark_edited(&root, Some("writer"), StopCheck::Lint);
+        mark_edited(&root, Some("writer"), StopCheck::Documents);
+        assert_eq!(armed(&root, Some("writer")), Some(StopCheck::Lint));
     }
 
     #[test]
     fn a_session_id_cannot_escape_the_harness_directory() {
         let root = scratch("escape");
         assert_eq!(
-            edit_mark(&root, "../../x"),
+            edit_mark(&root, "../../x", StopCheck::Lint),
             root.join("target/.harness/edited-______x")
+        );
+        assert_eq!(
+            edit_mark(&root, "../../x", StopCheck::Documents),
+            root.join("target/.harness/markdown-edited-______x")
         );
     }
 
     #[test]
     fn a_markdown_edit_inside_the_repo_does_not_arm_the_gate() {
         let root = Path::new("/repo");
-        assert!(!can_affect_gate(
-            root,
-            Path::new("/repo/docs/architecture.md")
-        ));
+        assert_eq!(
+            stop_check(root, Path::new("/repo/docs/architecture.md")),
+            Some(StopCheck::Documents)
+        );
     }
 
     #[test]
     fn an_edit_outside_the_repo_does_not_arm_the_gate() {
         let root = Path::new("/repo");
-        assert!(!can_affect_gate(root, Path::new("/elsewhere/src/lib.rs")));
-        assert!(!can_affect_gate(root, Path::new("/repository/src/lib.rs")));
+        assert_eq!(stop_check(root, Path::new("/elsewhere/src/lib.rs")), None);
+        assert_eq!(stop_check(root, Path::new("/repository/src/lib.rs")), None);
+        assert_eq!(stop_check(root, Path::new("/elsewhere/notes.md")), None);
     }
 
     #[test]
@@ -296,7 +350,11 @@ mod tests {
             "/repo/docs/notes.MD",
             "src/lib.rs",
         ] {
-            assert!(can_affect_gate(root, Path::new(file)), "{file}");
+            assert_eq!(
+                stop_check(root, Path::new(file)),
+                Some(StopCheck::Lint),
+                "{file}"
+            );
         }
     }
 
