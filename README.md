@@ -162,22 +162,22 @@ the archive holds every key of the configuration file at its default.
 
     pip install ./clients/python        # or the wheel of a release
 
-    from google.protobuf.wrappers_pb2 import StringValue
-    from meshd_client import connect, pb, type_name
+    from google.protobuf.wrappers_pb2 import DoubleValue
+    from meshd_client import connect
 
-    with connect("/run/meshd/meshd.sock") as mesh:
-        print("node", mesh.GetNode(pb.GetNodeRequest()).id)
-        mesh.PublishEntity(pb.PublishEntityRequest(
-            id="note/1", type=type_name(StringValue), lifetime_ms=60_000,
-            body=StringValue(value="hello").SerializeToString()))
-        request = pb.SubscribeRequest(pattern="note/**", known_types=[type_name(StringValue)])
-        for event in mesh.Subscribe(request):
-            if event.WhichOneof("event") == "changed":
-                print(event.changed.id, StringValue.FromString(event.changed.body).value)
+    with connect() as mesh:                      # device A
+        mesh.publish("sensor/warehouse-1", DoubleValue(value=23.4), ttl=15)
 
-`connect` returns the generated stub of `mesh.v1.Mesh` on a channel that already
-names an authority, so every call of mesh.proto is a method of it; `pb` holds its
-messages. Your own types are your own protobuf messages.
+    with connect() as mesh:                      # device B
+        with mesh.subscribe("sensor/**", DoubleValue) as events:
+            for event in events:
+                if event.kind == "changed":
+                    print(event.id, event.value.value)
+
+`connect()` opens `/run/meshd/meshd.sock`, or the socket `MESHD_SOCKET` names, or
+the one it is given. What it returns is also the generated stub of `mesh.v1.Mesh`,
+so every call of mesh.proto is a method of it; `pb` holds its messages. Your own
+types are your own protobuf messages. `clients/python/README.md` says more.
 `cargo xtask client-python` builds the package and tests it against a meshd built
 from the same checkout.
 

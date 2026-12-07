@@ -10,12 +10,13 @@ import threading
 
 import grpc
 import pytest
-from google.protobuf.wrappers_pb2 import Int32Value, StringValue
+from google.protobuf.wrappers_pb2 import DoubleValue, Int32Value, StringValue
 
 import meshd_client
-from meshd_client import connect, pb, type_name
+from meshd_client import DEFAULT_SOCKET, connect, pb, type_name
 
 NOTE = type_name(StringValue)
+READING = type_name(DoubleValue)
 COUNT_TO = type_name(Int32Value)
 WITHIN_S = 20
 
@@ -35,6 +36,25 @@ def test_connect_reaches_the_node_whose_seed_meshd_holds(meshd):
     with connect(meshd.socket) as mesh:
         node = mesh.GetNode(pb.GetNodeRequest(), timeout=WITHIN_S)
     assert node.id == meshd.node_id
+
+
+def test_connect_without_a_path_reaches_the_meshd_that_MESHD_SOCKET_names(meshd, monkeypatch, tmp_path):
+    monkeypatch.setenv("MESHD_SOCKET", str(meshd.socket))
+    with connect() as mesh:
+        assert mesh.socket_path == str(meshd.socket)
+        assert mesh.GetNode(pb.GetNodeRequest(), timeout=WITHIN_S).id == meshd.node_id
+    with connect(tmp_path / "named.sock") as mesh:
+        assert mesh.socket_path == str(tmp_path / "named.sock")
+
+
+@pytest.mark.parametrize("unset", [None, ""])
+def test_connect_without_a_path_or_MESHD_SOCKET_opens_the_socket_of_the_service(monkeypatch, unset):
+    if unset is None:
+        monkeypatch.delenv("MESHD_SOCKET", raising=False)
+    else:
+        monkeypatch.setenv("MESHD_SOCKET", unset)
+    with connect() as mesh:
+        assert mesh.socket_path == DEFAULT_SOCKET == "/run/meshd/meshd.sock"
 
 
 def test_connect_takes_the_path_as_text_and_relative(meshd, monkeypatch):
@@ -93,6 +113,116 @@ def test_an_entity_published_is_listed_and_subscribed_to(meshd):
         events.cancel()
         assert first.changed.id == "note/1" and first.changed.type_name == NOTE
         assert second.WhichOneof("event") == "synced"
+
+
+def test_publish_returns_the_record_kept_for_the_ttl_in_milliseconds(meshd):
+    with connect(meshd.socket) as mesh:
+        record = mesh.publish("sensor/1", DoubleValue(value=1.5), ttl=15)
+        assert (record.id, record.type_name, record.owner, record.live) == ("sensor/1", READING, meshd.node_id, True)
+        assert record.lifetime_ms == 15_000
+        assert DoubleValue.FromString(record.body).value == 1.5
+        assert mesh.publish("sensor/1", DoubleValue(value=1.5), ttl=0.2).lifetime_ms == 200
+        assert mesh.publish("sensor/1", DoubleValue(value=1.5), ttl=0.0001).lifetime_ms == 1
+
+
+@pytest.mark.parametrize("ttl", [0, 0.0, -1, -0.5, float("nan"), float("inf")])
+def test_publish_refuses_a_ttl_that_is_not_a_positive_number_of_seconds(ttl, tmp_path):
+    with connect(tmp_path / "absent.sock") as mesh:
+        with pytest.raises(ValueError):
+            mesh.publish("sensor/1", DoubleValue(value=1.5), ttl=ttl)
+
+
+def test_leaving_the_subscription_ends_its_iteration(meshd):
+    with connect(meshd.socket) as mesh:
+        with mesh.subscribe("sensor/**", DoubleValue) as events:
+            assert next(events).kind == "synced"
+        assert list(events) == []
+
+
+def test_closing_a_subscription_from_another_thread_ends_the_loop_that_reads_it(meshd):
+    with connect(meshd.socket) as mesh:
+        events = mesh.subscribe("sensor/**", DoubleValue)
+        closer = threading.Timer(0.5, events.close)
+        closer.start()
+        assert [event.kind for event in events] == ["synced"]
+        closer.join()
+
+
+def test_an_entity_of_another_type_than_the_subscriptions_has_no_value(meshd):
+    with connect(meshd.socket) as mesh:
+        mesh.publish("sensor/1", StringValue(value="not a reading"), ttl=15)
+        with mesh.subscribe("sensor/**", DoubleValue) as events:
+            changed, synced = next(events), next(events)
+    assert (changed.kind, changed.id, changed.owner, changed.value) == ("changed", "sensor/1", meshd.node_id, None)
+    assert changed.record.type_name == ""
+    assert synced == meshd_client.Event("synced")
+
+
+def awaited(events, kind, publish):
+    """The first event of `kind`, with `publish` called every 0.2 s until it comes.
+
+    A node publishes only to the nodes it knows subscribe and sends nothing again,
+    so what it publishes before the subscription reaches it is lost."""
+    publish()
+    arrived = threading.Event()
+
+    def again():
+        while not arrived.wait(0.2):
+            publish()
+
+    publisher = threading.Thread(target=again)
+    give_up = threading.Timer(WITHIN_S, events.close)
+    publisher.start()
+    give_up.start()
+    try:
+        for event in events:
+            if event.kind == kind:
+                return event
+    finally:
+        arrived.set()
+        give_up.cancel()
+        publisher.join(WITHIN_S)
+    pytest.fail(f"no {kind} event within {WITHIN_S} s")
+
+
+@pytest.fixture
+def pair(daemons):
+    """Two meshd, A and B, that dial each other."""
+    a, b = daemons("a"), daemons("b")
+    a.start(dial=[b])
+    b.start(dial=[a])
+    return a, b
+
+
+def test_a_value_published_at_one_node_is_changed_at_a_node_that_subscribes(pair):
+    a, b = pair
+    with connect(a.socket) as publisher, connect(b.socket) as reader:
+        with reader.subscribe("sensor/**", DoubleValue) as events:
+            event = awaited(
+                events, "changed", lambda: publisher.publish("sensor/warehouse-1", DoubleValue(value=23.4), ttl=15))
+    assert (event.id, event.owner, event.value.value) == ("sensor/warehouse-1", a.node_id, 23.4)
+    assert event.version == event.record.version and event.record.live
+    assert event.count is None
+
+
+def test_a_value_its_owner_stops_publishing_expires_at_a_node_that_subscribes(pair):
+    a, b = pair
+    with connect(a.socket) as publisher, connect(b.socket) as reader:
+        with reader.subscribe("sensor/**", DoubleValue) as events:
+            awaited(events, "changed", lambda: publisher.publish("sensor/brief", DoubleValue(value=1.0), ttl=0.5))
+            expired = awaited(events, "expired", lambda: None)
+    assert expired == meshd_client.Event("expired", id="sensor/brief", owner=a.node_id)
+
+
+def test_a_deletion_published_at_one_node_is_deleted_at_a_node_that_subscribes(pair):
+    a, b = pair
+    with connect(a.socket) as publisher, connect(b.socket) as reader:
+        with reader.subscribe("sensor/**", DoubleValue) as events:
+            changed = awaited(events, "changed", lambda: publisher.publish("sensor/gone", DoubleValue(value=2.0), ttl=15))
+            deleted = awaited(events, "deleted", lambda: publisher.PublishEntity(pb.PublishEntityRequest(
+                id="sensor/gone", type=READING, lifetime_ms=15_000, delete=True)))
+    assert (deleted.id, deleted.owner, deleted.value) == ("sensor/gone", a.node_id, None)
+    assert deleted.version > changed.version and not deleted.record.live
 
 
 class Counter:
