@@ -231,8 +231,12 @@ impl Node {
         self.at(now);
         self.burst = 0;
         if let Some((ended, peers)) = ended {
+            let resend = ended.carried_lsa.then_some(ended.peer);
             self.forget_link(ended);
             self.after_adjacency_change(now, peers);
+            if let Some(peer) = resend {
+                self.send_lsdb(now, peer);
+            }
         }
         self.after_input(now);
         Some(link)
@@ -320,8 +324,12 @@ impl Node {
             .map(|(id, _)| id)
             .collect();
         let mut peers = Peers::Same;
+        let mut ended_peers = BTreeSet::new();
         for link in dead {
             if let Some((removed, changed)) = self.links.end(link) {
+                if removed.carried_lsa {
+                    ended_peers.insert(removed.peer);
+                }
                 self.forget_link(removed);
                 peers = peers.max(changed);
             }
@@ -331,6 +339,9 @@ impl Node {
             });
         }
         self.after_adjacency_change(now, peers);
+        for peer in ended_peers {
+            self.send_lsdb(now, peer);
+        }
 
         if now >= self.next_hello {
             self.links.owe_hellos();
@@ -431,6 +442,7 @@ impl Node {
             })
             .map(|(lane, frame)| {
                 sender.busy.insert(lane);
+                *sender.carried_lsa |= matches!(frame, Frame::Lsa(_));
                 (Sending::new(link, lane), frame.encode())
             })
     }
@@ -497,18 +509,25 @@ impl Node {
         if heard.came_up
             && let Some(peer) = self.links.peer(link)
         {
-            let hop_decrement_ms = self.config.hop_decrement_ms;
-            let entries: Vec<Entry> = self
-                .lsdb
-                .values()
-                .filter(|entry| aged(entry, now, hop_decrement_ms).is_some())
-                .cloned()
-                .collect();
-            for entry in entries {
-                self.queue_lsa(peer, entry);
-            }
+            self.send_lsdb(now, peer);
         }
         self.after_adjacency_change(now, heard.peers);
+    }
+
+    fn send_lsdb(&mut self, now: Time, peer: NodeId) {
+        if !self.links.is_up(peer) {
+            return;
+        }
+        let hop_decrement_ms = self.config.hop_decrement_ms;
+        let entries: Vec<Entry> = self
+            .lsdb
+            .values()
+            .filter(|entry| aged(entry, now, hop_decrement_ms).is_some())
+            .cloned()
+            .collect();
+        for entry in entries {
+            self.queue_lsa(peer, entry);
+        }
     }
 
     fn on_lsa(&mut self, now: Time, from: LinkId, lsa: Lsa) {

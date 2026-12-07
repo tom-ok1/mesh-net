@@ -8,7 +8,13 @@
 //!
 //! The test that always runs checks that a seed replays to the same digest, so nothing
 //! in `Core` reads time or randomness it was not given, and that the seeds still reach
-//! every state the driver is meant to reach. The ignored tests print the digests. Two
+//! every state the driver is meant to reach. It also checks, as each output comes and
+//! after every step, what a core promises its driver: it dials no peer a link is up to
+//! and, holding `max_neighbors` neighbours, no discovered peer; it admits no new
+//! neighbour past that limit but on a static dial; it leaves no timer due once
+//! `handle_timeout` returns; the `Reachable` and `Unreachable` it hands over for a peer
+//! alternate; and every peer it is adjacent to has a link up. A failure names the
+//! seed, the step and the node. The ignored tests print the digests. Two
 //! builds of the crate that behave the same print the same digests: to show a change to
 //! messaging-proto is a refactor, run them at the base and on the change and compare,
 //! `cargo test --release -p messaging-proto --test random_cores -- --ignored --nocapture`.
@@ -93,7 +99,8 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-const STATES: [&str; 13] = [
+const STATES: [&str; 14] = [
+    "parallel_two_way",
     "refused_untrusted",
     "refused_limit",
     "closed_dead",
@@ -148,9 +155,18 @@ enum Target {
 struct Node {
     core: Core,
     stable_link_ms: u64,
+    max_neighbors: usize,
     statics: Vec<(StaticId, StaticTarget)>,
     attached: BTreeSet<AttachmentId>,
     run: u64,
+    linked: BTreeMap<LinkId, usize>,
+    reported: BTreeSet<NodeId>,
+}
+
+impl Node {
+    fn neighbours(&self) -> BTreeSet<usize> {
+        self.linked.values().copied().collect()
+    }
 }
 
 #[derive(Debug)]
@@ -158,6 +174,7 @@ struct End {
     node: usize,
     link: Option<LinkId>,
     open: bool,
+    two_way: bool,
     two_way_at: Option<Time>,
     last_arrival: Time,
 }
@@ -212,6 +229,8 @@ struct World {
     tokens: Vec<(usize, ResponseToken)>,
     requests: Vec<(usize, RequestId)>,
     channels: Vec<(usize, NodeId, ChannelId)>,
+    step: u64,
+    broken: Vec<String>,
 }
 
 fn protocol(rng: &mut Rng) -> Config {
@@ -295,9 +314,12 @@ impl World {
             nodes.push(Node {
                 core,
                 stable_link_ms: peering.stable_link_ms,
+                max_neighbors: peering.max_neighbors,
                 statics: Vec::new(),
                 attached: BTreeSet::new(),
                 run: 1,
+                linked: BTreeMap::new(),
+                reported: BTreeSet::new(),
             });
         }
         let mut world = Self {
@@ -316,6 +338,8 @@ impl World {
             tokens: Vec::new(),
             requests: Vec::new(),
             channels: Vec::new(),
+            step: 0,
+            broken: Vec::new(),
         };
         for i in 0..n {
             for attachment in ATTACHMENTS {
@@ -346,12 +370,38 @@ impl World {
         self.end(wire, side).is_some_and(|end| end.open)
     }
 
+    /// How many open links node `node` holds to node `peer` that the last Hello each
+    /// carried says are two-way.
+    fn two_way_links(&self, node: usize, peer: usize) -> usize {
+        if node == peer {
+            return 0;
+        }
+        self.wires
+            .iter()
+            .filter(|wire| {
+                let [a, b] = &wire.ends;
+                [(a, b), (b, a)].iter().any(|(at, other)| {
+                    at.node == node && other.node == peer && at.open && at.two_way
+                })
+            })
+            .count()
+    }
+
     fn record(&mut self, node: usize, what: &str) {
         let line = format!("{} {node} {what}", self.now.as_millis());
         self.digest.add(&line);
         if let Some(trace) = &mut self.trace {
             trace.push(line);
         }
+    }
+
+    fn broke(&mut self, node: usize, what: &str) {
+        let line = format!(
+            "step {} at {} ms, node {node}: {what}",
+            self.step,
+            self.now.as_millis()
+        );
+        self.broken.push(line);
     }
 
     fn schedule(&mut self, after_ms: u64, due: Due) {
@@ -401,7 +451,10 @@ impl World {
             let record = self.output_record(i, &output)?;
             self.record(i, &record);
             match output {
-                CoreOutput::Close { link, reason } => self.closed(i, link, reason)?,
+                CoreOutput::Close { link, reason } => {
+                    self.nodes.get_mut(i)?.linked.remove(&link);
+                    self.closed(i, link, reason)?;
+                }
                 CoreOutput::Diagnostic(_) => {}
                 CoreOutput::Announce { attachment, bytes } => {
                     self.announce(i, attachment, &bytes)?;
@@ -410,7 +463,10 @@ impl World {
                     target: DialTarget::Peer(peer),
                     attachment,
                     ..
-                } => self.dial(i, peer, attachment),
+                } => {
+                    self.check_dial(i, peer)?;
+                    self.dial(i, peer, attachment);
+                }
                 CoreOutput::Dial {
                     target: DialTarget::Static(id),
                     ..
@@ -419,7 +475,30 @@ impl World {
         }
         while let Some(event) = self.core(i)?.poll_event() {
             self.record(i, &format!("Event({event:?})"));
-            self.event(i, &event);
+            self.event(i, &event)?;
+        }
+        Some(())
+    }
+
+    fn check_dial(&mut self, i: usize, peer: NodeId) -> Option<()> {
+        let node = self.nodes.get(i)?;
+        let neighbours = node.neighbours();
+        let max = node.max_neighbors;
+        let linked = self
+            .ids
+            .iter()
+            .position(|id| *id == peer)
+            .is_some_and(|to| neighbours.contains(&to));
+        if linked {
+            self.broke(i, &format!("dials {peer:?}, which a link is up to"));
+        } else if neighbours.len() >= max {
+            self.broke(
+                i,
+                &format!(
+                    "dials {peer:?} holding {} neighbours of {max}",
+                    neighbours.len()
+                ),
+            );
         }
         Some(())
     }
@@ -436,12 +515,27 @@ impl World {
         }
     }
 
-    fn event(&mut self, i: usize, event: &Event) {
+    fn event(&mut self, i: usize, event: &Event) -> Option<()> {
         match event {
             Event::Request { token, .. } => self.tokens.push((i, *token)),
             Event::Answered { .. } => self.tally.count("answered"),
+            Event::Reachable(peer) | Event::Unreachable(peer) => {
+                let reported = &mut self.nodes.get_mut(i)?.reported;
+                let changed = if matches!(event, Event::Reachable(_)) {
+                    reported.insert(*peer)
+                } else {
+                    reported.remove(peer)
+                };
+                if !changed {
+                    self.broke(
+                        i,
+                        &format!("hands over {event:?}, which changes nothing it said before"),
+                    );
+                }
+            }
             _ => {}
         }
+        Some(())
     }
 
     fn announce(&mut self, i: usize, attachment: AttachmentId, bytes: &[u8]) -> Option<()> {
@@ -538,10 +632,27 @@ impl World {
         let result = self
             .core(i)?
             .link_up(now, &key, attachment, Preference::default(), kind);
+        let is_static = matches!(kind, LinkKind::Dialed(DialTarget::Static(_)));
         let kind = self.kind_record(i, kind)?;
         self.record(i, &format!("link_up {attachment:?} {kind} -> {result:?}"));
         match result {
-            Ok((link, _)) => Some(link),
+            Ok((link, peer)) => {
+                let to = self.ids.iter().position(|id| *id == peer)?;
+                let node = self.nodes.get_mut(i)?;
+                let neighbours = node.neighbours();
+                let max = node.max_neighbors;
+                node.linked.insert(link, to);
+                if !is_static && !neighbours.contains(&to) && neighbours.len() >= max {
+                    self.broke(
+                        i,
+                        &format!(
+                            "admits {kind} {peer:?} as a new neighbour holding {} of {max}",
+                            neighbours.len()
+                        ),
+                    );
+                }
+                Some(link)
+            }
             Err(Refused::Untrusted) => {
                 self.tally.count("refused_untrusted");
                 None
@@ -579,6 +690,7 @@ impl World {
             node,
             link,
             open: link.is_some(),
+            two_way: false,
             two_way_at: None,
             last_arrival: now,
         };
@@ -636,6 +748,7 @@ impl World {
         };
         let now = self.now;
         self.core(node)?.link_down(now, link);
+        self.nodes.get_mut(node)?.linked.remove(&link);
         self.record(node, &format!("link_down {link:?}"));
         self.drain(node)?;
         self.end_closed(wire, side)
@@ -648,11 +761,17 @@ impl World {
             return Some(());
         };
         if end.open
-            && end.two_way_at.is_none()
             && let Ok(Frame::Hello(hello)) = Frame::decode(bytes)
-            && hello.heard
         {
-            end.two_way_at = Some(now);
+            let came_up = hello.heard && !end.two_way;
+            end.two_way = hello.heard;
+            if came_up {
+                end.two_way_at.get_or_insert(now);
+                let peer = self.wires.get(wire)?.ends.get(1 - side)?.node;
+                if self.two_way_links(node, peer) >= 2 {
+                    self.tally.count("parallel_two_way");
+                }
+            }
         }
         self.core(node)?.receive(now, link, bytes);
         self.record(node, &format!("receive {link:?} {}", fnv(bytes)));
@@ -771,6 +890,16 @@ impl World {
                 core.handle_timeout(now);
                 self.record(i, &format!("handle_timeout (due {})", at.as_millis()));
                 self.drain(i)?;
+                let again = self.core(i)?.poll_timeout();
+                if again <= now {
+                    self.broke(
+                        i,
+                        &format!(
+                            "still due at {} ms once handle_timeout returned",
+                            again.as_millis()
+                        ),
+                    );
+                }
             }
         }
         Some(())
@@ -956,11 +1085,38 @@ impl World {
             57..=80 => self.send(i, roll),
             _ => self.disturb(i, roll),
         }?;
+        self.check_adjacent_are_linked();
         for i in 0..n {
             let wake = self.core(i)?.poll_timeout().as_millis();
             self.record(i, &format!("wake {wake}"));
         }
         Some(())
+    }
+
+    fn check_adjacent_are_linked(&mut self) {
+        let mut broken = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let linked: BTreeSet<NodeId> = node
+                .linked
+                .values()
+                .filter_map(|to| self.ids.get(*to).copied())
+                .collect();
+            let unlinked: Vec<NodeId> = node
+                .core
+                .adjacent_peers()
+                .difference(&linked)
+                .copied()
+                .collect();
+            if !unlinked.is_empty() {
+                broken.push((
+                    i,
+                    format!("adjacent to {unlinked:?}, which no link is up to"),
+                ));
+            }
+        }
+        for (i, what) in broken {
+            self.broke(i, &what);
+        }
     }
 
     fn open_end(&mut self) -> Option<(usize, usize)> {
@@ -1011,6 +1167,7 @@ impl World {
         };
         let now = self.now;
         self.core(node)?.link_down(now, link);
+        self.nodes.get_mut(node)?.linked.remove(&link);
         self.record(node, &format!("one-sided link_down {link:?}"));
         self.drain(node)?;
         self.end_mut(wire, side)?.open = false;
@@ -1164,6 +1321,12 @@ impl World {
         node.run += 1_000;
         let run = Run::from_raw(node.run);
         node.core.restart(now, now.as_millis() + 10, run);
+        node.reported.clear();
+        for end in self.wires.iter_mut().flat_map(|wire| &mut wire.ends) {
+            if end.node == i {
+                end.two_way = false;
+            }
+        }
         self.record(i, &format!("restart {run:?}"));
         self.drain(i)
     }
@@ -1178,6 +1341,7 @@ impl World {
         let taken = lanes::poll_transmit(core, now, link);
         core.link_down(now, link);
         core.receive(now, link, &[0, 1, 2]);
+        self.nodes.get_mut(node)?.linked.remove(&link);
         self.record(
             node,
             &format!("closed {link:?} transmit {:?}", taken.as_deref().map(fnv)),
@@ -1189,6 +1353,7 @@ impl World {
 fn run(seed: u64, steps: u64, trace: bool) -> TestResult<World> {
     let mut world = World::new(seed, trace)?;
     for step in 0..steps {
+        world.step = step;
         world.step().ok_or_else(|| {
             format!("seed {seed}: the driver lost track of a link at step {step}")
         })?;
@@ -1213,8 +1378,10 @@ fn write_digests(seeds: Range<u64>, steps: u64) -> TestResult {
 }
 
 #[test]
-fn a_seed_replays_to_the_same_digest_and_the_seeds_reach_every_state() -> TestResult {
+fn a_seed_replays_to_the_same_digest_the_seeds_reach_every_state_and_no_core_breaks_a_promise()
+-> TestResult {
     let mut tally = Tally::default();
+    let mut broken = Vec::new();
     for seed in 0..16 {
         let first = run(seed, 1_500, false)?;
         let again = run(seed, 1_500, false)?;
@@ -1224,8 +1391,20 @@ fn a_seed_replays_to_the_same_digest_and_the_seeds_reach_every_state() -> TestRe
             "seed {seed} replayed to another digest"
         );
         tally.add(&first.tally);
+        broken.extend(
+            first
+                .broken
+                .iter()
+                .map(|line| format!("seed {seed}, {line}")),
+        );
     }
     assert_eq!(tally.unreached(), Vec::<&str>::new(), "{tally:?}");
+    assert!(
+        broken.is_empty(),
+        "{} broken promises, the first {:#?}",
+        broken.len(),
+        broken.iter().take(5).collect::<Vec<_>>()
+    );
     Ok(())
 }
 

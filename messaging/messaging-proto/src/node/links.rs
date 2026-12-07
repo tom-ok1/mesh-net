@@ -33,6 +33,7 @@ pub(crate) struct Link {
     pub(crate) preference: Preference,
     hello: Option<Hello>,
     sending: BTreeSet<LaneIndex>,
+    carried_lsa: bool,
 }
 
 impl Link {
@@ -45,6 +46,7 @@ impl Link {
             preference: Preference::default(),
             hello: None,
             sending: BTreeSet::new(),
+            carried_lsa: false,
         }
     }
 
@@ -91,6 +93,7 @@ impl Hello {
 pub(super) struct Sender<'a> {
     pub(super) hello: &'a mut Hello,
     pub(super) busy: &'a mut BTreeSet<LaneIndex>,
+    pub(super) carried_lsa: &'a mut bool,
     pub(super) queue: Option<&'a mut Queue>,
 }
 
@@ -113,6 +116,8 @@ impl Peers {
 #[derive(Debug)]
 pub(super) struct Ended {
     pub(super) link: LinkId,
+    pub(super) peer: NodeId,
+    pub(super) carried_lsa: bool,
     pub(super) owed_hello: bool,
     pub(super) queue: Option<Queue>,
 }
@@ -147,6 +152,7 @@ impl Links {
 
     pub(super) fn insert(&mut self, id: LinkId, mut link: Link, hello_from: Option<Time>) {
         link.hello = hello_from.map(Hello::new);
+        link.carried_lsa = false;
         if link.hello.is_some() {
             self.adjacencies
                 .entry(link.peer)
@@ -170,7 +176,9 @@ impl Links {
     pub(super) fn end(&mut self, id: LinkId) -> Option<(Ended, Peers)> {
         let peer = self.peer(id)?;
         let was_up = self.is_up(peer);
-        let hello = self.by_id.get_mut(&id)?.hello.take()?;
+        let link = self.by_id.get_mut(&id)?;
+        let hello = link.hello.take()?;
+        let carried_lsa = link.carried_lsa;
         self.reselect(peer);
         let peers = Peers::between(was_up, self.is_up(peer));
         let queue = if self.links_to(peer).is_empty() {
@@ -182,6 +190,8 @@ impl Links {
         };
         let ended = Ended {
             link: id,
+            peer,
+            carried_lsa,
             owed_hello: hello.owed,
             queue,
         };
@@ -233,6 +243,7 @@ impl Links {
         Some(Sender {
             hello: link.hello.as_mut()?,
             busy: &mut link.sending,
+            carried_lsa: &mut link.carried_lsa,
             queue,
         })
     }

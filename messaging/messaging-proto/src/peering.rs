@@ -288,8 +288,14 @@ impl Peering {
         why: DialFailure,
         links: &Links,
     ) {
-        self.connections
-            .dial_failed(now, target, why, &mut self.outputs);
+        self.connections.dial_failed(
+            now,
+            target,
+            why,
+            self.announcements.known(),
+            links,
+            &mut self.outputs,
+        );
         self.dial_due(now, links);
     }
 

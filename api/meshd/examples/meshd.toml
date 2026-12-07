@@ -67,7 +67,7 @@ backoff_max_ms = 30000
 # dialed about once in this long and its link is back within this long of the
 # address. An interface that comes up or changes its addresses tries it again
 # at once. At least backoff_min_ms, which probes as often as the shortest delay
-# allows, and at most backoff_max_ms.
+# allows, and at most backoff_max_ms; left out, 2000 brought within those two.
 probe_max_ms = 2000
 # How long a neighbour heard for the first time must stay known before it is
 # dialed.

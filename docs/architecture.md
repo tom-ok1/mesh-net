@@ -221,9 +221,10 @@ stale, a response with no payload, which ends its request. A link of a lower pre
 is not closed for one of a higher: it stays up, and the selection falls back to it when
 the other ends. So a link that ends while another stays two-way leaves nothing behind. The queue ends, and what it held is counted unsent,
 when the last link to the peer ends; messages that pass their limit end every link to the
-peer. An LSA goes once to each adjacent peer but the one it came from, the LSDB once to a
-peer that becomes adjacent, and a request is sent again when the peer it went through is
-no longer adjacent.
+peer. An LSA goes once to each adjacent peer but the one it came from, the LSDB to a peer
+that becomes adjacent and again when a link that carried an LSA to it ends while it stays
+adjacent, since what that link took may not have arrived, and a request is sent again
+when the peer it went through is no longer adjacent.
 
 messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
 messages and publishes ride `ORDERED`, and the queue offers them in that order, so a
@@ -293,7 +294,8 @@ without touching messaging-proto or messaging-runtime.
   attachments of one preference, of the one heard last. A link it brings up whose
   transport names no attachment counts as running over that attachment. When the dial fails, or reaches another
   peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
-  address at once and backs off only once it has tried them all.
+  address at once if it would still start a dial of the peer then, and backs off once it
+  has tried them all or would not.
   messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
   which links came up, failed or went down, and why a dial failed: it reached no one,
   an address it cannot decode included, or its handshake failed for a key one end does
