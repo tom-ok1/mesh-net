@@ -1,106 +1,33 @@
 //! Single-node protocol rules that are hard to provoke through messaging-sim, checked by
 //! feeding the node side of one `Core` hand-made frames and inspecting what it emits.
 
+pub mod common;
 mod members;
 pub mod node_side;
 
 use std::collections::BTreeSet;
 
+use common::{Harness, Output, RUN, TestResult};
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
     Class, Data, Event, Frame, Hello, NeighborList, NodeId, Payload, Subscriptions,
 };
-use node_side::{NodeSide, Output};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-struct Harness {
-    node: NodeSide,
-    keys: Vec<NodeKey>,
-    now: Time,
-}
-
-impl Harness {
-    fn new(n: u8) -> TestResult<Self> {
-        let seeds: Vec<u8> = (1..=n).collect();
-        let trusted = members::members(&seeds)?;
-        let keys: Vec<NodeKey> = seeds
-            .iter()
-            .map(|s| NodeKey::new([*s; 32], &trusted))
-            .collect::<Result<_, _>>()?;
-        let me = NodeKey::new([1; 32], &trusted)?;
-        let node = NodeSide::new(
-            me,
-            trusted,
-            Config::default(),
-            1,
-            Run::from_raw(1),
-            Time::ZERO,
-        )?;
-        Ok(Self {
-            node,
-            keys,
-            now: Time::ZERO,
-        })
-    }
-
-    fn id(&self, i: usize) -> TestResult<NodeId> {
-        Ok(self.keys.get(i).ok_or("no such key")?.node_id())
-    }
-
-    fn adjacent(&mut self, link: u64, peer: usize) -> TestResult {
-        let link = LinkId::from_raw(link);
-        let peer_id = self.id(peer)?;
-        self.node.link_up(self.now, link, peer_id);
-        let hello = Frame::Hello(Hello { heard: true });
-        self.node.receive(self.now, link, &hello.encode());
-        Ok(())
-    }
-
-    fn deliver_lsa(
-        &mut self,
-        link: u64,
-        origin: usize,
-        seq: u64,
-        neighbors: &[usize],
-        lifetime_ms: u32,
-    ) -> TestResult {
-        let ids = neighbors
-            .iter()
-            .map(|i| self.id(*i))
-            .collect::<TestResult<Vec<_>>>()?;
-        let lsa = self.keys.get(origin).ok_or("no such key")?.sign_lsa(
-            seq,
-            1,
-            NeighborList::new(ids)?,
-            Subscriptions::default(),
-            lifetime_ms,
-        );
-        self.node.receive(
-            self.now,
-            LinkId::from_raw(link),
-            &Frame::Lsa(lsa.into_lsa()).encode(),
-        );
-        Ok(())
-    }
-
-    fn drain(&mut self) -> Vec<Output> {
-        self.node.take_all(self.now)
-    }
+/// The node under test of [`Harness::new`], on the default timers.
+fn harness(n: u8) -> TestResult<Harness> {
+    Harness::with_config(n, Config::default(), 1)
 }
 
 #[test]
 fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
-    let mut h = Harness::new(3).unwrap();
-    h.adjacent(1, 1).unwrap();
-    h.adjacent(2, 2).unwrap();
-    h.drain();
+    let mut h = harness(3).unwrap();
+    h.adjacent(1, 1);
+    h.adjacent(2, 2);
 
-    h.deliver_lsa(1, 1, 50, &[0], 50_000).unwrap();
-    let origin = h.id(1).unwrap();
+    let origin = h.id(1);
     let relayed: Vec<u32> = h
-        .drain()
+        .lsa_with_seq(1, 1, 50, &[0], RUN, 50_000)
         .into_iter()
         .filter_map(|out| match out {
             Output::Transmit { link, bytes, .. } if link == LinkId::from_raw(2) => Some(bytes),
@@ -117,44 +44,42 @@ fn relayed_lsa_lifetime_shrinks_by_at_least_the_hop_decrement() {
 
 #[test]
 fn edge_listed_by_only_one_end_is_not_routed() {
-    let mut h = Harness::new(3).unwrap();
+    let mut h = harness(3).unwrap();
     h.now = Time::from_millis(Config::default().lsa_holddown_ms);
-    h.adjacent(1, 1).unwrap();
-    h.drain();
-    let far = h.id(2).unwrap();
+    h.adjacent(1, 1);
+    let far = h.id(2);
 
-    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000).unwrap();
-    h.deliver_lsa(1, 2, 50, &[], 50_000).unwrap();
+    h.lsa_with_seq(1, 1, 50, &[0, 2], RUN, 50_000);
+    h.lsa_with_seq(1, 2, 50, &[], RUN, 50_000);
     assert_eq!(h.node.next_hop(&far), None, "one-way edge used for routing");
 
-    h.deliver_lsa(1, 2, 51, &[1], 50_000).unwrap();
+    h.lsa_with_seq(1, 2, 51, &[1], RUN, 50_000);
     assert_eq!(h.node.next_hop(&far), Some(LinkId::from_raw(1)));
 }
 
 #[test]
 fn reachable_names_each_origin_held_that_has_a_next_hop() -> TestResult {
-    let mut h = Harness::new(3)?;
+    let mut h = harness(3)?;
     h.now = Time::from_millis(Config::default().lsa_holddown_ms);
-    h.adjacent(1, 1)?;
-    h.drain();
-    let near = h.id(1)?;
-    let far = h.id(2)?;
+    h.adjacent(1, 1);
+    let near = h.id(1);
+    let far = h.id(2);
 
-    h.deliver_lsa(1, 1, 50, &[0, 2], 50_000)?;
-    h.deliver_lsa(1, 2, 50, &[], 50_000)?;
+    h.lsa_with_seq(1, 1, 50, &[0, 2], RUN, 50_000);
+    h.lsa_with_seq(1, 2, 50, &[], RUN, 50_000);
     assert!(h.node.lsdb().any(|body| body.origin == far));
     assert_eq!(h.node.reachable(), BTreeSet::from([near]));
 
-    h.deliver_lsa(1, 2, 51, &[1], 50_000)?;
+    h.lsa_with_seq(1, 2, 51, &[1], RUN, 50_000);
     assert_eq!(h.node.reachable(), BTreeSet::from([near, far]));
     Ok(())
 }
 
 #[test]
 fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_other() {
-    let mut h = Harness::new(3).unwrap();
-    let first = h.id(1).unwrap();
-    let second = h.id(2).unwrap();
+    let mut h = harness(3).unwrap();
+    let first = h.id(1);
+    let second = h.id(2);
     h.node.link_up(h.now, LinkId::from_raw(1), first);
     h.node.link_up(h.now, LinkId::from_raw(2), second);
 
@@ -173,9 +98,9 @@ fn a_hello_makes_adjacent_the_authenticated_peer_of_the_link_it_came_on_and_no_o
 
 #[test]
 fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
-    let mut h = Harness::new(2).unwrap();
+    let mut h = harness(2).unwrap();
     let link = LinkId::from_raw(1);
-    let peer = h.id(1).unwrap();
+    let peer = h.id(1);
     h.node.link_up(h.now, link, peer);
     let first = h.node.poll_transmit(h.now, link).ok_or("no Hello").unwrap();
     assert_eq!(first, [6, 1, 0]);
@@ -188,7 +113,7 @@ fn a_node_says_it_heard_its_peer_only_once_a_hello_of_the_peer_came() {
 
 #[test]
 fn link_to_an_untrusted_or_own_key_is_ignored() {
-    let mut h = Harness::new(2).unwrap();
+    let mut h = harness(2).unwrap();
     let stranger = NodeId::from_raw(99);
     let me = h.node.node_id();
     h.node.link_up(h.now, LinkId::from_raw(1), stranger);
@@ -198,9 +123,8 @@ fn link_to_an_untrusted_or_own_key_is_ignored() {
 
 #[test]
 fn link_silent_for_the_dead_interval_is_closed() {
-    let mut h = Harness::new(2).unwrap();
-    h.adjacent(1, 1).unwrap();
-    h.drain();
+    let mut h = harness(2).unwrap();
+    h.adjacent(1, 1);
     assert_eq!(h.node.adjacent_peers().len(), 1);
 
     let dead = Config::default().dead_interval_ms;
@@ -220,8 +144,8 @@ fn link_silent_for_the_dead_interval_is_closed() {
 
 #[test]
 fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
-    let mut h = Harness::new(2).unwrap();
-    let peer = h.id(1).unwrap();
+    let mut h = harness(2).unwrap();
+    let peer = h.id(1);
     h.node.link_up(h.now, LinkId::from_raw(4), peer);
     h.drain();
     h.now = Time::from_millis(Config::default().dead_interval_ms);
@@ -235,9 +159,8 @@ fn link_that_never_says_hello_is_closed_after_the_dead_interval() {
 /// interval; every frame its peer sends shows the peer is there.
 #[test]
 fn a_link_that_hears_only_other_frames_than_hello_is_not_dead_until_they_stop() {
-    let mut h = Harness::new(2).unwrap();
-    h.adjacent(1, 1).unwrap();
-    h.drain();
+    let mut h = harness(2).unwrap();
+    h.adjacent(1, 1);
     let Config {
         hello_interval_ms,
         dead_interval_ms,
@@ -250,15 +173,15 @@ fn a_link_that_hears_only_other_frames_than_hello_is_not_dead_until_they_stop() 
         at += hello_interval_ms;
         h.now = Time::from_millis(at);
         h.node.handle_timeout(h.now);
-        let outputs = h.drain();
+        let mut outputs = h.drain();
+        outputs.extend(h.lsa_with_seq(1, 1, seq, &[0], RUN, 50_000));
         assert!(
             !outputs.contains(&Output::Close { link }),
             "closed at {at} ms while its peer sent an LSA every {hello_interval_ms} ms"
         );
-        h.deliver_lsa(1, 1, seq, &[0], 50_000).unwrap();
         seq += 1;
     }
-    assert!(h.node.adjacent_peers().contains(&h.id(1).unwrap()));
+    assert!(h.node.adjacent_peers().contains(&h.id(1)));
 
     h.now = Time::from_millis(at + dead_interval_ms);
     h.node.handle_timeout(h.now);
@@ -268,19 +191,15 @@ fn a_link_that_hears_only_other_frames_than_hello_is_not_dead_until_they_stop() 
 
 #[test]
 fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() -> TestResult {
-    let mut h = Harness::new(4)?;
+    let mut h = harness(4)?;
     let holddown = Config::default().lsa_holddown_ms;
-    let own_seq = |h: &Harness| -> Option<u64> {
-        let me = h.node.node_id();
-        h.node.lsdb().find(|b| b.origin == me).map(|b| b.seq)
-    };
     h.now = Time::from_millis(holddown);
-    h.adjacent(1, 1)?;
-    let after_first = own_seq(&h).ok_or("no own LSA")?;
-    h.adjacent(2, 2)?;
-    h.adjacent(3, 3)?;
+    h.adjacent(1, 1);
+    let after_first = h.own_seq().ok_or("no own LSA")?;
+    h.adjacent(2, 2);
+    h.adjacent(3, 3);
     assert_eq!(
-        own_seq(&h),
+        h.own_seq(),
         Some(after_first),
         "re-originated inside the hold-down"
     );
@@ -288,7 +207,7 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
 
     h.now = h.now.plus_millis(holddown);
     h.node.handle_timeout(h.now);
-    assert_eq!(own_seq(&h), Some(after_first + 1));
+    assert_eq!(h.own_seq(), Some(after_first + 1));
     let me = h.node.node_id();
     let neighbors = h
         .node
@@ -302,12 +221,11 @@ fn adjacency_changes_within_the_holddown_are_coalesced_into_one_origination() ->
 
 #[test]
 fn every_lsa_the_node_originates_is_signed_with_its_run() -> TestResult {
-    let mut h = Harness::new(2)?;
+    let mut h = harness(2)?;
     assert_eq!(h.node.run(), Run::from_raw(1));
-    h.adjacent(1, 1)?;
     let me = h.node.node_id();
     let own: Vec<u64> = h
-        .drain()
+        .adjacent(1, 1)
         .into_iter()
         .filter_map(|out| match out {
             Output::Transmit { bytes, .. } => match Frame::decode(&bytes) {
@@ -325,11 +243,10 @@ fn every_lsa_the_node_originates_is_signed_with_its_run() -> TestResult {
 
 #[test]
 fn a_data_frame_for_this_node_becomes_a_notification_event() -> TestResult {
-    let mut h = Harness::new(2)?;
-    h.adjacent(1, 1)?;
-    h.drain();
+    let mut h = harness(2)?;
+    h.adjacent(1, 1);
     let frame = Frame::Data(Data {
-        src: h.id(1)?,
+        src: h.id(1),
         dst: h.node.node_id(),
         ttl: 3,
         class: Class::Notification,
@@ -340,7 +257,7 @@ fn a_data_frame_for_this_node_becomes_a_notification_event() -> TestResult {
     assert_eq!(
         h.drain(),
         vec![Output::Event(Event::Notification {
-            claimed: h.id(1)?,
+            claimed: h.id(1),
             channel: None,
             payload: b"for me".to_vec(),
         })]
@@ -350,13 +267,12 @@ fn a_data_frame_for_this_node_becomes_a_notification_event() -> TestResult {
 
 #[test]
 fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
-    let mut h = Harness::new(2)?;
+    let mut h = harness(2)?;
     h.now = Time::from_millis(Config::default().lsa_holddown_ms);
-    h.adjacent(1, 1)?;
-    h.deliver_lsa(1, 1, 1, &[0], 60_000)?;
-    h.drain();
+    h.adjacent(1, 1);
+    h.lsa_with_seq(1, 1, 1, &[0], RUN, 60_000);
     h.node
-        .notify(h.now, h.id(1)?, None, Payload::new(b"out".to_vec())?)?;
+        .notify(h.now, h.id(1), None, Payload::new(b"out".to_vec())?)?;
     let sent: Vec<Data> = h
         .drain()
         .into_iter()
@@ -390,9 +306,8 @@ fn a_notification_from_this_node_without_a_channel_names_none() -> TestResult {
 /// its record; what the reader does not hold is untrusted, not malformed.
 #[test]
 fn a_data_frame_from_a_node_without_a_record_decodes_and_is_counted_untrusted() -> TestResult {
-    let mut h = Harness::new(2)?;
-    h.adjacent(1, 1)?;
-    h.drain();
+    let mut h = harness(2)?;
+    h.adjacent(1, 1);
     let stranger = NodeId::from_raw(99);
     let frame = Frame::Data(Data {
         src: stranger,
@@ -419,15 +334,14 @@ fn a_data_frame_from_a_node_without_a_record_decodes_and_is_counted_untrusted() 
 
 #[test]
 fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult {
-    let mut h = Harness::new(3)?;
-    h.adjacent(1, 1)?;
-    h.adjacent(2, 2)?;
-    h.drain();
+    let mut h = harness(3)?;
+    h.adjacent(1, 1);
+    h.adjacent(2, 2);
     let stranger = NodeKey::new([99; 32], &members::members(&[99])?)?;
     let lsa = stranger.sign_lsa(
         1,
         1,
-        NeighborList::new([h.id(1)?])?,
+        NeighborList::new([h.id(1)])?,
         Subscriptions::default(),
         50_000,
     );
@@ -452,25 +366,20 @@ fn an_lsa_whose_origin_has_no_record_is_dropped_and_not_flooded() -> TestResult 
 #[test]
 fn an_lsa_of_a_member_listing_a_node_without_a_record_is_held_and_that_node_is_not_routed()
 -> TestResult {
-    let mut h = Harness::new(2)?;
+    let mut h = harness(2)?;
     h.now = Time::from_millis(Config::default().lsa_holddown_ms);
-    h.adjacent(1, 1)?;
-    h.drain();
+    h.adjacent(1, 1);
     let stranger = NodeId::from_raw(99);
-    let lsa = h.keys.get(1).ok_or("no such key")?.sign_lsa(
+    let lsa = h.key(1)?.sign_lsa(
         1,
         1,
         NeighborList::new([h.node.node_id(), stranger])?,
         Subscriptions::default(),
         50_000,
     );
-    h.node.receive(
-        h.now,
-        LinkId::from_raw(1),
-        &Frame::Lsa(lsa.into_lsa()).encode(),
-    );
+    h.receive(1, &Frame::Lsa(lsa.into_lsa()));
     h.drain();
-    let peer = h.id(1)?;
+    let peer = h.id(1);
     assert!(
         h.node
             .lsdb()

@@ -103,6 +103,11 @@ impl NodeSide {
         }
     }
 
+    /// The links the test brought up, by the numbers it gave them.
+    pub fn links(&self) -> impl Iterator<Item = LinkId> + '_ {
+        self.given.keys().copied()
+    }
+
     pub fn link_down(&mut self, now: Time, link: LinkId) {
         if let Some(given) = self.given.get(&link).copied() {
             self.core.link_down(now, given);
@@ -161,7 +166,7 @@ impl NodeSide {
     pub fn take_all(&mut self, now: Time) -> Vec<Output> {
         let mut out = Vec::new();
         self.drain_outputs(&mut out);
-        let links: Vec<LinkId> = self.given.keys().copied().collect();
+        let links: Vec<LinkId> = self.links().collect();
         for link in links {
             loop {
                 let frame = self.poll_transmit(now, link);
