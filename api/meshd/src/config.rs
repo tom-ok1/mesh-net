@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
 
 use crate::Failure;
-use crate::cli::RunArgs;
+use crate::cli::{RunArgs, usage};
 use crate::settings::{LogFormat, Run};
 use crate::text::bytes32;
 
@@ -238,11 +238,11 @@ pub fn resolve(args: RunArgs, file: Option<(&Path, File)>) -> Result<Run, Failur
         Some((path, file)) => (Some(path.display().to_string()), file),
         None => (None, File::default()),
     };
-    let missing = |what: &str, flag: &str, key: &str| {
-        Failure::new(match &place {
-            Some(path) => format!("no {what}: give {flag}, or {key} under [node] in {path}"),
-            None => format!("no {what}: give {flag}"),
-        })
+    let missing = |what: &str, flag: &str, key: &str| match &place {
+        Some(path) => Failure::new(format!(
+            "no {what}: give {flag}, or {key} under [node] in {path}"
+        )),
+        None => usage(&format!("{flag} is required without --config")),
     };
     let tuning = file.tuning();
     tuning.validate().map_err(|e| {
@@ -664,7 +664,10 @@ mod tests {
         let refused = resolve(RunArgs::default(), None);
         assert_eq!(
             refused.map_err(|e| e.to_string()),
-            Err("no seed file: give --seed-file".to_owned())
+            Err(format!(
+                "--seed-file is required without --config\n\n{}",
+                crate::cli::USAGE
+            ))
         );
     }
 }

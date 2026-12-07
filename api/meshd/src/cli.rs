@@ -240,19 +240,6 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
             "--log-format",
         ],
     )?;
-    if flags.config.is_none() {
-        for (flag, given) in [
-            ("--seed-file", flags.seed_file.is_some()),
-            ("--listen", flags.listen.is_some()),
-            ("--socket", flags.socket.is_some()),
-            ("--mesh", flags.mesh.is_some()),
-            ("--issuer", flags.issuer.is_some()),
-        ] {
-            if !given {
-                return Err(usage(&format!("{flag} is required without --config")));
-            }
-        }
-    }
     Ok(RunArgs {
         config: flags.config,
         seed_file: flags.seed_file,
@@ -297,7 +284,7 @@ fn required<T>(value: Option<T>, flag: &str) -> Result<T, Failure> {
     value.ok_or_else(|| usage(&format!("{flag} is required")))
 }
 
-fn usage(what: &str) -> Failure {
+pub(crate) fn usage(what: &str) -> Failure {
     Failure::new(format!("{what}\n\n{USAGE}"))
 }
 
@@ -408,6 +395,14 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    fn taken(line: &str) -> Result<Command, Failure> {
+        let command = parse(args(line))?;
+        if let Command::Run(run) | Command::CheckConfig(run) = &command {
+            crate::config::load(run.clone())?;
+        }
+        Ok(command)
     }
 
     const ISSUER_SEED: [u8; 32] = [0xee; 32];
@@ -579,7 +574,7 @@ mod tests {
             "status --socket m --listen [::]:1".to_owned(),
         ];
         for line in bad {
-            let failure = parse(args(&line)).expect_err(&line);
+            let failure = taken(&line).expect_err(&line);
             assert!(failure.to_string().ends_with(USAGE), "{line}: {failure}");
         }
         assert_eq!(parse(args("--help")), Ok(Command::Help));
