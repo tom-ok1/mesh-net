@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::{MESH, Running, Source, TestResult, issuer, records};
-use messaging_node::{DEFAULT_SEND_WINDOW, Discovery, NodeConfig, NodeId};
+use messaging_node::{DEFAULT_SEND_WINDOW, Discovery, MeshConfig, NodeId, QuicConfig};
 use tokio::net::UdpSocket;
 
 const WIRE_OVERHEAD: u64 = 62;
@@ -395,25 +395,23 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
     let front = UdpSocket::bind("127.0.0.1:0").await?;
     let back = UdpSocket::bind("127.0.0.1:0").await?;
 
-    let mut config_b = NodeConfig::new(
-        seeds[1],
-        "127.0.0.1:0".parse()?,
-        MESH,
-        issuer(),
-        members.clone(),
-    );
-    config_b.discovery = Discovery::Off;
-    config_b.link_send_window = send_window;
-    let b = messaging_node::start(config_b)?;
-    let mut config_a = NodeConfig::new(seeds[0], "127.0.0.1:0".parse()?, MESH, issuer(), members);
-    config_a.discovery = Discovery::Off;
-    config_a.link_send_window = send_window;
-    config_a.dial = vec![if path.shape.is_some() {
+    let mut quic_b = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_b.discovery = Discovery::Off;
+    quic_b.send_window = send_window;
+    let (b, b_addr) = messaging_node::start(
+        &MeshConfig::new(seeds[1], MESH, issuer(), members.clone()),
+        quic_b,
+    )?;
+    let mut quic_a = QuicConfig::new("127.0.0.1:0".parse()?);
+    quic_a.discovery = Discovery::Off;
+    quic_a.send_window = send_window;
+    quic_a.dial = vec![if path.shape.is_some() {
         front.local_addr()?
     } else {
-        b.local_addr
+        b_addr
     }];
-    let a = messaging_node::start(config_a)?;
+    let (a, _) =
+        messaging_node::start(&MeshConfig::new(seeds[0], MESH, issuer(), members), quic_a)?;
     let mut running = Running::default();
     running.start(a.node);
     running.start(b.node);
@@ -424,7 +422,7 @@ async fn play_on(path: Path, send_window: u64) -> TestResult<Seen> {
     let relayed = Relayed::default();
     tokio::select! {
         seen = drive(&mut running, ids[1], Some(&relayed)) => seen,
-        stopped = relay(&front, &back, b.local_addr, shape, &relayed) => {
+        stopped = relay(&front, &back, b_addr, shape, &relayed) => {
             stopped?;
             Err("the relay stopped".into())
         }
