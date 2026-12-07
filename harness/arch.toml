@@ -38,6 +38,11 @@ why = "model holds what the coordination and messaging layers share: the plain v
 workspace-deps = []
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-link", "messaging-wire"]
 
+[crate.model-testkit]
+rule = "R-017"
+why = "model-testkit is test support: a subscriber that captures what `tracing` emits. Crates take it only as a dev-dependency, so it sits in the model layer, which every layer may reach; it ships no subscriber crate (R-019)."
+workspace-deps = ["model"]
+
 [crate.messaging-wire]
 rule = "R-010"
 why = "messaging-wire is a pure codec: no I/O, no async runtime, no OS randomness."

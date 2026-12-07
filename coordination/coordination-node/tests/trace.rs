@@ -2,13 +2,10 @@
 //! span on each node, a `task` span on the author and on the owner of each task with
 //! the requests made for the task as its children, and events for its tasks and
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.
-//! The subscriber is the one of messaging-runtime's tests, taken by `#[path]`. The
+//! The subscriber is model-testkit's capture, as in messaging-runtime's tests. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
 //! or A and C alone, but for the tests on macOS that run QUIC nodes over `lo0` to
 //! read the preference each link is given.
-
-#[path = "../../../messaging/messaging-runtime/tests/capture/mod.rs"]
-mod capture;
 
 mod members;
 
@@ -26,10 +23,9 @@ use coordination_proto::wire::{Entity, Message, TaskStatus};
 use members::id as node_id;
 use messaging_link_memory::Air;
 use messaging_node::{Config, start_with_static};
+use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
 use tokio::sync::mpsc;
 use tracing::Level;
-
-use crate::capture::{Capture, EventSeen, Seen, SpanSeen};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1066,7 +1062,7 @@ mod lo0 {
     use messaging_node::{Discovery, InterfaceSelection, NodeConfig, PeeringConfig, Preference};
 
     use super::{TestResult, members, node_id, node_in, pass};
-    use crate::capture::{Capture, Seen};
+    use model_testkit::capture::{Capture, Seen};
 
     const LO0: u32 = 1;
     const BEACON_PORT: u16 = 47_727;

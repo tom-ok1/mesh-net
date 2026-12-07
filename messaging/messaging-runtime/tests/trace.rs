@@ -3,7 +3,6 @@
 //! by a subscriber each test installs as its thread's default. The runtimes run over
 //! an in-memory transport with tokio's clock paused.
 
-mod capture;
 mod members;
 
 use std::collections::BTreeMap;
@@ -24,14 +23,19 @@ use messaging_proto::{
 use messaging_runtime::{LinkRuntime, RuntimeConfig};
 use messaging_wire::{Class, Data, Payload, Publish, PublishBody, Signature};
 use model::{ChannelId, Event, Messaging, NextEvent, NodeId, Pattern, RuntimeError, Status, Topic};
+use model_testkit::capture::{Capture, Seen, SpanSeen};
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
 
-use crate::capture::{Capture, Seen, SpanSeen};
-
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-impl Seen {
+/// What the spans of the runtime say about where a span or an event was.
+trait RuntimeSpans {
+    fn node_of(&self, at: Option<usize>) -> Option<&str>;
+    fn request_span(&self, id: u64) -> Option<(usize, &SpanSeen)>;
+}
+
+impl RuntimeSpans for Seen {
     /// The `node` field of the `node` span that `at` is inside.
     fn node_of(&self, at: Option<usize>) -> Option<&str> {
         let node = self.ancestor_named(at, "node")?;
