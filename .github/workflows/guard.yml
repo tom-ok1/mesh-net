@@ -5,7 +5,9 @@ name: guard
 # run of that label records the approval as the status `guard/weakening-approved` of
 # that commit, and a run accepts the label only on a head with that status, so a push
 # after the approval is checked again. A workflow of its own, so that a label runs
-# this job again and not the whole of ci.
+# this job again and not the whole of ci. The guard that runs is built from the base,
+# with the base's .cargo and toolchain, and run without cargo: what the pull request
+# changes in xtask/ or .cargo/ cannot change what checks it.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -39,10 +41,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - name: Toolchain (from rust-toolchain.toml)
+      - name: Check out the base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "TREE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git checkout --quiet --detach "$BASE_SHA"
+      - name: Toolchain (from the base's rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: cargo xtask guard
+      - name: Build the guard of the base
+        run: cargo build --locked --quiet --package xtask
+      - name: Check out the pull request again
+        run: git checkout --quiet --detach "$TREE_SHA"
+      - name: guard
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -50,7 +62,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'weakening-approved') }}
         run: |
-          if cargo xtask guard --base "$BASE_SHA"; then
+          if target/debug/xtask guard --base "$BASE_SHA"; then
             exit 0
           fi
           approval=$(gh api "repos/$REPO/commits/$HEAD_SHA/statuses" \
