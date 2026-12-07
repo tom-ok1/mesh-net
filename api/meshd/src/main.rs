@@ -3,7 +3,7 @@ use std::fmt::Display;
 use std::io::Write as _;
 
 use coordination_node::Config;
-use meshd::cli::{self, Command, Issue};
+use meshd::cli::{self, Command, Issue, StatusTarget};
 use meshd::settings::{LogFormat, Run};
 use meshd::{Failure, Socket, config, keys, serve, status};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -26,15 +26,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             writeln!(std::io::stdout().lock(), "{key}")?;
         }
         Command::CheckConfig(args) => check(&config::load(args)?)?,
-        Command::Status { socket, config } => {
-            let socket = match (socket, config) {
-                (Some(socket), _) => socket,
-                (None, Some(file)) => config::read(&file)?.socket().ok_or_else(|| {
+        Command::Status(target) => {
+            let socket = match target {
+                StatusTarget::Socket(socket) => socket,
+                StatusTarget::Config(file) => config::read(&file)?.socket().ok_or_else(|| {
                     Failure::new(format!("no socket under [node] in {}", file.display()))
                 })?,
-                (None, None) => {
-                    return Err(Failure::new("status needs --socket or --config").into());
-                }
             };
             let status = status::fetch(&socket).await?;
             write!(std::io::stdout().lock(), "{}", status::render(&status))?;

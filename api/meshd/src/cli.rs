@@ -65,18 +65,17 @@ node could never be rotated.";
 pub enum Command {
     Run(RunArgs),
     CheckConfig(RunArgs),
-    Keygen {
-        out: PathBuf,
-    },
-    Status {
-        socket: Option<PathBuf>,
-        config: Option<PathBuf>,
-    },
-    PublicKey {
-        seed_file: PathBuf,
-    },
+    Keygen { out: PathBuf },
+    Status(StatusTarget),
+    PublicKey { seed_file: PathBuf },
     Issue(Issue),
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusTarget {
+    Socket(PathBuf),
+    Config(PathBuf),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,13 +202,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         }
         Some("status") => {
             flags.only("status", &["--socket", "--config"])?;
-            if flags.socket.is_none() && flags.config.is_none() {
-                return Err(usage("status needs --socket or --config"));
+            match (flags.socket, flags.config) {
+                (Some(socket), _) => Ok(Command::Status(StatusTarget::Socket(socket))),
+                (None, Some(config)) => Ok(Command::Status(StatusTarget::Config(config))),
+                (None, None) => Err(usage("status needs --socket or --config")),
             }
-            Ok(Command::Status {
-                socket: flags.socket,
-                config: flags.config,
-            })
         }
         Some("public-key") => {
             flags.only("public-key", &["--seed-file"])?;
@@ -523,17 +520,21 @@ mod tests {
         );
         assert_eq!(
             parse(args("status --socket /run/meshd/meshd.sock")),
-            Ok(Command::Status {
-                socket: Some("/run/meshd/meshd.sock".into()),
-                config: None
-            })
+            Ok(Command::Status(StatusTarget::Socket(
+                "/run/meshd/meshd.sock".into()
+            )))
         );
         assert_eq!(
             parse(args("status --config /etc/meshd/meshd.toml")),
-            Ok(Command::Status {
-                socket: None,
-                config: Some("/etc/meshd/meshd.toml".into())
-            })
+            Ok(Command::Status(StatusTarget::Config(
+                "/etc/meshd/meshd.toml".into()
+            )))
+        );
+        assert_eq!(
+            parse(args(
+                "status --config /etc/meshd/meshd.toml --socket /m.sock"
+            )),
+            Ok(Command::Status(StatusTarget::Socket("/m.sock".into())))
         );
     }
 
