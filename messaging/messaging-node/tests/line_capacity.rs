@@ -1,5 +1,5 @@
-//! Three nodes in a line over QUIC links with room, 10 Mbit/s each way: what the
-//! two ends publish crosses the node between them, which subscribes to nothing and
+//! Three nodes in a line over QUIC links with room, 10 or 100 Mbit/s each way: what
+//! the two ends publish crosses the node between them, which subscribes to nothing and
 //! only relays. Each node is started as an application starts it, over QUIC on
 //! 127.0.0.1, and each of the two links runs through a relay of its own that carries
 //! every datagram across the in-memory radio, shaped to the rate each way, and counts
@@ -7,10 +7,15 @@
 //! UDP 8). The ends are not linked to each other: no node discovers, and each dials
 //! only the relay toward the next node of the line. The clock is real.
 //!
-//! Under a load of three fifths of the rate each way, nine publishes in ten and more
-//! reach the other end, so the line carries more than half the rate end to end. Under
-//! a load above the rate both links stay up and what an end hears is fresh; how much
-//! it hears then is not held here, and `measure` gives it for each load.
+//! What a line with room is held to, at either rate: under a load of five sixths of
+//! the rate each way, nine publishes in ten and more reach the other end; under a load
+//! above the rate both links stay up, what an end hears is fresh, and each end hears
+//! four fifths of the rate and more. `measure` gives what each end hears for each load.
+//!
+//! The three nodes and both relays share one thread. With no limit of rate on the
+//! links that thread carries some 70 Mbit/s each way end to end in a release build and
+//! less in a debug build, so the tests at 100 Mbit/s are ignored by default and wait
+//! for a harness that gives each node a thread of its own.
 
 mod common;
 
@@ -28,9 +33,11 @@ use tokio::net::UdpSocket;
 
 const NODES: usize = 3;
 const ENDS: [usize; 2] = [0, NODES - 1];
-const RATE_BPS: u64 = 10_000_000;
+const SLOWER_BPS: u64 = 10_000_000;
+const FASTER_BPS: u64 = 100_000_000;
 const OVERHEAD: usize = 62;
-const STEP: Duration = Duration::from_millis(250);
+const STEP_MS: u64 = 250;
+const STEP: Duration = Duration::from_millis(STEP_MS);
 const PATIENCE: Duration = Duration::from_secs(30);
 const PLAYED: Duration = Duration::from_secs(15);
 const STAMP: usize = 8;
@@ -38,11 +45,31 @@ const LONGEST_SILENCE: Duration = Duration::from_millis(2_500);
 const WORST_PUBLISH: Duration = Duration::from_secs(2);
 const OVERLOADED_WORST_PUBLISH: Duration = Duration::from_secs(3);
 
-/// What each end publishes every quarter of a second.
+const BODY: usize = 16 * 1024;
+
+/// What each end publishes every `step`.
 #[derive(Debug, Clone, Copy)]
 struct Load {
     topics: usize,
     body: usize,
+    step: Duration,
+}
+
+impl Load {
+    /// Bodies of [`BODY`] bytes that add up to `share_percent` of `rate_bps` each way,
+    /// published every [`STEP`] at [`SLOWER_BPS`] and in proportion more often at a
+    /// higher rate, so that a step's publishes stay well within the megabyte of
+    /// publishes a link queues (`LINK_PUBLISH_BYTES`) whatever the rate.
+    fn share_of(rate_bps: u64, share_percent: u64) -> Self {
+        let body = u64::try_from(BODY).unwrap_or(u64::MAX);
+        let step_ms = STEP_MS * SLOWER_BPS / rate_bps;
+        let a_step = rate_bps / 8 * share_percent / 100 * step_ms / 1_000;
+        Self {
+            topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
+            body: BODY,
+            step: Duration::from_millis(step_ms),
+        }
+    }
 }
 
 /// The two sockets of the relay of one link: the nearer node of the line dials
@@ -87,11 +114,18 @@ async fn off_air(
 }
 
 /// Carries link `link` of the line, between node `link` and the next, whose address
-/// is `acceptor`, across a pair of radios of its own until it fails.
-async fn carry(air: &Air, link: usize, hop: &Hop, acceptor: SocketAddr) -> TestResult {
+/// is `acceptor`, across a pair of radios of its own shaped to `rate_bps` each way,
+/// until it fails.
+async fn carry(
+    air: &Air,
+    rate_bps: u64,
+    link: usize,
+    hop: &Hop,
+    acceptor: SocketAddr,
+) -> TestResult {
     let (near, far) = (2 * link, 2 * link + 1);
     let shape = Shape {
-        rate_bps: NonZeroU64::new(RATE_BPS),
+        rate_bps: NonZeroU64::new(rate_bps),
         ..Shape::default()
     };
     air.set_shape(near, far, shape);
@@ -165,8 +199,9 @@ fn ends_reach_each_other(running: &Running) -> bool {
     })
 }
 
-/// Plays the line under `load` for [`PLAYED`] once its ends reach each other.
-async fn play(load: Load) -> TestResult<Seen> {
+/// Plays the line, each link at `rate_bps` each way, under `load` for [`PLAYED`] once
+/// its ends reach each other.
+async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
     let seeds: Vec<[u8; 32]> = (0..NODES)
         .map(|node| [u8::try_from(node).unwrap_or(0) + 31; 32])
         .collect();
@@ -240,7 +275,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            running.advance(STEP).await?;
+            running.advance(load.step).await?;
             if let Some(node) = lost_adjacency(&running) {
                 seen.adjacency_lost
                     .push((node, air.elapsed().saturating_sub(seen.up_at)));
@@ -266,8 +301,8 @@ async fn play(load: Load) -> TestResult<Seen> {
     };
     let relays = async {
         tokio::try_join!(
-            carry(&air, 0, first.0, first.1),
-            carry(&air, 1, second.0, second.1),
+            carry(&air, rate_bps, 0, first.0, first.1),
+            carry(&air, rate_bps, 1, second.0, second.1),
         )
     };
     tokio::select! {
@@ -285,71 +320,87 @@ fn heard_each_way(seen: &Seen, load: Load) -> u64 {
     seen.publishes.saturating_mul(body) / 2 / PLAYED.as_secs()
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_line_of_three_nodes_at_10_mbit_per_s_carries_a_load_of_three_fifths_of_the_rate_whole()
--> TestResult {
-    let load = Load {
-        topics: 24,
-        body: 8 * 1024,
-    };
-    let seen = play(load).await?;
+/// Under five sixths of `rate_bps` each way the line stays up and carries the load
+/// whole and fresh.
+async fn carries_a_load_within_its_rate_whole(rate_bps: u64) -> TestResult {
+    let seen = play(rate_bps, Load::share_of(rate_bps, 84)).await?;
     assert!(
         seen.adjacency_lost.is_empty(),
         "adjacency lost (node, time after the ends reached each other): {:?}; {seen:?}",
         seen.adjacency_lost
     );
     assert!(seen.publishes * 10 >= seen.offered * 9, "{seen:?}");
-    assert!(heard_each_way(&seen, load) >= RATE_BPS / 16, "{seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= WORST_PUBLISH, "{seen:?}");
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_line_of_three_nodes_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_hears_fresh_publishes()
--> TestResult {
-    let seen = play(Load {
-        topics: 32,
-        body: 16 * 1024,
-    })
-    .await?;
+/// Under five thirds of `rate_bps` each way the line stays up, what an end hears is
+/// fresh, and each end hears four fifths of the rate and more.
+async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestResult {
+    let load = Load::share_of(rate_bps, 168);
+    let seen = play(rate_bps, load).await?;
     assert!(
         seen.adjacency_lost.is_empty(),
         "adjacency lost (node, time after the ends reached each other): {:?}; {seen:?}",
         seen.adjacency_lost
     );
-    assert!(seen.publishes > 0, "{seen:?}");
+    let heard = heard_each_way(&seen, load);
+    assert!(heard >= rate_bps / 10, "{heard} B/s each way; {seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= OVERLOADED_WORST_PUBLISH, "{seen:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "measures every load into line_capacity.txt of the target's tmp directory; two minutes"]
+async fn a_line_of_three_nodes_at_10_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole()
+-> TestResult {
+    carries_a_load_within_its_rate_whole(SLOWER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_line_of_three_nodes_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+-> TestResult {
+    loaded_above_its_rate_carries_four_fifths_of_it(SLOWER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "three nodes and their relays share one thread, which carries some 70 Mbit/s each way in a release build with no limit of rate: cargo test --release -p messaging-node --test line_capacity -- --ignored 100_mbit"]
+async fn a_line_of_three_nodes_at_100_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole()
+-> TestResult {
+    carries_a_load_within_its_rate_whole(FASTER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "three nodes and their relays share one thread, which carries some 70 Mbit/s each way in a release build with no limit of rate: cargo test --release -p messaging-node --test line_capacity -- --ignored 100_mbit"]
+async fn a_line_of_three_nodes_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+-> TestResult {
+    loaded_above_its_rate_carries_four_fifths_of_it(FASTER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measures every load at both rates into line_capacity.txt of the target's tmp directory; three minutes"]
 async fn measure() -> TestResult {
-    let loads = [
-        (16, 8 * 1024),
-        (24, 8 * 1024),
-        (16, 16 * 1024),
-        (128, 2 * 1024),
-        (20, 16 * 1024),
-        (24, 16 * 1024),
-        (32, 16 * 1024),
-    ];
     let mut table = String::new();
-    for (topics, body) in loads {
-        let load = Load { topics, body };
-        let seen = play(load).await?;
-        writeln!(
-            table,
-            "{topics} x {body} B every 250 ms each way: {} B/s heard each way, {} of {} publishes, worst {:.1} s late, silent <= {:.1} s, adjacency lost {}",
-            heard_each_way(&seen, load),
-            seen.publishes,
-            seen.offered,
-            seen.worst_publish.as_secs_f64(),
-            seen.longest_silence.as_secs_f64(),
-            seen.adjacency_lost.len(),
-        )?;
+    for rate_bps in [SLOWER_BPS, FASTER_BPS] {
+        for share_percent in [42, 63, 84, 100, 126, 168] {
+            let load = Load::share_of(rate_bps, share_percent);
+            let seen = play(rate_bps, load).await?;
+            writeln!(
+                table,
+                "{} Mbit/s, {} x {} B every {} ms each way ({share_percent}% of the rate): {} B/s heard each way, {} of {} publishes, worst {:.1} s late, silent <= {:.1} s, adjacency lost {}",
+                rate_bps / 1_000_000,
+                load.topics,
+                load.body,
+                load.step.as_millis(),
+                heard_each_way(&seen, load),
+                seen.publishes,
+                seen.offered,
+                seen.worst_publish.as_secs_f64(),
+                seen.longest_silence.as_secs_f64(),
+                seen.adjacency_lost.len(),
+            )?;
+        }
     }
     std::fs::write(
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("line_capacity.txt"),

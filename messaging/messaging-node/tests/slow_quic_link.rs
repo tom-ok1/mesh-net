@@ -17,9 +17,12 @@
 //! a second; and the 9 600 bit/s path with no publishes, node 0 sending node 1 one
 //! notification of 60 KiB, which takes about a minute to cross (L19).
 //!
-//! And a path with room, 10 Mbit/s each way: under a load of two fifths of the rate
-//! each way every publish but those of the first rounds arrives, and under a load above
-//! the rate the link stays up and the nodes still hear half the rate, fresh.
+//! And a path with room, 10 or 100 Mbit/s each way, held to what a link is to do with
+//! it: under a load of five sixths of the rate each way nine publishes in ten and more
+//! arrive, and under a load above the rate the link stays up and each node still hears
+//! four fifths of the rate and more, fresh. The two nodes and the relay share one
+//! thread, which carries 100 Mbit/s each way only in a release build, so the tests at
+//! that rate are ignored by default.
 
 mod common;
 
@@ -35,11 +38,14 @@ use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
 use tokio::net::UdpSocket;
 
 const RATE_BPS: u64 = 9_600;
-const FAST_RATE_BPS: u64 = 10_000_000;
+const SLOWER_BPS: u64 = 10_000_000;
+const FASTER_BPS: u64 = 100_000_000;
+const ROOMY_BODY: usize = 16 * 1024;
 const FAST_PLAYED: Duration = Duration::from_secs(15);
 const FAST_WORST_PUBLISH: Duration = Duration::from_secs(2);
 const OVERHEAD: usize = 62;
-const STEP: Duration = Duration::from_millis(250);
+const STEP_MS: u64 = 250;
+const STEP: Duration = Duration::from_millis(STEP_MS);
 const STEPS_PER_SECOND: u64 = 4;
 const PATIENCE: Duration = Duration::from_secs(30);
 const STAMP: usize = 8;
@@ -55,6 +61,7 @@ struct Load {
     topics: usize,
     body: usize,
     every_steps: u64,
+    step: Duration,
     played: Duration,
     notification: Option<usize>,
 }
@@ -69,6 +76,7 @@ fn nominal_at_9k6() -> Load {
         topics: 4,
         body: 200,
         every_steps: STEPS_PER_SECOND,
+        step: STEP,
         played: Duration::from_mins(1),
         notification: None,
     }
@@ -85,22 +93,30 @@ fn large_bodies_250_ms_away(body: usize) -> Load {
         topics: 1,
         body,
         every_steps: STEPS_PER_SECOND,
+        step: STEP,
         played: Duration::from_secs(20),
         notification: None,
     }
 }
 
-/// A path of 10 Mbit/s each way, and `topics` bodies of `body` bytes from each node
-/// every quarter of a second.
-fn heavy_at_10_mbit(topics: usize, body: usize) -> Load {
+/// A path of `rate_bps` each way, and from each node bodies of [`ROOMY_BODY`] bytes
+/// that add up to `share_percent` of the rate, published every [`STEP`] at
+/// [`SLOWER_BPS`] and in proportion more often at a higher rate, so that a step's
+/// publishes stay well within the megabyte of publishes a link queues
+/// (`LINK_PUBLISH_BYTES`) whatever the rate.
+fn with_room(rate_bps: u64, share_percent: u64) -> Load {
+    let body = u64::try_from(ROOMY_BODY).unwrap_or(u64::MAX);
+    let step_ms = STEP_MS * SLOWER_BPS / rate_bps;
+    let a_step = rate_bps / 8 * share_percent / 100 * step_ms / 1_000;
     Load {
         shape: Shape {
-            rate_bps: NonZeroU64::new(FAST_RATE_BPS),
+            rate_bps: NonZeroU64::new(rate_bps),
             ..Shape::default()
         },
-        topics,
-        body,
+        topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
+        body: ROOMY_BODY,
         every_steps: 1,
+        step: Duration::from_millis(step_ms),
         played: FAST_PLAYED,
         notification: None,
     }
@@ -268,7 +284,8 @@ async fn play(load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            if step % (2 * STEPS_PER_SECOND) == 1 {
+            let steps_a_second = Duration::from_secs(1).as_millis() / load.step.as_millis();
+            if u128::from(step) % (2 * steps_a_second) == 1 {
                 for node in 0..2 {
                     if let Some(n) = running.nodes.get_mut(node) {
                         drop(n.notify(peer(ids, node), None, vec![7; 100]));
@@ -276,7 +293,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                 }
             }
             step += 1;
-            running.advance(STEP).await?;
+            running.advance(load.step).await?;
             for node in 0..2 {
                 if !adjacent(&running, ids, node) {
                     seen.adjacency_lost
@@ -368,10 +385,10 @@ async fn a_quic_link_250_ms_away_carrying_bodies_larger_than_its_window_both_way
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_quic_link_at_10_mbit_per_s_carries_a_load_within_its_rate_whole_and_stays_up()
--> TestResult {
-    let seen = play(heavy_at_10_mbit(16, 8 * 1024)).await?;
+/// Under five sixths of `rate_bps` each way the link stays up and carries the load
+/// whole and fresh.
+async fn carries_a_load_within_its_rate_whole(rate_bps: u64) -> TestResult {
+    let seen = play(with_room(rate_bps, 84)).await?;
     assert!(
         seen.adjacency_lost.is_empty(),
         "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
@@ -383,20 +400,45 @@ async fn a_quic_link_at_10_mbit_per_s_carries_a_load_within_its_rate_whole_and_s
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_quic_link_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_half_the_rate()
--> TestResult {
-    let body = 16 * 1024;
-    let seen = play(heavy_at_10_mbit(32, body)).await?;
+/// Under five thirds of `rate_bps` each way the link stays up, what a node hears is
+/// fresh, and each node hears four fifths of the rate and more.
+async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestResult {
+    let load = with_room(rate_bps, 168);
+    let seen = play(load).await?;
     assert!(
         seen.adjacency_lost.is_empty(),
         "adjacency lost (node, time after the link was up): {:?}; {seen:?}",
         seen.adjacency_lost
     );
-    let heard_each_way = seen.publishes * u64::try_from(body)? / 2;
-    let half_the_rate = FAST_RATE_BPS / 16 * FAST_PLAYED.as_secs();
-    assert!(heard_each_way >= half_the_rate, "{seen:?}");
+    let heard = seen.publishes * u64::try_from(load.body)? / 2 / FAST_PLAYED.as_secs();
+    assert!(heard >= rate_bps / 10, "{heard} B/s each way; {seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_link_at_10_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole_and_stays_up()
+-> TestResult {
+    carries_a_load_within_its_rate_whole(SLOWER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_link_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+-> TestResult {
+    loaded_above_its_rate_carries_four_fifths_of_it(SLOWER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "two nodes and their relay share one thread, which carries 100 Mbit/s each way only in a release build: cargo test --release -p messaging-node --test slow_quic_link -- --ignored 100_mbit"]
+async fn a_quic_link_at_100_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate_whole_and_stays_up()
+-> TestResult {
+    carries_a_load_within_its_rate_whole(FASTER_BPS).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "two nodes and their relay share one thread, which carries 100 Mbit/s each way only in a release build: cargo test --release -p messaging-node --test slow_quic_link -- --ignored 100_mbit"]
+async fn a_quic_link_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+-> TestResult {
+    loaded_above_its_rate_carries_four_fifths_of_it(FASTER_BPS).await
 }
