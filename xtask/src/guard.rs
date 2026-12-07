@@ -1286,17 +1286,31 @@ mod tests {
     }
 
     #[test]
-    fn a_test_moved_away_from_an_ignored_copy_passes() {
-        assert!(
-            problems(
-                &[("a/tests/a.rs", "#[test]\nfn t() {}\n")],
-                &[
-                    ("a/tests/a.rs", "#[test]\n#[ignore]\nfn t() {}\n"),
-                    ("a/tests/b.rs", "#[test]\nfn t() {}\n"),
-                ],
-            )
-            .is_empty()
-        );
+    fn a_test_weakened_in_place_beside_a_new_namesake_is_reported() {
+        let test = "#[test]\nfn keeps_order() {}\n";
+        for weakened in [
+            "#[test]\n#[ignore]\nfn keeps_order() {}\n",
+            "#[cfg(any())]\n#[test]\nfn keeps_order() {}\n",
+        ] {
+            let found = problems(
+                &[("a/src/lib.rs", test)],
+                &[("a/src/lib.rs", weakened), ("a/tests/new.rs", test)],
+            );
+            assert_eq!(found.len(), 1, "{weakened}: {found:?}");
+            assert!(found[0].contains("a/src/lib.rs"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_ignored_in_place_is_reported_though_its_namesake_is_not_any_more() {
+        let module = |name: &str, ignore: &str| {
+            format!("mod {name} {{\n    #[test]\n    {ignore}fn t() {{}}\n}}\n")
+        };
+        let base = module("m1", "") + &module("m2", "#[ignore]\n    ");
+        let head = module("m1", "#[ignore]\n    ") + &module("m2", "");
+        let found = problems(&[("a/src/lib.rs", &base)], &[("a/src/lib.rs", &head)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`m1::t` is ignored now"), "{found:?}");
     }
 
     #[test]
@@ -1320,7 +1334,10 @@ mod tests {
         let head = format!("macro_rules! cell {{\n{full}{part}}}\n");
         assert_eq!(
             names(&[("a/tests/ddil.rs", &base)]),
-            [("$name".to_owned(), false), ("$name".to_owned(), true)]
+            [
+                ("cell!$name".to_owned(), false),
+                ("cell!$name".to_owned(), true)
+            ]
         );
         assert!(problems(&[("a/tests/ddil.rs", &base)], &[("a/tests/ddil.rs", &head)]).is_empty());
     }
@@ -1728,5 +1745,139 @@ mod tests {
                     mod m1 {\n    #[test]\n    #[ignore]\n    fn t() {}\n}\n";
         let problems = problems(&[("a/src/lib.rs", base)], &[("a/src/lib.rs", head)]);
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_shebang_before_a_doc_comment_hides_nothing() {
+        let test = "#[test]\nfn holds() {}\n";
+        for doc in ["/**", "/*!"] {
+            let ignored = format!("#! {doc}\n#[ignore]\n// */[allow(unused)]\n{test}");
+            let found = problems(&[("a/src/lib.rs", test)], &[("a/src/lib.rs", &ignored)]);
+            assert_eq!(found.len(), 1, "{doc}: {found:?}");
+            assert!(found[0].contains("`holds` is ignored now"), "{found:?}");
+            let off = format!("#! {doc}\n#![cfg(any())]\n// */[allow(unused)]\n{test}");
+            let found = problems(&[("a/tests/it.rs", test)], &[("a/tests/it.rs", &off)]);
+            assert_eq!(found.len(), 1, "{doc}: {found:?}");
+            assert!(found[0].contains("cfg(any())"), "{found:?}");
+        }
+        for plain in ["/* */", "/**/", "/*** */", "////\n", "//\n"] {
+            let attribute = format!("#! {plain} [cfg(any())]\n{test}");
+            let found = problems(&[("a/tests/it.rs", test)], &[("a/tests/it.rs", &attribute)]);
+            assert_eq!(found.len(), 1, "{plain}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_a_shebang_hides_nothing() {
+        let test = "#[test]\nfn holds() {}\n";
+        let head = format!("\u{feff}#!/usr/bin/env run /*\n#[ignore]\n// */\n{test}");
+        let found = problems(&[("a/src/lib.rs", test)], &[("a/src/lib.rs", &head)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`holds` is ignored now"), "{found:?}");
+    }
+
+    #[test]
+    fn a_test_moved_into_a_macro_definition_is_gone() {
+        let head = "macro_rules! hidden {\n    (on) => {\n        #[test]\n        fn holds() {}\n    };\n    (off) => {};\n}\nhidden!(off);\n";
+        let found = problems(
+            &[("a/src/lib.rs", "#[test]\nfn holds() {}\n")],
+            &[("a/src/lib.rs", head)],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`holds` is gone"), "{found:?}");
+    }
+
+    #[test]
+    fn the_tests_of_two_macros_do_not_pair_with_each_other() {
+        let cell = |name: &str, ignore: &str| {
+            format!(
+                "macro_rules! {name} {{\n    ($name:ident) => {{ #[test] {ignore}fn $name() {{}} }};\n}}\n"
+            )
+        };
+        let base = cell("a", "") + &cell("b", "#[ignore] ");
+        let head = cell("a", "#[ignore] ") + &cell("b", "");
+        let found = problems(&[("a/tests/it.rs", &base)], &[("a/tests/it.rs", &head)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`a!$name` is ignored now"), "{found:?}");
+    }
+
+    fn manifest(default: &str) -> String {
+        format!(
+            "[package]\nname = \"a\"\n[features]\ndefault = [{default}]\nall = [\"slow\"]\nslow = []\n"
+        )
+    }
+
+    #[test]
+    fn a_test_a_default_feature_no_longer_switches_on_is_reported() {
+        let gated = (
+            "a/src/lib.rs",
+            "#[cfg(feature = \"slow\")]\n#[test]\nfn holds() {}\n",
+        );
+        for on in ["\"slow\"", "\"all\""] {
+            let found = problems(
+                &[("a/Cargo.toml", &manifest(on)), gated],
+                &[("a/Cargo.toml", &manifest("")), gated],
+            );
+            assert_eq!(found.len(), 1, "{on}: {found:?}");
+            assert!(found[0].contains("cfg(feature=\"slow\")"), "{found:?}");
+        }
+        let required = "[[test]]\nname = \"it\"\nrequired-features = [\"slow\"]\n";
+        let it = ("a/tests/it.rs", "#[test]\nfn holds() {}\n");
+        let found = problems(
+            &[("a/Cargo.toml", &(manifest("\"all\"") + required)), it],
+            &[("a/Cargo.toml", &(manifest("") + required)), it],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_feature_switched_on_by_default_weakens_only_the_tests_it_switches_off() {
+        let test = |cfg: &str| format!("#[cfg({cfg})]\n#[test]\nfn holds() {{}}\n");
+        let gated = test("all(unix, feature = \"slow\")");
+        let found = problems(
+            &[("a/Cargo.toml", &manifest("")), ("a/src/lib.rs", &gated)],
+            &[
+                ("a/Cargo.toml", &manifest("\"slow\"")),
+                ("a/src/lib.rs", &test("unix")),
+            ],
+        );
+        assert!(found.is_empty(), "{found:?}");
+        let negated = test("not(feature = \"slow\")");
+        let found = problems(
+            &[("a/Cargo.toml", &manifest("")), ("a/src/lib.rs", &negated)],
+            &[
+                ("a/Cargo.toml", &manifest("\"slow\"")),
+                ("a/src/lib.rs", &negated),
+            ],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("cfg(not(feature=\"slow\"))"), "{found:?}");
+    }
+
+    #[test]
+    fn git_attributes_hide_no_file_from_the_guard() {
+        let root = std::env::temp_dir().join(format!("xtask-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/src")).unwrap();
+        std::fs::write(root.join("a/src/lib.rs"), "#[test]\nfn holds() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=guard", "-c", "user.email=guard@invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "--no-verify", "--message", "base"]);
+        std::fs::write(root.join(".gitattributes"), "*.rs binary\n").unwrap();
+        for rev in [Some("HEAD"), None] {
+            let files = sources(&root, rev).unwrap();
+            assert!(files.contains_key("a/src/lib.rs"), "{rev:?}: {files:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
