@@ -41,12 +41,6 @@ pub enum StatusDrop {
     AfterDone,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnswerDrop {
-    NotWaiting,
-    NotAnAnswer,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Diagnostic {
     EntityDropped {
@@ -77,7 +71,6 @@ pub enum Diagnostic {
     },
     AnswerDropped {
         tag: RequestTag,
-        reason: AnswerDrop,
     },
     Undecodable {
         delivery: Delivery,

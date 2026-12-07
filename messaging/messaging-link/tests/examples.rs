@@ -81,6 +81,11 @@ fn a_link_sender_hands_out_a_sender_for_every_lane() {
 }
 
 #[test]
+fn a_link_sender_whose_transport_measures_nothing_gives_no_sample() {
+    assert_eq!(Lanes.sample(), None);
+}
+
+#[test]
 fn a_raw_transport_implemented_with_async_fns_opens_channels() {
     let nowhere = Nowhere;
     let Poll::Ready(Ok((mut tx, mut rx))) = poll_once(nowhere.connect(&1)) else {

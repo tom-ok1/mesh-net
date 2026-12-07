@@ -9,6 +9,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 
 use crate::MeshService;
+use crate::tap::Tap;
 
 #[derive(Debug)]
 pub struct Socket {
@@ -43,12 +44,13 @@ impl Socket {
 
 pub async fn serve(
     node: CoordinationHandle,
+    log: Tap,
     socket: Socket,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
     let Socket { listener, file } = socket;
     let served = Server::builder()
-        .add_service(MeshServer::new(MeshService::new(node)))
+        .add_service(MeshServer::new(MeshService::new(node, log)))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await;
     drop(file);

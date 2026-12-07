@@ -1,12 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use messaging_wire::NodeId;
+use model::{LinkInfo, LinkOrigin};
 
 use super::LinkId;
 use super::lane::LaneIndex;
 use super::queue::Queue;
-use crate::peering::AttachmentId;
+use crate::peering::{AttachmentId, DialTarget, LinkKind};
 use crate::time::Time;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,7 +30,8 @@ impl Preference {
 pub(crate) struct Link {
     pub(crate) peer: NodeId,
     pub(crate) attachment: Option<AttachmentId>,
-    pub(crate) dialed_by: NodeId,
+    kind: LinkKind,
+    up_at: Time,
     pub(crate) adjacent_at: Option<Time>,
     pub(crate) preference: Preference,
     hello: Option<Hello>,
@@ -37,16 +40,29 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    pub(crate) fn new(peer: NodeId, attachment: Option<AttachmentId>, dialed_by: NodeId) -> Self {
+    pub(crate) fn new(
+        peer: NodeId,
+        attachment: Option<AttachmentId>,
+        kind: LinkKind,
+        up_at: Time,
+    ) -> Self {
         Self {
             peer,
             attachment,
-            dialed_by,
+            kind,
+            up_at,
             adjacent_at: None,
             preference: Preference::default(),
             hello: None,
             sending: BTreeSet::new(),
             carried_lsa: false,
+        }
+    }
+
+    pub(crate) fn dialed_by(&self, me: NodeId) -> NodeId {
+        match self.kind {
+            LinkKind::Dialed(_) => me,
+            LinkKind::Accepted => self.peer,
         }
     }
 
@@ -58,6 +74,14 @@ impl Link {
         self.hello
             .as_ref()
             .is_some_and(|hello| hello.state == HelloState::TwoWay)
+    }
+
+    fn origin(&self) -> LinkOrigin {
+        match self.kind {
+            LinkKind::Accepted => LinkOrigin::Accepted,
+            LinkKind::Dialed(DialTarget::Static(_)) => LinkOrigin::DialedStatic,
+            LinkKind::Dialed(DialTarget::Peer(_)) => LinkOrigin::DialedDiscovered,
+        }
     }
 }
 
@@ -144,6 +168,35 @@ pub(crate) struct Links {
 impl Links {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (LinkId, &Link)> {
         self.by_id.iter().map(|(id, link)| (*id, link))
+    }
+
+    pub(crate) fn infos(&self, now: Time) -> impl Iterator<Item = LinkInfo> {
+        let since = move |at: Time| Duration::from_millis(now.millis_since(at));
+        self.by_id.iter().map(move |(id, link)| {
+            let heard = link
+                .hello
+                .as_ref()
+                .filter(|hello| hello.state != HelloState::Unheard);
+            let waiting = self
+                .adjacencies
+                .get(&link.peer)
+                .filter(|_| self.link(link.peer) == Some(*id))
+                .map(|adjacency| adjacency.queue.backlog())
+                .unwrap_or_default();
+            LinkInfo {
+                link: id.as_raw(),
+                peer: link.peer,
+                origin: link.origin(),
+                attachment: link.attachment.map(AttachmentId::as_raw),
+                heard: heard.is_some(),
+                two_way: link.is_two_way(),
+                up_for: since(link.up_at),
+                heard_ago: heard.map(|hello| since(hello.last_heard)),
+                queued_frames: waiting.frames,
+                queued_bytes: waiting.bytes,
+                transport: None,
+            }
+        })
     }
 
     pub(super) fn into_links(self) -> impl Iterator<Item = (LinkId, Link)> {

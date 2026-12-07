@@ -7,22 +7,26 @@ use std::time::Duration;
 use messaging_identity::Membership;
 use messaging_link::{
     Attachment, Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, NoBeacon, Preference, Transport,
+    LinkReceiver, LinkSender, Preference, Transport,
 };
 use messaging_proto::{
-    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, DialFailure, DialTarget, LANES,
+    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, Dial, DialFailure, DialTarget, LANES,
     LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass, MessageError, PublishDrop, Refused,
     Sending, StaticId, Timeout, Unroutable,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
-use model::{Messaging, NextEvent, RequestError, RuntimeError, Status};
+use model::{
+    LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
+    RuntimeError, Status,
+};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tracing::field::{Empty, display};
 use tracing::{Instrument, Span, debug, error, info, info_span, trace, trace_span, warn};
 
+use crate::TARGET;
 use crate::sys::{Clock, Supervisor};
 
 const EVENT_QUEUE: usize = 1024;
@@ -180,6 +184,7 @@ impl Named {
         number: Option<u64>,
     ) {
         warn!(
+            target: TARGET,
             src = %self.src,
             dst = %self.dst,
             class = self.class,
@@ -215,6 +220,29 @@ fn publish_drop(reason: PublishDrop) -> &'static str {
         PublishDrop::Replaced => "replaced",
         PublishDrop::NotNewer => "not-newer",
         PublishDrop::Full => Reason::FullQueue.as_str(),
+    }
+}
+
+fn publish_dropped(origin: NodeId, seq: u64, peer: NodeId, reason: PublishDrop) {
+    let reason = publish_drop(reason);
+    if reason == Reason::FullQueue.as_str() {
+        warn!(
+            target: TARGET,
+            peer = %peer,
+            origin = %origin,
+            seq,
+            reason,
+            "publish dropped"
+        );
+    } else {
+        debug!(
+            target: TARGET,
+            peer = %peer,
+            origin = %origin,
+            seq,
+            reason,
+            "publish dropped"
+        );
     }
 }
 
@@ -261,11 +289,44 @@ impl<S, R> Input<S, R> {
     }
 }
 
-struct Attached {
+struct Attached<S> {
+    sender: S,
     lanes: BTreeMap<LaneIndex, Outbox>,
-    unsent: Arc<AtomicU64>,
+    unwritten: Arc<Unwritten>,
     reader: AbortHandle,
     span: Span,
+}
+
+#[derive(Default)]
+struct Unwritten {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Unwritten {
+    fn handed(&self, len: usize) {
+        self.frames.fetch_add(1, Ordering::SeqCst);
+        self.bytes.fetch_add(byte_count(len), Ordering::SeqCst);
+    }
+
+    fn written(&self, len: usize) {
+        self.frames.fetch_sub(1, Ordering::SeqCst);
+        self.bytes.fetch_sub(byte_count(len), Ordering::SeqCst);
+    }
+}
+
+fn byte_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+fn transport_sample(sample: messaging_link::LinkSample) -> model::LinkSample {
+    model::LinkSample {
+        rtt: sample.rtt,
+        sent_packets: sample.sent_packets,
+        lost_packets: sample.lost_packets,
+        congestion_window: sample.congestion_window,
+        mtu: sample.mtu,
+    }
 }
 
 struct Outbox {
@@ -275,9 +336,11 @@ struct Outbox {
 
 type AnnounceBatch = Vec<(Attachment, Vec<u8>)>;
 
-struct Beaconing<B> {
-    beacon: Arc<B>,
-    announcements: Option<mpsc::Sender<AnnounceBatch>>,
+enum Phase {
+    Idle,
+    Running {
+        announcements: mpsc::Sender<AnnounceBatch>,
+    },
 }
 
 fn id_of(attachment: Attachment) -> AttachmentId {
@@ -292,20 +355,19 @@ fn preference_of(preference: Preference) -> messaging_proto::Preference {
     messaging_proto::Preference::from_raw(preference.value())
 }
 
-pub struct LinkRuntime<T: Transport, B = NoBeacon<<T as Transport>::Addr>> {
+pub struct LinkRuntime<T: Transport, B> {
     core: Core,
     transport: Arc<T>,
+    beacon: Arc<B>,
     dial: BTreeMap<StaticId, T::Addr>,
-    beaconing: Option<Beaconing<B>>,
+    phase: Phase,
     config: RuntimeConfig,
     clock: Clock,
     tasks: Supervisor<()>,
     events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
     inbox: mpsc::Receiver<Input<T::Sender, T::Receiver>>,
-    links: BTreeMap<LinkId, Attached>,
-    started: bool,
+    links: BTreeMap<LinkId, Attached<T::Sender>>,
     notices: mpsc::Sender<Notice>,
-    notices_rx: Option<Notices>,
     notices_dropped: u64,
     announcements_dropped: u64,
     frames_handed_at_link_end: u64,
@@ -343,6 +405,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
                 self.span.clone()
             };
             let span = info_span!(
+                target: TARGET,
                 parent: &parent,
                 "request",
                 src = %self.core.node_id(),
@@ -353,7 +416,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             if let Some(channel) = channel {
                 span.record("channel", display(channel));
             }
-            debug!(parent: &span, len, "request made");
+            debug!(target: TARGET, parent: &span, len, "request made");
             self.requests.insert(id, span);
         }
         self.flush();
@@ -365,7 +428,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let abandoned = self.core.abandon(self.clock.now(), request);
         self.flush();
         if abandoned && let Some(span) = self.requests.remove(&request) {
-            debug!(parent: &span, "request abandoned");
+            debug!(target: TARGET, parent: &span, "request abandoned");
         }
     }
 
@@ -383,7 +446,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             .notify(self.clock.now(), dst, channel, payload)
             .map_err(|e| request_error(e, dst));
         if result.is_ok() {
-            debug!(dst = %dst, channel = channel.map(display), len, "notification sent");
+            debug!(
+                target: TARGET,
+                dst = %dst,
+                channel = channel.map(display),
+                len,
+                "notification sent"
+            );
         }
         self.flush();
         result
@@ -399,6 +468,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             .map_err(|e| request_error(e, token.claimed()));
         if result.is_ok() {
             debug!(
+                target: TARGET,
                 src = %token.claimed(),
                 request = token.request().as_raw(),
                 channel = token.channel().map(display),
@@ -430,17 +500,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let _node = self.span.clone().entered();
         let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
         let len = payload.as_bytes().len();
-        let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| topic.clone());
+        let traced =
+            tracing::enabled!(target: TARGET, tracing::Level::DEBUG).then(|| topic.clone());
         let seq = self.core.publish(self.clock.now(), topic, payload);
         match (seq, traced) {
             (Some(seq), Some(topic)) => debug!(
+                target: TARGET,
                 origin = %self.core.node_id(),
                 seq,
                 topic = %topic,
                 len,
                 "publish sent"
             ),
-            (None, Some(topic)) => debug!(topic = %topic, len, "publish without subscriber"),
+            (None, Some(topic)) => {
+                debug!(target: TARGET, topic = %topic, len, "publish without subscriber");
+            }
             (_, None) => {}
         }
         self.flush();
@@ -456,7 +530,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             .subscribe(self.clock.now(), pattern)
             .map_err(|_| RequestError::TooManySubscriptions);
         if let (Ok(()), Some(pattern)) = (&result, new) {
-            info!(pattern = %pattern, "pattern subscribed");
+            info!(target: TARGET, pattern = %pattern, "pattern subscribed");
         }
         self.flush();
         result
@@ -467,7 +541,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let held = self.core.subscriptions().any(|p| p == pattern);
         self.core.unsubscribe(self.clock.now(), pattern);
         if held {
-            info!(pattern = %pattern, "pattern unsubscribed");
+            info!(target: TARGET, pattern = %pattern, "pattern unsubscribed");
         }
         self.flush();
     }
@@ -493,7 +567,37 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             counters,
             pending_requests: self.core.pending_requests(),
             open_channels: self.core.open_channels(),
+            link_state_digest: self.core.link_state_digest(),
         }
+    }
+
+    fn links(&self) -> Vec<LinkInfo> {
+        let mut links = self.core.links(self.clock.now());
+        for info in &mut links {
+            if let Some(attached) = self.links.get(&LinkId::from_raw(info.link)) {
+                let unwritten = &attached.unwritten;
+                info.queued_frames = info
+                    .queued_frames
+                    .saturating_add(unwritten.frames.load(Ordering::SeqCst));
+                info.queued_bytes = info
+                    .queued_bytes
+                    .saturating_add(unwritten.bytes.load(Ordering::SeqCst));
+                info.transport = attached.sender.sample().map(transport_sample);
+            }
+        }
+        links
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        self.core.routes()
+    }
+
+    fn link_state(&self) -> Vec<LinkStateRecord> {
+        self.core.link_state(self.clock.now())
+    }
+
+    fn peering(&self) -> Vec<PeerCandidate> {
+        self.core.peering(self.clock.now())
     }
 
     fn next(&mut self) -> NextEvent<'_> {
@@ -507,7 +611,7 @@ impl<T: Transport, B> Drop for LinkRuntime<T, B> {
         let reason = Reason::Stopped.as_str();
         for attached in self.links.values() {
             attached.span.record("reason", reason);
-            info!(parent: &attached.span, reason, "link down");
+            info!(target: TARGET, parent: &attached.span, reason, "link down");
         }
     }
 }
@@ -521,40 +625,15 @@ impl<T: Transport, B> fmt::Debug for LinkRuntime<T, B> {
     }
 }
 
-impl<T: Transport> LinkRuntime<T> {
-    #[must_use]
-    pub fn new(core: Core, transport: T, dial: Vec<T::Addr>, config: RuntimeConfig) -> Self {
-        Self::build(core, transport, dial, None, config)
-    }
-}
-
 impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     #[must_use]
-    pub fn with_beacon(
-        core: Core,
-        transport: T,
-        dial: Vec<T::Addr>,
-        beacon: B,
-        config: RuntimeConfig,
-    ) -> Self {
-        let beaconing = Beaconing {
-            beacon: Arc::new(beacon),
-            announcements: None,
-        };
-        Self::build(core, transport, dial, Some(beaconing), config)
-    }
-
-    pub fn take_notices(&mut self) -> Option<Notices> {
-        self.notices_rx.take()
-    }
-
-    fn build(
+    pub fn new(
         mut core: Core,
         transport: T,
+        beacon: B,
         dial: Vec<T::Addr>,
-        beaconing: Option<Beaconing<B>>,
         config: RuntimeConfig,
-    ) -> Self {
+    ) -> (Self, Notices) {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
         let (notices, notices_rx) = mpsc::channel(NOTICE_QUEUE);
         let clock = Clock::start();
@@ -563,24 +642,24 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             .map(|addr| (core.add_static(clock.now()), addr))
             .collect();
         let span = info_span!(
+            target: TARGET,
             "node",
             node = %core.node_id(),
             run = core.run().as_raw(),
         );
-        Self {
+        let runtime = Self {
             core,
             transport: Arc::new(transport),
+            beacon: Arc::new(beacon),
             dial,
-            beaconing,
+            phase: Phase::Idle,
             config,
             clock,
             tasks: Supervisor::new(span.clone()),
             events,
             inbox,
             links: BTreeMap::new(),
-            started: false,
             notices,
-            notices_rx: Some(Notices { inner: notices_rx }),
             notices_dropped: 0,
             announcements_dropped: 0,
             frames_handed_at_link_end: 0,
@@ -588,11 +667,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             requests: BTreeMap::new(),
             timed_out: BTreeMap::new(),
             ending: BTreeMap::new(),
-        }
+        };
+        (runtime, Notices { inner: notices_rx })
     }
 
     async fn drive(&mut self) -> Result<Event, RuntimeError> {
-        if !self.started {
+        if matches!(self.phase, Phase::Idle) {
             self.start();
         }
         loop {
@@ -612,16 +692,20 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     self.flush();
                 }
                 event = self.inbox.recv() => match event {
-                    Some(event) => trace_span!("turn", input = event.kind()).in_scope(|| {
-                        self.on_input(event);
-                        self.flush();
-                    }),
+                    Some(event) => {
+                        trace_span!(target: TARGET, "turn", input = event.kind()).in_scope(|| {
+                            self.on_input(event);
+                            self.flush();
+                        });
+                    }
                     None => return Err(cannot_go_on("the event queue closed")),
                 },
-                () = clock.sleep_until(wake) => trace_span!("turn", input = "timer").in_scope(|| {
-                    self.core.handle_timeout(self.clock.now());
-                    self.flush();
-                }),
+                () = clock.sleep_until(wake) => {
+                    trace_span!(target: TARGET, "turn", input = "timer").in_scope(|| {
+                        self.core.handle_timeout(self.clock.now());
+                        self.flush();
+                    });
+                }
             }
         }
     }
@@ -631,6 +715,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Event::Answered { request, payload } => {
                 let span = self.requests.remove(request).unwrap_or_else(Span::current);
                 debug!(
+                    target: TARGET,
                     parent: &span,
                     len = payload.as_ref().map(Vec::len),
                     "request answered"
@@ -640,6 +725,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 let span = self.requests.remove(request).unwrap_or_else(Span::current);
                 let reason = self.timed_out.remove(request);
                 warn!(
+                    target: TARGET,
                     parent: &span,
                     reason = reason.map(timeout),
                     "request timed out"
@@ -652,6 +738,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 payload,
                 ..
             } => debug!(
+                target: TARGET,
                 src = %claimed,
                 request = token.request().as_raw(),
                 channel = channel.map(display),
@@ -663,6 +750,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 channel,
                 payload,
             } => debug!(
+                target: TARGET,
                 src = %claimed,
                 channel = channel.map(display),
                 len = payload.len(),
@@ -673,42 +761,42 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 topic,
                 payload,
             } => debug!(
+                target: TARGET,
                 origin = %origin,
                 topic = %topic,
                 len = payload.len(),
                 "publish handed over"
             ),
-            Event::Reachable(origin) => info!(origin = %origin, "node reachable"),
-            Event::Unreachable(origin) => info!(origin = %origin, "node unreachable"),
-            Event::Restarted(origin) => info!(origin = %origin, "node restarted"),
+            Event::Reachable(origin) => info!(target: TARGET, origin = %origin, "node reachable"),
+            Event::Unreachable(origin) => {
+                info!(target: TARGET, origin = %origin, "node unreachable");
+            }
+            Event::Restarted(origin) => info!(target: TARGET, origin = %origin, "node restarted"),
             Event::ChannelPeerRestarted { peer, channel } => {
-                info!(origin = %peer, channel = %channel, "channel peer restarted");
+                info!(target: TARGET, origin = %peer, channel = %channel, "channel peer restarted");
             }
             _ => {}
         }
     }
 
     fn start(&mut self) {
-        self.started = true;
+        let (announcements, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
+        self.phase = Phase::Running { announcements };
         self.tasks.spawn(accept_loop(
             Arc::clone(&self.transport),
             self.events.clone(),
         ));
-        if let Some(beaconing) = &mut self.beaconing {
-            let (announce_tx, announce_rx) = mpsc::channel(ANNOUNCE_QUEUE);
-            beaconing.announcements = Some(announce_tx);
-            self.tasks
-                .spawn(beacon_send_loop(Arc::clone(&beaconing.beacon), announce_rx));
-            self.tasks.spawn(beacon_recv_loop(
-                Arc::clone(&beaconing.beacon),
-                self.events.clone(),
-            ));
-            self.tasks.spawn(beacon_rescan_loop(
-                Arc::clone(&beaconing.beacon),
-                self.clock,
-                self.config.interface_poll_ms,
-            ));
-        }
+        self.tasks
+            .spawn(beacon_send_loop(Arc::clone(&self.beacon), announce_rx));
+        self.tasks.spawn(beacon_recv_loop(
+            Arc::clone(&self.beacon),
+            self.events.clone(),
+        ));
+        self.tasks.spawn(beacon_rescan_loop(
+            Arc::clone(&self.beacon),
+            self.clock,
+            self.config.interface_poll_ms,
+        ));
         self.flush();
     }
 
@@ -726,6 +814,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     Err(Refused::Untrusted) => {
                         drop(link);
                         warn!(
+                            target: TARGET,
                             source = source(kind),
                             reason = Reason::Link(LinkErrorKind::Untrusted).as_str(),
                             "link refused"
@@ -741,7 +830,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             Input::Beacon(event) => self.on_beacon(now, event),
             Input::Received { link, bytes } => {
                 if let Some(attached) = self.links.get(&link) {
-                    trace!(parent: &attached.span, len = bytes.len(), "frame received");
+                    trace!(
+                        target: TARGET,
+                        parent: &attached.span,
+                        len = bytes.len(),
+                        "frame received"
+                    );
                 }
                 self.core.receive(now, link, &bytes);
             }
@@ -760,6 +854,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         kind: LinkKind,
     ) {
         let span = info_span!(
+            target: TARGET,
             parent: &self.span,
             "link",
             peer = %peer,
@@ -768,8 +863,8 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             preference = link.preference.value(),
             reason = Empty,
         );
-        info!(parent: &span, "link up");
-        let unsent = Arc::new(AtomicU64::new(0));
+        info!(target: TARGET, parent: &span, "link up");
+        let unwritten = Arc::new(Unwritten::default());
         let reader = self
             .tasks
             .spawn(read_loop(id, link.receiver, self.events.clone()));
@@ -782,7 +877,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     id,
                     link.sender.lane(on_link),
                     queue,
-                    Arc::clone(&unsent),
+                    Arc::clone(&unwritten),
                     self.events.clone(),
                 ));
                 let outbox = Outbox { frames, writer };
@@ -792,8 +887,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         self.links.insert(
             id,
             Attached {
+                sender: link.sender,
                 lanes,
-                unsent,
+                unwritten,
                 reader,
                 span,
             },
@@ -802,6 +898,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
     fn refused(&mut self, peer: NodeId, kind: LinkKind) {
         warn!(
+            target: TARGET,
             peer = %peer,
             source = source(kind),
             reason = Reason::NeighbourLimit.as_str(),
@@ -840,7 +937,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     }
 
     fn flush(&mut self) {
-        if !self.started {
+        if matches!(self.phase, Phase::Idle) {
             return;
         }
         loop {
@@ -870,40 +967,29 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     attachment: id,
                     bytes,
                 } => batch.push((attachment_of(id), bytes)),
-                CoreOutput::Dial {
-                    target,
-                    attachment,
-                    addr,
-                } => self.dial(target, attachment, addr.as_deref()),
+                CoreOutput::Dial(dial) => self.dial(dial),
             }
         }
-        let queue = self
-            .beaconing
-            .as_ref()
-            .and_then(|beaconing| beaconing.announcements.as_ref());
         if !batch.is_empty()
-            && let Some(queue) = queue
-            && queue.try_send(batch).is_err()
+            && let Phase::Running { announcements } = &self.phase
+            && announcements.try_send(batch).is_err()
         {
             self.announcements_dropped += 1;
         }
         progressed
     }
 
-    fn dial(&mut self, target: DialTarget, attachment: Option<AttachmentId>, addr: Option<&[u8]>) {
-        let decoded = match (target, attachment, addr) {
-            (DialTarget::Static(id), _, _) => self.dial.get(&id).cloned(),
-            (DialTarget::Peer(_), Some(attachment), Some(bytes)) => {
-                self.beaconing.as_ref().and_then(|beaconing| {
-                    beaconing
-                        .beacon
-                        .decode_addr(attachment_of(attachment), bytes)
-                })
-            }
-            (DialTarget::Peer(_), _, _) => None,
+    fn dial(&mut self, dial: Dial) {
+        let target = dial.target();
+        let decoded = match dial {
+            Dial::Static(id) => self.dial.get(&id).cloned(),
+            Dial::Peer {
+                attachment, addr, ..
+            } => self.beacon.decode_addr(attachment_of(attachment), &addr),
         };
         let Some(addr) = decoded else {
             warn!(
+                target: TARGET,
                 parent: &dial_span(target),
                 reason = Reason::NoAddress.as_str(),
                 "dial failed"
@@ -928,14 +1014,14 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         for (link, attached) in &mut self.links {
             let Attached {
                 lanes,
-                unsent,
+                unwritten,
                 span,
                 ..
             } = attached;
             while let Some((sending, bytes)) = self.core.poll_transmit(now, *link) {
                 progressed = true;
-                trace!(parent: &*span, len = bytes.len(), "frame queued");
-                unsent.fetch_add(1, Ordering::SeqCst);
+                trace!(target: TARGET, parent: &*span, len = bytes.len(), "frame queued");
+                unwritten.handed(bytes.len());
                 let queued = lanes
                     .get(&sending.lane())
                     .is_some_and(|outbox| outbox.frames.try_send((sending, bytes)).is_ok());
@@ -966,7 +1052,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
     fn diagnosed(&mut self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::Malformed { link } => {
-                warn!(parent: &self.link_span(link), reason = "malformed", "frame dropped");
+                warn!(
+                    target: TARGET,
+                    parent: &self.link_span(link),
+                    reason = "malformed",
+                    "frame dropped"
+                );
             }
             Diagnostic::Relayed {
                 src,
@@ -977,6 +1068,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             } => {
                 let named = Named::of(src, dst, class);
                 debug!(
+                    target: TARGET,
                     src = %named.src,
                     dst = %named.dst,
                     class = named.class,
@@ -1036,17 +1128,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 self.timed_out.insert(request, reason);
             }
             Diagnostic::Retransmitted { request, dst, link } => {
-                if let Some(span) = self.request_span(request) {
-                    debug!(parent: span, link = link.as_raw(), "request sent again");
-                } else {
-                    debug!(
-                        src = %self.core.node_id(),
-                        request = request.as_raw(),
-                        dst = %dst,
-                        link = link.as_raw(),
-                        "request sent again"
-                    );
-                }
+                self.retransmitted(request, dst, link);
             }
             Diagnostic::PublishDropped { .. }
             | Diagnostic::LsaReplaced { .. }
@@ -1065,6 +1147,26 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
+    fn retransmitted(&self, request: RequestId, dst: NodeId, link: LinkId) {
+        if let Some(span) = self.request_span(request) {
+            debug!(
+                target: TARGET,
+                parent: span,
+                link = link.as_raw(),
+                "request sent again"
+            );
+        } else {
+            debug!(
+                target: TARGET,
+                src = %self.core.node_id(),
+                request = request.as_raw(),
+                dst = %dst,
+                link = link.as_raw(),
+                "request sent again"
+            );
+        }
+    }
+
     fn pulled(&self, diagnostic: &Diagnostic) {
         match *diagnostic {
             Diagnostic::LsaRequested {
@@ -1072,7 +1174,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 held_seq,
                 link,
             } => {
-                debug!(parent: &self.link_span(link), origin = %origin, held_seq, "lsa requested");
+                debug!(
+                    target: TARGET,
+                    parent: &self.link_span(link),
+                    origin = %origin,
+                    held_seq,
+                    "lsa requested"
+                );
             }
             Diagnostic::LsaRequestAnswered {
                 origin,
@@ -1081,6 +1189,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 link,
             } => {
                 debug!(
+                    target: TARGET,
                     parent: &self.link_span(link),
                     origin = %origin,
                     held_seq,
@@ -1095,6 +1204,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 to,
             } => {
                 debug!(
+                    target: TARGET,
                     parent: &self.link_span(from),
                     origin = %origin,
                     held_seq,
@@ -1109,6 +1219,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 reason,
             } => {
                 debug!(
+                    target: TARGET,
                     parent: &self.link_span(link),
                     origin = %origin,
                     held_seq,
@@ -1148,19 +1259,26 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 seq,
                 peer,
                 reason,
-            } => {
-                let reason = publish_drop(reason);
-                if reason == Reason::FullQueue.as_str() {
-                    warn!(peer = %peer, origin = %origin, seq, reason, "publish dropped");
-                } else {
-                    debug!(peer = %peer, origin = %origin, seq, reason, "publish dropped");
-                }
-            }
+            } => publish_dropped(origin, seq, peer, reason),
             Diagnostic::LsaReplaced { origin, seq, peer } => {
-                debug!(peer = %peer, origin = %origin, seq, reason = "replaced", "lsa dropped");
+                debug!(
+                    target: TARGET,
+                    peer = %peer,
+                    origin = %origin,
+                    seq,
+                    reason = "replaced",
+                    "lsa dropped"
+                );
             }
             Diagnostic::LsaExpired { origin, seq, peer } => {
-                warn!(peer = %peer, origin = %origin, seq, reason = "expired", "lsa dropped");
+                warn!(
+                    target: TARGET,
+                    peer = %peer,
+                    origin = %origin,
+                    seq,
+                    reason = "expired",
+                    "lsa dropped"
+                );
             }
             Diagnostic::CopyReplaced {
                 src,
@@ -1196,6 +1314,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                 let span = self.link_span(link);
                 if requests + responses + notifications > 0 {
                     warn!(
+                        target: TARGET,
                         parent: &span,
                         frames,
                         requests,
@@ -1204,7 +1323,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                         "frames unsent at link end"
                     );
                 } else {
-                    debug!(parent: &span, frames, "frames unsent at link end");
+                    debug!(target: TARGET, parent: &span, frames, "frames unsent at link end");
                 }
             }
             Diagnostic::Malformed { .. }
@@ -1243,11 +1362,12 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             _ => None,
         };
         if let Some(span) = own {
-            debug!(parent: span, peer = %peer, reason, "request copy dropped");
+            debug!(target: TARGET, parent: span, peer = %peer, reason, "request copy dropped");
             return;
         }
         let named = Named::of(src, dst, class);
         debug!(
+            target: TARGET,
             peer = %peer,
             src = %named.src,
             dst = %named.dst,
@@ -1275,14 +1395,27 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let error = error.map(display);
         attached.span.record("reason", reason.as_str());
         if reason == Reason::FullQueue {
-            warn!(parent: &attached.span, reason = reason.as_str(), error, "link down");
+            warn!(
+                target: TARGET,
+                parent: &attached.span,
+                reason = reason.as_str(),
+                error,
+                "link down"
+            );
         } else {
-            info!(parent: &attached.span, reason = reason.as_str(), error, "link down");
+            info!(
+                target: TARGET,
+                parent: &attached.span,
+                reason = reason.as_str(),
+                error,
+                "link down"
+            );
         }
-        let handed = attached.unsent.swap(0, Ordering::SeqCst);
+        let handed = attached.unwritten.frames.swap(0, Ordering::SeqCst);
         if handed > 0 {
             self.frames_handed_at_link_end += handed;
             warn!(
+                target: TARGET,
                 parent: &attached.span,
                 frames = handed,
                 "frames handed to the link unsent at link end"
@@ -1295,7 +1428,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
 
 fn cannot_go_on(detail: impl Into<String>) -> RuntimeError {
     let error = RuntimeError::new(detail);
-    error!(%error, "the node cannot go on");
+    error!(target: TARGET, %error, "the node cannot go on");
     error
 }
 
@@ -1319,6 +1452,7 @@ async fn accept_loop<T: Transport>(
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
             Err(error) => warn!(
+                target: TARGET,
                 reason = Reason::Link(error.kind()).as_str(),
                 %error,
                 "accept failed"
@@ -1349,15 +1483,16 @@ async fn write_loop<L: LaneSender, S, R>(
     link: LinkId,
     mut sender: L,
     mut queue: mpsc::Receiver<(Sending, Vec<u8>)>,
-    unsent: Arc<AtomicU64>,
+    unwritten: Arc<Unwritten>,
     events: mpsc::Sender<Input<S, R>>,
 ) {
     while let Some((sending, message)) = queue.recv().await {
+        let len = message.len();
         if let Err(error) = sender.send(message).await {
             drop(events.send(Input::Down { link, error }).await);
             return;
         }
-        unsent.fetch_sub(1, Ordering::SeqCst);
+        unwritten.written(len);
         if events.send(Input::Sent { sending }).await.is_err() {
             return;
         }
@@ -1367,8 +1502,12 @@ async fn write_loop<L: LaneSender, S, R>(
 fn dial_span(target: DialTarget) -> Span {
     let kind = LinkKind::Dialed(target);
     match target {
-        DialTarget::Peer(peer) => info_span!("dial", peer = %peer, source = source(kind)),
-        DialTarget::Static(_) => info_span!("dial", peer = Empty, source = source(kind)),
+        DialTarget::Peer(peer) => {
+            info_span!(target: TARGET, "dial", peer = %peer, source = source(kind))
+        }
+        DialTarget::Static(_) => {
+            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
+        }
     }
 }
 
@@ -1393,6 +1532,7 @@ async fn dial_target<T: Transport>(
         }
         Err(error) => {
             warn!(
+                target: TARGET,
                 parent: &dial,
                 reason = Reason::Link(error.kind()).as_str(),
                 error = %error,
@@ -1414,6 +1554,7 @@ async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<A
         for (attachment, datagram) in batch {
             if let Err(error) = beacon.send(attachment, datagram).await {
                 warn!(
+                    target: TARGET,
                     attachment = attachment.index(),
                     reason = Reason::Link(error.kind()).as_str(),
                     %error,
@@ -1428,6 +1569,7 @@ async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, every_ms: u
     loop {
         if let Err(error) = beacon.rescan().await {
             warn!(
+                target: TARGET,
                 reason = Reason::Link(error.kind()).as_str(),
                 %error,
                 "beacon rescan failed"
@@ -1447,6 +1589,7 @@ async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<
             }
             Err(error) if error.kind() == LinkErrorKind::Closed => return,
             Err(error) => warn!(
+                target: TARGET,
                 reason = Reason::Link(error.kind()).as_str(),
                 %error,
                 "beacon receive failed"

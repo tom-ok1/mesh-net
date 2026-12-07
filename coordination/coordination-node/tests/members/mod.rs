@@ -2,7 +2,7 @@
 //! and the node of seed `[n; 32]` is numbered `n`; its record is signed by a test
 //! issuer.
 
-use messaging_node::{Issuer, LinkConfig, MemberRecord, MeshId, NodeId, public_key};
+use messaging_node::{Issuer, MemberRecord, MeshConfig, MeshId, NodeId, public_key};
 
 /// The mesh every test node is a member of.
 pub(crate) const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
@@ -31,8 +31,8 @@ pub(crate) fn records(seeds: &[[u8; 32]]) -> Vec<MemberRecord> {
 }
 
 /// The node of `seed`, a member with the nodes of `others`.
-pub(crate) fn link_config(seed: [u8; 32], others: &[[u8; 32]]) -> LinkConfig<usize> {
+pub(crate) fn mesh_config(seed: [u8; 32], others: &[[u8; 32]]) -> MeshConfig {
     let mut seeds = others.to_vec();
     seeds.push(seed);
-    LinkConfig::new(seed, MESH, issuer(), records(&seeds))
+    MeshConfig::new(seed, MESH, issuer(), records(&seeds))
 }
