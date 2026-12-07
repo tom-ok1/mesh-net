@@ -67,10 +67,11 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Outcome {
 }
 
 /// Every `.rs` file and `Cargo.toml` of `rev`, or without one of the working tree,
-/// tracked or not (ignored files aside), by its path from the root.
+/// tracked or not (ignored files aside), by its path from the root. Read as text
+/// whatever `.gitattributes` says: a file it marks binary still has its tests.
 fn sources(root: &Path, rev: Option<&str>) -> Result<BTreeMap<String, String>, Failure> {
     let mut command = Command::new("git");
-    command.args(["grep", "-z", "-I", "--full-name", "-e", ""]);
+    command.args(["grep", "-z", "--text", "--full-name", "-e", ""]);
     match rev {
         Some(rev) => command.arg(rev),
         None => command.arg("--untracked"),
