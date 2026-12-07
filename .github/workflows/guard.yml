@@ -1,7 +1,10 @@
 name: guard
 
-# R-101: a pull request that removes or ignores tests fails here until a human
-# labels it `weakening-approved`. A workflow of its own, so that a label runs
+# R-101: a pull request that removes, ignores or switches off a test fails here until a
+# human labels it `weakening-approved`. The label approves the head it is added on: the
+# run of that label records the approval as the status `guard/weakening-approved` of
+# that commit, and a run accepts the label only on a head with that status, so a push
+# after the approval is checked again. A workflow of its own, so that a label runs
 # this job again and not the whole of ci.
 on:
   pull_request:
@@ -9,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 concurrency:
   group: guard-${{ github.ref }}
@@ -19,15 +23,42 @@ env:
 
 jobs:
   guard:
-    if: ${{ !contains(github.event.pull_request.labels.*.name, 'weakening-approved') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Record the approval of this head
+        if: github.event.action == 'labeled' && github.event.label.name == 'weakening-approved'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA"
+          -f state=success -f context=guard/weakening-approved
+          -f description="A human approved what this commit removes or ignores (R-101)"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo xtask guard
-        run: cargo xtask guard --base ${{ github.event.pull_request.base.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'weakening-approved') }}
+        run: |
+          if cargo xtask guard --base "$BASE_SHA"; then
+            exit 0
+          fi
+          approval=$(gh api "repos/$REPO/commits/$HEAD_SHA/statuses" \
+            --jq 'map(select(.context == "guard/weakening-approved"))[0].state // ""')
+          if [ "$LABELED" = true ] && [ "$approval" = success ]; then
+            echo "R-101: a human approved this for $HEAD_SHA with the label weakening-approved."
+            exit 0
+          fi
+          echo "R-101: the label weakening-approved approves only the head it is added on."
+          echo "To approve $HEAD_SHA, a human removes the label and adds it again."
+          exit 1
