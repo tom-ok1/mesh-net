@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let rust_log = std::env::var("RUST_LOG").ok();
     match cli::parse(std::env::args().skip(1))? {
         Command::Help => writeln!(std::io::stdout().lock(), "{}", cli::USAGE)?,
         Command::PublicKey { seed_file } => {
@@ -25,7 +26,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let key = cli::key_text(&keys::generate(&out)?);
             writeln!(std::io::stdout().lock(), "{key}")?;
         }
-        Command::CheckConfig(args) => check(&config::load(args)?)?,
+        Command::CheckConfig(args) => check(&config::load(args, rust_log.as_deref())?)?,
         Command::Status(target) => {
             let socket = match target {
                 StatusTarget::Socket(socket) => socket,
@@ -36,7 +37,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let status = status::fetch(&socket).await?;
             write!(std::io::stdout().lock(), "{}", status::render(&status))?;
         }
-        Command::Run(args) => self::run(config::load(args)?, Stop::catch()?).await?,
+        Command::Run(args) => {
+            self::run(config::load(args, rust_log.as_deref())?, Stop::catch()?).await?;
+        }
     }
     Ok(())
 }
@@ -91,9 +94,8 @@ impl Stop {
 }
 
 fn log_filter(run: &Run) -> Result<EnvFilter, Failure> {
-    let rust_log = std::env::var("RUST_LOG").ok();
-    let filter = run.log_filter(rust_log.as_deref());
-    EnvFilter::try_new(filter.directives).map_err(|e| failed(filter.said_by, &e))
+    let filter = &run.log_filter;
+    EnvFilter::try_new(&filter.directives).map_err(|e| failed(filter.said_by, &e))
 }
 
 fn install_logs(run: &Run) -> Result<(), Failure> {

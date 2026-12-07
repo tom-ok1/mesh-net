@@ -5,7 +5,7 @@ use coordination_node::{Issuer, MemberRecord, MeshId, NodeId, public_key};
 
 use crate::Failure;
 use crate::members::{parse_members, record};
-use crate::settings::LogFormat;
+use crate::settings::{Layer, LogFilter, LogFormat};
 use crate::text::{bytes32, hex};
 
 pub const USAGE: &str = "\
@@ -81,17 +81,7 @@ pub enum StatusTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunArgs {
     pub config: Option<PathBuf>,
-    pub seed_file: Option<PathBuf>,
-    pub listen: Option<SocketAddr>,
-    pub socket: Option<PathBuf>,
-    pub mesh: Option<MeshId>,
-    pub issuer: Option<[u8; 32]>,
-    pub members: Vec<MemberRecord>,
-    pub members_files: Vec<PathBuf>,
-    pub dial: Vec<SocketAddr>,
-    pub discover: Option<bool>,
-    pub log_filter: Option<String>,
-    pub log_format: Option<LogFormat>,
+    pub flags: Layer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,17 +99,7 @@ pub struct Issue {
 struct Flags {
     config: Option<PathBuf>,
     out: Option<PathBuf>,
-    seed_file: Option<PathBuf>,
-    listen: Option<SocketAddr>,
-    socket: Option<PathBuf>,
-    mesh: Option<MeshId>,
-    issuer: Option<[u8; 32]>,
-    members: Vec<MemberRecord>,
-    members_files: Vec<PathBuf>,
-    dial: Vec<SocketAddr>,
-    discover: Option<bool>,
-    log_filter: Option<String>,
-    log_format: Option<LogFormat>,
+    layer: Layer,
     issuer_seed_file: Option<PathBuf>,
     node: Option<NodeId>,
     key: Option<[u8; 32]>,
@@ -166,20 +146,26 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         match flag.as_str() {
             "--config" => flags.config = Some(PathBuf::from(value()?)),
             "--out" => flags.out = Some(PathBuf::from(value()?)),
-            "--seed-file" => flags.seed_file = Some(PathBuf::from(value()?)),
-            "--listen" => flags.listen = Some(address(&value()?)?),
-            "--socket" => flags.socket = Some(PathBuf::from(value()?)),
-            "--mesh" => flags.mesh = Some(mesh(&value()?)?),
-            "--issuer" => flags.issuer = Some(key(&flag, &value()?)?),
+            "--seed-file" => flags.layer.seed_file = Some(PathBuf::from(value()?)),
+            "--listen" => flags.layer.listen = Some(address(&value()?)?),
+            "--socket" => flags.layer.socket = Some(PathBuf::from(value()?)),
+            "--mesh" => flags.layer.mesh = Some(mesh(&value()?)?),
+            "--issuer" => flags.layer.issuer = Some(key(&flag, &value()?)?),
             "--member" => flags
+                .layer
                 .members
                 .push(record(&value()?).map_err(|e| usage(&e.to_string()))?),
-            "--members-file" => flags.members_files.push(PathBuf::from(value()?)),
-            "--dial" => flags.dial.push(address(&value()?)?),
-            "--discover" => flags.discover = Some(true),
-            "--no-discover" => flags.discover = Some(false),
-            "--log-filter" => flags.log_filter = Some(value()?),
-            "--log-format" => flags.log_format = Some(format(&value()?)?),
+            "--members-file" => flags.layer.members_files.push(PathBuf::from(value()?)),
+            "--dial" => flags.layer.dial.push(address(&value()?)?),
+            "--discover" => flags.layer.discover = Some(true),
+            "--no-discover" => flags.layer.discover = Some(false),
+            "--log-filter" => {
+                flags.layer.log_filter = Some(LogFilter {
+                    said_by: "--log-filter",
+                    directives: value()?,
+                });
+            }
+            "--log-format" => flags.layer.log_format = Some(format(&value()?)?),
             "--issuer-seed-file" => flags.issuer_seed_file = Some(PathBuf::from(value()?)),
             "--node" => flags.node = Some(node(&value()?)?),
             "--key" => flags.key = Some(key(&flag, &value()?)?),
@@ -202,7 +188,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         }
         Some("status") => {
             flags.only("status", &["--socket", "--config"])?;
-            match (flags.socket, flags.config) {
+            match (flags.layer.socket, flags.config) {
                 (Some(socket), _) => Ok(Command::Status(StatusTarget::Socket(socket))),
                 (None, Some(config)) => Ok(Command::Status(StatusTarget::Config(config))),
                 (None, None) => Err(usage("status needs --socket or --config")),
@@ -211,7 +197,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
         Some("public-key") => {
             flags.only("public-key", &["--seed-file"])?;
             Ok(Command::PublicKey {
-                seed_file: required(flags.seed_file, "--seed-file")?,
+                seed_file: required(flags.layer.seed_file, "--seed-file")?,
             })
         }
         Some("issue") => issue(flags),
@@ -242,17 +228,7 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
     )?;
     Ok(RunArgs {
         config: flags.config,
-        seed_file: flags.seed_file,
-        listen: flags.listen,
-        socket: flags.socket,
-        mesh: flags.mesh,
-        issuer: flags.issuer,
-        members: flags.members,
-        members_files: flags.members_files,
-        dial: flags.dial,
-        discover: flags.discover,
-        log_filter: flags.log_filter,
-        log_format: flags.log_format,
+        flags: flags.layer,
     })
 }
 
@@ -271,7 +247,7 @@ fn issue(flags: Flags) -> Result<Command, Failure> {
     )?;
     Ok(Command::Issue(Issue {
         issuer_seed_file: required(flags.issuer_seed_file, "--issuer-seed-file")?,
-        mesh: required(flags.mesh, "--mesh")?,
+        mesh: required(flags.layer.mesh, "--mesh")?,
         node: required(flags.node, "--node")?,
         key: required(flags.key, "--key")?,
         ledger: required(flags.ledger, "--ledger")?,
@@ -400,7 +376,7 @@ mod tests {
     fn taken(line: &str) -> Result<Command, Failure> {
         let command = parse(args(line))?;
         if let Command::Run(run) | Command::CheckConfig(run) = &command {
-            crate::config::load(run.clone())?;
+            crate::config::load(run.clone(), None)?;
         }
         Ok(command)
     }
@@ -452,19 +428,22 @@ mod tests {
         assert_eq!(
             parse(args(&line)),
             Ok(Command::Run(RunArgs {
-                seed_file: Some("/s".into()),
-                listen: Some("[::]:7300".parse().unwrap()),
-                socket: Some("/m.sock".into()),
-                mesh: Some(mesh_id()),
-                issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
-                members: vec![a, b],
-                members_files: vec!["/members".into()],
-                dial: vec![
-                    "10.0.0.1:7300".parse().unwrap(),
-                    "[::1]:7301".parse().unwrap()
-                ],
-                discover: Some(false),
-                ..RunArgs::default()
+                config: None,
+                flags: Layer {
+                    seed_file: Some("/s".into()),
+                    listen: Some("[::]:7300".parse().unwrap()),
+                    socket: Some("/m.sock".into()),
+                    mesh: Some(mesh_id()),
+                    issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
+                    members: vec![a, b],
+                    members_files: vec!["/members".into()],
+                    dial: vec![
+                        "10.0.0.1:7300".parse().unwrap(),
+                        "[::1]:7301".parse().unwrap()
+                    ],
+                    discover: Some(false),
+                    ..Layer::default()
+                },
             }))
         );
     }
@@ -479,8 +458,14 @@ mod tests {
         let Ok(Command::Run(run)) = parse(args(&line)) else {
             panic!("not a run");
         };
-        assert_eq!(run.log_filter.as_deref(), Some("meshd=debug,warn"));
-        assert_eq!(run.log_format, Some(LogFormat::Json));
+        assert_eq!(
+            run.flags.log_filter,
+            Some(LogFilter {
+                said_by: "--log-filter",
+                directives: "meshd=debug,warn".to_owned()
+            })
+        );
+        assert_eq!(run.flags.log_format, Some(LogFormat::Json));
     }
 
     #[test]
@@ -498,9 +483,11 @@ mod tests {
             parse(args(line)),
             Ok(Command::CheckConfig(RunArgs {
                 config: Some("m.toml".into()),
-                listen: Some("[::]:7301".parse().unwrap()),
-                discover: Some(true),
-                ..RunArgs::default()
+                flags: Layer {
+                    listen: Some("[::]:7301".parse().unwrap()),
+                    discover: Some(true),
+                    ..Layer::default()
+                },
             }))
         );
     }
@@ -713,9 +700,9 @@ mod tests {
         let Ok(Command::Run(taken)) = parse(args(&repeated)) else {
             panic!("{repeated}");
         };
-        assert_eq!(taken.dial.len(), 2);
-        assert_eq!(taken.members_files.len(), 2);
-        assert_eq!(taken.discover, Some(true));
+        assert_eq!(taken.flags.dial.len(), 2);
+        assert_eq!(taken.flags.members_files.len(), 2);
+        assert_eq!(taken.flags.discover, Some(true));
     }
 
     #[test]
