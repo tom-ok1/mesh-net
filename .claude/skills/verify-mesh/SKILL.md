@@ -217,7 +217,8 @@ cannot open a channel). The netns run plays `nominal` on `clear`, `limited-64k`,
 with and every return of contact; N6 on the peak memory (`VmHWM`) each node
 process records with its samples.
 
-Where things are: scenarios, profiles, checkers and the matrix in
+Where things are: scenarios, profiles and checkers in
+`coordination/coordination-ddil/src/`; the matrix in
 `coordination/coordination-node/tests/ddil/`; the node and the harness in
 `coordination/coordination-node/examples/`; the shaped radio in
 `messaging/messaging-link-memory/`; the commands in `xtask/src/ddil.rs`.

@@ -58,6 +58,7 @@ model ← messaging-proto (Counters), messaging-runtime and messaging-node (the 
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
 | coordination-node | The composition: `start(Config)` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Only coordination-node's `ddil` test target and its netns example depend on it | coordination-node, messaging-node |
 
 ```
 model           ← coordination-proto ← coordination-sim
@@ -66,6 +67,7 @@ model           ← coordination-sim, coordination-node
 messaging-sim   ← coordination-sim
 messaging-node  ← coordination-node
 messaging-link-memory ⇠ coordination-node   (dev dependency only)
+coordination-node, messaging-node ← coordination-ddil ⇠ coordination-node   (dev dependency only: the ddil test and example)
 ```
 
 An application of the coordination layer depends on coordination-node only and starts
@@ -363,9 +365,9 @@ preference crosses the wire.
 
 What each part promises on denied, disrupted, intermittent and limited links is a
 row with an id (L2, N5, T8, ...), defined by its checker in
-`coordination/coordination-node/tests/ddil/checkers.rs` and the tests that name it;
+`coordination/coordination-ddil/src/checkers.rs` and the tests that name it;
 a row that is a bound has its number in `Bounds` there. Two runs check the rows. Both runs play the same
-scenarios (`coordination/coordination-node/tests/ddil/`) and judge them with the same
+scenarios (`coordination/coordination-ddil/src/scenarios.rs`) and judge them with the same
 checkers, which read only what an application saw, and both compare their verdicts
 with `harness/ddil-expectations.txt`.
 
