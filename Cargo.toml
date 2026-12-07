@@ -56,7 +56,7 @@ protox = { version = "0.10.0", default-features = false }
 async-stream = "0.3.6"
 serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 tokio-stream = { version = "0.1.19", default-features = false }
 
 [workspace.lints.rust]
