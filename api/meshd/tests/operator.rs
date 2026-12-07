@@ -635,3 +635,61 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
     );
     Ok(())
 }
+
+/// How many notices messaging-runtime holds for whoever reads them; a notice past it
+/// that no one has read is counted in `notices_dropped`.
+const NOTICE_QUEUE: u64 = 64;
+
+const ONE_NEIGHBOUR: &str = "
+[discovery]
+enabled = false
+max_neighbors = 1
+";
+
+const REDIAL_AT_ONCE: &str = "
+[discovery]
+enabled = false
+backoff_min_ms = 5
+backoff_max_ms = 20
+probe_max_ms = 20
+";
+
+/// A meshd whose neighbour limit is one, dialed by two others: it
+/// refuses the links of the one it does not keep each time that one dials again,
+/// logs each refusal, and counts none of them as a notice dropped, however many
+/// more than its notice queue holds there are.
+#[tokio::test]
+async fn a_meshd_at_its_neighbour_limit_logs_each_refusal_and_drops_no_notice() -> TestResult {
+    let dir = Scratch::new("limit")?;
+    dir.admit("a", 1).await?;
+    dir.admit("b", 2).await?;
+    dir.admit("c", 3).await?;
+
+    let a_config = dir.config("a", "", ONE_NEIGHBOUR)?;
+    let mut a = Daemon::run(&["--config", &a_config], None)?;
+    let a_listens = a.listen().await?;
+
+    let dial = format!("dial = [\"{a_listens}\"]");
+    let mut dialers = Vec::new();
+    for name in ["b", "c"] {
+        let config = dir.config(name, &dial, REDIAL_AT_ONCE)?;
+        dialers.push(Daemon::run(&["--config", &config], Some("error"))?);
+    }
+
+    let socket = dir.path("a.sock");
+    let counted = tokio::time::timeout(DEADLINE, async {
+        loop {
+            a.line_with(&["WARN", "link refused"]).await?;
+            let status = meshd::status::fetch(Path::new(&socket)).await?;
+            let messaging = status.messaging.unwrap_or_default();
+            if messaging.links_refused > NOTICE_QUEUE {
+                return Ok::<_, Box<dyn std::error::Error>>(messaging);
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("A never refused more than {NOTICE_QUEUE} links"))??;
+    assert_eq!(counted.notices_dropped, 0, "{counted:?}");
+    drop(dialers);
+    Ok(())
+}
