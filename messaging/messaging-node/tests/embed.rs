@@ -138,6 +138,12 @@ async fn a_record_another_issuer_signed_is_refused_and_named() {
     assert!(err.to_string().contains("node 2 revision 1"), "{err}");
 }
 
+/// A port no socket holds now, for beacons that must share one.
+#[cfg(target_os = "macos")]
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::UdpSocket::bind("[::]:0")?.local_addr()?.port())
+}
+
 #[cfg(target_os = "macos")]
 fn on_lo0(
     seed: [u8; 32],
@@ -156,7 +162,7 @@ fn on_lo0(
 #[tokio::test(flavor = "current_thread")]
 async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and_reported()
 -> TestResult {
-    let beacon_port = 7_731;
+    let beacon_port = free_port()?;
     let seeds = [[21; 32], [22; 32], [23; 32]];
     let ids: Vec<NodeId> = (1..=3).map(NodeId::from_raw).collect();
     let members = records(
