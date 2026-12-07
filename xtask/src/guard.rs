@@ -920,21 +920,50 @@ enum Token<'a> {
     Punct(char),
 }
 
-/// The tokens of Rust source, a shebang line and comments left out. Enough of the lexer
-/// to find attributes, items and brackets: strings, raw strings, characters and
-/// lifetimes are literals.
+/// The tokens of Rust source, a byte order mark, a shebang line and comments left out.
+/// Enough of the lexer to find attributes, items and brackets: strings, raw strings,
+/// characters and lifetimes are literals.
 fn tokens(text: &str) -> Vec<Token<'_>> {
-    lex(text, shebang_end(text))
+    lex(text, code_start(text))
 }
 
-/// Where the code of a file starts: after its first line if that is a shebang, a `#!`
-/// that the `[` of an inner attribute does not follow.
-fn shebang_end(text: &str) -> usize {
-    match text.strip_prefix("#!") {
-        Some(rest) if lex(rest, 0).first() != Some(&Token::Punct('[')) => {
-            text.find('\n').unwrap_or(text.len())
+/// Where the code of a file starts, as rustc reads it: after a byte order mark, then
+/// after the first line if that is a shebang, a `#!` that the `[` of an inner attribute
+/// does not follow past whitespace and comments. A doc comment there is not skipped: it
+/// makes the line a shebang.
+fn code_start(text: &str) -> usize {
+    let code = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = text.len() - code.len();
+    match code.strip_prefix("#!") {
+        Some(rest) if !past_plain_comments(rest).starts_with('[') => {
+            bom + 2 + rest.lines().next().unwrap_or_default().len()
         }
-        _ => 0,
+        _ => bom,
+    }
+}
+
+/// `text` past whitespace and the comments that are not doc comments: `///` and `//!`
+/// are doc comments, `////` is not; `/**` and `/*!` are, `/***` and `/**/` are not.
+fn past_plain_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(is_space);
+        if let Some(comment) = text.strip_prefix("//") {
+            if comment.starts_with('!') || (comment.starts_with('/') && !comment.starts_with("//"))
+            {
+                return text;
+            }
+            text = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = text.strip_prefix("/*") {
+            let outer = comment
+                .strip_prefix('*')
+                .is_some_and(|rest| !rest.starts_with(['*', '/']));
+            if comment.starts_with('!') || outer {
+                return text;
+            }
+            text = &text[block_comment_end(text.as_bytes(), 0)..];
+        } else {
+            return text;
+        }
     }
 }
 
@@ -984,23 +1013,7 @@ fn lex(text: &str, mut i: usize) -> Vec<Token<'_>> {
                     i += 1;
                 }
             }
-            b'/' if at(i + 1) == b'*' => {
-                let mut depth = 0usize;
-                while i < bytes.len() {
-                    if at(i) == b'/' && at(i + 1) == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if at(i) == b'*' && at(i + 1) == b'/' {
-                        depth -= 1;
-                        i += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
+            b'/' if at(i + 1) == b'*' => i = block_comment_end(bytes, i),
             b'"' => {
                 i = string_end(bytes, i + 1);
                 tokens.push(Token::Literal(&text[start..i]));
@@ -1051,6 +1064,28 @@ fn lex(text: &str, mut i: usize) -> Vec<Token<'_>> {
         }
     }
     tokens
+}
+
+/// The end of the block comment that opens at `i`, with the comments nested in it.
+fn block_comment_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes.get(i..i + 2) {
+            Some(b"/*") => {
+                depth += 1;
+                i += 2;
+            }
+            Some(b"*/") => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
 }
 
 /// The end of a string whose contents start at `i`.
