@@ -166,7 +166,6 @@ pub struct LinkConfig<A> {
     pub neighbours: PeeringConfig,
     pub protocol: Config,
     pub runtime: RuntimeConfig,
-    pub link_send_window: u64,
 }
 
 impl<A> LinkConfig<A> {
@@ -181,7 +180,6 @@ impl<A> LinkConfig<A> {
             neighbours: PeeringConfig::default(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
-            link_send_window: DEFAULT_SEND_WINDOW,
         }
     }
 }
