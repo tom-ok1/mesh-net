@@ -31,9 +31,10 @@ pub mod netem;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
+use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
+use model_testkit::running::{Running, Source};
 use netem::Relay;
 
 const RATE_BPS: u64 = 9_600;
@@ -43,7 +44,6 @@ const ROOMY_BODY: usize = 16 * 1024;
 const FAST_PLAYED: Duration = Duration::from_secs(15);
 const FAST_WORST_PUBLISH: Duration = Duration::from_secs(2);
 const STEP_MS: u64 = 250;
-const STEP: Duration = Duration::from_millis(STEP_MS);
 const STEPS_PER_SECOND: u64 = 4;
 const PATIENCE: Duration = Duration::from_secs(30);
 const STAMP: usize = 8;
@@ -59,7 +59,7 @@ struct Load {
     topics: usize,
     body: usize,
     every_steps: u64,
-    step: Duration,
+    step_ms: u64,
     played: Duration,
     notification: Option<usize>,
 }
@@ -74,7 +74,7 @@ fn nominal_at_9k6() -> Load {
         topics: 4,
         body: 200,
         every_steps: STEPS_PER_SECOND,
-        step: STEP,
+        step_ms: STEP_MS,
         played: Duration::from_mins(1),
         notification: None,
     }
@@ -91,14 +91,14 @@ fn large_bodies_250_ms_away(body: usize) -> Load {
         topics: 1,
         body,
         every_steps: STEPS_PER_SECOND,
-        step: STEP,
+        step_ms: STEP_MS,
         played: Duration::from_secs(20),
         notification: None,
     }
 }
 
 /// A path of `rate_bps` each way, and from each node bodies of [`ROOMY_BODY`] bytes
-/// that add up to `share_percent` of the rate, published every [`STEP`] at
+/// that add up to `share_percent` of the rate, published every [`STEP_MS`] at
 /// [`SLOWER_BPS`] and in proportion more often at a higher rate, so that a step's
 /// publishes stay well within the megabyte of publishes a link queues
 /// (`LINK_PUBLISH_BYTES`) whatever the rate.
@@ -114,7 +114,7 @@ fn with_room(rate_bps: u64, share_percent: u64) -> Load {
         topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
         body: ROOMY_BODY,
         every_steps: 1,
-        step: Duration::from_millis(step_ms),
+        step_ms,
         played: FAST_PLAYED,
         notification: None,
     }
@@ -207,7 +207,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                 if (0..2).all(|node| adjacent(&running, ids, node)) {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
-                running.advance(STEP).await?;
+                running.advance(STEP_MS).await?;
             }
         };
         tokio::time::timeout(PATIENCE, linked).await??;
@@ -238,7 +238,7 @@ async fn play(load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            let steps_a_second = Duration::from_secs(1).as_millis() / load.step.as_millis();
+            let steps_a_second = u128::from(1_000 / load.step_ms);
             if u128::from(step) % (2 * steps_a_second) == 1 {
                 for node in 0..2 {
                     if let Some(n) = running.nodes.get_mut(node) {
@@ -247,13 +247,13 @@ async fn play(load: Load) -> TestResult<Seen> {
                 }
             }
             step += 1;
-            running.advance(load.step).await?;
+            running.advance(load.step_ms).await?;
             for node in 0..2 {
                 if !adjacent(&running, ids, node) {
                     seen.adjacency_lost
                         .push((node, air.elapsed().saturating_sub(seen.up_at)));
                 }
-                while let Some(delivery) = running.delivery(node, Duration::ZERO).await? {
+                while let Some(delivery) = running.delivery(node, 0).await? {
                     if node == 1 && Some(delivery.payload.len()) == load.notification {
                         seen.notification_at = Some(air.elapsed().saturating_sub(seen.up_at));
                     }

@@ -858,6 +858,7 @@ dependencies = [
  "messaging-runtime",
  "messaging-wire",
  "model",
+ "model-testkit",
  "tokio",
 ]
 

@@ -6,11 +6,12 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Delivery, MESH, Running, Source, TestResult, issuer, records};
+use common::{MESH, TestResult, issuer, records};
 use messaging_node::{Discovery, Issuer, NodeConfig, NodeId, Pattern, Topic};
+use model_testkit::running::{Delivery, Running, Source};
 
-const PROBE: Duration = Duration::from_millis(200);
-const WAIT: Duration = Duration::from_secs(10);
+const PROBE_MS: u64 = 200;
+const WAIT_MS: u64 = 10_000;
 
 /// Whether `from` is a publish on `topic`.
 fn published_on(from: &Source, topic: &Topic) -> bool {
@@ -21,7 +22,7 @@ fn published_on(from: &Source, topic: &Topic) -> bool {
 async fn after_probes(running: &mut Running, i: usize, probe: &Topic) -> TestResult<Delivery> {
     loop {
         let delivery = running
-            .delivery(i, WAIT)
+            .delivery(i, WAIT_MS)
             .await?
             .ok_or("nothing was delivered")?;
         if !published_on(&delivery.from, probe) {
@@ -65,14 +66,14 @@ async fn embedded_nodes_publish_and_send_to_each_other() -> TestResult {
         // A publish before the link is up reaches nobody: probe until one arrives.
         loop {
             running.nodes[a].publish(probe.clone(), b"probe".to_vec())?;
-            let got = running.delivery(b, PROBE).await?;
+            let got = running.delivery(b, PROBE_MS).await?;
             if got.is_some_and(|d| published_on(&d.from, &probe)) {
                 break;
             }
         }
         // A route lags the link by up to the LSA hold-down.
         while !running.nodes[a].status().reachable.contains(&id_b) {
-            running.advance(PROBE).await?;
+            running.advance(PROBE_MS).await?;
         }
         running.nodes[a].publish(Topic::new(b"six".to_vec())?, b"to nobody".to_vec())?;
         running.nodes[a].publish(topic.clone(), b"to subscribers".to_vec())?;
@@ -188,11 +189,11 @@ async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and
     running.start(first.node);
     let driver = async {
         while running.nodes[0].status().adjacent != vec![ids[1]] {
-            running.advance(PROBE).await?;
+            running.advance(PROBE_MS).await?;
         }
         running.start(late.node);
         let notice = loop {
-            running.advance(PROBE).await?;
+            running.advance(PROBE_MS).await?;
             if let Ok(notice) = tokio::time::timeout(Duration::ZERO, full_notices.next()).await {
                 break notice.ok_or("notices ended")?;
             }
@@ -209,7 +210,7 @@ async fn nodes_on_lo0_find_each_other_and_a_link_beyond_the_limit_is_refused_and
                 assert!(status.links_refused >= 1, "{status:?}");
                 break;
             }
-            running.advance(PROBE).await?;
+            running.advance(PROBE_MS).await?;
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     };

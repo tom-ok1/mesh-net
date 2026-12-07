@@ -18,6 +18,7 @@ messaging-wire.workspace = true
 
 [dev-dependencies]
 messaging-link-memory.workspace = true
+model-testkit.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "net", "test-util"] }
 
 [lints]

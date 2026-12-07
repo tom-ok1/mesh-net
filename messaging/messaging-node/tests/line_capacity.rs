@@ -24,9 +24,10 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
+use common::{MESH, TestResult, issuer, records};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{Discovery, NodeConfig, NodeId, Pattern, Topic};
+use model_testkit::running::{Running, Source};
 use netem::Relay;
 
 const NODES: usize = 3;
@@ -34,7 +35,6 @@ const ENDS: [usize; 2] = [0, NODES - 1];
 const SLOWER_BPS: u64 = 10_000_000;
 const FASTER_BPS: u64 = 100_000_000;
 const STEP_MS: u64 = 250;
-const STEP: Duration = Duration::from_millis(STEP_MS);
 const PATIENCE: Duration = Duration::from_secs(30);
 const PLAYED: Duration = Duration::from_secs(15);
 const STAMP: usize = 8;
@@ -49,12 +49,12 @@ const BODY: usize = 16 * 1024;
 struct Load {
     topics: usize,
     body: usize,
-    step: Duration,
+    step_ms: u64,
 }
 
 impl Load {
     /// Bodies of [`BODY`] bytes that add up to `share_percent` of `rate_bps` each way,
-    /// published every [`STEP`] at [`SLOWER_BPS`] and in proportion more often at a
+    /// published every [`STEP_MS`] at [`SLOWER_BPS`] and in proportion more often at a
     /// higher rate, so that a step's publishes stay well within the megabyte of
     /// publishes a link queues (`LINK_PUBLISH_BYTES`) whatever the rate.
     fn share_of(rate_bps: u64, share_percent: u64) -> Self {
@@ -64,7 +64,7 @@ impl Load {
         Self {
             topics: usize::try_from(a_step / body).unwrap_or(usize::MAX),
             body: BODY,
-            step: Duration::from_millis(step_ms),
+            step_ms,
         }
     }
 }
@@ -179,7 +179,7 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
                 if lost_adjacency(&running).is_none() && ends_reach_each_other(&running) {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 }
-                running.advance(STEP).await?;
+                running.advance(STEP_MS).await?;
             }
         };
         tokio::time::timeout(PATIENCE, linked).await??;
@@ -198,13 +198,13 @@ async fn play(rate_bps: u64, load: Load) -> TestResult<Seen> {
                     }
                 }
             }
-            running.advance(load.step).await?;
+            running.advance(load.step_ms).await?;
             if let Some(node) = lost_adjacency(&running) {
                 seen.adjacency_lost
                     .push((node, air.elapsed().saturating_sub(seen.up_at)));
             }
             for (&end, last) in ENDS.iter().zip(&mut last_heard) {
-                while let Some(delivery) = running.delivery(end, Duration::ZERO).await? {
+                while let Some(delivery) = running.delivery(end, 0).await? {
                     if let Source::Published { .. } = delivery.from {
                         let sent = delivery
                             .payload
@@ -315,7 +315,7 @@ async fn measure() -> TestResult {
                 rate_bps / 1_000_000,
                 load.topics,
                 load.body,
-                load.step.as_millis(),
+                load.step_ms,
                 heard_each_way(&seen, load),
                 seen.publishes,
                 seen.offered,

@@ -25,8 +25,9 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::{MESH, Running, Source, TestResult, issuer, records};
+use common::{MESH, TestResult, issuer, records};
 use messaging_node::{DEFAULT_SEND_WINDOW, Discovery, NodeConfig, NodeId};
+use model_testkit::running::{Running, Source};
 use netem::WIRE_OVERHEAD;
 use tokio::net::UdpSocket;
 
@@ -35,7 +36,7 @@ const PAYLOAD: usize = 1_000;
 const WINDOW: u64 = 2 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_536;
 const PATIENCE: Duration = Duration::from_secs(30);
-const TURN: Duration = Duration::from_millis(1);
+const TURN_MS: u64 = 1;
 const RESOLUTION: Duration = Duration::from_millis(1);
 const WARM_UP: Duration = Duration::from_secs(5);
 const MEASURED: Duration = Duration::from_secs(10);
@@ -314,7 +315,7 @@ impl Load {
                 }
                 self.sent += u64::try_from(PAYLOAD)?;
             }
-            while let Some(delivery) = running.delivery(1, TURN).await? {
+            while let Some(delivery) = running.delivery(1, TURN_MS).await? {
                 if let Source::Notified { .. } = delivery.from {
                     let len = u64::try_from(delivery.payload.len())?;
                     self.handed += len;
@@ -357,7 +358,7 @@ async fn load_for(
 async fn drive(running: &mut Running, to: NodeId, relayed: Option<&Relayed>) -> TestResult<Seen> {
     tokio::time::timeout(PATIENCE, async {
         while !adjacent(running, to) {
-            running.advance(TURN).await?;
+            running.advance(TURN_MS).await?;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })
