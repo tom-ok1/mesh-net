@@ -20,6 +20,13 @@ env:
   CI: "true"
 
 jobs:
+  # ci.yml on the tagged commit, with the jobs a push to main runs: nothing is
+  # released from a commit that does not pass them. A run by hand releases nothing,
+  # so it skips this.
+  ci:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
   # meshd for one target, built on a runner of that architecture, so nothing is
   # cross-compiled, and on the oldest Ubuntu the runners offer, whose glibc is the
   # oldest the binary then asks for.
@@ -37,7 +44,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       # A pushed tag has to be the version of the workspace; a run by hand names none.
@@ -53,7 +60,7 @@ jobs:
           tar -xzf ./*.tar.gz -C unpacked --strip-components=1
           ls -lR unpacked
           unpacked/meshd --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: meshd-${{ matrix.target }}
           path: |
@@ -67,17 +74,17 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: cargo xtask client-python
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --tag "$GITHUB_REF_NAME"; fi
           cargo xtask client-python "$@"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: client-python
           path: |
@@ -89,17 +96,23 @@ jobs:
   # The one job that may write: it attaches what the jobs above built to a release
   # of the tag, and builds nothing itself.
   release:
-    needs: [meshd, client-python]
+    needs: [ci, meshd, client-python]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    # The run holds ci.yml's artifacts too, so it takes the release's by name.
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          pattern: meshd-*
           path: release
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: client-python
+          path: release
       - name: SHA256SUMS of every file
         working-directory: release
         run: |

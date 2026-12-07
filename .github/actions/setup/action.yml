@@ -1,0 +1,44 @@
+name: setup
+description: >
+  The toolchain of rust-toolchain.toml, the cargo cache and the tools a job asks for,
+  at the versions every job uses. The job checks the repository out first.
+
+inputs:
+  shared-key:
+    description: The rust-cache shared key; empty keys the cache by job.
+    default: ""
+  save-if:
+    description: Whether this job saves the cache.
+    default: "true"
+  nextest:
+    description: Install cargo-nextest.
+    default: "false"
+  deny:
+    description: Install cargo-deny.
+    default: "false"
+  ast-grep:
+    description: Install the ast-grep CLI.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Toolchain (from rust-toolchain.toml)
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ inputs.save-if }}
+    - if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      with:
+        tool: cargo-nextest@0.9.152
+    - if: inputs.deny == 'true'
+      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      with:
+        tool: cargo-deny@0.22.3
+    - if: inputs.ast-grep == 'true'
+      name: ast-grep
+      shell: bash
+      run: npm install -g @ast-grep/cli@0.51.3

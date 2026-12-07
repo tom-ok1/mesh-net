@@ -405,6 +405,35 @@ async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResu
 }
 
 #[tokio::test]
+async fn check_config_takes_the_configuration_the_service_unit_ships_once_the_mesh_is_named()
+-> TestResult {
+    let dir = Scratch::new("check-packaged")?;
+    dir.admit("a", 3).await?;
+    let packaged = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/meshd.toml");
+    let checked = meshd(&[
+        "check-config",
+        "--config",
+        packaged,
+        "--seed-file",
+        &dir.path("a.seed"),
+        "--mesh",
+        MESH,
+        "--issuer",
+        std::fs::read_to_string(dir.path("issuer.pub"))?.trim(),
+        "--members-file",
+        &dir.path("ledger"),
+    ])
+    .await?;
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(
+        text(&checked.stdout),
+        "ok: node 3 would listen on [::]:7300 and serve on /run/meshd/meshd.sock\n"
+    );
+    assert!(checked.stderr.is_empty(), "{checked:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> TestResult {
     let dir = Scratch::new("check-bad")?;
     dir.admit("a", 1).await?;
