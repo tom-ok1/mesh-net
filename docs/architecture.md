@@ -514,7 +514,7 @@ with `harness/ddil-expectations.txt`.
 
 | Run | What plays a node | Where it runs |
 |-----|-------------------|---------------|
-| In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main in four shares (`--partition K/4`, the job `ddil-cells`) and then the table of them all (`--table`, the job `ddil`) |
+| In-process | `start_on` over messaging-link-memory's shaped radio, paused time, one process | five cells in `cargo xtask check`; the whole matrix, three seeds, in `cargo xtask ddil`, which CI runs on pull requests and on main (the job `ddil`) |
 | Netns | the example `ddil_netns`, one process per node in a Linux network namespace, real QUIC and discovery, a link a veth pair whose ends hold permanent neighbour entries for each other (no neighbour discovery), links shaped by netem and nftables | `cargo xtask ddil-netns`, which CI runs on pull requests in four shares that are each the whole verdict on their cells (`--partition K/4`, the job `ddil-netns`) |
 
 The netns run plays each of its scenarios with the in-process player too and fails

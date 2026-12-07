@@ -4,9 +4,9 @@
 
 [test-groups]
 # Tests that measure throughput or pacing against the real clock over real sockets.
-# Two of them at once share the CPU and the loopback and measure each other. The
-# gates run them in a step of their own, `real-clock tests`; the filter below is
-# xtask's REAL_CLOCK_TESTS, and an xtask unit test fails when the two differ.
+# Two of them at once share the CPU and the loopback and measure each other. CI runs
+# them in the job real-clock and the rest in the gate (`group(real-clock)` in
+# xtask/src/run.rs); `check` and `ci` run both.
 real-clock = { max-threads = 1 }
 
 [[profile.default.overrides]]
