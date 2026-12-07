@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use messaging_identity::{NodeKey, public_key};
 use messaging_proto::{
-    Config, Core, CoreConfig, CoreOutput, Diagnostic, LIVENESS, LinkKind, PeeringConfig, Refused,
-    Run, Time,
+    Config, Core, CoreConfig, CoreOutput, Diagnostic, LIVENESS, LinkKind, PeeringConfig,
+    Preference, Refused, Run, Time,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -55,7 +55,9 @@ fn a_link_id_is_never_given_twice() -> TestResult {
     let mut now = Time::ZERO;
     for round in 0..50u64 {
         now = now.plus_millis(round);
-        if let Ok((link, _)) = core.link_up(now, &peer, None, LinkKind::Accepted) {
+        if let Ok((link, _)) =
+            core.link_up(now, &peer, None, Preference::default(), LinkKind::Accepted)
+        {
             assert!(given.insert(link), "link {link:?} given twice");
             if round % 2 == 0 {
                 core.link_down(now, link);
@@ -90,6 +92,7 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
                 Time::ZERO,
                 &public_key([seed; 32]),
                 None,
+                Preference::default(),
                 LinkKind::Accepted
             )
             .is_ok()
@@ -100,7 +103,13 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
     let peer = core.membership().node_of(&third).ok_or("4 is no member")?;
 
     assert_eq!(
-        core.link_up(Time::ZERO, &third, None, LinkKind::Accepted),
+        core.link_up(
+            Time::ZERO,
+            &third,
+            None,
+            Preference::default(),
+            LinkKind::Accepted
+        ),
         Err(Refused::NeighbourLimit { peer })
     );
     let outputs: Vec<CoreOutput> = std::iter::from_fn(|| core.poll_output()).collect();
@@ -108,7 +117,13 @@ fn a_link_past_the_neighbour_limit_is_refused_and_counted_and_an_untrusted_one_i
     assert_eq!(core.counters().links_refused, 1);
 
     assert_eq!(
-        core.link_up(Time::ZERO, &public_key([9; 32]), None, LinkKind::Accepted),
+        core.link_up(
+            Time::ZERO,
+            &public_key([9; 32]),
+            None,
+            Preference::default(),
+            LinkKind::Accepted
+        ),
         Err(Refused::Untrusted)
     );
     assert_eq!(core.counters().links_refused, 1);
@@ -131,7 +146,13 @@ fn a_lane_that_was_sending_when_the_node_restarted_is_still_sending() -> TestRes
         Time::ZERO,
     )?;
     let (link, _) = core
-        .link_up(Time::ZERO, &public_key([2; 32]), None, LinkKind::Accepted)
+        .link_up(
+            Time::ZERO,
+            &public_key([2; 32]),
+            None,
+            Preference::default(),
+            LinkKind::Accepted,
+        )
         .map_err(|refused| format!("{refused:?}"))?;
     let (hello, _) = core.poll_transmit(Time::ZERO, link).ok_or("no Hello")?;
     assert_eq!(hello.lane(), LIVENESS);

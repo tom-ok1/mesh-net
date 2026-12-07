@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
-    LinkId, LinkKind, MessageError, PeeringConfig, Run, Sending, Time, TooManySubscriptions,
+    LinkId, LinkKind, MessageError, PeeringConfig, Preference, Run, Sending, Time,
+    TooManySubscriptions,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -79,10 +80,24 @@ impl NodeSide {
     /// Brings up a link to `peer` and names it `link`. A peer without a member
     /// record gets no link, and a later use of `link` does nothing.
     pub fn link_up(&mut self, now: Time, link: LinkId, peer: NodeId) {
+        self.link_up_with_preference(now, link, peer, Preference::default());
+    }
+
+    /// Like [`link_up`](Self::link_up), for a link of `preference`.
+    pub fn link_up_with_preference(
+        &mut self,
+        now: Time,
+        link: LinkId,
+        peer: NodeId,
+        preference: Preference,
+    ) {
         let Some(key) = self.core.membership().key_of(peer) else {
             return;
         };
-        if let Ok((given, _)) = self.core.link_up(now, &key, None, LinkKind::Accepted) {
+        if let Ok((given, _)) = self
+            .core
+            .link_up(now, &key, None, preference, LinkKind::Accepted)
+        {
             self.given.insert(link, given);
             self.named.insert(given, link);
         }

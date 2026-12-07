@@ -22,7 +22,7 @@ use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
     Attachment, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSender,
-    MAX_MESSAGE_LEN, PeerKey, Transport,
+    MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -88,16 +88,18 @@ pub const INITIAL_UNACKNOWLEDGED: u64 = (congestion::INITIAL_DATAGRAMS - 1) * QU
 
 const QUIC_DATAGRAM: u64 = 1_200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuinnConfig {
     pub send_window: u64,
+    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl Default for QuinnConfig {
     fn default() -> Self {
         Self {
             send_window: DEFAULT_SEND_WINDOW,
+            interface_preference: BTreeMap::new(),
         }
     }
 }
@@ -141,6 +143,7 @@ impl QuinnTransport {
             client_crypto,
             idle_timeout,
             send_window: config.send_window,
+            interface_preference: Arc::new(config.interface_preference),
         };
         let socket = dual_stack_socket(addr).map_err(|error| match addr {
             SocketAddr::V6(v6) => {
@@ -177,9 +180,16 @@ struct Links {
     client_crypto: Arc<QuicClientConfig>,
     idle_timeout: quinn::IdleTimeout,
     send_window: u64,
+    interface_preference: Arc<BTreeMap<String, Preference>>,
 }
 
 impl Links {
+    fn preference(&self, connection: &Connection) -> Preference {
+        attachment_of(connection.remote_address()).map_or_else(Preference::default, |attachment| {
+            interfaces::preference(&self.interface_preference, attachment.index())
+        })
+    }
+
     fn transport(
         &self,
         factory: QueueDelayFactory,
@@ -286,7 +296,7 @@ impl Transport for QuinnTransport {
             .map_err(handshake_error)?;
         let peer = authenticated_peer(&connection)?;
         let (send, recv) = while_quinn_keeps(&connection, take_stream(&connection)).await?;
-        Ok(link(peer, connection, send, recv, gate))
+        Ok(link(&self.links, peer, connection, send, recv, gate))
     }
 }
 
@@ -349,10 +359,11 @@ async fn inbound_handshake(
     let (send, recv) = tokio::time::timeout(STREAM_DEADLINE, open_stream(&connection))
         .await
         .map_err(transport_error)??;
-    Ok(link(peer, connection, send, recv, gate))
+    Ok(link(&links, peer, connection, send, recv, gate))
 }
 
 fn link(
+    links: &Links,
     peer: PeerKey,
     connection: Connection,
     send: SendStream,
@@ -363,6 +374,7 @@ fn link(
     Link {
         peer,
         attachment: attachment_of(connection.remote_address()),
+        preference: links.preference(&connection),
         sender: QuinnSender {
             outgoing: Arc::new(Outgoing {
                 connection: connection.clone(),

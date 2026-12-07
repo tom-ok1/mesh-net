@@ -73,8 +73,9 @@ with one call, `coordination_node::start(Config)`; `Config` holds what a node mu
 told to join a mesh (key, listen address, the mesh's id, its issuer's public key and
 the member records, static dials, discovery) and, in one field, `tuning`, what tunes
 one: the peering config (discovery's timing, the neighbour limit, and the one backoff
-that paces every dial, static or discovered), the protocol's timing and limits, and the
-send window of a link, each at messaging-node's default unless changed. `Tuning::validate` says,
+that paces every dial, static or discovered), the protocol's timing and limits, the
+send window of a link and the preference of each interface, each at messaging-node's
+default unless changed. `Tuning::validate` says,
 without starting a node, what `start` would refuse. Its own link an application
 builds with messaging-node and passes to `start_on`. coordination-node re-exports
 from messaging-node and model only the types its own signatures name, those of
@@ -209,14 +210,21 @@ targets each link serves, and the rivals it replaced that `Core` has yet to end.
 Every link to one peer belongs to one adjacency, which is up while one of its links is
 two-way. What waits for the peer (LSAs, LSA requests, requests, responses, notifications,
 publishes) waits once, in the queue of the adjacency, within the byte limits
-`link_message_bytes` and `link_publish_bytes`. Only the selected link, the lowest two-way
-one, takes from it, so a link that ends while another stays two-way leaves nothing
-behind. The queue ends, and what it held is counted unsent, when the last link to the
-peer ends; messages that pass their limit end every link to the peer. An LSA goes once to
-each adjacent peer but the one it came from, the LSDB to a peer that becomes adjacent and
-again when a link that carried an LSA to it ends while it stays adjacent, since what that
-link took may not have arrived, and a request is sent again when the peer it went through is no longer
-adjacent.
+`link_message_bytes` and `link_publish_bytes`. Only the selected link takes from it: of
+the two-way links to the peer, the one of the highest preference, a number `Core` is
+given with each link in `link_up`; on a tie the selection stays where it is, or else
+falls on the lowest. It moves as soon as a link of a higher preference becomes two-way or
+the selected one ends, without waiting for a frame the link it leaves is still sending,
+and that link takes its own Hellos only from then on. What it was still sending arrives
+after newer frames: a publish late and out of order, a channel notification dropped as
+stale, a response with no payload, which ends its request. A link of a lower preference
+is not closed for one of a higher: it stays up, and the selection falls back to it when
+the other ends. So a link that ends while another stays two-way leaves nothing behind. The queue ends, and what it held is counted unsent,
+when the last link to the peer ends; messages that pass their limit end every link to the
+peer. An LSA goes once to each adjacent peer but the one it came from, the LSDB to a peer
+that becomes adjacent and again when a link that carried an LSA to it ends while it stays
+adjacent, since what that link took may not have arrived, and a request is sent again
+when the peer it went through is no longer adjacent.
 
 messaging-proto alone decides the lane each frame rides. Hellos ride `LIVENESS`, alone. LSA requests, LSAs,
 messages and publishes ride `ORDERED`, and the queue offers them in that order, so a
@@ -270,11 +278,24 @@ without touching messaging-proto or messaging-runtime.
   `Peering`, present on every node with a beacon or without, decides every dial, of a static
   address or of one address of a discovered peer, enforces the neighbour limit, and keeps at most one link
   to a peer per attachment: of two the same end dialed the newer, else the one the node with
-  the lower id dialed, so both ends close the same one. A dial of a discovered peer names
-  one address, the most recently heard attachment's first; when it fails, or reaches
-  another peer than the one it names, which `Core` refuses, `Peering` dials the peer's next
-  address at once if it would still start a dial of the peer then, and backs off once it
-  has tried them all or would not.
+  the lower id dialed, so both ends close the same one. Of two nodes that hear each other
+  and share no link, the one with the lower id dials. A node also dials a peer it has a
+  link to, whichever id is lower, over an attachment it hears the peer on whose preference
+  is higher than that of every link to the peer, in any Hello state, when no link to the
+  peer runs over that attachment and no dial of the peer is in flight. The links it had
+  stay up. The beacon gives each attachment its preference as the attachment comes up,
+  and that preference decides only this dial; the preference of each link alone decides
+  which link carries what waits. When both ends rank the attachment above their link, both
+  may dial it at once, and the rule above keeps the same one of the two links on both
+  ends. The neighbour limit counts peers, not links, so a node at its limit still dials
+  and admits such a link. A node at its limit announces no addresses, though, so it cannot
+  be dialed this way, while it can still dial its peers so. A dial of a discovered peer
+  names one address: the first of the attachment of the highest preference, and of
+  attachments of one preference, of the one heard last. A link it brings up whose
+  transport names no attachment counts as running over that attachment. When the dial fails, or reaches another
+  peer than the one it names, which `Core` refuses, `Peering` dials at once the peer's
+  next address on an attachment it would still start a dial of the peer over, and backs
+  off once no such address is left.
   messaging-runtime executes what it decides (one connect attempt to the address a dial names, refusals, closes) and reports back
   which links came up, failed or went down, and why a dial failed: it reached no one,
   an address it cannot decode included, or its handshake failed for a key one end does
@@ -284,7 +305,11 @@ without touching messaging-proto or messaging-runtime.
 - Each dial target has its own backoff, jittered, from `backoff_min_ms` up to
   `backoff_max_ms`. A link that went down young doubles it; one that stayed adjacent for
   `stable_link_ms` starts it over and is dialed again at once. A discovered peer that could
-  not be reached doubles it and is tried again at its next announcement. A static address
+  not be reached doubles it and is tried again at its next announcement. A peer the node has
+  a link to, dialed over an attachment of a higher preference, waits out its backoff
+  instead, whatever it announces. The announcements of a peer the node has a link to do
+  not expire, so an address of it that no longer answers is tried again each time its
+  backoff ends, in the end every `backoff_max_ms`, for as long as the link lasts. A static address
   that could not be reached doubles it only up to `probe_max_ms`, so it is probed at least
   that often and its link comes back within about that of the address, and it leaves the
   peer it reached last to discovery until it reaches that peer again; an attachment that
@@ -321,7 +346,18 @@ length over the limit, ends the link. The lanes that send take turns on the cong
 a lane sending alone takes all the room the window has, and while several send, each takes at
 most a datagram in its turn, in the order of their numbers. A link names the attachment it runs
 over when its transport knows it: QUIC does for a peer at a scoped IPv6 link-local address, a
-link secured over raw channels does not.
+link secured over raw channels does not. A link also carries its preference, which
+messaging-runtime hands `Core` with the link. QUIC takes it, as the link comes up, from a
+table of preferences by interface name that messaging-node passes on (`interface_preference`
+under `[link]` in meshd's file): it looks up the name of the attachment's interface by its
+index then, and a link whose attachment is not known, or whose interface the table does not
+list, has the default, 0. A link secured over raw channels always has 0. So the table
+cannot rank a QUIC link to an IPv4, a global or a loopback address, nor a link over raw
+channels; discovery still dials a peer such a link reaches over an attachment the table
+ranks above 0. An attachment carries a preference too, in the beacon's `AttachmentUp`,
+for that dial: the QUIC beacon looks it up in the same table through the same lookup by
+interface name, and other beacons give 0. Each end reads its own table, so nothing about
+preference crosses the wire.
 
 ## <a id="ddil"></a>The promises on DDIL links, and the two runs that check them
 

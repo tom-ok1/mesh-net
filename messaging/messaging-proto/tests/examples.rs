@@ -3,8 +3,8 @@ mod lanes;
 use messaging_identity::{Issuer, Membership, NodeKey, public_key};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreOutput, DeliveryTree, Diagnostic, LinkId, LinkKind,
-    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, PublishDrop, RequestId, Run, Time,
-    Timeout, TooManySubscriptions, Unroutable,
+    LsaRequestDrop, MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestId,
+    Run, Time, Timeout, TooManySubscriptions, Unroutable,
 };
 use messaging_wire::{
     CapacityError, Frame, LsaBody, MeshId, NeighborList, NodeId, Pattern, Subscriptions, Topic,
@@ -275,6 +275,7 @@ fn accept(node: &mut Core, seed: u8) -> Result<(LinkId, NodeId), Box<dyn std::er
         Time::ZERO,
         &public_key([seed; 32]),
         None,
+        Preference::default(),
         LinkKind::Accepted,
     )
     .map_err(|refused| format!("link refused: {refused:?}").into())
