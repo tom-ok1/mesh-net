@@ -293,14 +293,29 @@ impl Arrival {
 }
 
 #[derive(Debug)]
+struct SimNode {
+    seed: [u8; 32],
+    id: NodeId,
+    core: Core,
+    run: Run,
+    alive: bool,
+    timer: Time,
+    waiting: usize,
+    tally: Counters,
+    lsa_originations: u64,
+    last_own_lsa: Option<u64>,
+    published: Vec<(NodeId, Topic, Vec<u8>)>,
+    events: Vec<(Time, Event)>,
+    diagnostics: Vec<(Time, Diagnostic)>,
+}
+
+#[derive(Debug)]
 pub struct Sim {
     now: Time,
     config: Config,
     trusted: Membership,
-    seeds: Vec<[u8; 32]>,
-    ids: Vec<NodeId>,
     index_of: BTreeMap<NodeId, usize>,
-    nodes: Vec<Core>,
+    nodes: Vec<SimNode>,
     links: BTreeMap<LinkId, SimLink>,
     wires: BTreeMap<(usize, LinkId), LinkId>,
     next_link: u64,
@@ -314,15 +329,7 @@ pub struct Sim {
     lifetimes: BTreeMap<(usize, usize), u64>,
     dial_attempts: BTreeMap<(usize, usize), u64>,
     refusals: u64,
-    lsa_originations: Vec<u64>,
-    last_own_lsa: Vec<Option<u64>>,
-    alive: Vec<bool>,
     next_event: u64,
-    published: Vec<Vec<(NodeId, Topic, Vec<u8>)>>,
-    events: Vec<Vec<(Time, Event)>>,
-    diagnostics: Vec<Vec<(Time, Diagnostic)>>,
-    tallies: Vec<Counters>,
-    runs: Vec<Run>,
     run_rng: SplitMix64,
     publishes: u64,
     publish_transmissions: u64,
@@ -330,9 +337,7 @@ pub struct Sim {
     data_transmissions: u64,
     transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
     timers: BTreeSet<(Time, usize)>,
-    timer_of: Vec<Time>,
     rng: SplitMix64,
-    waiting: Vec<usize>,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<LinkId, NonZeroU64>,
     senders: BTreeMap<(LinkId, usize), Sender>,
@@ -356,33 +361,45 @@ impl Sim {
         let mut peering_rng = SplitMix64::new(seed ^ PEERING_STREAM);
         let peering_config = PeeringConfig::default();
         let nodes = seeds
-            .iter()
-            .zip(&runs)
-            .map(|(s, run)| {
+            .into_iter()
+            .zip(ids)
+            .zip(runs)
+            .map(|((seed, id), run)| {
                 let core = Core::new(
                     CoreConfig {
-                        key: NodeKey::new(*s, &trusted)?,
+                        key: NodeKey::new(seed, &trusted)?,
                         members: trusted.clone(),
                         protocol: config,
                         peering: peering_config,
                         started_ms: wall_clock_ms(Time::ZERO),
-                        run: *run,
+                        run,
                         rng_seed: peering_rng.next_u64(),
                     },
                     Time::ZERO,
                 )?;
-                Ok(core)
+                Ok(SimNode {
+                    seed,
+                    id,
+                    timer: core.poll_timeout(),
+                    core,
+                    run,
+                    alive: true,
+                    waiting: 0,
+                    tally: Counters::default(),
+                    lsa_originations: 0,
+                    last_own_lsa: None,
+                    published: Vec::new(),
+                    events: Vec::new(),
+                    diagnostics: Vec::new(),
+                })
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
-        let timer_of: Vec<Time> = nodes.iter().map(Core::poll_timeout).collect();
-        let timers = timer_of.iter().copied().zip(0..).collect();
-        let index_of = ids.iter().copied().zip(0..).collect();
+        let timers = nodes.iter().map(|node| node.timer).zip(0..).collect();
+        let index_of = nodes.iter().map(|node| node.id).zip(0..).collect();
         Ok(Self {
             now: Time::ZERO,
             config,
             trusted,
-            seeds,
-            ids,
             index_of,
             nodes,
             links: BTreeMap::new(),
@@ -398,15 +415,7 @@ impl Sim {
             lifetimes: BTreeMap::new(),
             dial_attempts: BTreeMap::new(),
             refusals: 0,
-            lsa_originations: vec![0; n],
-            last_own_lsa: vec![None; n],
-            alive: vec![true; n],
             next_event: 0,
-            published: vec![Vec::new(); n],
-            events: vec![Vec::new(); n],
-            diagnostics: vec![Vec::new(); n],
-            tallies: vec![Counters::default(); n],
-            runs,
             run_rng,
             publishes: 0,
             publish_transmissions: 0,
@@ -414,9 +423,7 @@ impl Sim {
             data_transmissions: 0,
             transmissions: BTreeMap::new(),
             timers,
-            timer_of,
             rng,
-            waiting: vec![0; n],
             data_fault: None,
             rates: BTreeMap::new(),
             senders: BTreeMap::new(),
@@ -484,7 +491,7 @@ impl Sim {
         if self.is_running(node) {
             let now = self.now;
             if let (Some(core), Some(attachment), Some(addrs)) = (
-                self.nodes.get_mut(node),
+                self.core_mut(node),
                 attachment_of(medium),
                 node_addrs(node, medium),
             ) {
@@ -504,9 +511,7 @@ impl Sim {
         m.preferences.remove(&node);
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(core), Some(attachment)) =
-                (self.nodes.get_mut(node), attachment_of(medium))
-            {
+            if let (Some(core), Some(attachment)) = (self.core_mut(node), attachment_of(medium)) {
                 core.attachment_down(now, attachment);
             }
             self.drain(node);
@@ -613,12 +618,12 @@ impl Sim {
 
     #[must_use]
     pub fn lsa_originations_of(&self, i: usize) -> u64 {
-        self.lsa_originations.get(i).copied().unwrap_or(0)
+        self.nodes.get(i).map_or(0, |node| node.lsa_originations)
     }
 
     #[must_use]
     pub fn lsa_originations(&self) -> u64 {
-        self.lsa_originations.iter().sum()
+        self.nodes.iter().map(|node| node.lsa_originations).sum()
     }
 
     #[must_use]
@@ -641,12 +646,12 @@ impl Sim {
 
     #[must_use]
     pub fn is_running(&self, i: usize) -> bool {
-        self.alive.get(i).copied().unwrap_or(false)
+        self.nodes.get(i).is_some_and(|node| node.alive)
     }
 
     pub fn crash(&mut self, i: usize) {
-        if let Some(alive) = self.alive.get_mut(i) {
-            *alive = false;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.alive = false;
         }
         let attached: Vec<LinkId> = self
             .links
@@ -697,8 +702,8 @@ impl Sim {
             return Ok(());
         }
         self.renew(i, run);
-        if let Some(alive) = self.alive.get_mut(i) {
-            *alive = true;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.alive = true;
         }
         self.drain(i);
         Ok(())
@@ -799,28 +804,34 @@ impl Sim {
 
     #[must_use]
     pub fn id(&self, i: usize) -> Option<NodeId> {
-        self.ids.get(i).copied()
+        self.nodes.get(i).map(|node| node.id)
     }
 
     #[must_use]
     pub fn node(&self, i: usize) -> Option<&Core> {
-        self.nodes.get(i)
+        self.nodes.get(i).map(|node| &node.core)
+    }
+
+    fn core_mut(&mut self, i: usize) -> Option<&mut Core> {
+        self.nodes.get_mut(i).map(|node| &mut node.core)
     }
 
     #[must_use]
     pub fn next_hop(&self, i: usize, dst: &NodeId) -> Option<LinkId> {
-        let local = self.nodes.get(i)?.next_hop(dst)?;
+        let local = self.node(i)?.next_hop(dst)?;
         self.wires.get(&(i, local)).copied()
     }
 
     #[must_use]
     pub fn events(&self, i: usize) -> &[(Time, Event)] {
-        self.events.get(i).map_or(&[], Vec::as_slice)
+        self.nodes.get(i).map_or(&[], |node| node.events.as_slice())
     }
 
     #[must_use]
     pub fn published(&self, i: usize) -> &[(NodeId, Topic, Vec<u8>)] {
-        self.published.get(i).map_or(&[], Vec::as_slice)
+        self.nodes
+            .get(i)
+            .map_or(&[], |node| node.published.as_slice())
     }
 
     #[must_use]
@@ -837,7 +848,7 @@ impl Sim {
 
     #[must_use]
     pub fn delivery_tree(&self, at: usize, origin: usize, topic: &Topic) -> Vec<(usize, usize)> {
-        let (Some(node), Some(origin)) = (self.nodes.get(at), self.id(origin)) else {
+        let (Some(node), Some(origin)) = (self.node(at), self.id(origin)) else {
             return Vec::new();
         };
         node.delivery_tree(origin, topic)
@@ -871,7 +882,7 @@ impl Sim {
         preference: Preference,
     ) -> LinkId {
         let now = self.now;
-        let statics = [a, b].map(|end| self.nodes.get_mut(end).map(|core| core.add_static(now)));
+        let statics = [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now)));
         let link = self.new_link(
             a,
             b,
@@ -945,7 +956,7 @@ impl Sim {
             if closed_by == Some(end) {
                 continue;
             }
-            if let (Some(core), Some(local)) = (self.nodes.get_mut(end), local) {
+            if let (Some(core), Some(local)) = (self.core_mut(end), local) {
                 core.link_down(now, local);
             }
             self.drain(end);
@@ -979,9 +990,9 @@ impl Sim {
 
     #[must_use]
     pub fn node_key(&self, i: usize) -> Option<NodeKey> {
-        self.seeds
+        self.nodes
             .get(i)
-            .and_then(|s| NodeKey::new(*s, &self.trusted).ok())
+            .and_then(|node| NodeKey::new(node.seed, &self.trusted).ok())
     }
 
     #[must_use]
@@ -1002,7 +1013,7 @@ impl Sim {
         let Some(local) = self.links.get(&link).and_then(|l| l.local_at(to)) else {
             return;
         };
-        if let Some(core) = self.nodes.get_mut(to) {
+        if let Some(core) = self.core_mut(to) {
             core.receive(now, local, bytes);
         }
     }
@@ -1058,7 +1069,7 @@ impl Sim {
 
     #[must_use]
     pub fn run(&self, i: usize) -> Option<Run> {
-        self.runs.get(i).copied()
+        self.nodes.get(i).map(|node| node.run)
     }
 
     fn draw_run(&mut self) -> Run {
@@ -1066,14 +1077,10 @@ impl Sim {
     }
 
     fn renew(&mut self, i: usize, run: Run) {
-        if let Some(slot) = self.tallies.get_mut(i) {
-            *slot = Counters::default();
-        }
-        if let Some(slot) = self.runs.get_mut(i) {
-            *slot = run;
-        }
-        if let Some(last) = self.last_own_lsa.get_mut(i) {
-            *last = None;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.tally = Counters::default();
+            node.run = run;
+            node.last_own_lsa = None;
         }
     }
 
@@ -1094,7 +1101,7 @@ impl Sim {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.check_tally(i)?;
         let now = self.now;
-        let Some(core) = self.nodes.get_mut(i) else {
+        let Some(core) = self.core_mut(i) else {
             return Ok(());
         };
         core.restart(now, started_ms, run);
@@ -1123,7 +1130,7 @@ impl Sim {
 
     pub fn abandon(&mut self, i: usize, request: RequestId) {
         let now = self.now;
-        if let Some(core) = self.nodes.get_mut(i) {
+        if let Some(core) = self.core_mut(i) {
             core.abandon(now, request);
         }
         self.drain(i);
@@ -1169,19 +1176,21 @@ impl Sim {
     }
 
     pub fn close_channel(&mut self, i: usize, peer: usize, channel: &ChannelId) {
-        if let (Some(peer), Some(node)) = (self.id(peer), self.nodes.get_mut(i)) {
+        if let (Some(peer), Some(node)) = (self.id(peer), self.core_mut(i)) {
             node.close_channel(peer, channel);
         }
     }
 
     #[must_use]
     pub fn counters(&self, i: usize) -> Counters {
-        self.nodes.get(i).map(Core::counters).unwrap_or_default()
+        self.node(i).map(Core::counters).unwrap_or_default()
     }
 
     #[must_use]
     pub fn diagnostics(&self, i: usize) -> &[(Time, Diagnostic)] {
-        self.diagnostics.get(i).map_or(&[], Vec::as_slice)
+        self.nodes
+            .get(i)
+            .map_or(&[], |node| node.diagnostics.as_slice())
     }
 
     pub fn check_diagnostics(&self) -> Result<(), Violation> {
@@ -1190,7 +1199,7 @@ impl Sim {
 
     fn check_tally(&self, i: usize) -> Result<(), Violation> {
         let counted = self.counters(i);
-        let named = self.tallies.get(i).copied().unwrap_or_default();
+        let named = self.nodes.get(i).map(|node| node.tally).unwrap_or_default();
         if counted == named {
             return Ok(());
         }
@@ -1200,17 +1209,16 @@ impl Sim {
     }
 
     fn on_diagnostic(&mut self, i: usize, diagnostic: Diagnostic) {
-        if let Some(tally) = self.tallies.get_mut(i) {
-            tally_of(tally, &diagnostic);
-        }
-        if let Some(log) = self.diagnostics.get_mut(i) {
-            log.push((self.now, diagnostic));
+        let now = self.now;
+        if let Some(node) = self.nodes.get_mut(i) {
+            tally_of(&mut node.tally, &diagnostic);
+            node.diagnostics.push((now, diagnostic));
         }
     }
 
     #[must_use]
     pub fn pending_requests(&self, i: usize) -> usize {
-        self.nodes.get(i).map_or(0, Core::pending_requests)
+        self.node(i).map_or(0, Core::pending_requests)
     }
 
     pub fn set_data_fault(&mut self, hook: impl FnMut(&DataArrival) -> DataFault + 'static) {
@@ -1226,8 +1234,7 @@ impl Sim {
     }
 
     fn node_mut(&mut self, i: usize) -> Result<&mut Core, Violation> {
-        self.nodes
-            .get_mut(i)
+        self.core_mut(i)
             .ok_or_else(|| Violation(format!("no node {i}")))
     }
 
@@ -1258,18 +1265,17 @@ impl Sim {
 
     pub fn unsubscribe(&mut self, i: usize, pattern: &Pattern) {
         let now = self.now;
-        if let (Some(core), Some(waiting)) = (self.nodes.get_mut(i), self.waiting.get_mut(i)) {
-            let dropped = core.unsubscribe(now, pattern);
-            *waiting = waiting.saturating_sub(dropped);
+        if let Some(node) = self.nodes.get_mut(i) {
+            let dropped = node.core.unsubscribe(now, pattern);
+            node.waiting = node.waiting.saturating_sub(dropped);
         }
         self.drain(i);
     }
 
     pub fn poll_event(&mut self, i: usize) -> Option<Event> {
-        let event = self.nodes.get_mut(i)?.poll_event()?;
-        if let Some(waiting) = self.waiting.get_mut(i) {
-            *waiting = waiting.saturating_sub(1);
-        }
+        let node = self.nodes.get_mut(i)?;
+        let event = node.core.poll_event()?;
+        node.waiting = node.waiting.saturating_sub(1);
         Some(event)
     }
 
@@ -1378,7 +1384,7 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
-            if stop_at_event && self.waiting.iter().any(|waiting| *waiting > 0) {
+            if stop_at_event && self.nodes.iter().any(|node| node.waiting > 0) {
                 break;
             }
         }
@@ -1390,7 +1396,7 @@ impl Sim {
             let expected: BTreeSet<NodeId> = component.iter().filter_map(|i| self.id(*i)).collect();
             let mut reference: Option<(usize, BTreeMap<NodeId, u64>)> = None;
             for &i in &component {
-                let Some(node) = self.nodes.get(i) else {
+                let Some(node) = self.node(i) else {
                     continue;
                 };
                 let view: BTreeMap<NodeId, u64> =
@@ -1428,12 +1434,7 @@ impl Sim {
                     continue;
                 };
                 let Some(&expected) = distances.get(&dst) else {
-                    if self
-                        .nodes
-                        .get(src)
-                        .and_then(|s| s.next_hop(&dst_id))
-                        .is_some()
-                    {
+                    if self.node(src).and_then(|s| s.next_hop(&dst_id)).is_some() {
                         return Err(Violation(format!("{src} has a route to unreachable {dst}")));
                     }
                     continue;
@@ -1499,7 +1500,7 @@ impl Sim {
             let (Some(index), Some(key)) = (l.static_at(end), self.key_of(peer)) else {
                 continue;
             };
-            let Some(core) = self.nodes.get_mut(end) else {
+            let Some(core) = self.core_mut(end) else {
                 continue;
             };
             let kind = LinkKind::Dialed(DialTarget::Static(index));
@@ -1523,7 +1524,7 @@ impl Sim {
         let now = self.now;
         let ([Some(_), Some(_)], Some(l)) = (ends, self.links.get_mut(&link)) else {
             for (end, local) in [a, b].into_iter().zip(ends) {
-                if let (Some(core), Some(local)) = (self.nodes.get_mut(end), local) {
+                if let (Some(core), Some(local)) = (self.core_mut(end), local) {
                     core.link_down(now, local);
                 }
             }
@@ -1551,7 +1552,7 @@ impl Sim {
     }
 
     fn key_of(&self, i: usize) -> Option<[u8; 32]> {
-        self.seeds.get(i).map(|seed| public_key(*seed))
+        self.nodes.get(i).map(|node| public_key(node.seed))
     }
 
     fn deliver_next(&mut self) {
@@ -1583,7 +1584,7 @@ impl Sim {
         let Ok(Frame::Data(data)) = Frame::decode(bytes) else {
             return DataFault::Deliver;
         };
-        if self.ids.get(to) != Some(&data.dst) {
+        if self.nodes.get(to).map(|node| node.id) != Some(data.dst) {
             return DataFault::Deliver;
         }
         let class = match data.class {
@@ -1623,7 +1624,7 @@ impl Sim {
             .map(|(_, i)| *i)
             .collect();
         for i in due {
-            if let Some(core) = self.nodes.get_mut(i) {
+            if let Some(core) = self.core_mut(i) {
                 core.handle_timeout(now);
             }
             self.drain(i);
@@ -1657,7 +1658,7 @@ impl Sim {
 
     fn take_outputs(&mut self, i: usize, scheduled: &mut Vec<CoreOutput>) -> bool {
         let mut progressed = false;
-        while let Some(output) = self.nodes.get_mut(i).and_then(Core::poll_output) {
+        while let Some(output) = self.core_mut(i).and_then(Core::poll_output) {
             progressed = true;
             match output {
                 CoreOutput::Close { link, .. } => self.close(i, link),
@@ -1675,24 +1676,23 @@ impl Sim {
         progressed
     }
 
-    fn log_events(&mut self, node: usize) {
-        let (Some(core), Some(waiting)) = (self.nodes.get(node), self.waiting.get_mut(node)) else {
+    fn log_events(&mut self, i: usize) {
+        let now = self.now;
+        let Some(node) = self.nodes.get_mut(i) else {
             return;
         };
-        for event in core.events().skip(*waiting) {
-            *waiting += 1;
+        for event in node.core.events().skip(node.waiting) {
+            node.waiting += 1;
             if let Event::Published {
                 origin,
                 topic,
                 payload,
             } = event
-                && let Some(log) = self.published.get_mut(node)
             {
-                log.push((*origin, topic.clone(), payload.clone()));
+                node.published
+                    .push((*origin, topic.clone(), payload.clone()));
             }
-            if let Some(log) = self.events.get_mut(node) {
-                log.push((self.now, event.clone()));
-            }
+            node.events.push((now, event.clone()));
         }
     }
 
@@ -1742,7 +1742,7 @@ impl Sim {
             self.launch(seq, frame, sent);
         }
         let now = self.now;
-        if let Some(core) = self.nodes.get_mut(i) {
+        if let Some(core) = self.core_mut(i) {
             core.sent(now, sending);
         }
     }
@@ -1786,8 +1786,7 @@ impl Sim {
     fn transmit(&mut self, i: usize, link: LinkId, local: LinkId) -> Option<OnAir> {
         let now = self.now;
         let (sending, bytes) = self
-            .nodes
-            .get_mut(i)
+            .core_mut(i)
             .and_then(|core| core.poll_transmit(now, local))?;
         let frame = Frame::decode(&bytes).ok();
         if let Some(Frame::Lsa(lsa)) = &frame {
@@ -1814,17 +1813,12 @@ impl Sim {
     }
 
     fn count_origination(&mut self, i: usize, origin: NodeId, seq: u64) {
-        if self.id(i) != Some(origin) {
-            return;
-        }
-        let Some(last) = self.last_own_lsa.get_mut(i) else {
+        let Some(node) = self.nodes.get_mut(i).filter(|node| node.id == origin) else {
             return;
         };
-        if *last != Some(seq) {
-            *last = Some(seq);
-            if let Some(count) = self.lsa_originations.get_mut(i) {
-                *count += 1;
-            }
+        if node.last_own_lsa != Some(seq) {
+            node.last_own_lsa = Some(seq);
+            node.lsa_originations += 1;
         }
     }
 
@@ -1960,7 +1954,7 @@ impl Sim {
 
     fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
         let now = self.now;
-        if let Some(core) = self.nodes.get_mut(from) {
+        if let Some(core) = self.core_mut(from) {
             core.dial_failed(now, target, why);
         }
         self.drain(from);
@@ -1980,7 +1974,7 @@ impl Sim {
                 if !self.is_running(to) {
                     return;
                 }
-                if let Some(core) = self.nodes.get_mut(to) {
+                if let Some(core) = self.core_mut(to) {
                     core.receive_announcement(now, attachment, &bytes);
                 }
                 self.drain(to);
@@ -2043,8 +2037,7 @@ impl Sim {
         let [at_from_preference, at_to_preference] = preferences;
         let kind = LinkKind::Dialed(DialTarget::Peer(peer));
         let Some(Ok((at_from, _))) = self
-            .nodes
-            .get_mut(from)
+            .core_mut(from)
             .map(|core| core.link_up(now, &to_key, attachment, at_from_preference, kind))
         else {
             self.refusals += 1;
@@ -2053,7 +2046,7 @@ impl Sim {
         };
         self.wires
             .insert((from, at_from), LinkId::from_raw(self.next_link));
-        let Some(Ok((at_to, _))) = self.nodes.get_mut(to).map(|core| {
+        let Some(Ok((at_to, _))) = self.core_mut(to).map(|core| {
             core.link_up(
                 now,
                 &from_key,
@@ -2063,7 +2056,7 @@ impl Sim {
             )
         }) else {
             self.refusals += 1;
-            if let Some(core) = self.nodes.get_mut(from) {
+            if let Some(core) = self.core_mut(from) {
                 core.link_down(now, at_from);
             }
             self.drain(from);
@@ -2080,7 +2073,7 @@ impl Sim {
         started_ms: u64,
         run: Run,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let Some(seed) = self.seeds.get(i).copied() else {
+        let Some(seed) = self.nodes.get(i).map(|node| node.seed) else {
             return Ok(false);
         };
         let now = self.now;
@@ -2143,23 +2136,24 @@ impl Sim {
                 core.attachment_up(now, attachment, medium.preference_at(i), addrs);
             }
         }
-        if let Some(slot) = self.nodes.get_mut(i) {
-            *slot = core;
-        }
-        if let Some(waiting) = self.waiting.get_mut(i) {
-            *waiting = 0;
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.core = core;
+            node.waiting = 0;
         }
         Ok(true)
     }
 
     fn refresh_timer(&mut self, i: usize) {
-        let (Some(core), Some(slot)) = (self.nodes.get(i), self.timer_of.get_mut(i)) else {
+        let Some(node) = self.nodes.get_mut(i) else {
             return;
         };
-        let running = self.alive.get(i).copied().unwrap_or(false);
-        let next = if running { core.poll_timeout() } else { NEVER };
-        self.timers.remove(&(*slot, i));
-        *slot = next;
+        let next = if node.alive {
+            node.core.poll_timeout()
+        } else {
+            NEVER
+        };
+        self.timers.remove(&(node.timer, i));
+        node.timer = next;
         self.timers.insert((next, i));
     }
 
