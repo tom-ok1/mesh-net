@@ -6,6 +6,11 @@ crate is and may depend on.
 
 Rules are enforced by tooling, not by this file. docs/rules.md maps each rule to its
 enforcer. When a check fails, its message names the rule and the fix. Follow it.
+Two of them read like judgment and are checked: never weaken a check to get green (R-101:
+`cargo xtask guard`, in CI on every pull request, refuses a test removed, ignored or
+switched off, and harness files change only with their owner's review), and design
+rationale goes in the commit message or the pull request, not in a document of its own
+(R-104: `cargo xtask documents`, in lint).
 
 ## What no tool enforces
 
@@ -17,12 +22,10 @@ enforcer. When a check fails, its message names the rule and the fix. Follow it.
   driver needs state or an `if` to decide what to tell the core, that state and that
   decision belong in messaging-proto, so the simulator replays what the runtime runs.
 - Prefer making a mistake impossible (types, crate boundaries) over adding a runtime check.
-- Never weaken a lint, rule, test or arch entry to get green: a test that asserts less is
-  weaker though no tool sees it. If a check looks wrong, stop and say why.
+- A test that asserts less than it did is weaker though no tool sees it (R-101). If a
+  check looks wrong, stop and say why.
 - Write a failing test before fixing a bug.
 - Done means `cargo xtask check` passes **and** you have evidence the behaviour works
   (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
   A change whose behaviour depends on the size of the mesh also needs the 100-node
-  simulations, which only `cargo xtask ci` runs.
-- Design rationale goes in the commit message or the pull request. What is true now is
-  docs/architecture.md, docs/rules.md and the code.
+  simulations: `cargo xtask simulations`, which `cargo xtask check` leaves out and CI runs.
