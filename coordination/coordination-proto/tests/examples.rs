@@ -5,10 +5,10 @@ use coordination_proto::wire::Message;
 use coordination_proto::{
     Accepts, BodyError, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop,
     EntityId, EntityKind, EntityType, InvalidEntityId, NewEntity, NewTask, Outcome, Output,
-    Purpose, RequestTag, StatusDrop, TaskId, TaskKind, TaskState, TaskType, Time, accepts,
+    Purpose, Reply, RequestTag, StatusDrop, TaskId, TaskKind, TaskState, TaskType, Time, accepts,
     decode_body, encode_body,
 };
-use model::{NodeId, Topic};
+use model::{Event as MessagingEvent, NodeId, RequestId, ResponseToken, Topic};
 
 #[test]
 fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Box<dyn Error>> {
@@ -158,6 +158,30 @@ fn invalid_and_other_owner_are_different_cancel_drops() {
 #[test]
 fn not_owner_and_unknown_task_are_different_status_drops() {
     assert_ne!(StatusDrop::NotOwner, StatusDrop::UnknownTask);
+}
+
+#[test]
+fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
+    let sender = NodeId::from_raw(2);
+    let token = ResponseToken::new(sender, RequestId::from_raw(3), None);
+    let reply = engine.handle_event(
+        Time::ZERO,
+        MessagingEvent::Request {
+            claimed: sender,
+            channel: None,
+            token,
+            remaining: Duration::from_secs(1),
+            payload: b"not a message".to_vec(),
+        },
+    );
+    assert_eq!(
+        reply,
+        Some(Reply {
+            token,
+            payload: Vec::new()
+        })
+    );
 }
 
 #[test]

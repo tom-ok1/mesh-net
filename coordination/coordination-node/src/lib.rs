@@ -864,44 +864,9 @@ impl Driver {
 
     fn handle(&mut self, event: MessagingEvent) {
         let now = self.clock.now();
-        match event {
-            MessagingEvent::Published {
-                origin,
-                topic,
-                payload,
-            } => self.engine.handle_published(now, origin, &topic, &payload),
-            MessagingEvent::Request {
-                claimed,
-                channel,
-                token,
-                remaining,
-                payload,
-            } => {
-                let response = self
-                    .engine
-                    .handle_request(now, claimed, channel, remaining, &payload);
-                self.flush();
-                drop(self.messaging.respond(token, response));
-            }
-            MessagingEvent::Notification {
-                claimed,
-                channel,
-                payload,
-            } => self
-                .engine
-                .handle_notification(now, claimed, channel, &payload),
-            MessagingEvent::Answered { request, payload } => {
-                self.engine
-                    .handle_answered(now, request, payload.as_deref());
-            }
-            MessagingEvent::TimedOut { request } => self.engine.handle_timed_out(now, request),
-            MessagingEvent::Unreachable(node) => self.engine.handle_unreachable(now, node),
-            MessagingEvent::Reachable(node) => self.engine.handle_reachable(now, node),
-            MessagingEvent::Restarted(node) => self.engine.handle_restarted(now, node),
-            MessagingEvent::ChannelPeerRestarted { peer, channel } => {
-                self.engine.handle_peer_restarted(now, peer, channel);
-            }
-            _ => {}
+        if let Some(reply) = self.engine.handle_event(now, event) {
+            self.flush();
+            drop(self.messaging.respond(reply.token, reply.payload));
         }
     }
 

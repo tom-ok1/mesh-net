@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use model::{ChannelId, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
+use model::{
+    ChannelId, Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId,
+    ResponseToken, Topic,
+};
 
 use crate::diagnostic::{
     CancelDrop, CreateDrop, Delivery, Diagnostic, EntityDrop, StatusDrop, Tally,
@@ -120,6 +123,12 @@ pub enum Output {
         payload: Vec<u8>,
     },
     Diagnostic(Diagnostic),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub token: ResponseToken,
+    pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +526,43 @@ impl Engine {
         });
         self.event(Event::EntityChanged(record.clone()));
         Ok(record)
+    }
+
+    pub fn handle_event(&mut self, now: Time, event: MessagingEvent) -> Option<Reply> {
+        match event {
+            MessagingEvent::Published {
+                origin,
+                topic,
+                payload,
+            } => self.handle_published(now, origin, &topic, &payload),
+            MessagingEvent::Request {
+                claimed,
+                channel,
+                token,
+                remaining,
+                payload,
+            } => {
+                let payload = self.handle_request(now, claimed, channel, remaining, &payload);
+                return Some(Reply { token, payload });
+            }
+            MessagingEvent::Notification {
+                claimed,
+                channel,
+                payload,
+            } => self.handle_notification(now, claimed, channel, &payload),
+            MessagingEvent::Answered { request, payload } => {
+                self.handle_answered(now, request, payload.as_deref());
+            }
+            MessagingEvent::TimedOut { request } => self.handle_timed_out(now, request),
+            MessagingEvent::Unreachable(node) => self.handle_unreachable(now, node),
+            MessagingEvent::Reachable(node) => self.handle_reachable(now, node),
+            MessagingEvent::Restarted(node) => self.handle_restarted(now, node),
+            MessagingEvent::ChannelPeerRestarted { peer, channel } => {
+                self.handle_peer_restarted(now, peer, channel);
+            }
+            _ => {}
+        }
+        None
     }
 
     pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {

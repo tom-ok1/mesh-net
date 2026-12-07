@@ -481,68 +481,39 @@ impl CoordinationSim {
     }
 
     fn on_event(&mut self, i: usize, event: MessagingEvent) {
-        let now = self.local_now(i);
-        match event {
-            MessagingEvent::Published { .. } => {
-                let arrival = Arrival::new(i, event);
-                let fault = self.fault.as_mut().map_or(Fault::Deliver, |f| f(&arrival));
-                match fault {
-                    Fault::Deliver => self.deliver_published(arrival),
-                    Fault::Drop => {}
-                    Fault::Duplicate(after) => {
-                        self.deliver_published(arrival.clone());
-                        self.hold(after, arrival);
-                    }
-                    Fault::Delay(after) => self.hold(after, arrival),
+        if let MessagingEvent::Published { .. } = event {
+            let arrival = Arrival::new(i, event);
+            let fault = self.fault.as_mut().map_or(Fault::Deliver, |f| f(&arrival));
+            match fault {
+                Fault::Deliver => self.deliver_published(arrival),
+                Fault::Drop => {}
+                Fault::Duplicate(after) => {
+                    self.deliver_published(arrival.clone());
+                    self.hold(after, arrival);
                 }
-                return;
+                Fault::Delay(after) => self.hold(after, arrival),
             }
-            MessagingEvent::Request {
-                claimed,
-                channel,
-                token,
-                remaining,
-                payload,
-            } => {
-                let Some(engine) = self.engines.get_mut(i) else {
-                    return;
-                };
-                let response = engine.handle_request(now, claimed, channel, remaining, &payload);
-                self.flush(i);
-                let _ = self.mesh.respond(i, token, &response);
-                self.log_sent(i, claimed, token.channel(), SentKind::Response, &response);
-                return;
-            }
+            return;
+        }
+        match &event {
             MessagingEvent::Answered { request, payload } => {
-                self.end_request(i, request, RequestEnd::Answered(payload.clone()));
-                if let Some(engine) = self.engines.get_mut(i) {
-                    engine.handle_answered(now, request, payload.as_deref());
-                }
+                self.end_request(i, *request, RequestEnd::Answered(payload.clone()));
             }
             MessagingEvent::TimedOut { request } => {
-                self.end_request(i, request, RequestEnd::TimedOut);
-                if let Some(engine) = self.engines.get_mut(i) {
-                    engine.handle_timed_out(now, request);
-                }
+                self.end_request(i, *request, RequestEnd::TimedOut);
             }
-            other => {
-                if let Some(engine) = self.engines.get_mut(i) {
-                    match other {
-                        MessagingEvent::Notification {
-                            claimed,
-                            channel,
-                            payload,
-                        } => engine.handle_notification(now, claimed, channel, &payload),
-                        MessagingEvent::Unreachable(node) => engine.handle_unreachable(now, node),
-                        MessagingEvent::Reachable(node) => engine.handle_reachable(now, node),
-                        MessagingEvent::Restarted(node) => engine.handle_restarted(now, node),
-                        MessagingEvent::ChannelPeerRestarted { peer, channel } => {
-                            engine.handle_peer_restarted(now, peer, channel);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            _ => {}
+        }
+        let now = self.local_now(i);
+        let Some(engine) = self.engines.get_mut(i) else {
+            return;
+        };
+        if let Some(reply) = engine.handle_event(now, event) {
+            self.flush(i);
+            let _ = self.mesh.respond(i, reply.token, &reply.payload);
+            let (claimed, channel) = (reply.token.claimed(), reply.token.channel());
+            self.log_sent(i, claimed, channel, SentKind::Response, &reply.payload);
+            return;
         }
         self.flush(i);
     }
