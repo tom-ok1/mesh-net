@@ -147,7 +147,11 @@ impl File {
         set(&mut neighbours.expiry_ms, discovery.expiry_ms);
         set(&mut neighbours.backoff_min_ms, discovery.backoff_min_ms);
         set(&mut neighbours.backoff_max_ms, discovery.backoff_max_ms);
-        set(&mut neighbours.probe_max_ms, discovery.probe_max_ms);
+        let probe_max_ms = neighbours
+            .probe_max_ms
+            .max(neighbours.backoff_min_ms)
+            .min(neighbours.backoff_max_ms);
+        neighbours.probe_max_ms = discovery.probe_max_ms.unwrap_or(probe_max_ms);
         set(&mut neighbours.select_hold_ms, discovery.select_hold_ms);
         set(&mut neighbours.stable_link_ms, discovery.stable_link_ms);
         let protocol = &mut tuning.protocol;
@@ -472,6 +476,57 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_probe_max_ms_the_file_leaves_out_is_its_default_brought_within_the_backoffs_it_writes() {
+        for (discovery, probe_max_ms) in [
+            ("backoff_max_ms = 1000\n", 1_000),
+            ("backoff_min_ms = 3000\n", 3_000),
+            ("backoff_min_ms = 100\nbackoff_max_ms = 900\n", 900),
+            ("backoff_max_ms = 5000\n", 2_000),
+        ] {
+            let run = resolved(
+                RunArgs::default(),
+                &format!("{NODE}[discovery]\n{discovery}"),
+            );
+            assert_eq!(
+                run.map(|run| run.tuning.neighbours.probe_max_ms)
+                    .map_err(|e| e.to_string()),
+                Ok(probe_max_ms),
+                "{discovery}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_probe_max_ms_the_file_writes_outside_its_backoffs_is_refused() {
+        for (discovery, reason) in [
+            (
+                "backoff_max_ms = 1000\nprobe_max_ms = 2000\n",
+                "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+            ),
+            (
+                "backoff_min_ms = 3000\nprobe_max_ms = 2000\n",
+                "probe_max_ms must lie between backoff_min_ms and backoff_max_ms",
+            ),
+            (
+                "backoff_min_ms = 3000\nbackoff_max_ms = 1000\n",
+                "backoff_max_ms must be at least backoff_min_ms",
+            ),
+        ] {
+            let refused = resolved(
+                RunArgs::default(),
+                &format!("{NODE}[discovery]\n{discovery}"),
+            );
+            assert_eq!(
+                refused.map_err(|e| e.to_string()),
+                Err(format!(
+                    "/etc/meshd/meshd.toml: invalid peering config: {reason}"
+                )),
+                "{discovery}"
+            );
+        }
     }
 
     #[test]

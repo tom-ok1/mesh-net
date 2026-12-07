@@ -7,4 +7,6 @@
   and sends failures back to you. Fix them, do not work around them. Tests run in `cargo xtask check` (run it yourself) and in CI.
 - Skills: `/correct` when the human corrects you or a mistake repeats;
   `/rust-guidelines` for API/error-design judgment calls.
-- Subagent `adversary`: ask it to break your diff before opening a PR.
+- Subagent `adversary`: ask it to break the whole pull request, from its merge base with main,
+  before you open it, and again after a commit that changes behaviour. You spawn it: a worker you
+  delegated to cannot. The Verification section of the pull request names the head it reviewed.

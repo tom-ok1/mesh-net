@@ -442,6 +442,47 @@ fn a_dial_that_reaches_another_peer_is_refused_and_the_next_address_is_dialed_at
 }
 
 #[test]
+fn a_failed_dial_of_a_peer_linked_meanwhile_ends_and_backs_off_instead_of_moving_on() -> TestResult
+{
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut d = discovery(low, &[1, 2])?;
+    let now = Time::ZERO;
+    d.receive(
+        now,
+        ATTACHMENT,
+        &announcement_at(high, 5, &["first", "second"])?,
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"first".to_vec())]
+    );
+    assert!(d.link_up(now, link(1), peer, None, LinkKind::Accepted));
+
+    d.dial_failed(now, DialTarget::Peer(peer));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [],
+        "dialed a peer a link is already up to"
+    );
+
+    d.link_down(now, link(1));
+    d.handle_timeout(now.plus_millis(CONFIG.backoff_min_ms / 2 - 1));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [],
+        "the dial of the peer came round again without a backoff"
+    );
+    d.handle_timeout(now.plus_millis(CONFIG.backoff_min_ms));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"first".to_vec())],
+        "the dial of the peer stayed in flight"
+    );
+    Ok(())
+}
+
+#[test]
 fn announcement_with_altered_addresses_is_ignored() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let mut lower = discovery(low, &[1, 2])?;
@@ -1816,6 +1857,43 @@ fn a_full_node_does_not_dial_and_dials_no_more_than_its_free_slots() -> TestResu
         .filter(|id| !first.iter().any(|(p, _)| p == *id))
         .collect();
     assert_eq!(unlinked.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_dial_of_a_node_filled_meanwhile_ends_and_backs_off_instead_of_moving_on() -> TestResult
+{
+    let seeds = seeds_ascending(3);
+    let (peer, other) = (id(seeds[1]), id(seeds[2]));
+    let mut d = limited(seeds[0], &seeds, 1)?;
+    let now = Time::ZERO;
+    d.receive(
+        now,
+        ATTACHMENT,
+        &announcement_at(seeds[1], 5, &["first", "second"])?,
+    );
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"first".to_vec())]
+    );
+    assert!(d.link_up(now, link(1), other, None, LinkKind::Accepted));
+
+    d.dial_failed(now, DialTarget::Peer(peer));
+    assert_eq!(dialed_at(&drain(&mut d), peer), [], "a full node dialed");
+
+    d.link_down(now, link(1));
+    d.handle_timeout(now.plus_millis(CONFIG.backoff_min_ms / 2 - 1));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [],
+        "the dial of the peer came round again without a backoff"
+    );
+    d.handle_timeout(now.plus_millis(CONFIG.backoff_min_ms));
+    assert_eq!(
+        dialed_at(&drain(&mut d), peer),
+        [(Some(ATTACHMENT), b"first".to_vec())],
+        "the dial of the peer stayed in flight"
+    );
     Ok(())
 }
 
