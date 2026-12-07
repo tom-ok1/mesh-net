@@ -21,7 +21,8 @@ const APPROVAL_LABEL: &str = "weakening-approved";
 /// many times as it is invoked, so it pairs with tests of that macro only. `cfgs` are the
 /// `#[cfg]` predicates it is compiled under on that way but `test`: its own, its
 /// modules', those of the declarations that load its file, and the `required-features`
-/// of its target.
+/// of its target, each with the default features of its package decided (see
+/// [`undecided`]).
 #[derive(Clone, Debug)]
 struct Test {
     file: String,
@@ -121,24 +122,127 @@ fn tests(sources: &BTreeMap<String, String>) -> Result<Vec<Test>, Failure> {
         .iter()
         .find(|(path, _)| *path == "Cargo.toml")
         .and_then(|(_, manifest)| manifest.workspace.as_ref());
-    let mut roots = Vec::new();
+    let mut tests = Vec::new();
     for (path, manifest) in &packages {
         let directory = path.strip_suffix("Cargo.toml").unwrap_or_default();
-        if workspace.is_none_or(|workspace| workspace.has(directory)) {
-            roots.extend(tested_roots(&files, path, manifest));
+        if !workspace.is_none_or(|workspace| workspace.has(directory)) {
+            continue;
+        }
+        let features = default_features(&manifest.features);
+        for (file, cfgs) in compiled(&files, tested_roots(&files, path, manifest)) {
+            let Some(parsed) = files.get(file) else {
+                continue;
+            };
+            tests.extend(parsed.tests.iter().map(|test| {
+                Test {
+                    cfgs: test
+                        .cfgs
+                        .union(&cfgs)
+                        .filter_map(|cfg| undecided(cfg, &features))
+                        .collect(),
+                    ..test.clone()
+                }
+            }));
         }
     }
-    let mut tests = Vec::new();
-    for (file, cfgs) in compiled(&files, roots) {
-        let Some(parsed) = files.get(file) else {
-            continue;
-        };
-        tests.extend(parsed.tests.iter().map(|test| Test {
-            cfgs: test.cfgs.union(&cfgs).cloned().collect(),
-            ..test.clone()
-        }));
-    }
     Ok(tests)
+}
+
+/// The features `cargo test` switches on in a package without flags: `default`, and
+/// what each feature on switches on in turn in the package's own `[features]`. Not seen:
+/// a dependency's feature (`dep:name`, `name/feature`) and a feature another workspace
+/// member switches on through a dependency.
+fn default_features(features: &BTreeMap<String, Vec<String>>) -> BTreeSet<&str> {
+    let mut on = BTreeSet::new();
+    let mut queue: Vec<&str> = features
+        .get_key_value("default")
+        .map(|(name, _)| name.as_str())
+        .into_iter()
+        .collect();
+    while let Some(feature) = queue.pop() {
+        if on.insert(feature) {
+            let enabled = features.get(feature).into_iter().flatten();
+            queue.extend(
+                enabled
+                    .map(String::as_str)
+                    .filter(|name| !name.contains([':', '/'])),
+            );
+        }
+    }
+    on
+}
+
+/// What a cfg predicate of a test still asks once `features` are known to be the ones
+/// on: nothing if they make it hold, all of it if they make it fail, else the part they
+/// leave open.
+fn undecided(predicate: &str, features: &BTreeSet<&str>) -> Option<String> {
+    match truth(&lex(predicate, 0), features) {
+        Truth::Holds => None,
+        Truth::Fails => Some(predicate.to_owned()),
+        Truth::Open(rest) => Some(rest),
+    }
+}
+
+#[derive(PartialEq)]
+enum Truth {
+    Holds,
+    Fails,
+    Open(String),
+}
+
+/// Whether the predicate of `tokens` holds when the features on are `features` and
+/// nothing else is known.
+fn truth(tokens: &[Token<'_>], features: &BTreeSet<&str>) -> Truth {
+    let [Token::Ident(operator @ ("all" | "any" | "not")), group @ ..] = tokens else {
+        return match tokens {
+            [
+                Token::Ident("feature"),
+                Token::Punct('='),
+                Token::Literal(name),
+            ] if features.contains(name.trim_matches('"')) => Truth::Holds,
+            [
+                Token::Ident("feature"),
+                Token::Punct('='),
+                Token::Literal(_),
+            ] => Truth::Fails,
+            _ => Truth::Open(text(tokens)),
+        };
+    };
+    if group.first() != Some(&Token::Punct('(')) || matching(group, 0) + 1 != group.len() {
+        return Truth::Open(text(tokens));
+    }
+    let parts: Vec<Truth> = split_commas(inside(group))
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| truth(part, features))
+        .collect();
+    if *operator == "not" {
+        return match parts.as_slice() {
+            [Truth::Holds] => Truth::Fails,
+            [Truth::Fails] => Truth::Holds,
+            [Truth::Open(part)] => Truth::Open(format!("not({part})")),
+            _ => Truth::Open(text(tokens)),
+        };
+    }
+    let (decides, otherwise) = match *operator {
+        "all" => (Truth::Fails, Truth::Holds),
+        _ => (Truth::Holds, Truth::Fails),
+    };
+    if parts.contains(&decides) {
+        return decides;
+    }
+    let open: Vec<String> = parts
+        .into_iter()
+        .filter_map(|part| match part {
+            Truth::Open(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    match open.as_slice() {
+        [] => otherwise,
+        [part] => Truth::Open(part.clone()),
+        _ => Truth::Open(format!("{operator}({})", open.join(","))),
+    }
 }
 
 /// The tests of the base the tree weakens, one line each: gone, ignored now, expecting
@@ -249,6 +353,8 @@ struct Manifest {
     example: Vec<Target>,
     #[serde(default)]
     bench: Vec<Target>,
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -658,9 +764,11 @@ impl<'a> Parser<'_, 'a> {
                 self.body = Some((self.scopes.len(), owner));
                 start + 2
             }
-            (Some(Token::Ident("macro_rules")), Some(Token::Punct('!')), Some(Token::Ident(name)))
-                if matches!(tokens.get(start + 3), Some(Token::Punct('(' | '[' | '{'))) =>
-            {
+            (
+                Some(Token::Ident("macro_rules")),
+                Some(Token::Punct('!')),
+                Some(Token::Ident(name)),
+            ) if matches!(tokens.get(start + 3), Some(Token::Punct('(' | '[' | '{'))) => {
                 self.next = Some(Scope {
                     template: Some(name.to_owned()),
                     ..Scope::default()
@@ -1891,13 +1999,24 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_switched_on_by_default_weakens_only_the_tests_it_switches_off() {
+    fn a_feature_on_by_default_weakens_only_the_tests_it_switches_off() {
         let test = |cfg: &str| format!("#[cfg({cfg})]\n#[test]\nfn holds() {{}}\n");
-        let gated = test("all(unix, feature = \"slow\")");
+        let gated = test("feature = \"slow\"");
         let found = problems(
             &[("a/Cargo.toml", &manifest("")), ("a/src/lib.rs", &gated)],
             &[
                 ("a/Cargo.toml", &manifest("\"slow\"")),
+                ("a/src/lib.rs", &gated),
+            ],
+        );
+        assert!(found.is_empty(), "{found:?}");
+        let found = problems(
+            &[
+                ("a/Cargo.toml", &manifest("\"slow\"")),
+                ("a/src/lib.rs", &test("all(unix, feature = \"slow\")")),
+            ],
+            &[
+                ("a/Cargo.toml", &manifest("\"all\"")),
                 ("a/src/lib.rs", &test("unix")),
             ],
         );
