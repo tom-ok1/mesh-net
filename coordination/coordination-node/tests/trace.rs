@@ -77,7 +77,7 @@ fn mesh_node(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<Box<dyn Messaging>> {
-    let mut config = members::link_config(seed, trust);
+    let mut config = members::mesh_config(seed, trust);
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -91,9 +91,9 @@ fn mesh_node(
     config.neighbours.backoff_min_ms = 200;
     config.neighbours.backoff_max_ms = 400;
     config.neighbours.probe_max_ms = 400;
-    config.dial = dial.iter().map(|s| station(*s)).collect();
+    let dial = dial.iter().map(|s| station(*s)).collect();
     let (transport, _) = air.radio(station(seed));
-    Ok(start_with_static(config, transport)?.node)
+    Ok(start_with_static(&config, dial, transport)?.node)
 }
 
 /// What [`forger`] is told to do with its messaging node.
@@ -1063,7 +1063,9 @@ mod lo0 {
     use std::time::Duration;
 
     use coordination_node::RuntimeError;
-    use messaging_node::{Discovery, InterfaceSelection, NodeConfig, PeeringConfig, Preference};
+    use messaging_node::{
+        Discovery, InterfaceSelection, MeshConfig, PeeringConfig, Preference, QuicConfig,
+    };
 
     use super::{TestResult, members, node_id, node_in, pass};
     use crate::capture::{Capture, Seen};
@@ -1188,27 +1190,25 @@ mod lo0 {
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
         let node = |seed, dial, interface_preference| -> TestResult<_> {
-            let mut config = NodeConfig::new(
-                seed,
-                any_port(),
-                members::MESH,
-                members::issuer(),
-                records.clone(),
-            );
-            config.dial = dial;
-            config.discovery = Discovery::LinkLocal {
-                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
-                port: BEACON_PORT,
-            };
+            let mut config =
+                MeshConfig::new(seed, members::MESH, members::issuer(), records.clone());
             config.neighbours = PeeringConfig {
                 announce_interval_ms: 60_000,
                 expiry_ms: 120_000,
                 ..PeeringConfig::default()
             };
-            config.interface_preference = interface_preference;
-            let started = messaging_node::start(config)?;
-            let port = started.local_addr.port();
-            Ok((coordination_node::start_on(started.node)?, port))
+            let mut quic = QuicConfig::new(any_port());
+            quic.dial = dial;
+            quic.discovery = Discovery::LinkLocal {
+                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
+                port: BEACON_PORT,
+            };
+            quic.interface_preference = interface_preference;
+            let (started, local_addr) = messaging_node::start(&config, quic)?;
+            Ok((
+                coordination_node::start_on(started.node)?,
+                local_addr.port(),
+            ))
         };
         let (h, h_port) = node(SH, Vec::new(), ranking_lo0())?;
         let h_runner = h.runner.run();

@@ -17,8 +17,8 @@ use std::time::Duration;
 use common::{MESH, Running, Source, TestResult, issuer, records};
 use messaging_link_memory::Air;
 use messaging_node::{
-    ChannelId, Config, Event, LinkConfig, NodeId, RequestError, RuntimeError, StartError,
-    StartedWith, Status, Topic, start_with, start_with_static,
+    ChannelId, Config, Event, MeshConfig, NodeId, RequestError, RuntimeError, StartError, Started,
+    Status, Topic, start_with, start_with_static,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -32,12 +32,12 @@ fn id(i: usize) -> NodeId {
 }
 
 /// Node `me`, a member with the nodes of `all`.
-fn config(me: usize, all: &[usize]) -> LinkConfig<usize> {
+fn config(me: usize, all: &[usize]) -> MeshConfig {
     let members = all.iter().map(|i| (id(*i), seed(*i))).collect::<Vec<_>>();
-    LinkConfig::new(seed(me), MESH, issuer(), records(&members))
+    MeshConfig::new(seed(me), MESH, issuer(), records(&members))
 }
 
-fn fast(config: &mut LinkConfig<usize>) {
+fn fast(config: &mut MeshConfig) {
     config.protocol = Config {
         hello_interval_ms: 100,
         dead_interval_ms: 400,
@@ -76,7 +76,7 @@ async fn advance_until(
     Ok(false)
 }
 
-fn running(nodes: Vec<StartedWith>) -> Running {
+fn running(nodes: Vec<Started>) -> Running {
     let mut running = Running::default();
     for node in nodes {
         running.start(node.node);
@@ -93,8 +93,8 @@ async fn static_links_over_an_embedders_raw_channels_relay_a_send() -> TestResul
         let (transport, _) = air.radio(me);
         let mut config = config(me, &all);
         fast(&mut config);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        nodes.push(start_with_static(config, transport).unwrap());
+        let dial = me.checked_sub(1).into_iter().collect();
+        nodes.push(start_with_static(&config, dial, transport).unwrap());
     }
     assert_eq!((nodes[0].node_id, nodes[2].node_id), (id(0), id(2)));
     let mut running = running(nodes);
@@ -124,8 +124,8 @@ async fn a_publish_reaches_a_subscriber_through_a_relay_that_does_not_subscribe(
         let (transport, _) = air.radio(me);
         let mut config = config(me, &all);
         fast(&mut config);
-        config.dial = me.checked_sub(1).into_iter().collect();
-        nodes.push(start_with_static(config, transport).unwrap());
+        let dial = me.checked_sub(1).into_iter().collect();
+        nodes.push(start_with_static(&config, dial, transport).unwrap());
     }
     let mut running = running(nodes);
     air.set_range(0, 2, false);
@@ -175,7 +175,7 @@ async fn an_embedders_beacon_finds_neighbours_and_range_changes_reroute() -> Tes
         let (transport, beacon) = air.radio(me);
         let mut config = config(me, &all);
         fast(&mut config);
-        nodes.push(start_with(config, transport, beacon).unwrap());
+        nodes.push(start_with(&config, Vec::new(), transport, beacon).unwrap());
     }
     let mut running = running(nodes);
     assert!(
@@ -207,9 +207,8 @@ async fn a_peer_whose_key_has_no_record_gets_no_link() -> TestResult {
     fast(&mut config_a);
     let mut config_b = config(1, &[0, 1]);
     fast(&mut config_b);
-    config_b.dial = vec![0];
-    let a = start_with_static(config_a, transport_a).unwrap();
-    let b = start_with_static(config_b, transport_b).unwrap();
+    let a = start_with_static(&config_a, Vec::new(), transport_a).unwrap();
+    let b = start_with_static(&config_b, vec![0], transport_b).unwrap();
     let mut running = running(vec![a, b]);
     assert!(
         !advance_until(&mut running, 1, 3_000, |s| s.adjacent.contains(&id(0))).await?,
@@ -218,15 +217,15 @@ async fn a_peer_whose_key_has_no_record_gets_no_link() -> TestResult {
     Ok(())
 }
 
-fn static_pair(air: &Air) -> Result<Vec<StartedWith>, StartError> {
+fn static_pair(air: &Air) -> Result<Vec<Started>, StartError> {
     let all = [0, 1];
     all.iter()
         .map(|me| {
             let (transport, _) = air.radio(*me);
             let mut config = config(*me, &all);
             fast(&mut config);
-            config.dial = me.checked_sub(1).into_iter().collect();
-            start_with_static(config, transport)
+            let dial = me.checked_sub(1).into_iter().collect();
+            start_with_static(&config, dial, transport)
         })
         .collect()
 }
@@ -308,8 +307,7 @@ async fn each_start_takes_a_new_run() -> TestResult {
     let (transport, _) = air.radio(1);
     let mut config = config(1, &[0, 1]);
     fast(&mut config);
-    config.dial = vec![0];
-    running.start(start_with_static(config, transport).unwrap().node);
+    running.start(start_with_static(&config, vec![0], transport).unwrap().node);
     assert_eq!(
         running.event(0, WAIT, restarted).await?,
         Some(Event::Restarted(id(1))),

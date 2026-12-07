@@ -23,7 +23,7 @@ pub use messaging_node::{
     Notices, PeeringConfig, Preference, RecordTextError, RuntimeConfig,
     StartError as MessagingStartError, public_key,
 };
-use messaging_node::{Discovery, NodeConfig};
+use messaging_node::{Discovery, MeshConfig, QuicConfig};
 use model::Event as MessagingEvent;
 pub use model::{
     Counters as MessagingCounters, Messaging, NodeId, RuntimeError, Status as MessagingStatus,
@@ -238,23 +238,19 @@ impl Runner {
 }
 
 pub fn start(config: Config) -> Result<Started, StartError> {
-    let mut node = NodeConfig::new(
-        config.seed,
-        config.listen,
-        config.mesh,
-        config.issuer,
-        config.members,
-    );
-    node.dial = config.dial;
-    node.neighbours = config.tuning.neighbours;
-    node.protocol = config.tuning.protocol;
-    node.runtime = config.tuning.runtime;
-    node.link_send_window = config.tuning.link_send_window;
-    node.interface_preference = config.tuning.interface_preference;
+    let mut mesh = MeshConfig::new(config.seed, config.mesh, config.issuer, config.members);
+    mesh.neighbours = config.tuning.neighbours;
+    mesh.protocol = config.tuning.protocol;
+    mesh.runtime = config.tuning.runtime;
+    let mut quic = QuicConfig::new(config.listen);
+    quic.dial = config.dial;
+    quic.send_window = config.tuning.link_send_window;
+    quic.interface_preference = config.tuning.interface_preference;
     if !config.discover {
-        node.discovery = Discovery::Off;
+        quic.discovery = Discovery::Off;
     }
-    let started = messaging_node::start(node).map_err(StartError::Messaging)?;
+    let (started, local_addr) =
+        messaging_node::start(&mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
@@ -262,7 +258,7 @@ pub fn start(config: Config) -> Result<Started, StartError> {
     } = start_on(started.node)?;
     Ok(Started {
         node_id,
-        local_addr: started.local_addr,
+        local_addr,
         handle,
         notices: started.notices,
         runner,
