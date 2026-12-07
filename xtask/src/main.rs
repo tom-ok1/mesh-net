@@ -1,6 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
-//! hooks and in CI: `lint` when an agent stops, `check` on demand, `ci` in CI on
-//! every pull request and push to main.
+//! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
+//! request and push to main CI runs `ci-gate` and the shares of `simulations`, which
+//! together are `ci`, the cells and the table of `ddil`, and `client-python`; on every
+//! pull request also the shares of `ddil-netns`, and `guard`.
 
 mod arch;
 mod ddil;
@@ -22,7 +24,7 @@ Gates:
   lint             static gate: fmt, ast-grep, arch-check, ratchet, documents, clippy (agent Stop hook)
   check            fast gate: lint + tests but the 100-node simulations (on demand)
   ci               check + the 100-node simulations + lint-selftest + ast-grep rule tests + cargo-deny
-                   (CI, on every pull request and push to main)
+                   (what CI runs as `ci-gate` and `simulations`)
   ci-gate          ci but the 100-node simulations (the CI job `gate`)
   simulations [--partition K/N]
                    the 100-node simulations, or share K of N (the CI jobs `simulations`)
@@ -58,8 +60,8 @@ Individual steps:
   lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
   comments         ast-grep scan (R-020)
   documents        refuse a prose document harness/documents.toml does not list (R-104)
-  guard --base REV refuse fewer tests or more ignored tests than REV has (R-101; the CI
-                   job `guard`, on pull requests)
+  guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
+                   (R-101; the CI job `guard`, on pull requests)
 
 Plumbing:
   hook post-edit   Claude Code PostToolUse hook (reads hook JSON on stdin)
