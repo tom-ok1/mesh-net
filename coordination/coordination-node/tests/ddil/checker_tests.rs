@@ -2,14 +2,15 @@
 //! written by hand: one it judges met, one it judges unmet (the violation it exists
 //! to catch), and one that gives it no chance.
 
-use super::checkers::{
+use coordination_ddil::checkers::{
     ANNOUNCE_MS, Bounds, Condition, GRACE, L8_INTERVALS, PEAK_KIB, SETTLE, SLACK, SLOW_E5_MS,
     SLOW_N2_MS, SLOW_V1_MS, Verdict, d1_e2, e1, e4, e5, e5_bound, e6, l1, l2, l2_bound, l4, l5, l6,
     l7, l7_bound, l8, l8_bound, n1, n2, n2_bound, n4, n6, n6_bound, n9_to_n11, t1, t2, t4, t6, t7,
     v1, v1_bound,
 };
+use coordination_ddil::transcript::{Mark, Millis, ParseError, Record, Transcript, What};
+
 use super::testing::parse;
-use super::transcript::{Mark, Millis, ParseError, Record, Transcript, What};
 
 type Lines = Vec<String>;
 

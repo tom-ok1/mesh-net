@@ -1,21 +1,8 @@
-//! The scenarios of the DDIL runs by name (One scenario, two runs), so
-//! both runs play the same ones on any profile: the two loads,
-//! `nominal` and `light`, and on top of the nominal load the middle link of the line
-//! out for 30 s inside the lifetimes (`partition-30s`), out for 120 s past the grace
-//! period (`partition-120s`), n3 stopped at 40 s and started at 60 s (`restart`), and
-//! one id published by two nodes with a subscriber that covers only some ids
-//! (`shared-id`).
-//!
-//! A scenario's own faults start after the profile's, so the two do not overlap
-//! ([`offset`]), and it lasts at least as long as the profile needs
-//! ([`profiles::duration`]).
-
 use super::profiles::{self, quiet_from};
 use super::scenario::{Creation, Fault, FaultKind, Profile, Publish, Scenario, entity_of};
 use super::transcript::{Millis, Work};
 
-/// Every scenario by name.
-pub(crate) const SCENARIOS: [&str; 6] = [
+pub const SCENARIOS: [&str; 6] = [
     "nominal",
     "light",
     "partition-30s",
@@ -24,14 +11,10 @@ pub(crate) const SCENARIOS: [&str; 6] = [
     "shared-id",
 ];
 
-/// When a scenario starts its own faults on `profile`: after the profile's, on a
-/// whole 10 s so its steps keep their places off the timer grid. A periodic contact
-/// never ends, and they overlap it.
 pub(crate) fn offset(profile: &Profile) -> Millis {
     quiet_from(profile).unwrap_or(0).div_ceil(10_000) * 10_000
 }
 
-/// A task n1 creates for n4's entity at `at`: across the middle of the line.
 fn across(at: Millis, lifetime: Millis, work: Option<Work>) -> Creation {
     Creation {
         at,
@@ -44,9 +27,8 @@ fn across(at: Millis, lifetime: Millis, work: Option<Work>) -> Creation {
     }
 }
 
-/// The scenario named `name` on `profile` with `seed`, and the name of its load;
-/// `None` for a name not in [`SCENARIOS`].
-pub(crate) fn named(name: &str, profile: &Profile, seed: u64) -> Option<(Scenario, &'static str)> {
+#[must_use]
+pub fn named(name: &str, profile: &Profile, seed: u64) -> Option<(Scenario, &'static str)> {
     let o = offset(profile);
     let nominal =
         |least: Millis| Scenario::nominal(name, seed, profiles::duration(profile, o + least));

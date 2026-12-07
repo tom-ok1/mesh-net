@@ -13,14 +13,14 @@
 #[path = "ddil/mod.rs"]
 mod ddil;
 
-use ddil::checkers::Verdict;
+use coordination_ddil::checkers::Verdict;
+use coordination_ddil::profiles;
+use coordination_ddil::report::Report;
+use coordination_ddil::scenario::{Creation, Fault, FaultKind, Profile, Scenario, entity_of};
+use coordination_ddil::scenarios;
+use coordination_ddil::transcript::Transcript;
 use ddil::matrix::play_alone;
-use ddil::profiles;
-use ddil::report::Report;
-use ddil::scenario::{Creation, Fault, FaultKind, Profile, Scenario, entity_of};
-use ddil::scenarios;
 use ddil::testing::{normalized, unmet, verdict};
-use ddil::transcript::Transcript;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -121,7 +121,7 @@ fn the_same_seed_gives_the_same_transcript() -> TestResult {
 /// and with the frames those timers send, and one seed is played four times.
 #[test]
 fn the_same_seed_gives_the_same_transcript_when_commands_meet_the_timers() -> TestResult {
-    use ddil::scenario::{PUBLISH_AT, TASK_AT};
+    use coordination_ddil::scenario::{PUBLISH_AT, TASK_AT};
     let mut scenario = Scenario::nominal("on-the-grid", 8, 40_000);
     for plan in &mut scenario.plans {
         for publish in &mut plan.publish {
@@ -164,8 +164,8 @@ fn the_same_seed_gives_the_same_transcript_when_commands_meet_the_timers() -> Te
 /// the control and on the profiles only it plays.
 #[test]
 fn the_rows_of_the_netns_run_alone_are_expected_there_and_not_here() -> TestResult {
-    use ddil::checkers::NETNS_ROWS;
-    use ddil::expectations::{Expectations, Expected, NETNS};
+    use coordination_ddil::checkers::NETNS_ROWS;
+    use coordination_ddil::expectations::{Expectations, Expected, NETNS};
     let expectations = Expectations::load()?;
     for profile in profiles::PROFILES {
         for row in NETNS_ROWS {

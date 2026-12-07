@@ -1,12 +1,3 @@
-//! The checkers: one function per row checked by a
-//! run, each reading only a transcript, so the same checker judges both runs. A
-//! checker sees what an application sees, and the scenario's own marks. It finds
-//! the row's instances in the transcript, judges each, and gives one [`Verdict`]: any
-//! instance that breaks the row makes it `Unmet`, and a transcript with no instance
-//! leaves it `NotExercised`. A row that is a bound is also measured: the measure is
-//! the worst instance, and the verdict compares each instance with the bound it has
-//! on the run's condition ([`Bounds`]).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_node::TASK_LOST_GRACE_MS;
@@ -17,38 +8,24 @@ use super::transcript::{
     What,
 };
 
-/// What a checker says of one row on one transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     Met,
-    /// The row was broken: `why` names the node, the time and what was seen.
-    Unmet {
-        why: String,
-    },
-    /// The scenario gave the row no chance.
+    Unmet { why: String },
     NotExercised,
 }
 
-/// How long after a fault the links and routes are given before a row that needs
-/// them settled is judged: well beyond the longest dial backoff of `PeeringConfig`,
-/// and routes follow within a few hello intervals.
-pub(crate) const SETTLE: Millis = 45_000;
+pub const SETTLE: Millis = 45_000;
 
-/// How much later than its promise a task's change may be seen at the other end, for
-/// the sample step and the retries of a request.
-pub(crate) const SLACK: Millis = 10_000;
+pub const SLACK: Millis = 10_000;
 
-/// How long the author waits for an unreachable owner before it reports a task lost.
-pub(crate) const GRACE: Millis = TASK_LOST_GRACE_MS;
+pub const GRACE: Millis = TASK_LOST_GRACE_MS;
 
-/// A row's checker.
 pub(crate) type Checker = fn(&Transcript) -> Verdict;
 
-/// A row's measure: the worst instance in milliseconds, or `None` with no instance.
 pub(crate) type Measure = fn(&Transcript) -> Option<Millis>;
 
-/// Every row the in-process run judges now, by name.
-pub(crate) const ROWS: [(&str, Checker); 13] = [
+pub const ROWS: [(&str, Checker); 13] = [
     ("L1", l1),
     ("N1", n1),
     ("N4", n4),
@@ -64,15 +41,9 @@ pub(crate) const ROWS: [(&str, Checker); 13] = [
     ("T7", t7),
 ];
 
-/// The rows about a link slower than its load, judged after [`ROWS`]. They read the condition the run records at its start
-/// (`Mark::Condition`), and are not exercised without one.
-pub(crate) const SHAPED_ROWS: [(&str, Checker); 3] = [("L4", l4), ("L5", l5), ("L6", l6)];
+pub const SHAPED_ROWS: [(&str, Checker); 3] = [("L4", l4), ("L5", l5), ("L6", l6)];
 
-/// The rows whose number is a bound, judged against
-/// their [`Bounds`] after [`SHAPED_ROWS`]: met when every instance is within its
-/// bound. L7, L8 and N6 are exercised only where the netns run gives them: a path
-/// that loses packets, lost beacons, a node that is a process of its own.
-pub(crate) const BOUND_ROWS: [(&str, Checker); 7] = [
+pub const BOUND_ROWS: [(&str, Checker); 7] = [
     ("L2", l2_bound),
     ("N2", n2_bound),
     ("E5", e5_bound),
@@ -82,14 +53,9 @@ pub(crate) const BOUND_ROWS: [(&str, Checker); 7] = [
     ("N6", n6_bound),
 ];
 
-/// The rows only the netns run exercises (Which run checks which
-/// row): the in-process run cannot lose packets or beacons, and its nodes share one
-/// process. V2 does not compare them.
-pub(crate) const NETNS_ROWS: [&str; 3] = ["L7", "L8", "N6"];
+pub const NETNS_ROWS: [&str; 3] = ["L7", "L8", "N6"];
 
-/// Every measure of a bounded row, by name: the worst instance, in milliseconds,
-/// and N6 in KiB.
-pub(crate) const MEASURES: [(&str, Measure); 7] = [
+pub const MEASURES: [(&str, Measure); 7] = [
     ("L2", l2),
     ("N2", n2),
     ("E5", e5),
@@ -99,7 +65,6 @@ pub(crate) const MEASURES: [(&str, Measure); 7] = [
     ("N6", n6),
 ];
 
-/// One instance of a row: met, with what it measured, or broken, with why.
 type Instance = Result<Option<Millis>, String>;
 
 fn verdict(instances: &[Instance]) -> Verdict {
@@ -127,11 +92,8 @@ fn verdict(instances: &[Instance]) -> Verdict {
     }
 }
 
-/// One instance of a row with a bound: how long it took and what it was, or broken,
-/// with why.
 type Timed = Result<(Millis, String), String>;
 
-/// The instances, as a row with no bound judges them.
 fn untimed(timed: &[Timed]) -> Vec<Instance> {
     timed
         .iter()
@@ -143,7 +105,6 @@ fn untimed(timed: &[Timed]) -> Vec<Instance> {
         .collect()
 }
 
-/// The longest instance that was not broken.
 fn longest(timed: &[Timed]) -> Option<Millis> {
     timed
         .iter()
@@ -152,16 +113,8 @@ fn longest(timed: &[Timed]) -> Option<Millis> {
         .max()
 }
 
-/// An instance of a row with a bound that never finished: how long it was given, up
-/// to the end of what could still finish it, and what it was.
 type Unfinished = (Millis, String);
 
-/// The bound of `bound` judged on every instance that was not broken (a broken one
-/// is its row's to judge), and on every `unfinished` one: met when each took no
-/// longer, unmet naming each that did and each that did not finish in a time it was
-/// given that held the bound; not exercised with none, or when the run recorded no
-/// condition to figure the bound from. An unfinished instance given less than the
-/// bound is not judged.
 fn judge_bound(
     view: &View<'_>,
     timed: &[Timed],
@@ -198,61 +151,33 @@ fn judge_bound(
     verdict(&instances)
 }
 
-/// The announce interval of discovery (messaging-proto's `PeeringConfig`), the
-/// unit of L8's bound.
-pub(crate) const ANNOUNCE_MS: Millis = 5_000;
+pub const ANNOUNCE_MS: Millis = 5_000;
 
-/// A link of this rate or slower gets the bounds of `limited-9k6`: what it shows is a backlog of the load and QUIC's handshake,
-/// not a figure of the protocol.
 pub(crate) const SLOW_LINK_BPS: u64 = 9_600;
 
-/// The bounds, for one condition. Each
-/// is what three seeds of the in-process run gave, with a margin, and not a model of
-/// the protocol; those of L7, L8 and N6, which only the netns run gives, are figured
-/// from the protocol's timers and wait for their first run in CI; that of N2 on a
-/// slow link is what the netns run gave, with a margin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bounds {
-    /// Contact to adjacency: 5 s and six times the one-way delay.
-    pub(crate) l2: Millis,
-    /// The last fault to every node reachable: 5 s and twenty times the one-way
-    /// delay, on a slow link 12 s; on a path that loses packets or beacons, the
-    /// bound of L7 or L8 on top.
-    pub(crate) n2: Millis,
-    /// The last fault to every subscriber holding the owner's next version: one
-    /// publish interval, 3 s and twenty times the one-way delay, and the bound of L7
-    /// or L8 on top as for N2; on a slow link one publish interval and 10 s.
-    pub(crate) e5: Millis,
-    /// Contact to the author's first sight of a task created out of contact RUNNING
-    /// or DONE: 5 s and twenty times the one-way delay; on a slow link 12 s.
-    pub(crate) v1: Millis,
-    /// On a path that loses packets, the start of two nodes or contact to
-    /// adjacency: the bound of L2 and four announce intervals.
-    pub(crate) l7: Millis,
-    /// With beacons lost, the start of two nodes or contact to adjacency: eight
-    /// announce intervals.
-    pub(crate) l8: Millis,
+pub struct Bounds {
+    pub l2: Millis,
+    pub n2: Millis,
+    pub e5: Millis,
+    pub v1: Millis,
+    pub l7: Millis,
+    pub l8: Millis,
 }
 
-/// The longest the bounds of a slow link allow E5 past one publish interval.
-pub(crate) const SLOW_E5_MS: Millis = 10_000;
+pub const SLOW_E5_MS: Millis = 10_000;
 
-/// The longest the bounds of a slow link allow N2, before the bound of L7 or L8.
-pub(crate) const SLOW_N2_MS: Millis = 12_000;
+pub const SLOW_N2_MS: Millis = 12_000;
 
-/// The longest the bounds of a slow link allow V1.
-pub(crate) const SLOW_V1_MS: Millis = 12_000;
+pub const SLOW_V1_MS: Millis = 12_000;
 
-/// How many announce intervals L8 allows.
-pub(crate) const L8_INTERVALS: Millis = 8;
+pub const L8_INTERVALS: Millis = 8;
 
-/// The most memory a node's process may hold at its peak, in KiB (N6): a debug build of the node process, five nodes in a line, figured with a
-/// margin over the limits of a link (about 5 MiB a link) and what a
-/// process holds before its first link.
-pub(crate) const PEAK_KIB: u64 = 64 * 1_024;
+pub const PEAK_KIB: u64 = 64 * 1_024;
 
 impl Bounds {
-    pub(crate) fn of(condition: &Condition<'_>) -> Self {
+    #[must_use]
+    pub fn of(condition: &Condition<'_>) -> Self {
         let delay = condition.delay;
         let every = condition.every.unwrap_or(0);
         let slow = condition.rate_bps.is_some_and(|r| r <= SLOW_LINK_BPS);
@@ -281,10 +206,8 @@ impl Bounds {
     }
 }
 
-/// The transcript, indexed the ways the checkers read it.
 struct View<'a> {
     records: &'a [Record],
-    /// The time of the last record.
     end: Millis,
     nodes: BTreeSet<usize>,
 }
@@ -313,7 +236,6 @@ impl<'a> View<'a> {
         })
     }
 
-    /// The time of the last fault: a mark after the start of the run, or 0.
     fn last_fault(&self) -> Millis {
         self.marks()
             .filter(|(r, _)| r.at > 0)
@@ -327,7 +249,6 @@ impl<'a> View<'a> {
             .any(|(r, _)| r.at > from && r.at <= to && r.at > 0)
     }
 
-    /// The status samples of `node`: time, index and status.
     fn samples(&self, node: usize) -> Vec<(Millis, usize, &'a Status)> {
         self.at(node)
             .filter_map(|(i, r)| match &r.what {
@@ -337,7 +258,6 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    /// The status sample of `node` last taken before record `index`.
     fn sample_before(&self, node: usize, index: usize) -> Option<&'a Status> {
         self.samples(node)
             .into_iter()
@@ -346,8 +266,6 @@ impl<'a> View<'a> {
             .map(|(_, _, s)| s)
     }
 
-    /// Whether `node` lists `peer` reachable, in its samples from `from` to `to`, and
-    /// the first time it does.
     fn first_reachable(
         &self,
         node: usize,
@@ -361,8 +279,6 @@ impl<'a> View<'a> {
             .map(|(at, _, _)| at)
     }
 
-    /// The first time from `from` to `to` that `node` lists `peer` reachable while
-    /// the marks give them a path: a route that is not stale.
     fn in_contact(&self, node: usize, peer: usize, from: Millis, to: Millis) -> Option<Millis> {
         self.samples(node)
             .into_iter()
@@ -375,9 +291,6 @@ impl<'a> View<'a> {
             .map(|(at, _, _)| at)
     }
 
-    /// Whether the last sample of `node` before `at` lists task `task`: the node still
-    /// holds it (A10: an author forgets a lost task 60 s after, once
-    /// its requests have ended).
     fn holds_task(&self, node: usize, task: &str, at: Millis) -> bool {
         let Some(sampled) = self
             .samples(node)
@@ -429,7 +342,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The pairs out of range at `at`, smaller node first.
     fn out_of_range(&self, at: Millis) -> BTreeSet<(usize, usize)> {
         let mut out = BTreeSet::new();
         for (r, mark) in self.marks().filter(|(r, _)| r.at <= at) {
@@ -446,7 +358,6 @@ impl<'a> View<'a> {
         out
     }
 
-    /// The running nodes `node` has a path to at `at`, by the marks.
     fn connected(&self, node: usize, at: Millis) -> BTreeSet<usize> {
         let out = self.out_of_range(at);
         let up: BTreeSet<usize> = self
@@ -473,8 +384,6 @@ impl<'a> View<'a> {
         seen
     }
 
-    /// Every record of `node` about task `task`, in order, as the state and report it
-    /// showed: events, call answers and samples.
     fn task_seen(&self, node: usize, task: &str) -> Vec<(Millis, Seen<'a>)> {
         self.at(node)
             .filter_map(|(_, r)| {
@@ -495,7 +404,6 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    /// The tasks `node` created: time, record index, lifetime and the task as created.
     fn creations(&self) -> Vec<(usize, Millis, usize, Millis, &'a TaskRec)> {
         self.records
             .iter()
@@ -515,8 +423,6 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    /// The patterns `node` subscribed to and the ids it published in its run up to
-    /// record `index`.
     fn interests(&self, node: usize, index: usize) -> (Vec<&'a str>, BTreeSet<&'a str>) {
         let mut patterns = Vec::new();
         let mut own = BTreeSet::new();
@@ -549,7 +455,6 @@ impl<'a> View<'a> {
         (patterns, own)
     }
 
-    /// The ids published by each node, by a call that succeeded or not.
     fn publishers(&self) -> BTreeMap<&'a str, BTreeSet<usize>> {
         let mut publishers: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
         for r in self.records {
@@ -568,7 +473,6 @@ impl<'a> View<'a> {
         publishers
     }
 
-    /// The entities `node` held or was handed, with the time.
     fn held(&self, node: usize) -> impl Iterator<Item = (Millis, &'a Held)> + '_ {
         self.at(node).filter_map(|(_, r)| match &r.what {
             What::EntityChanged(h) | What::SampledEntity(h) => Some((r.at, h)),
@@ -576,7 +480,6 @@ impl<'a> View<'a> {
         })
     }
 
-    /// The `NodeId` of each node, hex, from its start marks.
     fn ids(&self) -> BTreeMap<usize, &'a str> {
         self.marks()
             .filter_map(|(r, m)| match m {
@@ -587,19 +490,16 @@ impl<'a> View<'a> {
     }
 }
 
-/// The condition a run recorded at its start: the profile, its rate if it limits
-/// the links, the load and whether the load is above what a link carries, the
-/// one-way delay, how often the load publishes, and the losses per thousand.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Condition<'a> {
-    pub(crate) profile: &'a str,
-    pub(crate) rate_bps: Option<u64>,
-    pub(crate) load: &'a str,
-    pub(crate) over: bool,
-    pub(crate) delay: Millis,
-    pub(crate) every: Option<Millis>,
-    pub(crate) loss_permille: u16,
-    pub(crate) beacon_loss_permille: u16,
+pub struct Condition<'a> {
+    pub profile: &'a str,
+    pub rate_bps: Option<u64>,
+    pub load: &'a str,
+    pub over: bool,
+    pub delay: Millis,
+    pub every: Option<Millis>,
+    pub loss_permille: u16,
+    pub beacon_loss_permille: u16,
 }
 
 impl<'a> View<'a> {
@@ -628,8 +528,6 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Whether a mark after the start of the run touches `a` or `b`, from `from` to
-    /// `to`: a range change, a stall, a stop or a start of either.
     fn touched(&self, a: usize, b: usize, from: Millis, to: Millis) -> bool {
         self.marks().any(|(r, m)| {
             let peer = match m {
@@ -645,7 +543,6 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Consecutive samples of `node` within one run of it: the earlier and the later.
     fn sample_pairs(&self, node: usize) -> Vec<(Millis, &'a Status, Millis, &'a Status)> {
         let samples = self.samples(node);
         let starts = self.starts(node);
@@ -659,10 +556,6 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    /// The adjacencies `node` lost with no fault to explain it: a peer listed
-    /// adjacent at one sample and not at the next of the same run, while no mark
-    /// touched either of them in the [`SETTLE`] before. Each is the time of the two
-    /// samples and the peer.
     fn adjacencies_lost(&self, node: usize) -> Vec<(Millis, Millis, usize)> {
         let mut lost = Vec::new();
         for (before, was, after, is) in self.sample_pairs(node) {
@@ -677,8 +570,6 @@ impl<'a> View<'a> {
         lost
     }
 
-    /// The samples of `node` at which `counter` rose from the sample before it in the
-    /// same run: the times of the two samples and by how much.
     fn rises(&self, node: usize, counter: fn(&Status) -> u64) -> Vec<(Millis, Millis, u64)> {
         self.sample_pairs(node)
             .into_iter()
@@ -700,11 +591,7 @@ fn lost_text(node: usize, lost: &[(Millis, Millis, usize)]) -> Option<String> {
     ))
 }
 
-/// L4: under a load above what a limited link carries, the writer queue fills, so a
-/// node drops and counts publishes (`publishes_dropped` rises), and no adjacency is
-/// lost for it: the link stays. Exercised by a run whose condition is a limited link
-/// and a load above it.
-pub(crate) fn l4(transcript: &Transcript) -> Verdict {
+pub fn l4(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let Some(condition) = view.condition() else {
         return Verdict::NotExercised;
@@ -733,10 +620,8 @@ pub(crate) fn l4(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// L5: under a load within what a limited link carries, no adjacency is lost and no
-/// link ends at a full queue. Exercised by a run whose condition is a limited link
-/// and a load not above it.
-pub(crate) fn l5(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l5(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let Some(condition) = view.condition() else {
         return Verdict::NotExercised;
@@ -773,14 +658,8 @@ pub(crate) fn l5(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// L6: `links_ended_full_queue` rises only where a link can carry less than is
-/// queued for its peer, and a link so ended is made again. From a transcript that is: on
-/// links with no rate the counter never rises (a radio with no rate never makes a
-/// writer wait), and after a rise on a limited link the node lists every peer it
-/// listed adjacent before, still in range and running, adjacent again within
-/// [`SETTLE`]. Which link ended, and which frame found its queue full, a transcript
-/// does not show. Exercised by a run that records its condition.
-pub(crate) fn l6(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l6(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let Some(condition) = view.condition() else {
         return Verdict::NotExercised;
@@ -855,18 +734,11 @@ fn nodes_text(nodes: &BTreeSet<usize>) -> String {
         .join(",")
 }
 
-/// What became of two nodes coming into range of each other.
 enum LinkUp {
-    /// Each listed the other adjacent: how long that took, and what it was.
     Linked(Millis, String),
-    /// One did not list the other adjacent while they were in range: how long they
-    /// were, and what it was.
     Unlinked(Millis, String),
 }
 
-/// What became of `a` and `b` from `from`, both running and in range from then until
-/// the next mark that takes either away or the end: how long they took until each
-/// listed the other adjacent, or how long they were given and did not.
 fn link_up(view: &View<'_>, a: usize, b: usize, from: Millis, how: &str) -> LinkUp {
     let next_out = view
         .marks()
@@ -905,9 +777,6 @@ fn link_up(view: &View<'_>, a: usize, b: usize, from: Millis, how: &str) -> Link
     }
 }
 
-/// The links that came up, as L1 judges them: timed, and broken when the two nodes
-/// were given [`SETTLE`] and did not link; a pair given less that did not link is not
-/// judged.
 fn settled(ups: Vec<LinkUp>) -> Vec<Timed> {
     ups.into_iter()
         .filter_map(|up| match up {
@@ -917,8 +786,6 @@ fn settled(ups: Vec<LinkUp>) -> Vec<Timed> {
         .collect()
 }
 
-/// The links that came up, as a bound judges them: those that linked, timed, and
-/// those that did not, with how long they were given.
 fn bounded(ups: Vec<LinkUp>) -> (Vec<Timed>, Vec<Unfinished>) {
     let mut linked = Vec::new();
     let mut unlinked = Vec::new();
@@ -931,9 +798,6 @@ fn bounded(ups: Vec<LinkUp>) -> (Vec<Timed>, Vec<Unfinished>) {
     (linked, unlinked)
 }
 
-/// Every return of contact between two running nodes, as [`link_up`] times it: a
-/// pair the marks put in range and still have in range once every mark at that time
-/// is read.
 fn l1_instances(view: &View<'_>) -> Vec<LinkUp> {
     view.marks()
         .filter(|(r, _)| r.at > 0)
@@ -947,8 +811,6 @@ fn l1_instances(view: &View<'_>) -> Vec<LinkUp> {
         .collect()
 }
 
-/// Every pair of nodes in range when the later of the two first started, as
-/// [`link_up`] times it from then: the links a run starts with.
 fn first_links(view: &View<'_>) -> Vec<LinkUp> {
     let first_start = |node: usize| view.starts(node).first().map(|&(at, _)| at);
     let mut instances = Vec::new();
@@ -967,60 +829,51 @@ fn first_links(view: &View<'_>) -> Vec<LinkUp> {
     instances
 }
 
-/// L1: after contact returns, each end lists the other adjacent again.
-pub(crate) fn l1(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l1(transcript: &Transcript) -> Verdict {
     verdict(&untimed(&settled(l1_instances(&View::of(transcript)))))
 }
 
-/// L2: the time from contact to adjacency at both ends.
-pub(crate) fn l2(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn l2(transcript: &Transcript) -> Option<Millis> {
     longest(&settled(l1_instances(&View::of(transcript))))
 }
 
-/// L2 judged: every return of contact links within [`Bounds::l2`]. One that never
-/// linked breaks it when the contact, and the run, lasted the bound.
-pub(crate) fn l2_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l2_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let (linked, unlinked) = bounded(l1_instances(&view));
     judge_bound(&view, &linked, &unlinked, |b| b.l2)
 }
 
-/// L7: on a path that loses packets, the time from the start of two nodes, or from
-/// contact returning, to adjacency at both ends; measured on a run whose condition
-/// loses packets.
-pub(crate) fn l7(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn l7(transcript: &Transcript) -> Option<Millis> {
     longest(&settled(lossy_link_ups(&View::of(transcript), |c| {
         c.loss_permille
     })))
 }
 
-/// L7 judged: on a path that loses packets every link comes up within
-/// [`Bounds::l7`], as [`l2_bound`] judges it.
-pub(crate) fn l7_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l7_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let (linked, unlinked) = bounded(lossy_link_ups(&view, |c| c.loss_permille));
     judge_bound(&view, &linked, &unlinked, |b| b.l7)
 }
 
-/// L8: with beacons lost, the time from the start of two nodes, or from contact
-/// returning, to adjacency at both ends; measured on a run whose condition loses
-/// beacons.
-pub(crate) fn l8(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn l8(transcript: &Transcript) -> Option<Millis> {
     longest(&settled(lossy_link_ups(&View::of(transcript), |c| {
         c.beacon_loss_permille
     })))
 }
 
-/// L8 judged: with beacons lost every link comes up within [`Bounds::l8`], a number
-/// of announce intervals, as [`l2_bound`] judges it.
-pub(crate) fn l8_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn l8_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let (linked, unlinked) = bounded(lossy_link_ups(&view, |c| c.beacon_loss_permille));
     judge_bound(&view, &linked, &unlinked, |b| b.l8)
 }
 
-/// The links a run starts with and every return of contact, when `loss` of its
-/// condition is above 0; none otherwise.
 fn lossy_link_ups(view: &View<'_>, loss: fn(&Condition<'_>) -> u16) -> Vec<LinkUp> {
     if view.condition().is_none_or(|c| loss(&c) == 0) {
         return Vec::new();
@@ -1030,8 +883,6 @@ fn lossy_link_ups(view: &View<'_>, loss: fn(&Condition<'_>) -> u16) -> Vec<LinkU
     instances
 }
 
-/// The sample times at which every node lists every node it has a path to reachable,
-/// and the ones at which some node does not, with why.
 fn n1_by_time(view: &View<'_>) -> BTreeMap<Millis, Vec<String>> {
     let mut by_time: BTreeMap<Millis, Vec<String>> = BTreeMap::new();
     for &node in &view.nodes {
@@ -1054,8 +905,8 @@ fn n1_by_time(view: &View<'_>) -> BTreeMap<Millis, Vec<String>> {
     by_time
 }
 
-/// N1: once links settle, every node lists every node it has a path to reachable.
-pub(crate) fn n1(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn n1(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let settled = view.last_fault() + SETTLE;
     let instances: Vec<Instance> = n1_by_time(&view)
@@ -1072,8 +923,6 @@ pub(crate) fn n1(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// The time from the last fault until N1 holds at every sample after, as one
-/// instance.
 fn n2_instance(view: &View<'_>) -> Vec<Timed> {
     let fault = view.last_fault();
     let by_time = n1_by_time(view);
@@ -1096,20 +945,19 @@ fn n2_instance(view: &View<'_>) -> Vec<Timed> {
         .collect()
 }
 
-/// N2: the time from the last fault until N1 holds at every sample after.
-pub(crate) fn n2(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn n2(transcript: &Transcript) -> Option<Millis> {
     longest(&n2_instance(&View::of(transcript)))
 }
 
-/// N2 judged: within [`Bounds::n2`].
-pub(crate) fn n2_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn n2_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     judge_bound(&view, &n2_instance(&view), &[], |b| b.n2)
 }
 
-/// N4: a node stopped and started again is reachable again, and its entities and
-/// tasks flow both ways.
-pub(crate) fn n4(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn n4(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for &node in &view.nodes {
@@ -1212,11 +1060,8 @@ pub(crate) fn n4(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// N9, N10 and N11 through T4 and T6: a task created with no route to its owner, or
-/// whose route changed in its lifetime, has an answer by its lifetime: it is DONE,
-/// lost, or its owner's Status reached the author. Every task is held to it; only
-/// those are counted as exercising the rows.
-pub(crate) fn n9_to_n11(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn n9_to_n11(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for (author, created, index, lifetime, rec) in view.creations() {
@@ -1245,10 +1090,8 @@ pub(crate) fn n9_to_n11(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// D1 and E2: a node holds, and is handed, no entity that it neither publishes nor
-/// subscribes to. Exercised when some node does not subscribe to some entity another
-/// node publishes.
-pub(crate) fn d1_e2(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn d1_e2(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let publishers = view.publishers();
     let mut instances = Vec::new();
@@ -1302,9 +1145,8 @@ pub(crate) fn d1_e2(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// E1: the versions of one owner's entity a node holds only rise, until the record
-/// expires.
-pub(crate) fn e1(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn e1(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for &node in &view.nodes {
@@ -1395,26 +1237,24 @@ fn e4_instances(view: &View<'_>) -> Vec<Timed> {
     instances
 }
 
-/// E4: once faults stop, after the owner's next publish every subscriber with a path
-/// holds that version or a later one.
-pub(crate) fn e4(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn e4(transcript: &Transcript) -> Verdict {
     verdict(&untimed(&e4_instances(&View::of(transcript))))
 }
 
-/// E5: the time from the last fault until a subscriber holds the version of E4.
-pub(crate) fn e5(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn e5(transcript: &Transcript) -> Option<Millis> {
     longest(&e4_instances(&View::of(transcript)))
 }
 
-/// E5 judged: within [`Bounds::e5`].
-pub(crate) fn e5_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn e5_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     judge_bound(&view, &e4_instances(&view), &[], |b| b.e5)
 }
 
-/// E6: when two nodes publish one id, every other node that subscribes to it and
-/// has a path to the lower `NodeId` holds that node's record at the end.
-pub(crate) fn e6(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn e6(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let ids = view.ids();
     let fault = view.last_fault();
@@ -1464,9 +1304,8 @@ pub(crate) fn e6(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// T1: at the author a task's state never moves back, its report never goes back
-/// while RUNNING, and nothing changes after DONE.
-pub(crate) fn t1(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn t1(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for (author, _, _, _, rec) in view.creations() {
@@ -1509,8 +1348,8 @@ pub(crate) fn t1(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// T2: an agent is handed a task at most once per run of its node.
-pub(crate) fn t2(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn t2(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for &node in &view.nodes {
@@ -1537,10 +1376,7 @@ pub(crate) fn t2(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// T4: a creation while the author lists the owner unreachable succeeds and the task
-/// is PENDING. A creation that fails for want of the assignee's record is not one:
-/// T4 lets it fail.
-pub(crate) fn t4(transcript: &Transcript) -> Verdict {
+pub fn t4(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for (i, r) in view.records.iter().enumerate() {
@@ -1601,12 +1437,8 @@ fn first_done(seen: &[(Millis, Seen<'_>)]) -> Option<Millis> {
         .map(|&(at, _)| at)
 }
 
-/// T6: when author and owner can reach each other inside the task's lifetime, the
-/// Create reaches the owner, and once the owner ends the task, its end reaches the
-/// author. A task whose agent still works at the end of the run is not judged, nor
-/// one whose owner was not running when it was created or stops after: its run ends
-/// or has ended, and T7 judges it.
-pub(crate) fn t6(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn t6(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for (author, created, _, lifetime, rec) in view.creations() {
@@ -1661,8 +1493,6 @@ pub(crate) fn t6(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// Whether the author's last sight of a task before `at` is of it lost: it was
-/// reported lost and no Status came after.
 fn still_lost(at_author: &[(Millis, Seen<'_>)], at: Millis) -> bool {
     at_author
         .iter()
@@ -1671,9 +1501,6 @@ fn still_lost(at_author: &[(Millis, Seen<'_>)], at: Millis) -> bool {
         .is_some_and(|(_, s)| s.rec().lost)
 }
 
-/// The instances of T7 for a task `rec` the author created at `created`, whose owner
-/// it listed unreachable for longer than the grace period: each time, the task is
-/// reported lost, unless it was still lost from before.
 fn t7_unreachable(
     view: &View<'_>,
     created: Millis,
@@ -1717,13 +1544,8 @@ fn t7_unreachable(
     instances
 }
 
-/// T7: the author reports a task lost when its owner restarts or stays unreachable
-/// longer than the grace period, and reports it again when a later Status arrives
-/// while it still holds the task (A10). A task whose owner is its
-/// author, which a node creates for an id it publishes itself, has no owner to lose.
-/// A task the author still reports lost when its owner goes out of reach or stops
-/// again is not lost again.
-pub(crate) fn t7(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn t7(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     let lost_between = |author: usize, task: &str, from: Millis, to: Millis| {
@@ -1802,13 +1624,6 @@ pub(crate) fn t7(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-/// For each task created with no path to its owner that had one within its
-/// lifetime: the time from the fault that gave the path back to the author's first
-/// sight of the task RUNNING or DONE; or, for a task the author never saw so, how
-/// long it was given from that fault, to the end of its lifetime, of the run or of the
-/// run of its author or owner, whichever came first. A task never seen so whose owner
-/// was down when it was created is left to T7: the owner's next run never held it,
-/// and its author reports it lost (A10).
 fn v1_instances(view: &View<'_>) -> (Vec<Timed>, Vec<Unfinished>) {
     let mut instances = Vec::new();
     let mut unfinished = Vec::new();
@@ -1861,23 +1676,18 @@ fn v1_instances(view: &View<'_>) -> (Vec<Timed>, Vec<Unfinished>) {
     (instances, unfinished)
 }
 
-/// V1: for a task created with no path to its owner, from the fault that gives the
-/// path back to the author's first sight of the task RUNNING or DONE: the contact a
-/// task needs from creation to its first Status.
-pub(crate) fn v1(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn v1(transcript: &Transcript) -> Option<Millis> {
     longest(&v1_instances(&View::of(transcript)).0)
 }
 
-/// V1 judged: within [`Bounds::v1`]. A task the author never saw RUNNING or DONE
-/// breaks it when the path came back at least the bound before the end of its
-/// lifetime, of the run and of the runs of its author and owner.
-pub(crate) fn v1_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn v1_bound(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let (seen, never) = v1_instances(&view);
     judge_bound(&view, &seen, &never, |b| b.v1)
 }
 
-/// The peak memory each run of each node recorded, in KiB, with the node and run.
 fn peaks(view: &View<'_>) -> Vec<(usize, u32, Millis, u64)> {
     let mut peaks: BTreeMap<(usize, u32), (Millis, u64)> = BTreeMap::new();
     for &node in &view.nodes {
@@ -1901,19 +1711,16 @@ fn peaks(view: &View<'_>) -> Vec<(usize, u32, Millis, u64)> {
         .collect()
 }
 
-/// N6: the most memory any node's process held, in KiB; measured where a node is a
-/// process of its own (the netns run).
-pub(crate) fn n6(transcript: &Transcript) -> Option<Millis> {
+#[must_use]
+pub fn n6(transcript: &Transcript) -> Option<Millis> {
     peaks(&View::of(transcript))
         .into_iter()
         .map(|(.., kib)| kib)
         .max()
 }
 
-/// N6 judged: the memory each run of each node held stays within [`PEAK_KIB`].
-/// Not exercised where no node recorded its memory: in the in-process run every
-/// node shares one process.
-pub(crate) fn n6_bound(transcript: &Transcript) -> Verdict {
+#[must_use]
+pub fn n6_bound(transcript: &Transcript) -> Verdict {
     let instances: Vec<Instance> = peaks(&View::of(transcript))
         .into_iter()
         .map(|(node, run, at, kib)| {

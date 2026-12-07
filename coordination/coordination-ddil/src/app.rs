@@ -1,8 +1,3 @@
-//! One node's application, as a scenario has it: it carries out [`Command`]s on a
-//! `CoordinationHandle` and records what its application sees, through the handle's
-//! public interface only. Bodies are opaque bytes of the scenario's sizes. It names
-//! no radio and no player, so a node process can run it over its stdin and stdout.
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -19,52 +14,35 @@ use super::transcript::{
     TaskRec, What, Work,
 };
 
-/// The kind of every entity of the loads.
 pub(crate) const ENTITY_KIND: EntityKind = EntityKind::named("ddil/Blob");
-/// The kind of every task of the loads.
 pub(crate) const TASK_KIND: TaskKind = TaskKind::named("ddil/Work");
 
-/// The first byte of a spec that says how its task is worked: then reports as two
-/// bytes and the interval in milliseconds as four, big-endian.
 const WORK_TAG: u8 = b'W';
 
-/// Where the application's records go, and what time it is.
-pub(crate) trait Recorder {
-    /// The time since the start of the run.
+pub trait Recorder {
     fn now(&self) -> Millis;
-    /// The instant at time `at` of the run, for a timer.
     fn instant(&self, at: Millis) -> Instant;
     fn record(&self, node: usize, what: What);
-    /// The most memory the node's process has held, in KiB, where the node is a
-    /// process of its own (N6); `None` where it shares one.
     fn peak_memory_kib(&self) -> Option<u64>;
 }
 
-/// How the application ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Ended {
-    /// It took its last sample.
+pub enum Ended {
     Final,
-    /// It was told to stop.
     Stopped,
-    /// The node stopped under it.
     Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Due {
-    /// The next step of a task the agent took: a report, or its end.
-    Work {
-        task: TaskId,
-        report: u32,
-    },
+    Work { task: TaskId, report: u32 },
     Cancel(TaskId),
 }
 
-pub(crate) struct App<R> {
+#[derive(Debug)]
+pub struct App<R> {
     node: usize,
     handle: CoordinationHandle,
-    /// Every node's id, by index.
     ids: Vec<NodeId>,
     recorder: R,
     subscriptions: Vec<Subscription>,
@@ -77,12 +55,7 @@ pub(crate) struct App<R> {
 }
 
 impl<R: Recorder> App<R> {
-    pub(crate) fn new(
-        node: usize,
-        handle: CoordinationHandle,
-        ids: Vec<NodeId>,
-        recorder: R,
-    ) -> Self {
+    pub fn new(node: usize, handle: CoordinationHandle, ids: Vec<NodeId>, recorder: R) -> Self {
         Self {
             node,
             handle,
@@ -106,9 +79,7 @@ impl<R: Recorder> App<R> {
         self.ids.iter().position(|&n| n == id).unwrap_or(usize::MAX)
     }
 
-    /// Carries out commands as they come and records what the node hands its
-    /// application, until a final sample, a stop, or the node stopping.
-    pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) -> Ended {
+    pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) -> Ended {
         match self.handle.watch_tasks().await {
             Ok((_, watch)) => self.watch = Some(watch),
             Err(_) => return Ended::Closed,
@@ -332,7 +303,6 @@ impl<R: Recorder> App<R> {
         }
     }
 
-    /// Report number `report` of a task the agent took, or its end after the last.
     async fn work_on(&mut self, task: TaskId, report: u32) {
         let Some(work) = self.work.get(&task).copied() else {
             return;
@@ -499,7 +469,6 @@ enum Heard {
     Offer(Option<TaskView>),
 }
 
-/// The next change any open subscription reports; never, with none open.
 async fn next_entity(subscriptions: &mut [Subscription]) -> Option<Event> {
     if subscriptions.is_empty() {
         return std::future::pending().await;
@@ -511,7 +480,6 @@ async fn next_entity(subscriptions: &mut [Subscription]) -> Option<Event> {
     }
 }
 
-/// `x**` subscribes to every id starting with `x`, any other text to one id.
 pub(crate) fn parse_pattern(text: &str) -> Option<Pattern> {
     match text.strip_suffix("**") {
         Some(prefix) => Pattern::prefix(prefix.as_bytes().to_vec()).ok(),
@@ -564,7 +532,6 @@ fn state(state: TaskState) -> State {
     }
 }
 
-/// A call's error as one token of a line.
 fn error_token(error: &Error) -> String {
     let token = match error {
         Error::Publish(e) => format!("{e:?}"),

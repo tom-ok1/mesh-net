@@ -1,13 +1,3 @@
-//! What plays a scenario and records its transcript (One scenario, two
-//! runs). [`InProcess`] is the in-process run: every node is a
-//! `coordination_node::start_on` over a [`Radio`], messaging-link-memory's `Air` in
-//! every caller, in this test's own task, under tokio's paused clock, driven only
-//! through its `CoordinationHandle`. The profile's shapes become the radio's, per
-//! direction of every link, drawn from the scenario's seed; its stalls are
-//! `Radio::stall` calls at their times, and its contact the scenario's range steps. Steps due after the
-//! last sample are not played: nothing would see them, and a mark after it would
-//! count as a fault no sample follows.
-
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -29,20 +19,18 @@ use super::profiles::{StallStep, stalls};
 use super::scenario::{Action, Draw, Profile, SAMPLE_AT, Scenario, Shape, Step};
 use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 
-/// Plays a scenario on a profile.
-pub(crate) trait Player {
-    /// Plays `scenario` on `profile` and returns what every node's application saw.
-    async fn play(&self, scenario: &Scenario, profile: &Profile) -> Result<Transcript, PlayError>;
+pub trait Player {
+    fn play(
+        &self,
+        scenario: &Scenario,
+        profile: &Profile,
+    ) -> impl Future<Output = Result<Transcript, PlayError>>;
 }
 
-/// Why a scenario could not be played to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlayError {
-    /// The player cannot give this profile's links.
+pub enum PlayError {
     Unsupported(String),
-    /// A node did not start.
     Start { node: usize, why: String },
-    /// Nodes still ran this long after the scenario's end.
     Hung { at: Millis },
 }
 
@@ -58,15 +46,9 @@ impl fmt::Display for PlayError {
 
 impl std::error::Error for PlayError {}
 
-/// How long after its end a run may take to finish before it counts as hung.
 const FINISH: Millis = 60_000;
 
-/// What carries the in-process run's links: one radio per play, built from the
-/// scenario's seed, that shapes each direction of a link, puts two nodes in or out
-/// of range, stalls a direction, and starts node `n` on it. Only a test target of
-/// coordination-node may name messaging-link-memory (R-017), so each one passes its
-/// own `Air` behind this.
-pub(crate) trait Radio {
+pub trait Radio {
     fn set_shape(&self, from: usize, to: usize, shape: RadioShape);
     fn set_range(&self, a: usize, b: usize, in_range: bool);
     fn stall(&self, from: usize, to: usize, length: Duration);
@@ -77,26 +59,22 @@ pub(crate) trait Radio {
     ) -> Result<Box<dyn Messaging>, MessagingStartError>;
 }
 
-/// The shape of one direction of a link, as the radio gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RadioShape {
-    pub(crate) delay: Duration,
-    pub(crate) jitter: Duration,
-    pub(crate) rate_bps: Option<NonZeroU64>,
-    pub(crate) waiting_bytes: Option<usize>,
+pub struct RadioShape {
+    pub delay: Duration,
+    pub jitter: Duration,
+    pub rate_bps: Option<NonZeroU64>,
+    pub waiting_bytes: Option<usize>,
 }
 
-/// The in-process run. Its clock is a timer that ticks every `resolution`: a record's
-/// time is that of the last tick before it, as this test reads no clock itself (R-001).
-/// `radio` builds the radio of a play from the scenario's seed.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct InProcess {
+pub struct InProcess {
     pub(crate) resolution: Millis,
     pub(crate) radio: fn(u64) -> Box<dyn Radio>,
 }
 
 impl InProcess {
-    pub(crate) fn new(radio: fn(u64) -> Box<dyn Radio>) -> Self {
+    pub fn new(radio: fn(u64) -> Box<dyn Radio>) -> Self {
         Self {
             resolution: 1,
             radio,
@@ -132,21 +110,18 @@ impl Recorder for Recording {
     }
 }
 
-/// The mesh the nodes of every scenario are members of.
-pub(crate) const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
+pub const MESH: MeshId = MeshId::from_bytes([0xdd; 16]);
 
 fn scenario_issuer() -> Issuer {
     Issuer::from_seed([0x1d; 32])
 }
 
-/// The public key of the issuer of [`MESH`].
-pub(crate) fn issuer() -> [u8; 32] {
+#[must_use]
+pub fn issuer() -> [u8; 32] {
     scenario_issuer().public_key()
 }
 
-/// The member records of a scenario's nodes: node `n` holds the key of `seeds[n]`
-/// and is numbered `n + 1`.
-pub(crate) fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
+pub fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
     let issuer = scenario_issuer();
     seeds
         .iter()
@@ -160,8 +135,8 @@ pub(crate) fn members(seeds: &[[u8; 32]]) -> Result<Vec<MemberRecord>, String> {
         .collect()
 }
 
-/// The key seed of node `node` of a scenario of seed `seed`: the same in every run.
-pub(crate) fn key_seed(seed: u64, node: usize) -> [u8; 32] {
+#[must_use]
+pub fn key_seed(seed: u64, node: usize) -> [u8; 32] {
     let mut draw = Draw::new(
         seed ^ u64::try_from(node)
             .unwrap_or(0)
@@ -377,8 +352,6 @@ impl Player for InProcess {
     }
 }
 
-/// The radio's shape for one direction of a profile's link, or why the radio cannot
-/// give it.
 fn radio_shape(shape: &Shape) -> Result<RadioShape, String> {
     if shape.loss_permille > 0 {
         return Err("the radio never loses what a link carries".into());

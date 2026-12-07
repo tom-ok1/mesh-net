@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use coordination_ddil::expectations::Expectations;
+use coordination_ddil::player::{PlayError, Player, key_seed, members};
+use coordination_ddil::profiles::{self, condition, named};
+use coordination_ddil::report::{Report, file_name};
+use coordination_ddil::scenario::{Profile, Scenario};
+use coordination_ddil::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 use futures_util::StreamExt;
 use futures_util::stream::{LocalBoxStream, SelectAll};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -10,17 +16,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tracing::level_filters::LevelFilter;
 
 use super::args::{Backend, Options};
-use super::expectations::Expectations;
 use super::link_layer::{self, Files, Recording};
 use super::netns::{self, Names};
 use super::node::{CLOCK, parse_ready};
 use super::plan::{self, Act, Entry, Place, Timed};
-use super::player::{PlayError, Player, key_seed, members};
-use super::profiles::{self, condition, named};
 use super::radio;
-use super::report::{Report, file_name};
-use super::scenario::{Profile, Scenario};
-use super::transcript::{Command, Mark, Millis, Record, Transcript, What, hex};
 use super::{Exit, out, say, v2};
 
 const FINISH: Millis = 60_000;
@@ -869,10 +869,11 @@ async fn send(node: usize, proc: &mut Proc, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use coordination_ddil::scenario::{Creation, entity_of};
+    use coordination_ddil::transcript::TaskEvent;
+
     use super::super::plan::Partition;
-    use super::super::scenario::{Creation, entity_of};
     use super::super::trace::CRATES;
-    use super::super::transcript::TaskEvent;
     use super::*;
 
     fn ddil_node() -> PathBuf {
@@ -1039,7 +1040,7 @@ mod tests {
         assert!(expectations.differences(&judged).is_empty());
         judged.rows = vec![(
             "L1",
-            super::super::checkers::Verdict::Unmet {
+            coordination_ddil::checkers::Verdict::Unmet {
                 why: "n0 at 5 ms".into(),
             },
         )];

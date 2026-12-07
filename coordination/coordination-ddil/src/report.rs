@@ -1,8 +1,3 @@
-//! The verdicts and measures of one played scenario, and the files that keep them
-//! under a directory the caller gives: `<dir>/<profile>/<scenario>-<seed>.transcript`,
-//! the transcript's lines, and `.table`, a table of row by profile. The test target writes under `target/verify/ddil`, the netns
-//! run under its `--report`.
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -10,19 +5,17 @@ use super::checkers::{BOUND_ROWS, MEASURES, ROWS, SHAPED_ROWS, Verdict};
 use super::scenario::{Profile, Scenario};
 use super::transcript::{Millis, Transcript};
 
-/// What the checkers said of one transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Report {
-    pub(crate) scenario: String,
-    pub(crate) profile: String,
-    pub(crate) seed: u64,
-    pub(crate) rows: Vec<(&'static str, Verdict)>,
-    pub(crate) measures: Vec<(&'static str, Option<Millis>)>,
+pub struct Report {
+    pub scenario: String,
+    pub profile: String,
+    pub seed: u64,
+    pub rows: Vec<(&'static str, Verdict)>,
+    pub measures: Vec<(&'static str, Option<Millis>)>,
 }
 
 impl Report {
-    /// Runs every checker and every measure on `transcript`.
-    pub(crate) fn judge(scenario: &Scenario, profile: &Profile, transcript: &Transcript) -> Self {
+    pub fn judge(scenario: &Scenario, profile: &Profile, transcript: &Transcript) -> Self {
         Self {
             scenario: scenario.name.clone(),
             profile: profile.name.clone(),
@@ -40,16 +33,16 @@ impl Report {
         }
     }
 
-    /// The scenario, profile and seed of this run.
-    pub(crate) fn reproduce(&self) -> String {
+    #[must_use]
+    pub fn reproduce(&self) -> String {
         format!(
             "scenario {} on profile {} with seed {}",
             self.scenario, self.profile, self.seed
         )
     }
 
-    /// A table of row by profile, with this run's one profile.
-    pub(crate) fn table(&self) -> String {
+    #[must_use]
+    pub fn table(&self) -> String {
         let mut table = format!("| row | {} |\n|-----|------|\n", self.profile);
         for (row, verdict) in &self.rows {
             let cell = match verdict {
@@ -67,9 +60,8 @@ impl Report {
         table
     }
 
-    /// The path of this run's file with `extension` under `dir`:
-    /// `<dir>/<profile>/<scenario>-<seed>.<extension>`.
-    pub(crate) fn file(&self, dir: &Path, extension: &str) -> PathBuf {
+    #[must_use]
+    pub fn file(&self, dir: &Path, extension: &str) -> PathBuf {
         dir.join(file_name(&self.profile)).join(format!(
             "{}-{}.{extension}",
             file_name(&self.scenario),
@@ -77,9 +69,7 @@ impl Report {
         ))
     }
 
-    /// Writes the transcript and the table under `dir` and returns the path of the
-    /// table.
-    pub(crate) fn write_in(&self, dir: &Path, transcript: &Transcript) -> std::io::Result<PathBuf> {
+    pub fn write_in(&self, dir: &Path, transcript: &Transcript) -> std::io::Result<PathBuf> {
         let table = self.file(dir, "table");
         if let Some(parent) = table.parent() {
             std::fs::create_dir_all(parent)?;
@@ -92,9 +82,8 @@ impl Report {
     }
 }
 
-/// A name safe as one path component: anything but letters, digits, `-`, `_` and `.`
-/// becomes `_`, and a name of dots becomes `_`.
-pub(crate) fn file_name(name: &str) -> String {
+#[must_use]
+pub fn file_name(name: &str) -> String {
     let safe: String = name
         .chars()
         .map(|c| {

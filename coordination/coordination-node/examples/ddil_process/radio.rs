@@ -1,10 +1,9 @@
 use std::time::Duration;
 
+use coordination_ddil::player::{InProcess, Radio, RadioShape};
 use coordination_node::{Messaging, MessagingStartError};
 use messaging_link_memory::{Air, Shape};
 use messaging_node::{LinkConfig, start_with_static};
-
-use super::player::{InProcess, Radio, RadioShape};
 
 struct Memory(Air);
 

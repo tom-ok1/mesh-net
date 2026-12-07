@@ -1,47 +1,23 @@
-//! What a run records, and the commands a player hands an application, each with a
-//! plain line format (`Display` and `FromStr`), so a node process can write records
-//! to its stdout and read commands from its stdin.
-//!
-//! A record is one line: the time since the start of the run in milliseconds, the
-//! node as `n<index>`, a tag, then `key=value` fields separated by spaces. Values hold
-//! no spaces: ids are the scenario's, bytes are hex (`-` for none), node lists are
-//! `n0,n2` (`-` for none), booleans are `0` or `1`. A command is a tag and fields, with
-//! no time and no node: the player sends it to one node when it is due.
-//!
-//! ```text
-//! 12000 n2 entity-changed id=ddil/e1 owner=n1 version=1764300000000012 live=1
-//! 12000 n2 call op=create target=ddil/e3 lifetime=60000 result=ok task=… state=pending …
-//! create assignee=ddil/e3 size=100 lifetime=60000 work=3/1000
-//! ```
-
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
-/// Milliseconds: a time since the start of the run, or a length of time.
-pub(crate) type Millis = u64;
+pub type Millis = u64;
 
-/// How an agent treats the tasks it is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Policy {
-    /// Take each one and work as its spec says, or as this says when the spec says
-    /// nothing.
+pub enum Policy {
     Take(Work),
-    /// Take none.
     Never,
 }
 
-/// Start the task, report `reports` times `every` apart (the first at once), then end
-/// it ok `every` after the last report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Work {
+pub struct Work {
     pub(crate) reports: u32,
     pub(crate) every: Millis,
 }
 
-/// What a player hands one node's application.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Command {
+pub enum Command {
     Subscribe {
         pattern: String,
     },
@@ -60,82 +36,50 @@ pub(crate) enum Command {
     Agent {
         policy: Policy,
     },
-    /// Record a sample now.
     Sample,
-    /// Record the last sample and stop the application.
     Final,
-    /// Stop the node now.
     Stop,
 }
 
-/// One line of a transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub(crate) at: Millis,
-    pub(crate) node: usize,
-    pub(crate) what: What,
+pub struct Record {
+    pub at: Millis,
+    pub node: usize,
+    pub what: What,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum What {
-    /// Something the scenario did, recorded by the player.
+pub enum What {
     Mark(Mark),
-    /// An entity event as a subscription handed it to the application.
     EntityChanged(Held),
-    EntityExpired {
-        id: String,
-        owner: usize,
-    },
-    /// A task event as the application saw it.
+    EntityExpired { id: String, owner: usize },
     Task(TaskEvent, TaskRec),
-    /// The result of a call the scenario made.
     Call(Call),
-    /// A sample's head: `messaging_status()`, and whether it is the last.
     Status(Status),
-    /// A sample's coordination `counters()`.
     Counters(Counters),
-    /// A sample's task, one line each.
     SampledTask(TaskRec),
-    /// A sample's entity, one line each.
     SampledEntity(Held),
-    /// The most memory the node's process has held so far, in KiB (`VmHWM`), with
-    /// a sample; only a node that is a process of its own records it.
-    Memory {
-        peak_kib: u64,
-    },
-    /// Something the player noticed that is not the application's: the rest of the
-    /// line, free text.
+    Memory { peak_kib: u64 },
     Note(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Mark {
-    /// The node and `peer` went out of range.
+pub enum Mark {
     OutOfRange {
         peer: usize,
     },
-    /// The node and `peer` came back into range.
     InRange {
         peer: usize,
     },
     Stop,
-    /// A run of the node started; `id` is its `NodeId`, hex.
     Start {
         run: u32,
         id: String,
     },
-    /// What the node sends to `peer` stalled from now for `length`: nothing arrives
-    /// and nothing is lost (Shaping the in-memory radio).
     Stall {
         peer: usize,
         length: Millis,
     },
-    /// The condition the run was played under, recorded once at its start: the
-    /// profile's name, the rate of its links in bit/s if it limits them, the load's
-    /// name, and whether that load is above what such a link carries;
-    /// the one-way delay of its links, how
-    /// often the load publishes an entity, and the packets and the beacons the links
-    /// lose, per thousand: what the bounds are figured from.
     Condition {
         profile: String,
         rate_bps: Option<u64>,
@@ -148,27 +92,24 @@ pub(crate) enum Mark {
     },
 }
 
-/// An entity as a node holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Held {
+pub struct Held {
     pub(crate) id: String,
-    pub(crate) owner: usize,
-    pub(crate) version: u64,
+    pub owner: usize,
+    pub version: u64,
     pub(crate) live: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TaskEvent {
-    /// Handed to the agent.
+pub enum TaskEvent {
     Offered,
     Changed,
     CancelRequested,
     Lost,
 }
 
-/// Where a task is, in the transcript's own terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum State {
+pub enum State {
     Pending,
     Running,
     Ok,
@@ -177,7 +118,7 @@ pub(crate) enum State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Failure {
+pub enum Failure {
     Agent,
     Expired,
     KindNotAccepted,
@@ -189,8 +130,8 @@ impl State {
         !matches!(self, State::Pending | State::Running)
     }
 
-    /// PENDING, then RUNNING, then DONE: the order a task moves in.
-    pub(crate) fn rank(self) -> u8 {
+    #[must_use]
+    pub fn rank(self) -> u8 {
         match self {
             State::Pending => 0,
             State::Running => 1,
@@ -199,23 +140,19 @@ impl State {
     }
 }
 
-/// A task as a node holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TaskRec {
-    /// The task id, 32 hex digits.
-    pub(crate) task: String,
+pub struct TaskRec {
+    pub task: String,
     pub(crate) author: usize,
     pub(crate) owner: usize,
     pub(crate) assignee: String,
-    pub(crate) state: State,
+    pub state: State,
     pub(crate) lost: bool,
     pub(crate) cancel: bool,
     pub(crate) detail: Vec<u8>,
 }
 
 impl TaskRec {
-    /// The report number the loads' agent writes as the detail of a RUNNING task:
-    /// four bytes, big-endian.
     pub(crate) fn report(&self) -> Option<u32> {
         let bytes: [u8; 4] = self.detail.as_slice().try_into().ok()?;
         Some(u32::from_be_bytes(bytes))
@@ -223,7 +160,7 @@ impl TaskRec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Op {
+pub enum Op {
     Subscribe,
     Publish,
     Create,
@@ -232,27 +169,22 @@ pub(crate) enum Op {
     Agent,
 }
 
-/// The result of one call the scenario made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Call {
-    pub(crate) op: Op,
-    /// The pattern, entity or task the call was about.
-    pub(crate) target: String,
-    /// The lifetime the call asked for, if it asked for one.
-    pub(crate) lifetime: Option<Millis>,
-    pub(crate) result: Result<Answer, String>,
+pub struct Call {
+    pub op: Op,
+    pub target: String,
+    pub lifetime: Option<Millis>,
+    pub result: Result<Answer, String>,
 }
 
-/// What a call that succeeded gave back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Answer {
-    pub(crate) version: Option<u64>,
-    pub(crate) task: Option<TaskRec>,
+pub struct Answer {
+    pub version: Option<u64>,
+    pub task: Option<TaskRec>,
 }
 
-/// `messaging_status()`, as a sample holds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Status {
+pub struct Status {
     pub(crate) last: bool,
     pub(crate) adjacent: Vec<usize>,
     pub(crate) reachable: Vec<usize>,
@@ -265,13 +197,11 @@ pub(crate) struct Status {
     pub(crate) request_retransmissions: u64,
     pub(crate) frames_unroutable: u64,
     pub(crate) messages_old_run: u64,
-    /// Events the application's readers skipped because they fell behind.
     pub(crate) skipped: u64,
 }
 
-/// Coordination `counters()`, as a sample holds them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Counters {
+pub struct Counters {
     pub(crate) entities_dropped: u64,
     pub(crate) creates_dropped: u64,
     pub(crate) cancels_dropped: u64,
@@ -281,9 +211,8 @@ pub(crate) struct Counters {
     pub(crate) unsubscribed: u64,
 }
 
-/// A line that does not parse, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParseError(pub(crate) String);
+pub struct ParseError(pub String);
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -297,7 +226,6 @@ fn bad(what: impl fmt::Display) -> ParseError {
     ParseError(what.to_string())
 }
 
-/// The `key=value` fields of a line.
 struct Fields<'a>(BTreeMap<&'a str, &'a str>);
 
 impl<'a> Fields<'a> {
@@ -387,7 +315,8 @@ fn parse_hex(text: &str) -> Result<Vec<u8>, ParseError> {
         .collect()
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "-".into();
     }
@@ -889,15 +818,13 @@ impl FromStr for Command {
     }
 }
 
-/// Every record of one run, in order of time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Transcript {
-    pub(crate) records: Vec<Record>,
+pub struct Transcript {
+    pub records: Vec<Record>,
 }
 
 impl Transcript {
-    /// The lines of the transcript, one record each.
-    pub(crate) fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         self.records.iter().map(ToString::to_string).collect()
     }
 }

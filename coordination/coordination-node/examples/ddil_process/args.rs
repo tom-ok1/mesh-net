@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_node_needs_its_index_among_the_members_a_seed_and_an_address() {
-        let records = super::super::player::members(&[[0xab; 32], [0x0c; 32]]).unwrap();
+        let records = coordination_ddil::player::members(&[[0xab; 32], [0x0c; 32]]).unwrap();
         let (a, b) = (records[0].to_string(), records[1].to_string());
         let line = format!(
             "node --index 1 --members {a},{b} --seed {a} --listen [::]:7300 --dial 127.0.0.1:1,127.0.0.1:2 --no-discover --log debug"

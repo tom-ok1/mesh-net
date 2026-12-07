@@ -114,6 +114,11 @@ rule = "R-012"
 why = "coordination-node is the coordination layer's composition: it drives coordination-proto over model's port `Messaging`, and messaging-node, the only messaging crate it names, composes the node `start(Config)` builds and gives its notices and start error."
 workspace-deps = ["model", "coordination-proto", "messaging-node"]
 
+[crate.coordination-ddil]
+rule = "R-017"
+why = "coordination-ddil is what both DDIL runs share, the in-process one in coordination-node's `ddil` test target and the netns one in its example: scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node and builds their config with messaging-node; the in-memory radio it plays them over is a port its callers fill, since a coordination crate may name messaging-link-memory as a dev dependency only."
+workspace-deps = ["coordination-node", "messaging-node"]
+
 [crate.api-grpc]
 rule = "R-014"
 why = "api-grpc is the contract of meshd: mesh.proto and the stubs generated from it, with no logic. It names no workspace crate, so a client builds it without the node, and a pure contract brings no node, link or transport of the mesh."

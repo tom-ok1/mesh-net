@@ -1,14 +1,14 @@
-//! What only the test target needs of the in-process run, kept out of the modules a
-//! node process includes as well (each of their items is used by both): reading a
-//! transcript back, comparing two runs of one seed, and where the reports go, which
-//! only an integration test knows (`CARGO_TARGET_TMPDIR`).
+//! What only the test target needs of the in-process run, kept out of
+//! coordination-ddil, which a node process uses as well: reading a transcript back,
+//! comparing two runs of one seed, and where the reports go, which only an
+//! integration test knows (`CARGO_TARGET_TMPDIR`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::checkers::Verdict;
-use super::report::Report;
-use super::transcript::{Answer, Call, Mark, Millis, Op, ParseError, Transcript, What};
+use coordination_ddil::checkers::Verdict;
+use coordination_ddil::report::Report;
+use coordination_ddil::transcript::{Answer, Call, Mark, Millis, Op, ParseError, Transcript, What};
 
 /// The environment variable that asks the tests to write their reports, which
 /// `cargo xtask ddil` sets.
@@ -179,7 +179,7 @@ fn normalizing_takes_out_task_ids_and_wall_clock_versions() -> Result<(), ParseE
 
 #[test]
 fn a_report_writes_its_table_and_transcript_inside_the_directory() -> Result<(), String> {
-    use super::scenario::{Profile, Scenario};
+    use coordination_ddil::scenario::{Profile, Scenario};
     let scenario = Scenario::nominal("../up/and away", 3, 1_000);
     let mut profile = Profile::clear();
     profile.name = "..".into();
