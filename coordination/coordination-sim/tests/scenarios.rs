@@ -6,6 +6,9 @@
 //! Every run gives each node a different clock offset of up to four hours. A failure
 //! names the seed; rerun that seed alone to reproduce it exactly.
 
+mod common;
+mod judges;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -13,32 +16,15 @@ use std::time::Duration;
 
 use coordination_proto::wire::{Cancel, Message, TaskStatus};
 use coordination_proto::{
-    CreateError, Diagnostic, EntityDrop, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome,
-    Pattern, PublishError, Purpose, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId,
-    TaskKind, TaskState, TaskView,
+    CreateError, Diagnostic, EntityDrop, EntityKind, Event, NewEntity, NewTask, Outcome, Pattern,
+    PublishError, Purpose, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskState,
 };
 use coordination_sim::{
-    Config, CoordinationSim, DataArrival, DataClass, DataFault, Fault, RequestEnd, SentKind,
-    TaskError,
+    CoordinationSim, DataArrival, DataClass, DataFault, Fault, RequestEnd, SentKind, TaskError,
 };
 
-type R<T = ()> = Result<T, String>;
-
-const FAST: Config = Config {
-    hello_interval_ms: 100,
-    dead_interval_ms: 400,
-    lsa_refresh_ms: 2_000,
-    lsa_lifetime_ms: 6_000,
-    hop_decrement_ms: 100,
-    lsa_holddown_ms: 200,
-    default_ttl: 32,
-    link_message_bytes: messaging_sim::LINK_MESSAGE_BYTES,
-    link_publish_bytes: messaging_sim::LINK_PUBLISH_BYTES,
-};
-const SETTLE_MS: u64 = 3_000;
-const SEEDS: std::ops::Range<u64> = 0..20;
-const KIND: TaskKind = TaskKind::from_raw(7);
-const LONG_MS: u64 = 3_600_000;
+use common::{FAST, KIND, LONG_MS, R, SEEDS, SETTLE_MS, eid};
+use judges::{never_backwards, views, within_budget};
 
 fn at<T>(seed: u64, r: Result<T, impl std::fmt::Display>) -> R<T> {
     r.map_err(|e| format!("seed {seed}: {e}"))
@@ -50,10 +36,6 @@ fn check(seed: u64, ok: bool, what: &str) -> R {
     } else {
         Err(format!("seed {seed}: {what}"))
     }
-}
-
-fn eid(s: &str) -> R<EntityId> {
-    EntityId::new(s).map_err(|e| e.to_string())
 }
 
 fn entity(id: &str, lifetime_ms: u64, live: bool) -> R<NewEntity> {
@@ -182,119 +164,7 @@ fn state(sim: &CoordinationSim, i: usize, id: TaskId) -> Option<TaskState> {
     sim.task(i, &id).map(|t| t.state)
 }
 
-fn task_states_at(sim: &CoordinationSim, i: usize, id: TaskId) -> Vec<TaskView> {
-    sim.events(i)
-        .iter()
-        .filter_map(|e| match e {
-            Event::TaskChanged(v) if v.id == id => Some(v.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn never_backwards(seed: u64, views: &[TaskView]) -> R {
-    for pair in views.windows(2) {
-        let [first, second] = pair else {
-            continue;
-        };
-        let rank = |s: TaskState| match s {
-            TaskState::Pending => 0,
-            TaskState::Running => 1,
-            TaskState::Done(_) => 2,
-        };
-        check(
-            seed,
-            rank(second.state) >= rank(first.state),
-            &format!(
-                "state moved back: {:?} then {:?}",
-                first.state, second.state
-            ),
-        )?;
-        check(
-            seed,
-            !first.state.is_done(),
-            &format!("changed after DONE: {first:?} then {second:?}"),
-        )?;
-    }
-    Ok(())
-}
-
 type DataHook = Box<dyn FnMut(&DataArrival) -> DataFault>;
-
-/// How many requests for `purpose` node `i`'s engine handed its mesh node for task `id`.
-fn requests_of(sim: &CoordinationSim, i: usize, id: TaskId, purpose: Purpose) -> usize {
-    sim.sent(i)
-        .iter()
-        .filter(|s| {
-            matches!(s.kind, SentKind::Request { tag, .. } if tag.task == id && tag.purpose == purpose)
-        })
-        .count()
-}
-
-/// How many notifications node `i`'s engine handed its mesh node for task `id`.
-fn notifications_of(sim: &CoordinationSim, i: usize, id: TaskId) -> usize {
-    sim.sent(i)
-        .iter()
-        .filter(|s| {
-            s.kind == SentKind::Notification
-                && s.message.as_ref().and_then(Message::task) == Some(id)
-        })
-        .count()
-}
-
-/// How many times the owner's agent changed task `id` into or within RUNNING: each
-/// change of state or detail its engine reported, not the mark of a cancel.
-fn running_changes(sim: &CoordinationSim, owner: usize, id: TaskId) -> usize {
-    let mut last: Option<(TaskState, Vec<u8>)> = None;
-    let mut changes = 0;
-    for view in task_states_at(sim, owner, id) {
-        let now = (view.state, view.detail.clone());
-        if view.state == TaskState::Running && last.as_ref() != Some(&now) {
-            changes += 1;
-        }
-        last = Some(now);
-    }
-    changes
-}
-
-/// T10: from the logs of what each engine handed its mesh node: the
-/// author sent one Create request, at most one Cancel request and nothing else for
-/// the task; the owner one notification per change while RUNNING, one DONE request
-/// if it ended (none otherwise) and nothing else.
-fn within_budget(
-    sim: &CoordinationSim,
-    seed: u64,
-    author: usize,
-    owner: usize,
-    id: TaskId,
-    ended: bool,
-) -> R {
-    let creates = requests_of(sim, author, id, Purpose::Create);
-    let cancels = requests_of(sim, author, id, Purpose::Cancel);
-    let dones = requests_of(sim, owner, id, Purpose::Done);
-    let notified = notifications_of(sim, owner, id);
-    let changes = running_changes(sim, owner, id);
-    check(seed, creates == 1, &format!("{creates} Create requests"))?;
-    check(seed, cancels <= 1, &format!("{cancels} Cancel requests"))?;
-    check(
-        seed,
-        dones == usize::from(ended),
-        &format!("{dones} DONE requests, ended {ended}"),
-    )?;
-    check(
-        seed,
-        notified == changes,
-        &format!("{notified} notifications for {changes} changes"),
-    )?;
-    check(
-        seed,
-        notifications_of(sim, author, id) == 0
-            && requests_of(sim, author, id, Purpose::Done) == 0
-            && requests_of(sim, owner, id, Purpose::Create) == 0
-            && requests_of(sim, owner, id, Purpose::Cancel) == 0,
-        "a node sent what its role does not send",
-    )
-}
 
 /// The links of node `i` that are up now.
 fn links_of(sim: &CoordinationSim, i: usize) -> Vec<messaging_sim::LinkId> {
@@ -711,7 +581,7 @@ fn a_task_through_a_relay_reaches_its_owner_and_its_end_reaches_the_author() -> 
         )?;
         check(seed, sim.task(0, &id).unwrap().detail == b"all", "detail")?;
         check(seed, sim.offered(2).len() == 1, "offered more than once")?;
-        within_budget(&sim, seed, 0, 2, id, true)?;
+        at(seed, within_budget(&sim, 0, 2, id, true))?;
     }
     Ok(())
 }
@@ -736,7 +606,7 @@ fn a_create_whose_first_copy_is_lost_is_delivered_by_messagings_retry() -> R {
             sim.mesh().counters(0).request_retransmissions >= 1,
             "the mesh never sent the Create again",
         )?;
-        within_budget(&sim, seed, 0, 2, id, true)?;
+        at(seed, within_budget(&sim, 0, 2, id, true))?;
     }
     Ok(())
 }
@@ -785,7 +655,7 @@ fn a_running_status_lost_on_the_way_is_made_up_by_the_next_change() -> R {
             state(&sim, 0, id) == Some(TaskState::Done(Outcome::Ok)),
             "not done",
         )?;
-        within_budget(&sim, seed, 0, 2, id, true)?;
+        at(seed, within_budget(&sim, 0, 2, id, true))?;
     }
     Ok(())
 }
@@ -814,7 +684,7 @@ fn a_done_whose_response_is_lost_still_reached_the_author() -> R {
             receipts >= 2,
             &format!("the DONE was answered {receipts} times"),
         )?;
-        let applied = task_states_at(&sim, 0, id)
+        let applied = views(&sim, 0, id)
             .iter()
             .filter(|v| v.state.is_done())
             .count();
@@ -825,7 +695,7 @@ fn a_done_whose_response_is_lost_still_reached_the_author() -> R {
                 && matches!(r.end, RequestEnd::Answered(Some(_)))
         });
         check(seed, ended, "the owner's DONE request was never answered")?;
-        within_budget(&sim, seed, 0, 2, id, true)?;
+        at(seed, within_budget(&sim, 0, 2, id, true))?;
     }
     Ok(())
 }
@@ -911,7 +781,7 @@ fn a_task_whose_owner_stays_unreachable_is_lost_after_the_grace_period_and_runs_
                 .is_some_and(|v| v.state == TaskState::Done(Outcome::Ok) && !v.lost),
             &format!("author holds {view:?}"),
         )?;
-        within_budget(&sim, seed, 0, 2, id, true)?;
+        at(seed, within_budget(&sim, 0, 2, id, true))?;
     }
     Ok(())
 }
@@ -1210,8 +1080,8 @@ fn an_owner_restarted_while_running_does_not_move_the_author_back_and_its_done_a
             sim.offered(2).len() == 2,
             "the late Create was not run again",
         )?;
-        let views = task_states_at(&sim, 0, id);
-        never_backwards(seed, &views)?;
+        let views = views(&sim, 0, id);
+        at(seed, never_backwards(&views))?;
         check(seed, lost_reports(&sim, 0, id) >= 1, "never reported lost")?;
         check(
             seed,
