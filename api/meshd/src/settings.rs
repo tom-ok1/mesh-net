@@ -138,9 +138,9 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use coordination_node::{Discovery, Issuer, NodeId};
+    use messaging_testkit::MESH;
 
     use super::*;
-    use crate::fixture::{ISSUER_SEED, mesh_id};
 
     const SEED: [u8; 32] = [7; 32];
 
@@ -177,8 +177,8 @@ mod tests {
     #[test]
     fn a_run_loads_its_seed_and_its_records_and_finds_its_own_at_the_highest_revision() {
         let dir = scratch("load");
-        let mesh = mesh_id();
-        let issuer = Issuer::from_seed(ISSUER_SEED);
+        let mesh = MESH;
+        let issuer = messaging_testkit::issuer();
         let issue = |node: u16, seed: [u8; 32], revision: u64| {
             issuer
                 .issue(mesh, NodeId::from_raw(node), public_key(seed), revision)
@@ -206,8 +206,8 @@ mod tests {
     #[test]
     fn a_run_that_cannot_read_a_file_names_it() {
         let dir = scratch("unreadable");
-        let issuer = Issuer::from_seed(ISSUER_SEED);
-        let run = run(&dir, mesh_id(), &issuer);
+        let issuer = messaging_testkit::issuer();
+        let run = run(&dir, MESH, &issuer);
         let refused = run.load().unwrap_err().to_string();
         assert!(refused.contains("seed"), "{refused}");
 

@@ -129,7 +129,7 @@ pub(crate) const CONTRACT_CRATES: [&str; 2] = ["messaging-node", "messaging-sim"
 
 /// The messaging crates a crate of a higher layer may use in its tests only: as a dev
 /// dependency, never a normal or build one.
-pub(crate) const DEV_CONTRACT_CRATES: [&str; 1] = ["messaging-link-memory"];
+pub(crate) const DEV_CONTRACT_CRATES: [&str; 2] = ["messaging-link-memory", "messaging-testkit"];
 
 /// Workspace members that belong to no layer.
 pub(crate) const TOOLING_CRATES: [&str; 2] = ["xtask", "harness-canary"];

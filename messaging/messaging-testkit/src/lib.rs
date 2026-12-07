@@ -3,9 +3,11 @@ use messaging_wire::{MeshId, NodeId};
 
 pub const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
 
+pub const ISSUER_SEED: [u8; 32] = [0xee; 32];
+
 #[must_use]
 pub fn issuer() -> Issuer {
-    Issuer::from_seed([0xee; 32])
+    Issuer::from_seed(ISSUER_SEED)
 }
 
 pub fn members(seeds: &[u8]) -> Result<Membership, Box<dyn std::error::Error>> {

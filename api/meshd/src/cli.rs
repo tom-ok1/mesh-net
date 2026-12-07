@@ -527,8 +527,10 @@ pub fn issue_record(
 
 #[cfg(test)]
 mod tests {
+    use messaging_testkit::{ISSUER_SEED, MESH};
+
     use super::*;
-    use crate::fixture::{ISSUER_SEED, issued, mesh_id};
+    use crate::fixture::issued;
     use crate::keys::parse_seed;
 
     fn args(line: &str) -> Vec<String> {
@@ -546,7 +548,7 @@ mod tests {
     fn asking(node: u16, seed: u8, revision: u64, rotate: bool) -> Issue {
         Issue {
             issuer_seed_file: "/i".into(),
-            mesh: mesh_id(),
+            mesh: MESH,
             node: NodeId::from_raw(node),
             key: public_key([seed; 32]),
             ledger: "/l".into(),
@@ -565,7 +567,7 @@ mod tests {
     #[test]
     fn run_takes_every_flag_and_repeats_members_and_dial() {
         let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
-        let issuer = hex(&Issuer::from_seed(ISSUER_SEED).public_key());
+        let issuer = hex(&messaging_testkit::issuer().public_key());
         let line = format!(
             "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {issuer} --member {a} --dial 10.0.0.1:7300 --member {b} --members-file /members --dial [::1]:7301 --no-discover",
             "4D".repeat(16)
@@ -578,8 +580,8 @@ mod tests {
                     seed_file: Some("/s".into()),
                     listen: Some("[::]:7300".parse().unwrap()),
                     socket: Some("/m.sock".into()),
-                    mesh: Some(mesh_id()),
-                    issuer: Some(Issuer::from_seed(ISSUER_SEED).public_key()),
+                    mesh: Some(MESH),
+                    issuer: Some(messaging_testkit::issuer().public_key()),
                     members: vec![a, b],
                     members_files: vec!["/members".into()],
                     dial: vec![
@@ -1033,7 +1035,7 @@ mod tests {
             parse(args(&line)),
             Ok(Command::Issue(Issue {
                 issuer_seed_file: "/i".into(),
-                mesh: mesh_id(),
+                mesh: MESH,
                 node: NodeId::from_raw(65_535),
                 key: public_key([1; 32]),
                 ledger: "/l".into(),

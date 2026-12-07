@@ -10,7 +10,6 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use api_grpc::mesh::v1::mesh_client::MeshClient;
-use coordination_node::{Issuer, MeshId};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
 use tonic::transport::{Channel, Endpoint};
@@ -25,14 +24,7 @@ pub const SEED: [u8; 32] = [
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
 ];
 
-/// The mesh of the nodes of a test.
-pub const MESH: MeshId = MeshId::from_bytes([0x4d; 16]);
-
-/// The issuer of [`MESH`].
-#[must_use]
-pub fn issuer() -> Issuer {
-    Issuer::from_seed([0xee; 32])
-}
+pub use messaging_testkit::{ISSUER_SEED, MESH, issuer};
 
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {

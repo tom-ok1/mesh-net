@@ -104,7 +104,7 @@ workspace-deps = ["model", "messaging-runtime", "messaging-link", "messaging-lin
 
 [crate.messaging-testkit]
 rule = "R-017"
-why = "messaging-testkit is test support: the mesh the tests of the messaging layer share, its id, its issuer and the membership of the nodes of one-byte seeds. Crates of the messaging layer take it only as a dev-dependency; a crate above that layer may not take it, since it is no contract crate."
+why = "messaging-testkit is test support: the mesh the tests of every layer above model share, its id, its issuer and the membership of the nodes of one-byte seeds. Crates take it only as a dev-dependency; above the messaging layer R-017 allows it as one and rejects it as a normal or build dependency."
 workspace-deps = ["messaging-wire", "messaging-identity"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 

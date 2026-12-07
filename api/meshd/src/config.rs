@@ -351,9 +351,11 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use messaging_testkit::MESH;
+
     use super::*;
     use crate::cli::{Command, parse};
-    use crate::fixture::{issued, mesh_id};
+    use crate::fixture::issued;
 
     const EXAMPLE: &str = include_str!("../examples/meshd.toml");
 
@@ -383,7 +385,7 @@ mod tests {
             Run {
                 seed_file: "/var/lib/meshd/seed".into(),
                 socket: "/run/meshd/meshd.sock".into(),
-                mesh: mesh_id(),
+                mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![],
                 members_files: vec![],
@@ -426,7 +428,7 @@ mod tests {
         assert_eq!(run.seed_file, PathBuf::from("/s"));
         assert_eq!(run.quic.listen, "[::]:7300".parse().unwrap());
         assert_eq!(run.socket, PathBuf::from("/m.sock"));
-        assert_eq!(run.mesh, mesh_id());
+        assert_eq!(run.mesh, MESH);
         assert_eq!(run.issuer, issuer_key());
         assert_eq!(run.members, vec![a]);
         assert_eq!(run.members_files, vec![PathBuf::from("/members")]);
@@ -781,7 +783,7 @@ mod tests {
             seed_file: Some("/s".into()),
             listen: Some("[::]:7300".parse().unwrap()),
             socket: Some("/m.sock".into()),
-            mesh: Some(mesh_id()),
+            mesh: Some(MESH),
             issuer: Some(issuer_key()),
             members: vec![a, a],
             ..Layer::default()
@@ -791,7 +793,7 @@ mod tests {
             Ok(Run {
                 seed_file: "/s".into(),
                 socket: "/m.sock".into(),
-                mesh: mesh_id(),
+                mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![a],
                 members_files: Vec::new(),

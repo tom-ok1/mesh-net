@@ -7,7 +7,7 @@ pub mod common;
 
 use std::process::Output;
 
-use common::{SEED, TestResult, command, hex, scratch};
+use common::{ISSUER_SEED, SEED, TestResult, command, hex, scratch};
 
 #[test]
 fn public_key_prints_the_hex_public_key_of_the_seed_in_the_file() -> TestResult {
@@ -31,7 +31,7 @@ fn issue_prints_a_record_appends_it_to_the_ledger_and_refuses_a_second_key_for_a
 {
     let dir = scratch("issue")?;
     let issuer_seed = dir.join("issuer");
-    std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
+    std::fs::write(&issuer_seed, hex(&ISSUER_SEED))?;
     let ledger = dir.join("ledger");
     let mesh = "4d".repeat(16);
     let issue = |node: &str, seed: [u8; 32], more: &[&str]| -> TestResult<Output> {
@@ -86,7 +86,7 @@ fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_new
 {
     let dir = scratch("no-newline")?;
     let issuer_seed = dir.join("issuer");
-    std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
+    std::fs::write(&issuer_seed, hex(&ISSUER_SEED))?;
     let ledger = dir.join("ledger");
     let mesh = "4d".repeat(16);
     let key = |seed: [u8; 32]| hex(&coordination_node::public_key(seed));
@@ -124,7 +124,7 @@ fn issue_appends_its_record_on_a_line_of_its_own_after_a_last_line_without_a_new
 fn an_issue_the_ledger_refuses_creates_no_ledger_that_did_not_exist() -> TestResult {
     let dir = scratch("refused-no-ledger")?;
     let issuer_seed = dir.join("issuer");
-    std::fs::write(&issuer_seed, hex(&[0xee; 32]))?;
+    std::fs::write(&issuer_seed, hex(&ISSUER_SEED))?;
     let ledger = dir.join("ledger");
     let refused = command(&[
         "issue",
@@ -214,7 +214,7 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
         "--mesh",
         &"4d".repeat(16),
         "--issuer",
-        &hex(&coordination_node::public_key([0xee; 32])),
+        &hex(&coordination_node::public_key(ISSUER_SEED)),
         "--no-discover",
     ])
     .output()?;
@@ -314,7 +314,7 @@ fn a_log_filter_meshd_cannot_read_is_blamed_on_the_flag_then_rust_log_then_the_f
              [log]\nfilter = \"meshd=bogus\"\n",
             seed.display(),
             "4d".repeat(16),
-            hex(&coordination_node::public_key([0xee; 32]))
+            hex(&coordination_node::public_key(ISSUER_SEED))
         ),
     )?;
     let config = config.to_string_lossy().into_owned();

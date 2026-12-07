@@ -29,6 +29,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "json"
 [dev-dependencies]
 messaging-node.workspace = true
 messaging-link-memory.workspace = true
+messaging-testkit.workspace = true
 tonic = { workspace = true, features = ["server", "router", "channel"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "signal", "sync", "time", "process", "io-util"] }
 

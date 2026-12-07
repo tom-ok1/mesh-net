@@ -17,9 +17,10 @@ Crate boundaries. Crate names and boundaries are enforced by `harness/arch.toml`
 The layer of a crate is the directory it lives in. Dependencies point downward only,
 and any crate may depend on a crate of the model layer. A coordination crate reaches
 the messaging layer only through the contract crates messaging-node and messaging-sim,
-dev dependencies included, and through messaging-link-memory as a dev dependency only
-(R-017, `cargo xtask arch-check`). The same holds for a crate of the API layer, whose
-entries in `harness/arch.toml` also leave messaging-node out of what it ships.
+dev dependencies included, and through messaging-link-memory and messaging-testkit as
+dev dependencies only (R-017, `cargo xtask arch-check`). The same holds for a crate
+of the API layer, whose entries in `harness/arch.toml` also leave messaging-node out of
+what it ships.
 
 ## Model crates (`model/`)
 
@@ -42,7 +43,7 @@ entries in `harness/arch.toml` also leave messaging-node out of what it ships.
 | messaging-runtime | Drives messaging-proto over any messaging-link: `LinkRuntime`, which implements model's `Messaging` over a link | model, messaging-proto, messaging-link, messaging-wire, messaging-identity |
 | messaging-sim | Deterministic simulator driving messaging-proto directly | messaging-proto, messaging-wire, messaging-identity |
 | messaging-node | The composition: builds a running node, a `Box<dyn Messaging>`, and picks concrete link(s); embeddable | model and all product crates of the messaging layer except messaging-sim |
-| messaging-testkit | Test support the crates of the messaging layer take as a dev-dependency, and only so (`harness/arch.toml`): the mesh their tests share, `MESH`, its `issuer` and `members`, the membership of the nodes whose seeds repeat one byte, each numbered by that byte. A crate above the messaging layer may not take it (R-017) | messaging-wire, messaging-identity |
+| messaging-testkit | Test support every layer above model takes as a dev-dependency, and only so (`harness/arch.toml`, R-017): the mesh their tests share, `MESH`, its issuer's seed `ISSUER_SEED`, its `issuer` and `members`, the membership of the nodes whose seeds repeat one byte, each numbered by that byte | messaging-wire, messaging-identity |
 
 ```
 model ← messaging-wire ← messaging-identity ← messaging-proto ← messaging-runtime ← messaging-node
@@ -59,7 +60,7 @@ model ← messaging-proto (Counters), messaging-link (LinkSample, AttachmentId, 
 |-------|------|---------------------------|
 | coordination-proto | Envelopes, their codec, the entity and task stores and the engine; the traits an application's types implement, protobuf messages derived with prost, and the body format, one protobuf message per body. Sans-IO | model |
 | coordination-sim | Deterministic: one coordination-proto engine per node of a messaging-sim network | coordination-proto, messaging-sim, model |
-| coordination-node | The composition: `start` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory in tests |
+| coordination-node | The composition: `start` builds a mesh node over QUIC and drives the engine over it, and `start_on` does the same on a `Box<dyn Messaging>`, such as the node the caller built with messaging-node; its one loop owns that node and calls it; its `CoordinationHandle` is the interface applications program against, and an application reads entities through its subscriptions (`subscribe`) and what the node holds below them through the reads of the port (`messaging_status`, `links`, `routes`, `link_state`, `peering`); besides the typed entry, a raw server (`serve_raw`) and a raw task client (`task_client_raw`) work over kinds and bytes for a caller that holds no type, such as meshd | model, coordination-proto, messaging-node; messaging-link-memory and messaging-testkit in tests |
 | coordination-ddil | What both DDIL runs share (`publish = false`): the scenarios, the application a node runs, the player, the checkers, the report and the expectations. It plays nodes through coordination-node; the in-memory radio is a port its callers fill. Its own `ddil` test target plays the in-process run over messaging-link-memory, and its example `ddil_netns`, the netns harness and the node process in one program, plays the netns run | coordination-node, messaging-node; messaging-link-memory in tests and the example |
 
 ```
@@ -68,7 +69,7 @@ model           ← coordination-proto ← coordination-sim
 model           ← coordination-sim, coordination-node
 messaging-sim   ← coordination-sim
 messaging-node  ← coordination-node
-messaging-link-memory ⇠ coordination-node   (dev dependency only)
+messaging-link-memory, messaging-testkit ⇠ coordination-node   (dev dependencies only)
 coordination-node, messaging-node ← coordination-ddil
 messaging-link-memory ⇠ coordination-ddil   (dev dependency only: the ddil test and the example ddil_netns)
 ```
@@ -106,11 +107,11 @@ does in its own, for the task ids and for `generate_seed`, which is where meshd'
 | Crate | Role | May depend on (workspace) |
 |-------|------|---------------------------|
 | api-grpc | The contract of meshd: `proto/mesh/v1/mesh.proto` (package `mesh.v1`) and, made from it when the crate is built by protox, a protobuf compiler written in Rust, so no build needs `protoc`, the tonic client and server stubs and the encoded descriptor set (`FILE_DESCRIPTOR_SET`). No logic | — |
-| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and the tap of its log and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds and its log | api-grpc, coordination-node; messaging-node and messaging-link-memory in tests |
+| meshd | The daemon: a library, `MeshService`, that implements `mesh.v1.Mesh` over a `CoordinationHandle` and the tap of its log and `serve`s it on a Unix domain socket, and the binary `meshd`, which starts one node with `coordination_node::start` from its command line and its configuration file and serves it, makes a seed file, and prints what a running meshd holds and its log | api-grpc, coordination-node; messaging-node, messaging-link-memory and messaging-testkit in tests |
 
 ```
 api-grpc ← meshd → coordination-node
-messaging-node, messaging-link-memory ⇠ meshd   (dev dependencies only)
+messaging-node, messaging-link-memory, messaging-testkit ⇠ meshd   (dev dependencies only)
 ```
 
 One meshd is one node: one key, one `NodeId`, and the runner it polls itself. It is
