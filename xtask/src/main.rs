@@ -54,6 +54,13 @@ Releases:
                    mesh.proto, the systemd files and the sample configuration into
                    target/dist, with its SHA-256, once the binary built takes that
                    configuration (the release job `meshd`)
+  deb [--target T] [--tag vX.Y.Z] [--revision N]
+                   the same build as the Debian package meshd_<version>-<N>_<arch>.deb
+                   (amd64 or arm64; N is 1 without --revision) in target/dist, with
+                   its SHA-256: meshd in /usr/bin, the systemd unit and sysusers
+                   file, the rest of the archive under /usr/share/doc/meshd, and no
+                   /etc/meshd/meshd.toml; it starts nothing (dpkg-deb; the release
+                   job `meshd`, and deploy/ansible installs it)
   client-python [--tag vX.Y.Z]
                    the Python client's sdist and wheel, built, installed and tested
                    against a meshd built here, in target/client-python (python3 with
@@ -100,6 +107,7 @@ fn main() -> ExitCode {
         ["ddil", rest @ ..] => ddil::run(&root, rest),
         ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
         ["dist", rest @ ..] => dist::dist(&root, rest),
+        ["deb", rest @ ..] => dist::deb(&root, rest),
         ["client-python", rest @ ..] => dist::client_python(&root, rest),
         _ => {
             eprint!("{USAGE}");
