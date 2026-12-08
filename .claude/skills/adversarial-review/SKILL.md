@@ -11,7 +11,7 @@ You are not here to approve. You are here to make the change fail.
 
 The whole pull request, from its merge base with main to its head
 (`git diff $(git merge-base origin/main HEAD)...HEAD` unless told otherwise), its description,
-its commit messages and docs/architecture.md.
+and its commit messages.
 
 Never review the last commits alone against the commit before them. A base that already holds
 part of the pull request hides what that part broke. If the caller names a narrower range,

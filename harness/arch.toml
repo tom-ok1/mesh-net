@@ -1,4 +1,4 @@
-# Crate dependency rules, enforced by `cargo xtask arch-check` (docs/architecture.md).
+# Crate dependency rules, enforced by `cargo xtask arch-check`.
 #
 # - Every workspace member must have an entry. A new crate cannot be added
 #   without deciding where it sits.
@@ -57,13 +57,13 @@ forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 
 [crate.messaging-proto]
 rule = "R-011"
-why = "messaging-proto is sans-IO: time, randomness and I/O arrive as inputs and leave as outputs (docs/architecture.md#sans-io)."
+why = "messaging-proto is sans-IO: time, randomness and I/O arrive as inputs and leave as outputs."
 workspace-deps = ["model", "messaging-wire", "messaging-identity"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom"]
 
 [crate.messaging-link]
 rule = "R-012"
-why = "messaging-link is the transport-agnostic link contract; it must not know any concrete transport (docs/architecture.md#links)."
+why = "messaging-link is the transport-agnostic link contract; it must not know any concrete transport."
 workspace-deps = ["model"]
 forbid-transitive = ["quinn", "rustls", "socket2"]
 
@@ -87,7 +87,7 @@ forbid-transitive = ["quinn", "rustls", "messaging-proto", "messaging-runtime"]
 
 [crate.messaging-runtime]
 rule = "R-012"
-why = "messaging-runtime is generic over messaging-link; only the composition (messaging-node) picks a concrete link (docs/architecture.md#links)."
+why = "messaging-runtime is generic over messaging-link; only the composition (messaging-node) picks a concrete link."
 workspace-deps = ["model", "messaging-proto", "messaging-link", "messaging-wire", "messaging-identity"]
 forbid-transitive = ["quinn", "messaging-link-quinn"]
 

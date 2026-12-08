@@ -1,8 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
 //! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
-//! `simulations`, which together are `ci`, `ddil`, and `client-python`; on every pull
-//! request also the shares of `ddil-netns`, and `guard`.
+//! `simulations`, which together are `ci`, `ddil`, `client-python` and `link-local`; on
+//! every pull request also the shares of `ddil-netns`, and `guard`.
 
 mod arch;
 mod ddil;
@@ -11,6 +11,7 @@ mod documents;
 mod events;
 mod guard;
 mod hooks;
+mod link_local;
 mod ratchet;
 mod run;
 mod selftest;
@@ -48,6 +49,11 @@ DDIL runs:
                    the same, playing share K of N of the netns run's cells (the CI jobs
                    `ddil-netns`)
 
+Link-local tests:
+  link-local       the ignored tests that need a loopback interface with fe80::1 that carries
+                   multicast, each test binary in a network namespace of its own whose lo is
+                   given both (Linux, sudo -E when not root; the CI job `link-local`)
+
 Releases:
   dist [--target T] [--tag vX.Y.Z]
                    meshd in release mode for one target (the host's), packed with
@@ -66,8 +72,8 @@ Individual steps:
   lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
   comments         ast-grep scan (R-020)
   documents        refuse a prose document harness/documents.toml does not list (R-104)
-  events           check the event catalog in docs/architecture.md against every tracing
-                   call of the product crates (R-022)
+  events           check that every tracing call of the product crates names its crate's
+                   TARGET (R-022)
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
                    (R-101; the CI job `guard`, on pull requests)
 
@@ -99,6 +105,7 @@ fn main() -> ExitCode {
         ["hook", "stop"] => hooks::stop(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),
         ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
+        ["link-local", rest @ ..] => link_local::run(&root, rest),
         ["dist", rest @ ..] => dist::dist(&root, rest),
         ["client-python", rest @ ..] => dist::client_python(&root, rest),
         _ => {

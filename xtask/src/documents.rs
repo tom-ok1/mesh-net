@@ -77,8 +77,8 @@ fn compare(allowlist: &Allowlist, present: &[String]) -> Vec<String> {
         {
             problems.push(format!(
                 "  - R-104: {path} is not a document the repository keeps. Design rationale goes in \
-                 the commit message or the pull request; what is true now goes in docs/architecture.md, \
-                 docs/rules.md or the code. Delete the file. If the repository needs a new document, \
+                 the commit message or the pull request; what is true now goes in docs/rules.md \
+                 or the code. Delete the file. If the repository needs a new document, \
                  a human must list it in {ALLOWLIST}."
             ));
         }

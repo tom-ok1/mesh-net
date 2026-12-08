@@ -25,7 +25,7 @@ pub(crate) fn run(root: &Path) -> Outcome {
     }
     let report: Vec<String> = violations.iter().map(|v| format!("  - {v}")).collect();
     Err(Failure::Gate(format!(
-        "architecture rules violated:\n{}\nSee docs/architecture.md. Fix the dependency, do not edit harness/arch.toml to make this pass.",
+        "architecture rules violated:\n{}\nFix the dependency, do not edit harness/arch.toml to make this pass.",
         report.join("\n")
     )))
 }
