@@ -6,8 +6,8 @@ note: |
   model, messaging-wire, messaging-identity, messaging-proto, messaging-sim, coordination-proto and coordination-sim
   are sans-IO. The standard library
   is not a dependency, so arch-check cannot see this; this rule does.
-  Take time, randomness and I/O as inputs and return requests as outputs
-  (docs/architecture.md#sans-io). `std::time::Duration` is fine: it is a plain value.
+  Take time, randomness and I/O as inputs and return requests as outputs.
+  `std::time::Duration` is fine: it is a plain value.
 rule:
   any:
     - kind: use_declaration
