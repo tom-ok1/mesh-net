@@ -85,6 +85,10 @@ fn raw_client(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::En
 }
 
 fn raw_client_config(presented_key: [u8; 32], signing_seed: u8) -> TestResult<quinn::ClientConfig> {
+    #[expect(
+        deprecated,
+        reason = "the attacker uses ring's provider, as messaging-link-tls does"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pkcs8 = [PKCS8_PREFIX.as_slice(), &[signing_seed; 32]].concat();
     let signing = provider

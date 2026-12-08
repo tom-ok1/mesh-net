@@ -181,7 +181,7 @@ impl Unready {
                 "what meshd bound is not a socket in the directory it made",
             ));
         }
-        let mode = u32::from(bound.st_mode) & 0o777;
+        let mode = bound.st_mode & 0o777;
         if mode & 0o002 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

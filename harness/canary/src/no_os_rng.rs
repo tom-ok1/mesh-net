@@ -1,19 +1,44 @@
-use rand::Rng as _;
+use rand::RngExt as _;
+use rand::rngs::{StdRng, SysRng, ThreadRng};
 
 pub fn roll() -> u8 {
     rand::rng().random()
 }
 
-#[expect(
-    deprecated,
-    reason = "canary: rand 0.9 keeps thread_rng as a deprecated alias"
-)]
-pub fn roll_thread() -> u8 {
-    rand::thread_rng().random()
-}
-
 pub fn draw() -> u8 {
     rand::random()
+}
+
+pub fn draws() -> Vec<u8> {
+    rand::random_iter().take(4).collect()
+}
+
+pub fn draw_in_range() -> u8 {
+    rand::random_range(0..6)
+}
+
+pub fn coin() -> bool {
+    rand::random_bool(0.5)
+}
+
+pub fn odds() -> bool {
+    rand::random_ratio(1, 6)
+}
+
+pub fn fill_ambient(buf: &mut [u8]) {
+    rand::fill(buf);
+}
+
+pub fn seeded_from_os() -> StdRng {
+    rand::make_rng()
+}
+
+pub fn thread_rng() -> ThreadRng {
+    ThreadRng::default()
+}
+
+pub fn sys_rng() -> SysRng {
+    SysRng
 }
 
 pub fn os_bytes(buf: &mut [u8]) -> Result<(), getrandom::Error> {
