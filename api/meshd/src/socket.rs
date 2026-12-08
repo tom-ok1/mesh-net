@@ -1,11 +1,15 @@
 use std::fmt;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use api_grpc::mesh::admin::v1::admin_server::AdminServer;
 use api_grpc::mesh::v1::mesh_server::MeshServer;
 use coordination_node::CoordinationHandle;
+use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, open};
+use nix::sys::stat::{FchmodatFlags, FileStat, Mode, SFlag, fchmod, fchmodat, fstat, fstatat};
+use nix::unistd::{Gid, UnlinkatFlags, fchownat, geteuid, linkat, unlinkat};
 use socket2::{Domain, SockAddr, Type};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -14,8 +18,6 @@ use tonic::transport::Server;
 use crate::tap::Tap;
 use crate::{AdminService, MeshService};
 
-const GROUP_MODE: u32 = 0o660;
-const OWNER_MODE: u32 = 0o600;
 const BACKLOG: i32 = 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +80,77 @@ impl Socket {
 #[derive(Debug)]
 struct Unready {
     socket: socket2::Socket,
-    file: SocketFile,
-    made: (u64, u64),
+    private: PrivateDir,
+    path: PathBuf,
+}
+
+#[derive(Debug)]
+struct PrivateDir {
+    path: PathBuf,
+    fd: OwnedFd,
+}
+
+impl PrivateDir {
+    const SOCKET: &'static str = "s";
+
+    fn beside(path: &Path) -> io::Result<Self> {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let mut taken = None;
+        for attempt in 0..16 {
+            let dir = parent.join(format!(".m{}-{attempt}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Self::hold(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => taken = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(taken.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+    }
+
+    fn hold(path: PathBuf) -> io::Result<Self> {
+        let opened = open(
+            &path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        );
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(e) => {
+                drop(std::fs::remove_dir(&path));
+                return Err(e.into());
+            }
+        };
+        let held = Self { path, fd };
+        if fstat(&held.fd)?.st_uid != geteuid().as_raw() {
+            return Err(io::Error::other(
+                "the directory meshd made to bind in is not meshd's",
+            ));
+        }
+        fchmod(&held.fd, Mode::S_IRWXU)?;
+        Ok(held)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.path.join(Self::SOCKET)
+    }
+
+    fn stat(&self) -> io::Result<FileStat> {
+        Ok(fstatat(
+            &self.fd,
+            Self::SOCKET,
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )?)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        drop(unlinkat(&self.fd, Self::SOCKET, UnlinkatFlags::NoRemoveDir).map_err(io::Error::from));
+        drop(std::fs::remove_dir(&self.path));
+    }
 }
 
 impl Unready {
@@ -90,16 +161,16 @@ impl Unready {
                 "something is already at that path",
             ));
         }
+        let private = PrivateDir::beside(&path)?;
         let socket = socket2::Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.bind(&SockAddr::unix(&path)?)?;
-        let file = SocketFile(path);
-        let bound = std::fs::symlink_metadata(&file.0)?;
-        if !bound.file_type().is_socket() {
+        socket.bind(&SockAddr::unix(private.socket())?)?;
+        let bound = private.stat()?;
+        if SFlag::from_bits_truncate(bound.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFSOCK {
             return Err(io::Error::other(
-                "the file at the path is not the socket bound",
+                "what meshd bound is not a socket in the directory it made",
             ));
         }
-        let mode = bound.mode() & 0o777;
+        let mode = u32::from(bound.st_mode) & 0o777;
         if mode & 0o002 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -111,59 +182,60 @@ impl Unready {
         }
         Ok(Self {
             socket,
-            file,
-            made: (bound.dev(), bound.ino()),
+            private,
+            path,
         })
     }
 
     fn give(&self, access: Access<'_>) -> io::Result<()> {
         match access {
             Access::Umask => Ok(()),
-            Access::Owner => self.set_mode(OWNER_MODE),
+            Access::Owner => self.set_mode(Mode::S_IRUSR | Mode::S_IWUSR),
             Access::Group(group) => {
-                self.still_bound()?;
-                std::os::unix::fs::lchown(&self.file.0, None, Some(group.gid))?;
-                let given = self.still_bound()?.gid();
+                fchownat(
+                    &self.private.fd,
+                    PrivateDir::SOCKET,
+                    None,
+                    Some(Gid::from_raw(group.gid)),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )?;
+                let given = self.private.stat()?.st_gid;
                 if given != group.gid {
                     return Err(io::Error::other(format!(
                         "chown left the socket's group {given}, not {}",
                         group.gid
                     )));
                 }
-                self.set_mode(GROUP_MODE)
+                self.set_mode(Mode::S_IRUSR | Mode::S_IWUSR | Mode::S_IRGRP | Mode::S_IWGRP)
             }
         }
     }
 
-    fn set_mode(&self, mode: u32) -> io::Result<()> {
-        self.still_bound()?;
-        std::fs::set_permissions(&self.file.0, std::fs::Permissions::from_mode(mode))?;
-        let set = self.still_bound()?.mode() & 0o777;
-        if set != mode {
-            return Err(io::Error::other(format!(
-                "the socket has mode {set:04o}, not {mode:04o}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn still_bound(&self) -> io::Result<std::fs::Metadata> {
-        let now = std::fs::symlink_metadata(&self.file.0)?;
-        if (now.dev(), now.ino()) != self.made {
-            return Err(io::Error::other(
-                "the file at the path is no longer the socket meshd bound",
-            ));
-        }
-        Ok(now)
+    fn set_mode(&self, mode: Mode) -> io::Result<()> {
+        Ok(fchmodat(
+            &self.private.fd,
+            PrivateDir::SOCKET,
+            mode,
+            FchmodatFlags::FollowSymlink,
+        )?)
     }
 
     fn listen(self) -> io::Result<Socket> {
+        linkat(
+            &self.private.fd,
+            PrivateDir::SOCKET,
+            AT_FDCWD,
+            &self.path,
+            AtFlags::empty(),
+        )?;
+        let file = SocketFile(self.path);
+        drop(self.private);
         self.socket.listen(BACKLOG)?;
         self.socket.set_nonblocking(true)?;
         let listener = std::os::unix::net::UnixListener::from(self.socket);
         Ok(Socket {
             listener: UnixListener::from_std(listener)?,
-            file: self.file,
+            file,
         })
     }
 }
@@ -246,6 +318,8 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -259,7 +333,7 @@ mod tests {
     async fn a_group_chown_leaves_unchanged_is_refused_and_the_socket_keeps_its_mode() {
         let dir = scratch("unchanged");
         let unready = Unready::bind(dir.join("m.sock")).unwrap();
-        let before = std::fs::metadata(&unready.file.0).unwrap();
+        let before = std::fs::metadata(unready.private.socket()).unwrap();
 
         let unchanged = Group {
             said: "4294967295".to_owned(),
@@ -268,10 +342,11 @@ mod tests {
 
         assert!(unready.give(Access::Group(&unchanged)).is_err());
 
-        let after = std::fs::metadata(&unready.file.0).unwrap();
+        let after = std::fs::metadata(unready.private.socket()).unwrap();
         assert_eq!(after.gid(), before.gid());
         assert_eq!(after.mode(), before.mode());
         drop(unready);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -281,47 +356,58 @@ mod tests {
         let path = dir.join("m.sock");
         let unready = Unready::bind(path.clone()).unwrap();
 
-        let early = std::os::unix::net::UnixStream::connect(&path);
+        let early = |at: &Path| {
+            std::os::unix::net::UnixStream::connect(at)
+                .map_err(|e| e.kind())
+                .err()
+        };
+        assert_eq!(early(&path), Some(io::ErrorKind::NotFound));
         assert_eq!(
-            early.map_err(|e| e.kind()).err(),
+            early(&unready.private.socket()),
             Some(io::ErrorKind::ConnectionRefused)
         );
 
         unready.give(Access::Owner).unwrap();
         let socket = unready.listen().unwrap();
         std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         drop(socket);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn a_file_swapped_in_for_the_socket_is_given_to_no_one() {
-        let dir = scratch("swapped");
+    async fn a_name_taken_while_the_socket_is_given_is_neither_replaced_nor_changed() {
+        let dir = scratch("taken");
         let path = dir.join("m.sock");
         let other = dir.join("seed");
         std::fs::write(&other, "").unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let before = std::fs::metadata(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mine = Group {
             said: "mine".to_owned(),
             gid: nix::unistd::getegid().as_raw(),
         };
 
-        for swap in ["symlink", "rename"] {
+        for access in [Access::Owner, Access::Group(&mine)] {
             let unready = Unready::bind(path.clone()).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            unready.give(access).unwrap();
+            let refused = unready.listen().unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{access:?}");
+            assert_eq!(std::fs::metadata(&other).unwrap().mode() & 0o777, 0o644);
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             std::fs::remove_file(&path).unwrap();
-            match swap {
-                "symlink" => std::os::unix::fs::symlink(&other, &path).unwrap(),
-                _ => std::fs::hard_link(&other, &path).unwrap(),
-            }
-            for access in [Access::Owner, Access::Group(&mine)] {
-                assert!(unready.give(access).is_err(), "{swap} {access:?}");
-            }
-            let after = std::fs::metadata(&other).unwrap();
-            assert_eq!(after.mode(), before.mode(), "{swap}");
-            assert_eq!(after.gid(), before.gid(), "{swap}");
-            drop(unready);
         }
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("seed")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

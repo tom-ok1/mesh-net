@@ -529,7 +529,7 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
     );
     assert!(!Path::new(&admin).exists(), "the admin socket is not made");
 
-    for umask in ["007", "077"] {
+    for umask in ["007", "077", "177"] {
         let mut child = run_under_umask(umask, &config).spawn()?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
