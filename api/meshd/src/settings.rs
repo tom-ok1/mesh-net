@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use coordination_node::{
     MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, public_key,
@@ -20,6 +21,7 @@ pub struct Layer {
     pub discover: Option<bool>,
     pub log_filter: Option<LogFilter>,
     pub log_format: Option<LogFormat>,
+    pub metrics: Option<MetricsListen>,
 }
 
 impl Layer {
@@ -50,6 +52,7 @@ impl Layer {
             discover: self.discover.or(below.discover),
             log_filter: self.log_filter.or(below.log_filter),
             log_format: self.log_format.or(below.log_format),
+            metrics: self.metrics.or(below.metrics),
         }
     }
 }
@@ -74,6 +77,7 @@ pub struct Run {
     pub members_files: Vec<PathBuf>,
     pub log_filter: LogFilter,
     pub log_format: LogFormat,
+    pub metrics: Option<SocketAddr>,
     pub quic: QuicConfig,
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
@@ -84,6 +88,35 @@ pub struct Run {
 pub struct LogFilter {
     pub said_by: &'static str,
     pub directives: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsListen {
+    Off,
+    At(SocketAddr),
+}
+
+impl FromStr for MetricsListen {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "off" {
+            return Ok(Self::Off);
+        }
+        text.parse().map(Self::At).map_err(|e| {
+            format!("{text:?} is neither off nor a socket address such as 127.0.0.1:9464: {e}")
+        })
+    }
+}
+
+impl MetricsListen {
+    #[must_use]
+    pub fn address(self) -> Option<SocketAddr> {
+        match self {
+            Self::Off => None,
+            Self::At(address) => Some(address),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -167,6 +200,7 @@ mod tests {
                 directives: "info".to_owned(),
             },
             log_format: LogFormat::Text,
+            metrics: None,
             quic,
             neighbours: PeeringConfig::default(),
             protocol: ProtocolConfig::default(),

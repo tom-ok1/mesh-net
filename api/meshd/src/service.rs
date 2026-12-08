@@ -33,6 +33,14 @@ impl MeshService {
     }
 }
 
+pub(crate) async fn snapshot(
+    node: &CoordinationHandle,
+) -> Result<pb::NodeStatus, coordination_node::Error> {
+    let messaging = node.messaging_status().await?;
+    let coordination = node.counters().await?;
+    Ok(node_status(messaging, coordination))
+}
+
 struct OpenStream {
     call: &'static str,
     on: String,
@@ -74,9 +82,10 @@ impl Mesh for MeshService {
         &self,
         _request: Request<pb::GetStatusRequest>,
     ) -> Result<Response<pb::NodeStatus>, Status> {
-        let messaging = self.node.messaging_status().await.map_err(|e| status(&e))?;
-        let coordination = self.node.counters().await.map_err(|e| status(&e))?;
-        Ok(Response::new(node_status(messaging, coordination)))
+        snapshot(&self.node)
+            .await
+            .map(Response::new)
+            .map_err(|e| status(&e))
     }
 
     async fn list_links(

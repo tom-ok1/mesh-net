@@ -13,7 +13,7 @@ use serde::de::{Deserializer, Error as _};
 
 use crate::Failure;
 use crate::cli::{RunArgs, usage};
-use crate::settings::{Layer, LogFilter, LogFormat, Run};
+use crate::settings::{Layer, LogFilter, LogFormat, MetricsListen, Run};
 use crate::text::bytes32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -24,6 +24,7 @@ pub struct File {
     protocol: ProtocolSection,
     link: LinkSection,
     log: LogSection,
+    metrics: MetricsSection,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -88,6 +89,13 @@ struct LogSection {
     format: Option<FileLogFormat>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MetricsSection {
+    #[serde(deserialize_with = "metrics_listen")]
+    listen: Option<MetricsListen>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum FileLogFormat {
@@ -107,6 +115,15 @@ fn public_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[u8; 
     bytes32(&text)
         .map(Some)
         .ok_or_else(|| D::Error::custom(format!("{text:?} is not a public key: 64 hex digits")))
+}
+
+fn metrics_listen<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MetricsListen>, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 fn records<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<MemberRecord>, D::Error> {
@@ -192,6 +209,7 @@ impl File {
                 FileLogFormat::Text => LogFormat::Text,
                 FileLogFormat::Json => LogFormat::Json,
             }),
+            metrics: self.metrics.listen,
         }
     }
 
@@ -342,6 +360,7 @@ pub fn resolve(
             directives: "info".to_owned(),
         }),
         log_format: layer.log_format.unwrap_or_default(),
+        metrics: layer.metrics.and_then(MetricsListen::address),
         quic,
         neighbours,
         protocol,
@@ -394,6 +413,7 @@ mod tests {
                     directives: "info".to_owned(),
                 },
                 log_format: LogFormat::Text,
+                metrics: None,
                 quic: QuicConfig::new("[::]:7300".parse().unwrap()),
                 neighbours: PeeringConfig::default(),
                 protocol: ProtocolConfig::default(),
@@ -407,6 +427,7 @@ mod tests {
             format!("{:?}", example.protocol),
             format!("{:?}", example.link),
             format!("{:?}", example.log),
+            format!("{:?}", example.metrics),
         ];
         for section in every_key_is_written {
             assert!(!section.contains("None"), "{section}");
@@ -547,7 +568,8 @@ mod tests {
         let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
         let text = format!(
             "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
-             [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n"
+             [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n\
+             [metrics]\nlisten = \"127.0.0.1:9464\"\n"
         );
         let flags = Layer {
             seed_file: Some("/other".into()),
@@ -564,6 +586,7 @@ mod tests {
                 directives: "debug".to_owned(),
             }),
             log_format: Some(LogFormat::Text),
+            metrics: Some(MetricsListen::Off),
         };
         let run = resolved(flags, &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/other"));
@@ -596,6 +619,43 @@ mod tests {
             }
         );
         assert_eq!(run.log_format, LogFormat::Text);
+        assert_eq!(run.metrics, None, "--metrics-listen off wins over the file");
+    }
+
+    #[test]
+    fn metrics_are_off_unless_the_flag_or_the_file_gives_an_address_and_the_flag_wins() {
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        assert_eq!(resolved(Layer::default(), NODE).unwrap().metrics, None);
+        let file = format!("{NODE}[metrics]\nlisten = \"127.0.0.1:9464\"\n");
+        assert_eq!(
+            resolved(Layer::default(), &file).unwrap().metrics,
+            Some(at("127.0.0.1:9464"))
+        );
+        let flag = |listen| Layer {
+            metrics: Some(listen),
+            ..Layer::default()
+        };
+        assert_eq!(
+            resolved(flag(MetricsListen::At(at("[::1]:9465"))), &file)
+                .unwrap()
+                .metrics,
+            Some(at("[::1]:9465"))
+        );
+        assert_eq!(
+            resolved(flag(MetricsListen::At(at("[::1]:9465"))), NODE)
+                .unwrap()
+                .metrics,
+            Some(at("[::1]:9465"))
+        );
+        let off = format!("{NODE}[metrics]\nlisten = \"off\"\n");
+        assert_eq!(resolved(Layer::default(), &off).unwrap().metrics, None);
+        let refused = File::parse(&format!("{NODE}[metrics]\nlisten = \"9464\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("\"9464\" is neither off nor a socket address"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -802,6 +862,7 @@ mod tests {
                     directives: "info".to_owned(),
                 },
                 log_format: LogFormat::Text,
+                metrics: None,
                 quic: QuicConfig::new("[::]:7300".parse().unwrap()),
                 neighbours: PeeringConfig::default(),
                 protocol: ProtocolConfig::default(),

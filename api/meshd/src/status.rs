@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use api_grpc::mesh::v1 as pb;
 
-fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
+pub(crate) fn counters(status: &pb::NodeStatus) -> Vec<(&'static str, u64)> {
     let m = status.messaging.unwrap_or_default();
     let c = status.coordination.unwrap_or_default();
     vec![
