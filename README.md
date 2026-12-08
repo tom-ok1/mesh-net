@@ -191,8 +191,21 @@ needs), and serves on `/run/meshd/meshd.sock`. meshd does not start until a reco
 in `/etc/meshd/members` holds that key. A member of
 the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
 `SupplementaryGroups=meshd` in the application's own unit. The admin socket,
-`/run/meshd/admin.sock`, is the user `meshd`'s alone: ask it with `sudo`, as above. `examples/meshd.toml` in
-the archive holds every key of the configuration file at its default.
+`/run/meshd/admin.sock`, is the user `meshd`'s alone: ask it with `sudo`, as above.
+To let applications use the node through a group of their own, or operators ask it
+without `sudo`, give each socket a group of its own, and meshd's user both:
+
+    sudo groupadd mesh-apps && sudo groupadd mesh-admins
+    # In /etc/meshd/meshd.toml: socket_group = "mesh-apps" under [node],
+    # group = "mesh-admins" under [admin].
+    sudo systemctl edit meshd       # [Service]
+                                    # SupplementaryGroups=mesh-apps mesh-admins
+    sudo systemctl restart meshd
+    sudo usermod -aG mesh-apps <application's user>
+    sudo usermod -aG mesh-admins <operator>
+
+`examples/meshd.toml` in the archive holds every key of the configuration file at
+its default.
 
 ### From Python
 
