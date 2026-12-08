@@ -157,12 +157,12 @@ where
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
     let b = coordination_node::start_on(b.node)?;
     let a_sockets = meshd::Sockets {
-        mesh: meshd::Socket::bind(dir.join("a.sock"))?,
-        admin: meshd::Socket::bind(dir.join("a-admin.sock"))?,
+        mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
+        admin: meshd::Socket::bind(dir.join("a-admin.sock"), meshd::Access::Owner)?,
     };
     let b_sockets = meshd::Sockets {
-        mesh: meshd::Socket::bind(dir.join("b.sock"))?,
-        admin: meshd::Socket::bind(dir.join("b-admin.sock"))?,
+        mesh: meshd::Socket::bind(dir.join("b.sock"), meshd::Access::Umask)?,
+        admin: meshd::Socket::bind(dir.join("b-admin.sock"), meshd::Access::Owner)?,
     };
     let mesh = Mesh {
         a: a_sockets.mesh.path().to_owned(),

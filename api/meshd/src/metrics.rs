@@ -14,7 +14,7 @@ use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
 use crate::admin::snapshot;
@@ -23,6 +23,7 @@ use crate::status::counters;
 const EXPOSITION: &str = "text/plain; version=0.0.4; charset=utf-8";
 const CONNECTIONS: usize = 16;
 const CONNECTION_LASTS: Duration = Duration::from_secs(5);
+const HEADER_LASTS: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct Metrics {
@@ -58,7 +59,10 @@ pub async fn serve_metrics(
                 let answer = service_fn(move |request| answer(node.clone(), request));
                 connections.push(tokio::time::timeout(
                     CONNECTION_LASTS,
-                    http1::Builder::new().serve_connection(TokioIo::new(stream), answer),
+                    http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_LASTS)
+                        .serve_connection(TokioIo::new(stream), answer),
                 ));
             }
             Some(_) = connections.next() => {}
@@ -67,11 +71,27 @@ pub async fn serve_metrics(
 }
 
 fn is_one_connection(error: &io::Error) -> bool {
+    use nix::errno::Errno;
+    let Some(code) = error.raw_os_error() else {
+        return matches!(error.kind(), io::ErrorKind::Interrupted);
+    };
+    let errno = Errno::from_raw(code);
+    #[cfg(target_os = "linux")]
+    if errno == Errno::ENONET {
+        return true;
+    }
     matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::Interrupted
+        errno,
+        Errno::ECONNABORTED
+            | Errno::ECONNRESET
+            | Errno::EINTR
+            | Errno::ENETDOWN
+            | Errno::EPROTO
+            | Errno::ENOPROTOOPT
+            | Errno::EHOSTDOWN
+            | Errno::EHOSTUNREACH
+            | Errno::EOPNOTSUPP
+            | Errno::ENETUNREACH
     )
 }
 
@@ -175,7 +195,37 @@ fn sample(page: &mut String, name: &str, help: &str, kind: &str, value: u64) {
 
 #[cfg(test)]
 mod tests {
+    use nix::errno::Errno;
+
     use super::*;
+
+    #[test]
+    fn an_error_accept_returns_for_one_connection_is_that_connections_alone() {
+        let everywhere = [
+            Errno::ECONNABORTED,
+            Errno::ECONNRESET,
+            Errno::EINTR,
+            Errno::ENETDOWN,
+            Errno::EPROTO,
+            Errno::ENOPROTOOPT,
+            Errno::EHOSTDOWN,
+            Errno::EHOSTUNREACH,
+            Errno::EOPNOTSUPP,
+            Errno::ENETUNREACH,
+        ];
+        #[cfg(target_os = "linux")]
+        let linux_only = [Errno::ENONET];
+        #[cfg(not(target_os = "linux"))]
+        let linux_only: [Errno; 0] = [];
+        for errno in everywhere.into_iter().chain(linux_only) {
+            let error = io::Error::from(errno);
+            assert!(is_one_connection(&error), "{errno:?}");
+        }
+        for errno in [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM] {
+            let error = io::Error::from(errno);
+            assert!(!is_one_connection(&error), "{errno:?}");
+        }
+    }
 
     fn status() -> pb::NodeStatus {
         pb::NodeStatus {

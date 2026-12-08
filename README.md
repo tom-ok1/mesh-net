@@ -37,7 +37,9 @@ links, routes, link state, peers, counts and log: the contract is
 `api/api-grpc/proto/mesh/admin/v1/admin.proto`, the service `mesh.admin.v1.Admin`,
 which the `meshd status`, `links`, `routes`, `lsdb`, `peers`, `dump` and `logs`
 commands call. A call of one service on the other's socket fails with UNIMPLEMENTED,
-so an application given only the first cannot read what the node knows of the mesh.
+so an application given only the first cannot read the node's links, routes, link
+state, peers, counts or log; `GetNode` still tells it which nodes are adjacent and
+which the node reaches.
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full
 names of your own messages (`acme.Drone`), and bodies are those messages, encoded by
@@ -99,12 +101,16 @@ service, so `run` also refuses a socket its umask leaves writable by others: run
 under a umask such as 007 (the unit's) or 077. To give each socket to its own users,
 name a group for it (`--socket-group`, `socket_group` under `[node]`;
 `--admin-group`, `group` under `[admin]`), by name or number: `run` makes it the
-socket's group and gives the socket mode 0660, before it serves, so the group's
-members may connect and other users may not. meshd's user must be a member of the
+socket's group and gives the socket mode 0660 before it listens, so the group's
+members may connect and other users may not. Without a group, the socket of
+applications has the mode the umask leaves, and the admin socket mode 0600:
+meshd's user's alone, and root's. meshd's user must be a member of the
 group unless it runs as root, and the directory that holds the socket must let
-those users in. `check-config` and `run` refuse a group that does not exist, or
+those users in, and let no one but meshd's user write to it, an ACL included:
+whoever may write it may replace the socket. `check-config` and `run` refuse a group that does not exist, or
 whose number, 4294967295, chown reads as "leave the group as it is", and a group
-meshd cannot give the socket to stops `run` before the node starts. It warns when
+meshd cannot give the socket to stops `run` before the node starts; only `run`
+finds out whether meshd's user may give a socket to a group. It warns when
 others than its owner can read the seed file. It logs on stderr: its node id, listen address,
 sockets and metrics address once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
@@ -184,8 +190,22 @@ The unit runs meshd as the user `meshd`, with the node's seed in
 needs), and serves on `/run/meshd/meshd.sock`. meshd does not start until a record
 in `/etc/meshd/members` holds that key. A member of
 the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
-`SupplementaryGroups=meshd` in the application's own unit. `examples/meshd.toml` in
-the archive holds every key of the configuration file at its default.
+`SupplementaryGroups=meshd` in the application's own unit. The admin socket,
+`/run/meshd/admin.sock`, is the user `meshd`'s alone: ask it with `sudo`, as above.
+To let applications use the node through a group of their own, or operators ask it
+without `sudo`, give each socket a group of its own, and meshd's user both:
+
+    sudo groupadd mesh-apps && sudo groupadd mesh-admins
+    # In /etc/meshd/meshd.toml: socket_group = "mesh-apps" under [node],
+    # group = "mesh-admins" under [admin].
+    sudo systemctl edit meshd       # [Service]
+                                    # SupplementaryGroups=mesh-apps mesh-admins
+    sudo systemctl restart meshd
+    sudo usermod -aG mesh-apps <application's user>
+    sudo usermod -aG mesh-admins <operator>
+
+`examples/meshd.toml` in the archive holds every key of the configuration file at
+its default.
 
 ### From Python
 

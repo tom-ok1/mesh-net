@@ -22,4 +22,4 @@ const TARGET: &str = "meshd";
 pub use crate::admin::AdminService;
 pub use crate::failure::Failure;
 pub use crate::service::MeshService;
-pub use crate::socket::{Group, Socket, Sockets, serve};
+pub use crate::socket::{Access, Group, Refused, Socket, Sockets, serve};
