@@ -84,7 +84,9 @@ program or an agent; `meshd dump` prints all five in one JSON object, to attach 
 report.
 
 `meshd run` refuses a socket path that exists and removes the socket when it is
-interrupted or terminated. It warns when others than its owner can read the seed
+interrupted or terminated. Whoever may open the socket may use the node, so `run`
+also refuses a socket its umask leaves writable by others: run it under a umask
+such as 007 (the unit's) or 077. It warns when others than its owner can read the seed
 file. It logs on stderr: its node id, listen address and
 socket once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else

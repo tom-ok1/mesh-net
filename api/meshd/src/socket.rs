@@ -1,4 +1,5 @@
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use api_grpc::mesh::v1::mesh_server::MeshServer;
@@ -29,10 +30,18 @@ impl Socket {
     pub fn bind(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let listener = UnixListener::bind(&path)?;
-        Ok(Self {
-            listener,
-            file: SocketFile(path),
-        })
+        let file = SocketFile(path);
+        let mode = std::fs::metadata(&file.0)?.permissions().mode() & 0o777;
+        if mode & 0o002 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the socket has mode {mode:04o}, so every local user may connect and use the node: \
+                     run meshd under a umask that withholds write from others, such as 007 or 077"
+                ),
+            ));
+        }
+        Ok(Self { listener, file })
     }
 
     #[must_use]
