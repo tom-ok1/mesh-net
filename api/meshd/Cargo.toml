@@ -28,7 +28,8 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "json"
 futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-nix = { workspace = true, features = ["user"] }
+nix = { workspace = true, features = ["user", "fs"] }
+socket2.workspace = true
 http-body-util.workspace = true
 
 [dev-dependencies]

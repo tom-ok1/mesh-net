@@ -13,11 +13,11 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
     let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
     let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
+    let admins = meshd::Group::find("mesh-admin")?;
     let sockets = meshd::Sockets {
-        mesh: meshd::Socket::bind("/run/meshd.sock")?,
-        admin: meshd::Socket::bind("/run/meshd-admin.sock")?,
+        mesh: meshd::Socket::bind("/run/meshd.sock", meshd::Access::Umask)?,
+        admin: meshd::Socket::bind("/run/meshd-admin.sock", meshd::Access::Group(&admins))?,
     };
-    sockets.admin.give_to(&meshd::Group::find("mesh-admin")?)?;
     tokio::select! {
         ran = node.runner.run() => ran?,
         served = meshd::serve(node.handle, meshd::tap::Tap::default(), sockets) => served?,

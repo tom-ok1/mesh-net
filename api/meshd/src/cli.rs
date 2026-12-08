@@ -52,7 +52,8 @@ usage:
                       routes, link state, peers, counts and log; run serves on
                       it, and it must not exist; status, links, routes, lsdb,
                       peers, dump and logs ask the meshd that serves on it
-  --admin-group       as --socket-group, for the admin socket
+  --admin-group       as --socket-group, for the admin socket; without it the
+                      admin socket is meshd's user's alone, mode 0600
   --json              print JSON, for a program, instead of text: one value, and
                       for logs one value a line
   --mesh              the mesh's id, 32 hex digits
@@ -90,7 +91,8 @@ other fails with UNIMPLEMENTED. run refuses a socket others than its user and
 its group may write to, and a group it cannot give a socket to: meshd may give
 a socket only to a group its user is a member of, unless it runs as root.
 `meshd check-config` reads what `meshd run` would, starts nothing, and says
-whether run would take it.
+whether run would take it, but for whether meshd's user may give a socket to
+its group, which only run finds out, before the node starts.
 `meshd keygen` writes a fresh seed in a file only its owner can read, and prints
 its public key, which `meshd issue --key` takes.
 `meshd status`, `links`, `routes`, `lsdb` and `peers` ask a running meshd what it

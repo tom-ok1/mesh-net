@@ -23,5 +23,8 @@ socket = "/run/meshd/meshd.sock"
 # Addresses to keep a link to whatever discovery finds, such as "192.0.2.7:7300".
 dial = []
 
+# The operator's socket, with no group: the user meshd's alone, mode 0600, so that a
+# member of the group meshd, which may open the socket of applications, cannot read
+# the node's links, routes, peers or log. `sudo meshd status --config <this file>`.
 [admin]
 socket = "/run/meshd/admin.sock"

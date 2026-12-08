@@ -371,7 +371,7 @@ pub fn resolve(
             socket.path.display()
         )));
     }
-    if canonical(&socket.path).is_some_and(|one| canonical(&admin.path) == Some(one)) {
+    if one_file(&socket.path, &admin.path) {
         return Err(refused(&format_args!(
             "{} and {} are one file, both the socket and the admin socket: give each its own path",
             socket.path.display(),
@@ -403,13 +403,33 @@ pub fn resolve(
     })
 }
 
-fn canonical(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?;
-    let parent = match path.parent()? {
-        parent if parent.as_os_str().is_empty() => Path::new("."),
-        parent => parent,
+fn one_file(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (canonical(a), canonical(b)) else {
+        return false;
     };
-    Some(parent.canonicalize().ok()?.join(name))
+    a == b
+        || (a.parent() == b.parent()
+            && a.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                == b.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase()))
+}
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        let name = path.file_name()?.to_owned();
+        let parent = match path.parent()? {
+            parent if parent.as_os_str().is_empty() => Path::new("."),
+            parent => parent,
+        };
+        let parent = parent.canonicalize().ok()?;
+        match std::fs::read_link(parent.join(&name)) {
+            Ok(target) => path = parent.join(target),
+            Err(_) => return Some(parent.join(name)),
+        }
+    }
+    None
 }
 
 #[cfg(test)]

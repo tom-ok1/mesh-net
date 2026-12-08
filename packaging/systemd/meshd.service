@@ -22,7 +22,8 @@ StateDirectory=meshd
 StateDirectoryMode=0700
 RuntimeDirectory=meshd
 # Members of a socket's group, which need not be meshd's, must pass through
-# /run/meshd; each socket's own mode (0660, or 0770 without a group) keeps others out.
+# /run/meshd; each socket's own mode keeps others out: 0660 with a group, without one
+# 0770 for applications' (the umask's) and 0600 for the admin socket.
 RuntimeDirectoryMode=0755
 ConfigurationDirectory=meshd
 UMask=0007
