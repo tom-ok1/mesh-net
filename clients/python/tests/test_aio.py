@@ -149,6 +149,25 @@ def test_a_read_that_times_out_leaves_the_subscription_reading(meshd):
     assert isinstance(event, Changed) and event.record.value == StringValue(value="hello")
 
 
+def test_two_readers_of_one_subscription_each_get_a_different_event(meshd):
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            async with mesh.subscribe("note/**", StringValue) as events:
+                assert await events.__anext__() == Synced()
+                readers = [asyncio.ensure_future(events.__anext__()) for _ in range(2)]
+                await asyncio.sleep(0.2)
+                await mesh.publish("note/1", StringValue(value="one"), ttl=60)
+                await asyncio.wait(readers, timeout=WITHIN_S, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.sleep(0.5)
+                first = [reader.result().record.value.value for reader in readers if reader.done()]
+                await mesh.publish("note/2", StringValue(value="two"), ttl=60)
+                await asyncio.wait(readers, timeout=WITHIN_S)
+                return first, sorted(reader.result().record.value.value for reader in readers)
+
+    first, both = run(test())
+    assert (first, both) == (["one"], ["one", "two"])
+
+
 def test_cancelling_the_reader_of_a_closed_subscription_cancels_it(meshd):
     async def test():
         async with connect(meshd.socket) as mesh:
@@ -246,6 +265,54 @@ def test_a_handler_that_raises_fails_its_task_and_is_logged(two, caplog):
     assert failed.task.outcome == pb.OUTCOME_FAILED
     logged = [r for r in caplog.records if r.name == "meshd_client" and r.exc_info]
     assert [str(r.exc_info[1]) for r in logged] == ["cannot count"]
+
+
+def test_a_handler_whose_await_someone_else_cancels_fails_its_task_and_is_logged(two, caplog):
+    a, b = two
+
+    async def count_to(task, spec):
+        inner = asyncio.ensure_future(asyncio.sleep(3600))
+        asyncio.get_running_loop().call_later(0.1, inner.cancel)
+        await inner
+
+    async def test():
+        async with connect(a.socket) as server, connect(b.socket) as client:
+            async with counter(server, "counter/1", count_to):
+                task_run = await client.run_task(
+                    "counter/1", Int32Value(value=41), entity=StringValue, ttl=30, wait=WITHIN_S)
+                with pytest.raises(TaskFailed) as failed:
+                    await asyncio.wait_for(task_run.result(), 5)
+                return failed.value
+
+    failed = run(test())
+    assert failed.cause == pb.CAUSE_AGENT
+    logged = [r for r in caplog.records if r.name == "meshd_client" and r.exc_info]
+    assert [type(r.exc_info[1]) for r in logged] == [asyncio.CancelledError]
+
+
+def test_a_run_closed_while_its_task_runs_ends_its_iteration_and_its_call(two):
+    a, b = two
+
+    async def count_to(task, spec):
+        await asyncio.sleep(3600)
+
+    async def test():
+        async with connect(a.socket) as server, connect(b.socket) as client:
+            async with counter(server, "counter/1", count_to):
+                async with await client.run_task(
+                        "counter/1", Int32Value(value=41), entity=StringValue, ttl=30,
+                        wait=WITHIN_S) as task_run:
+                    await until(task_run, lambda status: status.state == pb.TASK_STATE_RUNNING)
+
+                async def rest():
+                    return [status async for status in task_run]
+
+                after = await asyncio.wait_for(rest(), WITHIN_S)
+                with pytest.raises(Unavailable):
+                    await asyncio.wait_for(task_run.result(), WITHIN_S)
+                return after, task_run._stream._call.done()
+
+    assert run(test()) == ([], True)
 
 
 def test_a_task_cancelled_by_its_author_ends_cancelled(two):
@@ -348,6 +415,17 @@ def test_feedback_of_several_classes_is_refused_before_any_call(tmp_path):
                                     feedback=(Int32Value, StringValue))
             with pytest.raises(TypeError):
                 await mesh.watch_task(b"\x01" * 16, feedback=(Int32Value, StringValue))
+
+    run(test())
+
+
+def test_an_enum_is_refused_as_a_type_before_any_call(tmp_path):
+    async def test():
+        async with connect(tmp_path / "absent.sock") as mesh:
+            with pytest.raises(TypeError):
+                await mesh.entities("note/**", pb.TaskState)
+            with pytest.raises(TypeError):
+                await mesh.run_task("counter/1", Int32Value(value=1), ttl=1, feedback=pb.TaskState)
 
     run(test())
 

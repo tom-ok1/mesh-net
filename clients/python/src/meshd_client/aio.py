@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Optional, Union
 
 import grpc
-from google.protobuf.message import DecodeError
+from google.protobuf.message import DecodeError, Message
 
 from meshd_client import MeshStub, channel, pb
 
@@ -119,10 +119,9 @@ def _ms(seconds: float) -> int:
 
 
 def _name(message_type) -> str:
-    try:
-        return message_type.DESCRIPTOR.full_name
-    except AttributeError:
-        raise TypeError(f"{message_type!r} is not a protobuf message class") from None
+    if not (isinstance(message_type, type) and issubclass(message_type, Message)):
+        raise TypeError(f"{message_type!r} is not a protobuf message class")
+    return message_type.DESCRIPTOR.full_name
 
 
 def _known(*types) -> dict:
@@ -146,10 +145,12 @@ def _decode(cls, body: bytes, otherwise, about: str):
 
 
 class _Stream:
-    """A server stream whose reads outlive a caller's cancelled wait."""
+    """A server stream read by one caller at a time, whose reads outlive a
+    caller's cancelled wait."""
 
     def __init__(self, call):
         self._call = call
+        self._lock = asyncio.Lock()
         self._reading: Optional[asyncio.Future] = None
         self._closed = False
 
@@ -159,12 +160,13 @@ class _Stream:
 
     async def next(self):
         """The next message, or None at the stream's end or once closed."""
-        if self._closed:
-            return None
-        if self._reading is None:
-            self._reading = asyncio.ensure_future(self._read())
-        message = await asyncio.shield(self._reading)
-        self._reading = None
+        async with self._lock:
+            if self._closed:
+                return None
+            if self._reading is None:
+                self._reading = asyncio.ensure_future(self._read())
+            message = await asyncio.shield(self._reading)
+            self._reading = None
         if isinstance(message, MeshError):
             if self._closed:
                 return None
@@ -322,7 +324,8 @@ class _TaskTypes:
 
 
 class TaskRun:
-    """A task followed to its end: each of its states, from the first one."""
+    """A task followed to its end: each of its states, from the first one.
+    Leaving its block, or `close()`, ends it."""
 
     def __init__(self, stub: MeshStub, stream: _Stream, types: _TaskTypes, first: pb.Task):
         self._stub = stub
@@ -331,6 +334,16 @@ class TaskRun:
         self.latest = types.status(first)
         self.id = first.id
         self._first: Optional[TaskStatus] = self.latest
+
+    def close(self) -> None:
+        self._first = None
+        self._stream.close()
+
+    async def __aenter__(self) -> TaskRun:
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        self.close()
 
     def __aiter__(self) -> TaskRun:
         return self
@@ -538,6 +551,11 @@ class Serving:
             detail = b"" if result is None else result.SerializeToString()
         except TaskCancelled:
             return {"outcome": pb.OUTCOME_CANCELLED}
+        except asyncio.CancelledError:
+            if self._closing or self._ended is not None:
+                raise
+            logger.exception("task %s of %s: its handler was cancelled", raw.id.hex(), raw.assignee)
+            return {"outcome": pb.OUTCOME_FAILED, "cause": pb.CAUSE_AGENT}
         except Exception:
             logger.exception("task %s of %s: its handler failed", raw.id.hex(), raw.assignee)
             return {"outcome": pb.OUTCOME_FAILED, "cause": pb.CAUSE_AGENT}
@@ -607,7 +625,7 @@ class Mesh:
         """Creates a task for `assignee` and returns once it is created. `entity`
         is the assignee's class; `wait` bounds the wait for its record."""
         request = pb.RunTaskRequest(
-            assignee=assignee, task_type=_name(spec), entity_type="" if entity is None else _name(entity),
+            assignee=assignee, task_type=_name(type(spec)), entity_type="" if entity is None else _name(entity),
             lifetime_ms=_ms(ttl), spec=spec.SerializeToString(), wait_ms=0 if wait is None else _ms(wait))
         types = _TaskTypes(type(spec), feedback, result)
         return await _task_run(self.stub, self.stub.RunTask(request), types)

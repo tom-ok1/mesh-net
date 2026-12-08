@@ -66,12 +66,14 @@ does one whose body does not decode as its class, with a warning to the logger
 `meshd_client`. A task's `spec` and `detail` stay bytes the same way. `feedback` is the
 one class of a task's progress, or None. A handler that raises anything else fails its
 task, and the exception is logged to `meshd_client`; a task whose end meshd refuses,
-such as a result too large for the mesh, fails. `mesh.stub` is the generated stub, for what the module does not wrap.
+such as a result too large for the mesh, fails. A subscription and a task's run end
+on leaving their `async with` block, or on `close()`. `mesh.stub` is the generated stub, for what the module does not wrap.
 
 Every error of meshd is a `MeshError` with its `code` and `message`, raised as the
 subclass of its code: `InvalidArgument`, `NotFound`, `FailedPrecondition`,
 `AlreadyExists`, `ResourceExhausted`, `DeadlineExceeded` or `Unavailable`. A publish
-or update the Serve stream refuses raises the same, and the stream goes on.
+or update within gRPC's 4 MiB message limit that the Serve stream refuses raises the
+same, and the stream goes on.
 `run.result()` raises `TaskFailed` (with its `cause`) or `TaskCancelled`, both a
 `TaskError` holding the task.
 
