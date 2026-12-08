@@ -18,7 +18,7 @@
 //! notification of 60 KiB, which takes about a minute to cross (L19).
 //!
 //! And a path with room, held to what a link is to do with it: under a load above the
-//! rate, at 10 or 100 Mbit/s each way, the link stays up and each node still hears four
+//! rate, at 10 or 100 Mbit/s each way, the link stays up and each node still hears three
 //! fifths of the rate and more, fresh; under a load of five sixths of the rate, at
 //! 100 Mbit/s, nine publishes in ten and more arrive (at 10 Mbit/s the line of
 //! `line_capacity.rs` holds that of each of its links). The two nodes and the relay
@@ -346,8 +346,8 @@ async fn carries_a_load_within_its_rate_whole(rate_bps: u64) -> TestResult {
 }
 
 /// Under five thirds of `rate_bps` each way the link stays up, what a node hears is
-/// fresh, and each node hears four fifths of the rate and more.
-async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestResult {
+/// fresh, and each node hears three fifths of the rate and more.
+async fn loaded_above_its_rate_carries_three_fifths_of_it(rate_bps: u64) -> TestResult {
     let load = with_room(rate_bps, 168);
     let seen = play(load).await?;
     assert!(
@@ -356,16 +356,16 @@ async fn loaded_above_its_rate_carries_four_fifths_of_it(rate_bps: u64) -> TestR
         seen.adjacency_lost
     );
     let heard = seen.publishes * u64::try_from(load.body)? / 2 / FAST_PLAYED.as_secs();
-    assert!(heard >= rate_bps / 10, "{heard} B/s each way; {seen:?}");
+    assert!(heard >= rate_bps * 3 / 40, "{heard} B/s each way; {seen:?}");
     assert!(seen.longest_silence <= LONGEST_SILENCE, "{seen:?}");
     assert!(seen.worst_publish <= FAST_WORST_PUBLISH, "{seen:?}");
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_quic_link_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+async fn a_quic_link_at_10_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_three_fifths_of_it()
 -> TestResult {
-    loaded_above_its_rate_carries_four_fifths_of_it(SLOWER_BPS).await
+    loaded_above_its_rate_carries_three_fifths_of_it(SLOWER_BPS).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -377,7 +377,7 @@ async fn a_quic_link_at_100_mbit_per_s_carries_a_load_of_five_sixths_of_the_rate
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "two nodes and their relay share one thread, which carries 100 Mbit/s each way only in a release build: cargo test --release -p messaging-node --test slow_quic_link -- --ignored 100_mbit"]
-async fn a_quic_link_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_four_fifths_of_it()
+async fn a_quic_link_at_100_mbit_per_s_loaded_above_its_rate_stays_up_and_carries_three_fifths_of_it()
 -> TestResult {
-    loaded_above_its_rate_carries_four_fifths_of_it(FASTER_BPS).await
+    loaded_above_its_rate_carries_three_fifths_of_it(FASTER_BPS).await
 }

@@ -1,8 +1,8 @@
 //! Single entry point for every gate. The same commands run locally, in agent
 //! hooks and in CI: `lint` when an agent stops, `check` on demand. On every pull
 //! request and push to main CI runs `ci-gate`, `real-clock` and the shares of
-//! `simulations`, which together are `ci`, `ddil`, and `client-python`; on every pull
-//! request also the shares of `ddil-netns`, and `guard`.
+//! `simulations`, which together are `ci`, `ddil`, `client-python` and `link-local`; on
+//! every pull request also the shares of `ddil-netns`, and `guard`.
 
 mod arch;
 mod ddil;
@@ -11,6 +11,7 @@ mod documents;
 mod events;
 mod guard;
 mod hooks;
+mod link_local;
 mod ratchet;
 mod run;
 mod selftest;
@@ -47,6 +48,11 @@ DDIL runs:
   ddil-netns --partition K/N
                    the same, playing share K of N of the netns run's cells (the CI jobs
                    `ddil-netns`)
+
+Link-local tests:
+  link-local       the ignored tests that need a loopback interface with fe80::1 that carries
+                   multicast, each test binary in a network namespace of its own whose lo is
+                   given both (Linux, sudo -E when not root; the CI job `link-local`)
 
 Releases:
   dist [--target T] [--tag vX.Y.Z]
@@ -99,6 +105,7 @@ fn main() -> ExitCode {
         ["hook", "stop"] => hooks::stop(&root),
         ["ddil", rest @ ..] => ddil::run(&root, rest),
         ["ddil-netns", rest @ ..] => ddil::netns(&root, rest),
+        ["link-local", rest @ ..] => link_local::run(&root, rest),
         ["dist", rest @ ..] => dist::dist(&root, rest),
         ["client-python", rest @ ..] => dist::client_python(&root, rest),
         _ => {
