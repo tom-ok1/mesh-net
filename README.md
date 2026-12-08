@@ -106,7 +106,8 @@ members may connect and other users may not. Without a group, the socket of
 applications has the mode the umask leaves, and the admin socket mode 0600:
 meshd's user's alone, and root's. meshd's user must be a member of the
 group unless it runs as root, and the directory that holds the socket must let
-those users in. `check-config` and `run` refuse a group that does not exist, or
+those users in, and let no one but meshd's user write to it, an ACL included:
+whoever may write it may replace the socket. `check-config` and `run` refuse a group that does not exist, or
 whose number, 4294967295, chown reads as "leave the group as it is", and a group
 meshd cannot give the socket to stops `run` before the node starts; only `run`
 finds out whether meshd's user may give a socket to a group. It warns when

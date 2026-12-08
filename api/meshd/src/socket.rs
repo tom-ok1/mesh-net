@@ -100,7 +100,7 @@ impl PrivateDir {
         };
         let mut taken = None;
         for attempt in 0..16 {
-            let dir = parent.join(format!(".m{}-{attempt}", std::process::id()));
+            let dir = parent.join(format!(".m{attempt:x}"));
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => return Self::hold(dir),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => taken = Some(e),
@@ -163,7 +163,18 @@ impl Unready {
         }
         let private = PrivateDir::beside(&path)?;
         let socket = socket2::Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.bind(&SockAddr::unix(private.socket())?)?;
+        let address = SockAddr::unix(private.socket()).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}: meshd binds first at {}, in a directory of its own, and only then \
+                     links the socket into place; give the socket a name of 5 bytes or more, \
+                     or a shorter directory",
+                    private.socket().display()
+                ),
+            )
+        })?;
+        socket.bind(&address)?;
         let bound = private.stat()?;
         if SFlag::from_bits_truncate(bound.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFSOCK {
             return Err(io::Error::other(
@@ -408,6 +419,30 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("seed")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_longest_path_a_socket_may_have_binds_when_its_name_has_5_bytes_or_more() {
+        let dir = scratch("long");
+        let name = "a.soc";
+        let fits = |len: usize| {
+            let long = dir.join("y".repeat(len)).join(name);
+            SockAddr::unix(&long).is_ok().then_some(long)
+        };
+        let longest = (1..255).map_while(fits).last().expect("a path that fits");
+        std::fs::create_dir(longest.parent().unwrap()).unwrap();
+
+        let socket = Socket::bind(longest.clone(), Access::Owner).unwrap();
+
+        std::os::unix::net::UnixStream::connect(&longest).unwrap();
+        drop(socket);
+        assert_eq!(
+            std::fs::read_dir(longest.parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
