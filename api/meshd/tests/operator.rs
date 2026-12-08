@@ -286,10 +286,13 @@ async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResu
         &config,
         "--listen",
         "127.0.0.1:7399",
+        "--metrics-listen",
+        "127.0.0.1:9464",
     ])
     .await?;
     assert!(
-        text(&with_flag.stdout).contains("would listen on 127.0.0.1:7399"),
+        text(&with_flag.stdout).contains("would listen on 127.0.0.1:7399")
+            && text(&with_flag.stdout).ends_with(", and /metrics on 127.0.0.1:9464\n"),
         "{with_flag:?}"
     );
 
@@ -471,19 +474,6 @@ async fn a_seed_file_others_can_read_is_warned_of_before_a_file_of_records_fails
     Ok(())
 }
 
-/// A daemon killed outright leaves its socket; the tests that start a second one on
-/// the same path remove it once the first is gone.
-async fn wait_gone(socket: &str) -> TestResult {
-    let mut probe = tokio::time::interval(Duration::from_millis(20));
-    tokio::time::timeout(DEADLINE, async {
-        while std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            probe.tick().await;
-        }
-    })
-    .await?;
-    Ok(())
-}
-
 /// `meshd run --config <config>` started by a shell whose umask is `umask`.
 fn run_under_umask(umask: &str, config: &str) -> Command {
     let mut command = Command::new("/bin/sh");
@@ -537,6 +527,227 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
 }
 
 /// `GET <path>` on `address` over HTTP/1.1, the whole answer as text.
+async fn http_get(address: &str, path: &str) -> TestResult<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut answer = String::new();
+    tokio::time::timeout(DEADLINE, stream.read_to_string(&mut answer)).await??;
+    Ok(answer)
+}
+
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+}
+
+#[tokio::test]
+async fn metrics_serves_the_nodes_counts_to_a_scraper_only_when_asked() -> TestResult {
+    let dir = Scratch::new("metrics")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+
+    let mut off = Daemon::run(&["--config", &config], None)?;
+    let (serving, _) = off
+        .line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+    assert_eq!(field(&serving, "metrics"), Some("off"), "{serving}");
+    drop(off);
+    wait_gone(&dir.path("a.sock")).await?;
+    drop(std::fs::remove_file(dir.path("a.sock")));
+
+    let mut on = Daemon::run(
+        &["--config", &config, "--metrics-listen", "127.0.0.1:0"],
+        None,
+    )?;
+    let (serving, _) = on
+        .line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+    let address = field(&serving, "metrics").ok_or_else(|| format!("no metrics in {serving}"))?;
+    assert_ne!(address, "off");
+    assert!(!address.ends_with(":0"), "the bound port: {address}");
+
+    let page = http_get(address, "/metrics").await?;
+    let (head, body) = page.split_once("\r\n\r\n").ok_or("no head")?;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/plain; version=0.0.4"),
+        "{head}"
+    );
+    assert!(body.lines().any(|line| line == "mesh_node_id 7"), "{body}");
+    assert!(
+        body.contains("# TYPE mesh_messaging_links_refused_total counter\nmesh_messaging_links_refused_total 0\n"),
+        "{body}"
+    );
+
+    let elsewhere = http_get(address, "/").await?;
+    assert!(
+        elsewhere.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{elsewhere}"
+    );
+    Ok(())
+}
+
+type Lines = tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>;
+
+/// `meshd run` with /metrics on a free port, under a limit of 64 descriptors.
+async fn run_with_few_descriptors(
+    config: &str,
+) -> TestResult<(tokio::process::Child, Lines, String)> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -n 64; exec \"$0\" run --config \"$1\" --metrics-listen 127.0.0.1:0",
+            env!("CARGO_BIN_EXE_meshd"),
+            config,
+        ])
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
+    let serving = next_line_with(&mut lines, "meshd is serving").await?;
+    let address = field(&serving, "metrics")
+        .ok_or_else(|| format!("no metrics in {serving}"))?
+        .to_owned();
+    Ok((child, lines, address))
+}
+
+async fn next_line_with(lines: &mut Lines, said: &str) -> TestResult<String> {
+    let found = tokio::time::timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains(said) {
+                return Ok::<_, std::io::Error>(line);
+            }
+        }
+        Err(std::io::Error::other(format!(
+            "meshd ended before it said {said:?}"
+        )))
+    })
+    .await??;
+    Ok(found)
+}
+
+#[tokio::test]
+async fn idle_scrapers_past_the_descriptors_meshd_may_open_leave_the_node_serving() -> TestResult {
+    let dir = Scratch::new("metrics-idle")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let (mut child, _lines, address) = run_with_few_descriptors(&config).await?;
+
+    let mut idle = Vec::new();
+    for _ in 0..80 {
+        idle.push(tokio::net::TcpStream::connect(&address).await?);
+    }
+    let asked = tokio::time::timeout(
+        DEADLINE,
+        meshd(&["status", "--socket", &dir.path("a.sock")]),
+    )
+    .await??;
+    assert!(asked.status.success(), "{asked:?}");
+    assert!(child.try_wait()?.is_none(), "meshd stopped");
+
+    drop(idle);
+    let page = http_get(&address, "/metrics").await?;
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    assert!(child.try_wait()?.is_none(), "meshd stopped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scrape_meshd_has_no_descriptor_to_accept_stops_the_metrics_and_not_the_node()
+-> TestResult {
+    let dir = Scratch::new("metrics-emfile")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let (mut child, mut lines, address) = run_with_few_descriptors(&config).await?;
+
+    let mut held = Vec::new();
+    for _ in 0..80 {
+        held.push(tokio::net::UnixStream::connect(dir.path("a.sock")).await?);
+    }
+    let _scrape = tokio::net::TcpStream::connect(&address).await?;
+    let stopped = next_line_with(&mut lines, "the metrics server stopped").await?;
+    assert!(stopped.contains("ERROR"), "{stopped}");
+    assert!(child.try_wait()?.is_none(), "meshd stopped");
+
+    drop(held);
+    let asked = tokio::time::timeout(
+        DEADLINE,
+        meshd(&["status", "--socket", &dir.path("a.sock")]),
+    )
+    .await??;
+    assert!(asked.status.success(), "{asked:?}");
+    assert!(child.try_wait()?.is_none(), "meshd stopped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn connections_that_never_ask_hold_no_slot_of_metrics_for_good() -> TestResult {
+    let dir = Scratch::new("metrics-silent")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let mut on = Daemon::run(
+        &["--config", &config, "--metrics-listen", "127.0.0.1:0"],
+        None,
+    )?;
+    let (serving, _) = on
+        .line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+    let address = field(&serving, "metrics").ok_or_else(|| format!("no metrics in {serving}"))?;
+
+    let mut silent = Vec::new();
+    for _ in 0..32 {
+        silent.push(tokio::net::TcpStream::connect(address).await?);
+    }
+    let page = http_get(address, "/metrics").await?;
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    drop(silent);
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_refuses_a_metrics_address_it_cannot_bind_before_the_node_starts() -> TestResult {
+    let dir = Scratch::new("metrics-taken")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = taken.local_addr()?.to_string();
+
+    let run = meshd(&["run", "--config", &config, "--metrics-listen", &address]).await?;
+    assert!(!run.status.success(), "{run:?}");
+    let said = text(&run.stderr);
+    assert!(
+        said.contains(&format!("cannot serve /metrics on {address}")),
+        "{said}"
+    );
+    assert!(!said.contains("meshd is serving"), "{said}");
+    assert!(!Path::new(&dir.path("a.sock")).exists(), "{said}");
+    Ok(())
+}
+
+/// A daemon killed outright leaves its socket; the tests that start a second one on
+/// the same path remove it once the first is gone.
+async fn wait_gone(socket: &str) -> TestResult {
+    let mut probe = tokio::time::interval(Duration::from_millis(20));
+    tokio::time::timeout(DEADLINE, async {
+        while std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            probe.tick().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_logs_or_the_flags()
 -> TestResult {

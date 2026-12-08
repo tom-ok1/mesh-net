@@ -20,6 +20,7 @@ usage:
             [--member <record>]... [--members-file <path>]...
             [--dial <addr>]... [--discover | --no-discover]
             [--log-filter <directives>] [--log-format text|json]
+            [--metrics-listen <addr>|off]
   meshd check-config --config <file> [any other flag of run]
   meshd keygen --out <file>
   meshd status|links|routes|lsdb|peers (--socket <path> | --config <file>) [--json]
@@ -52,6 +53,10 @@ usage:
   --log-filter        what to log on stderr, as RUST_LOG takes it (info, meshd=debug);
                       without it RUST_LOG, then the file, and without those info
   --log-format        text (the default) or json, one object a line
+  --metrics-listen    serve GET /metrics on this TCP address, such as
+                      127.0.0.1:9464, over HTTP in Prometheus' text format: the
+                      node's counts and numbers, read only and with no
+                      credential; off (the default) opens no listener
   --filter            the events logs prints, as directives target=level separated
                       by commas, such as messaging_runtime=debug,info; info
                       without it
@@ -246,6 +251,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
                 });
             }
             "--log-format" => flags.layer.log_format = Some(format(&value()?)?),
+            "--metrics-listen" => {
+                flags.layer.metrics = Some(value()?.parse().map_err(|e: String| usage(&e))?);
+            }
             "--issuer-seed-file" => flags.issuer_seed_file = Some(PathBuf::from(value()?)),
             "--node" => flags.node = Some(node(&value()?)?),
             "--key" => flags.key = Some(key(&flag, &value()?)?),
@@ -312,6 +320,7 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
             "--no-discover",
             "--log-filter",
             "--log-format",
+            "--metrics-listen",
         ],
     )?;
     Ok(RunArgs {
@@ -532,6 +541,7 @@ mod tests {
     use super::*;
     use crate::fixture::issued;
     use crate::keys::parse_seed;
+    use crate::settings::MetricsListen;
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
@@ -613,6 +623,38 @@ mod tests {
             })
         );
         assert_eq!(run.flags.log_format, Some(LogFormat::Json));
+    }
+
+    #[test]
+    fn run_and_check_config_take_a_metrics_address_or_off_and_nothing_else_does() {
+        let taken = |line: &str| match parse(args(line)) {
+            Ok(Command::Run(run) | Command::CheckConfig(run)) => Ok(run.flags.metrics),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(
+            taken("run --config m.toml --metrics-listen 127.0.0.1:9464"),
+            Ok(Some(MetricsListen::At("127.0.0.1:9464".parse().unwrap())))
+        );
+        assert_eq!(
+            taken("check-config --config m.toml --metrics-listen off"),
+            Ok(Some(MetricsListen::Off))
+        );
+        assert_eq!(taken("run --config m.toml"), Ok(None));
+        let refused = taken("run --config m.toml --metrics-listen 9464").unwrap_err();
+        assert!(
+            refused.starts_with("\"9464\" is neither off nor a socket address")
+                && refused.contains("usage:"),
+            "{refused}"
+        );
+        let refused =
+            parse(args("status --socket /m.sock --metrics-listen 127.0.0.1:1")).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("status does not take --metrics-listen"),
+            "{refused}"
+        );
     }
 
     #[test]

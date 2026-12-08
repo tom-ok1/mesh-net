@@ -8,6 +8,7 @@ pub mod inspect;
 pub mod keys;
 pub mod logs;
 pub mod members;
+pub mod metrics;
 mod service;
 pub mod settings;
 mod socket;

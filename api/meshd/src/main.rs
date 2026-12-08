@@ -5,6 +5,7 @@ use std::io::Write as _;
 
 use coordination_node::{Discovery, MeshConfig, Notices};
 use meshd::cli::{self, Command, Issue};
+use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run};
 use meshd::tap::Tap;
 use meshd::{Failure, Socket, config, inspect, keys, logs, serve};
@@ -64,9 +65,13 @@ fn check(run: &Run) -> Result<(), Box<dyn Error>> {
             run.seed_file.display()
         )?;
     }
+    let metrics = match run.metrics {
+        Some(address) => format!(", and /metrics on {address}"),
+        None => String::new(),
+    };
     writeln!(
         std::io::stdout().lock(),
-        "ok: node {} would listen on {} and serve on {}",
+        "ok: node {} would listen on {} and serve on {}{metrics}",
         own.node,
         run.quic.listen,
         run.socket.display()
@@ -153,6 +158,21 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let members = run.members()?;
     let socket = Socket::bind(&run.socket)
         .map_err(|e| Failure::new(format!("cannot bind {}: {e}", run.socket.display())))?;
+    let metrics = match run.metrics {
+        Some(address) => Some(
+            Metrics::bind(address)
+                .await
+                .map_err(|e| failed(&format!("cannot serve /metrics on {address}"), &e))?,
+        ),
+        None => None,
+    };
+    let metrics_at = match &metrics {
+        Some(metrics) => metrics
+            .local_addr()
+            .map_err(|e| failed("cannot read the address of /metrics", &e))?
+            .to_string(),
+        None => "off".to_owned(),
+    };
     let mut config = MeshConfig::new(seed, run.mesh, run.issuer, members);
     config.neighbours = run.neighbours;
     config.protocol = run.protocol;
@@ -165,9 +185,20 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         node_id = %node.node_id,
         listen = %node.local_addr,
         socket = %socket.path().display(),
+        metrics = %metrics_at,
         discover,
         "meshd is serving"
     );
+    let counted = node.handle.clone();
+    let metrics = async move {
+        if let Some(metrics) = metrics {
+            match serve_metrics(counted, metrics).await {
+                Ok(never) => match never {},
+                Err(error) => tracing::error!(target: TARGET, %error, "the metrics server stopped"),
+            }
+        }
+        std::future::pending::<Infallible>().await
+    };
     let stopped = tokio::select! {
         ran = node.runner.run() => ran
             .map_err(|e| failed("the node failed", &e))
@@ -175,6 +206,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
         served = serve(node.handle, log, socket) => served
             .map_err(|e| failed("the gRPC server failed", &e))
             .map(|()| "the gRPC server stopped"),
+        never = metrics => match never {},
         never = drain(node.notices) => match never {},
         caught = stop.recv() => Ok(caught),
     };

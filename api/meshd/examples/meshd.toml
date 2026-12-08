@@ -133,3 +133,10 @@ interface_preference = {}
 filter = "info"
 # "text", or "json" for one object a line.
 format = "text"
+
+[metrics]
+# Where to serve GET /metrics over HTTP, the node's counts in Prometheus' text
+# format for a scraper such as Prometheus or the OpenTelemetry Collector, or
+# "off". It changes nothing and asks for no credential, so give an address only
+# the scraper reaches, such as "127.0.0.1:9464". --metrics-listen wins over it.
+listen = "off"

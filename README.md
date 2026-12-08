@@ -87,8 +87,8 @@ report.
 interrupted or terminated. Whoever may open the socket may use the node, so `run`
 also refuses a socket its umask leaves writable by others: run it under a umask
 such as 007 (the unit's) or 077. It warns when others than its owner can read the seed
-file. It logs on stderr: its node id, listen address and
-socket once it serves, and why it stops, at `info`; each client stream opened and
+file. It logs on stderr: its node id, listen address,
+socket and metrics address once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
 `info`) chooses what, in `RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and
 `--log-format json` writes one JSON object a line. To read a running node's DEBUG
@@ -104,6 +104,15 @@ lasts as long as the command: the node's stderr does not change, and when the co
 ends, killed or not, the node stops evaluating what it asked for. `--json` prints each
 event as the `LogEvent` of the rpc `WatchLog`, one JSON value a line. A filter names
 the targets `messaging_runtime`, `messaging_link_quinn`, `coordination_node` and `meshd`.
+
+For a scraper such as Prometheus or the OpenTelemetry Collector's `prometheus`
+receiver, `meshd run --metrics-listen 127.0.0.1:9464` (or `listen` under
+`[metrics]`) serves `GET /metrics` over plain HTTP in Prometheus' text format: the
+counts of `meshd status` as `mesh_<layer>_<name>_total` counters and the node's id
+and its numbers of nodes, subscriptions, pending requests and open channels as
+gauges. It is off by default; it reads and changes nothing else, and it has no
+authentication, so bind it to an address only the scraper reaches.
+
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
