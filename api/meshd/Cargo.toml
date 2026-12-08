@@ -29,6 +29,7 @@ futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 nix = { workspace = true, features = ["user"] }
+socket2.workspace = true
 http-body-util.workspace = true
 
 [dev-dependencies]

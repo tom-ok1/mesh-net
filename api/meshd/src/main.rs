@@ -8,7 +8,7 @@ use meshd::cli::{self, Command, Issue};
 use meshd::metrics::{Metrics, serve_metrics};
 use meshd::settings::{LogFormat, Run, SocketConfig};
 use meshd::tap::Tap;
-use meshd::{Failure, Group, Socket, Sockets, config, inspect, keys, logs, serve};
+use meshd::{Access, Failure, Refused, Socket, Sockets, config, inspect, keys, logs, serve};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
@@ -89,16 +89,17 @@ fn shown(socket: &SocketConfig) -> String {
     }
 }
 
-fn bind(socket: &SocketConfig, group: Option<&Group>) -> Result<Socket, Failure> {
+fn bind(socket: &SocketConfig, access: Access<'_>) -> Result<Socket, Failure> {
     let path = socket.path.display();
-    let bound =
-        Socket::bind(&socket.path).map_err(|e| Failure::new(format!("cannot bind {path}: {e}")))?;
-    if let Some(group) = group {
-        bound
-            .give_to(group)
-            .map_err(|e| Failure::new(format!("cannot give {path} to the group {group}: {e}")))?;
-    }
-    Ok(bound)
+    Socket::bind(&socket.path, access).map_err(|refused| match (refused, access) {
+        (Refused::Give(e), Access::Group(group)) => {
+            Failure::new(format!("cannot give {path} to the group {group}: {e}"))
+        }
+        (Refused::Give(e), Access::Umask | Access::Owner) => {
+            Failure::new(format!("cannot give {path} its mode: {e}"))
+        }
+        (Refused::Bind(e), _) => Failure::new(format!("cannot bind {path}: {e}")),
+    })
 }
 
 struct Stop {
@@ -181,8 +182,14 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let socket_group = run.socket.find_group()?;
     let admin_group = run.admin.find_group()?;
     let sockets = Sockets {
-        mesh: bind(&run.socket, socket_group.as_ref())?,
-        admin: bind(&run.admin, admin_group.as_ref())?,
+        mesh: bind(
+            &run.socket,
+            socket_group.as_ref().map_or(Access::Umask, Access::Group),
+        )?,
+        admin: bind(
+            &run.admin,
+            admin_group.as_ref().map_or(Access::Owner, Access::Group),
+        )?,
     };
     let metrics = match run.metrics {
         Some(address) => Some(

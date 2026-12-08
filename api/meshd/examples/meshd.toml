@@ -52,7 +52,8 @@ dial = []
 # state, peers, counts and log. It must not exist when meshd starts, and differs
 # from the socket under [node].
 socket = "/run/meshd/admin.sock"
-# As socket_group under [node], for this socket:
+# As socket_group under [node], for this socket. Without it the socket is the
+# user meshd runs as's alone, mode 0600, whatever the umask:
 #   group = "mesh-admin"
 
 [discovery]

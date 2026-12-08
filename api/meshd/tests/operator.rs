@@ -535,11 +535,31 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
         let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
         common::line_with(&mut lines, &["INFO", "meshd is serving", "node_id=7"]).await?;
         assert_eq!(mode(&socket)? & 0o007, 0, "umask {umask}");
-        assert_eq!(mode(&admin)? & 0o007, 0, "umask {umask}");
+        assert_eq!(mode(&admin)?, 0o600, "umask {umask}");
         drop(child);
         wait_gone(&socket).await?;
         dir.remove_sockets("a")?;
     }
+    Ok(())
+}
+
+/// Under the unit's umask 007 and with no group given, an application of the
+/// unit's group may open the socket of applications and not the admin socket:
+/// that one is meshd's user's alone, mode 0600, whatever the umask.
+#[tokio::test]
+async fn without_a_group_the_admin_socket_is_meshds_users_alone_and_the_other_follows_the_umask()
+-> TestResult {
+    let dir = Scratch::new("socket-alone")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let mut child = run_under_umask("007", &config).spawn()?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
+    common::line_with(&mut lines, &["INFO", "meshd is serving", "node_id=7"]).await?;
+    assert_eq!(mode(&dir.path("a.sock"))?, 0o770);
+    assert_eq!(mode(&dir.path("a-admin.sock"))?, 0o600);
+    let status = answer(&["status", "--json", "--config", &config]).await?;
+    assert_eq!(status["id"], 7, "{status}");
     Ok(())
 }
 
@@ -727,6 +747,36 @@ async fn connections_that_never_ask_hold_no_slot_of_metrics_for_good() -> TestRe
         silent.push(tokio::net::TcpStream::connect(address).await?);
     }
     let page = http_get(address, "/metrics").await?;
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    drop(silent);
+    Ok(())
+}
+
+/// A connection that sends no request within 1 s is closed, so 16 that never
+/// ask, opened again as fast as they close, keep a scrape waiting a second, not
+/// the 5 s a connection may last.
+#[tokio::test]
+async fn a_scrape_behind_every_slot_held_by_connections_that_never_ask_is_answered_within_2_s()
+-> TestResult {
+    let dir = Scratch::new("metrics-header")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let mut on = Daemon::run(
+        &["--config", &config, "--metrics-listen", "127.0.0.1:0"],
+        None,
+    )?;
+    let (serving, _) = on
+        .line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+    let address = field(&serving, "metrics").ok_or_else(|| format!("no metrics in {serving}"))?;
+
+    let mut silent = Vec::new();
+    for _ in 0..16 {
+        silent.push(tokio::net::TcpStream::connect(address).await?);
+    }
+    let page = tokio::time::timeout(Duration::from_secs(2), http_get(address, "/metrics"))
+        .await
+        .map_err(|_| "16 connections that never asked kept a scrape waiting 2 s")??;
     assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
     drop(silent);
     Ok(())
@@ -1425,7 +1475,7 @@ async fn a_group_meshd_cannot_give_a_socket_stops_run_before_the_node_starts_and
         dir.path("b-admin.sock"),
         UNCHANGED_GID.to_owned(),
     ));
-    if let Some(not_mine) = an_existing_group_not_mine()? {
+    if let Some(not_mine) = an_existing_group_not_mine(&dir)? {
         refusals.push((
             plain,
             vec!["--socket-group", not_mine],
@@ -1459,10 +1509,16 @@ async fn a_group_meshd_cannot_give_a_socket_stops_run_before_the_node_starts_and
 /// The number chown reads as "leave the group as it is".
 const UNCHANGED_GID: &str = "4294967295";
 
-/// Group 0, which exists on every Unix, when meshd does not run as root and its
-/// user is not in it, so that chown to it is refused.
-fn an_existing_group_not_mine() -> TestResult<Option<&'static str>> {
+/// Group 0, which exists on every Unix, when meshd does not run as root, its
+/// user is not in it and a file made in `dir` does not already have it, so that
+/// chown to it is refused.
+fn an_existing_group_not_mine(dir: &Scratch) -> TestResult<Option<&'static str>> {
+    use std::os::unix::fs::MetadataExt as _;
     if nix::unistd::geteuid().is_root() {
+        return Ok(None);
+    }
+    let probe = dir.write("probe-not-mine", "")?;
+    if std::fs::metadata(&probe)?.gid() == 0 {
         return Ok(None);
     }
     let listed = std::process::Command::new("id").arg("-G").output()?;
@@ -1518,7 +1574,9 @@ async fn check_config_refuses_a_group_meshd_cannot_give_a_socket_naming_the_sock
 
 /// One file named for both sockets is refused by check-config and by run before
 /// either binds, however its path is written: relative with and without `./`,
-/// or through a symlinked directory.
+/// through a symlinked directory, through a symlink that does not lead to a
+/// file yet, or with names that differ only in case, which a file system that
+/// ignores case reads as one.
 #[tokio::test]
 async fn one_file_for_both_sockets_is_refused_however_its_path_is_written() -> TestResult {
     let dir = Scratch::new("one-socket-file")?;
@@ -1528,7 +1586,13 @@ async fn one_file_for_both_sockets_is_refused_however_its_path_is_written() -> T
     std::os::unix::fs::symlink(dir.0.join("real"), dir.0.join("link"))?;
     let real = dir.path("real/x.sock");
     let linked = dir.path("link/x.sock");
-    let spellings = [("./x.sock", "x.sock"), (real.as_str(), linked.as_str())];
+    std::os::unix::fs::symlink("x.sock", dir.0.join("named.sock"))?;
+    let spellings = [
+        ("./x.sock", "x.sock"),
+        (real.as_str(), linked.as_str()),
+        ("named.sock", "x.sock"),
+        ("x.sock", "X.SOCK"),
+    ];
     for (socket, admin) in spellings {
         for command in ["check-config", "run"] {
             let args = [
