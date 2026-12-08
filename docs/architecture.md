@@ -482,7 +482,11 @@ behind its length, into pieces of at most 512 bytes, writes each to TLS as lane,
 bytes and flushes it on its own, so the pieces of the lanes that send take turns on the
 channel, and the receiver reassembles each lane apart. QUIC carries each lane on a stream of
 its own. Lane 0 rides the bidirectional stream that the acceptor opens once its handshake is
-done and whose first byte, the preamble, tells the dialer the link is up; any other lane opens
+done and whose first byte, the preamble, tells the dialer the link is up. A QUIC dial that
+has waited 8 s with no connection of it ending starts a fresh one beside the first, and after
+16 s more another;
+the first to bring the link up is the link, and the dial fails once every connection it
+started has failed, or at once on an untrusted peer. Any other lane opens
 a unidirectional stream with its first message, and the stream's first byte is the lane's
 number. A peer may open one stream for each lane and no more, the receiver holds at most one
 message of each lane, and a stream that names a lane past the last or one already open, or a
