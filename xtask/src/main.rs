@@ -72,8 +72,8 @@ Individual steps:
   lint-selftest    prove every clippy rule in harness/canary/expected.toml still fires
   comments         ast-grep scan (R-020)
   documents        refuse a prose document harness/documents.toml does not list (R-104)
-  events           check the event catalog in docs/architecture.md against every tracing
-                   call of the product crates (R-022)
+  events           check that every tracing call of the product crates names its crate's
+                   TARGET (R-022)
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
                    (R-101; the CI job `guard`, on pull requests)
 

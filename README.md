@@ -2,7 +2,7 @@
 
 P2P mesh network layer in Rust, inspired by Anduril Lattice Mesh.
 Status: entities and tasks over a mesh that is checked on DDIL links, served by
-the daemon meshd; what comes next is in docs/roadmap.md.
+the daemon meshd.
 
 ## Use it
 
@@ -100,8 +100,8 @@ TRACE included, until `--for` has passed or it is interrupted; `--recent <n>` fi
 prints the last `n` of the 1024 events at `info` and above the node keeps. The filter
 lasts as long as the command: the node's stderr does not change, and when the command
 ends, killed or not, the node stops evaluating what it asked for. `--json` prints each
-event as the `LogEvent` of the rpc `WatchLog`, one JSON value a line. The targets a
-filter names, and every event they emit, are listed in docs/architecture.md.
+event as the `LogEvent` of the rpc `WatchLog`, one JSON value a line. A filter names
+the targets `messaging_runtime`, `messaging_link_quinn`, `coordination_node` and `meshd`.
 `api/meshd/examples/drone.rs` is a client written against the generated Rust stubs
 only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` tasks
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
@@ -196,4 +196,4 @@ Requires rustup, plus `ast-grep`, `cargo-nextest`, `cargo-deny`:
                          # (there as ci-gate, real-clock and three shares of `simulations`)
 
 See AGENTS.md (agent instructions), docs/rules.md (every rule and its enforcer)
-and docs/architecture.md (crate boundaries).
+and harness/arch.toml (crate boundaries).

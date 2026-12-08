@@ -1,8 +1,8 @@
 # mesh
 
 P2P mesh network in Rust: the daemon meshd (`api/`) over coordination (`coordination/`)
-over messaging (`messaging/`), which share `model/`. docs/architecture.md says what each
-crate is and may depend on.
+over messaging (`messaging/`), which share `model/`. harness/arch.toml says what each
+crate may depend on.
 
 Rules are enforced by tooling, not by this file. docs/rules.md maps each rule to its
 enforcer. When a check fails, its message names the rule and the fix. Follow it.

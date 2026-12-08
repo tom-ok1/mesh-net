@@ -50,9 +50,7 @@ connected is still there. `--filter` takes `target=level` directives separated b
 commas; a bare level is the default for every target but those of the gRPC stack
 that carries the stream (`h2`, `hyper`, `tonic`, `tower`), which no stream can
 watch and the node refuses by name. The targets are
-`messaging_runtime`, `messaging_link_quinn`, `coordination_node` and `meshd`. The
-event catalog under Tracing in `docs/architecture.md` lists every event with its
-level, its fields and what it means; `cargo xtask events` keeps it true. Each line
+`messaging_runtime`, `messaging_link_quinn`, `coordination_node` and `meshd`. Each line
 holds `record` or `skipped`, the other `null`; `"skipped":{"count":N}` says the
 reader was slower than the node and missed N events there.
 
