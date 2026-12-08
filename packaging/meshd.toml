@@ -1,6 +1,7 @@
 # /etc/meshd/meshd.toml, as packaging/systemd/meshd.service runs meshd.
 # The unit owns the two directories named here: /var/lib/meshd, where it writes the
-# node's seed at its first start, and /run/meshd, which holds the socket while it runs.
+# node's seed at its first start, and /run/meshd, which holds the two sockets while it
+# runs: the socket of applications under [node], and the operator's under [admin].
 # examples/meshd.toml, beside this file in a release, holds every other key at its default.
 
 [node]
@@ -21,3 +22,6 @@ socket = "/run/meshd/meshd.sock"
 
 # Addresses to keep a link to whatever discovery finds, such as "192.0.2.7:7300".
 dial = []
+
+[admin]
+socket = "/run/meshd/admin.sock"

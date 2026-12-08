@@ -5,13 +5,14 @@ description: Investigate a running meshd node from the shell, without restarting
 
 # inspect-mesh
 
-A running meshd answers on its Unix socket. Every command below takes the node as
-`--socket <path>` or `--config <file>` (the socket under `[node]`), finishes or
-fails within 5 s, asks nothing, and with `--json` prints one JSON value on stdout.
+A running meshd answers these questions on its admin socket, a Unix socket apart
+from the one applications use. Every command below takes the node as
+`--admin-socket <path>` or `--config <file>` (the socket under `[admin]`); the
+socket under `[node]` refuses them as UNIMPLEMENTED. Each finishes or fails within 5 s, asks nothing, and with `--json` prints one JSON value on stdout.
 A failure is one line on stderr, nothing on stdout, and a failing exit status.
 Read `--json`; the text output is for people and its shape may change.
 
-| Question | Command | Answer (mesh.proto) |
+| Question | Command | Answer (admin.proto) |
 |---|---|---|
 | What does the node see, and what did it drop? | `meshd status --json` | `NodeStatus` |
 | Whom is it linked to, and how is each link doing? | `meshd links --json` | `ListLinksResponse` |
@@ -21,7 +22,7 @@ Read `--json`; the text output is for people and its shape may change.
 | All five at once, for a report | `meshd dump` | one object keyed by command |
 | What is it doing now, and what just happened? | `meshd logs --for 10s --json` | `LogEvent`, one a line |
 
-The fields are those of `api/api-grpc/proto/mesh/v1/mesh.proto`, under the same
+The fields are those of `api/api-grpc/proto/mesh/admin/v1/admin.proto`, under the same
 names, and its comments say what each means. An absent field is `null`. A uint64
 is a plain number: `link_state_digest` and `run` exceed 2^53, so compare them as
 text or with a reader that keeps integers exact (jq 1.7 or later, Python), not
@@ -41,8 +42,8 @@ with JavaScript numbers.
 
 ## Reading the log
 
-    meshd logs --socket a.sock --recent 200 --for 1s --json
-    meshd logs --socket a.sock --filter 'messaging_runtime=debug' --for 10s --json
+    meshd logs --admin-socket a-admin.sock --recent 200 --for 1s --json
+    meshd logs --admin-socket a-admin.sock --filter 'messaging_runtime=debug' --for 10s --json
 
 `--recent N` replays first what the node kept: its last 1024 events at INFO and
 above, so a link that came up or a message dropped with its reason before you
@@ -95,7 +96,7 @@ list the pattern under `subscriptions` on the publisher's node. Then
 
 ## A report
 
-    meshd dump --socket a.sock > a.json
-    meshd logs --socket a.sock --recent 1024 --for 1s --json > a.log.jsonl
+    meshd dump --admin-socket a-admin.sock > a.json
+    meshd logs --admin-socket a-admin.sock --recent 1024 --for 1s --json > a.log.jsonl
 
 Take both from every node involved, close together in time.

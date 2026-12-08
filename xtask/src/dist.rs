@@ -42,10 +42,14 @@ const SAMPLE: &str = "packaging/meshd.toml";
 
 /// What an archive holds beside the binary: where it is in the repository, and
 /// where in the archive.
-const PACKED: [(&str, &str); 6] = [
+const PACKED: [(&str, &str); 7] = [
     (
         "api/api-grpc/proto/mesh/v1/mesh.proto",
         "proto/mesh/v1/mesh.proto",
+    ),
+    (
+        "api/api-grpc/proto/mesh/admin/v1/admin.proto",
+        "proto/mesh/admin/v1/admin.proto",
     ),
     ("packaging/systemd/meshd.service", "systemd/meshd.service"),
     ("packaging/sysusers.d/meshd.conf", "sysusers.d/meshd.conf"),

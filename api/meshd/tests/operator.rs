@@ -50,18 +50,31 @@ impl Scratch {
         Ok(self.path(name))
     }
 
-    /// A configuration file `name`.toml for a node whose seed is `name`.seed and
-    /// whose socket is `name`.sock, listening on a port the OS chooses, in the mesh
-    /// whose issuer [`Scratch::admit`] made and whose records are its ledger.
+    /// A configuration file `name`.toml for a node whose seed is `name`.seed,
+    /// whose socket is `name`.sock and whose admin socket `name`-admin.sock,
+    /// listening on a port the OS chooses, in the mesh whose issuer
+    /// [`Scratch::admit`] made and whose records are its ledger.
     fn config(&self, name: &str, node: &str, rest: &str) -> TestResult<String> {
         let text = format!(
-            "[node]\nseed_file = \"{}\"\nlisten = \"127.0.0.1:0\"\nsocket = \"{}\"\nmesh = \"{MESH}\"\nissuer = \"{}\"\nmembers_files = [\"{}\"]\n{node}\n{rest}",
+            "[node]\nseed_file = \"{}\"\nlisten = \"127.0.0.1:0\"\nsocket = \"{}\"\nmesh = \"{MESH}\"\nissuer = \"{}\"\nmembers_files = [\"{}\"]\n{node}\n{rest}\n[admin]\nsocket = \"{}\"\n",
             self.path(&format!("{name}.seed")),
             self.path(&format!("{name}.sock")),
             std::fs::read_to_string(self.0.join("issuer.pub"))?.trim(),
             self.path("ledger"),
+            self.path(&format!("{name}-admin.sock")),
         );
         self.write(&format!("{name}.toml"), &text)
+    }
+
+    /// Removes the two sockets of node `name`, which a meshd killed outright leaves.
+    fn remove_sockets(&self, name: &str) -> TestResult {
+        for socket in [format!("{name}.sock"), format!("{name}-admin.sock")] {
+            match std::fs::remove_file(self.0.join(socket)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// What an issuer and a node do before the node runs: `keygen` makes the seed
@@ -244,6 +257,7 @@ async fn check_config_and_run_refuse_the_same_log_filter() -> TestResult {
     }
     assert_eq!(text(&checked.stderr), text(&run.stderr));
     assert!(!Path::new(&dir.path("a.sock")).exists());
+    assert!(!Path::new(&dir.path("a-admin.sock")).exists());
     Ok(())
 }
 
@@ -252,7 +266,7 @@ async fn status_gives_up_on_a_socket_that_takes_the_call_and_never_answers() -> 
     let dir = Scratch::new("status-silent")?;
     let socket = dir.path("silent.sock");
     let silent = std::os::unix::net::UnixListener::bind(&socket)?;
-    let asked = tokio::time::timeout(DEADLINE, meshd(&["status", "--socket", &socket])).await;
+    let asked = tokio::time::timeout(DEADLINE, meshd(&["status", "--admin-socket", &socket])).await;
     drop(silent);
     let asked = asked.map_err(|_| "meshd status still waits for a socket that never answers")??;
     assert!(!asked.status.success(), "{asked:?}");
@@ -273,12 +287,14 @@ async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResu
     assert_eq!(
         text(&checked.stdout),
         format!(
-            "ok: node 7 would listen on 127.0.0.1:0 and serve on {}\n",
-            dir.path("a.sock")
+            "ok: node 7 would listen on 127.0.0.1:0, serve applications on {} and its operator on {}\n",
+            dir.path("a.sock"),
+            dir.path("a-admin.sock")
         )
     );
     assert!(checked.stderr.is_empty(), "{checked:?}");
     assert!(!Path::new(&dir.path("a.sock")).exists());
+    assert!(!Path::new(&dir.path("a-admin.sock")).exists());
 
     let with_flag = meshd(&[
         "check-config",
@@ -312,7 +328,7 @@ async fn check_config_says_what_run_would_start_and_starts_nothing() -> TestResu
     assert!(shipped.status.success(), "{shipped:?}");
     assert!(
         text(&shipped.stdout)
-            .contains("node 7 would listen on [::]:7300 and serve on /run/meshd/meshd.sock"),
+            .contains("node 7 would listen on [::]:7300, serve applications on /run/meshd/meshd.sock and its operator on /run/meshd/admin.sock"),
         "{shipped:?}"
     );
 
@@ -357,7 +373,7 @@ async fn check_config_takes_the_configuration_the_service_unit_ships_once_the_me
     assert!(checked.status.success(), "{checked:?}");
     assert_eq!(
         text(&checked.stdout),
-        "ok: node 3 would listen on [::]:7300 and serve on /run/meshd/meshd.sock\n"
+        "ok: node 3 would listen on [::]:7300, serve applications on /run/meshd/meshd.sock and its operator on /run/meshd/admin.sock\n"
     );
     assert!(checked.stderr.is_empty(), "{checked:?}");
     Ok(())
@@ -396,6 +412,7 @@ async fn check_config_and_run_refuse_the_same_file_with_the_same_reason() -> Tes
         }
         assert_eq!(text(&checked.stderr), text(&run.stderr), "{name}");
         assert!(!Path::new(&dir.path(&format!("{name}.sock"))).exists());
+        assert!(!Path::new(&dir.path(&format!("{name}-admin.sock"))).exists());
     }
 
     let no_seed = dir.config("absent", "", "")?;
@@ -440,10 +457,7 @@ async fn a_seed_file_others_can_read_is_a_warning_and_the_node_still_starts() ->
         "{warning}"
     );
 
-    std::fs::remove_file(dir.path("a.sock")).or_else(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    })?;
+    dir.remove_sockets("a")?;
     let mut exposed = Daemon::run(&["--config", &config], None)?;
     let (warned, _) = exposed.line_with(&["WARN", &seed, "0644"]).await?;
     assert!(warned.contains("can read the node's key"), "{warned}");
@@ -498,6 +512,7 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
     dir.admit("a", 7).await?;
     let config = dir.config("a", "", FAST)?;
     let socket = dir.path("a.sock");
+    let admin = dir.path("a-admin.sock");
 
     let open = tokio::time::timeout(DEADLINE, run_under_umask("000", &config).output())
         .await
@@ -512,6 +527,7 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
         !Path::new(&socket).exists(),
         "the refused socket is removed"
     );
+    assert!(!Path::new(&admin).exists(), "the admin socket is not made");
 
     for umask in ["007", "077"] {
         let mut child = run_under_umask(umask, &config).spawn()?;
@@ -519,9 +535,10 @@ async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestRe
         let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
         common::line_with(&mut lines, &["INFO", "meshd is serving", "node_id=7"]).await?;
         assert_eq!(mode(&socket)? & 0o007, 0, "umask {umask}");
+        assert_eq!(mode(&admin)? & 0o007, 0, "umask {umask}");
         drop(child);
         wait_gone(&socket).await?;
-        drop(std::fs::remove_file(&socket));
+        dir.remove_sockets("a")?;
     }
     Ok(())
 }
@@ -559,7 +576,7 @@ async fn metrics_serves_the_nodes_counts_to_a_scraper_only_when_asked() -> TestR
     assert_eq!(field(&serving, "metrics"), Some("off"), "{serving}");
     drop(off);
     wait_gone(&dir.path("a.sock")).await?;
-    drop(std::fs::remove_file(dir.path("a.sock")));
+    dir.remove_sockets("a")?;
 
     let mut on = Daemon::run(
         &["--config", &config, "--metrics-listen", "127.0.0.1:0"],
@@ -650,7 +667,7 @@ async fn idle_scrapers_past_the_descriptors_meshd_may_open_leave_the_node_servin
     }
     let asked = tokio::time::timeout(
         DEADLINE,
-        meshd(&["status", "--socket", &dir.path("a.sock")]),
+        meshd(&["status", "--admin-socket", &dir.path("a-admin.sock")]),
     )
     .await??;
     assert!(asked.status.success(), "{asked:?}");
@@ -683,7 +700,7 @@ async fn a_scrape_meshd_has_no_descriptor_to_accept_stops_the_metrics_and_not_th
     drop(held);
     let asked = tokio::time::timeout(
         DEADLINE,
-        meshd(&["status", "--socket", &dir.path("a.sock")]),
+        meshd(&["status", "--admin-socket", &dir.path("a-admin.sock")]),
     )
     .await??;
     assert!(asked.status.success(), "{asked:?}");
@@ -732,6 +749,7 @@ async fn run_refuses_a_metrics_address_it_cannot_bind_before_the_node_starts() -
     );
     assert!(!said.contains("meshd is serving"), "{said}");
     assert!(!Path::new(&dir.path("a.sock")).exists(), "{said}");
+    assert!(!Path::new(&dir.path("a-admin.sock")).exists(), "{said}");
     Ok(())
 }
 
@@ -766,7 +784,7 @@ async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_lo
         said.push_str(&line);
     }
     assert_eq!(said, "", "the file says error only");
-    std::fs::remove_file(&socket)?;
+    dir.remove_sockets("a")?;
 
     let mut from_env = Daemon::run(&["--config", &config], Some("info"))?;
     let (serving, _) = from_env.line_with(&["meshd is serving"]).await?;
@@ -776,7 +794,7 @@ async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_lo
     );
     drop(from_env);
     wait_gone(&socket).await?;
-    std::fs::remove_file(&socket)?;
+    dir.remove_sockets("a")?;
 
     let mut from_flag = Daemon::run(
         &[
@@ -839,7 +857,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
         "{printed}"
     );
 
-    let by_socket = meshd(&["status", "--socket", &dir.path("a.sock")]).await?;
+    let by_socket = meshd(&["status", "--admin-socket", &dir.path("a-admin.sock")]).await?;
     assert!(by_socket.status.success(), "{by_socket:?}");
     let a_prints = text(&by_socket.stdout);
     assert!(a_prints.starts_with("node 1\n"), "{a_prints}");
@@ -848,7 +866,7 @@ async fn two_meshd_started_from_files_alone_link_and_status_prints_the_link() ->
         "{a_prints}"
     );
 
-    let nobody = meshd(&["status", "--socket", &dir.path("nobody.sock")]).await?;
+    let nobody = meshd(&["status", "--admin-socket", &dir.path("nobody.sock")]).await?;
     assert!(!nobody.status.success());
     assert!(nobody.stdout.is_empty());
     assert!(
@@ -951,8 +969,8 @@ impl Pair {
         Ok(Self {
             a,
             _b: b,
-            a_socket: dir.path("a.sock"),
-            b_socket: dir.path("b.sock"),
+            a_socket: dir.path("a-admin.sock"),
+            b_socket: dir.path("b-admin.sock"),
             b_config,
             links,
         })
@@ -963,8 +981,8 @@ impl Pair {
         let mut probe = tokio::time::interval(Duration::from_millis(50));
         tokio::time::timeout(DEADLINE, async {
             loop {
-                let a = answer(&["status", "--json", "--socket", &self.a_socket]).await?;
-                let b = answer(&["status", "--json", "--socket", &self.b_socket]).await?;
+                let a = answer(&["status", "--json", "--admin-socket", &self.a_socket]).await?;
+                let b = answer(&["status", "--json", "--admin-socket", &self.b_socket]).await?;
                 if a.get("link_state_digest") == b.get("link_state_digest")
                     && entries(&b, "known").len() == 2
                 {
@@ -998,7 +1016,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
 
     let b_socket = pair.b_socket.as_str();
     let routes = answer_once(
-        &["routes", "--json", "--socket", b_socket],
+        &["routes", "--json", "--admin-socket", b_socket],
         "a route of B",
         |routes| !entries(routes, "routes").is_empty(),
     )
@@ -1012,7 +1030,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
     assert_eq!((&a_status["id"], &b_status["id"]), (&json!(1), &json!(2)));
     assert!(b_status["link_state_digest"].is_u64(), "{b_status}");
     assert_eq!(b_status["adjacent"], json!([1]), "{b_status}");
-    let lsdb = answer(&["lsdb", "--json", "--socket", b_socket]).await?;
+    let lsdb = answer(&["lsdb", "--json", "--admin-socket", b_socket]).await?;
     let mut origins: Vec<_> = entries(&lsdb, "records")
         .iter()
         .filter_map(|record| record["origin"].as_u64())
@@ -1020,7 +1038,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
     origins.sort_unstable();
     assert_eq!(origins, [1, 2], "{lsdb}");
 
-    let peers = answer(&["peers", "--json", "--socket", b_socket]).await?;
+    let peers = answer(&["peers", "--json", "--admin-socket", b_socket]).await?;
     assert_eq!(
         peers,
         json!({"candidates": [{
@@ -1052,7 +1070,7 @@ async fn two_linked_meshd_answer_each_question_as_one_json_value() -> TestResult
     assert_eq!(entries(&dump["lsdb"], "records").len(), 2, "{dump}");
     assert_eq!(dump["peers"], peers, "{dump}");
 
-    let shown = meshd(&["links", "--socket", b_socket]).await?;
+    let shown = meshd(&["links", "--admin-socket", b_socket]).await?;
     assert!(shown.status.success(), "{shown:?}");
     let shown = text(&shown.stdout);
     assert!(
@@ -1071,7 +1089,7 @@ async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -
     let pair = Pair::start(&dir).await?;
     let b_socket = pair.b_socket.as_str();
     answer_once(
-        &["routes", "--json", "--socket", b_socket],
+        &["routes", "--json", "--admin-socket", b_socket],
         "a route of B",
         |routes| !entries(routes, "routes").is_empty(),
     )
@@ -1079,7 +1097,7 @@ async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -
 
     drop(pair.a);
     let routes = answer_once(
-        &["routes", "--json", "--socket", b_socket],
+        &["routes", "--json", "--admin-socket", b_socket],
         "B without a route to A",
         |routes| {
             entries(routes, "routes")
@@ -1090,7 +1108,7 @@ async fn a_meshd_whose_peer_stops_loses_its_route_and_waits_to_dial_it_again() -
     .await?;
     assert_eq!(routes, json!({"routes": []}));
     let waiting = answer_once(
-        &["peers", "--json", "--socket", b_socket],
+        &["peers", "--json", "--admin-socket", b_socket],
         "B's address of A waiting",
         |peers| {
             entries(peers, "candidates")
@@ -1132,7 +1150,7 @@ async fn a_question_meshd_cannot_answer_fails_with_one_line_on_stderr_and_nothin
     let mut asked = Vec::new();
     for command in ["status", "links", "routes", "lsdb", "peers", "dump"] {
         for json in [false, true] {
-            let mut args = vec![command, "--socket", &nobody];
+            let mut args = vec![command, "--admin-socket", &nobody];
             if json {
                 args.push("--json");
             }
@@ -1140,16 +1158,16 @@ async fn a_question_meshd_cannot_answer_fails_with_one_line_on_stderr_and_nothin
         }
     }
     asked.push((
-        vec!["status", "--socket", &nobody],
+        vec!["status", "--admin-socket", &nobody],
         "No such file or directory",
     ));
     asked.push((
-        vec!["links", "--json", "--socket", &stopped],
+        vec!["links", "--json", "--admin-socket", &stopped],
         "Connection refused",
     ));
     asked.push((
         vec!["links", "--json", "--config", &without],
-        "no socket under [node]",
+        "no socket under [admin]",
     ));
     asked.push((vec!["dump", "--config", &broken], &broken));
     for (args, reason) in asked {
@@ -1173,7 +1191,7 @@ async fn dump_gives_up_on_a_socket_that_takes_the_call_and_never_answers() -> Te
     let dir = Scratch::new("dump-silent")?;
     let socket = dir.path("silent.sock");
     let silent = std::os::unix::net::UnixListener::bind(&socket)?;
-    let asked = tokio::time::timeout(DEADLINE, meshd(&["dump", "--socket", &socket])).await;
+    let asked = tokio::time::timeout(DEADLINE, meshd(&["dump", "--admin-socket", &socket])).await;
     drop(silent);
     let asked = asked.map_err(|_| "meshd dump still waits for a socket that never answers")??;
     assert!(!asked.status.success(), "{asked:?}");
@@ -1231,7 +1249,7 @@ async fn a_meshd_at_its_neighbour_limit_logs_each_refusal_and_drops_no_notice() 
         dialers.push(Daemon::run(&["--config", &config], Some("error"))?);
     }
 
-    let socket = PathBuf::from(dir.path("a.sock"));
+    let socket = PathBuf::from(dir.path("a-admin.sock"));
     let mut logged = 0;
     let counted = tokio::time::timeout(DEADLINE, async {
         loop {
@@ -1258,5 +1276,286 @@ async fn a_meshd_at_its_neighbour_limit_logs_each_refusal_and_drops_no_notice() 
         format!("A never logged as many refusals as it counted past {NOTICE_QUEUE}: {logged}")
     })??;
     assert_eq!(counted["notices_dropped"], 0, "{counted}");
+    Ok(())
+}
+
+/// The node's two sockets each serve one service: `meshd status` given a file
+/// asks the socket under [admin] and answers, and given the socket of
+/// applications instead it fails, as UNIMPLEMENTED, naming the socket.
+#[tokio::test]
+async fn the_operators_commands_ask_the_admin_socket_and_the_socket_of_applications_refuses_them()
+-> TestResult {
+    let dir = Scratch::new("admin-socket")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let mut a = Daemon::run(&["--config", &config], None)?;
+    a.line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+
+    let by_file = answer(&["status", "--json", "--config", &config]).await?;
+    assert_eq!(by_file["id"], 7, "{by_file}");
+    let by_flag = answer(&[
+        "status",
+        "--json",
+        "--admin-socket",
+        &dir.path("a-admin.sock"),
+    ])
+    .await?;
+    assert_eq!(by_flag["id"], 7, "{by_flag}");
+
+    let wrong = meshd(&["status", "--admin-socket", &dir.path("a.sock")]).await?;
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(wrong.stdout.is_empty(), "{wrong:?}");
+    let said = text(&wrong.stderr);
+    assert!(
+        said.contains(&format!(
+            "meshd refused GetStatus on {}",
+            dir.path("a.sock")
+        )) && said.contains("not implemented"),
+        "{said}"
+    );
+    Ok(())
+}
+
+/// The groups of the user the tests run as, by number, and one that a file made in
+/// `dir` does not get by default if the user has one, so that giving it is seen.
+fn a_group_of_mine(dir: &Scratch) -> TestResult<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let probe = dir.write("probe", "")?;
+    let default = std::fs::metadata(&probe)?.gid();
+    let listed = std::process::Command::new("id").arg("-G").output()?;
+    assert!(listed.status.success(), "{listed:?}");
+    let mine = text(&listed.stdout)
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    Ok(mine
+        .iter()
+        .copied()
+        .find(|gid| *gid != default)
+        .unwrap_or(default))
+}
+
+/// A group given to each socket, by name under [node] and by number with
+/// --admin-group, is the socket's group, and the socket's mode is 0660: the
+/// group's members may connect and others may not, whatever the umask.
+/// check-config names each group.
+#[tokio::test]
+async fn a_group_given_to_each_socket_is_its_group_and_its_mode_0660() -> TestResult {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = Scratch::new("socket-group")?;
+    dir.admit("a", 7).await?;
+    let gid = a_group_of_mine(&dir)?;
+    let name = nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid))?
+        .map_or_else(|| gid.to_string(), |group| group.name);
+    let config = dir.config("a", &format!("socket_group = \"{name}\""), FAST)?;
+    let gid_text = gid.to_string();
+
+    let checked = meshd(&[
+        "check-config",
+        "--config",
+        &config,
+        "--admin-group",
+        &gid_text,
+    ])
+    .await?;
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(
+        text(&checked.stdout),
+        format!(
+            "ok: node 7 would listen on 127.0.0.1:0, serve applications on {} (group {name}) and its operator on {} (group {gid})\n",
+            dir.path("a.sock"),
+            dir.path("a-admin.sock")
+        )
+    );
+
+    let mut a = Daemon::run(&["--config", &config, "--admin-group", &gid_text], None)?;
+    a.line_with(&["INFO", "meshd is serving", "node_id=7"])
+        .await?;
+    for socket in [dir.path("a.sock"), dir.path("a-admin.sock")] {
+        let made = std::fs::metadata(&socket)?;
+        assert_eq!(made.gid(), gid, "{socket}");
+        assert_eq!(made.mode() & 0o777, 0o660, "{socket}");
+    }
+    let status = answer(&["status", "--json", "--config", &config]).await?;
+    assert_eq!(status["id"], 7, "{status}");
+    Ok(())
+}
+
+/// A group meshd cannot give a socket to, one no group has the name of, the number
+/// chown reads as leaving the group unchanged, or, unless meshd runs as root, a
+/// number no group has or of a group its user is not in, stops `meshd run`
+/// before the node starts, with one line naming the socket and the group, and
+/// leaves neither socket behind.
+#[tokio::test]
+async fn a_group_meshd_cannot_give_a_socket_stops_run_before_the_node_starts_and_leaves_no_socket()
+-> TestResult {
+    let dir = Scratch::new("socket-group-refused")?;
+    dir.admit("a", 7).await?;
+    let unknown = "meshd-test-no-such-group";
+    let given = dir.config("a", &format!("socket_group = \"{unknown}\""), FAST)?;
+    let plain = dir.config("b", "", FAST)?;
+    std::fs::copy(dir.path("a.seed"), dir.path("b.seed"))?;
+    let mut refusals = vec![
+        (
+            given.clone(),
+            Vec::new(),
+            dir.path("a.sock"),
+            unknown.to_owned(),
+        ),
+        (
+            plain.clone(),
+            vec!["--admin-group", unknown],
+            dir.path("b-admin.sock"),
+            unknown.to_owned(),
+        ),
+    ];
+    if !nix::unistd::geteuid().is_root() {
+        let foreign = "4000000";
+        refusals.push((
+            plain.clone(),
+            vec!["--admin-group", foreign],
+            dir.path("b-admin.sock"),
+            foreign.to_owned(),
+        ));
+    }
+    refusals.push((
+        plain.clone(),
+        vec!["--admin-group", UNCHANGED_GID],
+        dir.path("b-admin.sock"),
+        UNCHANGED_GID.to_owned(),
+    ));
+    if let Some(not_mine) = an_existing_group_not_mine()? {
+        refusals.push((
+            plain,
+            vec!["--socket-group", not_mine],
+            dir.path("b.sock"),
+            not_mine.to_owned(),
+        ));
+    }
+    for (config, flags, socket, group) in refusals {
+        let mut args = vec!["run", "--config", &config];
+        args.extend(flags);
+        let run = tokio::time::timeout(DEADLINE, meshd(&args))
+            .await
+            .map_err(|_| format!("{args:?} started a node with group {group}"))??;
+        assert!(!run.status.success(), "{args:?}: {run:?}");
+        let said = text(&run.stderr);
+        assert!(
+            said.contains(&format!("cannot give {socket} to the group {group}")),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("meshd is serving"), "{args:?}: {said}");
+        for name in ["a.sock", "a-admin.sock", "b.sock", "b-admin.sock"] {
+            assert!(
+                !Path::new(&dir.path(name)).exists(),
+                "{args:?} left {name}: {said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The number chown reads as "leave the group as it is".
+const UNCHANGED_GID: &str = "4294967295";
+
+/// Group 0, which exists on every Unix, when meshd does not run as root and its
+/// user is not in it, so that chown to it is refused.
+fn an_existing_group_not_mine() -> TestResult<Option<&'static str>> {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(None);
+    }
+    let listed = std::process::Command::new("id").arg("-G").output()?;
+    assert!(listed.status.success(), "{listed:?}");
+    let mine = text(&listed.stdout);
+    Ok((!mine.split_whitespace().any(|gid| gid == "0")).then_some("0"))
+}
+
+/// check-config refuses what run refuses: a group no group has the name or the
+/// number of, and the number chown reads as leaving the group unchanged, for
+/// either socket, with one line naming the socket and the group.
+#[tokio::test]
+async fn check_config_refuses_a_group_meshd_cannot_give_a_socket_naming_the_socket_and_the_group()
+-> TestResult {
+    let dir = Scratch::new("socket-group-checked")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let mut refusals = vec![
+        (
+            "--admin-group",
+            "meshd-test-no-such-group".to_owned(),
+            "a-admin.sock",
+        ),
+        (
+            "--socket-group",
+            "meshd-test-no-such-group".to_owned(),
+            "a.sock",
+        ),
+        ("--admin-group", "4000000".to_owned(), "a-admin.sock"),
+        ("--socket-group", UNCHANGED_GID.to_owned(), "a.sock"),
+        ("--admin-group", UNCHANGED_GID.to_owned(), "a-admin.sock"),
+    ];
+    let unchanged = nix::unistd::Gid::from_raw(u32::MAX);
+    if let Some(named) = nix::unistd::Group::from_gid(unchanged)? {
+        refusals.push(("--admin-group", named.name, "a-admin.sock"));
+    }
+    for (flag, group, socket) in refusals {
+        let args = ["check-config", "--config", &config, flag, &group];
+        let checked = meshd(&args).await?;
+        assert!(!checked.status.success(), "{args:?}: {checked:?}");
+        assert!(checked.stdout.is_empty(), "{args:?}: {checked:?}");
+        let said = text(&checked.stderr);
+        assert!(
+            said.contains(&format!(
+                "cannot give {} to the group {group}",
+                dir.path(socket)
+            )),
+            "{args:?}: {said}"
+        );
+    }
+    Ok(())
+}
+
+/// One file named for both sockets is refused by check-config and by run before
+/// either binds, however its path is written: relative with and without `./`,
+/// or through a symlinked directory.
+#[tokio::test]
+async fn one_file_for_both_sockets_is_refused_however_its_path_is_written() -> TestResult {
+    let dir = Scratch::new("one-socket-file")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    std::fs::create_dir(dir.0.join("real"))?;
+    std::os::unix::fs::symlink(dir.0.join("real"), dir.0.join("link"))?;
+    let real = dir.path("real/x.sock");
+    let linked = dir.path("link/x.sock");
+    let spellings = [("./x.sock", "x.sock"), (real.as_str(), linked.as_str())];
+    for (socket, admin) in spellings {
+        for command in ["check-config", "run"] {
+            let args = [
+                command,
+                "--config",
+                &config,
+                "--socket",
+                socket,
+                "--admin-socket",
+                admin,
+            ];
+            let mut started = common::command(&args);
+            started.current_dir(&dir.0);
+            let refused = tokio::time::timeout(DEADLINE, Command::from(started).output())
+                .await
+                .map_err(|_| format!("{args:?} started a node"))??;
+            assert!(!refused.status.success(), "{args:?}: {refused:?}");
+            let said = text(&refused.stderr);
+            assert!(
+                said.contains("both the socket and the admin socket: give each its own path"),
+                "{args:?}: {said}"
+            );
+            assert!(!said.contains("meshd is serving"), "{args:?}: {said}");
+            for left in ["x.sock", "real/x.sock"] {
+                assert!(!dir.0.join(left).exists(), "{args:?} left {left}: {said}");
+            }
+        }
+    }
     Ok(())
 }

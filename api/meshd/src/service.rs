@@ -13,41 +13,31 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::TARGET;
 use crate::convert::{
-    Names, entity_event, entity_id, link, link_state_record, millis, node, node_status, pattern,
-    peer_candidate, refused, requested_state, route, serve_event, status, task_id, type_name,
+    Names, entity_event, entity_id, millis, node, pattern, refused, requested_state, serve_event,
+    status, task_id, type_name,
 };
-use crate::tap::Tap;
 
-type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+pub(crate) type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 #[derive(Debug, Clone)]
 pub struct MeshService {
     node: CoordinationHandle,
-    log: Tap,
 }
 
 impl MeshService {
     #[must_use]
-    pub fn new(node: CoordinationHandle, log: Tap) -> Self {
-        Self { node, log }
+    pub fn new(node: CoordinationHandle) -> Self {
+        Self { node }
     }
 }
 
-pub(crate) async fn snapshot(
-    node: &CoordinationHandle,
-) -> Result<pb::NodeStatus, coordination_node::Error> {
-    let messaging = node.messaging_status().await?;
-    let coordination = node.counters().await?;
-    Ok(node_status(messaging, coordination))
-}
-
-struct OpenStream {
+pub(crate) struct OpenStream {
     call: &'static str,
     on: String,
 }
 
 impl OpenStream {
-    fn new(call: &'static str, on: impl Into<String>) -> Self {
+    pub(crate) fn new(call: &'static str, on: impl Into<String>) -> Self {
         let on = on.into();
         tracing::debug!(target: TARGET, call, on, "stream opened");
         Self { call, on }
@@ -76,78 +66,6 @@ impl Mesh for MeshService {
             adjacent: messaging.adjacent.into_iter().map(node).collect(),
             reachable: messaging.reachable.into_iter().map(node).collect(),
         }))
-    }
-
-    async fn get_status(
-        &self,
-        _request: Request<pb::GetStatusRequest>,
-    ) -> Result<Response<pb::NodeStatus>, Status> {
-        snapshot(&self.node)
-            .await
-            .map(Response::new)
-            .map_err(|e| status(&e))
-    }
-
-    async fn list_links(
-        &self,
-        _request: Request<pb::ListLinksRequest>,
-    ) -> Result<Response<pb::ListLinksResponse>, Status> {
-        let links = self.node.links().await.map_err(|e| status(&e))?;
-        Ok(Response::new(pb::ListLinksResponse {
-            links: links.into_iter().map(link).collect(),
-        }))
-    }
-
-    async fn list_routes(
-        &self,
-        _request: Request<pb::ListRoutesRequest>,
-    ) -> Result<Response<pb::ListRoutesResponse>, Status> {
-        let routes = self.node.routes().await.map_err(|e| status(&e))?;
-        Ok(Response::new(pb::ListRoutesResponse {
-            routes: routes.into_iter().map(route).collect(),
-        }))
-    }
-
-    async fn get_link_state(
-        &self,
-        _request: Request<pb::GetLinkStateRequest>,
-    ) -> Result<Response<pb::LinkState>, Status> {
-        let records = self.node.link_state().await.map_err(|e| status(&e))?;
-        Ok(Response::new(pb::LinkState {
-            records: records.into_iter().map(link_state_record).collect(),
-        }))
-    }
-
-    async fn list_peer_candidates(
-        &self,
-        _request: Request<pb::ListPeerCandidatesRequest>,
-    ) -> Result<Response<pb::ListPeerCandidatesResponse>, Status> {
-        let candidates = self.node.peering().await.map_err(|e| status(&e))?;
-        Ok(Response::new(pb::ListPeerCandidatesResponse {
-            candidates: candidates.into_iter().map(peer_candidate).collect(),
-        }))
-    }
-
-    type WatchLogStream = Answers<pb::LogEvent>;
-
-    async fn watch_log(
-        &self,
-        request: Request<pb::WatchLogRequest>,
-    ) -> Result<Response<Self::WatchLogStream>, Status> {
-        let request = request.into_inner();
-        let recent = usize::try_from(request.recent).unwrap_or(usize::MAX);
-        let mut watch = self
-            .log
-            .watch(&request.filter, recent)
-            .map_err(|bad| Status::invalid_argument(bad.to_string()))?;
-        let open = OpenStream::new("WatchLog", request.filter);
-        let events = async_stream::stream! {
-            let _open = open;
-            while let Some(event) = watch.next().await {
-                yield Ok(event);
-            }
-        };
-        Ok(Response::new(Box::pin(events)))
     }
 
     async fn publish_entity(

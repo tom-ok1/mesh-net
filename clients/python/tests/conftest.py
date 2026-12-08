@@ -46,6 +46,7 @@ class Daemon:
     def __init__(self, binary, directory, name, node_id):
         self.binary = binary
         self.socket = directory / f"{name}.sock"
+        self.admin_socket = directory / f"{name}-admin.sock"
         self.seed_file = directory / f"{name}.seed"
         self.issuer_seed_file = directory / "issuer.seed"
         self.ledger = directory / "ledger"
@@ -65,7 +66,8 @@ class Daemon:
         issuer = printed(self.binary, "public-key", "--seed-file", str(self.issuer_seed_file))
         arguments = [
             self.binary, "run", "--seed-file", str(self.seed_file),
-            "--listen", f"127.0.0.1:{self.port}", "--socket", str(self.socket), "--no-discover",
+            "--listen", f"127.0.0.1:{self.port}", "--socket", str(self.socket),
+            "--admin-socket", str(self.admin_socket), "--no-discover",
             "--mesh", MESH, "--issuer", issuer, "--members-file", str(self.ledger)]
         for other in dial:
             arguments += ["--dial", f"127.0.0.1:{other.port}"]

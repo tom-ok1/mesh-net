@@ -1,9 +1,10 @@
 # meshd's configuration file: `meshd run --config <this file>`.
 #
 # Every key is optional and is written here at its default, so removing a line
-# changes nothing. The five under [node] that have no default (seed_file,
-# listen, socket, mesh, issuer) must be given here or as a flag, and the two
-# written here for mesh and issuer are examples. A flag wins over this file;
+# changes nothing, but for the group of each socket, which has none and is shown
+# in a comment. The five under [node] that have no default (seed_file, listen,
+# socket, mesh, issuer) and the socket under [admin] must be given here or as a
+# flag, and the two written here for mesh and issuer are examples. A flag wins over this file;
 # --member, --members-file and --dial add to its lists. A key meshd does not know is an error:
 # `meshd check-config --config <this file>` says whether `meshd run` would take it.
 # Times are in milliseconds, sizes in bytes. A relative path is relative to the
@@ -16,9 +17,16 @@
 seed_file = "/var/lib/meshd/seed"
 # The QUIC address other nodes link to. [::] takes IPv4 as well.
 listen = "[::]:7300"
-# The Unix domain socket applications call the node on. It must not exist when
-# meshd starts; whoever may open it may use the node.
+# The Unix domain socket applications call the node on, for its entities and
+# tasks (mesh.v1.Mesh in mesh.proto). It must not exist when meshd starts;
+# whoever may open it may use the node's entities and tasks, and nothing else:
+# the node's links, routes and log are on the socket under [admin].
 socket = "/run/meshd/meshd.sock"
+# A group, by name or number, to give the socket to: meshd makes it the socket's
+# group and gives the socket mode 0660, so that the group's members, and the user
+# meshd runs as, may use the node. meshd's user must be a member of the group,
+# unless it is root. Without it the socket's mode follows meshd's umask:
+#   socket_group = "mesh-apps"
 # The mesh the node joins, 32 hex digits, the same on every node of it.
 mesh = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
 # The public key of the mesh's issuer, 64 hex digits
@@ -36,6 +44,16 @@ members_files = []
 # backoff_max_ms, probe_max_ms and stable_link_ms under [discovery]:
 #   dial = ["192.0.2.10:7300", "[2001:db8::10]:7300"]
 dial = []
+
+[admin]
+# The Unix domain socket the operator calls the node on (mesh.admin.v1.Admin in
+# admin.proto), which `meshd status`, `links`, `routes`, `lsdb`, `peers`, `dump`
+# and `logs` ask: whoever may open it may read the node's links, routes, link
+# state, peers, counts and log. It must not exist when meshd starts, and differs
+# from the socket under [node].
+socket = "/run/meshd/admin.sock"
+# As socket_group under [node], for this socket:
+#   group = "mesh-admin"
 
 [discovery]
 # Find neighbours on every interface but loopback, by IPv6 link-local multicast.

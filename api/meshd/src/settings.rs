@@ -6,13 +6,16 @@ use coordination_node::{
     MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig, public_key,
 };
 
-use crate::{Failure, keys, members};
+use crate::{Failure, Group, keys, members};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layer {
     pub seed_file: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
     pub socket: Option<PathBuf>,
+    pub socket_group: Option<String>,
+    pub admin_socket: Option<PathBuf>,
+    pub admin_group: Option<String>,
     pub mesh: Option<MeshId>,
     pub issuer: Option<[u8; 32]>,
     pub members: Vec<MemberRecord>,
@@ -44,6 +47,9 @@ impl Layer {
             seed_file: self.seed_file.or(below.seed_file),
             listen: self.listen.or(below.listen),
             socket: self.socket.or(below.socket),
+            socket_group: self.socket_group.or(below.socket_group),
+            admin_socket: self.admin_socket.or(below.admin_socket),
+            admin_group: self.admin_group.or(below.admin_group),
             mesh: self.mesh.or(below.mesh),
             issuer: self.issuer.or(below.issuer),
             members: append(below.members, self.members),
@@ -70,7 +76,8 @@ fn append<T: PartialEq>(below: Vec<T>, above: Vec<T>) -> Vec<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub seed_file: PathBuf,
-    pub socket: PathBuf,
+    pub socket: SocketConfig,
+    pub admin: SocketConfig,
     pub mesh: MeshId,
     pub issuer: [u8; 32],
     pub members: Vec<MemberRecord>,
@@ -82,6 +89,12 @@ pub struct Run {
     pub neighbours: PeeringConfig,
     pub protocol: ProtocolConfig,
     pub runtime: RuntimeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketConfig {
+    pub path: PathBuf,
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +144,22 @@ pub struct Loaded {
     pub seed: [u8; 32],
     pub seed_exposed: Option<u32>,
     pub members: Vec<MemberRecord>,
+}
+
+impl SocketConfig {
+    pub fn find_group(&self) -> Result<Option<Group>, Failure> {
+        self.group
+            .as_deref()
+            .map(|said| {
+                Group::find(said).map_err(|e| {
+                    Failure::new(format!(
+                        "cannot give {} to the group {said}: {e}",
+                        self.path.display()
+                    ))
+                })
+            })
+            .transpose()
+    }
 }
 
 impl Run {
@@ -190,7 +219,14 @@ mod tests {
         quic.discovery = Discovery::Off;
         Run {
             seed_file: dir.join("seed"),
-            socket: dir.join("m.sock"),
+            socket: SocketConfig {
+                path: dir.join("m.sock"),
+                group: None,
+            },
+            admin: SocketConfig {
+                path: dir.join("admin.sock"),
+                group: None,
+            },
             mesh,
             issuer: issuer.public_key(),
             members: Vec::new(),
