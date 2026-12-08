@@ -1193,6 +1193,131 @@ async fn a_serve_stream_used_out_of_order_and_a_subscription_too_many_end_with_t
     .await
 }
 
+/// A body over gRPC's default limit of a decoded message, 4 MiB.
+const OVER_GRPC_LIMIT: usize = 5 * 1024 * 1024;
+
+/// Asserts that `status` is gRPC's refusal of a message over its 4 MiB limit, and
+/// that its message names the limit.
+fn assert_over_grpc_limit(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::OutOfRange, "{status:?}");
+    assert!(
+        status.message().contains("too large") && status.message().contains("4194304"),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_publish_entity_over_four_mib_is_out_of_range_and_the_channel_still_works() -> TestResult
+{
+    with_two_nodes("oversize-unary", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let beacon = |body: Vec<u8>| pb::PublishEntityRequest {
+            id: "beacon/1".into(),
+            r#type: BEACON.into(),
+            lifetime_ms: LIFETIME_MS,
+            body,
+            ..pb::PublishEntityRequest::default()
+        };
+        let refused = a
+            .publish_entity(beacon(vec![0; OVER_GRPC_LIMIT]))
+            .await
+            .err()
+            .ok_or("a 5 MiB PublishEntity was answered")?;
+        assert_over_grpc_limit(&refused);
+        let small = Beacon {
+            label: "north".into(),
+        };
+        let record = a
+            .publish_entity(beacon(small.encode_to_vec()))
+            .await?
+            .into_inner();
+        assert_eq!(record.id, "beacon/1");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_serve_publish_over_four_mib_ends_the_serve_stream_out_of_range() -> TestResult {
+    with_two_nodes("oversize-serve", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let mut served = Served::open(&mut a).await?;
+        served
+            .send(ServeRequest::Publish(pb::Publish {
+                request_id: 1,
+                lifetime_ms: LIFETIME_MS,
+                body: vec![0; OVER_GRPC_LIMIT],
+            }))
+            .await?;
+        let ended = loop {
+            match served.events.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("a 5 MiB publish ended the stream without a status".into()),
+                Err(status) => break status,
+            }
+        };
+        assert_over_grpc_limit(&ended);
+        Ok(())
+    })
+    .await
+}
+
+/// `n` distinct task type names.
+fn task_types(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("acme.Task{i}")).collect()
+}
+
+#[tokio::test]
+async fn a_serve_open_of_256_task_types_is_refused_naming_255_and_one_of_255_publishes()
+-> TestResult {
+    with_two_nodes("accepts", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let names = task_types(256);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let refused = Served::start(&mut a, open("drone/a", DRONE, &names))
+            .await
+            .err()
+            .ok_or("a Serve open of 256 task types was answered")?;
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(refused.message().contains("255"), "{refused:?}");
+
+        let mut served = Served::start(&mut a, open("drone/a", DRONE, &names[..255])).await?;
+        match served.next().await? {
+            ServeEvent::Opened(opened) => assert_eq!(opened.accepts.len(), 255),
+            other => return Err(format!("the stream began with {other:?}").into()),
+        }
+        let published = served.publish(&drone()).await?;
+        match served.next().await? {
+            ServeEvent::Published(p) if p.request_id == published => {}
+            other => return Err(format!("a publish was answered with {other:?}").into()),
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_body_over_the_mesh_payload_is_refused_naming_its_bound() -> TestResult {
+    with_two_nodes("over-payload", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let refused = a
+            .publish_entity(pb::PublishEntityRequest {
+                id: "beacon/1".into(),
+                r#type: BEACON.into(),
+                lifetime_ms: LIFETIME_MS,
+                body: vec![0; 70_000],
+                ..pb::PublishEntityRequest::default()
+            })
+            .await
+            .err()
+            .ok_or("a body over the mesh payload was published")?;
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(refused.message().contains("65393 bytes"), "{refused:?}");
+        Ok(())
+    })
+    .await
+}
+
 /// The code of a call's failure; `None` if it was answered.
 fn refused<T>(answered: Result<T, tonic::Status>) -> Option<Code> {
     answered.err().map(|status| status.code())

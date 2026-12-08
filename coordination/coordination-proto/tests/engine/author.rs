@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use coordination_proto::wire::{Create, Entity, Message, TaskStatus};
+use coordination_proto::wire::{Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
 use coordination_proto::{
     Cause, CreateError, Diagnostic, Engine, EntityKind, NewTask, Outcome, Output, PublishError,
     Purpose, RequestTag, StatusDrop, TASK_LOST_GRACE_MS, TASK_RETENTION_MS, TaskId, TaskKind,
@@ -768,6 +768,15 @@ fn a_status_not_applied_names_its_task_its_sender_and_why() -> TestResult {
 
 #[test]
 fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() {
+    let bound = format!("{MAX_PAYLOAD_LEN} bytes");
+    for refused in [
+        PublishError::TooLarge.to_string(),
+        CreateError::TooLarge.to_string(),
+        UpdateError::TooLarge.to_string(),
+    ] {
+        assert!(refused.contains(&bound), "{refused}");
+    }
+
     let probe = |len: usize| {
         Message::Entity(Entity {
             kind: EntityKind::from_raw(1),
@@ -828,6 +837,22 @@ fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() {
             .update_task(at(2), id, TaskState::Running, vec![0; room])
             .is_ok()
     );
+}
+
+#[test]
+fn an_entity_of_more_than_max_accepts_kinds_is_refused_naming_the_bound() {
+    let kinds = |n: u64| (0..n).map(TaskKind::from_raw).collect::<Vec<_>>();
+    let over = u64::try_from(MAX_ACCEPTS + 1).unwrap();
+    let mut e = engine(2);
+    let refused = e.publish_entity(at(0), new_entity("e", 600_000, kinds(over)).unwrap());
+    assert_eq!(refused, Err(PublishError::TooManyKinds));
+    assert!(
+        PublishError::TooManyKinds
+            .to_string()
+            .contains(&MAX_ACCEPTS.to_string())
+    );
+    let at_most = new_entity("e", 600_000, kinds(over - 1)).unwrap();
+    assert!(e.publish_entity(at(0), at_most).is_ok());
 }
 
 #[test]

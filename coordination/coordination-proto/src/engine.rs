@@ -3,8 +3,8 @@ use std::fmt;
 use std::time::Duration;
 
 use model::{
-    ChannelId, Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId,
-    ResponseToken, Topic,
+    ChannelId, Event as MessagingEvent, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, NodeId, Pattern,
+    RequestId, ResponseToken, Topic,
 };
 
 use crate::diagnostic::{
@@ -132,10 +132,10 @@ pub struct Reply {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum PublishError {
     OwnedElsewhere(NodeId),
     TooLarge,
+    TooManyKinds,
 }
 
 impl fmt::Display for PublishError {
@@ -144,7 +144,13 @@ impl fmt::Display for PublishError {
             PublishError::OwnedElsewhere(owner) => {
                 write!(f, "the entity is owned by {owner}")
             }
-            PublishError::TooLarge => f.write_str("the entity is too large"),
+            PublishError::TooLarge => write!(
+                f,
+                "the entity does not fit one mesh payload of {MAX_PAYLOAD_LEN} bytes"
+            ),
+            PublishError::TooManyKinds => {
+                write!(f, "an entity accepts at most {MAX_ACCEPTS} task types")
+            }
         }
     }
 }
@@ -152,7 +158,6 @@ impl fmt::Display for PublishError {
 impl std::error::Error for PublishError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SubscribeError {
     TooManyPatterns,
 }
@@ -171,7 +176,6 @@ impl fmt::Display for SubscribeError {
 impl std::error::Error for SubscribeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CreateError {
     UnknownAssignee,
     KindNotAccepted,
@@ -180,18 +184,20 @@ pub enum CreateError {
 
 impl fmt::Display for CreateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CreateError::UnknownAssignee => "no record of the assignee",
-            CreateError::KindNotAccepted => "the assignee does not accept this kind",
-            CreateError::TooLarge => "the task is too large",
-        })
+        match self {
+            CreateError::UnknownAssignee => f.write_str("no record of the assignee"),
+            CreateError::KindNotAccepted => f.write_str("the assignee does not accept this kind"),
+            CreateError::TooLarge => write!(
+                f,
+                "the task does not fit one mesh payload of {MAX_PAYLOAD_LEN} bytes"
+            ),
+        }
     }
 }
 
 impl std::error::Error for CreateError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CancelError {
     UnknownTask,
     Ended,
@@ -209,7 +215,6 @@ impl fmt::Display for CancelError {
 impl std::error::Error for CancelError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum UpdateError {
     UnknownTask,
     InvalidTransition { from: TaskState, to: TaskState },
@@ -223,7 +228,10 @@ impl fmt::Display for UpdateError {
             UpdateError::InvalidTransition { from, to } => {
                 write!(f, "a task cannot move from {from:?} to {to:?}")
             }
-            UpdateError::TooLarge => f.write_str("the detail is too large"),
+            UpdateError::TooLarge => write!(
+                f,
+                "the detail does not fit one mesh payload of {MAX_PAYLOAD_LEN} bytes"
+            ),
         }
     }
 }
@@ -563,7 +571,7 @@ impl Engine {
             return Err(PublishError::OwnedElsewhere(held.owner));
         }
         if new.accepts.len() > MAX_ACCEPTS {
-            return Err(PublishError::TooLarge);
+            return Err(PublishError::TooManyKinds);
         }
         let entity = Entity {
             kind: new.kind,

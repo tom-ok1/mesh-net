@@ -334,7 +334,7 @@ fn code(error: &Error) -> Code {
         | Error::Create(CreateError::KindNotAccepted)
         | Error::Update(UpdateError::InvalidTransition { .. })
         | Error::Cancel(CancelError::Ended) => Code::FailedPrecondition,
-        Error::Publish(PublishError::TooLarge)
+        Error::Publish(PublishError::TooLarge | PublishError::TooManyKinds)
         | Error::Create(CreateError::TooLarge)
         | Error::Update(UpdateError::TooLarge) => Code::InvalidArgument,
         Error::Create(CreateError::UnknownAssignee)
@@ -343,7 +343,6 @@ fn code(error: &Error) -> Code {
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
         Error::Stopped => Code::Unavailable,
-        _ => Code::Unknown,
     }
 }
 
@@ -804,6 +803,10 @@ mod tests {
             ),
             (
                 Error::Publish(PublishError::TooLarge),
+                Code::InvalidArgument,
+            ),
+            (
+                Error::Publish(PublishError::TooManyKinds),
                 Code::InvalidArgument,
             ),
             (Error::Create(CreateError::TooLarge), Code::InvalidArgument),
