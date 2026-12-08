@@ -26,9 +26,14 @@ disallowed-methods = [
     { path = "tokio::runtime::Runtime::spawn", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
     { path = "tokio::runtime::Runtime::spawn_blocking", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
     { path = "std::thread::scope", reason = "R-003: spawn through the runtime supervisor (docs/rules.md#r-003)", allow-invalid = true },
-    { path = "rand::thread_rng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "rand::rng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "rand::random", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::random_iter", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::random_range", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::random_bool", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::random_ratio", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::fill", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "rand::make_rng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "getrandom::fill", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "getrandom::fill_uninit", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "getrandom::u32", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
@@ -36,6 +41,8 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
+    { path = "rand::rngs::ThreadRng", reason = "R-004: use the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
+    { path = "getrandom::SysRng", reason = "R-004: only the OS seed in sys.rs reads OS randomness; draw from the injected, seedable Rng (docs/rules.md#r-004)", allow-invalid = true },
     { path = "std::collections::HashMap", reason = "R-005: iteration order is nondeterministic; use BTreeMap or IndexMap (docs/rules.md#r-005)", allow-invalid = true },
     { path = "std::collections::HashSet", reason = "R-005: iteration order is nondeterministic; use BTreeSet or IndexSet (docs/rules.md#r-005)", allow-invalid = true },
 ]

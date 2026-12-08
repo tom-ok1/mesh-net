@@ -118,14 +118,63 @@ min_count = 1
 rule = "R-004"
 file = "src/no_os_rng.rs"
 lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`rand::thread_rng`"]
+message_contains = ["R-004", "`rand::random`"]
 min_count = 1
 
 [[case]]
 rule = "R-004"
 file = "src/no_os_rng.rs"
 lint = "clippy::disallowed_methods"
-message_contains = ["R-004", "`rand::random`"]
+message_contains = ["R-004", "`rand::random_iter`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::random_range`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::random_bool`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::random_ratio`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::fill`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_methods"
+message_contains = ["R-004", "`rand::make_rng`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_types"
+message_contains = ["R-004", "`rand::rngs::ThreadRng`"]
+min_count = 1
+
+[[case]]
+rule = "R-004"
+file = "src/no_os_rng.rs"
+lint = "clippy::disallowed_types"
+message_contains = ["R-004", "`getrandom::SysRng`"]
 min_count = 1
 
 [[case]]
