@@ -1,7 +1,7 @@
 //! What the tests of meshd share: their result, their deadline, a seed and its
 //! hex, the mesh of their nodes and its issuer, a scratch directory of their own,
-//! the binary `meshd` as a command or as a running daemon, and a gRPC client of a
-//! socket.
+//! the binary `meshd` as a command or as a running daemon, and a gRPC client of
+//! either socket.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use api_grpc::mesh::admin::v1::admin_client::AdminClient;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
@@ -127,10 +128,18 @@ pub async fn line_with<R: AsyncRead + Unpin>(
     }
 }
 
-/// A client of the meshd that serves on `socket`.
-pub async fn connect(socket: &Path) -> TestResult<MeshClient<Channel>> {
-    let channel = Endpoint::from_shared(format!("unix:{}", socket.display()))?
+async fn channel(socket: &Path) -> TestResult<Channel> {
+    Ok(Endpoint::from_shared(format!("unix:{}", socket.display()))?
         .connect()
-        .await?;
-    Ok(MeshClient::new(channel))
+        .await?)
+}
+
+/// A client of the service of applications of the meshd whose socket is `socket`.
+pub async fn connect(socket: &Path) -> TestResult<MeshClient<Channel>> {
+    Ok(MeshClient::new(channel(socket).await?))
+}
+
+/// A client of the operator's service of the meshd whose admin socket is `socket`.
+pub async fn connect_admin(socket: &Path) -> TestResult<AdminClient<Channel>> {
+    Ok(AdminClient::new(channel(socket).await?))
 }

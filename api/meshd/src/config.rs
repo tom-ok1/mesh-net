@@ -13,13 +13,14 @@ use serde::de::{Deserializer, Error as _};
 
 use crate::Failure;
 use crate::cli::{RunArgs, usage};
-use crate::settings::{Layer, LogFilter, LogFormat, MetricsListen, Run};
+use crate::settings::{Layer, LogFilter, LogFormat, MetricsListen, Run, SocketConfig};
 use crate::text::bytes32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct File {
     node: NodeSection,
+    admin: AdminSection,
     discovery: DiscoverySection,
     protocol: ProtocolSection,
     link: LinkSection,
@@ -33,6 +34,7 @@ struct NodeSection {
     seed_file: Option<PathBuf>,
     listen: Option<SocketAddr>,
     socket: Option<PathBuf>,
+    socket_group: Option<String>,
     #[serde(deserialize_with = "mesh_id")]
     mesh: Option<MeshId>,
     #[serde(deserialize_with = "public_key")]
@@ -41,6 +43,13 @@ struct NodeSection {
     members: Vec<MemberRecord>,
     members_files: Vec<PathBuf>,
     dial: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct AdminSection {
+    socket: Option<PathBuf>,
+    group: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -176,8 +185,8 @@ impl File {
     }
 
     #[must_use]
-    pub fn socket(&self) -> Option<PathBuf> {
-        self.node.socket.clone()
+    pub fn admin_socket(&self) -> Option<PathBuf> {
+        self.admin.socket.clone()
     }
 
     fn layer(self) -> Layer {
@@ -185,6 +194,7 @@ impl File {
             seed_file,
             listen,
             socket,
+            socket_group,
             mesh,
             issuer,
             members,
@@ -195,6 +205,9 @@ impl File {
             seed_file,
             listen,
             socket,
+            socket_group,
+            admin_socket: self.admin.socket,
+            admin_group: self.admin.group,
             mesh,
             issuer,
             members,
@@ -304,9 +317,7 @@ pub fn resolve(
         None => (None, File::default()),
     };
     let missing = |what: &str, flag: &str, key: &str| match &place {
-        Some(path) => Failure::new(format!(
-            "no {what}: give {flag}, or {key} under [node] in {path}"
-        )),
+        Some(path) => Failure::new(format!("no {what}: give {flag}, or {key} in {path}")),
         None => usage(&format!("{flag} is required without --config")),
     };
     let refused = |reason: &dyn Display| {
@@ -330,11 +341,11 @@ pub fn resolve(
     let layer = flags.over(Layer::rust_log(rust_log)).over(file.layer());
     let seed_file = layer
         .seed_file
-        .ok_or_else(|| missing("seed file", "--seed-file", "seed_file"))?;
+        .ok_or_else(|| missing("seed file", "--seed-file", "seed_file under [node]"))?;
     let mut quic = QuicConfig::new(
         layer
             .listen
-            .ok_or_else(|| missing("listen address", "--listen", "listen"))?,
+            .ok_or_else(|| missing("listen address", "--listen", "listen under [node]"))?,
     );
     quic.dial = layer.dial;
     if !layer.discover.unwrap_or(true) {
@@ -342,17 +353,41 @@ pub fn resolve(
     }
     set(&mut quic.send_window, send_window);
     set(&mut quic.interface_preference, interface_preference);
+    let socket = SocketConfig {
+        path: layer
+            .socket
+            .ok_or_else(|| missing("socket", "--socket", "socket under [node]"))?,
+        group: layer.socket_group,
+    };
+    let admin = SocketConfig {
+        path: layer
+            .admin_socket
+            .ok_or_else(|| missing("admin socket", "--admin-socket", "socket under [admin]"))?,
+        group: layer.admin_group,
+    };
+    if socket.path == admin.path {
+        return Err(refused(&format_args!(
+            "{} is both the socket and the admin socket: give each its own path",
+            socket.path.display()
+        )));
+    }
+    if canonical(&socket.path).is_some_and(|one| canonical(&admin.path) == Some(one)) {
+        return Err(refused(&format_args!(
+            "{} and {} are one file, both the socket and the admin socket: give each its own path",
+            socket.path.display(),
+            admin.path.display()
+        )));
+    }
     Ok(Run {
         seed_file,
-        socket: layer
-            .socket
-            .ok_or_else(|| missing("socket", "--socket", "socket"))?,
+        socket,
+        admin,
         mesh: layer
             .mesh
-            .ok_or_else(|| missing("mesh id", "--mesh", "mesh"))?,
+            .ok_or_else(|| missing("mesh id", "--mesh", "mesh under [node]"))?,
         issuer: layer
             .issuer
-            .ok_or_else(|| missing("issuer's public key", "--issuer", "issuer"))?,
+            .ok_or_else(|| missing("issuer's public key", "--issuer", "issuer under [node]"))?,
         members: layer.members,
         members_files: layer.members_files,
         log_filter: layer.log_filter.unwrap_or_else(|| LogFilter {
@@ -366,6 +401,15 @@ pub fn resolve(
         protocol,
         runtime,
     })
+}
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = match path.parent()? {
+        parent if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent,
+    };
+    Some(parent.canonicalize().ok()?.join(name))
 }
 
 #[cfg(test)]
@@ -390,7 +434,7 @@ mod tests {
         )
     }
 
-    const NODE: &str = "[node]\nseed_file = \"/s\"\nlisten = \"[::]:7300\"\nsocket = \"/m.sock\"\nmesh = \"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\"\nissuer = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n";
+    const NODE: &str = "[admin]\nsocket = \"/admin.sock\"\n[node]\nseed_file = \"/s\"\nlisten = \"[::]:7300\"\nsocket = \"/m.sock\"\nmesh = \"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\"\nissuer = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n";
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
@@ -403,7 +447,14 @@ mod tests {
             run,
             Run {
                 seed_file: "/var/lib/meshd/seed".into(),
-                socket: "/run/meshd/meshd.sock".into(),
+                socket: SocketConfig {
+                    path: "/run/meshd/meshd.sock".into(),
+                    group: None,
+                },
+                admin: SocketConfig {
+                    path: "/run/meshd/admin.sock".into(),
+                    group: None,
+                },
                 mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![],
@@ -421,8 +472,26 @@ mod tests {
             }
         );
         let example = file(EXAMPLE);
+        assert_eq!(
+            (&example.node.socket_group, &example.admin.group),
+            (&None, &None),
+            "a socket's group has no default to write: the example names one in a comment"
+        );
         let every_key_is_written = [
-            format!("{:?}", example.node),
+            format!(
+                "{:?}",
+                NodeSection {
+                    socket_group: Some(String::new()),
+                    ..example.node.clone()
+                }
+            ),
+            format!(
+                "{:?}",
+                AdminSection {
+                    group: Some(String::new()),
+                    ..example.admin.clone()
+                }
+            ),
             format!("{:?}", example.discovery),
             format!("{:?}", example.protocol),
             format!("{:?}", example.link),
@@ -448,7 +517,8 @@ mod tests {
         let run = resolved(Layer::default(), &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/s"));
         assert_eq!(run.quic.listen, "[::]:7300".parse().unwrap());
-        assert_eq!(run.socket, PathBuf::from("/m.sock"));
+        assert_eq!(run.socket.path, PathBuf::from("/m.sock"));
+        assert_eq!(run.admin.path, PathBuf::from("/admin.sock"));
         assert_eq!(run.mesh, MESH);
         assert_eq!(run.issuer, issuer_key());
         assert_eq!(run.members, vec![a]);
@@ -566,8 +636,13 @@ mod tests {
     #[test]
     fn a_flag_wins_over_the_file_and_members_and_dial_add_to_its_lists() {
         let (a, b) = (issued(1, 1, 1), issued(2, 2, 1));
+        let node = NODE.replacen(
+            "socket = \"/admin.sock\"\n",
+            "socket = \"/admin.sock\"\ngroup = \"wheel\"\n",
+            1,
+        );
         let text = format!(
-            "{NODE}members = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
+            "{node}socket_group = \"operators\"\nmembers = [\"{a}\"]\nmembers_files = [\"/members\"]\ndial = [\"10.0.0.1:7300\"]\n\
              [discovery]\nenabled = false\n[log]\nfilter = \"warn\"\nformat = \"json\"\n\
              [metrics]\nlisten = \"127.0.0.1:9464\"\n"
         );
@@ -575,6 +650,9 @@ mod tests {
             seed_file: Some("/other".into()),
             listen: Some("[::]:7400".parse().unwrap()),
             socket: Some("/other.sock".into()),
+            socket_group: Some("apps".to_owned()),
+            admin_socket: Some("/other-admin.sock".into()),
+            admin_group: Some("0".to_owned()),
             mesh: Some(MeshId::from_bytes([0x11; 16])),
             issuer: Some([0x22; 32]),
             members: vec![b, a],
@@ -591,7 +669,20 @@ mod tests {
         let run = resolved(flags, &text).unwrap();
         assert_eq!(run.seed_file, PathBuf::from("/other"));
         assert_eq!(run.quic.listen, "[::]:7400".parse().unwrap());
-        assert_eq!(run.socket, PathBuf::from("/other.sock"));
+        assert_eq!(
+            run.socket,
+            SocketConfig {
+                path: "/other.sock".into(),
+                group: Some("apps".to_owned())
+            }
+        );
+        assert_eq!(
+            run.admin,
+            SocketConfig {
+                path: "/other-admin.sock".into(),
+                group: Some("0".to_owned())
+            }
+        );
         assert_eq!(run.mesh, MeshId::from_bytes([0x11; 16]));
         assert_eq!(run.issuer, [0x22; 32]);
         assert_eq!(
@@ -731,6 +822,8 @@ mod tests {
             ("[link]\nwindow = 1\n", "window"),
             ("[link]\nredial_after_ms = 1000\n", "redial_after_ms"),
             ("[log]\nlevel = \"info\"\n", "level"),
+            ("[admin]\nmode = 432\n", "mode"),
+            ("[node]\nadmin_socket = \"/a.sock\"\n", "admin_socket"),
             ("[runtime]\nredial_after_ms = 1\n", "runtime"),
             ("listen = \"[::]:7300\"\n", "listen"),
         ] {
@@ -843,6 +936,7 @@ mod tests {
             seed_file: Some("/s".into()),
             listen: Some("[::]:7300".parse().unwrap()),
             socket: Some("/m.sock".into()),
+            admin_socket: Some("/admin.sock".into()),
             mesh: Some(MESH),
             issuer: Some(issuer_key()),
             members: vec![a, a],
@@ -852,7 +946,14 @@ mod tests {
             resolve(flags, None, None),
             Ok(Run {
                 seed_file: "/s".into(),
-                socket: "/m.sock".into(),
+                socket: SocketConfig {
+                    path: "/m.sock".into(),
+                    group: None,
+                },
+                admin: SocketConfig {
+                    path: "/admin.sock".into(),
+                    group: None,
+                },
                 mesh: MESH,
                 issuer: issuer_key(),
                 members: vec![a],
@@ -873,7 +974,7 @@ mod tests {
 
     #[test]
     fn what_neither_the_flags_nor_the_file_give_is_named_with_both_places() {
-        let without_issuer = NODE.split_inclusive('\n').take(5).collect::<String>();
+        let without_issuer = NODE.split_inclusive('\n').take(7).collect::<String>();
         let refused = resolved(Layer::default(), &without_issuer);
         assert_eq!(
             refused.map_err(|e| e.to_string()),
@@ -903,6 +1004,77 @@ mod tests {
                 "--seed-file is required without --config\n\n{}",
                 crate::cli::USAGE
             ))
+        );
+    }
+
+    #[test]
+    fn the_file_gives_the_admin_socket_under_admin_and_a_group_for_each_socket() {
+        let text = NODE.replacen(
+            "[admin]\nsocket = \"/admin.sock\"\n",
+            "[admin]\nsocket = \"/run/meshd/admin.sock\"\ngroup = \"20\"\n",
+            1,
+        ) + "socket_group = \"apps\"\n";
+        let run = resolved(Layer::default(), &text).unwrap();
+        assert_eq!(
+            (run.socket, run.admin),
+            (
+                SocketConfig {
+                    path: "/m.sock".into(),
+                    group: Some("apps".to_owned())
+                },
+                SocketConfig {
+                    path: "/run/meshd/admin.sock".into(),
+                    group: Some("20".to_owned())
+                }
+            )
+        );
+        let unset = resolved(Layer::default(), NODE).unwrap();
+        assert_eq!((unset.socket.group, unset.admin.group), (None, None));
+        assert_eq!(
+            file(&text).admin_socket(),
+            Some(PathBuf::from("/run/meshd/admin.sock"))
+        );
+    }
+
+    #[test]
+    fn a_run_without_an_admin_socket_says_where_to_give_one() {
+        let without_admin = NODE.replacen("[admin]\nsocket = \"/admin.sock\"\n", "", 1);
+        assert_eq!(
+            resolved(Layer::default(), &without_admin).map_err(|e| e.to_string()),
+            Err(
+                "no admin socket: give --admin-socket, or socket under [admin] in /etc/meshd/meshd.toml"
+                    .to_owned()
+            )
+        );
+        let flags = Layer {
+            seed_file: Some("/s".into()),
+            listen: Some("[::]:7300".parse().unwrap()),
+            socket: Some("/m.sock".into()),
+            mesh: Some(MESH),
+            issuer: Some(issuer_key()),
+            ..Layer::default()
+        };
+        assert_eq!(
+            resolve(flags, None, None).map_err(|e| e.to_string()),
+            Err(format!(
+                "--admin-socket is required without --config\n\n{}",
+                crate::cli::USAGE
+            ))
+        );
+    }
+
+    #[test]
+    fn one_path_for_the_socket_and_the_admin_socket_is_refused() {
+        let flags = Layer {
+            admin_socket: Some("/m.sock".into()),
+            ..Layer::default()
+        };
+        assert_eq!(
+            resolved(flags, NODE).map_err(|e| e.to_string()),
+            Err(
+                "/etc/meshd/meshd.toml: /m.sock is both the socket and the admin socket: give each its own path"
+                    .to_owned()
+            )
         );
     }
 }

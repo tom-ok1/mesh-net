@@ -57,9 +57,9 @@ Link-local tests:
 Releases:
   dist [--target T] [--tag vX.Y.Z]
                    meshd in release mode for one target (the host's), packed with
-                   mesh.proto, the systemd files and the sample configuration into
-                   target/dist, with its SHA-256, once the binary built takes that
-                   configuration (the release job `meshd`)
+                   mesh.proto, admin.proto, the systemd files and the sample
+                   configuration into target/dist, with its SHA-256, once the
+                   binary built takes that configuration (the release job `meshd`)
   client-python [--tag vX.Y.Z]
                    the Python client's sdist and wheel, built, installed and tested
                    against a meshd built here, in target/client-python (python3 with

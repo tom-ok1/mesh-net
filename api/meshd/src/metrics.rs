@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use api_grpc::mesh::v1 as pb;
+use api_grpc::mesh::admin::v1 as pb;
 use coordination_node::CoordinationHandle;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -17,7 +17,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
-use crate::service::snapshot;
+use crate::admin::snapshot;
 use crate::status::counters;
 
 const EXPOSITION: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -161,7 +161,7 @@ fn render(status: &pb::NodeStatus) -> String {
     }
     for (name, value) in counters(status) {
         let metric = format!("mesh_{}_total", name.replace('.', "_"));
-        let help = format!("NodeStatus.{name} of GetStatus in mesh.proto, since the node started");
+        let help = format!("NodeStatus.{name} of GetStatus in admin.proto, since the node started");
         sample(&mut page, &metric, &help, "counter", value);
     }
     page
@@ -237,8 +237,8 @@ mod tests {
         }
         let pool = prost_reflect::DescriptorPool::decode(api_grpc::FILE_DESCRIPTOR_SET).unwrap();
         let mut every_count: Vec<String> = [
-            ("messaging", "mesh.v1.MessagingCounters"),
-            ("coordination", "mesh.v1.CoordinationCounters"),
+            ("messaging", "mesh.admin.v1.MessagingCounters"),
+            ("coordination", "mesh.admin.v1.CoordinationCounters"),
         ]
         .into_iter()
         .flat_map(|(layer, message)| {

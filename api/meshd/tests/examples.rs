@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use api_grpc::mesh::v1::{MessagingCounters, NodeStatus};
+use api_grpc::mesh::admin::v1::{MessagingCounters, NodeStatus};
 use coordination_node::{Issuer, MeshConfig, MeshId, NodeId, QuicConfig, public_key};
 use meshd::Failure;
 use meshd::cli::{Command, parse};
@@ -13,10 +13,14 @@ async fn run_a_node_and_serve_it_on_a_socket() -> Result<(), Box<dyn Error>> {
     let me = issuer.issue(mesh, NodeId::from_raw(1), public_key([7; 32]), 1)?;
     let config = MeshConfig::new([7; 32], mesh, issuer.public_key(), vec![me]);
     let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
-    let socket = meshd::Socket::bind("/run/meshd.sock")?;
+    let sockets = meshd::Sockets {
+        mesh: meshd::Socket::bind("/run/meshd.sock")?,
+        admin: meshd::Socket::bind("/run/meshd-admin.sock")?,
+    };
+    sockets.admin.give_to(&meshd::Group::find("mesh-admin")?)?;
     tokio::select! {
         ran = node.runner.run() => ran?,
-        served = meshd::serve(node.handle, meshd::tap::Tap::default(), socket) => served?,
+        served = meshd::serve(node.handle, meshd::tap::Tap::default(), sockets) => served?,
     }
     Ok(())
 }
@@ -53,9 +57,13 @@ fn a_flag_wins_over_the_config_file_and_the_file_over_the_defaults() -> Result<(
     seed_file = "/var/lib/meshd/seed"
     listen = "[::]:7300"
     socket = "/run/meshd/meshd.sock"
+    socket_group = "mesh-apps"
     mesh = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d"
     issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     members_files = ["/etc/meshd/members"]
+
+    [admin]
+    socket = "/run/meshd/admin.sock"
 
     [discovery]
     max_neighbors = 4
@@ -67,6 +75,11 @@ fn a_flag_wins_over_the_config_file_and_the_file_over_the_defaults() -> Result<(
     };
     let run = resolve(flags, None, Some(("meshd.toml".as_ref(), file)))?;
     assert_eq!(run.quic.listen, "[::]:7400".parse()?);
+    assert_eq!(run.socket.group.as_deref(), Some("mesh-apps"));
+    assert_eq!(
+        run.admin.path,
+        std::path::Path::new("/run/meshd/admin.sock")
+    );
     assert_eq!(run.neighbours.max_neighbors, 4);
     assert_eq!(run.protocol.hello_interval_ms, 1_000);
     Ok(())
@@ -123,12 +136,13 @@ fn parse_reads_a_run_from_flags_alone_or_from_a_config_file_and_flags() {
     let mesh = "4d".repeat(16);
     let issuer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     let args = format!(
-        "run --seed-file s --listen 127.0.0.1:7300 --socket m.sock --mesh {mesh} --issuer {issuer} --no-discover"
+        "run --seed-file s --listen 127.0.0.1:7300 --socket m.sock --admin-socket a.sock --mesh {mesh} --issuer {issuer} --no-discover"
     );
     let Ok(Command::Run(run)) = parse(args.split(' ').map(String::from)) else {
         panic!("not a run");
     };
     assert_eq!(run.flags.discover, Some(false));
+    assert_eq!(run.flags.admin_socket, Some("a.sock".into()));
     assert!(run.flags.members.is_empty());
 
     let args = "run --config /etc/meshd/meshd.toml --listen [::]:7400";

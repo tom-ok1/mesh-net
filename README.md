@@ -23,15 +23,23 @@ Whole meshes run in one process in the tests:
 - `messaging/messaging-node/tests/custom_link.rs`: the messaging layer over an
   embedder's own link, with nodes moving in and out of range.
 - `messaging/messaging-node/tests/embed.rs`: the messaging layer over QUIC.
-- `api/meshd/tests/two_nodes.rs`: two nodes, each behind meshd on its own socket,
-  driven through the generated gRPC client.
+- `api/meshd/tests/two_nodes.rs`: two nodes, each behind meshd on its own two sockets,
+  driven through the generated gRPC clients.
 
 ## Use it from any language
 
-meshd is one node of a mesh, served over gRPC on a Unix domain socket; whoever may
-open the socket may use the node. The contract is
-`api/api-grpc/proto/mesh/v1/mesh.proto`: generate a client from it with your
-language's gRPC tools and connect to `unix:<socket path>`. Types are the protobuf full
+meshd is one node of a mesh, served over gRPC on two Unix domain sockets, each with
+a service of its own. Whoever may open the socket of applications (`--socket`,
+`socket` under `[node]`) may use the node's entities and tasks: the contract is
+`api/api-grpc/proto/mesh/v1/mesh.proto`, the service `mesh.v1.Mesh`. Whoever may open
+the admin socket (`--admin-socket`, `socket` under `[admin]`) may read the node's
+links, routes, link state, peers, counts and log: the contract is
+`api/api-grpc/proto/mesh/admin/v1/admin.proto`, the service `mesh.admin.v1.Admin`,
+which the `meshd status`, `links`, `routes`, `lsdb`, `peers`, `dump` and `logs`
+commands call. A call of one service on the other's socket fails with UNIMPLEMENTED,
+so an application given only the first cannot read what the node knows of the mesh.
+Generate a client from mesh.proto with your language's gRPC tools and connect to
+`unix:<socket path>`. Types are the protobuf full
 names of your own messages (`acme.Drone`), and bodies are those messages, encoded by
 the client.
 
@@ -45,6 +53,7 @@ the client.
         --node 1 --key $(cat a.key) --ledger ledger >> members
     # ... b as node 2, and so on; then give every node the same members file.
     meshd run --seed-file a.seed --listen '[::]:7300' --socket /tmp/meshd-a.sock \
+        --admin-socket /tmp/meshd-a-admin.sock \
         --mesh $(cat mesh.id) --issuer $(cat issuer.key) --members-file members \
         [--dial <address of b>] [--no-discover]
 
@@ -64,10 +73,11 @@ again.
     # write mesh, issuer and members_files in the file, and the records in the file it names
     meshd check-config --config /etc/meshd/meshd.toml          # would `run` take it?
     meshd run --config /etc/meshd/meshd.toml
-    meshd status --config /etc/meshd/meshd.toml                # or --socket <path>
+    meshd status --config /etc/meshd/meshd.toml                # or --admin-socket <path>
 
 The file is TOML. `[node]` holds what the flags say (`seed_file`,
-`listen`, `socket`, `mesh`, `issuer`, `members`, `members_files`, `dial`); `[discovery]`, `[protocol]` and `[link]` tune
+`listen`, `socket`, `socket_group`, `mesh`, `issuer`, `members`, `members_files`,
+`dial`), and `[admin]` the admin socket (`socket`, `group`); `[discovery]`, `[protocol]` and `[link]` tune
 the node (the neighbour limit, the Hello and dead intervals, the send window of a
 link, the preference of each interface and the rest, each with its default when absent); `[log]` holds the filter and
 the format. A flag wins over the file, and `--member`, `--members-file` and `--dial` add
@@ -79,16 +89,24 @@ dropped, timed out or sent again that is not zero; a program reads the same from
 rpc `GetStatus`. `meshd links`, `routes`, `lsdb` and `peers` print its links, the
 first hop toward each node, the link state it holds and the peers it may link to,
 with what holds each dial back. These four and `status` take `--json`, and then print
-the answer of their rpc as one JSON value, its fields named as in mesh.proto, for a
+the answer of their rpc as one JSON value, its fields named as in admin.proto, for a
 program or an agent; `meshd dump` prints all five in one JSON object, to attach to a
 report.
 
-`meshd run` refuses a socket path that exists and removes the socket when it is
-interrupted or terminated. Whoever may open the socket may use the node, so `run`
-also refuses a socket its umask leaves writable by others: run it under a umask
-such as 007 (the unit's) or 077. It warns when others than its owner can read the seed
-file. It logs on stderr: its node id, listen address,
-socket and metrics address once it serves, and why it stops, at `info`; each client stream opened and
+`meshd run` refuses a socket path that exists and removes both sockets when it is
+interrupted or terminated. Whoever may open a socket may make every call of its
+service, so `run` also refuses a socket its umask leaves writable by others: run it
+under a umask such as 007 (the unit's) or 077. To give each socket to its own users,
+name a group for it (`--socket-group`, `socket_group` under `[node]`;
+`--admin-group`, `group` under `[admin]`), by name or number: `run` makes it the
+socket's group and gives the socket mode 0660, before it serves, so the group's
+members may connect and other users may not. meshd's user must be a member of the
+group unless it runs as root, and the directory that holds the socket must let
+those users in. `check-config` and `run` refuse a group that does not exist, or
+whose number, 4294967295, chown reads as "leave the group as it is", and a group
+meshd cannot give the socket to stops `run` before the node starts. It warns when
+others than its owner can read the seed file. It logs on stderr: its node id, listen address,
+sockets and metrics address once it serves, and why it stops, at `info`; each client stream opened and
 closed at `debug`. `--log-filter` (else `RUST_LOG`, else the file's `filter`, else
 `info`) chooses what, in `RUST_LOG`'s syntax (`--log-filter meshd=debug,info`), and
 `--log-format json` writes one JSON object a line. To read a running node's DEBUG

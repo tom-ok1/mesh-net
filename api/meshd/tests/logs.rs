@@ -52,10 +52,12 @@ fn membership_of(nodes: &[([u8; 32], u16)]) -> TestResult<Vec<String>> {
     Ok(args)
 }
 
-/// A `meshd run` on a socket in its own scratch directory, its stderr piped.
+/// A `meshd run` on a socket and an admin socket in its own scratch directory, its
+/// stderr piped.
 struct Daemon {
     process: common::Daemon,
     socket: PathBuf,
+    admin: PathBuf,
     dir: PathBuf,
 }
 
@@ -92,6 +94,7 @@ impl Daemon {
     ) -> TestResult<Self> {
         let seed = dir.join("seed");
         let socket = dir.join("meshd.sock");
+        let admin = dir.join("admin.sock");
         let mut args = vec![
             OsStr::new("--seed-file"),
             seed.as_os_str(),
@@ -99,6 +102,8 @@ impl Daemon {
             OsStr::new("127.0.0.1:0"),
             OsStr::new("--socket"),
             socket.as_os_str(),
+            OsStr::new("--admin-socket"),
+            admin.as_os_str(),
             OsStr::new("--no-discover"),
         ];
         args.extend(members.iter().map(OsStr::new));
@@ -107,6 +112,7 @@ impl Daemon {
         Ok(Self {
             process,
             socket,
+            admin,
             dir,
         })
     }
@@ -149,7 +155,7 @@ impl Daemon {
     }
 
     /// Waits for meshd to exit, asserts that it exited successfully and removed its
-    /// socket, and returns what it wrote on stderr until then.
+    /// sockets, and returns what it wrote on stderr until then.
     async fn exit(mut self) -> TestResult<String> {
         let status = tokio::time::timeout(DEADLINE, self.process.child.wait()).await??;
         let mut rest = String::new();
@@ -159,9 +165,11 @@ impl Daemon {
             .read_to_string(&mut rest)
             .await?;
         let socket_left = self.socket.exists();
+        let admin_left = self.admin.exists();
         drop(std::fs::remove_dir_all(&self.dir));
         assert!(status.success(), "{status}: {rest}");
         assert!(!socket_left, "meshd left its socket: {rest}");
+        assert!(!admin_left, "meshd left its admin socket: {rest}");
         Ok(rest)
     }
 
@@ -186,7 +194,10 @@ async fn run_logs_its_node_id_and_socket_when_it_serves_and_its_signal_when_it_s
     let mut daemon = Daemon::start("text", None, &[])?;
     let socket = path(&daemon.socket);
     let id = node_id();
-    let serving = daemon.line_with(&["INFO", "serving", &id, &socket]).await?;
+    let admin = path(&daemon.admin);
+    let serving = daemon
+        .line_with(&["INFO", "serving", &id, &socket, &admin])
+        .await?;
     assert!(serving.contains("listen=127.0.0.1:"), "{serving}");
     let rest = daemon.terminate().await?;
     assert!(
@@ -277,6 +288,7 @@ async fn a_filter_meshd_cannot_read_ends_it_with_the_reason() -> TestResult {
     assert!(!status.success());
     assert!(reason.contains("--log-filter"), "{reason}");
     assert!(!daemon.socket.exists());
+    assert!(!daemon.admin.exists());
     Ok(())
 }
 
@@ -377,10 +389,10 @@ fn drone() -> pb::PublishEntityRequest {
 #[tokio::test]
 async fn logs_prints_debug_of_its_filter_for_its_time_while_stderr_stays_at_info() -> TestResult {
     let pair = Pair::start("watch").await?;
-    let a_socket = path(&pair.a.socket);
+    let a_admin = path(&pair.a.admin);
     let watching = logs(&[
-        "--socket",
-        &a_socket,
+        "--admin-socket",
+        &a_admin,
         "--filter",
         "messaging_runtime=debug",
         "--for",
@@ -422,7 +434,13 @@ async fn logs_prints_debug_of_its_filter_for_its_time_while_stderr_stays_at_info
     );
 
     let recent = logs(&[
-        "--socket", &a_socket, "--recent", "50", "--for", "1s", "--json",
+        "--admin-socket",
+        &a_admin,
+        "--recent",
+        "50",
+        "--for",
+        "1s",
+        "--json",
     ])?
     .wait_with_output()
     .await?;
@@ -460,10 +478,11 @@ async fn logs_prints_debug_of_its_filter_for_its_time_while_stderr_stays_at_info
 async fn a_logs_client_killed_mid_stream_takes_its_filter_with_it() -> TestResult {
     let mut daemon = Daemon::start("killed", None, &[])?;
     let socket = path(&daemon.socket);
+    let admin = path(&daemon.admin);
     daemon.line_with(&["serving", &socket]).await?;
     let mut watcher = logs(&[
-        "--socket",
-        &socket,
+        "--admin-socket",
+        &admin,
         "--filter",
         "meshd=debug",
         "--for",
@@ -476,7 +495,12 @@ async fn a_logs_client_killed_mid_stream_takes_its_filter_with_it() -> TestResul
     )
     .await?;
 
-    let mut victim = logs(&["--socket", &socket, "--filter", "messaging_runtime=debug"])?;
+    let mut victim = logs(&[
+        "--admin-socket",
+        &admin,
+        "--filter",
+        "messaging_runtime=debug",
+    ])?;
     line_with(
         &mut heard,
         &[
@@ -501,7 +525,13 @@ async fn a_logs_client_killed_mid_stream_takes_its_filter_with_it() -> TestResul
     drop(watcher);
 
     let after = logs(&[
-        "--socket", &socket, "--recent", "50", "--for", "1s", "--json",
+        "--admin-socket",
+        &admin,
+        "--recent",
+        "50",
+        "--for",
+        "1s",
+        "--json",
     ])?
     .wait_with_output()
     .await?;
@@ -541,12 +571,19 @@ async fn logs_at_a_bare_level_on_an_idle_node_prints_a_few_lines_and_none_of_the
 -> TestResult {
     let mut daemon = Daemon::start("bare-level", None, &[])?;
     let socket = path(&daemon.socket);
+    let admin = path(&daemon.admin);
     daemon.line_with(&["serving", &socket]).await?;
     for level in ["debug", "trace"] {
         let output = tokio::time::timeout(
             DEADLINE,
             logs(&[
-                "--socket", &socket, "--filter", level, "--for", "2s", "--json",
+                "--admin-socket",
+                &admin,
+                "--filter",
+                level,
+                "--for",
+                "2s",
+                "--json",
             ])?
             .wait_with_output(),
         )
@@ -587,12 +624,13 @@ async fn logs_with_a_filter_the_node_cannot_read_fails_with_one_line_naming_the_
 -> TestResult {
     let mut daemon = Daemon::start("logs-bad-filter", None, &[])?;
     let socket = path(&daemon.socket);
+    let admin = path(&daemon.admin);
     daemon.line_with(&["serving", &socket]).await?;
     for (filter, said) in [
         ("messaging_runtime=loud", "\"messaging_runtime=loud\""),
         ("messaging_runtime[link]=debug", "names a span or a field"),
     ] {
-        let refused = logs(&["--socket", &socket, "--filter", filter, "--for", "1s"])?
+        let refused = logs(&["--admin-socket", &admin, "--filter", filter, "--for", "1s"])?
             .wait_with_output()
             .await?;
         assert!(!refused.status.success(), "{filter}: {refused:?}");

@@ -1,3 +1,4 @@
+mod admin;
 pub mod cli;
 pub mod config;
 mod convert;
@@ -18,6 +19,7 @@ mod text;
 
 const TARGET: &str = "meshd";
 
+pub use crate::admin::AdminService;
 pub use crate::failure::Failure;
 pub use crate::service::MeshService;
-pub use crate::socket::{Socket, serve};
+pub use crate::socket::{Group, Socket, Sockets, serve};

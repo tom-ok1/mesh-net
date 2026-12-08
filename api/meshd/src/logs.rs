@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use api_grpc::mesh::v1 as pb;
+use api_grpc::mesh::admin::v1 as pb;
 use pb::log_event::Event as Logged;
 use prost::Message as _;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
@@ -87,7 +87,7 @@ impl Format {
             .methods()
             .find(|method| method.name() == RPC)
             .map(|method| Self::Json(method.output()))
-            .ok_or_else(|| Failure::new(format!("the mesh.proto built into meshd has no {RPC}")))
+            .ok_or_else(|| Failure::new(format!("the admin.proto built into meshd has no {RPC}")))
     }
 
     fn line(&self, event: &pb::LogEvent) -> Result<Option<String>, Failure> {

@@ -15,7 +15,9 @@ use crate::text::{bytes32, hex};
 
 pub const USAGE: &str = "\
 usage:
-  meshd run [--config <file>] [--seed-file <path>] [--listen <addr>] [--socket <path>]
+  meshd run [--config <file>] [--seed-file <path>] [--listen <addr>]
+            [--socket <path>] [--socket-group <group>]
+            [--admin-socket <path>] [--admin-group <group>]
             [--mesh <mesh id>] [--issuer <public key>]
             [--member <record>]... [--members-file <path>]...
             [--dial <addr>]... [--discover | --no-discover]
@@ -23,9 +25,10 @@ usage:
             [--metrics-listen <addr>|off]
   meshd check-config --config <file> [any other flag of run]
   meshd keygen --out <file>
-  meshd status|links|routes|lsdb|peers (--socket <path> | --config <file>) [--json]
-  meshd dump (--socket <path> | --config <file>)
-  meshd logs (--socket <path> | --config <file>) [--filter <directives>]
+  meshd status|links|routes|lsdb|peers (--admin-socket <path> | --config <file>)
+                                       [--json]
+  meshd dump (--admin-socket <path> | --config <file>)
+  meshd logs (--admin-socket <path> | --config <file>) [--filter <directives>]
              [--for <duration>] [--recent <n>] [--json]
   meshd public-key --seed-file <path>
   meshd issue --issuer-seed-file <path> --mesh <mesh id> --node <number>
@@ -34,12 +37,22 @@ usage:
   --config            a TOML file that says what the flags say, and what tunes the
                       node; a flag wins over the file, and --member, --members-file
                       and --dial add to its lists; a command that asks a running
-                      meshd takes the socket under [node] in it
+                      meshd takes the socket under [admin] in it
   --seed-file         a file holding a 32-byte key seed as 64 hex digits
   --listen            the QUIC listen address, such as [::]:7300
-  --socket            the Unix domain socket of gRPC: run serves on it, and it must
-                      not exist; status, links, routes, lsdb, peers, dump and
-                      logs ask the meshd that serves on it
+  --socket            the Unix domain socket of the gRPC service of applications,
+                      mesh.v1.Mesh in mesh.proto: the node's entities and tasks;
+                      run serves on it, and it must not exist
+  --socket-group      a group, by name or number, to give the socket to: run makes
+                      it the socket's group and the socket's mode 0660, so its
+                      members may use the node; without it the mode follows the
+                      umask
+  --admin-socket      the Unix domain socket of the operator's gRPC service,
+                      mesh.admin.v1.Admin in admin.proto: the node's links,
+                      routes, link state, peers, counts and log; run serves on
+                      it, and it must not exist; status, links, routes, lsdb,
+                      peers, dump and logs ask the meshd that serves on it
+  --admin-group       as --socket-group, for the admin socket
   --json              print JSON, for a program, instead of text: one value, and
                       for logs one value a line
   --mesh              the mesh's id, 32 hex digits
@@ -71,7 +84,11 @@ usage:
   --revision          the record's revision, 1 by default
   --rotate            give the node a new key, at a revision above its last
 
-Without --config, run needs --seed-file, --listen, --socket, --mesh and --issuer.
+Without --config, run needs --seed-file, --listen, --socket, --admin-socket,
+--mesh and --issuer. Each socket answers its own service only: a call of the
+other fails with UNIMPLEMENTED. run refuses a socket others than its user and
+its group may write to, and a group it cannot give a socket to: meshd may give
+a socket only to a group its user is a member of, unless it runs as root.
 `meshd check-config` reads what `meshd run` would, starts nothing, and says
 whether run would take it.
 `meshd keygen` writes a fresh seed in a file only its owner can read, and prints
@@ -81,12 +98,12 @@ holds: its nodes, its counts of what it dropped and the digest of its link
 state; its links, each with what its transport measures; the first hop toward
 each node it reaches; the link state it holds; and the peers it may link to,
 each with what holds its dial back. Each prints text for a person, whose shape
-may change; with --json it prints instead the answer of its call in mesh.proto
+may change; with --json it prints instead the answer of its call in admin.proto
 (GetStatus, ListLinks, ListRoutes, GetLinkState, ListPeerCandidates) as one JSON
 value on one line, for a program. `meshd dump` prints the five answers, asked
 one after another, in one JSON object under the names of their commands,
 indented, to paste into a report.
-In that JSON every field of an answer is there, under its name in mesh.proto;
+In that JSON every field of an answer is there, under its name in admin.proto;
 an enum is the name of its value; a uint64 is a plain number, exact as written
 (a reader that keeps numbers as doubles, as JavaScript and jq before 1.7 do,
 rounds one above 2^53, such as link_state_digest); a field that may be absent,
@@ -104,7 +121,7 @@ only while logs runs, what the node writes on stderr does not change, and when
 logs ends, killed or not, the node stops evaluating what it asked for. An agent
 always gives --for, or logs never ends; with it, logs exits with success once
 that time has passed. Each event is a line: text like the log of meshd run, or
-with --json the LogEvent of WatchLog in mesh.proto, written as the answers of
+with --json the LogEvent of WatchLog in admin.proto, written as the answers of
 the other commands are. A reader slower than the node misses events, and a
 line (skipped) says where and how many. logs connects within 5 s; the node
 refuses a filter it cannot read and names the directive; that, a node it
@@ -143,8 +160,8 @@ impl Target {
     pub fn socket(self) -> Result<PathBuf, Failure> {
         match self {
             Self::Socket(socket) => Ok(socket),
-            Self::Config(file) => crate::config::read(&file)?.socket().ok_or_else(|| {
-                Failure::new(format!("no socket under [node] in {}", file.display()))
+            Self::Config(file) => crate::config::read(&file)?.admin_socket().ok_or_else(|| {
+                Failure::new(format!("no socket under [admin] in {}", file.display()))
             }),
         }
     }
@@ -234,6 +251,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
             "--seed-file" => flags.layer.seed_file = Some(PathBuf::from(value()?)),
             "--listen" => flags.layer.listen = Some(address(&value()?)?),
             "--socket" => flags.layer.socket = Some(PathBuf::from(value()?)),
+            "--socket-group" => flags.layer.socket_group = Some(value()?),
+            "--admin-socket" => flags.layer.admin_socket = Some(PathBuf::from(value()?)),
+            "--admin-group" => flags.layer.admin_group = Some(value()?),
             "--mesh" => flags.layer.mesh = Some(mesh(&value()?)?),
             "--issuer" => flags.layer.issuer = Some(key(&flag, &value()?)?),
             "--member" => flags
@@ -278,7 +298,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
                 out: required(flags.out, "--out")?,
             })
         }
-        Some("dump") => inspect("dump", flags, View::Dump),
+        Some("dump") => inspect("dump", &flags, View::Dump),
         Some("logs") => logs(flags),
         Some("public-key") => {
             flags.only("public-key", &["--seed-file"])?;
@@ -295,7 +315,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, Failure>
                 } else {
                     View::Text(question)
                 };
-                inspect(other, flags, view)
+                inspect(other, &flags, view)
             }
             None => Err(usage(&format!("unknown command {other:?}"))),
         },
@@ -311,6 +331,9 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
             "--seed-file",
             "--listen",
             "--socket",
+            "--socket-group",
+            "--admin-socket",
+            "--admin-group",
             "--mesh",
             "--issuer",
             "--member",
@@ -329,21 +352,15 @@ fn run(command: &str, flags: Flags) -> Result<RunArgs, Failure> {
     })
 }
 
-fn inspect(command: &str, flags: Flags, view: View) -> Result<Command, Failure> {
-    flags.only(command, &["--socket", "--config", "--json"])?;
-    let target = target(command, flags.layer.socket, flags.config)?;
+fn inspect(command: &str, flags: &Flags, view: View) -> Result<Command, Failure> {
+    let target = target(command, flags, &["--json"])?;
     Ok(Command::Inspect { target, view })
 }
 
 fn logs(flags: Flags) -> Result<Command, Failure> {
-    flags.only(
-        "logs",
-        &[
-            "--socket", "--config", "--filter", "--for", "--recent", "--json",
-        ],
-    )?;
+    let target = target("logs", &flags, &["--filter", "--for", "--recent", "--json"])?;
     Ok(Command::Logs(Logs {
-        target: target("logs", flags.layer.socket, flags.config)?,
+        target,
         filter: flags.filter.unwrap_or_default(),
         lasting: flags.lasting,
         recent: flags.recent.unwrap_or(0),
@@ -351,15 +368,23 @@ fn logs(flags: Flags) -> Result<Command, Failure> {
     }))
 }
 
-fn target(
-    command: &str,
-    socket: Option<PathBuf>,
-    config: Option<PathBuf>,
-) -> Result<Target, Failure> {
-    match (socket, config) {
+fn target(command: &str, flags: &Flags, others: &[&str]) -> Result<Target, Failure> {
+    if flags.given.iter().any(|flag| flag == "--socket") {
+        return Err(usage(&format!(
+            "{command} asks the admin socket, not --socket, the socket of applications: give --admin-socket"
+        )));
+    }
+    let allowed: Vec<&str> = ["--admin-socket", "--config"]
+        .into_iter()
+        .chain(others.iter().copied())
+        .collect();
+    flags.only(command, &allowed)?;
+    match (flags.layer.admin_socket.clone(), flags.config.clone()) {
         (Some(socket), _) => Ok(Target::Socket(socket)),
         (None, Some(config)) => Ok(Target::Config(config)),
-        (None, None) => Err(usage(&format!("{command} needs --socket or --config"))),
+        (None, None) => Err(usage(&format!(
+            "{command} needs --admin-socket or --config"
+        ))),
     }
 }
 
@@ -606,6 +631,65 @@ mod tests {
     }
 
     #[test]
+    fn run_and_check_config_take_the_admin_socket_and_a_group_for_each_socket() {
+        let line = format!(
+            "--socket /m.sock --socket-group apps --admin-socket /admin.sock --admin-group 20 --mesh {} --issuer {}",
+            "4d".repeat(16),
+            "ab".repeat(32)
+        );
+        for command in ["run", "check-config"] {
+            let flags = match parse(args(&format!("{command} {line}"))) {
+                Ok(Command::Run(run) | Command::CheckConfig(run)) => run.flags,
+                other => panic!("{command}: {other:?}"),
+            };
+            assert_eq!(
+                (
+                    flags.socket,
+                    flags.socket_group,
+                    flags.admin_socket,
+                    flags.admin_group
+                ),
+                (
+                    Some("/m.sock".into()),
+                    Some("apps".to_owned()),
+                    Some("/admin.sock".into()),
+                    Some("20".to_owned())
+                ),
+                "{command}"
+            );
+        }
+        for flag in ["--socket-group apps", "--admin-group 20"] {
+            let refused = parse(args(&format!("status --admin-socket /a.sock {flag}")))
+                .unwrap_err()
+                .to_string();
+            let name = flag.split_whitespace().next().unwrap();
+            assert!(
+                refused.starts_with(&format!("status does not take {name}")),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_that_asks_the_admin_socket_refuses_the_socket_of_applications_and_names_the_flag()
+    {
+        for command in ["status", "links", "routes", "lsdb", "peers", "dump", "logs"] {
+            for line in [
+                format!("{command} --socket /run/meshd/meshd.sock"),
+                format!("{command} --config /m.toml --socket /run/meshd/meshd.sock"),
+            ] {
+                assert_eq!(
+                    parse(args(&line)),
+                    Err(Failure::new(format!(
+                        "{command} asks the admin socket, not --socket, the socket of applications: give --admin-socket\n\n{USAGE}"
+                    ))),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn run_takes_a_log_filter_and_a_log_format() {
         let line = format!(
             "run --seed-file /s --listen [::]:7300 --socket /m.sock --mesh {} --issuer {} --log-filter meshd=debug,warn --log-format json",
@@ -647,8 +731,10 @@ mod tests {
                 && refused.contains("usage:"),
             "{refused}"
         );
-        let refused =
-            parse(args("status --socket /m.sock --metrics-listen 127.0.0.1:1")).unwrap_err();
+        let refused = parse(args(
+            "status --admin-socket /m.sock --metrics-listen 127.0.0.1:1",
+        ))
+        .unwrap_err();
         assert!(
             refused
                 .to_string()
@@ -690,7 +776,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(args("status --socket /run/meshd/meshd.sock")),
+            parse(args("status --admin-socket /run/meshd/meshd.sock")),
             Ok(Command::Inspect {
                 target: Target::Socket("/run/meshd/meshd.sock".into()),
                 view: View::Text(Question::Status)
@@ -705,7 +791,7 @@ mod tests {
         );
         assert_eq!(
             parse(args(
-                "status --config /etc/meshd/meshd.toml --socket /m.sock"
+                "status --config /etc/meshd/meshd.toml --admin-socket /m.sock"
             )),
             Ok(Command::Inspect {
                 target: Target::Socket("/m.sock".into()),
@@ -724,7 +810,7 @@ mod tests {
             ("peers", Question::Peers),
         ] {
             assert_eq!(
-                parse(args(&format!("{command} --socket /m.sock"))),
+                parse(args(&format!("{command} --admin-socket /m.sock"))),
                 Ok(Command::Inspect {
                     target: Target::Socket("/m.sock".into()),
                     view: View::Text(question)
@@ -740,7 +826,10 @@ mod tests {
                 "{command}"
             );
         }
-        for line in ["dump --socket /m.sock", "dump --socket /m.sock --json"] {
+        for line in [
+            "dump --admin-socket /m.sock",
+            "dump --admin-socket /m.sock --json",
+        ] {
             assert_eq!(
                 parse(args(line)),
                 Ok(Command::Inspect {
@@ -751,7 +840,9 @@ mod tests {
             );
         }
         assert_eq!(
-            parse(args("links --config /m.toml --socket /other.sock --json")),
+            parse(args(
+                "links --config /m.toml --admin-socket /other.sock --json"
+            )),
             Ok(Command::Inspect {
                 target: Target::Socket("/other.sock".into()),
                 view: View::Json(Question::Links)
@@ -763,7 +854,7 @@ mod tests {
     #[test]
     fn logs_takes_a_socket_or_a_config_file_a_filter_a_duration_a_count_and_json() {
         assert_eq!(
-            parse(args("logs --socket /m.sock")),
+            parse(args("logs --admin-socket /m.sock")),
             Ok(Command::Logs(Logs {
                 target: Target::Socket("/m.sock".into()),
                 filter: String::new(),
@@ -790,7 +881,8 @@ mod tests {
             ("1h", Duration::from_hours(1)),
             ("0s", Duration::ZERO),
         ] {
-            let Ok(Command::Logs(logs)) = parse(args(&format!("logs --socket m --for {text}")))
+            let Ok(Command::Logs(logs)) =
+                parse(args(&format!("logs --admin-socket m --for {text}")))
             else {
                 panic!("{text}");
             };
@@ -802,14 +894,18 @@ mod tests {
     fn a_missing_or_malformed_argument_is_a_failure_that_shows_the_usage() {
         let mesh = "4d".repeat(16);
         let key = "ab".repeat(32);
-        let run =
-            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer {key}");
+        let run = format!(
+            "run --seed-file s --listen [::]:1 --socket m --admin-socket a --mesh {mesh} --issuer {key}"
+        );
         let bad = [
             String::new(),
             "start --seed-file s".to_owned(),
             "run --listen [::]:1 --socket m".to_owned(),
             format!("run --seed-file s --socket m --mesh {mesh} --issuer {key}"),
             format!("run --seed-file s --listen [::]:1 --mesh {mesh} --issuer {key}"),
+            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer {key}"),
+            format!("{run} --admin-socket"),
+            format!("{run} --socket-group"),
             format!("run --seed-file s --listen [::]:1 --socket m --issuer {key}"),
             format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh}"),
             format!("run --seed-file s --listen nowhere --socket m --mesh {mesh} --issuer {key}"),
@@ -836,33 +932,33 @@ mod tests {
             "keygen --out k --seed-file s".to_owned(),
             "public-key --seed-file s --no-discover".to_owned(),
             "status".to_owned(),
-            "status --socket m --listen [::]:1".to_owned(),
+            "status --admin-socket m --listen [::]:1".to_owned(),
             "links".to_owned(),
             "routes --json".to_owned(),
-            "lsdb --socket".to_owned(),
+            "lsdb --admin-socket".to_owned(),
             "peers --config m.toml --rotate".to_owned(),
             "dump".to_owned(),
             "dump --json".to_owned(),
-            "dump --socket m --log-format json".to_owned(),
+            "dump --admin-socket m --log-format json".to_owned(),
             "link --socket m".to_owned(),
             "public-key --seed-file s --json".to_owned(),
             format!("{run} --json"),
             "keygen --out k --json".to_owned(),
             "logs".to_owned(),
             "logs --filter info --for 1s".to_owned(),
-            "logs --socket m --for 10".to_owned(),
-            "logs --socket m --for soon".to_owned(),
-            "logs --socket m --for 10 s".to_owned(),
-            "logs --socket m --for -1s".to_owned(),
-            "logs --socket m --for 1.5s".to_owned(),
-            "logs --socket m --for 1d".to_owned(),
-            "logs --socket m --recent -1".to_owned(),
-            "logs --socket m --recent many".to_owned(),
-            "logs --socket m --filter".to_owned(),
-            "logs --socket m --listen [::]:1".to_owned(),
-            "status --socket m --for 10s".to_owned(),
-            "links --socket m --filter info".to_owned(),
-            "dump --socket m --recent 5".to_owned(),
+            "logs --admin-socket m --for 10".to_owned(),
+            "logs --admin-socket m --for soon".to_owned(),
+            "logs --admin-socket m --for 10 s".to_owned(),
+            "logs --admin-socket m --for -1s".to_owned(),
+            "logs --admin-socket m --for 1.5s".to_owned(),
+            "logs --admin-socket m --for 1d".to_owned(),
+            "logs --admin-socket m --recent -1".to_owned(),
+            "logs --admin-socket m --recent many".to_owned(),
+            "logs --admin-socket m --filter".to_owned(),
+            "logs --admin-socket m --listen [::]:1".to_owned(),
+            "status --admin-socket m --for 10s".to_owned(),
+            "links --admin-socket m --filter info".to_owned(),
+            "dump --admin-socket m --recent 5".to_owned(),
             format!("{run} --filter info"),
         ];
         for line in bad {
@@ -881,7 +977,7 @@ mod tests {
             format!("issue --issuer-seed-file i --mesh {mesh} --node 1 --key {key} --ledger l");
         for (line, said) in [
             (
-                "logs --socket m --recent 4294967296".to_owned(),
+                "logs --admin-socket m --recent 4294967296".to_owned(),
                 "--recent \"4294967296\" is more than 4294967295",
             ),
             (
@@ -889,7 +985,7 @@ mod tests {
                 "--revision \"18446744073709551616\" is more than 18446744073709551615",
             ),
             (
-                "logs --socket m --recent many".to_owned(),
+                "logs --admin-socket m --recent many".to_owned(),
                 "--recent \"many\" is not a number",
             ),
             (
@@ -946,13 +1042,13 @@ mod tests {
                 "issue does not take --dial".to_owned(),
             ),
             (
-                "status --socket a --socket b".to_owned(),
-                "--socket is given twice".to_owned(),
+                "status --admin-socket a --admin-socket b".to_owned(),
+                "--admin-socket is given twice".to_owned(),
             ),
             ("keygen --out".to_owned(), "--out needs a value".to_owned()),
             (
                 "status".to_owned(),
-                "status needs --socket or --config".to_owned(),
+                "status needs --admin-socket or --config".to_owned(),
             ),
             ("keygen".to_owned(), "--out is required".to_owned()),
             (
@@ -994,8 +1090,9 @@ mod tests {
     fn a_flag_that_takes_one_value_is_refused_when_given_twice() {
         let mesh = "4d".repeat(16);
         let key = "ab".repeat(32);
-        let run =
-            format!("run --seed-file s --listen [::]:1 --socket m --mesh {mesh} --issuer {key}");
+        let run = format!(
+            "run --seed-file s --listen [::]:1 --socket m --admin-socket a --mesh {mesh} --issuer {key}"
+        );
         for (line, flag) in [
             ("run --config a.toml --config b.toml".to_owned(), "--config"),
             (
@@ -1005,6 +1102,15 @@ mod tests {
             (format!("{run} --seed-file t"), "--seed-file"),
             (format!("{run} --listen [::]:2"), "--listen"),
             (format!("{run} --socket n"), "--socket"),
+            (format!("{run} --admin-socket b"), "--admin-socket"),
+            (
+                format!("{run} --socket-group a --socket-group b"),
+                "--socket-group",
+            ),
+            (
+                format!("{run} --admin-group a --admin-group b"),
+                "--admin-group",
+            ),
             (format!("{run} --mesh {mesh}"), "--mesh"),
             (format!("{run} --issuer {key}"), "--issuer"),
             (
@@ -1016,13 +1122,19 @@ mod tests {
                 "--log-format",
             ),
             ("keygen --out a --out b".to_owned(), "--out"),
-            ("status --socket a --socket b".to_owned(), "--socket"),
-            ("logs --socket a --for 1s --for 2s".to_owned(), "--for"),
             (
-                "logs --socket a --filter info --filter warn".to_owned(),
+                "status --admin-socket a --admin-socket b".to_owned(),
+                "--admin-socket",
+            ),
+            (
+                "logs --admin-socket a --for 1s --for 2s".to_owned(),
+                "--for",
+            ),
+            (
+                "logs --admin-socket a --filter info --filter warn".to_owned(),
                 "--filter",
             ),
-            ("links --socket a --json --json".to_owned(), "--json"),
+            ("links --admin-socket a --json --json".to_owned(), "--json"),
             (
                 "dump --config a.toml --config b.toml".to_owned(),
                 "--config",

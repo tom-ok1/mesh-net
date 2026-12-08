@@ -801,6 +801,7 @@ dependencies = [
  "messaging-link-memory",
  "messaging-node",
  "messaging-testkit",
+ "nix",
  "prost",
  "prost-reflect",
  "serde",
