@@ -217,6 +217,7 @@ pub(crate) struct QueueDelay {
     delivered_datagrams: u64,
     doubling: bool,
     last_cut: Option<Instant>,
+    rate_at_cut: u64,
     round: Option<Round>,
     previous_round: Option<Round>,
     carried: [Carried; ROUNDS_OF_RATE],
@@ -238,6 +239,7 @@ impl QueueDelay {
             delivered_datagrams: 0,
             doubling: true,
             last_cut: None,
+            rate_at_cut: 0,
             round: None,
             previous_round: None,
             carried: [Carried::default(); ROUNDS_OF_RATE],
@@ -263,23 +265,6 @@ impl QueueDelay {
         (bytes * NANOS_PER_SECOND)
             .checked_div(nanos)
             .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX))
-    }
-
-    fn rate_rising(&self) -> bool {
-        let half = ROUNDS_OF_RATE / 2;
-        let over = |from: usize| {
-            (0..half)
-                .filter_map(|i| {
-                    self.carried
-                        .get((self.next_rate + from + i) % ROUNDS_OF_RATE)
-                })
-                .fold((0u128, 0u128), |(bytes, nanos), round| {
-                    (bytes + u128::from(round.bytes), nanos + round.nanos)
-                })
-        };
-        let (older_bytes, older_nanos) = over(0);
-        let (newer_bytes, newer_nanos) = over(half);
-        older_bytes > 0 && newer_bytes * older_nanos * 8 > older_bytes * newer_nanos * 9
     }
 
     fn drain(&self, datagrams: u64) -> Option<Duration> {
@@ -388,13 +373,15 @@ impl QueueDelay {
                     .unwrap_or(u64::MAX)
                     .max(self.least_window());
                 self.last_cut = Some(now);
+                self.rate_at_cut = self.rate();
             }
         } else if self.doubling {
             self.window = self.window.saturating_add(acked);
         } else {
             let grown = u128::from(self.mtu) * u128::from(acked) / u128::from(self.window.max(1));
             let grown = u64::try_from(grown).unwrap_or(u64::MAX);
-            let grown = if observed <= least + target / 2 && self.rate_rising() {
+            let grown = if observed <= least + target / 2 && self.rate() > self.rate_at_cut / 8 * 9
+            {
                 grown.max(acked / SHARE_GROWN_WITHOUT_QUEUE)
             } else {
                 grown
@@ -412,6 +399,7 @@ impl QueueDelay {
         self.window = self.window.min(carried);
         self.doubling = false;
         self.last_cut = Some(now);
+        self.rate_at_cut = self.rate();
     }
 }
 
@@ -718,17 +706,17 @@ mod tests {
     }
 
     #[test]
-    fn at_10_mbit_s_after_a_cut_a_window_the_rate_rises_with_grows_by_an_eighth_of_what_is_acked() {
+    fn at_10_mbit_s_after_a_cut_a_window_carrying_more_than_when_it_was_cut_grows_by_an_eighth_of_what_is_acked()
+     {
         let mut path = Path::new();
         path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 2_000);
         path.carry(MBIT_S_10, MTU, Duration::from_millis(140), 2_000);
         path.pause(Duration::from_millis(120));
-        path.carry(MBIT_S_10 / 4, MTU, Duration::from_millis(20), 200);
-        path.carry(MBIT_S_10 / 2, MTU, Duration::from_millis(20), 20);
+        path.carry(MBIT_S_10 * 4, MTU, Duration::from_millis(20), 400);
         let before = path.window();
-        path.carry(MBIT_S_10 / 2, MTU, Duration::from_millis(20), 30);
+        path.carry(MBIT_S_10 * 4, MTU, Duration::from_millis(20), 100);
         let grown = path.window() - before;
-        assert!(grown >= 30 * MTU / 8, "grew by {grown} over 30 datagrams");
+        assert!(grown >= 100 * MTU / 8, "grew by {grown} over 100 datagrams");
     }
 
     #[test]
