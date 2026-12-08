@@ -182,10 +182,24 @@ The unit runs meshd as the user `meshd`, with the node's seed in
 `/var/lib/meshd/seed` (it makes one at its first start if none is there;
 `sudo meshd public-key --seed-file /var/lib/meshd/seed` prints the key the issuer
 needs), and serves on `/run/meshd/meshd.sock`. meshd does not start until a record
-in `/etc/meshd/members` holds that key. A member of
-the group `meshd` may use the node: `sudo usermod -aG meshd <user>`, or
-`SupplementaryGroups=meshd` in the application's own unit. `examples/meshd.toml` in
-the archive holds every key of the configuration file at its default.
+in `/etc/meshd/members` holds that key. The operator's socket is
+`/run/meshd/admin.sock`. Without a group for either, a member of
+the group `meshd` may use both: `sudo usermod -aG meshd <user>`, or
+`SupplementaryGroups=meshd` in the application's own unit. To let applications use
+the node while only operators may ask it what it does, give each socket a group of
+its own, and meshd's user both:
+
+    sudo groupadd mesh-apps && sudo groupadd mesh-admins
+    # In /etc/meshd/meshd.toml: socket_group = "mesh-apps" under [node],
+    # group = "mesh-admins" under [admin].
+    sudo systemctl edit meshd       # [Service]
+                                    # SupplementaryGroups=mesh-apps mesh-admins
+    sudo systemctl restart meshd
+    sudo usermod -aG mesh-apps <application's user>
+    sudo usermod -aG mesh-admins <operator>
+
+`examples/meshd.toml` in the archive holds every key of the configuration file at
+its default.
 
 ### From Python
 
