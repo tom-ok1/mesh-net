@@ -48,6 +48,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 const TLS_ALERTS: std::ops::RangeInclusive<u64> = 0x100..=0x1ff;
 const INITIAL_RTT: Duration = Duration::from_secs(1);
+const FRESH_DIAL_AFTER: Duration = Duration::from_secs(8);
+const DIALS: usize = 3;
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
 
 type Handshake = Pin<Box<dyn Future<Output = Result<QuinnLink, LinkError>> + Send>>;
@@ -285,10 +287,41 @@ impl Transport for QuinnTransport {
         &self,
         addr: &SocketAddr,
     ) -> Result<Link<QuinnSender, QuinnReceiver>, LinkError> {
+        let mut dials = FuturesUnordered::new();
+        dials.push(self.dial(*addr));
+        let mut started = 1;
+        let mut wait = FRESH_DIAL_AFTER;
+        loop {
+            let finished = if started < DIALS {
+                tokio::time::timeout(wait, dials.next()).await
+            } else {
+                Ok(dials.next().await)
+            };
+            match finished {
+                Ok(Some(Ok(link))) => return Ok(link),
+                Ok(Some(Err(error)))
+                    if error.kind() == LinkErrorKind::Untrusted || dials.is_empty() =>
+                {
+                    return Err(error);
+                }
+                Ok(Some(Err(_))) => {}
+                Ok(None) => return Err(LinkError::new(LinkErrorKind::Transport)),
+                Err(_) => {
+                    dials.push(self.dial(*addr));
+                    started += 1;
+                    wait = wait.saturating_mul(2);
+                }
+            }
+        }
+    }
+}
+
+impl QuinnTransport {
+    async fn dial(&self, addr: SocketAddr) -> Result<QuinnLink, LinkError> {
         let (gate, client) = self.links.client();
         let connection = self
             .endpoint
-            .connect_with(client, *addr, SERVER_NAME)
+            .connect_with(client, addr, SERVER_NAME)
             .map_err(transport_error)?
             .await
             .map_err(handshake_error)?;
