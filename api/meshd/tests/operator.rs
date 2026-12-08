@@ -484,6 +484,59 @@ async fn wait_gone(socket: &str) -> TestResult {
     Ok(())
 }
 
+/// `meshd run --config <config>` started by a shell whose umask is `umask`.
+fn run_under_umask(umask: &str, config: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            &format!("umask {umask}; exec \"$0\" run --config \"$1\""),
+            env!("CARGO_BIN_EXE_meshd"),
+            config,
+        ])
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn run_refuses_a_socket_others_may_open_and_leaves_none_behind() -> TestResult {
+    let dir = Scratch::new("socket-mode")?;
+    dir.admit("a", 7).await?;
+    let config = dir.config("a", "", FAST)?;
+    let socket = dir.path("a.sock");
+
+    let open = tokio::time::timeout(DEADLINE, run_under_umask("000", &config).output())
+        .await
+        .map_err(|_| "meshd served on a socket every local user may open")??;
+    assert!(!open.status.success(), "{open:?}");
+    let said = text(&open.stderr);
+    assert!(
+        said.contains(&socket) && said.contains("0777") && said.contains("umask"),
+        "{said}"
+    );
+    assert!(
+        !Path::new(&socket).exists(),
+        "the refused socket is removed"
+    );
+
+    for umask in ["007", "077"] {
+        let mut child = run_under_umask(umask, &config).spawn()?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
+        common::line_with(&mut lines, &["INFO", "meshd is serving", "node_id=7"]).await?;
+        assert_eq!(mode(&socket)? & 0o007, 0, "umask {umask}");
+        drop(child);
+        wait_gone(&socket).await?;
+        drop(std::fs::remove_file(&socket));
+    }
+    Ok(())
+}
+
+/// `GET <path>` on `address` over HTTP/1.1, the whole answer as text.
 #[tokio::test]
 async fn the_filter_and_the_format_the_subscriber_is_given_are_the_files_rust_logs_or_the_flags()
 -> TestResult {
