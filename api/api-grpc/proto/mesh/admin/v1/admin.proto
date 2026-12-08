@@ -1,0 +1,460 @@
+// The mesh daemon's operator interface.
+//
+// meshd serves this service on a Unix domain socket of its own, the one of
+// `[admin] socket`, apart from the interface of applications, mesh.v1.Mesh
+// (mesh/v1/mesh.proto), which it serves on the one of `[node] socket`. Whoever may
+// open this socket may read the node's links, routes, link state, peers, counts
+// and log; whoever may open only the other may not. No call of it changes what
+// the node does. `meshd status`, `links`, `routes`, `lsdb`, `peers`, `dump` and
+// `logs` are its clients. A call of mesh.v1.Mesh on this socket fails with
+// UNIMPLEMENTED.
+//
+// Connecting
+//
+//   As for mesh.v1.Mesh: the target is "unix:<socket path>", and a client built
+//   on gRPC's C core (Python, C++, Ruby, PHP) sets the channel option
+//   "grpc.default_authority" to a plain name such as "localhost".
+//
+// Identifiers
+//
+//   A node id is the number the mesh's issuer gave the node, 0 to 65535, in a
+//   uint32; it means something only inside its mesh.
+//
+// Errors
+//
+//   An error is a gRPC status whose code follows the cause, with the node's error
+//   in the message:
+//
+//     INVALID_ARGUMENT     a WatchLog filter meshd cannot read
+//     UNAVAILABLE          the node has stopped
+
+syntax = "proto3";
+
+package mesh.admin.v1;
+
+service Admin {
+  // What this node sees of the mesh and what it has dropped, timed out or sent
+  // again since it started: what an operator reads to tell whether the node is
+  // linked, and where messages are lost. `meshd status` prints it.
+  rpc GetStatus(GetStatusRequest) returns (NodeStatus);
+
+  // The links of this node, each with how it came up, whether its peer hears
+  // this node, and what waits to be sent on it: what an operator reads to tell
+  // whom the node is linked to and whether a link carries its traffic.
+  rpc ListLinks(ListLinksRequest) returns (ListLinksResponse);
+
+  // The first hop and the link toward each node this node has a route to: where
+  // it believes a message to that node should go.
+  rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+
+  // The link state this node holds: one record per node of the mesh, as that
+  // node last advertised itself. Two nodes whose `link_state_digest` (GetStatus)
+  // differ hold different versions of some record; their records say which.
+  rpc GetLinkState(GetLinkStateRequest) returns (LinkState);
+
+  // The peers this node may link to, from its static addresses and from
+  // discovery, each with what holds its dial back or how long until it is dialed:
+  // what an operator reads to tell why a node does not link.
+  rpc ListPeerCandidates(ListPeerCandidatesRequest) returns (ListPeerCandidatesResponse);
+
+  // This node's log as it happens, for as long as the stream is open: first up to
+  // `recent` of the events the node kept, then each event it emits that `filter`
+  // matches, DEBUG and TRACE included. The filter belongs to the stream; the node
+  // holds no log level of its own. While no stream is open it evaluates no event
+  // below INFO, and when a stream ends, for any reason, the client killed
+  // included, what it asked for ends with it. What meshd writes on stderr does not
+  // change. The node never waits for a stream: one that reads slower than the node
+  // emits misses events and is told how many. `meshd logs` prints it.
+  rpc WatchLog(WatchLogRequest) returns (stream LogEvent);
+}
+
+message GetStatusRequest {}
+
+// A node as it is now. Every count is since the node started, and only grows.
+message NodeStatus {
+  // This node's id.
+  uint32 id = 1;
+  // The nodes with an up, two-way link to this one.
+  repeated uint32 adjacent = 2;
+  // The nodes this node has a route to.
+  repeated uint32 reachable = 3;
+  // The nodes whose link state this node holds, itself among them.
+  repeated uint32 known = 4;
+  // The nodes discovery knows on some interface, or linked; empty with discovery
+  // off.
+  repeated uint32 discovered = 5;
+  // The patterns the node subscribes to on the mesh now.
+  uint64 subscriptions = 6;
+  // The requests of this node that have not ended.
+  uint64 pending_requests = 7;
+  // The channels this node holds open toward other nodes.
+  uint64 open_channels = 8;
+  // What the messaging layer dropped, timed out or sent again.
+  MessagingCounters messaging = 9;
+  // What the coordination layer dropped.
+  CoordinationCounters coordination = 10;
+  // A digest of the versions of the link state this node holds: the origin,
+  // sequence and run of each record (GetLinkState). Nodes that hold the same
+  // versions report the same digest, so comparing it across nodes tells whether
+  // their link state agrees without reading it.
+  fixed64 link_state_digest = 11;
+}
+
+// Counts of the messaging layer: links, routes and the messages between nodes.
+message MessagingCounters {
+  // Publishes of this node that no known node subscribed to, so nothing was sent.
+  uint64 publishes_without_subscriber = 1;
+  // Links closed at once because this node was at its neighbour limit.
+  uint64 links_refused = 2;
+  // Notices of the node that nothing read fast enough.
+  uint64 notices_dropped = 3;
+  // Batches of discovery announcements the beacon could not send fast enough.
+  uint64 announcements_dropped = 4;
+  // Frames not sent when a link ended: the Hello the link owed, the frames its
+  // writer held and, when it was the last link to its peer, what waited for the peer.
+  uint64 frames_unsent_at_link_end = 5;
+  // Links ended because the requests, responses and notifications waiting for
+  // their peer passed their limit in bytes; every link to that peer ends.
+  uint64 links_ended_full_queue = 6;
+  // Publishes that waited for a peer and were replaced by a newer one of their
+  // origin and topic, were older than the one waiting, or were dropped to keep
+  // the publishes for a peer under their limit.
+  uint64 publishes_dropped = 7;
+  // Requests that ended at their deadline or to make room.
+  uint64 requests_timed_out = 8;
+  // Of those, the ones timed out before their deadline to make room.
+  uint64 requests_timed_out_early = 9;
+  // Copies of requests sent after the first.
+  uint64 request_retransmissions = 10;
+  // Responses that matched no pending request.
+  uint64 responses_unmatched = 11;
+  // Responses at or below the highest number handed over on their channel.
+  uint64 responses_stale = 12;
+  // Notifications at or below the highest number handed over on their channel.
+  uint64 notifications_stale = 13;
+  // Notifications on a channel this node has not opened.
+  uint64 notifications_unopened = 14;
+  // Notifications and responses of an earlier run of their sender.
+  uint64 messages_old_run = 15;
+  // Data frames for this node whose claimed sender is outside the trust list.
+  uint64 messages_untrusted = 16;
+  // Data frames this node dropped as a relay for lack of a route or of ttl.
+  uint64 frames_unroutable = 17;
+  // Frames that did not decode.
+  uint64 frames_malformed = 18;
+  // LSAs that waited for a peer and were dropped for a newer one of their origin.
+  uint64 lsas_replaced = 19;
+  // LSAs whose lifetime was gone when a link to their peer could take them.
+  uint64 lsas_expired_unsent = 20;
+  // Copies of a request that waited for a peer and were replaced by a newer copy.
+  uint64 request_copies_replaced = 21;
+  // Responses that waited for a peer and were replaced by a newer response to
+  // the same request.
+  uint64 responses_replaced = 22;
+  // Copies of requests that had no time left when a link to their peer could take
+  // them.
+  uint64 request_copies_expired = 23;
+  // Copies of this node's requests that waited for a peer when their request
+  // ended other than at its deadline.
+  uint64 request_copies_ended = 24;
+  // Requests this node made for the LSA of a node it heard a newer run of.
+  uint64 lsa_requests_sent = 25;
+  // Requests for an LSA this node answered with the newer one it held.
+  uint64 lsa_requests_answered = 26;
+  // Requests for an LSA this node sent on toward the node asked about.
+  uint64 lsa_requests_forwarded = 27;
+  // Requests for an LSA this node neither answered nor sent on.
+  uint64 lsa_requests_dropped = 28;
+}
+
+// Counts of the coordination layer: entities and tasks.
+message CoordinationCounters {
+  // Entities that lost to the record held.
+  uint64 entities_dropped = 1;
+  // Task creates that failed the owner's checks.
+  uint64 creates_dropped = 2;
+  // Task cancels that failed the owner's checks.
+  uint64 cancels_dropped = 3;
+  // Task statuses not applied: from the wrong sender, for an unknown task,
+  // behind, or after DONE.
+  uint64 statuses_dropped = 4;
+  // Answers to a request this node no longer waits for.
+  uint64 answers_dropped = 5;
+  // Messages of the coordination layer that did not decode.
+  uint64 undecodable = 6;
+  // Entities delivered for an id no open subscription covers.
+  uint64 unsubscribed = 7;
+  // Entity bodies a typed reader in this process could not decode. meshd decodes
+  // none, so it counts none.
+  uint64 bodies_undecodable = 8;
+}
+
+message ListLinksRequest {}
+
+message ListLinksResponse {
+  repeated Link links = 1;
+}
+
+// How a link came up.
+enum LinkOrigin {
+  LINK_ORIGIN_UNSPECIFIED = 0;
+  // The peer dialed this node.
+  LINK_ORIGIN_ACCEPTED = 1;
+  // This node dialed one of its static addresses.
+  LINK_ORIGIN_DIALED_STATIC = 2;
+  // This node dialed a peer that discovery found.
+  LINK_ORIGIN_DIALED_DISCOVERED = 3;
+}
+
+// A link of this node: a connection to one neighbouring node, which exists only
+// once that node is authenticated and trusted. What waits for a peer rides one of
+// the links to it, the lowest two-way one.
+message Link {
+  // The number this node gave the link, unique among its links since it
+  // started. A Route names its link by it.
+  uint64 id = 1;
+  // The node at the other end.
+  uint32 peer = 2;
+  // How it came up.
+  LinkOrigin origin = 3;
+  // The attachment it runs over, where the node attaches to a network (for QUIC,
+  // the index of a network interface), when its transport knows it.
+  optional uint32 attachment = 4;
+  // This node has heard the peer's Hello on it.
+  bool heard = 5;
+  // The peer has heard this node's Hello too, so the link may carry what waits
+  // for the peer.
+  bool two_way = 6;
+  // How long it has been up, in milliseconds.
+  uint64 up_for_ms = 7;
+  // How long since this node last heard the peer's Hello on it, in milliseconds;
+  // absent until it has heard one.
+  optional uint64 heard_ago_ms = 8;
+  // The frames that wait to be sent on it: what waits for the peer, counted on
+  // the link that carries it, and what the link's writers hold and have not
+  // written yet.
+  uint64 queued_frames = 9;
+  // The bytes of those frames.
+  uint64 queued_bytes = 10;
+  // What its transport measured of it, when the transport measures it.
+  LinkSample transport = 11;
+}
+
+// What a link's transport measured of it when it was asked.
+message LinkSample {
+  // The round-trip time it estimates, in microseconds.
+  uint64 rtt_us = 1;
+  // The packets it has sent.
+  uint64 sent_packets = 2;
+  // Of those, the packets it judged lost.
+  uint64 lost_packets = 3;
+  // The bytes it may have in flight now.
+  uint64 congestion_window_bytes = 4;
+  // The largest datagram the path carries now, in bytes.
+  uint64 mtu_bytes = 5;
+}
+
+message ListRoutesRequest {}
+
+message ListRoutesResponse {
+  repeated Route routes = 1;
+}
+
+// The first hop toward one node, on the shortest path the link state gives.
+message Route {
+  // The node the route leads to; never this node.
+  uint32 destination = 1;
+  // The adjacent node a message to `destination` goes to first.
+  uint32 next_hop = 2;
+  // The `id` of the link to `next_hop` it goes out on.
+  uint64 link = 3;
+}
+
+message GetLinkStateRequest {}
+
+// The link state database of this node.
+message LinkState {
+  // One record per node, this node's own among them.
+  repeated LinkStateRecord records = 1;
+}
+
+// What one node advertised of itself: the nodes it is adjacent to and the
+// patterns it subscribes to.
+message LinkStateRecord {
+  // The node that advertised it.
+  uint32 origin = 1;
+  // The number of the advertisement; a higher one replaces it.
+  uint64 sequence = 2;
+  // The run of `origin` that advertised it: a node starts a new run each time it
+  // starts.
+  uint64 run = 3;
+  // The nodes `origin` had an up, two-way link to.
+  repeated uint32 neighbors = 4;
+  // The patterns `origin` subscribes to, written as mesh.v1.SubscribeRequest's
+  // `pattern` is ("drone/7", "drone/**"); a byte that is not UTF-8 reads as
+  // U+FFFD.
+  repeated string subscriptions = 5;
+  // How long ago this node took the record in, or made it if it is its own, in
+  // milliseconds.
+  uint64 age_ms = 6;
+}
+
+message ListPeerCandidatesRequest {}
+
+message ListPeerCandidatesResponse {
+  repeated PeerCandidate candidates = 1;
+}
+
+// Whether this node links to a candidate, and if not, why, or when it dials it
+// next.
+enum CandidateState {
+  CANDIDATE_STATE_UNSPECIFIED = 0;
+  // A link to it is up.
+  CANDIDATE_STATE_LINKED = 1;
+  // A dial of it is under way.
+  CANDIDATE_STATE_DIALING = 2;
+  // It is dialed once `retry_in_ms` has passed.
+  CANDIDATE_STATE_WAITING = 3;
+  // This node is at its neighbour limit, so it dials no discovered peer until a
+  // link ends.
+  CANDIDATE_STATE_FULL = 4;
+  // Discovery heard of it but heard no address this node can dial.
+  CANDIDATE_STATE_NO_ADDRESS = 5;
+  // This node leaves the link to another dial: the peer's, since of two nodes
+  // that discover each other the one with the lower id dials, or that of a
+  // static address that reached the peer.
+  CANDIDATE_STATE_NOT_SELECTED = 6;
+}
+
+// Why a dial failed.
+enum DialFailure {
+  DIAL_FAILURE_UNSPECIFIED = 0;
+  // It reached no node.
+  DIAL_FAILURE_UNREACHABLE = 1;
+  // Its handshake failed because one end does not trust the other's key.
+  DIAL_FAILURE_UNTRUSTED = 2;
+}
+
+// A peer this node may link to: one of its static addresses, or a peer that
+// discovery found.
+message PeerCandidate {
+  // The node it is, when this node knows: the peer discovery found, or the node
+  // a static address last reached. Absent for a static address that has reached
+  // no node.
+  optional uint32 peer = 1;
+  // Where this node learnt of it.
+  oneof source {
+    // One of this node's static addresses.
+    StaticAddress static_address = 2;
+    // A peer discovery found.
+    DiscoveredPeer discovered = 3;
+  }
+  // Whether this node links to it.
+  CandidateState state = 4;
+  // With CANDIDATE_STATE_WAITING only: how long until it is dialed, in
+  // milliseconds; 0 when it is due.
+  optional uint64 retry_in_ms = 5;
+  // Why its last dial failed. Absent when none has failed since the candidate
+  // was last reached, or since something it waited for (an address, an
+  // attachment) made it due again.
+  optional DialFailure last_failure = 6;
+}
+
+// A static address of this node.
+message StaticAddress {
+  // Its place, from 0, in the list of static addresses the node was given.
+  uint32 index = 1;
+}
+
+// A peer discovery found.
+message DiscoveredPeer {
+  // The attachment on which discovery heard it most recently, when known.
+  optional uint32 attachment = 1;
+}
+
+message WatchLogRequest {
+  // The events to send, as directives separated by commas, each `target=level`,
+  // a bare level, or a bare target, which means every level of it: such as
+  // "messaging_runtime=debug,coordination_node=trace,warn". An event's target is
+  // the crate that emitted it, its name written with underscores
+  // ("messaging_runtime", "coordination_node", "meshd"). Of the directives whose target starts the
+  // event's target, the longest decides; a bare level decides for every other
+  // target, the crates meshd is built from among them. The event matches if its
+  // level is that level or more severe. Empty is "info". No directive matches an
+  // event of the gRPC stack that carries the stream, the crates h2, hyper,
+  // hyper_util, tonic and tower: each frame the stream sent would be one, sent as
+  // another frame. A directive that does not parse or that names one of those
+  // crates is refused with INVALID_ARGUMENT, and the message names it; so is one
+  // that names a span or a field ("[...]", "{...}"): every event carries its
+  // spans instead.
+  string filter = 1;
+  // How many of the events the node kept to send first, oldest first. The node
+  // keeps the last 1024 events it emitted at INFO and above, but none of the gRPC
+  // stack's, whether a stream is open or not, and sends the last `recent` of them
+  // that `filter` matches.
+  uint32 recent = 2;
+}
+
+// What meshd sends a WatchLog client.
+message LogEvent {
+  oneof event {
+    // An event the node emitted.
+    LogRecord record = 1;
+    // This stream fell behind and `count` events it matched were dropped here,
+    // after the record before and before the record after.
+    Skipped skipped = 2;
+  }
+}
+
+// How much an event matters, from the most detailed to the most severe.
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+
+// One event of the node's log.
+message LogRecord {
+  // When the node emitted it, by its clock: RFC 3339 in UTC to the microsecond,
+  // such as "2026-12-06T09:30:00.123456Z", as meshd's log on stderr writes it.
+  string time = 1;
+  LogLevel level = 2;
+  // The crate that emitted it, its name written with underscores.
+  string target = 3;
+  // What happened: the event's name, such as "link up".
+  string name = 4;
+  // What it carries, in the order it recorded them.
+  repeated LogField fields = 5;
+  // The spans it was emitted inside, outermost first, such as the node's and then
+  // a link's: those at INFO and above, and those below INFO that the filter of an
+  // open stream matched when they opened.
+  repeated LogSpan spans = 6;
+}
+
+// A value an event or a span carries. Every value is text: a number in decimal, a
+// boolean as true or false, a string as it is, without quotes, and any other
+// value as the node formats it.
+message LogField {
+  string name = 1;
+  string value = 2;
+}
+
+// A span an event was emitted inside: a stretch of the node's work, such as a link
+// from up to down, or one request.
+message LogSpan {
+  // The crate that opened it, its name written with underscores.
+  string target = 1;
+  // Its name, such as "link".
+  string name = 2;
+  // What it carried when the event was emitted, in the order it recorded them; a
+  // span may record a field after it opened, such as why a link went down.
+  repeated LogField fields = 3;
+}
+
+message Skipped {
+  // The events dropped since the previous Skipped of this stream.
+  uint64 count = 1;
+}

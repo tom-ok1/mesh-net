@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use api_grpc::mesh::v1 as pb;
-use api_grpc::mesh::v1::mesh_client::MeshClient;
+use api_grpc::mesh::admin::v1 as admin;
+use api_grpc::mesh::admin::v1::admin_client::AdminClient;
 use prost::Message as _;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, FieldDescriptor, Kind, ReflectMessage as _, ServiceDescriptor,
@@ -19,7 +19,7 @@ use crate::{Failure, status};
 
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
-const SERVICE: &str = "mesh.v1.Mesh";
+const SERVICE: &str = "mesh.admin.v1.Admin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
@@ -127,11 +127,11 @@ fn caused(error: &(dyn std::error::Error + 'static)) -> String {
 
 struct Session<'a> {
     socket: &'a Path,
-    client: MeshClient<Channel>,
+    client: AdminClient<Channel>,
     service: ServiceDescriptor,
 }
 
-pub(crate) async fn connect(socket: &Path) -> Result<MeshClient<Channel>, Failure> {
+pub(crate) async fn connect(socket: &Path) -> Result<AdminClient<Channel>, Failure> {
     let cannot = |what: &str, e: &dyn std::fmt::Display| {
         Failure::new(format!("{what} {}: {e}", socket.display()))
     };
@@ -141,7 +141,7 @@ pub(crate) async fn connect(socket: &Path) -> Result<MeshClient<Channel>, Failur
         .connect()
         .await
         .map_err(|e| cannot("no meshd answers on", &caused(&e)))?;
-    Ok(MeshClient::new(channel))
+    Ok(AdminClient::new(channel))
 }
 
 pub(crate) fn said(status: &tonic::Status) -> String {
@@ -174,23 +174,23 @@ impl<'a> Session<'a> {
         let client = &mut self.client;
         let asked = match question {
             Question::Status => client
-                .get_status(pb::GetStatusRequest {})
+                .get_status(admin::GetStatusRequest {})
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
             Question::Links => client
-                .list_links(pb::ListLinksRequest {})
+                .list_links(admin::ListLinksRequest {})
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
             Question::Routes => client
-                .list_routes(pb::ListRoutesRequest {})
+                .list_routes(admin::ListRoutesRequest {})
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
             Question::LinkState => client
-                .get_link_state(pb::GetLinkStateRequest {})
+                .get_link_state(admin::GetLinkStateRequest {})
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
             Question::Peers => client
-                .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+                .list_peer_candidates(admin::ListPeerCandidatesRequest {})
                 .await
                 .map(|answer| answer.into_inner().encode_to_vec()),
         };
@@ -205,7 +205,7 @@ pub(crate) fn service() -> Result<ServiceDescriptor, Failure> {
         .and_then(|pool| pool.get_service_by_name(SERVICE))
         .ok_or_else(|| {
             Failure::new(format!(
-                "the mesh.proto built into meshd has no service {SERVICE}"
+                "the admin.proto built into meshd has no service {SERVICE}"
             ))
         })
 }
@@ -307,7 +307,7 @@ impl Serialize for Dump<'_> {
 fn text(question: Question, answer: &DynamicMessage) -> Result<String, Failure> {
     if question == Question::Status {
         let status = answer
-            .transcode_to::<pb::NodeStatus>()
+            .transcode_to::<admin::NodeStatus>()
             .map_err(|e| Failure::new(format!("the answer to GetStatus does not decode: {e}")))?;
         return Ok(status::render(&status));
     }
@@ -362,6 +362,7 @@ fn pairs(name: &str, value: &Field, kind: &Kind, said: &mut Vec<String>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use api_grpc::mesh::v1 as pb;
     use serde_json::{Value, json};
 
     use super::*;
@@ -399,11 +400,14 @@ mod tests {
         assert_eq!(
             asked,
             [
-                ("status", "mesh.v1.NodeStatus".to_owned()),
-                ("links", "mesh.v1.ListLinksResponse".to_owned()),
-                ("routes", "mesh.v1.ListRoutesResponse".to_owned()),
-                ("lsdb", "mesh.v1.LinkState".to_owned()),
-                ("peers", "mesh.v1.ListPeerCandidatesResponse".to_owned()),
+                ("status", "mesh.admin.v1.NodeStatus".to_owned()),
+                ("links", "mesh.admin.v1.ListLinksResponse".to_owned()),
+                ("routes", "mesh.admin.v1.ListRoutesResponse".to_owned()),
+                ("lsdb", "mesh.admin.v1.LinkState".to_owned()),
+                (
+                    "peers",
+                    "mesh.admin.v1.ListPeerCandidatesResponse".to_owned()
+                ),
             ]
         );
         assert_eq!(Question::named("dump"), None);
@@ -412,12 +416,12 @@ mod tests {
     #[test]
     fn a_link_holds_every_field_under_its_mesh_proto_name_its_enum_by_name_and_an_absent_one_as_null()
      {
-        let answer = pb::ListLinksResponse {
+        let answer = admin::ListLinksResponse {
             links: vec![
-                pb::Link {
+                admin::Link {
                     id: 7,
                     peer: 2,
-                    origin: pb::LinkOrigin::DialedStatic.into(),
+                    origin: admin::LinkOrigin::DialedStatic.into(),
                     attachment: Some(3),
                     heard: true,
                     two_way: true,
@@ -425,7 +429,7 @@ mod tests {
                     heard_ago_ms: Some(40),
                     queued_frames: 1,
                     queued_bytes: 300,
-                    transport: Some(pb::LinkSample {
+                    transport: Some(admin::LinkSample {
                         rtt_us: 250,
                         sent_packets: 90,
                         lost_packets: 1,
@@ -433,10 +437,10 @@ mod tests {
                         mtu_bytes: 1_200,
                     }),
                 },
-                pb::Link {
+                admin::Link {
                     id: 8,
                     peer: 3,
-                    ..pb::Link::default()
+                    ..admin::Link::default()
                 },
             ],
         };
@@ -481,10 +485,10 @@ mod tests {
 
     #[test]
     fn a_uint64_is_a_plain_json_number_exact_however_large() {
-        let status = pb::NodeStatus {
+        let status = admin::NodeStatus {
             id: 2,
             link_state_digest: u64::MAX,
-            ..pb::NodeStatus::default()
+            ..admin::NodeStatus::default()
         };
         let line = line(Question::Status, &status);
         assert!(
@@ -497,18 +501,18 @@ mod tests {
 
     #[test]
     fn a_status_holds_its_lists_its_counts_and_its_counters_null_when_the_node_sent_none() {
-        let status = pb::NodeStatus {
+        let status = admin::NodeStatus {
             id: 2,
             adjacent: vec![1],
             reachable: vec![1],
             known: vec![1, 2],
             subscriptions: 4,
-            coordination: Some(pb::CoordinationCounters {
+            coordination: Some(admin::CoordinationCounters {
                 undecodable: 5,
-                ..pb::CoordinationCounters::default()
+                ..admin::CoordinationCounters::default()
             }),
             link_state_digest: 17,
-            ..pb::NodeStatus::default()
+            ..admin::NodeStatus::default()
         };
         let json = json(Question::Status, &status);
         let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
@@ -538,8 +542,8 @@ mod tests {
 
     #[test]
     fn a_route_is_one_line_with_its_fields_in_the_order_of_mesh_proto() {
-        let answer = pb::ListRoutesResponse {
-            routes: vec![pb::Route {
+        let answer = admin::ListRoutesResponse {
+            routes: vec![admin::Route {
                 destination: 2,
                 next_hop: 1,
                 link: 3,
@@ -553,8 +557,8 @@ mod tests {
 
     #[test]
     fn a_link_state_record_holds_its_neighbors_and_its_patterns() {
-        let answer = pb::LinkState {
-            records: vec![pb::LinkStateRecord {
+        let answer = admin::LinkState {
+            records: vec![admin::LinkStateRecord {
                 origin: 1,
                 sequence: 9,
                 run: 1_700_000_000_000,
@@ -578,26 +582,26 @@ mod tests {
 
     #[test]
     fn a_candidate_names_the_member_of_its_source_that_is_set_and_holds_the_other_as_null() {
-        let answer = pb::ListPeerCandidatesResponse {
+        let answer = admin::ListPeerCandidatesResponse {
             candidates: vec![
-                pb::PeerCandidate {
+                admin::PeerCandidate {
                     peer: Some(1),
-                    source: Some(pb::peer_candidate::Source::StaticAddress(
-                        pb::StaticAddress { index: 0 },
+                    source: Some(admin::peer_candidate::Source::StaticAddress(
+                        admin::StaticAddress { index: 0 },
                     )),
-                    state: pb::CandidateState::Waiting.into(),
+                    state: admin::CandidateState::Waiting.into(),
                     retry_in_ms: Some(1_250),
-                    last_failure: Some(pb::DialFailure::Unreachable.into()),
+                    last_failure: Some(admin::DialFailure::Unreachable.into()),
                 },
-                pb::PeerCandidate {
+                admin::PeerCandidate {
                     peer: Some(4),
-                    source: Some(pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer {
-                        attachment: None,
-                    })),
-                    state: pb::CandidateState::Full.into(),
-                    ..pb::PeerCandidate::default()
+                    source: Some(admin::peer_candidate::Source::Discovered(
+                        admin::DiscoveredPeer { attachment: None },
+                    )),
+                    state: admin::CandidateState::Full.into(),
+                    ..admin::PeerCandidate::default()
                 },
-                pb::PeerCandidate::default(),
+                admin::PeerCandidate::default(),
             ],
         };
         assert_eq!(
@@ -633,10 +637,10 @@ mod tests {
 
     #[test]
     fn an_enum_value_the_contract_does_not_name_is_its_number_and_bytes_are_hex() {
-        let unnamed = pb::ListLinksResponse {
-            links: vec![pb::Link {
+        let unnamed = admin::ListLinksResponse {
+            links: vec![admin::Link {
                 origin: 9,
-                ..pb::Link::default()
+                ..admin::Link::default()
             }],
         };
         assert_eq!(
@@ -660,12 +664,12 @@ mod tests {
 
     #[test]
     fn a_dump_holds_under_each_command_what_that_command_prints_with_json_in_their_order() {
-        let status = pb::NodeStatus {
+        let status = admin::NodeStatus {
             id: 2,
-            ..pb::NodeStatus::default()
+            ..admin::NodeStatus::default()
         };
-        let routes = pb::ListRoutesResponse {
-            routes: vec![pb::Route {
+        let routes = admin::ListRoutesResponse {
+            routes: vec![admin::Route {
                 destination: 1,
                 next_hop: 1,
                 link: 4,
@@ -675,16 +679,19 @@ mod tests {
             (Question::Status, decoded(Question::Status, &status)),
             (
                 Question::Links,
-                decoded(Question::Links, &pb::ListLinksResponse::default()),
+                decoded(Question::Links, &admin::ListLinksResponse::default()),
             ),
             (Question::Routes, decoded(Question::Routes, &routes)),
             (
                 Question::LinkState,
-                decoded(Question::LinkState, &pb::LinkState::default()),
+                decoded(Question::LinkState, &admin::LinkState::default()),
             ),
             (
                 Question::Peers,
-                decoded(Question::Peers, &pb::ListPeerCandidatesResponse::default()),
+                decoded(
+                    Question::Peers,
+                    &admin::ListPeerCandidatesResponse::default(),
+                ),
             ),
         ];
         let dump = written(serde_json::to_string_pretty(&Dump(&answers))).unwrap();
@@ -703,22 +710,22 @@ mod tests {
 
     #[test]
     fn text_puts_each_entry_on_a_line_of_its_own_and_leaves_out_what_is_absent() {
-        let answer = pb::ListLinksResponse {
+        let answer = admin::ListLinksResponse {
             links: vec![
-                pb::Link {
+                admin::Link {
                     id: 7,
                     peer: 2,
                     two_way: true,
-                    transport: Some(pb::LinkSample {
+                    transport: Some(admin::LinkSample {
                         rtt_us: 250,
-                        ..pb::LinkSample::default()
+                        ..admin::LinkSample::default()
                     }),
-                    ..pb::Link::default()
+                    ..admin::Link::default()
                 },
-                pb::Link {
+                admin::Link {
                     id: 8,
                     peer: 3,
-                    ..pb::Link::default()
+                    ..admin::Link::default()
                 },
             ],
         };
@@ -736,10 +743,10 @@ mod tests {
         );
         assert!(!printed.contains("null"), "{printed}");
 
-        let status = pb::NodeStatus {
+        let status = admin::NodeStatus {
             id: 2,
             link_state_digest: 99,
-            ..pb::NodeStatus::default()
+            ..admin::NodeStatus::default()
         };
         let status = text(Question::Status, &decoded(Question::Status, &status)).unwrap();
         assert!(status.starts_with("node 2\n"), "{status}");

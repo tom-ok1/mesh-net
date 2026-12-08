@@ -42,10 +42,14 @@ const SAMPLE: &str = "packaging/meshd.toml";
 
 /// What an archive holds beside the binary: where it is in the repository, and
 /// where in the archive.
-const PACKED: [(&str, &str); 6] = [
+const PACKED: [(&str, &str); 7] = [
     (
         "api/api-grpc/proto/mesh/v1/mesh.proto",
         "proto/mesh/v1/mesh.proto",
+    ),
+    (
+        "api/api-grpc/proto/mesh/admin/v1/admin.proto",
+        "proto/mesh/admin/v1/admin.proto",
     ),
     ("packaging/systemd/meshd.service", "systemd/meshd.service"),
     ("packaging/sysusers.d/meshd.conf", "sysusers.d/meshd.conf"),
@@ -396,6 +400,96 @@ mod tests {
         for path in ["\"/var/lib/meshd/seed\"", "\"/run/meshd/meshd.sock\""] {
             assert!(sample.contains(path), "the sample lacks {path}");
         }
+    }
+
+    /// Whether the unit's `SystemCallFilter=` lines, read in order as systemd reads
+    /// them, leave each of `calls` allowed: the first line after none or after an empty
+    /// one makes an allow list, or with `~` a deny list, and each later line adds to or
+    /// takes from it. Knows only the sets that hold the chown family; any other name
+    /// stands for itself.
+    fn filter_allows(unit: &str, calls: &[&str]) -> bool {
+        const FAMILY: [&str; 7] = [
+            "chown", "chown32", "fchown", "fchown32", "fchownat", "lchown", "lchown32",
+        ];
+        // None: no filter. Some((true, s)): only s allowed. Some((false, s)): s denied.
+        let mut filter: Option<(bool, std::collections::BTreeSet<&str>)> = None;
+        for line in unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("SystemCallFilter="))
+        {
+            if line.is_empty() {
+                filter = None;
+                continue;
+            }
+            let (allows, listed) = match line.strip_prefix('~') {
+                Some(listed) => (false, listed),
+                None => (true, line),
+            };
+            let (allow_list, set) =
+                filter.get_or_insert_with(|| (allows, std::collections::BTreeSet::new()));
+            for name in listed.split_whitespace() {
+                let calls_of: Vec<&str> = match name {
+                    "@chown" | "@privileged" | "@system-service" => FAMILY.to_vec(),
+                    other => vec![other],
+                };
+                for call in calls_of {
+                    if allows == *allow_list {
+                        set.insert(call);
+                    } else {
+                        set.remove(call);
+                    }
+                }
+            }
+        }
+        calls.iter().all(|call| match &filter {
+            None => true,
+            Some((allow_list, set)) => set.contains(call) == *allow_list,
+        })
+    }
+
+    /// meshd chowns each socket to the group its configuration names, and that group's
+    /// members, who need not be in meshd's group, open it inside the runtime directory.
+    /// A reading of the unit's text, not of the filter systemd builds from it: the
+    /// container run in the pull request that added it is the evidence for that.
+    #[test]
+    fn the_unit_lets_meshd_give_a_socket_a_group_that_others_may_reach() {
+        let unit = std::fs::read_to_string(repository().join("packaging/systemd/meshd.service"))
+            .unwrap_or_default();
+        // glibc's chown is the syscall chown on x86_64 and fchownat on aarch64.
+        assert!(
+            filter_allows(&unit, &["chown", "fchownat"]),
+            "the unit's SystemCallFilter= forbids chown"
+        );
+        let mode = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("RuntimeDirectoryMode="))
+            .map_or(Some(0o755), |m| u32::from_str_radix(m, 8).ok());
+        assert!(
+            mode.is_some_and(|m| m & 0o001 != 0),
+            "RuntimeDirectoryMode={:?} keeps a socket's group out of /run/meshd unless it is meshd's",
+            mode.map(|m| format!("{m:04o}"))
+        );
+    }
+
+    #[test]
+    fn the_filter_reading_follows_systemds_order_of_sets_and_names() {
+        let at = |filters: &str| filter_allows(filters, &["chown", "fchownat"]);
+        let shipped =
+            "SystemCallFilter=@system-service\nSystemCallFilter=~@privileged @resources\n";
+        assert!(!at(shipped));
+        assert!(at(&format!("{shipped}SystemCallFilter=@chown\n")));
+        assert!(at(&format!(
+            "{shipped}SystemCallFilter=chown fchown fchownat lchown\n"
+        )));
+        assert!(!at(&format!(
+            "{shipped}SystemCallFilter=@chown\nSystemCallFilter=~fchownat\n"
+        )));
+        assert!(at(&format!(
+            "{shipped}SystemCallFilter=\nSystemCallFilter=~@resources\n"
+        )));
+        assert!(!at(&format!(
+            "{shipped}SystemCallFilter=\nSystemCallFilter=~@privileged\n"
+        )));
     }
 
     #[test]

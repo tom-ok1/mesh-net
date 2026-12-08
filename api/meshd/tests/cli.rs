@@ -203,6 +203,7 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
     std::fs::write(&seed, hex(&SEED))?;
     let socket = dir.join("taken.sock");
     std::fs::write(&socket, "")?;
+    let admin = dir.join("admin.sock");
     let printed = command(&[
         "run",
         "--seed-file",
@@ -211,6 +212,8 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
         "127.0.0.1:0",
         "--socket",
         &socket.to_string_lossy(),
+        "--admin-socket",
+        &admin.to_string_lossy(),
         "--mesh",
         &"4d".repeat(16),
         "--issuer",
@@ -219,12 +222,14 @@ fn run_refuses_a_socket_path_that_exists_before_it_starts_a_node() -> TestResult
     ])
     .output()?;
     let kept = socket.exists();
+    let admin_left = admin.exists();
     std::fs::remove_dir_all(&dir)?;
 
     assert!(!printed.status.success());
     let reason = String::from_utf8(printed.stderr)?;
     assert!(reason.contains("cannot bind"), "{reason}");
     assert!(kept, "meshd removed a file it did not create");
+    assert!(!admin_left, "meshd left the admin socket");
     Ok(())
 }
 
@@ -234,11 +239,11 @@ fn status_asks_the_socket_it_is_given_over_the_one_a_config_file_names() -> Test
     let socket = dir.join("nobody.sock").to_string_lossy().into_owned();
     let config = dir.join("absent.toml").to_string_lossy().into_owned();
     let no_socket = dir.join("no-socket.toml");
-    std::fs::write(&no_socket, "[node]\nlisten = \"[::]:1\"\n")?;
+    std::fs::write(&no_socket, "[node]\nsocket = \"/run/meshd/meshd.sock\"\n")?;
     let no_socket = no_socket.to_string_lossy().into_owned();
     let asked = [
-        command(&["status", "--socket", &socket, "--config", &config]).output()?,
-        command(&["status", "--config", &config, "--socket", &socket]).output()?,
+        command(&["status", "--admin-socket", &socket, "--config", &config]).output()?,
+        command(&["status", "--config", &config, "--admin-socket", &socket]).output()?,
         command(&["status", "--config", &config]).output()?,
         command(&["status", "--config", &no_socket]).output()?,
     ];
@@ -248,7 +253,7 @@ fn status_asks_the_socket_it_is_given_over_the_one_a_config_file_names() -> Test
         format!("Error: no meshd answers on {socket}: "),
         format!("Error: no meshd answers on {socket}: "),
         format!("Error: cannot read {config}: "),
-        format!("Error: no socket under [node] in {no_socket}\n"),
+        format!("Error: no socket under [admin] in {no_socket}\n"),
     ]) {
         assert!(!asked.status.success(), "{asked:?}");
         assert!(asked.stdout.is_empty(), "{asked:?}");
@@ -274,6 +279,8 @@ fn run_and_check_config_without_a_config_file_name_the_first_flag_they_miss_then
                 "[::]:1",
                 "--socket",
                 "m",
+                "--admin-socket",
+                "a",
                 "--mesh",
                 &mesh,
             ],
@@ -284,6 +291,20 @@ fn run_and_check_config_without_a_config_file_name_the_first_flag_they_miss_then
                 "run", "--listen", "[::]:1", "--socket", "m", "--mesh", &mesh,
             ],
             "--seed-file",
+        ),
+        (
+            vec![
+                "check-config",
+                "--seed-file",
+                "s",
+                "--listen",
+                "[::]:1",
+                "--socket",
+                "m",
+                "--mesh",
+                &mesh,
+            ],
+            "--admin-socket",
         ),
     ] {
         let refused = command(&args).output()?;
@@ -311,7 +332,7 @@ fn a_log_filter_meshd_cannot_read_is_blamed_on_the_flag_then_rust_log_then_the_f
         &config,
         format!(
             "[node]\nseed_file = \"{}\"\nlisten = \"[::]:1\"\nsocket = \"m\"\nmesh = \"{}\"\nissuer = \"{}\"\n\
-             [log]\nfilter = \"meshd=bogus\"\n",
+             [admin]\nsocket = \"a\"\n[log]\nfilter = \"meshd=bogus\"\n",
             seed.display(),
             "4d".repeat(16),
             hex(&coordination_node::public_key(ISSUER_SEED))

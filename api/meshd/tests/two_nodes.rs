@@ -1,7 +1,7 @@
 //! Enforced by: two coordination nodes in one process over
-//! messaging-link-memory, B dialing A, each behind its own meshd service on a Unix
-//! domain socket in a temporary directory, driven only through the generated tonic
-//! client. The application's types are protobuf messages of this test, `acme.*`;
+//! messaging-link-memory, B dialing A, each behind its own meshd services, that of
+//! applications and the operator's, each on a Unix domain socket of its own in a
+//! temporary directory, driven only through the generated tonic clients. The application's types are protobuf messages of this test, `acme.*`;
 //! meshd sees their names and bytes only.
 //!
 //! The sockets are real, so these tests run in real time, with messaging timing
@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::Duration;
 
+use api_grpc::mesh::admin::v1 as admin;
+use api_grpc::mesh::admin::v1::admin_client::AdminClient;
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_client::MeshClient;
 use coordination_node::EntityKind;
@@ -28,7 +30,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Code, Streaming};
 
-use common::{MESH, TestResult, connect, issuer, scratch};
+use common::{MESH, TestResult, connect, connect_admin, issuer, scratch};
 
 const PROBE: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_mins(1);
@@ -75,10 +77,15 @@ struct Beacon {
 
 type Client = MeshClient<Channel>;
 
-/// The two nodes' sockets, for the test body to connect to.
+type Admin = AdminClient<Channel>;
+
+/// The two nodes' sockets, of applications and admin, for the test body to connect
+/// to.
 struct Mesh {
     a: PathBuf,
     b: PathBuf,
+    a_admin: PathBuf,
+    b_admin: PathBuf,
 }
 
 impl Mesh {
@@ -88,6 +95,14 @@ impl Mesh {
 
     async fn b(&self) -> TestResult<Client> {
         connect(&self.b).await
+    }
+
+    async fn a_admin(&self) -> TestResult<Admin> {
+        connect_admin(&self.a_admin).await
+    }
+
+    async fn b_admin(&self) -> TestResult<Admin> {
+        connect_admin(&self.b_admin).await
     }
 }
 
@@ -107,7 +122,7 @@ fn fast(config: &mut MeshConfig) {
     config.neighbours.probe_max_ms = 400;
 }
 
-/// Starts nodes A and B, B dialing A, serves each on its own socket in a fresh
+/// Starts nodes A and B, B dialing A, serves each on its own two sockets in a fresh
 /// directory, and runs `body` beside them. The directory is removed afterwards.
 async fn with_two_nodes<F, Fut>(name: &str, body: F) -> TestResult
 where
@@ -141,20 +156,28 @@ where
     let a = coordination_node::start_on(a.node)?;
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
     let b = coordination_node::start_on(b.node)?;
-    let a_socket = meshd::Socket::bind(dir.join("a.sock"))?;
-    let b_socket = meshd::Socket::bind(dir.join("b.sock"))?;
+    let a_sockets = meshd::Sockets {
+        mesh: meshd::Socket::bind(dir.join("a.sock"))?,
+        admin: meshd::Socket::bind(dir.join("a-admin.sock"))?,
+    };
+    let b_sockets = meshd::Sockets {
+        mesh: meshd::Socket::bind(dir.join("b.sock"))?,
+        admin: meshd::Socket::bind(dir.join("b-admin.sock"))?,
+    };
     let mesh = Mesh {
-        a: a_socket.path().to_owned(),
-        b: b_socket.path().to_owned(),
+        a: a_sockets.mesh.path().to_owned(),
+        b: b_sockets.mesh.path().to_owned(),
+        a_admin: a_sockets.admin.path().to_owned(),
+        b_admin: b_sockets.admin.path().to_owned(),
     };
     let outcome = tokio::time::timeout(DEADLINE, async {
         tokio::select! {
             r = a.runner.run() => Err(format!("A stopped: {r:?}").into()),
             r = b.runner.run() => Err(format!("B stopped: {r:?}").into()),
-            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_socket) => {
+            r = meshd::serve(a.handle, meshd::tap::Tap::default(), a_sockets) => {
                 Err(format!("A's server stopped: {r:?}").into())
             }
-            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_socket) => {
+            r = meshd::serve(b.handle, meshd::tap::Tap::default(), b_sockets) => {
                 Err(format!("B's server stopped: {r:?}").into())
             }
             r = body(mesh) => r,
@@ -445,9 +468,13 @@ async fn a_subscriber_on_b_reads_a_record_served_on_a_by_its_name_and_others_by_
 async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() -> TestResult {
     with_two_nodes("status", |mesh| async move {
         let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let (mut a_admin, mut b_admin) = (mesh.a_admin().await?, mesh.b_admin().await?);
         let mut probe = tokio::time::interval(PROBE);
         let linked = loop {
-            let status = b.get_status(pb::GetStatusRequest {}).await?.into_inner();
+            let status = b_admin
+                .get_status(admin::GetStatusRequest {})
+                .await?
+                .into_inner();
             if !status.adjacent.is_empty()
                 && !status.reachable.is_empty()
                 && status.known.len() == 2
@@ -466,7 +493,7 @@ async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() ->
         assert_eq!(linked.subscriptions, 0);
         assert_eq!(
             linked.coordination,
-            Some(pb::CoordinationCounters::default())
+            Some(admin::CoordinationCounters::default())
         );
         let before = linked.messaging.ok_or("no messaging counters")?;
         assert_eq!(before.publishes_without_subscriber, 0);
@@ -486,7 +513,10 @@ async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() ->
             ..Default::default()
         })
         .await?;
-        let after = b.get_status(pb::GetStatusRequest {}).await?.into_inner();
+        let after = b_admin
+            .get_status(admin::GetStatusRequest {})
+            .await?
+            .into_inner();
         assert_eq!(after.subscriptions, 1, "{after:?}");
         let counted = after.messaging.ok_or("no messaging counters")?;
         assert_eq!(
@@ -495,7 +525,10 @@ async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() ->
         );
 
         let node = a.get_node(pb::GetNodeRequest {}).await?.into_inner();
-        let status = a.get_status(pb::GetStatusRequest {}).await?.into_inner();
+        let status = a_admin
+            .get_status(admin::GetStatusRequest {})
+            .await?
+            .into_inner();
         assert_eq!(
             (status.id, status.adjacent, status.reachable),
             (node.id, node.adjacent, node.reachable),
@@ -507,11 +540,11 @@ async fn get_status_reports_the_links_the_routes_and_the_counts_of_the_node() ->
 }
 
 /// Lists the links of `client`'s node until one to `peer` is two-way.
-async fn links_once_two_way(client: &mut Client, peer: u32) -> TestResult<Vec<pb::Link>> {
+async fn links_once_two_way(client: &mut Admin, peer: u32) -> TestResult<Vec<admin::Link>> {
     let mut probe = tokio::time::interval(PROBE);
     loop {
         let links = client
-            .list_links(pb::ListLinksRequest {})
+            .list_links(admin::ListLinksRequest {})
             .await?
             .into_inner()
             .links;
@@ -523,11 +556,11 @@ async fn links_once_two_way(client: &mut Client, peer: u32) -> TestResult<Vec<pb
 }
 
 /// Lists the routes of `client`'s node until it has one.
-async fn routes_once_any(client: &mut Client) -> TestResult<Vec<pb::Route>> {
+async fn routes_once_any(client: &mut Admin) -> TestResult<Vec<admin::Route>> {
     let mut probe = tokio::time::interval(PROBE);
     loop {
         let routes = client
-            .list_routes(pb::ListRoutesRequest {})
+            .list_routes(admin::ListRoutesRequest {})
             .await?
             .into_inner()
             .routes;
@@ -546,7 +579,7 @@ async fn routes_once_any(client: &mut Client) -> TestResult<Vec<pb::Route>> {
 async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_address_linked()
 -> TestResult {
     with_two_nodes("links", |mesh| async move {
-        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let (mut a, mut b) = (mesh.a_admin().await?, mesh.b_admin().await?);
         let (at_a, at_b) = (
             links_once_two_way(&mut a, 2).await?,
             links_once_two_way(&mut b, 1).await?,
@@ -554,8 +587,8 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
         let ([at_a], [at_b]) = (at_a.as_slice(), at_b.as_slice()) else {
             return Err(format!("not one link each: {at_a:?} {at_b:?}").into());
         };
-        assert_eq!(at_a.origin(), pb::LinkOrigin::Accepted, "{at_a:?}");
-        assert_eq!(at_b.origin(), pb::LinkOrigin::DialedStatic, "{at_b:?}");
+        assert_eq!(at_a.origin(), admin::LinkOrigin::Accepted, "{at_a:?}");
+        assert_eq!(at_b.origin(), admin::LinkOrigin::DialedStatic, "{at_b:?}");
         for link in [at_a, at_b] {
             assert!(link.heard, "{link:?}");
             let heard_ago_ms = link.heard_ago_ms.ok_or("two-way but never heard")?;
@@ -567,7 +600,7 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
 
         assert_eq!(
             routes_once_any(&mut a).await?,
-            [pb::Route {
+            [admin::Route {
                 destination: 2,
                 next_hop: 2,
                 link: at_a.id,
@@ -575,7 +608,7 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
         );
         assert_eq!(
             routes_once_any(&mut b).await?,
-            [pb::Route {
+            [admin::Route {
                 destination: 1,
                 next_hop: 1,
                 link: at_b.id,
@@ -583,24 +616,24 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
         );
 
         let candidates = b
-            .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+            .list_peer_candidates(admin::ListPeerCandidatesRequest {})
             .await?
             .into_inner()
             .candidates;
         assert_eq!(
             candidates,
-            [pb::PeerCandidate {
+            [admin::PeerCandidate {
                 peer: Some(1),
-                source: Some(pb::peer_candidate::Source::StaticAddress(
-                    pb::StaticAddress { index: 0 }
+                source: Some(admin::peer_candidate::Source::StaticAddress(
+                    admin::StaticAddress { index: 0 }
                 )),
-                state: pb::CandidateState::Linked.into(),
+                state: admin::CandidateState::Linked.into(),
                 retry_in_ms: None,
                 last_failure: None,
             }]
         );
         let none = a
-            .list_peer_candidates(pb::ListPeerCandidatesRequest {})
+            .list_peer_candidates(admin::ListPeerCandidatesRequest {})
             .await?
             .into_inner()
             .candidates;
@@ -612,11 +645,11 @@ async fn each_node_lists_its_link_to_the_other_and_a_route_over_it_and_b_its_add
 
 /// The link state a node holds, and the digest `GetStatus` gave while it held it.
 struct Held {
-    records: Vec<pb::LinkStateRecord>,
+    records: Vec<admin::LinkStateRecord>,
     digest: u64,
 }
 
-fn versions(records: &[pb::LinkStateRecord]) -> Vec<(u32, u64, u64)> {
+fn versions(records: &[admin::LinkStateRecord]) -> Vec<(u32, u64, u64)> {
     let mut versions: Vec<_> = records
         .iter()
         .map(|r| (r.origin, r.sequence, r.run))
@@ -625,15 +658,15 @@ fn versions(records: &[pb::LinkStateRecord]) -> Vec<(u32, u64, u64)> {
     versions
 }
 
-fn record(records: &[pb::LinkStateRecord], origin: u32) -> Option<&pb::LinkStateRecord> {
+fn record(records: &[admin::LinkStateRecord], origin: u32) -> Option<&admin::LinkStateRecord> {
     records.iter().find(|r| r.origin == origin)
 }
 
 /// The records without their age, which each node reckons for itself.
-fn ageless(records: &[pb::LinkStateRecord]) -> Vec<pb::LinkStateRecord> {
+fn ageless(records: &[admin::LinkStateRecord]) -> Vec<admin::LinkStateRecord> {
     let mut records: Vec<_> = records
         .iter()
-        .map(|r| pb::LinkStateRecord {
+        .map(|r| admin::LinkStateRecord {
             age_ms: 0,
             ..r.clone()
         })
@@ -642,17 +675,17 @@ fn ageless(records: &[pb::LinkStateRecord]) -> Vec<pb::LinkStateRecord> {
     records
 }
 
-async fn link_state(client: &mut Client) -> TestResult<Vec<pb::LinkStateRecord>> {
-    let state = client.get_link_state(pb::GetLinkStateRequest {}).await?;
+async fn link_state(client: &mut Admin) -> TestResult<Vec<admin::LinkStateRecord>> {
+    let state = client.get_link_state(admin::GetLinkStateRequest {}).await?;
     Ok(state.into_inner().records)
 }
 
 /// What `client`'s node holds, if its link state did not change around the
 /// status read, so the digest is the one of those records.
-async fn held(client: &mut Client) -> TestResult<Option<Held>> {
+async fn held(client: &mut Admin) -> TestResult<Option<Held>> {
     let before = link_state(client).await?;
     let digest = client
-        .get_status(pb::GetStatusRequest {})
+        .get_status(admin::GetStatusRequest {})
         .await?
         .into_inner()
         .link_state_digest;
@@ -663,9 +696,9 @@ async fn held(client: &mut Client) -> TestResult<Option<Held>> {
 /// Reads both nodes until they hold the same versions and those records are
 /// `settled`.
 async fn agreed(
-    a: &mut Client,
-    b: &mut Client,
-    settled: impl Fn(&[pb::LinkStateRecord]) -> bool,
+    a: &mut Admin,
+    b: &mut Admin,
+    settled: impl Fn(&[admin::LinkStateRecord]) -> bool,
 ) -> TestResult<(Held, Held)> {
     let mut probe = tokio::time::interval(PROBE);
     loop {
@@ -687,8 +720,8 @@ async fn agreed(
 async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves_both() -> TestResult
 {
     with_two_nodes("lsdb", |mesh| async move {
-        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
-        let neighbours = |records: &[pb::LinkStateRecord], origin| {
+        let (mut a, mut b) = (mesh.a_admin().await?, mesh.b_admin().await?);
+        let neighbours = |records: &[admin::LinkStateRecord], origin| {
             record(records, origin).map(|r| r.neighbors.clone())
         };
         let (at_a, at_b) = agreed(&mut a, &mut b, |records| {
@@ -704,7 +737,9 @@ async fn both_nodes_hold_the_same_link_state_and_digest_and_a_subscription_moves
         }
         let before = record(&at_a.records, 2).ok_or("A holds no record of B")?;
 
-        let _events = b
+        let _events = mesh
+            .b()
+            .await?
             .subscribe(pb::SubscribeRequest {
                 pattern: "drone/**".into(),
                 known_types: vec![],
@@ -1153,6 +1188,147 @@ async fn a_serve_stream_used_out_of_order_and_a_subscription_too_many_end_with_t
             }
         };
         assert_eq!(over, Code::ResourceExhausted);
+        Ok(())
+    })
+    .await
+}
+
+/// The code of a call's failure; `None` if it was answered.
+fn refused<T>(answered: Result<T, tonic::Status>) -> Option<Code> {
+    answered.err().map(|status| status.code())
+}
+
+/// Each call of Admin made with `client`, by name, and the code it failed with.
+async fn admin_calls(client: &mut Admin) -> Vec<(&'static str, Option<Code>)> {
+    vec![
+        (
+            "GetStatus",
+            refused(client.get_status(admin::GetStatusRequest {}).await),
+        ),
+        (
+            "ListLinks",
+            refused(client.list_links(admin::ListLinksRequest {}).await),
+        ),
+        (
+            "ListRoutes",
+            refused(client.list_routes(admin::ListRoutesRequest {}).await),
+        ),
+        (
+            "GetLinkState",
+            refused(client.get_link_state(admin::GetLinkStateRequest {}).await),
+        ),
+        (
+            "ListPeerCandidates",
+            refused(
+                client
+                    .list_peer_candidates(admin::ListPeerCandidatesRequest {})
+                    .await,
+            ),
+        ),
+        (
+            "WatchLog",
+            refused(client.watch_log(admin::WatchLogRequest::default()).await),
+        ),
+    ]
+}
+
+/// Each call of Mesh made with `client`, by name, and the code it failed with.
+async fn mesh_calls(client: &mut Client) -> Vec<(&'static str, Option<Code>)> {
+    let task_id = vec![0; 16];
+    vec![
+        (
+            "GetNode",
+            refused(client.get_node(pb::GetNodeRequest {}).await),
+        ),
+        (
+            "PublishEntity",
+            refused(
+                client
+                    .publish_entity(pb::PublishEntityRequest::default())
+                    .await,
+            ),
+        ),
+        (
+            "ListEntities",
+            refused(
+                client
+                    .list_entities(pb::ListEntitiesRequest::default())
+                    .await,
+            ),
+        ),
+        (
+            "Subscribe",
+            refused(client.subscribe(pb::SubscribeRequest::default()).await),
+        ),
+        (
+            "RunTask",
+            refused(client.run_task(pb::RunTaskRequest::default()).await),
+        ),
+        (
+            "CancelTask",
+            refused(
+                client
+                    .cancel_task(pb::CancelTaskRequest {
+                        task_id: task_id.clone(),
+                        known_types: vec![],
+                    })
+                    .await,
+            ),
+        ),
+        (
+            "WatchTask",
+            refused(
+                client
+                    .watch_task(pb::WatchTaskRequest {
+                        task_id,
+                        known_types: vec![],
+                    })
+                    .await,
+            ),
+        ),
+        ("Serve", refused(client.serve(tokio_stream::empty()).await)),
+    ]
+}
+
+/// Each socket serves one service. Every call of Admin made on the socket of
+/// applications, and every call of Mesh made on the admin socket, fails with
+/// UNIMPLEMENTED, while calls on their own socket are answered.
+#[tokio::test]
+async fn each_socket_answers_its_own_service_and_the_other_service_is_unimplemented_on_it()
+-> TestResult {
+    with_two_nodes("split", |mesh| async move {
+        let on_mesh = admin_calls(&mut connect_admin(&mesh.a).await?).await;
+        assert_eq!(on_mesh.len(), 6);
+        for (call, code) in on_mesh {
+            assert_eq!(
+                code,
+                Some(Code::Unimplemented),
+                "{call} on the socket of applications"
+            );
+        }
+        let on_admin = mesh_calls(&mut connect(&mesh.a_admin).await?).await;
+        assert_eq!(on_admin.len(), 8);
+        for (call, code) in on_admin {
+            assert_eq!(
+                code,
+                Some(Code::Unimplemented),
+                "{call} on the admin socket"
+            );
+        }
+
+        let node = mesh
+            .a()
+            .await?
+            .get_node(pb::GetNodeRequest {})
+            .await?
+            .into_inner();
+        let status = mesh
+            .a_admin()
+            .await?
+            .get_status(admin::GetStatusRequest {})
+            .await?
+            .into_inner();
+        assert_eq!((node.id, status.id), (1, 1));
         Ok(())
     })
     .await

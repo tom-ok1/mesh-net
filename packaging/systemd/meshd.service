@@ -8,6 +8,11 @@ After=network-online.target
 Type=exec
 User=meshd
 Group=meshd
+# meshd gives a socket to the group named by socket_group under [node] or group under
+# [admin] only if it is a member of that group: name them in a drop-in
+# (systemctl edit meshd), as in
+#   [Service]
+#   SupplementaryGroups=mesh-apps mesh-admins
 ExecStartPre=/bin/sh -c 'test -s "$STATE_DIRECTORY/seed" || { rm -f "$STATE_DIRECTORY/seed" && exec /usr/local/bin/meshd keygen --out "$STATE_DIRECTORY/seed"; }'
 ExecStart=/usr/local/bin/meshd run --config /etc/meshd/meshd.toml
 Restart=on-failure
@@ -16,7 +21,9 @@ RestartSec=2
 StateDirectory=meshd
 StateDirectoryMode=0700
 RuntimeDirectory=meshd
-RuntimeDirectoryMode=0750
+# Members of a socket's group, which need not be meshd's, must pass through
+# /run/meshd; each socket's own mode (0660, or 0770 without a group) keeps others out.
+RuntimeDirectoryMode=0755
 ConfigurationDirectory=meshd
 UMask=0007
 
@@ -44,6 +51,9 @@ RemoveIPC=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# @privileged holds chown, which meshd calls to give a socket its group; without the
+# capability CAP_CHOWN the kernel still lets it give a file only to its own groups.
+SystemCallFilter=@chown
 SystemCallErrorNumber=EPERM
 
 [Install]

@@ -11,7 +11,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use api_grpc::mesh::v1 as pb;
+use api_grpc::mesh::admin::v1 as pb;
 use meshd::tap::{KEPT, QUEUED, Tap, Watch};
 use pb::log_event::Event as Logged;
 use tracing::Subscriber;

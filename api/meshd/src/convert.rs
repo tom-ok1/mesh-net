@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use api_grpc::mesh::admin::v1 as admin;
 use api_grpc::mesh::v1 as pb;
 use coordination_node::{
     CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure,
@@ -26,9 +27,9 @@ fn nodes(ids: Vec<NodeId>) -> Vec<u32> {
     ids.into_iter().map(node).collect()
 }
 
-pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) -> pb::NodeStatus {
+pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) -> admin::NodeStatus {
     let counters = messaging.counters;
-    pb::NodeStatus {
+    admin::NodeStatus {
         id: node(messaging.node_id),
         adjacent: nodes(messaging.adjacent),
         reachable: nodes(messaging.reachable),
@@ -37,7 +38,7 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
         subscriptions: count(messaging.subscriptions),
         pending_requests: count(messaging.pending_requests),
         open_channels: count(messaging.open_channels),
-        messaging: Some(pb::MessagingCounters {
+        messaging: Some(admin::MessagingCounters {
             publishes_without_subscriber: counters.publishes_without_subscriber,
             links_refused: counters.links_refused,
             notices_dropped: messaging.notices_dropped,
@@ -67,7 +68,7 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
             lsa_requests_forwarded: counters.lsa_requests_forwarded,
             lsa_requests_dropped: counters.lsa_requests_dropped,
         }),
-        coordination: Some(pb::CoordinationCounters {
+        coordination: Some(admin::CoordinationCounters {
             entities_dropped: coordination.entities_dropped,
             creates_dropped: coordination.creates_dropped,
             cancels_dropped: coordination.cancels_dropped,
@@ -81,13 +82,13 @@ pub(crate) fn node_status(messaging: MessagingStatus, coordination: Counters) ->
     }
 }
 
-pub(crate) fn link(info: LinkInfo) -> pb::Link {
+pub(crate) fn link(info: LinkInfo) -> admin::Link {
     let origin = match info.origin {
-        LinkOrigin::Accepted => pb::LinkOrigin::Accepted,
-        LinkOrigin::DialedStatic => pb::LinkOrigin::DialedStatic,
-        LinkOrigin::DialedDiscovered => pb::LinkOrigin::DialedDiscovered,
+        LinkOrigin::Accepted => admin::LinkOrigin::Accepted,
+        LinkOrigin::DialedStatic => admin::LinkOrigin::DialedStatic,
+        LinkOrigin::DialedDiscovered => admin::LinkOrigin::DialedDiscovered,
     };
-    pb::Link {
+    admin::Link {
         id: info.link,
         peer: node(info.peer),
         origin: origin.into(),
@@ -102,8 +103,8 @@ pub(crate) fn link(info: LinkInfo) -> pb::Link {
     }
 }
 
-fn sample(sample: LinkSample) -> pb::LinkSample {
-    pb::LinkSample {
+fn sample(sample: LinkSample) -> admin::LinkSample {
+    admin::LinkSample {
         rtt_us: us(sample.rtt),
         sent_packets: sample.sent_packets,
         lost_packets: sample.lost_packets,
@@ -112,16 +113,16 @@ fn sample(sample: LinkSample) -> pb::LinkSample {
     }
 }
 
-pub(crate) fn route(route: Route) -> pb::Route {
-    pb::Route {
+pub(crate) fn route(route: Route) -> admin::Route {
+    admin::Route {
         destination: node(route.dst),
         next_hop: node(route.via),
         link: route.link,
     }
 }
 
-pub(crate) fn link_state_record(record: LinkStateRecord) -> pb::LinkStateRecord {
-    pb::LinkStateRecord {
+pub(crate) fn link_state_record(record: LinkStateRecord) -> admin::LinkStateRecord {
+    admin::LinkStateRecord {
         origin: node(record.origin),
         sequence: record.seq,
         run: record.run,
@@ -135,28 +136,30 @@ pub(crate) fn link_state_record(record: LinkStateRecord) -> pb::LinkStateRecord 
     }
 }
 
-pub(crate) fn peer_candidate(candidate: PeerCandidate) -> pb::PeerCandidate {
+pub(crate) fn peer_candidate(candidate: PeerCandidate) -> admin::PeerCandidate {
     let source = match candidate.source {
         CandidateSource::Static { index } => {
-            pb::peer_candidate::Source::StaticAddress(pb::StaticAddress { index })
+            admin::peer_candidate::Source::StaticAddress(admin::StaticAddress { index })
         }
         CandidateSource::Discovered { attachment } => {
-            pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer { attachment })
+            admin::peer_candidate::Source::Discovered(admin::DiscoveredPeer { attachment })
         }
     };
     let (state, retry_in_ms) = match candidate.state {
-        CandidateState::Linked => (pb::CandidateState::Linked, None),
-        CandidateState::Dialing => (pb::CandidateState::Dialing, None),
-        CandidateState::Waiting { retry_in } => (pb::CandidateState::Waiting, Some(ms(retry_in))),
-        CandidateState::Full => (pb::CandidateState::Full, None),
-        CandidateState::NoAddress => (pb::CandidateState::NoAddress, None),
-        CandidateState::NotSelected => (pb::CandidateState::NotSelected, None),
+        CandidateState::Linked => (admin::CandidateState::Linked, None),
+        CandidateState::Dialing => (admin::CandidateState::Dialing, None),
+        CandidateState::Waiting { retry_in } => {
+            (admin::CandidateState::Waiting, Some(ms(retry_in)))
+        }
+        CandidateState::Full => (admin::CandidateState::Full, None),
+        CandidateState::NoAddress => (admin::CandidateState::NoAddress, None),
+        CandidateState::NotSelected => (admin::CandidateState::NotSelected, None),
     };
     let last_failure = candidate.last_failure.map(|why| match why {
-        DialFailure::Unreachable => pb::DialFailure::Unreachable,
-        DialFailure::Untrusted => pb::DialFailure::Untrusted,
+        DialFailure::Unreachable => admin::DialFailure::Unreachable,
+        DialFailure::Untrusted => admin::DialFailure::Untrusted,
     });
-    pb::PeerCandidate {
+    admin::PeerCandidate {
         peer: candidate.peer.map(node),
         source: Some(source),
         state: state.into(),
@@ -432,7 +435,7 @@ mod tests {
     fn a_status_carries_every_list_and_count_under_its_own_name() {
         assert_eq!(
             node_status(messaging_status(), coordination_counters()),
-            pb::NodeStatus {
+            admin::NodeStatus {
                 id: 7,
                 adjacent: vec![11],
                 reachable: vec![21, 22],
@@ -441,7 +444,7 @@ mod tests {
                 subscriptions: 101,
                 pending_requests: 107,
                 open_channels: 108,
-                messaging: Some(pb::MessagingCounters {
+                messaging: Some(admin::MessagingCounters {
                     publishes_without_subscriber: 102,
                     links_refused: 103,
                     notices_dropped: 104,
@@ -471,7 +474,7 @@ mod tests {
                     lsa_requests_forwarded: 222,
                     lsa_requests_dropped: 223,
                 }),
-                coordination: Some(pb::CoordinationCounters {
+                coordination: Some(admin::CoordinationCounters {
                     entities_dropped: 301,
                     creates_dropped: 302,
                     cancels_dropped: 303,
@@ -513,10 +516,10 @@ mod tests {
         };
         assert_eq!(
             link(info),
-            pb::Link {
+            admin::Link {
                 id: 9,
                 peer: 4,
-                origin: pb::LinkOrigin::DialedStatic.into(),
+                origin: admin::LinkOrigin::DialedStatic.into(),
                 attachment: Some(3),
                 heard: true,
                 two_way: true,
@@ -524,7 +527,7 @@ mod tests {
                 heard_ago_ms: Some(250),
                 queued_frames: 6,
                 queued_bytes: 7_000,
-                transport: Some(pb::LinkSample {
+                transport: Some(admin::LinkSample {
                     rtt_us: 180,
                     sent_packets: 40,
                     lost_packets: 2,
@@ -551,7 +554,7 @@ mod tests {
             transport: None,
         };
         let answered = link(info);
-        assert_eq!(answered.origin(), pb::LinkOrigin::Accepted);
+        assert_eq!(answered.origin(), admin::LinkOrigin::Accepted);
         assert_eq!(
             (
                 answered.attachment,
@@ -569,7 +572,10 @@ mod tests {
             origin: LinkOrigin::DialedDiscovered,
             ..info
         };
-        assert_eq!(link(discovered).origin(), pb::LinkOrigin::DialedDiscovered);
+        assert_eq!(
+            link(discovered).origin(),
+            admin::LinkOrigin::DialedDiscovered
+        );
     }
 
     #[test]
@@ -581,7 +587,7 @@ mod tests {
         };
         assert_eq!(
             super::route(route),
-            pb::Route {
+            admin::Route {
                 destination: 30,
                 next_hop: 20,
                 link: 5,
@@ -603,7 +609,7 @@ mod tests {
         };
         assert_eq!(
             link_state_record(record),
-            pb::LinkStateRecord {
+            admin::LinkStateRecord {
                 origin: 2,
                 sequence: 17,
                 run: 1_700_000,
@@ -618,31 +624,35 @@ mod tests {
     #[test]
     fn each_candidate_state_maps_to_its_own_and_only_waiting_says_how_long() {
         let cases = [
-            (CandidateState::Linked, pb::CandidateState::Linked, None),
-            (CandidateState::Dialing, pb::CandidateState::Dialing, None),
+            (CandidateState::Linked, admin::CandidateState::Linked, None),
+            (
+                CandidateState::Dialing,
+                admin::CandidateState::Dialing,
+                None,
+            ),
             (
                 CandidateState::Waiting {
                     retry_in: Duration::from_millis(350),
                 },
-                pb::CandidateState::Waiting,
+                admin::CandidateState::Waiting,
                 Some(350),
             ),
             (
                 CandidateState::Waiting {
                     retry_in: Duration::ZERO,
                 },
-                pb::CandidateState::Waiting,
+                admin::CandidateState::Waiting,
                 Some(0),
             ),
-            (CandidateState::Full, pb::CandidateState::Full, None),
+            (CandidateState::Full, admin::CandidateState::Full, None),
             (
                 CandidateState::NoAddress,
-                pb::CandidateState::NoAddress,
+                admin::CandidateState::NoAddress,
                 None,
             ),
             (
                 CandidateState::NotSelected,
-                pb::CandidateState::NotSelected,
+                admin::CandidateState::NotSelected,
                 None,
             ),
         ];
@@ -674,14 +684,14 @@ mod tests {
         };
         assert_eq!(
             peer_candidate(unreached),
-            pb::PeerCandidate {
+            admin::PeerCandidate {
                 peer: None,
-                source: Some(pb::peer_candidate::Source::StaticAddress(
-                    pb::StaticAddress { index: 2 }
+                source: Some(admin::peer_candidate::Source::StaticAddress(
+                    admin::StaticAddress { index: 2 }
                 )),
-                state: pb::CandidateState::Waiting.into(),
+                state: admin::CandidateState::Waiting.into(),
                 retry_in_ms: Some(1_250),
-                last_failure: Some(pb::DialFailure::Unreachable.into()),
+                last_failure: Some(admin::DialFailure::Unreachable.into()),
             }
         );
         let distrusted = PeerCandidate {
@@ -694,14 +704,16 @@ mod tests {
         };
         assert_eq!(
             peer_candidate(distrusted),
-            pb::PeerCandidate {
+            admin::PeerCandidate {
                 peer: Some(0),
-                source: Some(pb::peer_candidate::Source::Discovered(pb::DiscoveredPeer {
-                    attachment: Some(0)
-                })),
-                state: pb::CandidateState::Dialing.into(),
+                source: Some(admin::peer_candidate::Source::Discovered(
+                    admin::DiscoveredPeer {
+                        attachment: Some(0)
+                    }
+                )),
+                state: admin::CandidateState::Dialing.into(),
                 retry_in_ms: None,
-                last_failure: Some(pb::DialFailure::Untrusted.into()),
+                last_failure: Some(admin::DialFailure::Untrusted.into()),
             }
         );
         let linked = PeerCandidate {
