@@ -1193,6 +1193,75 @@ async fn a_serve_stream_used_out_of_order_and_a_subscription_too_many_end_with_t
     .await
 }
 
+/// A body over gRPC's default limit of a decoded message, 4 MiB.
+const OVER_GRPC_LIMIT: usize = 5 * 1024 * 1024;
+
+/// Asserts that `status` is gRPC's refusal of a message over its 4 MiB limit, and
+/// that its message names the limit.
+fn assert_over_grpc_limit(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::OutOfRange, "{status:?}");
+    assert!(
+        status.message().contains("too large") && status.message().contains("4194304"),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_publish_entity_over_four_mib_is_out_of_range_and_the_channel_still_works() -> TestResult
+{
+    with_two_nodes("oversize-unary", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let beacon = |body: Vec<u8>| pb::PublishEntityRequest {
+            id: "beacon/1".into(),
+            r#type: BEACON.into(),
+            lifetime_ms: LIFETIME_MS,
+            body,
+            ..pb::PublishEntityRequest::default()
+        };
+        let refused = a
+            .publish_entity(beacon(vec![0; OVER_GRPC_LIMIT]))
+            .await
+            .err()
+            .ok_or("a 5 MiB PublishEntity was answered")?;
+        assert_over_grpc_limit(&refused);
+        let small = Beacon {
+            label: "north".into(),
+        };
+        let record = a
+            .publish_entity(beacon(small.encode_to_vec()))
+            .await?
+            .into_inner();
+        assert_eq!(record.id, "beacon/1");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_serve_publish_over_four_mib_ends_the_serve_stream_out_of_range() -> TestResult {
+    with_two_nodes("oversize-serve", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let mut served = Served::open(&mut a).await?;
+        served
+            .send(ServeRequest::Publish(pb::Publish {
+                request_id: 1,
+                lifetime_ms: LIFETIME_MS,
+                body: vec![0; OVER_GRPC_LIMIT],
+            }))
+            .await?;
+        let ended = loop {
+            match served.events.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("a 5 MiB publish ended the stream without a status".into()),
+                Err(status) => break status,
+            }
+        };
+        assert_over_grpc_limit(&ended);
+        Ok(())
+    })
+    .await
+}
+
 /// The code of a call's failure; `None` if it was answered.
 fn refused<T>(answered: Result<T, tonic::Status>) -> Option<Code> {
     answered.err().map(|status| status.code())

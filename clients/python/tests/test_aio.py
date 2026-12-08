@@ -13,10 +13,12 @@ from google.protobuf.wrappers_pb2 import BoolValue, Int32Value, StringValue
 
 from meshd_client import pb
 from meshd_client.aio import (
-    AlreadyExists, Changed, Deleted, InvalidArgument, MeshError, Synced, TaskCancelled,
-    TaskFailed, Unavailable, connect)
+    AlreadyExists, Changed, Deleted, InvalidArgument, MeshError, OutOfRange, ResourceExhausted,
+    Synced, TaskCancelled, TaskFailed, Unavailable, connect)
 
 WITHIN_S = 20
+GRPC_LIMIT = 4 * 1024 * 1024
+"""gRPC's default limit of a message received, in bytes."""
 
 
 def run(test):
@@ -459,6 +461,56 @@ def test_a_refused_publish_raises_and_the_stream_goes_on(meshd):
 
     published = run(test())
     assert (published.value, published.accepts) == (StringValue(value="small"), (Int32Value,))
+
+
+def test_a_serve_publish_over_grpc_s_limit_is_out_of_range_and_ends_the_block(meshd):
+    async def nothing(task, spec):
+        return None
+
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            with pytest.raises(OutOfRange) as left:
+                async with mesh.serve("counter/1", StringValue, {Int32Value: nothing}) as serving:
+                    with pytest.raises(OutOfRange) as refused:
+                        await serving.publish(StringValue(value="x" * (GRPC_LIMIT + 1)), ttl=60)
+        return refused.value, left.value
+
+    refused, left = run(test())
+    assert refused.code == grpc.StatusCode.OUT_OF_RANGE
+    assert str(GRPC_LIMIT) in refused.message, refused.message
+    assert (left.code, left.message) == (refused.code, refused.message)
+
+
+def test_a_publish_over_grpc_s_limit_is_out_of_range_and_the_mesh_goes_on(meshd):
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            with pytest.raises(OutOfRange) as refused:
+                await mesh.publish("note/1", StringValue(value="x" * (GRPC_LIMIT + 1)), ttl=60)
+            published = await mesh.publish("note/1", StringValue(value="small"), ttl=60)
+        return refused.value, published
+
+    refused, published = run(test())
+    assert str(GRPC_LIMIT) in refused.message, refused.message
+    assert published.value == StringValue(value="small")
+
+
+def test_a_list_over_grpc_s_limit_is_resource_exhausted_at_the_client(meshd):
+    """Each record fits one message of the mesh; together they do not fit one of gRPC."""
+    body = "x" * 60_000
+    count = GRPC_LIMIT // len(body) + 2
+
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            await asyncio.gather(*(
+                mesh.publish(f"note/{i}", StringValue(value=body), ttl=60) for i in range(count)))
+            with pytest.raises(ResourceExhausted) as refused:
+                await mesh.entities("note/**", StringValue)
+            listed = await mesh.entities("note/1", StringValue)
+        return refused.value, listed
+
+    refused, listed = run(test())
+    assert refused.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert [r.id for r in listed] == ["note/1"]
 
 
 def test_no_meshd_on_the_socket_is_unavailable(tmp_path):

@@ -44,7 +44,6 @@ const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 1_024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Error {
     Publish(PublishError),
     Create(CreateError),

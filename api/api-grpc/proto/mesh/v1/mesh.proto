@@ -58,13 +58,16 @@
 // Errors
 //
 //   An error is a gRPC status whose code follows the cause, with the node's error
-//   in the message:
+//   in the message, or gRPC's for a message over its size limit:
 //
 //     INVALID_ARGUMENT     a malformed request: an entity id or pattern out of
 //                          range, an id of the wrong length, a DONE without an
 //                          outcome, a body, spec or detail too large for one
 //                          message of the mesh, or a Serve stream used out of
 //                          order
+//     OUT_OF_RANGE         a request message over gRPC's default limit of 4 MiB,
+//                          refused before the node sees it; on a Serve stream it
+//                          ends the stream
 //     NOT_FOUND            a task this node did not author (CancelTask), one it
 //                          does not hold (WatchTask), or one of another entity
 //                          than the Serve stream's (Update)
@@ -72,7 +75,10 @@
 //                          cannot move to the state asked for, the task has ended,
 //                          or another node owns the entity
 //     ALREADY_EXISTS       this node serves the entity already
-//     RESOURCE_EXHAUSTED   a subscription to a 65th pattern
+//     RESOURCE_EXHAUSTED   a subscription to a 65th pattern, or, at the client, a
+//                          response over the client's own receive limit (4 MiB by
+//                          default in gRPC), such as a ListEntities of many large
+//                          records
 //     DEADLINE_EXCEEDED    RunTask waited `wait_ms` without a record of the
 //                          assignee that accepts the task's type
 //     UNAVAILABLE          the node has stopped

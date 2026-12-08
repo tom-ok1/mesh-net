@@ -70,10 +70,13 @@ such as a result too large for the mesh, fails. A subscription and a task's run 
 on leaving their `async with` block, or on `close()`. `mesh.stub` is the generated stub, for what the module does not wrap.
 
 Every error of meshd is a `MeshError` with its `code` and `message`, raised as the
-subclass of its code: `InvalidArgument`, `NotFound`, `FailedPrecondition`,
-`AlreadyExists`, `ResourceExhausted`, `DeadlineExceeded` or `Unavailable`. A publish
-or update within gRPC's 4 MiB message limit that the Serve stream refuses raises the
-same, and the stream goes on.
+subclass of its code, for the causes the Errors section of `mesh.proto` lists:
+`InvalidArgument`, `OutOfRange`, `NotFound`, `FailedPrecondition`, `AlreadyExists`,
+`ResourceExhausted`, `DeadlineExceeded` or `Unavailable`. A request over gRPC's 4 MiB
+message limit is `OutOfRange`; a response over it, such as a long list of large
+records, is `ResourceExhausted`. A publish or update that the Serve stream refuses
+raises the same, and the stream goes on, except `OutOfRange`, which ends it: leaving
+its `async with` block raises it again.
 `run.result()` raises `TaskFailed` (with its `cause`) or `TaskCancelled`, both a
 `TaskError` holding the task.
 

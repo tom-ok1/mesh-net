@@ -343,7 +343,6 @@ fn code(error: &Error) -> Code {
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
         Error::Stopped => Code::Unavailable,
-        _ => Code::Unknown,
     }
 }
 

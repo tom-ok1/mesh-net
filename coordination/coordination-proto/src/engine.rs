@@ -132,7 +132,6 @@ pub struct Reply {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum PublishError {
     OwnedElsewhere(NodeId),
     TooLarge,
@@ -152,7 +151,6 @@ impl fmt::Display for PublishError {
 impl std::error::Error for PublishError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SubscribeError {
     TooManyPatterns,
 }
@@ -171,7 +169,6 @@ impl fmt::Display for SubscribeError {
 impl std::error::Error for SubscribeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CreateError {
     UnknownAssignee,
     KindNotAccepted,
@@ -191,7 +188,6 @@ impl fmt::Display for CreateError {
 impl std::error::Error for CreateError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CancelError {
     UnknownTask,
     Ended,
@@ -209,7 +205,6 @@ impl fmt::Display for CancelError {
 impl std::error::Error for CancelError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum UpdateError {
     UnknownTask,
     InvalidTransition { from: TaskState, to: TaskState },

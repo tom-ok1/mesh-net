@@ -29,9 +29,9 @@ from meshd_client import MeshStub, channel, pb
 __all__ = [
     "AlreadyExists", "Changed", "DeadlineExceeded", "Deleted", "Event", "Expired",
     "FailedPrecondition", "InvalidArgument", "Mesh", "MeshError", "NotFound",
-    "OfferedTask", "Record", "ResourceExhausted", "Serving", "Skipped", "Subscription",
-    "Synced", "TaskCancelled", "TaskError", "TaskFailed", "TaskRun", "TaskStatus",
-    "Unavailable", "connect",
+    "OfferedTask", "OutOfRange", "Record", "ResourceExhausted", "Serving", "Skipped",
+    "Subscription", "Synced", "TaskCancelled", "TaskError", "TaskFailed", "TaskRun",
+    "TaskStatus", "Unavailable", "connect",
 ]
 
 logger = logging.getLogger("meshd_client")
@@ -47,6 +47,10 @@ class MeshError(Exception):
 
 
 class InvalidArgument(MeshError):
+    pass
+
+
+class OutOfRange(MeshError):
     pass
 
 
@@ -76,6 +80,7 @@ class Unavailable(MeshError):
 
 _ERRORS = {
     grpc.StatusCode.INVALID_ARGUMENT: InvalidArgument,
+    grpc.StatusCode.OUT_OF_RANGE: OutOfRange,
     grpc.StatusCode.NOT_FOUND: NotFound,
     grpc.StatusCode.FAILED_PRECONDITION: FailedPrecondition,
     grpc.StatusCode.ALREADY_EXISTS: AlreadyExists,

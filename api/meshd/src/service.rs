@@ -312,7 +312,8 @@ fn served(
             };
             let (answer, last) = match heard {
                 Heard::Client(Ok(Some(message))) => answer(&server, kind, &names, message).await,
-                Heard::Client(Ok(None) | Err(_)) => break,
+                Heard::Client(Ok(None)) => break,
+                Heard::Client(Err(status)) => (Err(status), true),
                 Heard::Server(Some(ServerEvent::Offered(view))) => {
                     (Ok(serve_event(ServeEvent::Offered(names.task(view)))), false)
                 }
