@@ -216,7 +216,7 @@ fn verdict(cells: Outcome, table: Outcome) -> Outcome {
 }
 
 /// Whether this process runs as root, by `id -u`.
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
         .output()

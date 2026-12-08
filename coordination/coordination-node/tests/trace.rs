@@ -4,8 +4,8 @@
 //! entities, joined with what messaging-runtime emits by the task's id as `channel`.
 //! The subscriber is model-testkit's capture, as in messaging-runtime's tests. The
 //! nodes run on messaging-link-memory under paused tokio time, A - B - C in a line
-//! or A and C alone, but for the tests on macOS that run QUIC nodes over `lo0` to
-//! read the preference each link is given.
+//! or A and C alone, but for the tests of `link_local`, which run QUIC nodes over an
+//! interface with a link-local address to read the preference each link is given.
 
 mod members;
 
@@ -1059,10 +1059,11 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
     Ok(())
 }
 
-/// The preference each QUIC link is given, read from the link spans of nodes on macOS
-/// `lo0`, which has `fe80::1` and the interface index 1.
-#[cfg(target_os = "macos")]
-mod lo0 {
+/// The preference each QUIC link is given, read from the link spans of QUIC nodes over
+/// an interface with `fe80::1` that carries multicast, named by
+/// `MESH_LINK_LOCAL_INTERFACE`: `cargo xtask link-local` runs these in a network
+/// namespace with such an interface, and on macOS `lo0` is one.
+mod link_local {
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -1076,13 +1077,21 @@ mod lo0 {
     use super::{TestResult, members, node_id, node_in, pass};
     use model_testkit::capture::{Capture, Seen};
 
-    const LO0: u32 = 1;
     const BEACON_PORT: u16 = 47_727;
     const SL: [u8; 32] = [81; 32];
     const SH: [u8; 32] = [82; 32];
 
-    fn ranking_lo0() -> BTreeMap<String, Preference> {
-        BTreeMap::from([("lo0".to_owned(), Preference::from_raw(7))])
+    /// The name and index of the interface with `fe80::1`.
+    fn interface() -> TestResult<(String, u32)> {
+        let name = std::env::var("MESH_LINK_LOCAL_INTERFACE").map_err(
+            |_| "MESH_LINK_LOCAL_INTERFACE names no interface: run cargo xtask link-local",
+        )?;
+        let index = nix::net::if_::if_nametoindex(name.as_str())?;
+        Ok((name, index))
+    }
+
+    fn ranking(interface: &str) -> BTreeMap<String, Preference> {
+        BTreeMap::from([(interface.to_owned(), Preference::from_raw(7))])
     }
 
     fn any_port() -> SocketAddr {
@@ -1134,11 +1143,14 @@ mod lo0 {
     }
 
     /// The table of `QuicConfig::interface_preference` reaches the QUIC transport
-    /// `coordination_node::start` builds: a link the node dials to `fe80::1%lo0` gets
-    /// what the table gives lo0, and the peer, whose table is empty, gives its end of
-    /// the link the default.
+    /// `coordination_node::start` builds: a link the node dials to `fe80::1` on the
+    /// interface gets what the table gives that interface, and the peer, whose
+    /// table is empty, gives its end of the link the default.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_link_dialed_over_lo0_gets_the_preference_the_tuning_gives_lo0() -> TestResult {
+    #[ignore = "needs an interface with fe80::1: cargo xtask link-local"]
+    async fn a_link_dialed_to_a_link_local_address_gets_the_preference_the_tuning_gives_its_interface()
+    -> TestResult {
+        let (interface, index) = interface()?;
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
         let mut h_quic = QuicConfig::new(any_port());
@@ -1149,13 +1161,13 @@ mod lo0 {
         )?;
         let mut l_quic = QuicConfig::new(any_port());
         l_quic.discovery = Discovery::Off;
-        l_quic.interface_preference = ranking_lo0();
+        l_quic.interface_preference = ranking(&interface);
         let fe80_1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
         l_quic.dial = vec![SocketAddr::V6(SocketAddrV6::new(
             fe80_1,
             h.local_addr.port(),
             0,
-            LO0,
+            index,
         ))];
         let l = coordination_node::start(
             &MeshConfig::new(SL, members::MESH, members::issuer(), records),
@@ -1179,14 +1191,16 @@ mod lo0 {
     }
 
     /// The table reaches the beacon messaging-node builds. Linked to a peer over
-    /// `::1`, which no table ranks, the node whose table ranks lo0 higher dials the
-    /// peer again over lo0 once it hears the peer there, though its id is the higher
+    /// `::1`, which no table ranks, the node whose table ranks the link-local interface
+    /// higher dials the peer again over it once it hears the peer there, though its id is the higher
     /// one, which dials no peer it has no link to, and keeps the first link. The
     /// announcements come a minute apart, so the peer, started after the node's first
     /// announcements, hears none before it is linked.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_node_linked_over_loopback_dials_a_peer_again_on_lo0_which_its_table_ranks_higher()
+    #[ignore = "needs an interface with fe80::1 that carries multicast: cargo xtask link-local"]
+    async fn a_node_linked_over_localhost_dials_a_peer_again_over_a_link_local_interface_its_table_ranks_higher()
     -> TestResult {
+        let (interface, _) = interface()?;
         let (capture, _guard) = Capture::install();
         let records = members::records(&[SL, SH]);
         let node = |seed, dial, interface_preference| -> TestResult<_> {
@@ -1200,7 +1214,7 @@ mod lo0 {
             let mut quic = QuicConfig::new(any_port());
             quic.dial = dial;
             quic.discovery = Discovery::LinkLocal {
-                interfaces: InterfaceSelection::Named(vec!["lo0".to_owned()]),
+                interfaces: InterfaceSelection::Named(vec![interface.clone()]),
                 port: BEACON_PORT,
             };
             quic.interface_preference = interface_preference;
@@ -1210,7 +1224,7 @@ mod lo0 {
                 local_addr.port(),
             ))
         };
-        let (h, h_port) = node(SH, Vec::new(), ranking_lo0())?;
+        let (h, h_port) = node(SH, Vec::new(), ranking(&interface))?;
         let h_runner = h.runner.run();
         tokio::pin!(h_runner);
         beside(&mut h_runner, async {
