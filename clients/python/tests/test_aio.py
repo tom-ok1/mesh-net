@@ -116,6 +116,61 @@ def test_a_type_the_call_was_not_given_leaves_the_value_none(meshd):
     run(test())
 
 
+def test_a_body_that_does_not_decode_is_left_undecoded_and_logged(meshd, caplog):
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            await mesh.stub.PublishEntity(pb.PublishEntityRequest(
+                id="note/bad", type="google.protobuf.StringValue", lifetime_ms=60_000,
+                body=b"\xff\xff\xff"))
+            listed = await mesh.entities("note/**", StringValue)
+            async with mesh.subscribe("note/**", StringValue) as events:
+                changed = await until(events, lambda e: isinstance(e, Changed))
+            return listed, changed.record
+
+    listed, subscribed = run(test())
+    for record in (*listed, subscribed):
+        assert (record.id, record.type, record.value, record.raw.body) == (
+            "note/bad", None, None, b"\xff\xff\xff")
+    warned = [r for r in caplog.records if r.name == "meshd_client" and r.levelname == "WARNING"]
+    assert len(warned) == 2 and all("note/bad" in r.getMessage() for r in warned)
+
+
+def test_a_read_that_times_out_leaves_the_subscription_reading(meshd):
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            async with mesh.subscribe("note/**", StringValue) as events:
+                assert await events.__anext__() == Synced()
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(events.__anext__(), 0.3)
+                await mesh.publish("note/1", StringValue(value="hello"), ttl=60)
+                return await asyncio.wait_for(events.__anext__(), WITHIN_S)
+
+    event = run(test())
+    assert isinstance(event, Changed) and event.record.value == StringValue(value="hello")
+
+
+def test_cancelling_the_reader_of_a_closed_subscription_cancels_it(meshd):
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            events = mesh.subscribe("note/**", StringValue)
+            synced = asyncio.Event()
+
+            async def read():
+                async for event in events:
+                    if isinstance(event, Synced):
+                        synced.set()
+                return "read on"
+
+            reader = asyncio.ensure_future(read())
+            await synced.wait()
+            events.close()
+            reader.cancel()
+            return await asyncio.gather(reader, return_exceptions=True)
+
+    outcome, = run(test())
+    assert isinstance(outcome, asyncio.CancelledError)
+
+
 def test_leaving_a_subscription_ends_its_iteration_without_an_error(meshd):
     async def test():
         async with connect(meshd.socket) as mesh:
@@ -215,6 +270,86 @@ def test_a_task_cancelled_by_its_author_ends_cancelled(two):
     asked, cancelled = run(test())
     assert asked.cancel_requested
     assert (cancelled.task.state, cancelled.task.outcome) == (pb.TASK_STATE_DONE, pb.OUTCOME_CANCELLED)
+
+
+def test_a_wait_for_the_result_that_times_out_leaves_the_task_running(two):
+    a, b = two
+
+    async def test():
+        go = asyncio.Event()
+
+        async def count_to(task, spec):
+            await go.wait()
+            return Int32Value(value=spec.value + 1)
+
+        async with connect(a.socket) as server, connect(b.socket) as client:
+            async with counter(server, "counter/1", count_to):
+                task_run = await client.run_task(
+                    "counter/1", Int32Value(value=41), entity=StringValue, ttl=30, wait=WITHIN_S,
+                    result=Int32Value)
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(task_run.result(), 0.5)
+                go.set()
+                return await asyncio.wait_for(task_run.result(), WITHIN_S)
+
+    assert run(test()) == Int32Value(value=42)
+
+
+def test_a_result_that_does_not_decode_is_left_as_bytes_and_logged(two, caplog):
+    a, b = two
+
+    class Undecodable:
+        def SerializeToString(self):
+            return b"\xff\xff\xff"
+
+    async def count_to(task, spec):
+        return Undecodable()
+
+    async def test():
+        async with connect(a.socket) as server, connect(b.socket) as client:
+            async with counter(server, "counter/1", count_to):
+                task_run = await client.run_task(
+                    "counter/1", Int32Value(value=41), entity=StringValue, ttl=30, wait=WITHIN_S,
+                    result=Int32Value)
+                return await task_run.result(), task_run.latest
+
+    result, done = run(test())
+    assert (result, done.outcome, done.detail) == (b"\xff\xff\xff", pb.OUTCOME_OK, b"\xff\xff\xff")
+    warned = [r for r in caplog.records if r.name == "meshd_client" and r.levelname == "WARNING"]
+    assert [done.id.hex() in r.getMessage() for r in warned] == [True]
+
+
+def test_a_result_meshd_refuses_fails_the_task_and_is_logged(two, caplog):
+    a, b = two
+
+    async def count_to(task, spec):
+        return StringValue(value="x" * 70_000)
+
+    async def test():
+        async with connect(a.socket) as server, connect(b.socket) as client:
+            async with counter(server, "counter/1", count_to):
+                task_run = await client.run_task(
+                    "counter/1", Int32Value(value=41), entity=StringValue, ttl=30, wait=WITHIN_S)
+                with pytest.raises(TaskFailed) as failed:
+                    await asyncio.wait_for(task_run.result(), WITHIN_S)
+                return failed.value
+
+    failed = run(test())
+    assert failed.cause == pb.CAUSE_AGENT
+    warned = [r.getMessage() for r in caplog.records if r.name == "meshd_client"]
+    assert len(warned) == 1 and "INVALID_ARGUMENT" in warned[0], warned
+
+
+def test_feedback_of_several_classes_is_refused_before_any_call(tmp_path):
+    async def test():
+        async with connect(tmp_path / "absent.sock") as mesh:
+            with pytest.raises(TypeError):
+                await mesh.run_task("counter/1", Int32Value(value=1), ttl=1,
+                                    feedback=(Int32Value, StringValue))
+            with pytest.raises(TypeError):
+                await mesh.watch_task(b"\x01" * 16, feedback=(Int32Value, StringValue))
+
+    run(test())
 
 
 def test_serving_an_entity_the_node_serves_already_is_already_exists(meshd):

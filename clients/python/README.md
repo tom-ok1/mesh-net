@@ -61,9 +61,12 @@ Durations are seconds.
             print(await run.result())
 
 A subscription yields `Changed`, `Deleted`, `Expired`, `Synced` and `Skipped`; a
-record whose type was not among the classes given has `value` None. A handler that
-raises anything else fails its task, and the exception is logged to the logger
-`meshd_client`. `mesh.stub` is the generated stub, for what the module does not wrap.
+record whose type was not among the classes given has `type` and `value` None, and so
+does one whose body does not decode as its class, with a warning to the logger
+`meshd_client`. A task's `spec` and `detail` stay bytes the same way. `feedback` is the
+one class of a task's progress, or None. A handler that raises anything else fails its
+task, and the exception is logged to `meshd_client`; a task whose end meshd refuses,
+such as a result too large for the mesh, fails. `mesh.stub` is the generated stub, for what the module does not wrap.
 
 Every error of meshd is a `MeshError` with its `code` and `message`, raised as the
 subclass of its code: `InvalidArgument`, `NotFound`, `FailedPrecondition`,

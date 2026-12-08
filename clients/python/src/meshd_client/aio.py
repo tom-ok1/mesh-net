@@ -119,7 +119,10 @@ def _ms(seconds: float) -> int:
 
 
 def _name(message_type) -> str:
-    return message_type.DESCRIPTOR.full_name
+    try:
+        return message_type.DESCRIPTOR.full_name
+    except AttributeError:
+        raise TypeError(f"{message_type!r} is not a protobuf message class") from None
 
 
 def _known(*types) -> dict:
@@ -133,19 +136,55 @@ async def _unary(call):
         raise _error(failed.code(), failed.details() or "") from None
 
 
-async def _next(call):
-    """The next message of a stream, or None at its end."""
+def _decode(cls, body: bytes, otherwise, about: str):
+    """`body` as a `cls`, else `otherwise`, with a warning."""
     try:
-        message = await call.read()
-    except grpc.aio.AioRpcError as failed:
-        raise _error(failed.code(), failed.details() or "") from None
-    return None if message is grpc.aio.EOF else message
+        return cls.FromString(body)
+    except DecodeError:
+        logger.warning("%s: its body is no %s, left undecoded", about, _name(cls))
+        return otherwise
+
+
+class _Stream:
+    """A server stream whose reads outlive a caller's cancelled wait."""
+
+    def __init__(self, call):
+        self._call = call
+        self._reading: Optional[asyncio.Future] = None
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        self._call.cancel()
+
+    async def next(self):
+        """The next message, or None at the stream's end or once closed."""
+        if self._closed:
+            return None
+        if self._reading is None:
+            self._reading = asyncio.ensure_future(self._read())
+        message = await asyncio.shield(self._reading)
+        self._reading = None
+        if isinstance(message, MeshError):
+            if self._closed:
+                return None
+            raise message
+        return None if message is grpc.aio.EOF else message
+
+    async def _read(self):
+        try:
+            return await self._call.read()
+        except grpc.aio.AioRpcError as failed:
+            return _error(failed.code(), failed.details() or "")
+        except asyncio.CancelledError:
+            return _error(grpc.StatusCode.CANCELLED, "the call was cancelled")
 
 
 @dataclass(frozen=True)
 class Record:
     """An entity as this node holds it. `type` and `value` are None when its type
-    is not one of the classes the call was given; `raw` still holds it."""
+    is not one of the classes the call was given, or its body does not decode as
+    it; `raw` still holds it."""
 
     id: str
     owner: int
@@ -160,9 +199,10 @@ class Record:
 
 def _record(raw: pb.EntityRecord, known: dict) -> Record:
     cls = known.get(raw.type_name)
+    value = None if cls is None else _decode(cls, raw.body, None, f"entity {raw.id}")
     return Record(
         id=raw.id, owner=raw.owner, version=raw.version, ttl=raw.lifetime_ms / 1000,
-        live=raw.live, type=cls, value=None if cls is None else cls.FromString(raw.body),
+        live=raw.live, type=None if value is None else cls, value=value,
         accepts=tuple(known.get(t.type_name, t) for t in raw.accepts), raw=raw)
 
 
@@ -214,13 +254,11 @@ class Subscription:
     """The events of a subscription. Leaving its block, or `close()`, ends it."""
 
     def __init__(self, call, known: dict):
-        self._call = call
+        self._stream = _Stream(call)
         self._known = known
-        self._closed = False
 
     def close(self) -> None:
-        self._closed = True
-        self._call.cancel()
+        self._stream.close()
 
     async def __aenter__(self) -> Subscription:
         return self
@@ -232,25 +270,19 @@ class Subscription:
         return self
 
     async def __anext__(self) -> Event:
-        while not self._closed:
-            try:
-                raw = await _next(self._call)
-            except (MeshError, asyncio.CancelledError):
-                if self._closed:
-                    break
-                raise
+        while True:
+            raw = await self._stream.next()
             if raw is None:
-                break
+                raise StopAsyncIteration
             event = _event(raw, self._known)
             if event is not None:
                 return event
-        raise StopAsyncIteration
 
 
 @dataclass(frozen=True)
 class TaskStatus:
     """A task as this node holds it. `spec` and `detail` are decoded when the call
-    was given their class, else bytes."""
+    was given their class and they decode as it, else bytes."""
 
     id: bytes
     state: int
@@ -266,41 +298,35 @@ class TaskStatus:
     raw: pb.Task
 
 
-@dataclass(frozen=True)
 class _TaskTypes:
-    spec: Any
-    feedback: tuple
-    result: Any
-
-    def names(self) -> list:
-        return list(_known(*filter(None, (self.spec, self.result)), *self.feedback))
+    def __init__(self, spec, feedback, result):
+        self.spec = spec
+        self.feedback = feedback
+        self.result = result
+        self.names = list(_known(*filter(None, (spec, feedback, result))))
 
     def status(self, raw: pb.Task) -> TaskStatus:
+        about = f"task {raw.id.hex()}"
         spec = raw.spec
         if self.spec is not None and raw.type_name == _name(self.spec):
-            spec = self.spec.FromString(raw.spec)
+            spec = _decode(self.spec, raw.spec, raw.spec, about)
         detail = raw.detail
-        if raw.state == pb.TASK_STATE_RUNNING and len(self.feedback) == 1:
-            detail = self.feedback[0].FromString(raw.detail)
+        if raw.state == pb.TASK_STATE_RUNNING and self.feedback is not None:
+            detail = _decode(self.feedback, raw.detail, raw.detail, about)
         elif raw.outcome == pb.OUTCOME_OK and self.result is not None:
-            detail = self.result.FromString(raw.detail)
+            detail = _decode(self.result, raw.detail, raw.detail, about)
         return TaskStatus(
             id=raw.id, state=raw.state, outcome=raw.outcome, cause=raw.cause, author=raw.author,
             owner=raw.owner, assignee=raw.assignee, cancel_requested=raw.cancel_requested,
             lost=raw.lost, spec=spec, detail=detail, raw=raw)
 
 
-def _task_types(spec, feedback, result) -> _TaskTypes:
-    feedback = (feedback,) if isinstance(feedback, type) else tuple(feedback)
-    return _TaskTypes(spec, feedback, result)
-
-
 class TaskRun:
     """A task followed to its end: each of its states, from the first one."""
 
-    def __init__(self, stub: MeshStub, call, types: _TaskTypes, first: pb.Task):
+    def __init__(self, stub: MeshStub, stream: _Stream, types: _TaskTypes, first: pb.Task):
         self._stub = stub
-        self._call = call
+        self._stream = stream
         self._types = types
         self.latest = types.status(first)
         self.id = first.id
@@ -313,7 +339,7 @@ class TaskRun:
         if self._first is not None:
             first, self._first = self._first, None
             return first
-        raw = await _next(self._call)
+        raw = await self._stream.next()
         if raw is None:
             raise StopAsyncIteration
         self.latest = self._types.status(raw)
@@ -334,19 +360,20 @@ class TaskRun:
 
     async def cancel(self) -> TaskStatus:
         """Asks the node that runs the task to stop it; the run's end says what came of it."""
-        request = pb.CancelTaskRequest(task_id=self.id, known_types=self._types.names())
+        request = pb.CancelTaskRequest(task_id=self.id, known_types=self._types.names)
         return self._types.status(await _unary(self._stub.CancelTask(request)))
 
 
 async def _task_run(stub: MeshStub, call, types: _TaskTypes) -> TaskRun:
+    stream = _Stream(call)
     try:
-        first = await _next(call)
+        first = await stream.next()
     except BaseException:
-        call.cancel()
+        stream.close()
         raise
     if first is None:
         raise _error(grpc.StatusCode.UNAVAILABLE, "the task's stream ended before the task")
-    return TaskRun(stub, call, types, first)
+    return TaskRun(stub, stream, types, first)
 
 
 class OfferedTask:
@@ -397,14 +424,14 @@ class Serving:
 
     async def __aenter__(self) -> Serving:
         self._requests.put_nowait(pb.ServeRequest(open=self._open))
-        self._call = self._stub.Serve(self._sent())
+        self._stream = _Stream(self._stub.Serve(self._sent()))
         try:
-            first = await _next(self._call)
+            first = await self._stream.next()
         except BaseException:
-            self._call.cancel()
+            self._stream.close()
             raise
         if first is None or first.WhichOneof("event") != "opened":
-            self._call.cancel()
+            self._stream.close()
             raise _error(grpc.StatusCode.INTERNAL, f"the Serve stream began with {first}")
         self._reader = asyncio.ensure_future(self._read())
         return self
@@ -413,7 +440,7 @@ class Serving:
         self._closing = True
         for task in self._tasks:
             task.cancel()
-        self._call.cancel()
+        self._stream.close()
         await asyncio.gather(self._reader, *self._tasks, return_exceptions=True)
         if failed is None and self._failed is not None:
             raise self._failed
@@ -451,7 +478,7 @@ class Serving:
         ended = _error(grpc.StatusCode.UNAVAILABLE, "meshd ended the Serve stream")
         try:
             while True:
-                event = await _next(self._call)
+                event = await self._stream.next()
                 if event is None:
                     break
                 self._heard(event)
@@ -492,9 +519,9 @@ class Serving:
             done = await self._outcome(raw, task_type, handler, cancel)
             try:
                 await self._update(raw.id, pb.TASK_STATE_DONE, **done)
-            except MeshError:
-                if done["outcome"] != pb.OUTCOME_CANCELLED:
-                    raise
+            except MeshError as refused:
+                logger.warning("task %s of %s: its end was refused, so it fails: %s",
+                               raw.id.hex(), raw.assignee, refused)
                 await self._update(raw.id, pb.TASK_STATE_DONE, outcome=pb.OUTCOME_FAILED,
                                    cause=pb.CAUSE_AGENT)
         except MeshError as refused:
@@ -503,10 +530,8 @@ class Serving:
             self._cancels.pop(raw.id, None)
 
     async def _outcome(self, raw: pb.Task, task_type, handler: Handler, cancel: asyncio.Event) -> dict:
-        try:
-            spec = task_type.FromString(raw.spec)
-        except DecodeError:
-            logger.exception("task %s of %s: its spec is no %s", raw.id.hex(), raw.assignee, raw.type_name)
+        spec = _decode(task_type, raw.spec, None, f"task {raw.id.hex()} of {raw.assignee}")
+        if spec is None:
             return {"outcome": pb.OUTCOME_FAILED, "cause": pb.CAUSE_SPEC_UNDECODABLE}
         try:
             result = await handler(OfferedTask(self, raw, spec, cancel), spec)
@@ -578,19 +603,19 @@ class Mesh:
         return Subscription(call, known)
 
     async def run_task(self, assignee: str, spec, *, entity=None, ttl: float, wait: Optional[float] = None,
-                       feedback=(), result=None) -> TaskRun:
+                       feedback=None, result=None) -> TaskRun:
         """Creates a task for `assignee` and returns once it is created. `entity`
         is the assignee's class; `wait` bounds the wait for its record."""
         request = pb.RunTaskRequest(
             assignee=assignee, task_type=_name(spec), entity_type="" if entity is None else _name(entity),
             lifetime_ms=_ms(ttl), spec=spec.SerializeToString(), wait_ms=0 if wait is None else _ms(wait))
-        types = _task_types(type(spec), feedback, result)
+        types = _TaskTypes(type(spec), feedback, result)
         return await _task_run(self.stub, self.stub.RunTask(request), types)
 
-    async def watch_task(self, task_id: bytes, *, spec=None, feedback=(), result=None) -> TaskRun:
+    async def watch_task(self, task_id: bytes, *, spec=None, feedback=None, result=None) -> TaskRun:
         """Follows a task this node holds, such as one whose run ended with the client."""
-        types = _task_types(spec, feedback, result)
-        call = self.stub.WatchTask(pb.WatchTaskRequest(task_id=task_id, known_types=types.names()))
+        types = _TaskTypes(spec, feedback, result)
+        call = self.stub.WatchTask(pb.WatchTaskRequest(task_id=task_id, known_types=types.names))
         return await _task_run(self.stub, call, types)
 
     def serve(self, entity_id: str, entity_type, handlers: Mapping[Any, Handler]) -> Serving:
