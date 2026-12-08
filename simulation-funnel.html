@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>欠陥はどの篩で止まったか — mesh のシミュレーション3層</title>
+<style>
+  :root {
+    --bg: #f7f6f2;
+    --ink: #1d1d1f;
+    --muted: #6b6b70;
+    --line: #d9d6cc;
+    --card: #ffffff;
+    --l1: #2f6fdb;   /* ① sim */
+    --l1-soft: #e6eefc;
+    --l2: #d98a1c;   /* ② DDIL in-process */
+    --l2-soft: #fbf0df;
+    --l3: #d4553f;   /* ③ DDIL netns */
+    --l3-soft: #fbe6e2;
+    --rv: #7a4fc9;   /* adversarial review */
+    --rv-soft: #efe8fb;
+    --cal: #5d7d6a;  /* calibration */
+    --cal-soft: #e5efe8;
+    --gray: #a3a3a8;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-snap-type: y proximity; scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Segoe UI", sans-serif;
+    line-height: 1.6;
+  }
+  section.slide {
+    min-height: 100vh; scroll-snap-align: start;
+    padding: 56px 7vw 64px; display: flex; flex-direction: column; justify-content: center;
+    border-bottom: 1px solid var(--line);
+  }
+  section.appendix { scroll-snap-align: start; padding: 56px 7vw 80px; }
+  .eyebrow { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
+  h1 { font-size: clamp(30px, 4.2vw, 52px); line-height: 1.2; margin: 0 0 16px; letter-spacing: -.01em; }
+  h2 { font-size: clamp(24px, 2.8vw, 36px); line-height: 1.25; margin: 0 0 8px; }
+  h3 { font-size: 17px; margin: 0 0 6px; }
+  .lead { font-size: clamp(16px, 1.5vw, 20px); color: #3a3a3e; max-width: 62ch; margin: 0 0 28px; }
+  .small { font-size: 13px; color: var(--muted); }
+  a { color: inherit; }
+
+  /* nav */
+  nav.dots { position: fixed; right: 18px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 10px; z-index: 10; }
+  nav.dots a { width: 10px; height: 10px; border-radius: 50%; background: var(--line); display: block; }
+  nav.dots a.on { background: var(--ink); }
+  nav.dots a:hover::after { content: attr(data-t); position: absolute; right: 20px; white-space: nowrap; font-size: 12px; background: var(--ink); color: #fff; padding: 2px 8px; border-radius: 4px; transform: translateY(-4px); }
+
+  /* title */
+  .title-grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 48px; align-items: center; }
+  .legend-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+  .legend-list li { display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .badge { width: 34px; height: 34px; border-radius: 8px; color: #fff; font-weight: 700; display: grid; place-items: center; font-size: 15px; }
+  .b1 { background: var(--l1); } .b2 { background: var(--l2); } .b3 { background: var(--l3); } .brv { background: var(--rv); } .bcal { background: var(--cal); }
+
+  /* funnel */
+  .funnel-wrap { display: grid; grid-template-columns: minmax(0, 1fr); }
+  svg.funnel { width: 100%; height: auto; max-height: 78vh; }
+  svg text { font-family: inherit; }
+
+  /* layer slides */
+  .layer-grid { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 40px; align-items: start; }
+  .facts { display: grid; gap: 10px; }
+  .fact { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+  .fact .k { font-size: 12px; letter-spacing: .08em; color: var(--muted); }
+  .fact .v { font-size: 15px; }
+  .fact.blind { border-style: dashed; background: transparent; }
+  .catch { display: grid; gap: 12px; }
+  .catch-card { background: var(--card); border-radius: 12px; padding: 14px 18px; border-left: 6px solid var(--c); box-shadow: 0 1px 0 var(--line); }
+  .catch-card p { margin: 4px 0 8px; font-size: 14.5px; color: #333; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 12px; text-decoration: none; padding: 2px 9px; border-radius: 999px; background: var(--cs); color: var(--c); border: 1px solid color-mix(in srgb, var(--c) 30%, transparent); font-variant-numeric: tabular-nums; }
+  .chip:hover { background: var(--c); color: #fff; }
+  .role { align-self: flex-start; display: inline-block; font-weight: 700; color: var(--c); background: var(--cs); padding: 4px 12px; border-radius: 6px; margin-bottom: 18px; }
+  .shape { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; }
+
+  /* compare */
+  table.cmp { border-collapse: separate; border-spacing: 0; width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 14.5px; }
+  table.cmp th, table.cmp td { padding: 12px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  table.cmp tr:last-child td { border-bottom: none; }
+  table.cmp th { background: #faf9f6; font-weight: 600; }
+  .meter { display: flex; gap: 3px; }
+  .meter i { width: 16px; height: 8px; border-radius: 2px; background: var(--line); }
+  .meter i.on { background: var(--c); }
+
+  /* review & calibration */
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 6px 0 24px; flex-wrap: wrap; }
+  .flow .step { background: var(--card); border: 1px solid var(--line); padding: 12px 16px; border-radius: 10px; min-width: 150px; flex: 1; }
+  .flow .arrow { align-self: center; padding: 0 8px; color: var(--muted); font-size: 22px; }
+
+  /* appendix */
+  table.ap { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13.5px; background: var(--card); border: 1px solid var(--line); }
+  table.ap th, table.ap td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; }
+  table.ap th { position: sticky; top: 0; background: #faf9f6; z-index: 1; }
+  table.ap tr:target { background: #fff7d6; }
+  table.ap tr { scroll-margin-top: 56px; }
+  table.ap td code { word-break: break-all; }
+  table.ap th:nth-child(1) { width: 4%; } table.ap th:nth-child(2) { width: 8%; } table.ap th:nth-child(3) { width: 8%; }
+  table.ap th:nth-child(4) { width: 30%; } table.ap th:nth-child(5) { width: 28%; } table.ap th:nth-child(6) { width: 22%; }
+  table.ap td.id { font-weight: 700; white-space: nowrap; }
+  table.ap code { font-size: 12px; background: #f1efe8; padding: 1px 5px; border-radius: 4px; }
+  .tag { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 999px; color: #fff; white-space: nowrap; margin: 1px 0; }
+  .t1 { background: var(--l1); } .t2 { background: var(--l2); } .t3 { background: var(--l3); } .trv { background: var(--rv); } .tcal { background: var(--cal); } .tgray { background: var(--gray); }
+  .note { border-left: 3px solid var(--line); padding: 4px 0 4px 14px; color: var(--muted); font-size: 13.5px; max-width: 90ch; }
+
+  @media (max-width: 900px) {
+    .title-grid, .layer-grid, .two { grid-template-columns: 1fr; }
+    nav.dots { display: none; }
+  }
+  @media print {
+    html { scroll-snap-type: none; }
+    section.slide { min-height: auto; page-break-after: always; }
+    nav.dots { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<nav class="dots" id="dots"></nav>
+
+<!-- 0. Title -->
+<section class="slide" id="s-title" data-t="タイトル">
+  <div class="title-grid">
+    <div>
+      <p class="eyebrow">mesh-net · テストの観点</p>
+      <h1>欠陥はどの篩で<br>止まったか</h1>
+      <p class="lead">シミュレーションは3段の篩。上の段ほど安く細かく内側まで見え、下の段ほど本物に近い。どの段も「その段でしか起こせない条件」を持っていて、そこで上の段をすり抜けた欠陥が止まる。</p>
+      <p class="small">出典は git log（161 コミット）のコミットメッセージ。各例の詳細は末尾の Appendix から参照できます（チップ <span class="chip" style="--c:var(--ink);--cs:#eee">F1</span> をクリック）。</p>
+    </div>
+    <ul class="legend-list">
+      <li><span class="badge b1">①</span><div><h3>*-sim クレート</h3><span class="small">プロトコルを模擬ネットワークで直に回す。内部状態と数を見る。</span></div></li>
+      <li><span class="badge b2">②</span><div><h3>DDIL プロセス内実行</h3><span class="small">本物のノードを、時間で形づけた劣化リンクに載せる。アプリが見たものだけで判定。</span></div></li>
+      <li><span class="badge b3">③</span><div><h3>DDIL netns 実行</h3><span class="small">別プロセス・本物の QUIC・カーネルで同じ約束を確かめる。</span></div></li>
+      <li><span class="badge brv">⟂</span><div><h3>adversarial review</h3><span class="small">篩の網目そのものの穴を突き、見つけた穴を該当する段のテストにする。</span></div></li>
+      <li><span class="badge bcal">≈</span><div><h3>篩の校正</h3><span class="small">止まったものがテスト側の歪みだったケース。網目そのものを直す。</span></div></li>
+    </ul>
+  </div>
+</section>
+
+<!-- 1. Funnel overview -->
+<section class="slide" id="s-funnel" data-t="全体像">
+  <p class="eyebrow">全体像</p>
+  <h2>上から順に、その段でしか起こせない条件が欠陥を止める</h2>
+  <div class="funnel-wrap">
+  <svg class="funnel" viewBox="0 0 1100 640" role="img" aria-label="3段の篩の図">
+    <defs>
+      <pattern id="mesh1" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M0 0H10M0 0V10" stroke="#2f6fdb" stroke-width="1.2" opacity=".55"/></pattern>
+      <pattern id="mesh2" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M0 0H16M0 0V16" stroke="#d98a1c" stroke-width="1.4" opacity=".6"/></pattern>
+      <pattern id="mesh3" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M0 0H22M0 0V22" stroke="#d4553f" stroke-width="1.6" opacity=".6"/></pattern>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#7a4fc9"/></marker>
+      <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8a8a90"/></marker>
+    </defs>
+
+    <!-- axis on the left -->
+    <line x1="60" y1="70" x2="60" y2="560" stroke="#8a8a90" stroke-width="1.5" marker-end="url(#ahg)"/>
+    <text x="40" y="66" font-size="12" fill="#6b6b70" text-anchor="start">速い・決定的・内側が見える</text>
+    <text x="40" y="584" font-size="12" fill="#6b6b70" text-anchor="start">遅い・非決定的・本物に近い</text>
+
+    <!-- population -->
+    <text x="490" y="34" font-size="14" fill="#6b6b70" text-anchor="middle">まだ見つかっていない欠陥</text>
+    <g>
+      <circle cx="330" cy="70" r="8" fill="#2f6fdb"/><circle cx="380" cy="88" r="8" fill="#2f6fdb"/><circle cx="455" cy="62" r="8" fill="#2f6fdb"/>
+      <circle cx="560" cy="84" r="8" fill="#2f6fdb"/><circle cx="640" cy="66" r="8" fill="#2f6fdb"/>
+      <polygon points="420,96 430,78 440,96" fill="#d98a1c"/><polygon points="600,98 610,80 620,98" fill="#d98a1c"/>
+      <rect x="500" y="56" width="15" height="15" fill="#d4553f"/><rect x="680" y="86" width="15" height="15" fill="#d4553f"/>
+      <rect x="350" y="52" width="13" height="13" fill="none" stroke="#a3a3a8" stroke-width="2" transform="rotate(45 356 58)"/>
+    </g>
+
+    <!-- sieve 1 -->
+    <polygon points="200,140 780,140 750,170 230,170" fill="url(#mesh1)" stroke="#2f6fdb" stroke-width="2"/>
+    <circle cx="300" cy="130" r="8" fill="#2f6fdb"/><circle cx="340" cy="130" r="8" fill="#2f6fdb"/><circle cx="380" cy="130" r="8" fill="#2f6fdb"/><circle cx="420" cy="130" r="8" fill="#2f6fdb"/><circle cx="460" cy="130" r="8" fill="#2f6fdb"/>
+    <text x="800" y="140" font-size="16" font-weight="700" fill="#2f6fdb">① *-sim</text>
+    <text x="800" y="160" font-size="13" fill="#333">プロトコルの論理と「数」</text>
+    <text x="800" y="178" font-size="12" fill="#6b6b70">経路・送信回数・収束時間・churn</text>
+
+    <!-- falling -->
+    <path d="M560 175 Q 545 215 540 250" stroke="#d98a1c" stroke-dasharray="3 4" fill="none"/>
+    <path d="M640 175 Q 610 260 590 380" stroke="#d4553f" stroke-dasharray="3 4" fill="none"/>
+    <path d="M500 175 Q 490 330 500 510" stroke="#a3a3a8" stroke-dasharray="3 4" fill="none"/>
+
+    <!-- sieve 2 -->
+    <polygon points="270,280 710,280 685,310 295,310" fill="url(#mesh2)" stroke="#d98a1c" stroke-width="2"/>
+    <polygon points="360,272 370,254 380,272" fill="#d98a1c"/><polygon points="400,272 410,254 420,272" fill="#d98a1c"/><polygon points="440,272 450,254 460,272" fill="#d98a1c"/>
+    <text x="800" y="280" font-size="16" font-weight="700" fill="#d98a1c">② DDIL プロセス内</text>
+    <text x="800" y="300" font-size="13" fill="#333">時間軸の劣化 × 本物のノードスタック</text>
+    <text x="800" y="318" font-size="12" fill="#6b6b70">周期的な接触・帯域制限・遅延と一時停止</text>
+
+    <!-- sieve 3 -->
+    <polygon points="340,420 640,420 620,450 360,450" fill="url(#mesh3)" stroke="#d4553f" stroke-width="2"/>
+    <rect x="410" y="398" width="16" height="16" fill="#d4553f"/><rect x="440" y="398" width="16" height="16" fill="#d4553f"/><rect x="470" y="398" width="16" height="16" fill="#d4553f"/><rect x="500" y="398" width="16" height="16" fill="#d4553f"/>
+    <text x="800" y="420" font-size="16" font-weight="700" fill="#d4553f">③ DDIL netns</text>
+    <text x="800" y="440" font-size="13" fill="#333">本物の QUIC・カーネル・別プロセス</text>
+    <text x="800" y="458" font-size="12" fill="#6b6b70">パケット損失・ハンドシェイク・輻輳窓</text>
+
+    <!-- residue -->
+    <rect x="493" y="518" width="14" height="14" fill="none" stroke="#a3a3a8" stroke-width="2" transform="rotate(45 500 525)"/>
+    <text x="500" y="566" font-size="13" fill="#6b6b70" text-anchor="middle">どの段も起こせない条件 → 本番で初めて出る</text>
+
+    <!-- adversarial review lane -->
+    <rect x="96" y="120" width="76" height="360" rx="10" fill="#efe8fb" stroke="#7a4fc9" stroke-width="1.5"/>
+    <text x="134" y="148" font-size="13" font-weight="700" fill="#7a4fc9" text-anchor="middle">adversarial</text>
+    <text x="134" y="165" font-size="13" font-weight="700" fill="#7a4fc9" text-anchor="middle">review</text>
+    <text x="134" y="200" font-size="11.5" fill="#5a3b99" text-anchor="middle">網目の穴を</text>
+    <text x="134" y="216" font-size="11.5" fill="#5a3b99" text-anchor="middle">突いて</text>
+    <text x="134" y="232" font-size="11.5" fill="#5a3b99" text-anchor="middle">テストで塞ぐ</text>
+    <path d="M172 155 L 212 155" stroke="#7a4fc9" stroke-width="2" marker-end="url(#ah)"/>
+    <path d="M172 435 L 345 435" stroke="#7a4fc9" stroke-width="2" marker-end="url(#ah)"/>
+
+    <!-- calibration note -->
+    <g transform="translate(800,505)">
+      <rect x="0" y="0" width="270" height="74" rx="10" fill="#e5efe8" stroke="#5d7d6a"/>
+      <text x="14" y="24" font-size="13" font-weight="700" fill="#5d7d6a">≈ 篩の校正</text>
+      <text x="14" y="44" font-size="12" fill="#333">止まったのがテスト側の歪み</text>
+      <text x="14" y="62" font-size="12" fill="#333">（モデル・ハーネス・期待値）</text>
+    </g>
+  </svg>
+  </div>
+  <p class="small">形は欠陥の「型」。● 論理・数量 ▲ 時間×スタック ■ 実ネットワーク ◇ どの段も起こせない条件。各段の網目は、自分の型を止め、それ以外を下へ通す。</p>
+</section>
+
+<!-- 2. Layer 1 -->
+<section class="slide" id="s-l1" data-t="① *-sim" style="--c:var(--l1);--cs:var(--l1-soft)">
+  <p class="eyebrow">第1の篩</p>
+  <h2><span class="shape" style="background:var(--l1);border-radius:50%;width:18px;height:18px"></span>① *-sim — プロトコルの論理と「数」を止める</h2>
+  <span class="role">役割：正しさを数値の不変条件で縛る。性能の退行もここで測る。</span>
+  <div class="layer-grid">
+    <div class="facts">
+      <div class="fact"><div class="k">動かすもの</div><div class="v">sans-IO の proto を、離散イベントの模擬ネットワークで直に回す</div></div>
+      <div class="fact"><div class="k">見るもの</div><div class="v">経路表・LSDB・送信回数・収束までの時間（内部状態を直接 assert）</div></div>
+      <div class="fact"><div class="k">起こせる条件</div><div class="v">分断・断続・再起動・並列リンク・100 ノード・proptest の生成配置</div></div>
+      <div class="fact blind"><div class="k">見えないもの</div><div class="v">本物の runtime・キュー・QUIC。時間で形づけた劣化</div></div>
+    </div>
+    <div class="catch">
+      <div class="catch-card"><h3>経路の誤り</h3><p>並列リンクの片方が切れても経路が死んだリンクを指し続ける、TTL で直径が黙って制限される、seq が尽きて更新が止まる。</p><div class="chips"><a class="chip" href="#F1">F1</a></div></div>
+      <div class="catch-card"><h3>設計の性能（churn）</h3><p>1 台の参加で全ペアの約半分が接続先を選び直す。100 ノードで数えて初めて分かり、選び方そのものを置き換えた。</p><div class="chips"><a class="chip" href="#F2">F2</a></div></div>
+      <div class="catch-card"><h3>時間とメッセージ数の退行</h3><p>再起動した相手を約 29 秒知らず 1,450 件を捨てていた → 8〜31 ms。直した後の穴も同じ測り方で見つかる。</p><div class="chips"><a class="chip" href="#F3">F3</a><a class="chip" href="#F4">F4</a></div></div>
+      <div class="catch-card"><h3>人が思いつかない配置</h3><p>proptest が無線範囲 × 移動の短い操作列まで縮めた反例を残す。</p><div class="chips"><a class="chip" href="#F5">F5</a></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- 3. Layer 2 -->
+<section class="slide" id="s-l2" data-t="② DDIL プロセス内" style="--c:var(--l2);--cs:var(--l2-soft)">
+  <p class="eyebrow">第2の篩</p>
+  <h2><span class="shape" style="background:var(--l2);clip-path:polygon(50% 0,100% 100%,0 100%);width:18px;height:18px"></span>② DDIL プロセス内 — 時間軸の劣化 × 本物のスタック</h2>
+  <span class="role">役割：アプリから見た約束が、劣化したリンクの上でも守られるかを行列で判定する。</span>
+  <div class="layer-grid">
+    <div class="facts">
+      <div class="fact"><div class="k">動かすもの</div><div class="v">本物の coordination-node を、メモリ上の「電波」に載せて止めた時間で回す</div></div>
+      <div class="fact"><div class="k">見るもの</div><div class="v">各ノードのアプリが見た transcript だけ。約束の行ごとに met / unmet</div></div>
+      <div class="fact"><div class="k">起こせる条件</div><div class="v">6 シナリオ × 9 プロファイル（帯域・遅延と一時停止・周期的接触・長い不通）</div></div>
+      <div class="fact blind"><div class="k">見えないもの</div><div class="v">パケット損失・ビーコン・本物の QUIC とカーネル。内部状態は見ない</div></div>
+    </div>
+    <div class="catch">
+      <div class="catch-card"><h3>周期 × タイマーの干渉</h3><p>30 秒ごとに 5 秒だけつながるリンクで、再ダイヤルの backoff が周期まで伸びて接触を寝過ごす。①には「周期的な接触」という条件がない。</p><div class="chips"><a class="chip" href="#F6">F6</a></div></div>
+      <div class="catch-card"><h3>細いリンクで破れる約束</h3><p>9,600 bit/s でだけ破れる行を、その場で直さず「既知の unmet」として期待値に記録する。発見そのものを成果物にする。</p><div class="chips"><a class="chip" href="#F7">F7</a></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- 4. Layer 3 -->
+<section class="slide" id="s-l3" data-t="③ DDIL netns" style="--c:var(--l3);--cs:var(--l3-soft)">
+  <p class="eyebrow">第3の篩</p>
+  <h2><span class="shape" style="background:var(--l3);width:18px;height:18px"></span>③ DDIL netns — 本物の QUIC・カーネル・プロセス</h2>
+  <span class="role">役割：②と同じ約束を、メモリ上では作れない現実の振る舞いで確かめる。</span>
+  <div class="layer-grid">
+    <div class="facts">
+      <div class="fact"><div class="k">動かすもの</div><div class="v">ノードごとに別プロセス。Linux network namespace と veth、tc netem で形づけ</div></div>
+      <div class="fact"><div class="k">見るもの</div><div class="v">②と同じ checker。②との差（V2）も比べる</div></div>
+      <div class="fact"><div class="k">起こせる条件</div><div class="v">パケット 10% 損失・ビーコン半分損失・本物のハンドシェイクと輻輳窓</div></div>
+      <div class="fact blind"><div class="k">見えないもの</div><div class="v">再現性（同じシードでも同じにならない）。カーネル由来のノイズが混ざる</div></div>
+    </div>
+    <div class="catch">
+      <div class="catch-card"><h3>ハンドシェイクの順序と時間</h3><p>細いリンクでは片側だけが「つながった」と思って先に切る。最初のパケットが落ちると PTO が伸び、相手の idle timeout が先に来る。</p><div class="chips"><a class="chip" href="#F8">F8</a><a class="chip" href="#F9">F9</a><a class="chip" href="#F10">F10</a></div></div>
+      <div class="catch-card"><h3>輻輳窓より大きい送信</h3><p>大きなメッセージを一度に渡すと ACK が遅れ、窓が最小まで縮んで隣接が落ちる。</p><div class="chips"><a class="chip" href="#F11">F11</a></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- 5. Adversarial review -->
+<section class="slide" id="s-rv" data-t="adversarial review" style="--c:var(--rv);--cs:var(--rv-soft)">
+  <p class="eyebrow">横から入る篩</p>
+  <h2>adversarial review — 網目そのものの穴を突く</h2>
+  <span class="role">役割：テストが見ていない場所を探し、見つけた穴を該当する段の再現テストに変える。</span>
+  <div class="flow">
+    <div class="step"><b>変更を壊しにいく</b><br><span class="small">テストが通っている差分が対象</span></div>
+    <div class="arrow">→</div>
+    <div class="step"><b>再現できたものだけ報告</b><br><span class="small">失敗するテスト・シード・transcript</span></div>
+    <div class="arrow">→</div>
+    <div class="step"><b>その段のテストとして残す</b><br><span class="small">修正前に落ちることを確認</span></div>
+  </div>
+  <div class="two">
+    <div class="catch-card"><h3>①の網目に戻したもの</h3><p>並列リンクのブラックホールなど 4 件、修正直後の LSA 要求の穴。</p><div class="chips"><a class="chip" href="#F1">F1</a><a class="chip" href="#F4">F4</a></div></div>
+    <div class="catch-card"><h3>③の網目に戻したもの</h3><p>遅い経路で dialer が quinn より先に諦める。<b>どのテストも待ち時間を押さえていなかった</b>こと自体も見つけた。</p><div class="chips"><a class="chip" href="#F10">F10</a></div></div>
+  </div>
+  <p class="small" style="margin-top:20px">特徴：直した直後の差分に効く。F3 → F4、F9 → F10 のように、修正が作った新しい穴を同じ段の測り方で捕まえる。</p>
+</section>
+
+<!-- 6. Calibration -->
+<section class="slide" id="s-cal" data-t="篩の校正" style="--c:var(--cal);--cs:var(--cal-soft)">
+  <p class="eyebrow">網目の歪み</p>
+  <h2>篩の校正 — 止まったのはテスト側だった</h2>
+  <span class="role">役割：失敗を製品のバグと決めつけず、モデル・ハーネス・期待値のどれが歪んでいるかを切り分ける。</span>
+  <div class="catch" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+    <div class="catch-card"><h3>モデルの歪み</h3><p>契約テストのモデルが、コピーの残り時間を実際より短く作っていた。エンジンは無変更。</p><div class="chips"><a class="chip" href="#F12">F12</a></div></div>
+    <div class="catch-card"><h3>ハーネスの歪み</h3><p>細いリンクでカーネルの近隣探索がキューに埋もれ、リンクが落ちていた。製品ではなく veth の性質。</p><div class="chips"><a class="chip" href="#F13">F13</a></div></div>
+    <div class="catch-card"><h3>期待値の歪み</h3><p>収束の上限 5 秒は、ハンドシェイクのない②での値にすぎなかった。②と③を比べて判明。</p><div class="chips"><a class="chip" href="#F14">F14</a></div></div>
+    <div class="catch-card"><h3>篩そのものの速さ</h3><p>最適化なしビルドで 30 分。分割と最適化で回せる速さに戻す。</p><div class="chips"><a class="chip" href="#F15">F15</a></div></div>
+  </div>
+</section>
+
+<!-- 7. Compare -->
+<section class="slide" id="s-cmp" data-t="比較">
+  <p class="eyebrow">まとめ</p>
+  <h2>各段のトレードオフ</h2>
+  <p class="lead">上の段で止められるものは上で止める。下の段は「上では起こせない条件」のためにある。</p>
+  <table class="cmp">
+    <tr><th></th><th style="color:var(--l1)">① *-sim</th><th style="color:var(--l2)">② DDIL プロセス内</th><th style="color:var(--l3)">③ DDIL netns</th></tr>
+    <tr><td>本物らしさ</td>
+      <td><div class="meter" style="--c:var(--l1)"><i class="on"></i><i></i><i></i><i></i><i></i></div></td>
+      <td><div class="meter" style="--c:var(--l2)"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></div></td>
+      <td><div class="meter" style="--c:var(--l3)"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></td></tr>
+    <tr><td>内側の見えやすさ</td>
+      <td><div class="meter" style="--c:var(--l1)"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></td>
+      <td><div class="meter" style="--c:var(--l2)"><i class="on"></i><i class="on"></i><i></i><i></i><i></i></div></td>
+      <td><div class="meter" style="--c:var(--l3)"><i class="on"></i><i class="on"></i><i></i><i></i><i></i></div></td></tr>
+    <tr><td>再現性</td><td>シードで完全に再現</td><td>シードで完全に再現</td><td>なし</td></tr>
+    <tr><td>規模</td><td>100 ノードまで</td><td>シナリオの数ノード</td><td>シナリオの数ノード</td></tr>
+    <tr><td>判定</td><td>内部状態を直接 assert</td><td>transcript を checker が判定</td><td>②と同じ checker</td></tr>
+    <tr><td>実行</td><td><code>xtask check</code> / <code>ci</code></td><td><code>xtask ddil</code></td><td><code>xtask ddil-netns</code>（Linux root）</td></tr>
+    <tr><td>止めた型</td><td>● 論理・数量</td><td>▲ 時間 × スタック</td><td>■ 実ネットワーク</td></tr>
+  </table>
+  <p class="small" style="margin-top:12px">メーターは相対的な目安で、計測値ではありません。</p>
+</section>
+
+<!-- 8. Appendix -->
+<section class="appendix" id="appendix" data-t="Appendix">
+  <p class="eyebrow">Appendix</p>
+  <h2>見つかった欠陥の詳細</h2>
+  <p class="note">出典はコミットメッセージ。各行の「どう見つけたか」と数値はそこに書かれた内容で、ここで再現はしていない。<code>git show &lt;hash&gt;</code> で全文が読める。</p>
+  <table class="ap">
+    <thead><tr><th>ID</th><th>段</th><th>コミット</th><th>何が起きていたか</th><th>どう見つけたか</th><th>残った証拠</th></tr></thead>
+    <tbody>
+      <tr id="F1"><td class="id">F1</td><td><span class="tag t1">①</span> <span class="tag trv">review</span></td><td><code>bd1215e</code></td>
+        <td>並列リンクの片方が切れても、経路が次の LSA 更新（最大 <code>lsa_refresh_ms</code>）まで死んだ LinkId を指す。TTL × 減衰で到達直径が黙って制限される。自 LSA の seq が <code>u64::MAX</code> で更新が止まる。</td>
+        <td>シミュレーションへの adversarial review。テスト側でも <code>check_converged</code> が定期 refresh と競合していた。</td>
+        <td><code>losing_one_of_two_parallel_links_moves_the_route_to_the_other</code>、config と seq 枯渇のテスト（修正前に失敗）</td></tr>
+      <tr id="F2"><td class="id">F2</td><td><span class="tag t1">①</span></td><td><code>5296c17</code></td>
+        <td>ID リング上の順位で接続先を選ぶ方式で、1 台の参加が全ペアの約半分の選び直しを起こす（churn）。</td>
+        <td><code>segment.rs</code> の 100 ノードのシミュレーションでリンクの入れ替わりを数えた。Chord 風 finger 方式へ（その後 <code>b73d2f5</code> で「聞こえる近隣に上限まで」へ置き換え）。</td>
+        <td>segment.rs（100 ノード × 20 シード）、finger 定義の proptest</td></tr>
+      <tr id="F3"><td class="id">F3</td><td><span class="tag t1">①</span></td><td><code>5c5ea48</code></td>
+        <td>LSA の flood を逃したノードが、再起動した相手の新しい run を約 29 秒知らず、notification 1,450 件を「古い」として捨てていた。</td>
+        <td><code>requests.rs</code> の直線で、再起動から再び聞こえるまでの時間を測った。<code>LsaRequest</code> で取りに行くようにして 8〜31 ms、捨てるのは 1 件（シード 0〜19）。</td>
+        <td><code>a_restarted_node_is_heard_on_its_channels_right_after_its_first_message_pulls_its_lsa</code></td></tr>
+      <tr id="F4"><td class="id">F4</td><td><span class="tag t1">①</span> <span class="tag trv">review</span></td><td><code>3d66ec6</code></td>
+        <td>F3 の修正の穴。古い run の新しい LSA を持つ中継が答えてしまい、約 1 秒と notification 52 件を失う。</td>
+        <td>F3 への adversarial review。<code>held_run</code> を要求に載せて解消（41〜54 ms、シード 0〜9）。</td>
+        <td><code>a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on</code></td></tr>
+      <tr id="F5"><td class="id">F5</td><td><span class="tag t1">①</span></td><td><code>b73d2f5</code> 以降</td>
+        <td>無線範囲と Detach / Move / Attach の短い操作列で、maximal・収束・配送のどれかが崩れる配置。</td>
+        <td><code>layouts.rs</code> の proptest が生成・縮小した反例。どの修正につながったかはログから追えなかった。</td>
+        <td><code>messaging-sim/tests/layouts.proptest-regressions</code>（2 件）</td></tr>
+      <tr id="F6"><td class="id">F6</td><td><span class="tag t2">②</span></td><td><code>4809b0a</code></td>
+        <td><code>intermittent-5-30</code> で、5 秒のリンクが「短命」扱いで backoff が倍々に伸び、30 秒（＝接触の周期）に達して 180 秒目以降の接触をすべて逃す。</td>
+        <td><code>partition-120s</code> の V1 unmet を追跡。原因は分断ではなく周期 × backoff の干渉。隣接に達したリンクでは backoff を戻すように修正。</td>
+        <td><code>a_static_link_lost_to_range_after_every_short_contact_is_made_again_in_each</code>、V1 1991 ms / L2 1492 ms（シード 1〜3）</td></tr>
+      <tr id="F7"><td class="id">F7</td><td><span class="tag t2">②</span></td><td><code>92b1942</code></td>
+        <td>9,600 bit/s でだけ T2（1/18 runs）、T6（11/18）、L4（nominal 負荷で毎回）が unmet。</td>
+        <td>DDIL 行列を導入して最初に流した結果。直さずに期待値へ記録した。</td>
+        <td><code>harness/ddil-expectations.txt</code></td></tr>
+      <tr id="F8"><td class="id">F8</td><td><span class="tag t3">③</span></td><td><code>1fa7629</code></td>
+        <td>9,600 bit/s でリンクが一度もできない。dialer は自分のハンドシェイク完了で「つながった」とし、acceptor は 3.4 秒以上遅れ、dialer が 4 秒で dead と判定。1326 バイトの MTU probe が 1 秒以上を占め、Hello が他のフレームの後ろで待たされる。</td>
+        <td>netns 実行の <code>limited-9k6</code>。確認バイトの追加、MTU 探索の停止、どのフレームでも dead interval を延ばすように修正。</td>
+        <td>ALPN <code>mesh/2</code> への変更、messaging-sim の網羅テストを 80 シードに</td></tr>
+      <tr id="F9"><td class="id">F9</td><td><span class="tag t3">③</span></td><td><code>49c0331</code></td>
+        <td>acceptor の最初のパケットが落ちると dialer の PTO が約 10 秒に伸び、揺らぎで preamble が Finished より先に着いて捨てられ、acceptor の idle timeout で接続が切れる。</td>
+        <td><code>lossy-100ms</code> でリンクに 58 秒（上限 L7 25.6 秒）。中継で同条件を作ると 128 回に 1 回失敗、quinn の trace で原因を確定。acceptor が先に話すよう修正。</td>
+        <td><code>handshake_order.rs</code>（修正前 5/5 失敗、修正後 5/5 成功）</td></tr>
+      <tr id="F10"><td class="id">F10</td><td><span class="tag t3">③</span> <span class="tag trv">review</span></td><td><code>714559a</code></td>
+        <td>F9 の修正の穴。dialer の待ち時間が 10 秒固定で、往復が約 1.1 秒を超えると quinn がまだ保持している接続を先に諦める。どのテストもこの待ち時間を押さえていなかった。</td>
+        <td>F9 への adversarial review。quinn の idle 判定 max(IDLE_TIMEOUT, 3 PTO) に合わせた。</td>
+        <td><code>a_dial_whose_preamble_is_lost_twice_on_a_slow_path_still_links</code>、<code>a_dial_to_a_trusted_acceptor_that_never_opens_the_stream_ends</code></td></tr>
+      <tr id="F11"><td class="id">F11</td><td><span class="tag t3">③</span></td><td><code>2d0cd72</code></td>
+        <td>輻輳窓より大きいメッセージを一度に quinn に渡し、ACK も遅れる。片道 250 ms で 16〜32 KiB を往復すると 4.6 秒で隣接が落ちる。</td>
+        <td>本物の QUIC での測定。窓に合わせて分割して送るよう修正（最長の沈黙 10.2 秒 → 2.8 秒）。再現テストは messaging-link-quinn 側。</td>
+        <td><code>a_quic_link_250_ms_away_carrying_bodies_larger_than_its_window_both_ways_stays_up</code></td></tr>
+      <tr id="F12"><td class="id">F12</td><td><span class="tag tcal">校正</span></td><td><code>399a26e</code></td>
+        <td>coordination-proto の契約テスト（プロパティ）で T6 がまれに失敗。モデルがコピーの残り時間を実際より短く作っていた。エンジンは無変更。</td>
+        <td>CI とローカルの両方でまれに失敗。モデルを直し、見つかった 2 件を回帰ケースとして残した。</td>
+        <td>7 ステップの単独テスト</td></tr>
+      <tr id="F13"><td class="id">F13</td><td><span class="tag tcal">校正</span> <span class="tag t3">③</span></td><td><code>2d9476d</code></td>
+        <td><code>limited-9k6</code> でリンクが dead で終わる。IPv6 近隣探索の要請がキューの後ろで待ち、エントリが失敗してカーネルがキューを捨てていた。</td>
+        <td>CI のリンク層の記録から判明。ハーネスで MAC と恒久的な近隣エントリを固定。修正後も T2・T6・N2・E5 は unmet のまま。</td>
+        <td>CI run 46389602788、Docker Desktop の特権コンテナでの再生（シード 1）</td></tr>
+      <tr id="F14"><td class="id">F14</td><td><span class="tag tcal">校正</span> <span class="tag t2">②</span><span class="tag t3">③</span></td><td><code>45597f9</code></td>
+        <td>N2 の上限 5 秒は、ハンドシェイクのない②での値にすぎなかった。9,600 bit/s の QUIC ではハンドシェイクだけで約 3.4 秒、③で 7.5 秒。</td>
+        <td>②と③の結果の比較。9,600 bit/s 以下の上限を 12 秒に。</td>
+        <td>checkers.rs の <code>Bounds</code></td></tr>
+      <tr id="F15"><td class="id">F15</td><td><span class="tag tcal">校正</span></td><td><code>76f2981</code> <code>3521fab</code> <code>227d626</code></td>
+        <td>篩自体が遅い。<code>ddil</code> 30 分（最適化なしビルド）、<code>ddil-netns</code> 31〜34 分（キャッシュ未保存）、<code>check</code> に 100 ノードのシミュレーション。</td>
+        <td>CI の所要時間。opt-level 1（あるセルは 117.9 秒 → 46.3 秒）、4 分割、100 ノードを <code>ci</code> だけに。</td>
+        <td>CI ジョブ <code>ddil-cells</code>、<code>ddil-netns</code>、<code>simulations</code></td></tr>
+      <tr id="F16"><td class="id">F16</td><td><span class="tag tgray">デモ</span></td><td><code>b535239</code></td>
+        <td>再起動から 4 秒経っても、ID の小さいノードが相手の定期アナウンスをまだ聞いていない。</td>
+        <td>3 つの meshd を実プロセスで動かすデモスクリプト。篩の外の経路。聞こえたら次のアナウンスを前倒しするよう修正。</td>
+        <td><code>scripts/discovery-demo.sh</code>、<code>hearing_an_unlinked_chosen_peer_brings_the_next_announcement_forward</code></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<script>
+  const sections = [...document.querySelectorAll('section[data-t]')];
+  const nav = document.getElementById('dots');
+  sections.forEach(s => {
+    const a = document.createElement('a');
+    a.href = '#' + s.id; a.dataset.t = s.dataset.t; nav.appendChild(a);
+  });
+  const links = [...nav.children];
+  const mark = () => {
+    const mid = window.scrollY + window.innerHeight / 2;
+    let cur = 0;
+    sections.forEach((s, i) => { if (s.offsetTop <= mid) cur = i; });
+    links.forEach((l, i) => l.classList.toggle('on', i === cur));
+  };
+  window.addEventListener('scroll', mark, { passive: true });
+  mark();
+  document.addEventListener('keydown', e => {
+    if (!['ArrowDown','ArrowUp','PageDown','PageUp'].includes(e.key)) return;
+    const y = window.scrollY + 4;
+    let i = sections.findIndex(s => s.offsetTop + s.offsetHeight > y);
+    if (i < 0) i = sections.length - 1;
+    const next = (e.key === 'ArrowDown' || e.key === 'PageDown') ? Math.min(i + 1, sections.length - 1) : Math.max(i - 1, 0);
+    if (sections[next].id === 'appendix' && next === i) return;
+    e.preventDefault(); sections[next].scrollIntoView({ behavior: 'smooth' });
+  });
+</script>
+</body>
+</html>
