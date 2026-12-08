@@ -24,6 +24,54 @@ an application are its own protobuf messages, generated with its own tools.
 `meshd_client.channel(path, asyncio=True)` is a `grpc.aio` channel for
 `meshd_client.MeshStub`.
 
+## asyncio
+
+`meshd_client.aio` takes and returns the application's protobuf classes: it names
+the types to meshd, encodes and decodes the bodies, and runs the Serve stream.
+Durations are seconds.
+
+    import asyncio
+    from meshd_client.aio import Changed, TaskCancelled, connect
+    from acme_pb2 import Arrived, Drone, GoTo, Progress
+
+    async def go_to(task, goto):                 # one handler per task type
+        await task.progress(Progress(percent=50))
+        if task.cancel_requested:
+            raise TaskCancelled()                # ends it cancelled
+        return Arrived(x=goto.x, y=goto.y)       # ends it OK with this result
+
+    async def serve_drone():
+        async with connect("/run/meshd/meshd.sock") as mesh:
+            async with mesh.serve("drone/7", Drone, {GoTo: go_to}) as serving:
+                while True:                      # publish again, well inside the ttl
+                    await serving.publish(Drone(name="drone/7"), ttl=5)
+                    await asyncio.sleep(1)
+
+    async def fly():
+        async with connect("/run/meshd/meshd.sock") as mesh:
+            async with mesh.subscribe("drone/**", Drone) as events:
+                async for event in events:
+                    if isinstance(event, Changed):
+                        print(event.record.id, event.record.value)
+                        break
+            run = await mesh.run_task("drone/7", GoTo(x=1, y=2), entity=Drone, ttl=30,
+                                      wait=10, feedback=Progress, result=Arrived)
+            async for status in run:
+                print(status.state, status.detail)
+            print(await run.result())
+
+A subscription yields `Changed`, `Deleted`, `Expired`, `Synced` and `Skipped`; a
+record whose type was not among the classes given has `value` None. A handler that
+raises anything else fails its task, and the exception is logged to the logger
+`meshd_client`. `mesh.stub` is the generated stub, for what the module does not wrap.
+
+Every error of meshd is a `MeshError` with its `code` and `message`, raised as the
+subclass of its code: `InvalidArgument`, `NotFound`, `FailedPrecondition`,
+`AlreadyExists`, `ResourceExhausted`, `DeadlineExceeded` or `Unavailable`. A publish
+or update the Serve stream refuses raises the same, and the stream goes on.
+`run.result()` raises `TaskFailed` (with its `cause`) or `TaskCancelled`, both a
+`TaskError` holding the task.
+
 The stubs are generated when the package is built, from the contract of the same
 version of the repository, so a wheel requires the grpcio and protobuf of the
 grpcio-tools that built it or newer. Building needs no `protoc`.

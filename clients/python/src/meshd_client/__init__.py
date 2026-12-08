@@ -16,7 +16,6 @@ import os
 from urllib.parse import quote
 
 import grpc
-from grpc import aio
 from mesh.v1 import mesh_pb2 as pb
 from mesh.v1.mesh_pb2_grpc import MeshStub
 
@@ -38,7 +37,7 @@ def channel(socket_path, *, asyncio=False, options=()):
     target = "unix:" + quote(os.fspath(socket_path), safe="/")
     options = [_AUTHORITY, *options]
     if asyncio:
-        return aio.insecure_channel(target, options=options)
+        return grpc.aio.insecure_channel(target, options=options)
     return grpc.insecure_channel(target, options=options)
 
 
