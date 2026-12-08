@@ -1262,6 +1262,62 @@ async fn a_serve_publish_over_four_mib_ends_the_serve_stream_out_of_range() -> T
     .await
 }
 
+/// `n` distinct task type names.
+fn task_types(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("acme.Task{i}")).collect()
+}
+
+#[tokio::test]
+async fn a_serve_open_of_256_task_types_is_refused_naming_255_and_one_of_255_publishes()
+-> TestResult {
+    with_two_nodes("accepts", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let names = task_types(256);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let refused = Served::start(&mut a, open("drone/a", DRONE, &names))
+            .await
+            .err()
+            .ok_or("a Serve open of 256 task types was answered")?;
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(refused.message().contains("255"), "{refused:?}");
+
+        let mut served = Served::start(&mut a, open("drone/a", DRONE, &names[..255])).await?;
+        match served.next().await? {
+            ServeEvent::Opened(opened) => assert_eq!(opened.accepts.len(), 255),
+            other => return Err(format!("the stream began with {other:?}").into()),
+        }
+        let published = served.publish(&drone()).await?;
+        match served.next().await? {
+            ServeEvent::Published(p) if p.request_id == published => {}
+            other => return Err(format!("a publish was answered with {other:?}").into()),
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_body_over_the_mesh_payload_is_refused_naming_its_bound() -> TestResult {
+    with_two_nodes("over-payload", |mesh| async move {
+        let mut a = mesh.a().await?;
+        let refused = a
+            .publish_entity(pb::PublishEntityRequest {
+                id: "beacon/1".into(),
+                r#type: BEACON.into(),
+                lifetime_ms: LIFETIME_MS,
+                body: vec![0; 70_000],
+                ..pb::PublishEntityRequest::default()
+            })
+            .await
+            .err()
+            .ok_or("a body over the mesh payload was published")?;
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(refused.message().contains("65393 bytes"), "{refused:?}");
+        Ok(())
+    })
+    .await
+}
+
 /// The code of a call's failure; `None` if it was answered.
 fn refused<T>(answered: Result<T, tonic::Status>) -> Option<Code> {
     answered.err().map(|status| status.code())

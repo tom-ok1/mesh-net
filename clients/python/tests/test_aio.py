@@ -9,6 +9,7 @@ import contextlib
 
 import grpc
 import pytest
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.wrappers_pb2 import BoolValue, Int32Value, StringValue
 
 from meshd_client import pb
@@ -448,6 +449,33 @@ def test_serving_an_entity_the_node_serves_already_is_already_exists(meshd):
     assert refused.code == grpc.StatusCode.ALREADY_EXISTS
 
 
+def task_classes(n):
+    """n distinct message classes, as an application with n task types has."""
+    file = descriptor_pb2.FileDescriptorProto(name="many_tasks.proto", package="many")
+    for i in range(n):
+        file.message_type.add(name=f"Task{i}")
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(file)
+    return [message_factory.GetMessageClass(pool.FindMessageTypeByName(f"many.Task{i}"))
+            for i in range(n)]
+
+
+def test_serving_256_task_types_is_invalid_argument_naming_255(meshd):
+    async def nothing(task, spec):
+        return None
+
+    async def test():
+        async with connect(meshd.socket) as mesh:
+            with pytest.raises(InvalidArgument) as refused:
+                async with mesh.serve("counter/1", StringValue,
+                                      {c: nothing for c in task_classes(256)}):
+                    pass
+        return refused.value
+
+    refused = run(test())
+    assert "255" in refused.message, refused.message
+
+
 def test_a_refused_publish_raises_and_the_stream_goes_on(meshd):
     async def nothing(task, spec):
         return None
@@ -455,11 +483,12 @@ def test_a_refused_publish_raises_and_the_stream_goes_on(meshd):
     async def test():
         async with connect(meshd.socket) as mesh:
             async with mesh.serve("counter/1", StringValue, {Int32Value: nothing}) as serving:
-                with pytest.raises(InvalidArgument):
+                with pytest.raises(InvalidArgument) as refused:
                     await serving.publish(StringValue(value="x" * 70_000), ttl=60)
-                return await serving.publish(StringValue(value="small"), ttl=60)
+                return refused.value, await serving.publish(StringValue(value="small"), ttl=60)
 
-    published = run(test())
+    refused, published = run(test())
+    assert "65393 bytes" in refused.message, refused.message
     assert (published.value, published.accepts) == (StringValue(value="small"), (Int32Value,))
 
 

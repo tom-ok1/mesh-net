@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
+use coordination_proto::wire::MAX_ACCEPTS;
 pub use coordination_proto::{
     Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
     EntityRecord, EntityType, Event, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern,
@@ -860,6 +861,9 @@ impl Driver {
     ) -> Result<OpenedServer, Error> {
         if self.served.contains_key(&id) {
             return Err(Error::AlreadyServed);
+        }
+        if kinds.len() > MAX_ACCEPTS {
+            return Err(Error::Publish(PublishError::TooManyKinds));
         }
         let (offers, received) = mpsc::unbounded_channel();
         let mut handed = BTreeSet::new();
