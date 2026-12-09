@@ -33,6 +33,21 @@
 //! queue full: a second at 10 Mbit/s), and no more than one datagram in fifty dropped
 //! below it, the loss BBR tolerates. At 100 Mbit/s late by 25 ms the limit counts the
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
+//!
+//! Every play on a path without jitter also holds the sending end to what it declares
+//! lost against what the path took: a datagram declared lost that arrived is sent
+//! twice and read as congestion, and shows in no measure of what arrives but the
+//! goodput. It may declare what the path took and one in fifty of the datagrams it
+//! carried more, and at least four fifths of what the path took. Such a path delivers
+//! in order, so quinn's thresholds cannot declare there what arrived; the check
+//! catches declarations with no loss behind them, from the handling of
+//! acknowledgements or the host, and a sender that stops counting. With jitter quinn's
+//! thresholds declare lost what arrives reordered: on the path late by 100 ms with a
+//! jitter of a fifth and one datagram in ten lost, some three times what the path
+//! takes, which a test of that path fails on until quinn's thresholds adapt. There the link is held to what it
+//! carries today, 100 kB/s and more, where quinn's Cubic carries some 16 kB/s, to
+//! dropping no more than half of what it sends into the delay's limit, and to
+//! declaring at least four fifths of what the path took.
 
 pub mod netem;
 
@@ -148,6 +163,10 @@ struct Seen {
     longest_wait: Duration,
     drops: u64,
     warming_drops: u64,
+    /// The datagrams the loss of the shape took, warm-up included.
+    lost_by_chance: u64,
+    /// The packets the sending end declared lost, warm-up included.
+    declared_lost: u64,
     frames: u64,
     frame_bytes: u64,
     worst_latency: Duration,
@@ -187,11 +206,13 @@ impl std::fmt::Display for Seen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
+            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), {} lost by chance, {} declared lost by the sender, mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
             self.deepest_queue,
             self.longest_wait.as_secs_f64(),
             self.drops,
             self.warming_drops,
+            self.lost_by_chance,
+            self.declared_lost,
             self.mean_datagram(),
             self.mean_latency().as_secs_f64(),
             self.worst_latency.as_secs_f64(),
@@ -268,6 +289,7 @@ impl Direction {
             return;
         }
         if self.shape.loss_permille > 0 && self.next_random() % 1_000 < self.shape.loss_permille {
+            self.seen.lost_by_chance += 1;
             return;
         }
         let waits = self.busy_until.saturating_sub(now);
@@ -389,7 +411,8 @@ fn play(shape: Shape, warm_up: Duration, length: Duration) -> TestResult<Seen> {
 }
 
 /// As [`play`], with a send window of `send_window` bytes at both ends (the default
-/// if `None`) and frames of `frame_len` bytes.
+/// if `None`) and frames of `frame_len` bytes. Every play also holds the sender to
+/// [`declares_lost_only_what_the_path_lost`].
 fn play_with(
     shape: Shape,
     send_window: Option<u64>,
@@ -397,7 +420,45 @@ fn play_with(
     warm_up: Duration,
     length: Duration,
 ) -> TestResult<Seen> {
+    let seen = measure_play(shape, send_window, frame_len, warm_up, length)?;
+    declares_lost_only_what_the_path_lost(&shape, &seen);
+    Ok(seen)
+}
+
+/// As [`play_with`], held to nothing: what the ignored measurements tabulate.
+fn measure_play(
+    shape: Shape,
+    send_window: Option<u64>,
+    frame_len: usize,
+    warm_up: Duration,
+    length: Duration,
+) -> TestResult<Seen> {
     runtime()?.block_on(play_on(shape, send_window, frame_len, warm_up, length))
+}
+
+/// A datagram the sender declares lost and the path delivered is sent twice and
+/// read as congestion, and no measure of what arrives shows it. The sender may
+/// declare lost what the path dropped or lost, and one in fifty of the datagrams it
+/// carried more: on 2 cores the test's threads stall and the host drops datagrams the
+/// relay never counts. It declares at least four fifths of what the path took, so a
+/// sender that stops counting its losses fails. A path with jitter is held to the
+/// first only by
+/// `on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took`.
+fn declares_lost_only_what_the_path_lost(shape: &Shape, seen: &Seen) {
+    if shape.jitter.is_zero() {
+        declared_lost_only_what_the_path_took(seen);
+    }
+}
+
+fn declared_lost_only_what_the_path_took(seen: &Seen) {
+    let lost = seen.drops + seen.warming_drops + seen.lost_by_chance;
+    assert!(seen.declared_lost <= lost + seen.datagrams / 50, "{seen}");
+    declared_lost_what_the_path_took(seen);
+}
+
+fn declared_lost_what_the_path_took(seen: &Seen) {
+    let lost = seen.drops + seen.warming_drops + seen.lost_by_chance;
+    assert!(seen.declared_lost * 5 >= lost * 4, "{seen}");
 }
 
 async fn play_on(
@@ -417,6 +478,7 @@ async fn play_on(
     let back = RefCell::new(Direction::new(shape, 0xd1b5_4a32_d192_ed03));
     let clock = Clock::default();
     let delivered = RefCell::new(Seen::default());
+    let declared_lost = Cell::new(0);
     let link = async {
         let (dialed, accepted) = tokio::time::timeout(PATIENCE, async {
             tokio::join!(a.connect(&relay_addr), b.accept())
@@ -466,6 +528,7 @@ async fn play_on(
             () = until(&clock, length) => Ok(()),
         };
         ran?;
+        declared_lost.set(at_a.sender.sample().map_or(0, |sample| sample.lost_packets));
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::select! {
@@ -481,6 +544,7 @@ async fn play_on(
         total_latency: delivered.total_latency,
         by_second: delivered.by_second,
         measured: length.saturating_sub(warm_up),
+        declared_lost: declared_lost.get(),
         ..carried
     })
 }
@@ -855,13 +919,27 @@ fn on_a_path_late_by_a_second_a_backlogged_link_carries_its_send_window_each_rou
 }
 
 #[test]
+fn on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took()
+-> TestResult {
+    let seen = play(
+        Shape::lossy(Duration::from_millis(100), 100),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    declared_lost_only_what_the_path_took(&seen);
+    Ok(())
+}
+
+#[test]
 fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestResult {
     let seen = play(
         Shape::lossy(Duration::from_millis(100), 100),
         Duration::from_secs(3),
         Duration::from_secs(9),
     )?;
-    assert!(seen.goodput() >= 10_000, "{seen}");
+    assert!(seen.goodput() >= 100_000, "{seen}");
+    assert!(seen.drops * 2 <= seen.datagrams, "{seen}");
+    declared_lost_what_the_path_took(&seen);
     Ok(())
 }
 
@@ -884,7 +962,7 @@ type Measured = (&'static str, Shape, Option<u64>, usize, Duration, Duration);
 fn measure(file: &str, paths: &[Measured]) -> TestResult {
     let mut table = String::new();
     for &(name, shape, send_window, frame_len, warm_up, measured) in paths {
-        let seen = play_with(shape, send_window, frame_len, warm_up, warm_up + measured)?;
+        let seen = measure_play(shape, send_window, frame_len, warm_up, warm_up + measured)?;
         let share = shape.rate_bps.map_or_else(String::new, |rate| {
             let millis = u64::try_from(seen.measured.as_millis()).unwrap_or(u64::MAX);
             let overhead = u64::try_from(WIRE_OVERHEAD).unwrap_or(0);
@@ -1158,7 +1236,7 @@ fn measure_beside_stock_quic() -> TestResult {
         let (warm_up, length) = (Duration::from_secs(3), Duration::from_secs(12));
         let mut runs = vec![(
             "the link",
-            play_with(shape, None, FULL_FRAME, warm_up, length)?,
+            measure_play(shape, None, FULL_FRAME, warm_up, length)?,
         )];
         for (stack, stock) in [
             ("quinn Cubic", Stock::Cubic),
