@@ -41,13 +41,14 @@
 //! carried more, and at least four fifths of what the path took. Such a path delivers
 //! in order, so quinn's thresholds cannot declare there what arrived; the check
 //! catches declarations with no loss behind them, from the handling of
-//! acknowledgements or the host, and a sender that stops counting. With jitter quinn's
-//! thresholds declare lost what arrives reordered: on the path late by 100 ms with a
-//! jitter of a fifth and one datagram in ten lost, some three times what the path
-//! takes, which a test of that path fails on until quinn's thresholds adapt. There the link is held to what it
-//! carries today, 100 kB/s and more, where quinn's Cubic carries some 16 kB/s, to
-//! dropping no more than half of what it sends into the delay's limit, and to
-//! declaring at least four fifths of what the path took.
+//! acknowledgements or the host, and a sender that stops counting. With jitter, quinn's
+//! default thresholds (three packets, 9/8 of a round trip) declare lost what arrives
+//! reordered, some three times what the path takes on the path late by 100 ms with a
+//! jitter of a fifth; the link sets no packet threshold and 3/2 of a round trip, and
+//! two tests hold that path, with and without one datagram in ten lost, to the same
+//! bounds. The path with losses is also held to 100 kB/s and more, where quinn's Cubic
+//! carries some 16 kB/s, and to dropping no more than half of what it sends into the
+//! delay's limit.
 
 pub mod netem;
 
@@ -457,8 +458,8 @@ fn measure_play(
 /// carried more: on 2 cores the test's threads stall and the host drops datagrams the
 /// relay never counts. It declares at least four fifths of what the path took, so a
 /// sender that stops counting its losses fails. A path with jitter is held to the
-/// first only by
-/// `on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took`.
+/// first only by `on_a_path_with_jitter_alone_a_backlogged_link_declares_lost_only_what_the_path_took`
+/// and `on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took`.
 fn declares_lost_only_what_the_path_lost(shape: &Shape, seen: &Seen) {
     if shape.jitter.is_zero() {
         declared_lost_only_what_the_path_took(seen);
@@ -1255,6 +1256,73 @@ fn separated_paths() -> Vec<Measured> {
 #[ignore = "measures the jitter-and-loss path taken apart into paced_path_separated.txt of the target's tmp directory; two minutes"]
 fn measure_separated() -> TestResult {
     measure("paced_path_separated.txt", &separated_paths())
+}
+
+/// The paths of a DDIL link: slow, late, reordered, lossy, and the limit of the
+/// delay alone, each with how long it warms up and is then measured.
+fn ddil_paths() -> Vec<(&'static str, Shape, Duration, Duration)> {
+    let secs = Duration::from_secs;
+    vec![
+        ("9 600 bit/s", Shape::rate(9_600), secs(12), secs(30)),
+        ("64 kbit/s", Shape::rate(64_000), secs(10), secs(20)),
+        (
+            "64 kbit/s, 250 ms one way, 10% lost",
+            Shape {
+                rate_bps: Some(64_000),
+                ..Shape::losing(Duration::from_millis(250), 100)
+            },
+            secs(10),
+            secs(20),
+        ),
+        (
+            "100 ms, the limit only",
+            Shape::late(Duration::from_millis(100)),
+            secs(5),
+            secs(15),
+        ),
+        (
+            "100 ms +-20%, 10% lost",
+            Shape::lossy(Duration::from_millis(100), 100),
+            secs(5),
+            secs(15),
+        ),
+        (
+            "1 s +-20%",
+            Shape::lossy(Duration::from_secs(1), 0),
+            secs(10),
+            secs(20),
+        ),
+        (
+            "1 s, 30% lost",
+            Shape::losing(Duration::from_secs(1), 300),
+            secs(10),
+            secs(20),
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "measures the link beside quinn's Cubic and BBR on the DDIL paths into paced_path_ddil_stock.txt of the target's tmp directory; ten minutes"]
+fn measure_ddil_beside_stock() -> TestResult {
+    let mut table = String::new();
+    for (name, shape, warm_up, measured) in ddil_paths() {
+        let length = warm_up + measured;
+        let mut runs = vec![(
+            "the link",
+            measure_play(shape, None, FRAME, warm_up, length)?,
+        )];
+        for (stack, stock) in [("quinn Cubic", Stock::Cubic), ("quinn BBR", Stock::Bbr)] {
+            runs.push((stack, play_stock(shape, stock, FRAME, warm_up, length)?));
+        }
+        for (stack, seen) in runs {
+            writeln!(table, "{name}, {stack}: {seen}")?;
+        }
+    }
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("paced_path_ddil_stock.txt"),
+        table,
+    )?;
+    Ok(())
 }
 
 /// The paths with room the link is held on, by name.
