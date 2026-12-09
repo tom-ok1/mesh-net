@@ -36,7 +36,7 @@ const CEILING_GAIN: u128 = 2;
 
 const ONE_LOST_IN: u128 = 10;
 
-const DEVIATIONS_AT_A_ROUND: u128 = 4;
+const DEVIATIONS_AT_A_ROUND: u128 = 5;
 
 const DEVIATIONS_AT_A_LOSS: u128 = 6;
 
@@ -272,22 +272,19 @@ fn stands_out(lost: u64, delivered: u64, deviations: u128) -> bool {
 #[derive(Debug, Clone, Copy, Default)]
 struct Recent {
     lost: u32,
-    count: u32,
 }
 
 impl Recent {
     fn push(&mut self, lost: bool) {
         self.lost = (self.lost << 1) | u32::from(lost);
-        self.count = self.count.saturating_add(1);
     }
 
     fn excessive(self) -> bool {
-        self.count >= u32::BITS
-            && stands_out(
-                u64::from(self.lost.count_ones()),
-                u64::from(self.lost.count_zeros()),
-                DEVIATIONS_AT_A_LOSS,
-            )
+        stands_out(
+            u64::from(self.lost.count_ones()),
+            u64::from(self.lost.count_zeros()),
+            DEVIATIONS_AT_A_LOSS,
+        )
     }
 }
 
@@ -546,8 +543,7 @@ impl QueueDelay {
                 self.window = u64::try_from(kept)
                     .unwrap_or(u64::MAX)
                     .max(self.least_window());
-                self.last_cut = Some(now);
-                self.rate_at_cut = self.rate();
+                self.cut_at(now);
             }
         } else if self.doubling {
             self.window = self.window.saturating_add(acked);
@@ -572,6 +568,10 @@ impl QueueDelay {
             .max(self.least_window());
         self.window = self.window.min(carried);
         self.doubling = false;
+        self.cut_at(now);
+    }
+
+    fn cut_at(&mut self, now: Instant) {
         self.last_cut = Some(now);
         self.rate_at_cut = self.rate();
         self.losses = Losses::default();
@@ -1432,6 +1432,8 @@ mod tests {
             (MBIT_S_10, 10),
             (MBIT_S_100, 50),
             (MBIT_S_100, 20),
+            (MBIT_S_100, 10),
+            (MBIT_S_100, 5),
         ] {
             let round_trip = Duration::from_millis(round_trip_ms);
             let datagrams = rate * 60 / MTU;
@@ -1526,5 +1528,50 @@ mod tests {
         let mut now = start + Duration::from_secs(5);
         let again = rounds_of(&mut controller, &mut now, 100_000, 3);
         assert!(again.iter().all(|&(_, doubling)| doubling), "{again:?}");
+    }
+
+    fn lose_at_1_mbit_s(path: &mut Path, datagrams: u64) {
+        path.sent += Duration::from_nanos(MTU * 1_000_000_000 / MBIT_S_1);
+        path.acked_at = path.sent + Duration::from_millis(200);
+        path.controller
+            .on_congestion_event(path.acked_at, path.sent, false, datagrams * MTU);
+    }
+
+    #[test]
+    fn at_1_mbit_s_one_declaration_of_14_datagrams_lost_cuts_the_window() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        lose_at_1_mbit_s(&mut path, 14);
+        assert!(path.controller.last_cut.is_some());
+    }
+
+    #[test]
+    fn at_1_mbit_s_after_a_cut_for_losses_one_more_loss_does_not_cut_again() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        for _ in 0..14 {
+            lose_at_1_mbit_s(&mut path, 1);
+        }
+        let cut = path.controller.last_cut.unwrap();
+        path.sent = cut + Duration::from_millis(10);
+        path.acked_at = path.sent + Duration::from_millis(200);
+        path.lose();
+        assert_eq!(path.controller.last_cut, Some(cut));
+    }
+
+    #[test]
+    fn at_1_mbit_s_after_a_cut_for_delay_losses_from_before_it_and_one_more_do_not_cut_again() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        for _ in 0..13 {
+            lose_at_1_mbit_s(&mut path, 1);
+        }
+        assert!(path.controller.last_cut.is_none());
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(710), 1);
+        let cut = path.controller.last_cut.unwrap();
+        path.sent = cut + Duration::from_millis(10);
+        path.acked_at = path.sent + Duration::from_millis(200);
+        path.lose();
+        assert_eq!(path.controller.last_cut, Some(cut));
     }
 }
