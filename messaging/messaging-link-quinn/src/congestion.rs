@@ -34,7 +34,9 @@ const FLAT_ROUNDS: u32 = 3;
 
 const CEILING_GAIN: u128 = 2;
 
-const LOSS_SHARE_TOLERATED: u64 = 5;
+const ONE_LOST_IN: u128 = 10;
+
+const DEVIATIONS: u128 = 4;
 
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
@@ -213,6 +215,7 @@ struct Round {
     most: Duration,
     samples: u32,
     most_in_flight: u64,
+    held_back: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -252,9 +255,10 @@ impl Losses {
     }
 
     fn excessive(&self) -> bool {
-        self.sampled()
-            && self.lost.saturating_mul(LOSS_SHARE_TOLERATED)
-                > self.lost.saturating_add(self.delivered)
+        let counted = u128::from(self.lost) + u128::from(self.delivered);
+        let above = (u128::from(self.lost) * ONE_LOST_IN).saturating_sub(counted);
+        let variance = counted * (ONE_LOST_IN - 1) * DEVIATIONS * DEVIATIONS;
+        self.sampled() && above.saturating_mul(above) > variance
     }
 }
 
@@ -409,7 +413,14 @@ impl QueueDelay {
         }
     }
 
-    fn count_round(&mut self, now: Instant, sent: Instant, round_trip: Duration, in_flight: u64) {
+    fn count_round(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        round_trip: Duration,
+        in_flight: u64,
+        held_back: bool,
+    ) {
         let fresh = Round {
             started: now,
             delivered: self.delivered,
@@ -418,8 +429,10 @@ impl QueueDelay {
             most: round_trip,
             samples: 1,
             most_in_flight: in_flight,
+            held_back,
         };
         let mut ended = None;
+
         match &mut self.round {
             None => self.round = Some(fresh),
             Some(round) if sent >= round.started => {
@@ -439,7 +452,7 @@ impl QueueDelay {
                 }
                 ended = Some((
                     carried,
-                    round.most_in_flight.saturating_mul(2) >= self.window,
+                    round.held_back && round.most_in_flight.saturating_mul(2) >= self.window,
                 ));
                 self.previous_round = Some(*round);
                 self.round = Some(fresh);
@@ -449,8 +462,10 @@ impl QueueDelay {
                 round.most = round.most.max(round_trip);
                 round.samples = round.samples.saturating_add(1);
                 round.most_in_flight = round.most_in_flight.max(in_flight);
+                round.held_back |= held_back;
             }
         }
+
         if let Some((carried, limited)) = ended {
             self.round_ended(carried, limited);
         }
@@ -478,7 +493,7 @@ impl QueueDelay {
             .in_flight
             .saturating_add(self.delivered.saturating_sub(self.delivered_at_batch));
         self.delivered_at_batch = self.delivered;
-        self.count_round(now, sent, round_trip, in_flight);
+        self.count_round(now, sent, round_trip, in_flight, acked > 0);
         let at_rate = self.standing_at_rate();
         let (observed, target) = at_rate.map_or(
             (round_trip, LEAST_TARGET.max(least / 2)),
@@ -1305,5 +1320,93 @@ mod tests {
         let last = *windows.last().unwrap();
         assert!(last <= CEILING_40 + MTU, "{windows:?}");
         assert!(last >= 40 * MTU, "{windows:?}");
+    }
+
+    fn rounds_of(
+        controller: &mut QueueDelay,
+        now: &mut Instant,
+        wanted: u64,
+        rounds: u32,
+    ) -> Vec<(u64, bool)> {
+        let round_trip = Duration::from_millis(200);
+        let mut windows = Vec::new();
+        for _ in 0..rounds {
+            let room = controller.window() / MTU;
+            let sent = wanted.min(room).max(1);
+            let app_limited = wanted <= room;
+            let gap = round_trip / u32::try_from(sent).unwrap();
+            for index in 0..sent {
+                controller.on_sent(*now + gap * u32::try_from(index).unwrap(), MTU, index);
+            }
+            for index in 0..sent {
+                let at = *now + gap * u32::try_from(index).unwrap();
+                controller.acked(at, MTU, app_limited);
+                controller.on_end_acks(
+                    at + round_trip,
+                    (sent - index - 1) * MTU,
+                    app_limited,
+                    None,
+                );
+            }
+            *now += round_trip;
+            windows.push((controller.window() / MTU, controller.doubling));
+        }
+        windows
+    }
+
+    #[test]
+    fn a_flow_that_sends_less_than_its_window_for_rounds_doubles_once_it_has_a_backlog() {
+        let mut now = Path::new().sent;
+        let mut controller = QueueDelay::new(MTU, Arc::default());
+        let steady = rounds_of(&mut controller, &mut now, 20, 15);
+        let backlog = rounds_of(&mut controller, &mut now, 100_000, 6);
+        let (window, _) = *backlog.last().unwrap();
+        assert!(window >= 20 * 16, "{steady:?} {backlog:?}");
+    }
+
+    #[test]
+    fn at_1_and_10_mbit_s_random_losses_of_one_datagram_in_ten_cut_the_window_at_most_once_in_a_minute()
+     {
+        for (rate, datagrams) in [(MBIT_S_1, 6_000), (MBIT_S_10, 60_000)] {
+            let mut cuts = 0;
+            for seed in 0..16 {
+                let mut chance = Seeded(seed);
+                let mut path = Path::new();
+                path.carry(rate, MTU, Duration::from_millis(200), 400);
+                let gap = Duration::from_nanos(MTU * 1_000_000_000 / rate);
+                let mut last = path.controller.last_cut;
+                for _ in 0..datagrams {
+                    path.sent += gap;
+                    path.acked_at = path.sent + Duration::from_millis(200);
+                    if chance.below(10) == 0 {
+                        path.controller
+                            .on_congestion_event(path.acked_at, path.sent, false, MTU);
+                    } else {
+                        path.controller.acked(path.sent, MTU, false);
+                        path.controller.on_end_acks(path.acked_at, 0, false, None);
+                    }
+                    if path.controller.last_cut != last {
+                        cuts += 1;
+                        last = path.controller.last_cut;
+                    }
+                }
+            }
+            assert!(cuts <= 16, "{cuts} cuts in 16 minutes at {rate} B/s");
+        }
+    }
+
+    #[test]
+    fn after_persistent_congestion_a_window_limited_flight_doubles_again_whatever_it_carried_before()
+     {
+        let mut now = Path::new().sent;
+        let mut controller = QueueDelay::new(MTU, Arc::default());
+        rounds_of(&mut controller, &mut now, 100_000, 3);
+        let start = now;
+        let windows = carry_at_most(&mut controller, start, 400, 12);
+        assert!(!controller.doubling, "{windows:?}");
+        controller.on_congestion_event(start + Duration::from_secs(4), start, true, MTU);
+        let mut now = start + Duration::from_secs(5);
+        let again = rounds_of(&mut controller, &mut now, 100_000, 3);
+        assert!(again.iter().all(|&(_, doubling)| doubling), "{again:?}");
     }
 }
