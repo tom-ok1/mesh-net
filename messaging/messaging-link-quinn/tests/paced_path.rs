@@ -33,6 +33,9 @@
 //! queue full: a second at 10 Mbit/s), and no more than one datagram in fifty dropped
 //! below it, the loss BBR tolerates. At 100 Mbit/s late by 25 ms the limit counts the
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
+//! At 10 Mbit/s late by 25 ms behind a buffer of 8 datagrams, a fifth of what the
+//! round trip carries, the queue that a link fills shows less delay than a link reads
+//! as a queue; there it is held to the same, by the losses.
 
 pub mod netem;
 
@@ -64,7 +67,7 @@ const FRAMING: usize = 4;
 const STAMP: usize = 8;
 const MAX_DATAGRAM: usize = 2_048;
 
-/// What the limit of [`NETEM_LIMIT`] packets counts.
+/// What the limit of packets, [`NETEM_LIMIT`] unless a shape says, counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Limit {
     /// Every datagram the direction holds, those in the delay too, as netem counts.
@@ -82,6 +85,7 @@ struct Shape {
     jitter: Duration,
     loss_permille: u64,
     limit: Limit,
+    limit_packets: usize,
 }
 
 impl Shape {
@@ -91,6 +95,7 @@ impl Shape {
         jitter: Duration::ZERO,
         loss_permille: 0,
         limit: Limit::Netem,
+        limit_packets: NETEM_LIMIT,
     };
 
     fn rate(rate_bps: u64) -> Self {
@@ -127,6 +132,13 @@ impl Shape {
         Self {
             limit: Limit::Bottleneck,
             ..self
+        }
+    }
+
+    fn bottleneck_of(self, packets: usize) -> Self {
+        Self {
+            limit_packets: packets,
+            ..self.bottleneck()
         }
     }
 
@@ -259,7 +271,7 @@ impl Direction {
             Limit::Netem => self.delayed.len(),
             Limit::Bottleneck => self.leaving.len(),
         };
-        if held >= NETEM_LIMIT {
+        if held >= self.shape.limit_packets {
             if measuring {
                 self.seen.drops += 1;
             } else {
@@ -839,6 +851,15 @@ fn on_100_mbit_s_late_by_25_ms_behind_a_bottleneck_a_backlogged_link_fills_the_r
 -> TestResult {
     let seen = full_frames(behind_a_bottleneck(100_000_000, 25))?;
     fills_the_rate_every_second(&seen, 100_000_000);
+    Ok(())
+}
+
+#[test]
+fn on_10_mbit_s_late_by_25_ms_behind_a_bottleneck_of_8_packets_a_backlogged_link_fills_the_rate_every_second()
+-> TestResult {
+    let seen =
+        full_frames(Shape::rate_late(10_000_000, Duration::from_millis(25)).bottleneck_of(8))?;
+    fills_the_rate_every_second(&seen, 10_000_000);
     Ok(())
 }
 

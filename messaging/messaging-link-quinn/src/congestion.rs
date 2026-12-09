@@ -26,6 +26,16 @@ const ROUND_SAMPLES: u32 = 8;
 
 const SHARE_GROWN_WITHOUT_QUEUE: u64 = 8;
 
+const QUEUE_SHARE_OF_LEAST: u32 = 4;
+
+const QUEUE_SHARE_OF_LEAST_WHEN_DENSELY_LOST: u32 = 16;
+
+const DATAGRAMS_A_LOSS_IS_DENSE_IN: u128 = 50;
+
+const KEPT_OF_A_DENSELY_LOST_WINDOW_NUMERATOR: u64 = 7;
+
+const KEPT_OF_A_DENSELY_LOST_WINDOW_DENOMINATOR: u64 = 10;
+
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 #[derive(Debug, Default)]
@@ -204,6 +214,7 @@ struct Round {
     least: Duration,
     most: Duration,
     samples: u32,
+    lost: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +233,7 @@ pub(crate) struct QueueDelay {
     rate_at_cut: u64,
     round: Option<Round>,
     previous_round: Option<Round>,
+    round_before: Option<Round>,
     carried: [Carried; ROUNDS_OF_RATE],
     next_rate: usize,
 }
@@ -244,6 +256,7 @@ impl QueueDelay {
             rate_at_cut: 0,
             round: None,
             previous_round: None,
+            round_before: None,
             carried: [Carried::default(); ROUNDS_OF_RATE],
             next_rate: 0,
         }
@@ -302,10 +315,18 @@ impl QueueDelay {
         let previous = self
             .previous_round
             .filter(|previous| previous.samples >= ROUND_SAMPLES)?;
-        Some(round.least).filter(|&least| least >= previous.most)
+        let climbing = self
+            .round_before
+            .is_some_and(|before| previous.most > before.most);
+        Some(round.least)
+            .filter(|&least| least >= previous.most && (climbing || self.densely_lost()))
     }
 
     fn elevated(&self) -> bool {
+        self.queued_above(QUEUE_SHARE_OF_LEAST)
+    }
+
+    fn queued_above(&self, share_of_least: u32) -> bool {
         match (
             self.least_round_trip,
             self.standing_at_rate(),
@@ -316,7 +337,7 @@ impl QueueDelay {
                     .risen_this_round()
                     .filter(|_| self.doubling)
                     .map_or(standing, |round| round.max(standing));
-                queued > least + noise.max(least / 4)
+                queued > least + noise.max(least / share_of_least)
             }
             _ => false,
         }
@@ -330,6 +351,7 @@ impl QueueDelay {
             least: round_trip,
             most: round_trip,
             samples: 1,
+            lost: 0,
         };
         match &mut self.round {
             None => self.round = Some(fresh),
@@ -345,6 +367,7 @@ impl QueueDelay {
                     *slot = carried;
                 }
                 self.next_rate = (self.next_rate + 1) % ROUNDS_OF_RATE;
+                self.round_before = self.previous_round;
                 self.previous_round = Some(*round);
                 self.round = Some(fresh);
             }
@@ -406,6 +429,15 @@ impl QueueDelay {
         }
     }
 
+    fn densely_lost(&self) -> bool {
+        let (Some(round), Some(previous)) = (self.round, self.previous_round) else {
+            return false;
+        };
+        let lost = u128::from(round.lost) + u128::from(previous.lost);
+        let delivered = u128::from(self.delivered.saturating_sub(previous.delivered));
+        lost > u128::from(self.mtu) && lost * DATAGRAMS_A_LOSS_IS_DENSE_IN > delivered + lost
+    }
+
     fn overflowed(&mut self, now: Instant) {
         let least = self.least_round_trip.unwrap_or_default();
         let carried = u128::from(self.rate()) * least.as_nanos() / NANOS_PER_SECOND;
@@ -458,12 +490,24 @@ impl Controller for QueueDelay {
         lost_bytes: u64,
     ) {
         self.in_flight = self.in_flight.saturating_sub(lost_bytes);
+        if let Some(round) = &mut self.round {
+            round.lost = round.lost.saturating_add(lost_bytes);
+        }
         if is_persistent_congestion {
             self.window = self.least_window();
             self.doubling = true;
             self.last_cut = None;
-        } else if self.elevated() && self.last_cut.is_none_or(|cut| sent > cut) {
-            self.overflowed(now);
+        } else if self.last_cut.is_none_or(|cut| sent > cut) {
+            if self.elevated() {
+                self.overflowed(now);
+            } else if self.densely_lost()
+                && self.queued_above(QUEUE_SHARE_OF_LEAST_WHEN_DENSELY_LOST)
+            {
+                let kept = self.window / KEPT_OF_A_DENSELY_LOST_WINDOW_DENOMINATOR
+                    * KEPT_OF_A_DENSELY_LOST_WINDOW_NUMERATOR;
+                self.overflowed(now);
+                self.window = self.window.max(kept);
+            }
         }
         self.tell();
     }
@@ -863,6 +907,39 @@ mod tests {
     }
 
     #[test]
+    fn at_10_mbit_s_a_loss_while_doubling_on_a_path_whose_delay_flips_by_12_ms_every_30_ms_changes_nothing()
+     {
+        let start = Path::new().sent;
+        let gap = MTU * 1_000_000 / MBIT_S_10;
+        let mut controller = QueueDelay::new(MTU, Arc::default());
+        let (mut sent, mut last_arrival) = (0u64, 0u64);
+        for index in 0..=421u64 {
+            sent += gap;
+            let flipped = if ((sent + 7_919) / 30_000) % 2 == 1 {
+                12_000
+            } else {
+                0
+            };
+            let arrival = (sent + 20_000 + flipped).max(last_arrival);
+            last_arrival = arrival;
+            controller.acked(start + Duration::from_micros(sent), MTU, false);
+            if index % 2 == 1 {
+                controller.on_end_acks(start + Duration::from_micros(arrival), 0, false, None);
+            }
+        }
+        assert!(controller.doubling);
+        let before = controller.window();
+        controller.on_congestion_event(
+            start + Duration::from_micros(last_arrival),
+            start + Duration::from_micros(sent),
+            false,
+            MTU,
+        );
+        assert_eq!(controller.window(), before);
+        assert!(controller.doubling);
+    }
+
+    #[test]
     fn at_100_mbit_s_50_ms_away_a_loss_while_doubling_fills_a_queue_of_25_ms_in_a_round_and_a_half_cuts_the_window_to_the_rate_times_the_least()
      {
         let mut path = Path::new();
@@ -909,6 +986,34 @@ mod tests {
         path.lose();
         assert_eq!(path.window(), carried);
         assert!(carried > MBIT_S_10 / 50 * 9 / 10, "{carried}");
+    }
+
+    #[test]
+    fn at_10_mbit_s_50_ms_away_three_losses_in_two_rounds_with_a_queue_of_5_ms_cut_a_window_well_above_the_rate_times_the_least_by_three_tenths()
+     {
+        let mut path = Path::new();
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(50), 2_000);
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(55), 200);
+        let before = path.window();
+        assert!(before > path.controller.rate() / 20 * 2, "{before}");
+        for _ in 0..3 {
+            path.lose();
+        }
+        assert_eq!(path.window(), before / 10 * 7);
+        assert!(!path.controller.doubling);
+    }
+
+    #[test]
+    fn at_10_mbit_s_50_ms_away_ten_losses_in_two_rounds_with_the_round_trip_at_its_least_change_nothing()
+     {
+        let mut path = Path::new();
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(50), 2_000);
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(51), 200);
+        let before = path.window();
+        for _ in 0..10 {
+            path.lose();
+        }
+        assert_eq!(path.window(), before);
     }
 
     #[test]
