@@ -138,6 +138,15 @@ impl Shape {
         }
     }
 
+    /// Late by `delay` with no jitter, losing `loss_permille` thousandths at random.
+    fn losing(delay: Duration, loss_permille: u64) -> Self {
+        Self {
+            delay,
+            loss_permille,
+            ..Self::UNSHAPED
+        }
+    }
+
     fn bottleneck(self) -> Self {
         Self {
             limit: Limit::Bottleneck,
@@ -160,6 +169,9 @@ struct Seen {
     datagrams: u64,
     datagram_bytes: u64,
     deepest_queue: usize,
+    /// The most datagrams the direction held at once, those in the delay too: what
+    /// the limit of [`Limit::Netem`] counts.
+    deepest_held: usize,
     longest_wait: Duration,
     drops: u64,
     warming_drops: u64,
@@ -206,9 +218,11 @@ impl std::fmt::Display for Seen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), {} lost by chance, {} declared lost by the sender, mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
+            "queue <= {} packets, held <= {} packets, a datagram waiting <= {:.3} s, {} datagrams carried, {} drops ({} warming up), {} lost by chance, {} declared lost by the sender, mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
             self.deepest_queue,
+            self.deepest_held,
             self.longest_wait.as_secs_f64(),
+            self.datagrams,
             self.drops,
             self.warming_drops,
             self.lost_by_chance,
@@ -300,6 +314,7 @@ impl Direction {
         }
         if measuring {
             self.seen.deepest_queue = self.seen.deepest_queue.max(self.leaving.len());
+            self.seen.deepest_held = self.seen.deepest_held.max(self.delayed.len() + 1);
             self.seen.longest_wait = self.seen.longest_wait.max(waits);
         }
         let jitter = if self.shape.jitter.is_zero() {
@@ -1206,6 +1221,28 @@ fn measure_disrupted() -> TestResult {
             ),
         ],
     )
+}
+
+/// The jitter-and-loss path taken apart: the limit of the delay only, reordering
+/// only, losses only, and all three, each late by 100 ms one way.
+fn separated_paths() -> Vec<Measured> {
+    let delay = Duration::from_millis(100);
+    let (warm_up, measured) = (Duration::from_secs(5), Duration::from_secs(20));
+    [
+        ("100 ms, the limit only", Shape::late(delay)),
+        ("100 ms +-20%, reordering only", Shape::lossy(delay, 0)),
+        ("100 ms, 10% lost, no reordering", Shape::losing(delay, 100)),
+        ("100 ms +-20%, 10% lost", Shape::lossy(delay, 100)),
+    ]
+    .into_iter()
+    .map(|(name, shape)| (name, shape, None, FRAME, warm_up, measured))
+    .collect()
+}
+
+#[test]
+#[ignore = "measures the jitter-and-loss path taken apart into paced_path_separated.txt of the target's tmp directory; two minutes"]
+fn measure_separated() -> TestResult {
+    measure("paced_path_separated.txt", &separated_paths())
 }
 
 /// The paths with room the link is held on, by name.
