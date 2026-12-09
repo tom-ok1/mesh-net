@@ -115,6 +115,22 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_is_done_once_quinn_has_sent_exactly_its_bytes_and_not_one_byte_before() {
+        let gate = gate();
+        let message = vec![7; 3_000];
+        let mut pieces = Pieces::new(&gate, lane(), MTU, &message);
+        let Step::Write(piece) = pieces.step() else {
+            panic!("a message within the window is written at once");
+        };
+        let taken = u64::try_from(piece.len()).unwrap();
+        let at = sent_at();
+        gate.sent_datagram(at, taken - 1);
+        assert_eq!(pieces.step(), Step::WaitForSent);
+        gate.sent_datagram(at, 1);
+        assert_eq!(pieces.step(), Step::Done);
+    }
+
+    #[test]
     fn the_next_piece_waits_for_quinn_to_send_the_last_and_then_for_room() {
         let gate = gate();
         let message = vec![7; 30_000];
