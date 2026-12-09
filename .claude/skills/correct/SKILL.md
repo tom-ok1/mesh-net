@@ -35,7 +35,7 @@ The error message must name the rule ID and the fix. The agent reading it has no
 
 - clippy rule → add a violation to `harness/canary/src/` and a case to `harness/canary/expected.toml`
 - ast-grep rule → add `invalid`/`valid` cases to `harness/ast-grep/rule-tests/`
-- arch rule → add a unit test in `xtask/src/arch.rs`
+- arch rule → add a unit test in `xtask/src/arch/tests.rs`
 
 Then run `cargo xtask ci`. Ideally show the new check failing on the real past mistake.
 

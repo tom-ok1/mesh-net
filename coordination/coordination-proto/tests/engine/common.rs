@@ -5,7 +5,47 @@ use coordination_proto::{
     Diagnostic, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Output, Purpose,
     RequestTag, TaskId, TaskKind, TaskState, TaskView, Time,
 };
-use model::{ChannelId, NodeId, Pattern, RequestId, Topic};
+use model::{ChannelId, Event as MessagingEvent, NodeId, Pattern, RequestId, Topic};
+
+pub(crate) trait Happened {
+    fn handle_answered(&mut self, now: Time, request: RequestId, payload: Option<&[u8]>);
+    fn handle_timed_out(&mut self, now: Time, request: RequestId);
+    fn handle_unreachable(&mut self, now: Time, node: NodeId);
+    fn handle_restarted(&mut self, now: Time, node: NodeId);
+    fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId);
+}
+
+impl Happened for Engine {
+    fn handle_answered(&mut self, now: Time, request: RequestId, payload: Option<&[u8]>) {
+        let payload = payload.map(<[u8]>::to_vec);
+        let event = MessagingEvent::Answered { request, payload };
+        assert!(self.handle_event(now, event).is_none());
+    }
+
+    fn handle_timed_out(&mut self, now: Time, request: RequestId) {
+        let event = MessagingEvent::TimedOut { request };
+        assert!(self.handle_event(now, event).is_none());
+    }
+
+    fn handle_unreachable(&mut self, now: Time, node: NodeId) {
+        assert!(
+            self.handle_event(now, MessagingEvent::Unreachable(node))
+                .is_none()
+        );
+    }
+
+    fn handle_restarted(&mut self, now: Time, node: NodeId) {
+        assert!(
+            self.handle_event(now, MessagingEvent::Restarted(node))
+                .is_none()
+        );
+    }
+
+    fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
+        let event = MessagingEvent::ChannelPeerRestarted { peer, channel };
+        assert!(self.handle_event(now, event).is_none());
+    }
+}
 
 pub(crate) const KIND: TaskKind = TaskKind::from_raw(7);
 

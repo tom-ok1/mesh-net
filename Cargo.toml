@@ -116,7 +116,7 @@ opt-level = 2
 [profile.dev.package.coordination-sim]
 opt-level = 2
 
-# Its tests are the in-process DDIL run.
+# coordination-ddil plays the nodes of the in-process DDIL run through it.
 [profile.dev.package.coordination-node]
 opt-level = 1
 
