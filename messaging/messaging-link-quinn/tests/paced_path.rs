@@ -34,15 +34,20 @@
 //! below it, the loss BBR tolerates. At 100 Mbit/s late by 25 ms the limit counts the
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
 //!
-//! Every play also holds the sending end to what it declares lost against what the
-//! path took: a datagram declared lost that arrived is sent twice and read as
-//! congestion, and shows in no measure of what arrives but the goodput. Without
-//! jitter it declares what the path took, and a quarter more. With jitter quinn's
+//! Every play on a path without jitter also holds the sending end to what it declares
+//! lost against what the path took: a datagram declared lost that arrived is sent
+//! twice and read as congestion, and shows in no measure of what arrives but the
+//! goodput. It may declare what the path took and one in fifty of the datagrams it
+//! carried more, and at least four fifths of what the path took. Such a path delivers
+//! in order, so quinn's thresholds cannot declare there what arrived; the check
+//! catches declarations with no loss behind them, from the handling of
+//! acknowledgements or the host, and a sender that stops counting. With jitter quinn's
 //! thresholds declare lost what arrives reordered: on the path late by 100 ms with a
 //! jitter of a fifth and one datagram in ten lost, some three times what the path
 //! takes, which the ignored test of that path names. There the link is held to what it
-//! carries today, 100 kB/s and more, where quinn's Cubic carries some 16 kB/s, and to
-//! dropping no more than half of what it sends into the delay's limit.
+//! carries today, 100 kB/s and more, where quinn's Cubic carries some 16 kB/s, to
+//! dropping no more than half of what it sends into the delay's limit, and to
+//! declaring at least four fifths of what the path took.
 
 pub mod netem;
 
@@ -432,12 +437,12 @@ fn measure_play(
 }
 
 /// A datagram the sender declares lost and the path delivered is sent twice and
-/// read as congestion, and no measure of what arrives shows it. On a path without
-/// jitter the sender may declare lost what the path dropped or lost, a quarter more,
-/// and one in fifty of the datagrams it carried: where the path also loses
-/// acknowledgements, or the test's threads stall, a datagram can outlive the time to
-/// declare it lost before any acknowledgement says it arrived. A path with
-/// jitter is held to it only by
+/// read as congestion, and no measure of what arrives shows it. The sender may
+/// declare lost what the path dropped or lost, and one in fifty of the datagrams it
+/// carried more: on 2 cores the test's threads stall and the host drops datagrams the
+/// relay never counts. It declares at least four fifths of what the path took, so a
+/// sender that stops counting its losses fails. A path with jitter is held to the
+/// first only by
 /// `on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took`.
 fn declares_lost_only_what_the_path_lost(shape: &Shape, seen: &Seen) {
     if shape.jitter.is_zero() {
@@ -447,10 +452,13 @@ fn declares_lost_only_what_the_path_lost(shape: &Shape, seen: &Seen) {
 
 fn declared_lost_only_what_the_path_took(seen: &Seen) {
     let lost = seen.drops + seen.warming_drops + seen.lost_by_chance;
-    assert!(
-        seen.declared_lost * 4 <= lost * 5 + seen.datagrams * 4 / 50,
-        "{seen}"
-    );
+    assert!(seen.declared_lost <= lost + seen.datagrams / 50, "{seen}");
+    declared_lost_what_the_path_took(seen);
+}
+
+fn declared_lost_what_the_path_took(seen: &Seen) {
+    let lost = seen.drops + seen.warming_drops + seen.lost_by_chance;
+    assert!(seen.declared_lost * 5 >= lost * 4, "{seen}");
 }
 
 async fn play_on(
@@ -932,6 +940,7 @@ fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestRe
     )?;
     assert!(seen.goodput() >= 100_000, "{seen}");
     assert!(seen.drops * 2 <= seen.datagrams, "{seen}");
+    declared_lost_what_the_path_took(&seen);
     Ok(())
 }
 
