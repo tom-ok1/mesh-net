@@ -17,6 +17,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CI: "true"
+  NEXTEST_PROFILE: ci
 
 jobs:
   gate:
