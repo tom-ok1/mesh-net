@@ -202,6 +202,7 @@ struct Round {
     delivered: u64,
     delivered_datagrams: u64,
     least: Duration,
+    most: Duration,
     samples: u32,
 }
 
@@ -296,10 +297,12 @@ impl QueueDelay {
         self.standing().map(|standing| (standing, queued))
     }
 
-    fn this_round(&self) -> Option<Duration> {
-        self.round
-            .filter(|round| round.samples >= ROUND_SAMPLES)
-            .map(|round| round.least)
+    fn risen_this_round(&self) -> Option<Duration> {
+        let round = self.round.filter(|round| round.samples >= ROUND_SAMPLES)?;
+        let previous = self
+            .previous_round
+            .filter(|previous| previous.samples >= ROUND_SAMPLES)?;
+        Some(round.least).filter(|&least| least >= previous.most)
     }
 
     fn elevated(&self) -> bool {
@@ -310,7 +313,7 @@ impl QueueDelay {
         ) {
             (Some(least), Some((standing, _)), Some(noise)) => {
                 let queued = self
-                    .this_round()
+                    .risen_this_round()
                     .filter(|_| self.doubling)
                     .map_or(standing, |round| round.max(standing));
                 queued > least + noise.max(least / 4)
@@ -325,6 +328,7 @@ impl QueueDelay {
             delivered: self.delivered,
             delivered_datagrams: self.delivered_datagrams,
             least: round_trip,
+            most: round_trip,
             samples: 1,
         };
         match &mut self.round {
@@ -346,6 +350,7 @@ impl QueueDelay {
             }
             Some(round) => {
                 round.least = round.least.min(round_trip);
+                round.most = round.most.max(round_trip);
                 round.samples = round.samples.saturating_add(1);
             }
         }
@@ -792,11 +797,79 @@ mod tests {
     }
 
     #[test]
-    fn at_100_mbit_s_50_ms_away_a_loss_in_the_first_round_a_queue_of_25_ms_stands_cuts_the_window_to_the_rate_times_the_least()
+    fn at_10_mbit_s_a_loss_while_doubling_on_a_jittery_path_without_a_queue_changes_nothing() {
+        let mut path = Path::new();
+        let mut random: u64 = 3u64.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let gap = Duration::from_nanos(MTU * 1_000_000_000 / MBIT_S_10);
+        let mut sent = path.sent;
+        let mut arrivals = Vec::new();
+        for _ in 0..200 {
+            sent += gap;
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let round_trip =
+                Duration::from_millis(20) + Duration::from_micros((random >> 33) % 40_001);
+            arrivals.push((sent + round_trip, sent));
+        }
+        arrivals.sort();
+        for (index, &(arrived, sent)) in arrivals.iter().take(100).enumerate() {
+            path.controller.acked(sent, MTU, false);
+            if index % 2 == 1 {
+                path.controller.on_end_acks(arrived, 0, false, None);
+                path.acked_at = arrived;
+            }
+        }
+        path.sent = arrivals[100].1;
+        assert!(path.controller.doubling);
+        let before = path.window();
+        path.lose();
+        assert_eq!(path.window(), before);
+        assert!(path.controller.doubling);
+    }
+
+    #[test]
+    fn an_app_limited_ack_of_a_datagram_sent_after_the_writer_was_last_held_back_leaves_the_window_as_it_is()
+     {
+        let gate = Arc::new(Gate::default());
+        let mut controller = QueueDelay::new(MTU, Arc::clone(&gate));
+        let share = gate.share(lane(7));
+        let start = Path::new().sent;
+        assert!(share.take(BACKLOG, MTU) > 0);
+        controller.on_sent(start, MTU, 0);
+        assert_eq!(share.take(BACKLOG, MTU), 0);
+        let later = start + Duration::from_secs(10);
+        controller.on_sent(later, MTU, 1);
+        let before = controller.window();
+        for _ in 0..4 {
+            controller.acked(later, MTU, true);
+            controller.on_end_acks(later + Duration::from_millis(100), 0, true, None);
+        }
+        assert_eq!(controller.window(), before);
+    }
+
+    #[test]
+    fn at_10_mbit_s_past_doubling_a_loss_in_the_first_round_a_queue_stands_changes_nothing() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 2_000);
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(140), 2_000);
+        path.pause(Duration::from_millis(120));
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(20), 2_000);
+        path.carry(MBIT_S_10, MTU, Duration::from_millis(40), 30);
+        assert!(!path.controller.doubling);
+        let before = path.window();
+        path.lose();
+        assert_eq!(path.window(), before);
+    }
+
+    #[test]
+    fn at_100_mbit_s_50_ms_away_a_loss_while_doubling_fills_a_queue_of_25_ms_in_a_round_and_a_half_cuts_the_window_to_the_rate_times_the_least()
      {
         let mut path = Path::new();
         path.carry(MBIT_S_100, MTU, Duration::from_millis(50), 20_000);
-        path.carry(MBIT_S_100, MTU, Duration::from_millis(75), 800);
+        for risen in 1..=25 {
+            path.carry(MBIT_S_100, MTU, Duration::from_millis(50 + risen), 40);
+        }
         let carried = path.controller.rate() / 20;
         path.lose();
         assert_eq!(path.window(), carried);
