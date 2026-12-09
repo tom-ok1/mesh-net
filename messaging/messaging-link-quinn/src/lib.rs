@@ -1,6 +1,7 @@
 mod beacon;
 mod congestion;
 mod interfaces;
+mod pieces;
 
 pub use beacon::{
     BeaconConfig, DEFAULT_PORT, GROUP, InterfaceSelection, LinkLocalBeacon, decode_addr,
@@ -32,6 +33,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use rustls::pki_types::CertificateDer;
 
 use congestion::{Gate, QueueDelayFactory};
+use pieces::{Pieces, Step};
 
 const TARGET: &str = "messaging_link_quinn";
 const SERVER_NAME: &str = "mesh";
@@ -514,43 +516,27 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    async fn until<T>(&self, ready: impl Fn(&Gate) -> Option<T>) -> Result<T, LinkError> {
-        loop {
-            let changed = self.gate.changed();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if let Some(ready) = ready(&self.gate) {
-                return Ok(ready);
-            }
-            tokio::select! {
-                () = &mut changed => {}
-                closed = self.connection.closed() => return Err(transport_error(closed)),
-            }
-        }
-    }
-
     async fn write(
         &self,
         lane: Lane,
         stream: &mut SendStream,
         framed: &[u8],
     ) -> Result<(), LinkError> {
-        let share = self.gate.share(lane);
         let mtu = u64::from(self.connection.stats().path.current_mtu);
-        let mut rest = framed;
-        while !rest.is_empty() {
-            let wanted = u64::try_from(rest.len()).unwrap_or(u64::MAX);
-            let taken = self
-                .until(|_| Some(share.take(wanted, mtu)).filter(|&taken| taken > 0))
-                .await?;
-            let (piece, after) = rest.split_at(usize::try_from(taken).unwrap_or(rest.len()));
-            let sent = self.gate.sent();
-            stream.write_all(piece).await.map_err(transport_error)?;
-            self.until(|gate| (gate.sent() >= sent.saturating_add(taken)).then_some(()))
-                .await?;
-            rest = after;
+        let mut pieces = Pieces::new(&self.gate, lane, mtu, framed);
+        loop {
+            let changed = self.gate.changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match pieces.step() {
+                Step::Write(piece) => stream.write_all(piece).await.map_err(transport_error)?,
+                Step::Done => return Ok(()),
+                Step::WaitForRoom | Step::WaitForSent => tokio::select! {
+                    () = &mut changed => {}
+                    closed = self.connection.closed() => return Err(transport_error(closed)),
+                },
+            }
         }
-        Ok(())
     }
 }
 
