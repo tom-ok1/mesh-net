@@ -9,7 +9,7 @@
 - For a bug fix, the test that failed before it (name):
 - Simulation / model check (when available): scenarios, seeds, result
 - Commands run and their output (transcript or link):
-- Adversarial review: findings reproduced / none reproduced
+- Adversarial review (head reviewed): findings reproduced / none reproduced
 
 ## Rules
 
