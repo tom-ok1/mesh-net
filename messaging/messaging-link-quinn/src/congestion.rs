@@ -36,7 +36,9 @@ const CEILING_GAIN: u128 = 2;
 
 const ONE_LOST_IN: u128 = 10;
 
-const DEVIATIONS: u128 = 4;
+const DEVIATIONS_AT_A_ROUND: u128 = 4;
+
+const DEVIATIONS_AT_A_LOSS: u128 = 6;
 
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
@@ -237,6 +239,7 @@ pub(crate) struct QueueDelay {
     carried: [Carried; ROUNDS_OF_RATE],
     next_rate: usize,
     losses: Losses,
+    recent: Recent,
     limited_rates: [u64; ROUNDS_OF_RATE],
     next_limited: usize,
     flat_rounds: u32,
@@ -255,10 +258,36 @@ impl Losses {
     }
 
     fn excessive(&self) -> bool {
-        let counted = u128::from(self.lost) + u128::from(self.delivered);
-        let above = (u128::from(self.lost) * ONE_LOST_IN).saturating_sub(counted);
-        let variance = counted * (ONE_LOST_IN - 1) * DEVIATIONS * DEVIATIONS;
-        self.sampled() && above.saturating_mul(above) > variance
+        self.sampled() && stands_out(self.lost, self.delivered, DEVIATIONS_AT_A_ROUND)
+    }
+}
+
+fn stands_out(lost: u64, delivered: u64, deviations: u128) -> bool {
+    let counted = u128::from(lost) + u128::from(delivered);
+    let above = (u128::from(lost) * ONE_LOST_IN).saturating_sub(counted);
+    let variance = counted * (ONE_LOST_IN - 1) * deviations * deviations;
+    above.saturating_mul(above) > variance
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Recent {
+    lost: u32,
+    count: u32,
+}
+
+impl Recent {
+    fn push(&mut self, lost: bool) {
+        self.lost = (self.lost << 1) | u32::from(lost);
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn excessive(self) -> bool {
+        self.count >= u32::BITS
+            && stands_out(
+                u64::from(self.lost.count_ones()),
+                u64::from(self.lost.count_zeros()),
+                DEVIATIONS_AT_A_LOSS,
+            )
     }
 }
 
@@ -283,6 +312,7 @@ impl QueueDelay {
             carried: [Carried::default(); ROUNDS_OF_RATE],
             next_rate: 0,
             losses: Losses::default(),
+            recent: Recent::default(),
             limited_rates: [0; ROUNDS_OF_RATE],
             next_limited: 0,
             flat_rounds: 0,
@@ -432,6 +462,7 @@ impl QueueDelay {
             held_back,
         };
         let mut ended = None;
+        let mut overflowed = false;
 
         match &mut self.round {
             None => self.round = Some(fresh),
@@ -448,6 +479,7 @@ impl QueueDelay {
                 }
                 self.next_rate = (self.next_rate + 1) % ROUNDS_OF_RATE;
                 if self.losses.sampled() {
+                    overflowed = self.losses.excessive();
                     self.losses = Losses::default();
                 }
                 ended = Some((
@@ -465,6 +497,9 @@ impl QueueDelay {
                 round.held_back |= held_back;
             }
         }
+        if overflowed {
+            self.overflowed(now);
+        }
 
         if let Some((carried, limited)) = ended {
             self.round_ended(carried, limited);
@@ -477,6 +512,7 @@ impl QueueDelay {
         self.delivered_datagrams = self.delivered_datagrams.saturating_add(1);
         if self.last_cut.is_none_or(|cut| sent > cut) {
             self.losses.delivered = self.losses.delivered.saturating_add(1);
+            self.recent.push(false);
         }
         if !app_limited || self.gate.held_back_after(sent) {
             self.acked = self.acked.saturating_add(bytes);
@@ -539,6 +575,7 @@ impl QueueDelay {
         self.last_cut = Some(now);
         self.rate_at_cut = self.rate();
         self.losses = Losses::default();
+        self.recent = Recent::default();
     }
 
     fn lost(&mut self, sent: Instant, bytes: u64) -> bool {
@@ -547,7 +584,10 @@ impl QueueDelay {
         }
         let datagrams = bytes.div_ceil(self.mtu.max(1));
         self.losses.lost = self.losses.lost.saturating_add(datagrams);
-        self.losses.excessive()
+        for _ in 0..datagrams.min(u64::from(u32::BITS)) {
+            self.recent.push(true);
+        }
+        self.recent.excessive()
     }
 }
 
@@ -1217,7 +1257,7 @@ mod tests {
         let mut path = Path::new();
         path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
         let before = path.window();
-        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 3);
         assert!(!path.controller.doubling);
         assert!(path.window() < before, "{} after {before}", path.window());
     }
@@ -1246,10 +1286,10 @@ mod tests {
     fn at_1_mbit_s_losses_of_datagrams_sent_before_a_cut_for_losses_do_not_cut_again() {
         let mut path = Path::new();
         path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
-        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 3);
         let cut = path.window();
         let cut_at = path.controller.last_cut.unwrap();
-        let sent_before = path.sent;
+        let sent_before = cut_at;
         for _ in 0..40 {
             path.controller
                 .on_congestion_event(cut_at, sent_before, false, MTU);
@@ -1261,7 +1301,7 @@ mod tests {
     fn at_1_mbit_s_after_a_cut_for_losses_losses_that_go_on_cut_again() {
         let mut path = Path::new();
         path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
-        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 3);
         let first = path.controller.last_cut.unwrap();
         path.pause(Duration::from_millis(400));
         path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 2);
@@ -1276,6 +1316,16 @@ mod tests {
         carried: u64,
         rounds: u32,
     ) -> Vec<u64> {
+        carry_at_most_held(controller, start, carried, rounds, |_, _| true)
+    }
+
+    fn carry_at_most_held(
+        controller: &mut QueueDelay,
+        start: Instant,
+        carried: u64,
+        rounds: u32,
+        held_back: impl Fn(u64, u64) -> bool,
+    ) -> Vec<u64> {
         let round_trip = Duration::from_millis(200);
         let mut windows = Vec::new();
         let mut now = start;
@@ -1288,8 +1338,14 @@ mod tests {
             }
             for index in 0..acked {
                 let at = now + gap * u32::try_from(index).unwrap();
-                controller.acked(at, MTU, false);
-                controller.on_end_acks(at + round_trip, (sent - index - 1) * MTU, false, None);
+                let app_limited = !held_back(index, acked);
+                controller.acked(at, MTU, app_limited);
+                controller.on_end_acks(
+                    at + round_trip,
+                    (sent - index - 1) * MTU,
+                    app_limited,
+                    None,
+                );
             }
             now += round_trip;
             windows.push(controller.window());
@@ -1365,19 +1421,30 @@ mod tests {
     }
 
     #[test]
-    fn at_1_and_10_mbit_s_random_losses_of_one_datagram_in_ten_cut_the_window_at_most_once_in_a_minute()
+    fn random_losses_of_one_datagram_in_ten_cut_the_window_at_most_once_in_a_minute_whatever_the_rate_and_the_round_trip()
      {
-        for (rate, datagrams) in [(MBIT_S_1, 6_000), (MBIT_S_10, 60_000)] {
+        for (rate, round_trip_ms) in [
+            (MBIT_S_1, 200),
+            (MBIT_S_1, 20),
+            (MBIT_S_10, 200),
+            (MBIT_S_10, 50),
+            (MBIT_S_10, 20),
+            (MBIT_S_10, 10),
+            (MBIT_S_100, 50),
+            (MBIT_S_100, 20),
+        ] {
+            let round_trip = Duration::from_millis(round_trip_ms);
+            let datagrams = rate * 60 / MTU;
             let mut cuts = 0;
             for seed in 0..16 {
                 let mut chance = Seeded(seed);
                 let mut path = Path::new();
-                path.carry(rate, MTU, Duration::from_millis(200), 400);
+                path.carry(rate, MTU, round_trip, 400);
                 let gap = Duration::from_nanos(MTU * 1_000_000_000 / rate);
                 let mut last = path.controller.last_cut;
                 for _ in 0..datagrams {
                     path.sent += gap;
-                    path.acked_at = path.sent + Duration::from_millis(200);
+                    path.acked_at = path.sent + round_trip;
                     if chance.below(10) == 0 {
                         path.controller
                             .on_congestion_event(path.acked_at, path.sent, false, MTU);
@@ -1391,7 +1458,58 @@ mod tests {
                     }
                 }
             }
-            assert!(cuts <= 16, "{cuts} cuts in 16 minutes at {rate} B/s");
+            assert!(
+                cuts <= 16,
+                "{cuts} cuts in 16 minutes at {rate} B/s, {round_trip_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflow_that_loses_every_other_datagram_cuts_the_window_within_a_round_of_datagrams_wherever_in_the_round_it_starts()
+     {
+        let round_trip = Duration::from_millis(200);
+        for (rate, clean) in [
+            (MBIT_S_1, 400),
+            (MBIT_S_1, 410),
+            (MBIT_S_10, 400),
+            (MBIT_S_10, 550),
+            (MBIT_S_100, 4_000),
+            (MBIT_S_100, 5_500),
+        ] {
+            let mut path = Path::new();
+            path.carry(rate, MTU, round_trip, clean);
+            let gap = Duration::from_nanos(MTU * 1_000_000_000 / rate);
+            let round = rate / 5 / MTU;
+            let mut datagrams = 0;
+            while path.controller.last_cut.is_none() && datagrams <= 2 * round + 64 {
+                path.sent += gap;
+                path.acked_at = path.sent + round_trip;
+                if datagrams % 2 == 0 {
+                    path.controller
+                        .on_congestion_event(path.acked_at, path.sent, false, MTU);
+                } else {
+                    path.controller.acked(path.sent, MTU, false);
+                    path.controller.on_end_acks(path.acked_at, 0, false, None);
+                }
+                datagrams += 1;
+            }
+            assert!(
+                datagrams <= round + 32,
+                "{datagrams} datagrams at {rate} B/s after {clean}, a round is {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_held_back_by_the_window_at_any_one_of_its_acks_counts_as_window_limited() {
+        let first: fn(u64, u64) -> bool = |index, _| index == 0;
+        let last: fn(u64, u64) -> bool = |index, acked| index + 1 == acked;
+        for (name, held_back) in [("first", first), ("last", last)] {
+            let start = Path::new().sent;
+            let mut controller = QueueDelay::new(MTU, Arc::default());
+            let windows = carry_at_most_held(&mut controller, start, 40, 12, held_back);
+            assert!(!controller.doubling, "{name}: {windows:?}");
         }
     }
 
