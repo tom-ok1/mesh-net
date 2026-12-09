@@ -33,6 +33,12 @@
 //! queue full: a second at 10 Mbit/s), and no more than one datagram in fifty dropped
 //! below it, the loss BBR tolerates. At 100 Mbit/s late by 25 ms the limit counts the
 //! bottleneck's buffer only, since the delay alone holds more than 256 datagrams.
+//!
+//! Every play also holds the sending end to declaring lost only what the path took,
+//! and a quarter more: a datagram declared lost that arrived is sent twice and read
+//! as congestion, and shows in no measure of what arrives but the goodput. On the
+//! path late by 100 ms with a jitter of a fifth and one datagram in ten lost, the
+//! link is held to 400 kB/s, where quinn's Cubic carries some 16 kB/s.
 
 pub mod netem;
 
@@ -148,6 +154,10 @@ struct Seen {
     longest_wait: Duration,
     drops: u64,
     warming_drops: u64,
+    /// The datagrams the loss of the shape took, warm-up included.
+    lost_by_chance: u64,
+    /// The packets the sending end declared lost, warm-up included.
+    declared_lost: u64,
     frames: u64,
     frame_bytes: u64,
     worst_latency: Duration,
@@ -187,11 +197,13 @@ impl std::fmt::Display for Seen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
+            "queue <= {} packets, a datagram waiting <= {:.3} s, {} drops ({} warming up), {} lost by chance, {} declared lost by the sender, mean datagram {} B, frame latency mean {:.3} s worst {:.3} s, goodput {} B/s, least second {} B",
             self.deepest_queue,
             self.longest_wait.as_secs_f64(),
             self.drops,
             self.warming_drops,
+            self.lost_by_chance,
+            self.declared_lost,
             self.mean_datagram(),
             self.mean_latency().as_secs_f64(),
             self.worst_latency.as_secs_f64(),
@@ -268,6 +280,7 @@ impl Direction {
             return;
         }
         if self.shape.loss_permille > 0 && self.next_random() % 1_000 < self.shape.loss_permille {
+            self.seen.lost_by_chance += 1;
             return;
         }
         let waits = self.busy_until.saturating_sub(now);
@@ -389,7 +402,8 @@ fn play(shape: Shape, warm_up: Duration, length: Duration) -> TestResult<Seen> {
 }
 
 /// As [`play`], with a send window of `send_window` bytes at both ends (the default
-/// if `None`) and frames of `frame_len` bytes.
+/// if `None`) and frames of `frame_len` bytes. Every play also holds the sender to
+/// [`declares_lost_only_what_the_path_lost`].
 fn play_with(
     shape: Shape,
     send_window: Option<u64>,
@@ -397,7 +411,19 @@ fn play_with(
     warm_up: Duration,
     length: Duration,
 ) -> TestResult<Seen> {
-    runtime()?.block_on(play_on(shape, send_window, frame_len, warm_up, length))
+    let seen = runtime()?.block_on(play_on(shape, send_window, frame_len, warm_up, length))?;
+    declares_lost_only_what_the_path_lost(&seen);
+    Ok(seen)
+}
+
+/// A datagram the sender declares lost and the path delivered is sent twice and
+/// read as congestion, and no measure of what arrives shows it. The sender may
+/// declare lost what the path dropped or lost, and a quarter more: where the path
+/// also loses acknowledgements, a datagram can outlive the time to declare it
+/// lost before any acknowledgement says it arrived.
+fn declares_lost_only_what_the_path_lost(seen: &Seen) {
+    let lost = seen.drops + seen.warming_drops + seen.lost_by_chance;
+    assert!(seen.declared_lost * 4 <= lost * 5, "{seen}");
 }
 
 async fn play_on(
@@ -417,6 +443,7 @@ async fn play_on(
     let back = RefCell::new(Direction::new(shape, 0xd1b5_4a32_d192_ed03));
     let clock = Clock::default();
     let delivered = RefCell::new(Seen::default());
+    let declared_lost = Cell::new(0);
     let link = async {
         let (dialed, accepted) = tokio::time::timeout(PATIENCE, async {
             tokio::join!(a.connect(&relay_addr), b.accept())
@@ -466,6 +493,7 @@ async fn play_on(
             () = until(&clock, length) => Ok(()),
         };
         ran?;
+        declared_lost.set(at_a.sender.sample().map_or(0, |sample| sample.lost_packets));
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::select! {
@@ -481,6 +509,7 @@ async fn play_on(
         total_latency: delivered.total_latency,
         by_second: delivered.by_second,
         measured: length.saturating_sub(warm_up),
+        declared_lost: declared_lost.get(),
         ..carried
     })
 }
@@ -861,7 +890,7 @@ fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestRe
         Duration::from_secs(3),
         Duration::from_secs(9),
     )?;
-    assert!(seen.goodput() >= 10_000, "{seen}");
+    assert!(seen.goodput() >= 400_000, "{seen}");
     Ok(())
 }
 

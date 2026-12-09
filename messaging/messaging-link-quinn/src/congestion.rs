@@ -12,6 +12,10 @@ pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(200);
 
 const LEAST_TARGET: Duration = MAX_ACK_DELAY.saturating_add(Duration::from_millis(100));
 
+pub(crate) const REORDERED_DATAGRAMS_NEVER_LOST: u32 = u32::MAX;
+
+pub(crate) const ROUND_TRIPS_BEFORE_LOST: f32 = 1.5;
+
 pub(crate) const INITIAL_DATAGRAMS: u64 = 4;
 
 const LEAST_DATAGRAMS: u64 = 3;

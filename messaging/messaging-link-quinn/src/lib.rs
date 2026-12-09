@@ -202,6 +202,8 @@ impl Links {
         transport.send_window(self.send_window.get());
         transport.mtu_discovery_config(None);
         transport.initial_rtt(INITIAL_RTT);
+        transport.packet_threshold(congestion::REORDERED_DATAGRAMS_NEVER_LOST);
+        transport.time_threshold(congestion::ROUND_TRIPS_BEFORE_LOST);
         transport.congestion_controller_factory(Arc::new(factory));
         let mut ack_frequency = quinn::AckFrequencyConfig::default();
         ack_frequency.max_ack_delay(Some(congestion::MAX_ACK_DELAY));
