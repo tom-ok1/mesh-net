@@ -30,6 +30,10 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 const LOSS_SAMPLE_DATAGRAMS: u64 = 32;
 
+const FLAT_ROUNDS: u32 = 3;
+
+const CEILING_GAIN: u128 = 2;
+
 const LOSS_SHARE_TOLERATED: u64 = 5;
 
 #[derive(Debug, Default)]
@@ -208,6 +212,7 @@ struct Round {
     least: Duration,
     most: Duration,
     samples: u32,
+    most_in_flight: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +234,10 @@ pub(crate) struct QueueDelay {
     carried: [Carried; ROUNDS_OF_RATE],
     next_rate: usize,
     losses: Losses,
+    limited_rates: [u64; ROUNDS_OF_RATE],
+    next_limited: usize,
+    flat_rounds: u32,
+    delivered_at_batch: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -270,6 +279,10 @@ impl QueueDelay {
             carried: [Carried::default(); ROUNDS_OF_RATE],
             next_rate: 0,
             losses: Losses::default(),
+            limited_rates: [0; ROUNDS_OF_RATE],
+            next_limited: 0,
+            flat_rounds: 0,
+            delivered_at_batch: 0,
         }
     }
 
@@ -346,7 +359,57 @@ impl QueueDelay {
         }
     }
 
-    fn count_round(&mut self, now: Instant, sent: Instant, round_trip: Duration) {
+    fn best_limited_rate(&self) -> u64 {
+        self.limited_rates.iter().copied().max().unwrap_or(0)
+    }
+
+    fn ceiling(&self) -> Option<u64> {
+        let best = self.best_limited_rate();
+        let least = self.least_round_trip?;
+        if best == 0 {
+            return None;
+        }
+        let allowed = least + LEAST_TARGET.max(least / 2);
+        let ceiling = u128::from(best) * allowed.as_nanos() * CEILING_GAIN / NANOS_PER_SECOND;
+        Some(
+            u64::try_from(ceiling)
+                .unwrap_or(u64::MAX)
+                .max(self.least_window()),
+        )
+    }
+
+    fn grow(&mut self, grown: u64) {
+        let grown = self.window.saturating_add(grown);
+        self.window = self
+            .ceiling()
+            .map_or(grown, |ceiling| grown.min(ceiling).max(self.window));
+    }
+
+    fn round_ended(&mut self, carried: Carried, limited: bool) {
+        if !limited || carried.nanos == 0 {
+            return;
+        }
+        let rate = u128::from(carried.bytes) * NANOS_PER_SECOND / carried.nanos;
+        let rate = u64::try_from(rate).unwrap_or(u64::MAX);
+        let best = self.best_limited_rate();
+        if best == 0 || u128::from(rate) * 4 >= u128::from(best) * 5 {
+            self.flat_rounds = 0;
+        } else {
+            self.flat_rounds = self.flat_rounds.saturating_add(1);
+        }
+        if let Some(slot) = self.limited_rates.get_mut(self.next_limited) {
+            *slot = rate;
+        }
+        self.next_limited = (self.next_limited + 1) % ROUNDS_OF_RATE;
+        if self.doubling && self.flat_rounds >= FLAT_ROUNDS {
+            self.doubling = false;
+            if let Some(ceiling) = self.ceiling() {
+                self.window = self.window.min(ceiling);
+            }
+        }
+    }
+
+    fn count_round(&mut self, now: Instant, sent: Instant, round_trip: Duration, in_flight: u64) {
         let fresh = Round {
             started: now,
             delivered: self.delivered,
@@ -354,7 +417,9 @@ impl QueueDelay {
             least: round_trip,
             most: round_trip,
             samples: 1,
+            most_in_flight: in_flight,
         };
+        let mut ended = None;
         match &mut self.round {
             None => self.round = Some(fresh),
             Some(round) if sent >= round.started => {
@@ -372,6 +437,10 @@ impl QueueDelay {
                 if self.losses.sampled() {
                     self.losses = Losses::default();
                 }
+                ended = Some((
+                    carried,
+                    round.most_in_flight.saturating_mul(2) >= self.window,
+                ));
                 self.previous_round = Some(*round);
                 self.round = Some(fresh);
             }
@@ -379,7 +448,11 @@ impl QueueDelay {
                 round.least = round.least.min(round_trip);
                 round.most = round.most.max(round_trip);
                 round.samples = round.samples.saturating_add(1);
+                round.most_in_flight = round.most_in_flight.max(in_flight);
             }
+        }
+        if let Some((carried, limited)) = ended {
+            self.round_ended(carried, limited);
         }
     }
 
@@ -401,7 +474,11 @@ impl QueueDelay {
             .least_round_trip
             .map_or(round_trip, |least| least.min(round_trip));
         self.least_round_trip = Some(least);
-        self.count_round(now, sent, round_trip);
+        let in_flight = self
+            .in_flight
+            .saturating_add(self.delivered.saturating_sub(self.delivered_at_batch));
+        self.delivered_at_batch = self.delivered;
+        self.count_round(now, sent, round_trip, in_flight);
         let at_rate = self.standing_at_rate();
         let (observed, target) = at_rate.map_or(
             (round_trip, LEAST_TARGET.max(least / 2)),
@@ -432,7 +509,7 @@ impl QueueDelay {
             } else {
                 grown
             };
-            self.window = self.window.saturating_add(grown);
+            self.grow(grown);
         }
     }
 
@@ -499,6 +576,8 @@ impl Controller for QueueDelay {
     ) {
         self.in_flight = self.in_flight.saturating_sub(lost_bytes);
         if is_persistent_congestion {
+            self.limited_rates = [0; ROUNDS_OF_RATE];
+            self.flat_rounds = 0;
             self.window = self.least_window();
             self.doubling = true;
             self.last_cut = None;
@@ -1172,5 +1251,59 @@ mod tests {
         path.pause(Duration::from_millis(400));
         path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 2);
         assert!(path.controller.last_cut.unwrap() > first);
+    }
+
+    const CEILING_40: u64 = 2 * 40 * MTU * 500 / 200;
+
+    fn carry_at_most(
+        controller: &mut QueueDelay,
+        start: Instant,
+        carried: u64,
+        rounds: u32,
+    ) -> Vec<u64> {
+        let round_trip = Duration::from_millis(200);
+        let mut windows = Vec::new();
+        let mut now = start;
+        for _ in 0..rounds {
+            let sent = controller.window() / MTU;
+            let acked = sent.min(carried);
+            let gap = round_trip / u32::try_from(sent.max(1)).unwrap();
+            for index in 0..sent {
+                controller.on_sent(now + gap * u32::try_from(index).unwrap(), MTU, index);
+            }
+            for index in 0..acked {
+                let at = now + gap * u32::try_from(index).unwrap();
+                controller.acked(at, MTU, false);
+                controller.on_end_acks(at + round_trip, (sent - index - 1) * MTU, false, None);
+            }
+            now += round_trip;
+            windows.push(controller.window());
+        }
+        windows
+    }
+
+    #[test]
+    fn a_window_limited_flight_whose_rate_stops_growing_without_a_delay_or_a_loss_ends_doubling_within_five_rounds_and_keeps_twice_what_it_carries_with_the_queue_allowed()
+     {
+        let start = Path::new().sent;
+        let mut controller = QueueDelay::new(MTU, Arc::default());
+        let windows = carry_at_most(&mut controller, start, 40, 9);
+        assert!(!controller.doubling, "{windows:?}");
+        let windows = carry_at_most(&mut controller, start + Duration::from_secs(2), 40, 20);
+        assert!(
+            windows.iter().all(|&window| window <= CEILING_40 + MTU),
+            "{windows:?}"
+        );
+    }
+
+    #[test]
+    fn past_doubling_a_window_limited_flight_whose_rate_stops_growing_grows_its_window_to_twice_what_it_carries_with_the_queue_allowed_and_no_further()
+     {
+        let start = Path::new().sent;
+        let mut controller = QueueDelay::new(MTU, Arc::default());
+        let windows = carry_at_most(&mut controller, start, 40, 200);
+        let last = *windows.last().unwrap();
+        assert!(last <= CEILING_40 + MTU, "{windows:?}");
+        assert!(last >= 40 * MTU, "{windows:?}");
     }
 }
