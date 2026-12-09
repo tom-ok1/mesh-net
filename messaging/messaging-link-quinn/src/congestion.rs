@@ -493,13 +493,14 @@ impl Controller for QueueDelay {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use messaging_link::Lane;
     use quinn::congestion::Controller;
 
-    use super::{Gate, QueueDelay};
+    use super::{Gate, QueueDelay, Share};
 
     const MTU: u64 = 1_200;
     const PAYLOAD: u64 = 1_136;
@@ -584,6 +585,101 @@ mod tests {
             controller.on_end_acks(acked_at, 0, true, None);
         }
         assert_eq!(controller.window(), before + 4 * MTU);
+    }
+
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (mixed ^ (mixed >> 31)) % bound
+        }
+    }
+
+    struct WindowLimited {
+        controller: QueueDelay,
+        now: Instant,
+        unacked: VecDeque<Instant>,
+        in_flight: u64,
+        acked: u64,
+        packets: u64,
+    }
+
+    impl WindowLimited {
+        fn new(gate: &Arc<Gate>) -> Self {
+            Self {
+                controller: QueueDelay::new(MTU, Arc::clone(gate)),
+                now: Path::new().sent,
+                unacked: VecDeque::new(),
+                in_flight: 0,
+                acked: 0,
+                packets: 0,
+            }
+        }
+
+        fn write(&mut self, share: &Share<'_>) {
+            loop {
+                let taken = share.take(BACKLOG, MTU);
+                if taken == 0 {
+                    return;
+                }
+                for _ in 0..taken.div_ceil(PAYLOAD) {
+                    self.controller.on_sent(self.now, MTU, self.packets);
+                    self.packets += 1;
+                    self.unacked.push_back(self.now);
+                    self.in_flight += MTU;
+                    self.now += Duration::from_micros(1);
+                }
+            }
+        }
+
+        fn ack(&mut self, datagrams: usize, round_trip: Duration) {
+            let batch: Vec<Instant> = self.unacked.drain(..datagrams).collect();
+            for sent in batch {
+                self.now = self.now.max(sent + round_trip);
+                self.controller.acked(sent, MTU, true);
+                self.in_flight -= MTU;
+                self.acked += MTU;
+            }
+            self.controller
+                .on_end_acks(self.now, self.in_flight, true, None);
+        }
+    }
+
+    #[test]
+    fn while_doubling_without_a_queue_every_ack_of_a_window_limited_flight_grows_the_window_however_the_acks_are_batched_and_wherever_the_writer_runs_between_them()
+     {
+        let round_trip = Duration::from_millis(50);
+        for seed in 0..64 {
+            let mut chance = Seeded(seed);
+            let writes_between_batches = chance.below(4);
+            let largest_batch = 1 + chance.below(16);
+            let gate = Arc::new(Gate::default());
+            let share = gate.share(lane(7));
+            let mut path = WindowLimited::new(&gate);
+            let initial = path.controller.window();
+            path.write(&share);
+            while path.acked < 200 * MTU {
+                let batch = usize::try_from(1 + chance.below(largest_batch)).unwrap();
+                path.ack(batch.min(path.unacked.len()), round_trip);
+                let writer_runs =
+                    writes_between_batches > 0 && chance.below(writes_between_batches) == 0;
+                if path.unacked.is_empty() || writer_runs {
+                    path.write(&share);
+                }
+            }
+            assert!(path.controller.doubling, "seed {seed}");
+            assert_eq!(
+                path.controller.window(),
+                initial + path.acked,
+                "seed {seed}: {} acked in batches of up to {largest_batch}, the writer between \
+                 them one time in {writes_between_batches} (0: only once a flight is acked)",
+                path.acked
+            );
+        }
     }
 
     const BIT_S_9600: u64 = 1_200;
