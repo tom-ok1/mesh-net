@@ -29,3 +29,9 @@ rationale goes in the commit message or the pull request, not in a document of i
   (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
   A change whose behaviour depends on the size of the mesh also needs the 100-node
   simulations: `cargo xtask simulations`, which `cargo xtask check` leaves out and CI runs.
+- While you iterate, run the tests of what you touch, not the workspace or the whole crate:
+  `cargo nextest run -p <crate> --lib`, and `--test <binary> -E 'test(<name>)'` for the
+  integration tests about your change. They take seconds; a whole crate can take minutes,
+  since its tests over real sockets and the real clock run for up to a minute each, the
+  `real-clock` group one at a time. Run `cargo xtask check` once, when you think you are
+  done, and again only after a fix.

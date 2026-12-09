@@ -38,6 +38,11 @@ A review covers the head it ran at. Commits added afterwards have not been revie
 8. Tests: would the tests still pass if the change were wrong? Mutate a line and see.
    A seeded driver that only checks that a seed replays proves nothing about behaviour:
    ask which property it asserts at every step.
+   Run each mutant against the fewest tests that could catch it: `--lib`, or one binary and
+   a `-E 'test(<name>)'` filter, never the whole crate. A test over real sockets and the real
+   clock takes up to a minute; give a mutant one only when no faster test covers the line,
+   and spend that on at most five mutants per review, the ones that attack the promises of
+   step 1. Say in the report which mutants you did not run.
 
 ## Evidence rule
 
