@@ -28,6 +28,10 @@ const SHARE_GROWN_WITHOUT_QUEUE: u64 = 8;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
+const LOSS_SAMPLE_DATAGRAMS: u64 = 32;
+
+const LOSS_SHARE_TOLERATED: u64 = 5;
+
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     state: Mutex<GateState>,
@@ -224,6 +228,25 @@ pub(crate) struct QueueDelay {
     previous_round: Option<Round>,
     carried: [Carried; ROUNDS_OF_RATE],
     next_rate: usize,
+    losses: Losses,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Losses {
+    delivered: u64,
+    lost: u64,
+}
+
+impl Losses {
+    fn sampled(&self) -> bool {
+        self.delivered.saturating_add(self.lost) >= LOSS_SAMPLE_DATAGRAMS
+    }
+
+    fn excessive(&self) -> bool {
+        self.sampled()
+            && self.lost.saturating_mul(LOSS_SHARE_TOLERATED)
+                > self.lost.saturating_add(self.delivered)
+    }
 }
 
 impl QueueDelay {
@@ -246,6 +269,7 @@ impl QueueDelay {
             previous_round: None,
             carried: [Carried::default(); ROUNDS_OF_RATE],
             next_rate: 0,
+            losses: Losses::default(),
         }
     }
 
@@ -345,6 +369,9 @@ impl QueueDelay {
                     *slot = carried;
                 }
                 self.next_rate = (self.next_rate + 1) % ROUNDS_OF_RATE;
+                if self.losses.sampled() {
+                    self.losses = Losses::default();
+                }
                 self.previous_round = Some(*round);
                 self.round = Some(fresh);
             }
@@ -360,6 +387,9 @@ impl QueueDelay {
         self.latest_sent = Some(self.latest_sent.map_or(sent, |latest| latest.max(sent)));
         self.delivered = self.delivered.saturating_add(bytes);
         self.delivered_datagrams = self.delivered_datagrams.saturating_add(1);
+        if self.last_cut.is_none_or(|cut| sent > cut) {
+            self.losses.delivered = self.losses.delivered.saturating_add(1);
+        }
         if !app_limited || self.gate.held_back_after(sent) {
             self.acked = self.acked.saturating_add(bytes);
         }
@@ -416,6 +446,16 @@ impl QueueDelay {
         self.doubling = false;
         self.last_cut = Some(now);
         self.rate_at_cut = self.rate();
+        self.losses = Losses::default();
+    }
+
+    fn lost(&mut self, sent: Instant, bytes: u64) -> bool {
+        if self.last_cut.is_some_and(|cut| sent <= cut) {
+            return false;
+        }
+        let datagrams = bytes.div_ceil(self.mtu.max(1));
+        self.losses.lost = self.losses.lost.saturating_add(datagrams);
+        self.losses.excessive()
     }
 }
 
@@ -462,7 +502,9 @@ impl Controller for QueueDelay {
             self.window = self.least_window();
             self.doubling = true;
             self.last_cut = None;
-        } else if self.elevated() && self.last_cut.is_none_or(|cut| sent > cut) {
+        } else if (self.elevated() && self.last_cut.is_none_or(|cut| sent > cut))
+            || (lost_bytes > 0 && self.lost(sent, lost_bytes))
+        {
             self.overflowed(now);
         }
         self.tell();
@@ -722,6 +764,28 @@ mod tests {
                 self.acked_at = self.sent + round_trip;
                 self.controller.acked(self.sent, datagram, false);
                 self.controller.on_end_acks(self.acked_at, 0, false, None);
+            }
+        }
+
+        fn carry_losing(
+            &mut self,
+            rate: u64,
+            datagram: u64,
+            round_trip: Duration,
+            datagrams: u32,
+            one_in: u32,
+        ) {
+            let gap = Duration::from_nanos(datagram * 1_000_000_000 / rate);
+            for index in 0..datagrams {
+                self.sent += gap;
+                self.acked_at = self.sent + round_trip;
+                if index % one_in == 0 {
+                    self.controller
+                        .on_congestion_event(self.acked_at, self.sent, false, datagram);
+                } else {
+                    self.controller.acked(self.sent, datagram, false);
+                    self.controller.on_end_acks(self.acked_at, 0, false, None);
+                }
             }
         }
 
@@ -1051,5 +1115,62 @@ mod tests {
         let before = path.window();
         path.carry(BIT_S_9600, 60, Duration::from_millis(2_900), 200);
         assert!(path.window() > before, "{} after {before}", path.window());
+    }
+
+    #[test]
+    fn at_1_mbit_s_losing_one_datagram_in_three_with_the_round_trip_at_its_least_ends_doubling_and_cuts_the_window()
+     {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        let before = path.window();
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        assert!(!path.controller.doubling);
+        assert!(path.window() < before, "{} after {before}", path.window());
+    }
+
+    #[test]
+    fn at_1_mbit_s_losing_one_datagram_in_ten_with_the_round_trip_at_its_least_changes_nothing() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 2_000, 10);
+        assert!(path.controller.doubling);
+        assert!(path.controller.last_cut.is_none());
+    }
+
+    #[test]
+    fn at_9600_bit_s_two_losses_in_a_row_with_the_round_trip_at_its_least_change_nothing() {
+        let mut path = Path::new();
+        path.carry(BIT_S_9600, 60, Duration::from_millis(400), 200);
+        let before = path.window();
+        path.lose();
+        path.lose();
+        assert_eq!(path.window(), before);
+        assert!(path.controller.doubling);
+    }
+
+    #[test]
+    fn at_1_mbit_s_losses_of_datagrams_sent_before_a_cut_for_losses_do_not_cut_again() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        let cut = path.window();
+        let cut_at = path.controller.last_cut.unwrap();
+        let sent_before = path.sent;
+        for _ in 0..40 {
+            path.controller
+                .on_congestion_event(cut_at, sent_before, false, MTU);
+        }
+        assert_eq!(path.window(), cut);
+    }
+
+    #[test]
+    fn at_1_mbit_s_after_a_cut_for_losses_losses_that_go_on_cut_again() {
+        let mut path = Path::new();
+        path.carry(MBIT_S_1, MTU, Duration::from_millis(200), 400);
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 60, 3);
+        let first = path.controller.last_cut.unwrap();
+        path.pause(Duration::from_millis(400));
+        path.carry_losing(MBIT_S_1, MTU, Duration::from_millis(200), 200, 2);
+        assert!(path.controller.last_cut.unwrap() > first);
     }
 }

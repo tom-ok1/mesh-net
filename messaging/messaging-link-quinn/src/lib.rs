@@ -50,6 +50,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_DEADLINE: Duration = IDLE_TIMEOUT;
 const TLS_ALERTS: std::ops::RangeInclusive<u64> = 0x100..=0x1ff;
 const INITIAL_RTT: Duration = Duration::from_secs(1);
+const NO_REORDERING_LIMIT: u32 = u32::MAX;
+const REORDERING_TIME: f32 = 3.0 / 2.0;
 const FRESH_DIAL_AFTER: Duration = Duration::from_secs(8);
 const DIALS: usize = 3;
 const LISTEN_WITHOUT_IPV6: &str = "listen on an IPv4 address such as 0.0.0.0:7300";
@@ -204,9 +206,12 @@ impl Links {
         transport.send_window(self.send_window.get());
         transport.mtu_discovery_config(None);
         transport.initial_rtt(INITIAL_RTT);
+        transport.packet_threshold(NO_REORDERING_LIMIT);
+        transport.time_threshold(REORDERING_TIME);
         transport.congestion_controller_factory(Arc::new(factory));
         let mut ack_frequency = quinn::AckFrequencyConfig::default();
         ack_frequency.max_ack_delay(Some(congestion::MAX_ACK_DELAY));
+        ack_frequency.reordering_threshold(VarInt::from_u32(0));
         transport.ack_frequency_config(Some(ack_frequency));
         Arc::new(transport)
     }

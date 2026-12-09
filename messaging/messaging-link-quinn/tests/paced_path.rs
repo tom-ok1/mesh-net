@@ -946,6 +946,18 @@ fn on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_th
 }
 
 #[test]
+fn on_a_path_with_jitter_alone_a_backlogged_link_declares_lost_only_what_the_path_took()
+-> TestResult {
+    let seen = play(
+        Shape::lossy(Duration::from_millis(100), 0),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    )?;
+    declared_lost_only_what_the_path_took(&seen);
+    Ok(())
+}
+
+#[test]
 fn on_a_path_with_jitter_and_losses_a_backlogged_link_keeps_carrying() -> TestResult {
     let seen = play(
         Shape::lossy(Duration::from_millis(100), 100),
