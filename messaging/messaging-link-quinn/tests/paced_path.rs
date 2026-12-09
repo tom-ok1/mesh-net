@@ -44,7 +44,7 @@
 //! acknowledgements or the host, and a sender that stops counting. With jitter quinn's
 //! thresholds declare lost what arrives reordered: on the path late by 100 ms with a
 //! jitter of a fifth and one datagram in ten lost, some three times what the path
-//! takes, which the ignored test of that path names. There the link is held to what it
+//! takes, which a test of that path fails on until quinn's thresholds adapt. There the link is held to what it
 //! carries today, 100 kB/s and more, where quinn's Cubic carries some 16 kB/s, to
 //! dropping no more than half of what it sends into the delay's limit, and to
 //! declaring at least four fifths of what the path took.
@@ -919,7 +919,6 @@ fn on_a_path_late_by_a_second_a_backlogged_link_carries_its_send_window_each_rou
 }
 
 #[test]
-#[ignore = "quinn declares lost some three times what this path takes, datagrams that arrive reordered by the jitter: its thresholds, three datagrams and 9/8 of a round trip, are fixed for a connection, and a fixed threshold that tolerates this reordering finds the losses of a bottleneck's queue too late"]
 fn on_a_path_with_jitter_and_losses_a_backlogged_link_declares_lost_only_what_the_path_took()
 -> TestResult {
     let seen = play(
