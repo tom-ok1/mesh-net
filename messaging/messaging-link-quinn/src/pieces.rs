@@ -106,8 +106,11 @@ mod tests {
         let message = vec![7; 3_000];
         let mut pieces = Pieces::new(&gate, lane(), MTU, &message);
         assert_eq!(pieces.step(), Step::Write(&message[..]));
-        assert_eq!(pieces.step(), Step::WaitForSent);
-        send(&gate, &message);
+        let at = sent_at();
+        for _ in 0..message.len().div_ceil(PAYLOAD) {
+            assert_eq!(pieces.step(), Step::WaitForSent);
+            gate.sent_datagram(at, MTU);
+        }
         assert_eq!(pieces.step(), Step::Done);
     }
 
@@ -137,17 +140,25 @@ mod tests {
         let message = vec![7; 15_000];
         let mut pieces = Pieces::new(&gate, lane(), MTU, &message);
         let mut written = 0;
-        loop {
+        let last = loop {
             match pieces.step() {
                 Step::Write(piece) => {
                     written += piece.len();
+                    if written == message.len() {
+                        break piece;
+                    }
                     send(&gate, piece);
                 }
                 Step::WaitForRoom => gate.acked(WINDOW, 0),
-                Step::WaitForSent => panic!("every piece was sent before the next step"),
-                Step::Done => break,
+                Step::WaitForSent => {
+                    panic!("every piece but the last was sent before the next step")
+                }
+                Step::Done => panic!("the message ended before its last piece was written"),
             }
-        }
-        assert_eq!(written, message.len());
+        };
+        assert!(last.len() < message.len());
+        assert_eq!(pieces.step(), Step::WaitForSent);
+        send(&gate, last);
+        assert_eq!(pieces.step(), Step::Done);
     }
 }
