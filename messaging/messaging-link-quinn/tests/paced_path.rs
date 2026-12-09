@@ -397,10 +397,7 @@ fn play_with(
     warm_up: Duration,
     length: Duration,
 ) -> TestResult<Seen> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(play_on(shape, send_window, frame_len, warm_up, length))
+    runtime()?.block_on(play_on(shape, send_window, frame_len, warm_up, length))
 }
 
 async fn play_on(
@@ -551,10 +548,17 @@ fn play_stock(
     warm_up: Duration,
     length: Duration,
 ) -> TestResult<Seen> {
-    tokio::runtime::Builder::new_current_thread()
+    runtime()?.block_on(play_stock_on(shape, stock, frame_len, warm_up, length))
+}
+
+/// The runtime a play runs on: the relay, the writer and the reader on the thread that
+/// blocks on the play, and the QUIC endpoints and connections quinn spawns on two
+/// workers, so the relay does not share its core with both ends.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(play_stock_on(shape, stock, frame_len, warm_up, length))
+        .build()
 }
 
 async fn play_stock_on(
