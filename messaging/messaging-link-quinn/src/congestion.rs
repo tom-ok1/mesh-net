@@ -138,7 +138,7 @@ impl Gate {
         self.state().held_back.is_some_and(|held| held >= sent)
     }
 
-    fn acked(&self, window: u64, in_flight: u64) {
+    pub(crate) fn acked(&self, window: u64, in_flight: u64) {
         {
             let mut state = self.state();
             state.window = window;
@@ -148,7 +148,7 @@ impl Gate {
         self.changed.notify_waiters();
     }
 
-    fn changed_to(&self, window: u64, in_flight: u64) {
+    pub(crate) fn changed_to(&self, window: u64, in_flight: u64) {
         {
             let mut state = self.state();
             state.window = window;
@@ -157,7 +157,7 @@ impl Gate {
         self.changed.notify_waiters();
     }
 
-    fn sent_datagram(&self, now: Instant, bytes: u64) {
+    pub(crate) fn sent_datagram(&self, now: Instant, bytes: u64) {
         {
             let mut state = self.state();
             state.sent = state.sent.saturating_add(bytes);
@@ -500,7 +500,8 @@ mod tests {
     use messaging_link::Lane;
     use quinn::congestion::Controller;
 
-    use super::{Gate, QueueDelay, Share};
+    use super::{Gate, QueueDelay};
+    use crate::pieces::{Pieces, Step};
 
     const MTU: u64 = 1_200;
     const PAYLOAD: u64 = 1_136;
@@ -620,18 +621,22 @@ mod tests {
             }
         }
 
-        fn write(&mut self, share: &Share<'_>) {
+        fn write(&mut self, pieces: &mut Pieces<'_>) {
             loop {
-                let taken = share.take(BACKLOG, MTU);
-                if taken == 0 {
-                    return;
-                }
-                for _ in 0..taken.div_ceil(PAYLOAD) {
-                    self.controller.on_sent(self.now, MTU, self.packets);
-                    self.packets += 1;
-                    self.unacked.push_back(self.now);
-                    self.in_flight += MTU;
-                    self.now += Duration::from_micros(1);
+                match pieces.step() {
+                    Step::Write(piece) => {
+                        let datagrams = u64::try_from(piece.len()).unwrap().div_ceil(PAYLOAD);
+                        for _ in 0..datagrams {
+                            self.controller.on_sent(self.now, MTU, self.packets);
+                            self.packets += 1;
+                            self.unacked.push_back(self.now);
+                            self.in_flight += MTU;
+                            self.now += Duration::from_micros(1);
+                        }
+                    }
+                    Step::WaitForRoom => return,
+                    Step::WaitForSent => panic!("quinn sent every piece before the next step"),
+                    Step::Done => panic!("the backlog outlasts the test"),
                 }
             }
         }
@@ -658,17 +663,18 @@ mod tests {
             let writes_between_batches = chance.below(4);
             let largest_batch = 1 + chance.below(16);
             let gate = Arc::new(Gate::default());
-            let share = gate.share(lane(7));
             let mut path = WindowLimited::new(&gate);
+            let backlog = vec![0; 2_000_000];
+            let mut pieces = Pieces::new(&gate, lane(7), MTU, &backlog);
             let initial = path.controller.window();
-            path.write(&share);
+            path.write(&mut pieces);
             while path.acked < 200 * MTU {
                 let batch = usize::try_from(1 + chance.below(largest_batch)).unwrap();
                 path.ack(batch.min(path.unacked.len()), round_trip);
                 let writer_runs =
                     writes_between_batches > 0 && chance.below(writes_between_batches) == 0;
                 if path.unacked.is_empty() || writer_runs {
-                    path.write(&share);
+                    path.write(&mut pieces);
                 }
             }
             assert!(path.controller.doubling, "seed {seed}");
