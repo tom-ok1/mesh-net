@@ -9,6 +9,7 @@ mod ddil;
 mod dist;
 mod documents;
 mod events;
+mod findings;
 mod guard;
 mod hooks;
 mod link_local;
@@ -74,6 +75,11 @@ Individual steps:
   documents        refuse a prose document harness/documents.toml does not list (R-104)
   events           check that every tracing call of the product crates names its crate's
                    TARGET (R-022)
+  findings --base REV
+                   refuse a malformed Found-by or Finding trailer on the commits after REV
+                   (R-107; the CI job `findings`, on pull requests)
+  findings --report [REV-RANGE]
+                   count the adversarial review's findings fixed, by kind, from those trailers
   guard --base REV refuse a test of REV gone, ignored, should_panic or under a new cfg
                    (R-101; the CI job `guard`, on pull requests)
 
@@ -100,6 +106,7 @@ fn main() -> ExitCode {
         ["comments"] => run::comments(&root, &[]),
         ["documents"] => documents::run(&root),
         ["events"] => events::run(&root),
+        ["findings", rest @ ..] => findings::run(&root, rest),
         ["guard", rest @ ..] => guard::run(&root, rest),
         ["hook", "post-edit"] => hooks::post_edit(&root),
         ["hook", "stop"] => hooks::stop(&root),

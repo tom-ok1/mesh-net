@@ -56,7 +56,13 @@ passing at the base is a regression. Failing at both refutes a promise without b
 ## Report
 
 First line: the head and the merge base you reviewed.
-For each finding: what breaks, the reproducer, its result at the head and at the base, the
-smallest fix direction.
+For each finding: its kind, what breaks, the reproducer, its result at the head and at the
+base, the smallest fix direction. The kind is one of `regression` (fails at the head, passes
+at the base), `promise` (fails at both), `test-gap` (the behaviour is right, but a mutant
+survives or a promise has no test), `harness` (a check, gate or tool lets a mistake through),
+`docs` (prose says what the code does not).
+
+The commit that fixes a finding ends with `Found-by: adversary` and one `Finding: <kind>`
+trailer per finding it fixes (R-107), so `cargo xtask findings --report` counts them.
 Then the promises you attacked and could not break, each with the scenario you ran.
 If nothing reproduces, say so in one line. Do not edit product code.

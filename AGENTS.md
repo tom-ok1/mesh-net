@@ -25,6 +25,9 @@ rationale goes in the commit message or the pull request, not in a document of i
 - A test that asserts less than it did is weaker though no tool sees it (R-101). If a
   check looks wrong, stop and say why.
 - Write a failing test before fixing a bug.
+- A commit that fixes what an adversarial review reproduced ends with `Found-by: adversary`
+  and one `Finding: <kind>` per finding (R-107; the kinds are in docs/rules.md). No tool
+  sees a fix that leaves them out, and `cargo xtask findings --report` cannot count it.
 - Done means `cargo xtask check` passes **and** you have evidence the behaviour works
   (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
   A change whose behaviour depends on the size of the mesh also needs the 100-node
