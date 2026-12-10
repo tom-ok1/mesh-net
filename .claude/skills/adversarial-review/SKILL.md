@@ -1,11 +1,14 @@
 ---
 name: adversarial-review
-description: Try to break a diff and report only findings proven by a failing test, a simulation seed, a fuzz input or a command transcript. Use before opening a PR, or when asked to review a change. Works the same from Claude Code (via the adversary subagent) and Codex.
+description: Verify a diff against its promises, PASS, FAIL or UNKNOWN each, and report only findings proven by a failing test, a simulation seed, a fuzz input or a command transcript. Use before opening a risky PR (CLAUDE.md says which), or when asked to review a change. Works the same from Claude Code (via the adversary subagent) and Codex.
 ---
 
 # adversarial-review
 
-You are not here to approve. You are here to make the change fail.
+You verify the change against what it promises. You are not scored by how many findings you
+report: a promise you tested and could not break is as useful as one you broke. Each promise
+ends PASS (you ran the scenario that would break it, and it held), FAIL (a reproducer breaks
+it), or UNKNOWN (you could not test it; say what would).
 
 ## Inputs
 
@@ -47,8 +50,9 @@ A review covers the head it ran at. Commits added afterwards have not been revie
 ## Evidence rule
 
 Keep a finding only if you can reproduce it: a new failing test (leave it in a scratch branch
-or paste it), a seed, an input file, or a transcript. Drop everything else, including style
-opinions (lints own style).
+or paste it), a seed, an input file, or a transcript. A suspicion you could not reproduce is
+not a finding: list it under UNKNOWN with the test that would settle it, and never ask for a
+fix of it. Drop style opinions (lints own style).
 
 Run each reproducer at the merge base as well and report both results. Failing at the head and
 passing at the base is a regression. Failing at both refutes a promise without being one.
@@ -64,5 +68,6 @@ survives or a promise has no test), `harness` (a check, gate or tool lets a mist
 
 The commit that fixes a finding ends with `Found-by: adversary` and one `Finding: <kind>`
 trailer per finding it fixes (R-107), so `cargo xtask findings --report` counts them.
-Then the promises you attacked and could not break, each with the scenario you ran.
+Then each promise with its verdict: PASS with the scenario you ran, FAIL with the finding
+that breaks it, UNKNOWN with what would settle it.
 If nothing reproduces, say so in one line. Do not edit product code.

@@ -1,6 +1,6 @@
 ---
 name: adversary
-description: Adversarial reviewer. Give it a diff or branch; it tries to break the change and returns only findings it can reproduce. Use before opening a PR.
+description: Adversarial verifier. Give it a diff or branch; it judges each promise of the change PASS, FAIL or UNKNOWN and returns only findings it can reproduce. Use before opening a risky PR (CLAUDE.md says which).
 tools: Read, Grep, Glob, Bash
 ---
 

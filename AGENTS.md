@@ -28,10 +28,18 @@ rationale goes in the commit message or the pull request, not in a document of i
 - A commit that fixes what an adversarial review reproduced ends with `Found-by: adversary`
   and one `Finding: <kind>` per finding (R-107; the kinds are in docs/rules.md). No tool
   sees a fix that leaves them out, and `cargo xtask findings --report` cannot count it.
-- Done means `cargo xtask check` passes **and** you have evidence the behaviour works
-  (test names, simulation seeds, command transcripts). "It compiles" is not evidence.
+- Verification is required, review is not. Before you implement, write down what the change
+  promises (what it does, what it keeps, what it never does) in the pull request.
+  Done means `cargo xtask check` passes **and** each promise has executable evidence
+  (test names, simulation seeds, command transcripts). "It compiles" is not evidence, and
+  neither is an agent or a reviewer agreeing that it works.
   A change whose behaviour depends on the size of the mesh also needs the 100-node
   simulations: `cargo xtask simulations`, which `cargo xtask check` leaves out and CI runs.
+- A test proves something only if it fails without the change: for a behaviour change,
+  revert or mutate the line it is about and show the test fail.
+- An adversarial review is for a risky change (CLAUDE.md says which). It reports a
+  promise as PASS, FAIL or UNKNOWN; a FAIL needs a reproducer, and anything it cannot
+  reproduce is a hypothesis to test, not a defect to fix.
 - While you iterate, run the tests of what you touch, not the workspace or the whole crate:
   `cargo nextest run -p <crate> --lib`, and `--test <binary> -E 'test(<name>)'` for the
   integration tests about your change. They take seconds; a whole crate can take minutes,
