@@ -59,8 +59,9 @@ fetch() {
 arch=$(uname -m)
 
 if ! installed "$ast_grep_version" ast-grep; then
-  npm install -g "@ast-grep/cli@$ast_grep_version" >/dev/null 2>&1 ||
-    cargo install --locked --version "$ast_grep_version" ast-grep >/dev/null 2>&1
+  { npm install -g "@ast-grep/cli@$ast_grep_version" >/dev/null 2>&1 &&
+    installed "$ast_grep_version" ast-grep; } ||
+    cargo install --locked --force --version "$ast_grep_version" ast-grep >/dev/null 2>&1
 fi
 
 if ! installed "$nextest_version" cargo nextest; then
@@ -76,5 +77,17 @@ if ! installed "$deny_version" cargo deny; then
   { fetch "$url" cargo-deny && installed "$deny_version" cargo deny; } ||
     cargo install --locked --force --version "$deny_version" cargo-deny >/dev/null 2>&1
 fi
+
+# What the gates will run is what PATH finds first: an older copy ahead of the one
+# installed here fails the session's start instead of passing unnoticed.
+for tool in "$ast_grep_version ast-grep" "$nextest_version cargo nextest" "$deny_version cargo deny"; do
+  # shellcheck disable=SC2086
+  if ! installed $tool; then
+    version=${tool%% *}
+    command=${tool#* }
+    echo "session-start: \`$command --version\` does not report $version, the version CI pins; PATH finds $(command -v "${command// /-}" || echo nothing)" >&2
+    exit 1
+  fi
+done
 
 cargo build --quiet --package xtask
