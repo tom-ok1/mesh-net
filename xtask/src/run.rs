@@ -347,8 +347,37 @@ pub(crate) fn cargo_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Ou
 }
 
 /// The cargo that runs xtask, so a gate builds with the toolchain it was started with.
+/// It starts without the variables `cargo run` set to describe xtask: build scripts that
+/// read them (ring's reads `CARGO_PKG_NAME` and `CARGO_MANIFEST_DIR`) would otherwise run
+/// again, and rebuild what depends on them, each time a gate follows a plain `cargo` or
+/// the other way round.
 pub(crate) fn cargo_command() -> Command {
-    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    for (name, _) in std::env::vars_os() {
+        if set_by_cargo_run(&name) {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// Whether `cargo run` sets `name` for the program it runs, to describe its package and
+/// target. `CARGO`, the cargo that ran it, is kept.
+fn set_by_cargo_run(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.starts_with("CARGO_PKG_")
+        || matches!(
+            name,
+            "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_MANIFEST_LINKS"
+                | "CARGO_CRATE_NAME"
+                | "CARGO_BIN_NAME"
+                | "CARGO_PRIMARY_PACKAGE"
+                | "OUT_DIR"
+        )
 }
 
 /// Runs `cmd` and returns what it printed on stdout; its stderr goes to ours.
@@ -413,9 +442,55 @@ fn with_hint(failure: Failure, hint: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{
-        Partition, Tests, libtest_runs, nextest_args, nextest_filter, nextest_partition, packages,
-        parse_partition,
+        Partition, Tests, cargo_command, libtest_runs, nextest_args, nextest_filter,
+        nextest_partition, packages, parse_partition, set_by_cargo_run,
     };
+
+    #[test]
+    fn what_cargo_run_says_about_xtask_is_not_handed_to_the_cargo_it_starts() {
+        for name in [
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_PKG_RUST_VERSION",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_CRATE_NAME",
+            "CARGO_BIN_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "OUT_DIR",
+        ] {
+            assert!(set_by_cargo_run(name.as_ref()), "{name}");
+        }
+        for name in [
+            "CARGO",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_TERM_COLOR",
+            "CARGO_INCREMENTAL",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "RUSTFLAGS",
+            "PATH",
+            "CI",
+        ] {
+            assert!(!set_by_cargo_run(name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_cargo_a_gate_starts_does_not_inherit_the_package_of_the_test_that_runs_it() {
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let command = cargo_command();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        for name in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR"] {
+            assert!(removed.iter().any(|r| r == name), "{name} in {removed:?}");
+        }
+    }
 
     #[test]
     fn check_and_ci_split_the_tests_by_the_same_names_and_leave_none_out() {

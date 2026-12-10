@@ -92,8 +92,14 @@ disallowed_types = "deny"
 await_holding_lock = "deny"
 large_futures = "warn"
 
+# Line tables are what a backtrace needs to name a file and a line in our crates; the
+# rest of the debug info is for a debugger. Dependencies carry none.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.dev.package.model]
 opt-level = 2

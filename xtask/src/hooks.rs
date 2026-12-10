@@ -144,8 +144,7 @@ pub(crate) fn stop(root: &Path) -> Outcome {
         input.session_id.as_deref().unwrap_or("unknown")
     ));
     let command = check.command();
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let output = Command::new(cargo)
+    let output = run::cargo_command()
         .args(["xtask", command])
         .current_dir(root)
         .stdin(Stdio::null())

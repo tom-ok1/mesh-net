@@ -158,6 +158,22 @@ jobs:
       - name: cargo xtask link-local
         run: cargo xtask link-local
 
+  # R-107: the Found-by and Finding trailers of the pull request's commits are well
+  # formed, so `cargo xtask findings --report` counts what adversarial reviews found.
+  findings:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - name: cargo xtask findings
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo xtask findings --base "$BASE_SHA"
+
   # The Python client as a release builds it: the sdist, the wheel from that sdist,
   # installed and driven against a meshd built here, on the oldest Python
   # pyproject.toml admits and on the one a release builds with. setup-python has no
