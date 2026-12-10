@@ -33,10 +33,13 @@ bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$bin"
 
 # Whether the command after the version prints that version first when asked for it.
+# Its output is read whole, not piped, so that no reader leaving early can make a
+# tool that prints several lines fail on a closed pipe.
 installed() {
-  local version=$1
+  local version=$1 output
   shift
-  "$@" --version 2>/dev/null | head -n 1 | grep -qwF -- "$version"
+  output=$("$@" --version 2>/dev/null) || return 1
+  grep -qwF -- "$version" <<<"${output%%$'\n'*}"
 }
 
 # Extracts the binary $2 from the tarball at URL $1 into $bin.
