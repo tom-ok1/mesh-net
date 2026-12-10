@@ -5,7 +5,8 @@
 # The versions are the ones CI pins in .github/actions/setup/action.yml, read from
 # there so the two cannot drift. A prebuilt binary is fetched where one is published,
 # which takes seconds where `cargo install` compiles for minutes; if that fails, the
-# same version is compiled.
+# same version is compiled, as it is when the binary fetched does not run or reports
+# another version.
 set -euo pipefail
 
 if [ "${CLAUDE_CODE_REMOTE:-}" != "true" ]; then
@@ -66,14 +67,14 @@ if ! installed "$nextest_version" cargo nextest; then
   url=""
   [ "$arch" = x86_64 ] && url="https://get.nexte.st/$nextest_version/linux"
   [ "$arch" = aarch64 ] && url="https://get.nexte.st/$nextest_version/linux-arm"
-  { [ -n "$url" ] && fetch "$url" cargo-nextest; } ||
-    cargo install --locked --version "$nextest_version" cargo-nextest >/dev/null 2>&1
+  { [ -n "$url" ] && fetch "$url" cargo-nextest && installed "$nextest_version" cargo nextest; } ||
+    cargo install --locked --force --version "$nextest_version" cargo-nextest >/dev/null 2>&1
 fi
 
 if ! installed "$deny_version" cargo deny; then
   url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$deny_version/cargo-deny-$deny_version-$arch-unknown-linux-musl.tar.gz"
-  fetch "$url" cargo-deny ||
-    cargo install --locked --version "$deny_version" cargo-deny >/dev/null 2>&1
+  { fetch "$url" cargo-deny && installed "$deny_version" cargo deny; } ||
+    cargo install --locked --force --version "$deny_version" cargo-deny >/dev/null 2>&1
 fi
 
 cargo build --quiet --package xtask
