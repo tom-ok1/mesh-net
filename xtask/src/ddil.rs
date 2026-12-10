@@ -9,8 +9,8 @@
 //! - `ddil [--seeds N] --partition K/N`: share K of N of those cells. It adds their
 //!   files to `target/verify/ddil`, clears nothing and reads no table.
 //! - `ddil --table`: `cells::the_table` alone, over the cell files already in
-//!   `target/verify/ddil`. CI plays the shares in jobs of their own and then the
-//!   table in one job.
+//!   `target/verify/ddil`. CI plays the whole run in one job; the shares and the
+//!   table alone are for splitting it locally.
 //! - `ddil-netns`: builds the example `ddil_netns` and runs it as the harness and as
 //!   every node, under `sudo -E` on Linux when not root.
 //! - `ddil-netns --partition K/N`: the same, the harness playing share K of N of the

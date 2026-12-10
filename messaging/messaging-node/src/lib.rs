@@ -13,7 +13,7 @@ use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 pub use messaging_identity::{Issuer, public_key};
 pub use messaging_link::{
     AttachmentId, Beacon as LinkBeacon, BeaconEvent, Lane, LaneSender, LinkError, LinkErrorKind,
-    LinkReceiver, LinkSender, MAX_MESSAGE_LEN, Preference, RawTransport,
+    LinkReceiver, MAX_MESSAGE_LEN, Preference, RawTransport,
 };
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,

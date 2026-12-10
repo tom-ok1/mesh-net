@@ -142,19 +142,19 @@ only: `drone serve <socket> drone/7` serves a drone and flies the `acme.GoTo` ta
 it is offered, and `drone run <other socket> drone/7 3 -4` waits for it and sends it
 there.
 
-`api/meshd/examples/python/drone.py` is the same client in Python, with its types in
-`acme.proto` next to it; it talks to the Rust one through the mesh either way round:
+`api/meshd/examples/python/drone.py` is the same client in Python, on the client of
+`clients/python`, with its types in `acme.proto` next to it; it talks to the Rust one
+through the mesh either way round:
 
-    pip install grpcio grpcio-tools
-    python -m grpc_tools.protoc -I api/api-grpc/proto -I api/meshd/examples/python \
-        --python_out=<stubs> --grpc_python_out=<stubs> mesh/v1/mesh.proto acme.proto
+    pip install ./clients/python grpcio-tools
+    python -m grpc_tools.protoc -I api/meshd/examples/python --python_out=<stubs> acme.proto
     PYTHONPATH=<stubs> python api/meshd/examples/python/drone.py serve <socket a> drone/7
     PYTHONPATH=<stubs> python api/meshd/examples/python/drone.py run <socket b> drone/7 3 -4
 
 A client built on gRPC's C core, such as Python's grpcio, sends a socket path that
 holds a `/` as a percent-encoded `:authority`, which meshd's HTTP/2 server refuses
-(`INTERNAL`, `RST_STREAM` with error code 1); set the channel option
-`grpc.default_authority` to any plain name, such as `localhost`, as drone.py does.
+(`INTERNAL`, `RST_STREAM` with error code 1); `meshd_client.channel` sets the channel
+option `grpc.default_authority` to `localhost` for that reason.
 
 ## Install
 

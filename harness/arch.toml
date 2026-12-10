@@ -76,7 +76,7 @@ forbid-transitive = ["messaging-proto", "messaging-runtime", "quinn", "messaging
 [crate.messaging-link-quinn]
 rule = "R-012"
 why = "Concrete links implement messaging-link and nothing above it."
-workspace-deps = ["messaging-link", "messaging-link-tls", "messaging-wire", "messaging-identity"]
+workspace-deps = ["messaging-link", "messaging-link-tls", "messaging-identity"]
 forbid-transitive = ["messaging-proto", "messaging-runtime"]
 
 [crate.messaging-link-memory]

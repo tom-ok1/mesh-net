@@ -1,4 +1,4 @@
-"""A client of meshd in Python, written against the generated stubs only.
+"""A client of meshd in Python, written against meshd_client (clients/python).
 
 Its types are the protobuf messages of acme.proto: acme.Drone, acme.GoTo,
 acme.Progress and acme.Arrived.
@@ -9,12 +9,12 @@ acme.Progress and acme.Arrived.
   drone.py run <socket> <id> <x> <y>  waits for the drone, prints its record, sends
                                       it to (x, y) and prints each step of the task.
 
-Generate the stubs (pip install grpcio grpcio-tools), from the repository root:
+Install the client and generate the stubs of acme.proto, from the repository root:
 
-  python -m grpc_tools.protoc -I api/api-grpc/proto -I api/meshd/examples/python \
-      --python_out=<stubs> --grpc_python_out=<stubs> mesh/v1/mesh.proto acme.proto
+  pip install ./clients/python grpcio-tools
+  python -m grpc_tools.protoc -I api/meshd/examples/python --python_out=<stubs> acme.proto
 
-then run it with the stubs on the path:
+then run it with those stubs on the path:
 
   PYTHONPATH=<stubs> python api/meshd/examples/python/drone.py serve <socket> drone/7
 """
@@ -24,28 +24,18 @@ import sys
 import threading
 import time
 
-import grpc
 from google.protobuf import text_format
+from meshd_client import connect, pb, type_name
 
 from acme_pb2 import Arrived, Drone, GoTo, Progress
-from mesh.v1 import mesh_pb2 as pb
-from mesh.v1.mesh_pb2_grpc import MeshStub
 
 # A type is the full name of its protobuf message: "acme.Drone".
-DRONE = Drone.DESCRIPTOR.full_name
-GOTO = GoTo.DESCRIPTOR.full_name
+DRONE = type_name(Drone)
+GOTO = type_name(GoTo)
 
 
 def show(message):
     return f"{message.DESCRIPTOR.name} {{ {text_format.MessageToString(message, as_one_line=True)} }}"
-
-
-def connect(socket):
-    # gRPC's C core sends the socket path, percent-encoded, as the :authority header,
-    # and meshd's HTTP/2 server rejects a "%" there (RST_STREAM, INTERNAL). Name an
-    # authority instead: meshd ignores its value.
-    channel = grpc.insecure_channel("unix:" + socket, options=[("grpc.default_authority", "localhost")])
-    return MeshStub(channel)
 
 
 def serve(socket, entity_id):

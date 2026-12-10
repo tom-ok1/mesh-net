@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::Exit;
-use super::args::{NodeArgs, Seed, bytes32};
+use super::args::{NodeArgs, bytes32};
 use super::trace::{self, TimeOfRun};
 use super::{out, say};
 
@@ -83,15 +83,6 @@ pub(crate) fn peak_kib(status: &str) -> Option<u64> {
         .and_then(|kib| kib.trim().parse().ok())
 }
 
-fn seed(source: &Seed) -> Result<[u8; 32], String> {
-    match source {
-        Seed::Hex(text) => bytes32(text),
-        Seed::File(path) => std::fs::read_to_string(path)
-            .map_err(|e| format!("{}: {e}", path.display()))
-            .and_then(|text| bytes32(&text)),
-    }
-}
-
 pub(crate) fn main(args: &NodeArgs) -> Exit {
     let time = TimeOfRun::unknown();
     trace::install(args.log, time.clone());
@@ -111,7 +102,7 @@ pub(crate) fn main(args: &NodeArgs) -> Exit {
 }
 
 fn start(args: &NodeArgs) -> Result<Started, String> {
-    let seed = seed(&args.seed)?;
+    let seed = bytes32(&args.seed)?;
     let me = args.members.get(args.index).map(|record| record.node);
     let config = MeshConfig::new(seed, MESH, issuer(), args.members.clone());
     let mut quic = QuicConfig::new(args.listen);

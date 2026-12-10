@@ -10,7 +10,6 @@ publish.workspace = true
 messaging-link.workspace = true
 messaging-link-tls.workspace = true
 messaging-identity.workspace = true
-messaging-wire.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rustls.workspace = true
@@ -22,8 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
-quinn.workspace = true
-rustls.workspace = true
 messaging-testkit.workspace = true
 
 [lints]

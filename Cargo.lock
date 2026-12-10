@@ -839,7 +839,6 @@ dependencies = [
  "messaging-link",
  "messaging-link-tls",
  "messaging-testkit",
- "messaging-wire",
  "nix",
  "quinn",
  "quinn-proto",

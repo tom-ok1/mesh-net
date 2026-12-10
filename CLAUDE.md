@@ -13,4 +13,4 @@
   `/rust-guidelines` for API/error-design judgment calls.
 - Subagent `adversary`: ask it to break the whole pull request, from its merge base with main,
   before you open it, and again after a commit that changes behaviour. You spawn it: a worker you
-  delegated to cannot. The Verification section of the pull request names the head it reviewed.
+  delegated to cannot. The Evidence section of the pull request names the head it reviewed.

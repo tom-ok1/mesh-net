@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use coordination_node::TASK_LOST_GRACE_MS;
 
-use super::scenario::covers;
+use super::scenario::matches;
 use super::transcript::{
     Answer, Call, Held, Mark, Millis, Op, Record, State, Status, TaskEvent, TaskRec, Transcript,
     What,
@@ -996,7 +996,7 @@ pub fn n4(transcript: &Transcript) -> Verdict {
                         view.interests(m, index_at(until))
                             .0
                             .iter()
-                            .any(|p| covers(p, id))
+                            .any(|p| matches(p, id))
                     })
                     .collect();
                 let reached = followers.iter().any(|&m| {
@@ -1008,7 +1008,7 @@ pub fn n4(transcript: &Transcript) -> Verdict {
                 }
             }
             let others_publish = view.publishers().into_iter().any(|(id, by)| {
-                by.iter().any(|&m| m != node) && patterns.iter().any(|p| covers(p, id))
+                by.iter().any(|&m| m != node) && patterns.iter().any(|p| matches(p, id))
             });
             if others_publish
                 && !view.connected(node, until).is_empty()
@@ -1123,11 +1123,11 @@ pub fn d1_e2(transcript: &Transcript) -> Verdict {
                     exercised |= publishers.iter().any(|(id, by)| {
                         by.iter().any(|&m| m != node)
                             && !own.contains(id)
-                            && !patterns.iter().any(|p| covers(p, id))
+                            && !patterns.iter().any(|p| matches(p, id))
                     });
                 }
                 What::EntityChanged(h) | What::SampledEntity(h) => {
-                    if own.contains(h.id.as_str()) || patterns.iter().any(|p| covers(p, &h.id)) {
+                    if own.contains(h.id.as_str()) || patterns.iter().any(|p| matches(p, &h.id)) {
                         continue;
                     }
                     instances.push(Err(format!(
@@ -1211,7 +1211,7 @@ fn e4_instances(view: &View<'_>) -> Vec<Timed> {
                 .interests(subscriber, records)
                 .0
                 .iter()
-                .any(|p| covers(p, id))
+                .any(|p| matches(p, id))
             {
                 continue;
             }
@@ -1279,7 +1279,7 @@ pub fn e6(transcript: &Transcript) -> Verdict {
             else {
                 continue;
             };
-            if !view.interests(node, index).0.iter().any(|p| covers(p, id)) {
+            if !view.interests(node, index).0.iter().any(|p| matches(p, id)) {
                 continue;
             }
             let owners: Vec<usize> = view

@@ -51,8 +51,8 @@ as underscores; needs cargo-nextest):
 It rewrites that cell's files and leaves `table.md` as the last `cargo xtask ddil`
 wrote it.
 
-CI splits the run: each of four jobs plays a share of the cells,
-and one job folds the files of all four into the table. The same locally:
+CI plays every cell and the table in one job. To split the run locally, play the
+shares and then fold their files into the table:
 
     cargo xtask ddil --partition 2/4   # share 2 of 4 of the cells; clears nothing, no table
     cargo xtask ddil --table           # the table of the cells in target/verify/ddil

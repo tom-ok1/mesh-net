@@ -34,7 +34,7 @@ usage:
       --base-port --local only: node i listens on base+i (default 47300).
   ddil_netns --list       the scenarios and profiles of the run
   ddil_netns --cleanup    removes the namespaces and processes a crashed run left
-  ddil_netns node --index I --members RECORD,RECORD,... (--seed HEX | --seed-file PATH)
+  ddil_netns node --index I --members RECORD,RECORD,... --seed HEX
              --listen ADDR [--dial ADDR,...] [--no-discover] [--log LEVEL]
       One node: prints `ready id=… listen=…`, then reads `clock MS` and one
       command a line on stdin, and writes one record a line on stdout. Its log
@@ -74,16 +74,10 @@ pub(crate) struct Options {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Seed {
-    Hex(String),
-    File(PathBuf),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeArgs {
     pub(crate) index: usize,
     pub(crate) members: Vec<MemberRecord>,
-    pub(crate) seed: Seed,
+    pub(crate) seed: String,
     pub(crate) listen: SocketAddr,
     pub(crate) dial: Vec<SocketAddr>,
     pub(crate) discover: bool,
@@ -149,8 +143,7 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
-            "--seed" => seed = Some(Seed::Hex(value()?)),
-            "--seed-file" => seed = Some(Seed::File(PathBuf::from(value()?))),
+            "--seed" => seed = Some(value()?),
             "--listen" => listen = Some(address(&value()?)?),
             "--dial" => {
                 dial = value()?
@@ -175,7 +168,7 @@ fn node(mut args: impl Iterator<Item = String>) -> Result<NodeArgs, String> {
     Ok(NodeArgs {
         index,
         members,
-        seed: seed.ok_or("a node needs `--seed` or `--seed-file`")?,
+        seed: seed.ok_or("a node needs `--seed`")?,
         listen: listen.ok_or("a node needs `--listen`")?,
         dial,
         discover,
@@ -292,18 +285,17 @@ mod tests {
         };
         assert_eq!(node.index, 1);
         assert_eq!(node.members, records);
-        assert_eq!(node.seed, Seed::Hex(a.clone()));
+        assert_eq!(node.seed, a);
         assert_eq!(node.listen, "[::]:7300".parse().unwrap());
         assert_eq!(node.dial.len(), 2);
         assert!(!node.discover);
         assert_eq!(node.log, LevelFilter::DEBUG);
-        let file = parse(words(&format!(
-            "node --index 0 --members {a} --seed-file k --listen 127.0.0.1:0"
+        let defaults = parse(words(&format!(
+            "node --index 0 --members {a} --seed {b} --listen 127.0.0.1:0"
         )));
         assert!(matches!(
-            file,
+            defaults,
             Ok(Mode::Node(NodeArgs {
-                seed: Seed::File(_),
                 discover: true,
                 log: LevelFilter::INFO,
                 ..

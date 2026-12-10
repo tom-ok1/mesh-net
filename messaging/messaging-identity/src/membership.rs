@@ -304,11 +304,6 @@ impl VerifiedPublish {
     }
 
     #[must_use]
-    pub fn as_publish(&self) -> &Publish {
-        &self.publish
-    }
-
-    #[must_use]
     pub fn into_publish(self) -> Publish {
         self.publish
     }

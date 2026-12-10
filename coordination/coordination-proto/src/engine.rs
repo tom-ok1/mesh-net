@@ -514,8 +514,7 @@ impl Engine {
         self.subscriptions.iter().map(|(p, n)| (p, *n))
     }
 
-    #[must_use]
-    pub fn subscribed(&self, id: &EntityId) -> bool {
+    fn subscribed(&self, id: &EntityId) -> bool {
         self.subscriptions.keys().any(|p| p.matches(id.topic()))
     }
 
@@ -726,7 +725,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_answered(&mut self, now: Time, request: RequestId, payload: Option<&[u8]>) {
+    fn handle_answered(&mut self, now: Time, request: RequestId, payload: Option<&[u8]>) {
         let Some(tag) = self.requests.end(request) else {
             return;
         };
@@ -751,7 +750,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_timed_out(&mut self, now: Time, request: RequestId) {
+    fn handle_timed_out(&mut self, now: Time, request: RequestId) {
         if let Some(tag) = self.requests.end(request) {
             self.request_timed_out(now, tag);
         }
@@ -766,7 +765,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_unreachable(&mut self, now: Time, node: NodeId) {
+    fn handle_unreachable(&mut self, now: Time, node: NodeId) {
         self.reachable.remove(&node);
         for a in self.authored.values_mut().filter(|a| a.view.owner == node) {
             if let Phase::Live { grace_until: None } = a.phase {
@@ -777,7 +776,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_restarted(&mut self, now: Time, node: NodeId) {
+    fn handle_restarted(&mut self, now: Time, node: NodeId) {
         let ids: Vec<TaskId> = self
             .authored
             .values()
@@ -789,7 +788,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
+    fn handle_peer_restarted(&mut self, now: Time, peer: NodeId, channel: ChannelId) {
         let id = TaskId::from_channel(channel);
         if self.authored.get(&id).is_some_and(|a| a.view.owner == peer) {
             self.make_lost(now, id);

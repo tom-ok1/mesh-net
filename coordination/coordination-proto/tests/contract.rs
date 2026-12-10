@@ -7,7 +7,7 @@ use coordination_proto::{
     Cause, Engine, EntityId, EntityKind, Event, NewEntity, NewTask, Outcome, Output, Purpose,
     RequestTag, TaskId, TaskKind, TaskState, Time,
 };
-use model::{ChannelId, NodeId, Pattern, RequestId};
+use model::{ChannelId, Event as MessagingEvent, NodeId, Pattern, RequestId};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -523,9 +523,11 @@ impl Model {
             _ => Some(payload),
         };
         let now = at(self.now);
-        self.side(from)
-            .engine
-            .handle_answered(now, id_of(tag), delivered.as_deref());
+        let answered = MessagingEvent::Answered {
+            request: id_of(tag),
+            payload: delivered,
+        };
+        self.side(from).engine.handle_event(now, answered);
         self.flush(from, false)
     }
 
@@ -539,7 +541,10 @@ impl Model {
         f.ended = true;
         let (from, tag) = (f.from, f.tag);
         let now = at(self.now);
-        self.side(from).engine.handle_timed_out(now, id_of(tag));
+        let timed_out = MessagingEvent::TimedOut {
+            request: id_of(tag),
+        };
+        self.side(from).engine.handle_event(now, timed_out);
         self.flush(from, false)
     }
 
@@ -606,24 +611,38 @@ impl Model {
         let now = at(self.now);
         let (author, owner) = (Who::Author.node(), Who::Owner.node());
         match which % 7 {
-            0 => self.author.engine.handle_unreachable(now, owner),
+            0 => {
+                let unreachable = MessagingEvent::Unreachable(owner);
+                self.author.engine.handle_event(now, unreachable);
+            }
             1 => self.author.engine.handle_reachable(now, owner),
-            2 => self.owner.engine.handle_unreachable(now, author),
+            2 => {
+                let unreachable = MessagingEvent::Unreachable(author);
+                self.owner.engine.handle_event(now, unreachable);
+            }
             3 => self.owner.engine.handle_reachable(now, author),
-            4 => self.author.engine.handle_restarted(now, owner),
+            4 => {
+                let restarted = MessagingEvent::Restarted(owner);
+                self.author.engine.handle_event(now, restarted);
+            }
             5 => {
                 if let Some(channel) = channel {
-                    self.author
-                        .engine
-                        .handle_peer_restarted(now, owner, channel);
+                    let peer_restarted = MessagingEvent::ChannelPeerRestarted {
+                        peer: owner,
+                        channel,
+                    };
+                    self.author.engine.handle_event(now, peer_restarted);
                 }
             }
             _ => {
-                self.owner.engine.handle_restarted(now, author);
+                let restarted = MessagingEvent::Restarted(author);
+                self.owner.engine.handle_event(now, restarted);
                 if let Some(channel) = channel {
-                    self.owner
-                        .engine
-                        .handle_peer_restarted(now, author, channel);
+                    let peer_restarted = MessagingEvent::ChannelPeerRestarted {
+                        peer: author,
+                        channel,
+                    };
+                    self.owner.engine.handle_event(now, peer_restarted);
                 }
             }
         }

@@ -153,7 +153,7 @@ pub(crate) fn every_entity() -> String {
     format!("{ID_PREFIX}**")
 }
 
-pub(crate) fn covers(pattern: &str, id: &str) -> bool {
+pub(crate) fn matches(pattern: &str, id: &str) -> bool {
     match pattern.strip_suffix("**") {
         Some(prefix) => id.starts_with(prefix),
         None => pattern == id,
@@ -429,7 +429,7 @@ impl Scenario {
                 .filter(|id| {
                     self.plans
                         .get(creator)
-                        .is_some_and(|plan| plan.subscribe.iter().any(|p| covers(p, id)))
+                        .is_some_and(|plan| plan.subscribe.iter().any(|p| matches(p, id)))
                 })
                 .collect();
             if let Some(assignee) = targets.get(draw.below(targets.len())) {

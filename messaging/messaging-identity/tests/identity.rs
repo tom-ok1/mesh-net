@@ -736,7 +736,7 @@ fn signed_publish_verifies_after_a_wire_round_trip() -> TestResult<()> {
     let Frame::Publish(decoded) = Frame::decode(&Frame::Publish(publish.clone()).encode())? else {
         return Err("not a publish".into());
     };
-    assert_eq!(trusted.verify_publish(decoded)?.as_publish(), &publish);
+    assert_eq!(trusted.verify_publish(decoded)?.into_publish(), publish);
     Ok(())
 }
 

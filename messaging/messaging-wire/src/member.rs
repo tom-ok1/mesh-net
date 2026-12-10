@@ -54,11 +54,6 @@ impl HexError {
     pub const fn new(digits: usize) -> Self {
         Self { digits }
     }
-
-    #[must_use]
-    pub const fn digits(&self) -> usize {
-        self.digits
-    }
 }
 
 impl fmt::Display for HexError {

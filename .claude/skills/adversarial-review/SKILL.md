@@ -34,7 +34,7 @@ A review covers the head it ran at. Commits added afterwards have not been revie
 5. Identity: a peer that is not who it claims to be, or a one-sided trust assertion.
 6. Resource use: unbounded queues, maps or retries driven by remote peers.
 7. Boundaries: does the change smuggle I/O, time or randomness into a pure crate,
-   or a concrete link above mesh-link? (arch-check should catch it; check anyway.)
+   or a concrete link above messaging-link? (arch-check should catch it; check anyway.)
 8. Tests: would the tests still pass if the change were wrong? Mutate a line and see.
    A seeded driver that only checks that a seed replays proves nothing about behaviour:
    ask which property it asserts at every step.
