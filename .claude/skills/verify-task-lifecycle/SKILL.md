@@ -27,8 +27,8 @@ in `cargo xtask check` and in CI.
 
 **Expected result at the sync commit: both pass**, with the four entries of
 `KNOWN_FINDINGS` (see Findings). A pass means that every property not listed there
-holds in every state the search reached, that each listed one is broken only by a
-copy reaching an owner that had already forgotten the task, and that the search
+holds in every state the search reached, that each listed one is broken only after
+a copy reached an owner that had already forgotten the task, and that the search
 reached every `Witness`, so none of the passes is vacuous.
 
 ## The properties
@@ -83,9 +83,11 @@ Left out, so a pass says nothing about them:
   1 s, and more than two copies of one request.
 - Liveness. Nothing checks that a task eventually ends or is forgotten.
   `contract.rs`'s `once_faults_stop_...` test covers part of that.
+- `Engine::request_refused`, which coordination-node calls when messaging refuses a
+  request. It ends the request as a timeout does, which the search covers.
 - While a finding is listed in `KNOWN_FINDINGS`, a new break of the same property
-  under the same bounds, by a copy that reached an owner which had forgotten the task,
-  is masked by it. A break by any other route still fails. When you change
+  under the same bounds is masked by it if it happens anywhere after a copy reached an
+  owner which had forgotten the task, even when that copy did not cause it. A break by any other route still fails. When you change
   `on_cancel`, `on_create`, `store_owned` or `forget_at`, remove the entries one at a
   time and read the trace each one prints. It must still be the finding described
   below.
@@ -103,7 +105,8 @@ Cancelled at the author.**
 2. The agent calls `update_task(Done(Ok))`.
 3. The answer and the owner's Done request never reach the author.
 4. The author calls `cancel_task`. Because it never heard a status, the Cancel carries
-   `before_status: true`. Its deadline is `max(TASK_CANCEL_DEADLINE_MS, remaining)`.
+   `before_status: true`. Its deadline is `TASK_CANCEL_DEADLINE_MS`, or the task's
+   remaining lifetime if that is longer and the Create still waits for its answer.
 5. The owner's Done request times out, and `handle_timeout` forgets the task:
    `Owned::forget_at` is `max(done + TASK_RETENTION_MS, deadline)`.
 6. A copy of the Cancel then reaches the owner. `on_cancel` finds no record, and since
@@ -127,8 +130,11 @@ Create copy late by its time on the wire revives a forgotten task.**
    `on_create` finds no record and stores the task `Pending` again, and the owner
    emits `TaskOffered` a second time.
 
-That copy stored `Done(Failed(Expired))` instead when it carried no time. Either way
-the author, if it never heard, applies an end the owner did not first reach.
+The second offer happens whether or not the author already heard the end: an engine
+sequence where the author is `Done(Ok)` before the late copy arrives still revives the
+task at the owner. If the author has not heard an end, it then also applies an end
+the owner did not first reach, for example `Done(Failed(Expired))` once the revived
+task runs out of time.
 `Owned::forget_at` guards against late copies only up to the deadline the owner
 computed from the first copy's `remaining`, and messaging does not count link time in
 `remaining` (it recomputes it per hop in `messaging-proto/src/node/queue.rs`).
@@ -171,9 +177,10 @@ describe it:
 
 To see what changed since the sync commit:
 
-    git diff --stat 82ac0b62e3c8dea37927cbb73e20d5fc660ee08f -- coordination/coordination-proto/src messaging/messaging-proto/src/node/channel.rs messaging/messaging-proto/src/node/queue.rs messaging/messaging-proto/src/node/request.rs coordination/coordination-node/src/lib.rs coordination/coordination-proto/tests/lifecycle.rs
+    git diff --stat 82ac0b62e3c8dea37927cbb73e20d5fc660ee08f -- coordination/coordination-proto/src messaging/messaging-proto/src/node/channel.rs messaging/messaging-proto/src/node/queue.rs messaging/messaging-proto/src/node/request.rs coordination/coordination-node/src/lib.rs
 
-If that lists anything, run the check. Then read the changed lines against the
+The command leaves out `lifecycle.rs` itself: that file was added after the sync
+commit, so it would always be listed. If the command lists anything, run the check. Then read the changed lines against the
 environment above. Move the sync commit forward, here and in nowhere else, only after
 you have confirmed that `lifecycle.rs` still describes the code at the new commit:
 same promises, same messaging behaviour, and every new event or `Output` that touches

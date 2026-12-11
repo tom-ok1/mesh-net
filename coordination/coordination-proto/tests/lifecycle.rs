@@ -68,10 +68,11 @@ const WIRE: Bounds = Bounds {
     notices: 0,
 };
 
-/// A property broken under these bounds at the sync commit of the skill, and only by a
-/// request copy that reached an owner which had already forgotten the task. Each entry
-/// is a finding, not an accepted behaviour: a break by any other way still fails the
-/// test, and once the engine is fixed the test fails until the entry is removed.
+/// A property broken under these bounds at the sync commit of the skill, and only after
+/// a request copy reached an owner which had already forgotten the task. Each entry is
+/// a finding, not an accepted behaviour: a break on a path where no such copy arrived
+/// still fails the test, and once the engine is fixed the test fails until the entry
+/// is removed.
 const KNOWN_FINDINGS: &[(&str, Property)] = &[
     ("exact remaining", Property::AuthorReportsTheOwnersEnd),
     ("1 s on the wire", Property::OfferedOnce),
