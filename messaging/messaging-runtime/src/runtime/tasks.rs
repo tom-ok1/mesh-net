@@ -1,0 +1,149 @@
+use std::sync::Arc;
+
+use messaging_identity::Membership;
+use messaging_link::{Beacon, LinkErrorKind, Transport};
+use messaging_proto::{AttachmentId, DialFailure, DialTarget, LinkKind};
+use tokio::sync::mpsc;
+use tracing::field::{Empty, display};
+use tracing::{Instrument, Span, info_span, warn};
+
+use super::Input;
+use super::log::{Reason, source};
+use crate::TARGET;
+use crate::sys::Clock;
+
+pub(super) type AnnounceBatch = Vec<(AttachmentId, Vec<u8>)>;
+
+pub(super) async fn accept_loop<T: Transport>(
+    transport: Arc<T>,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
+) {
+    loop {
+        match transport.accept().await {
+            Ok(link) => {
+                if events
+                    .send(Input::Up {
+                        link,
+                        kind: LinkKind::Accepted,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == LinkErrorKind::Closed => return,
+            Err(error) => warn!(
+                target: TARGET,
+                reason = Reason::Link(error.kind()).as_str(),
+                %error,
+                "accept failed"
+            ),
+        }
+    }
+}
+
+pub(super) fn dial_span(target: DialTarget) -> Span {
+    let kind = LinkKind::Dialed(target);
+    match target {
+        DialTarget::Peer(peer) => {
+            info_span!(target: TARGET, "dial", peer = %peer, source = source(kind))
+        }
+        DialTarget::Static(_) => {
+            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
+        }
+    }
+}
+
+pub(super) async fn dial_target<T: Transport>(
+    transport: Arc<T>,
+    target: DialTarget,
+    addr: T::Addr,
+    members: Membership,
+    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
+) {
+    let dial = dial_span(target);
+    match transport.connect(&addr).instrument(dial.clone()).await {
+        Ok(link) => {
+            if let (DialTarget::Static(_), Some(reached)) =
+                (target, members.node_of(link.peer.as_bytes()))
+            {
+                dial.record("peer", display(reached));
+            }
+            drop(dial);
+            let kind = LinkKind::Dialed(target);
+            drop(events.send(Input::Up { link, kind }).await);
+        }
+        Err(error) => {
+            warn!(
+                target: TARGET,
+                parent: &dial,
+                reason = Reason::Link(error.kind()).as_str(),
+                error = %error,
+                "dial failed"
+            );
+            drop(dial);
+            let why = if error.kind() == LinkErrorKind::Untrusted {
+                DialFailure::Untrusted
+            } else {
+                DialFailure::Unreachable
+            };
+            drop(events.send(Input::DialFailed { target, why }).await);
+        }
+    }
+}
+
+pub(super) async fn beacon_send_loop<B: Beacon>(
+    beacon: Arc<B>,
+    mut queue: mpsc::Receiver<AnnounceBatch>,
+) {
+    while let Some(batch) = queue.recv().await {
+        for (attachment, datagram) in batch {
+            if let Err(error) = beacon.send(attachment, datagram).await {
+                warn!(
+                    target: TARGET,
+                    attachment = attachment.as_raw(),
+                    reason = Reason::Link(error.kind()).as_str(),
+                    %error,
+                    "beacon send failed"
+                );
+            }
+        }
+    }
+}
+
+pub(super) async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, every_ms: u64) {
+    loop {
+        if let Err(error) = beacon.rescan().await {
+            warn!(
+                target: TARGET,
+                reason = Reason::Link(error.kind()).as_str(),
+                %error,
+                "beacon rescan failed"
+            );
+        }
+        clock.sleep_for(every_ms.max(1)).await;
+    }
+}
+
+pub(super) async fn beacon_recv_loop<B: Beacon, S, R>(
+    beacon: Arc<B>,
+    events: mpsc::Sender<Input<S, R>>,
+) {
+    loop {
+        match beacon.recv().await {
+            Ok(event) => {
+                if events.send(Input::Beacon(event)).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == LinkErrorKind::Closed => return,
+            Err(error) => warn!(
+                target: TARGET,
+                reason = Reason::Link(error.kind()).as_str(),
+                %error,
+                "beacon receive failed"
+            ),
+        }
+    }
+}
