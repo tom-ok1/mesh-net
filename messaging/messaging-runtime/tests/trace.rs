@@ -20,7 +20,7 @@ use tracing::Level;
 
 use crate::net::{
     FAST_PEERING, MESH_PROTO, MemTransport, Nodes, QUIET_PROTO, TestResult, cut, data_len,
-    fail_dialed_sends_over, stall_dialed_links_of,
+    fail_dialed_sends_over, hold_messages_over, stall_dialed_links_of,
 };
 
 /// What the spans of the runtime say about where a span or an event was.
@@ -894,6 +894,46 @@ async fn frames_unsent_when_a_link_ends_warn_inside_its_span_with_how_many() -> 
         field("frames")? + 1,
         "{status:?}"
     );
+    Ok(())
+}
+
+/// S14: a link that ends with a frame its writer had taken and not sent, and nothing
+/// waiting for the peer, is one WARN of the runtime for that frame in the span of the
+/// link, and nothing about frames unsent from the queue of the peer.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_ends_with_only_a_handed_frame_warns_for_it_and_says_nothing_of_the_queue()
+-> TestResult {
+    let (capture, _guard) = Capture::install();
+    let plan = Plan::new(2, MESH_PROTO)?;
+    let ids = plan.nodes.ids.clone();
+    let mut running = linked(&plan, &[(0, 1)]).await?;
+    hold_messages_over(&plan.nodes.net, 0, 1_024)?;
+    running.nodes[0]
+        .notify(ids[1], None, vec![7; 4_096])
+        .unwrap();
+    running.advance_only(0, 50).await?;
+    cut(&plan.nodes.net, 0, 1)?;
+    running.advance_only(0, 100).await?;
+    let status = running.status(0).ok_or("no node")?;
+    assert!(!status.adjacent.contains(&ids[1]), "the link did not end");
+
+    let seen = capture.seen();
+    let (link, span) = link_span(&seen, ids[0], ids[1], 0).ok_or("no link span")?;
+    assert!(span.closed);
+    let handed: Vec<_> = seen
+        .events_saying("frames handed to the link unsent at link end")
+        .collect();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert_eq!(
+        (handed[0].level, handed[0].span, handed[0].field("frames")),
+        (Level::WARN, Some(link), Some("1"))
+    );
+    let unsent: Vec<_> = seen
+        .events_saying("frames unsent at link end")
+        .filter(|e| e.span == Some(link))
+        .collect();
+    assert!(unsent.is_empty(), "{unsent:?}");
+    assert_eq!(status.counters.frames_unsent_at_link_end, 1, "{status:?}");
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use messaging_wire::NodeId;
@@ -20,9 +20,11 @@ pub(crate) struct Link {
     pub(crate) adjacent_at: Option<Time>,
     pub(crate) preference: Preference,
     hello: Option<Hello>,
-    sending: BTreeSet<LaneIndex>,
+    in_flight: BytesInFlight,
     carried_lsa: bool,
 }
+
+pub(super) type BytesInFlight = BTreeMap<LaneIndex, u64>;
 
 impl Link {
     pub(crate) fn new(
@@ -39,7 +41,7 @@ impl Link {
             adjacent_at: None,
             preference: Preference::default(),
             hello: None,
-            sending: BTreeSet::new(),
+            in_flight: BytesInFlight::new(),
             carried_lsa: false,
         }
     }
@@ -59,6 +61,10 @@ impl Link {
         self.hello
             .as_ref()
             .is_some_and(|hello| hello.state == HelloState::TwoWay)
+    }
+
+    fn handed(&self) -> u64 {
+        u64::try_from(self.in_flight.len()).unwrap_or(u64::MAX)
     }
 
     fn origin(&self) -> LinkOrigin {
@@ -101,7 +107,7 @@ impl Hello {
 #[derive(Debug)]
 pub(super) struct Sender<'a> {
     pub(super) hello: &'a mut Hello,
-    pub(super) busy: &'a mut BTreeSet<LaneIndex>,
+    pub(super) in_flight: &'a mut BytesInFlight,
     pub(super) carried_lsa: &'a mut bool,
     pub(super) queue: Option<&'a mut Queue>,
 }
@@ -128,6 +134,7 @@ pub(super) struct Ended {
     pub(super) peer: NodeId,
     pub(super) carried_lsa: bool,
     pub(super) owed_hello: bool,
+    pub(super) handed: u64,
     pub(super) queue: Option<Queue>,
 }
 
@@ -168,6 +175,10 @@ impl Links {
                 .filter(|_| self.link(link.peer) == Some(*id))
                 .map(|adjacency| adjacency.queue.backlog())
                 .unwrap_or_default();
+            let handed_bytes = link
+                .in_flight
+                .values()
+                .fold(0, |bytes: u64, len| bytes.saturating_add(*len));
             LinkInfo {
                 link: id.as_raw(),
                 peer: link.peer,
@@ -177,8 +188,8 @@ impl Links {
                 two_way: link.is_two_way(),
                 up_for: since(link.up_at),
                 heard_ago: heard.map(|hello| since(hello.last_heard)),
-                queued_frames: waiting.frames,
-                queued_bytes: waiting.bytes,
+                queued_frames: waiting.frames.saturating_add(link.handed()),
+                queued_bytes: waiting.bytes.saturating_add(handed_bytes),
                 transport: None,
             }
         })
@@ -217,6 +228,8 @@ impl Links {
         let link = self.by_id.get_mut(&id)?;
         let hello = link.hello.take()?;
         let carried_lsa = link.carried_lsa;
+        let handed = link.handed();
+        link.in_flight.clear();
         self.reselect(peer);
         let peers = Peers::between(was_up, self.is_up(peer));
         let queue = if self.links_to(peer).is_empty() {
@@ -231,6 +244,7 @@ impl Links {
             peer,
             carried_lsa,
             owed_hello: hello.owed,
+            handed,
             queue,
         };
         Some((ended, peers))
@@ -280,7 +294,7 @@ impl Links {
             .map(|adjacency| &mut adjacency.queue);
         Some(Sender {
             hello: link.hello.as_mut()?,
-            busy: &mut link.sending,
+            in_flight: &mut link.in_flight,
             carried_lsa: &mut link.carried_lsa,
             queue,
         })
@@ -288,7 +302,7 @@ impl Links {
 
     pub(super) fn sent(&mut self, id: LinkId, lane: LaneIndex) {
         if let Some(link) = self.by_id.get_mut(&id) {
-            link.sending.remove(&lane);
+            link.in_flight.remove(&lane);
         }
     }
 

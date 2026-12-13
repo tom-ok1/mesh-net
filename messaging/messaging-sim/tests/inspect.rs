@@ -265,7 +265,7 @@ fn a_link_slower_than_its_traffic_reports_what_waits_for_it() -> Result<(), Stri
             let drained = link_to(&sim, 0, 1)?.ok_or("no link to the peer")?;
             assert_eq!(
                 (drained.queued_frames, drained.queued_bytes),
-                (0, 0),
+                (1, 3),
                 "{drained:?}"
             );
             Ok(())

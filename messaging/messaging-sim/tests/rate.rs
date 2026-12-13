@@ -212,20 +212,23 @@ fn what_the_queue_drops_or_leaves_unsent_is_named_as_it_is_counted() -> TestResu
         .count();
     assert!(dropped > 0, "no publish was replaced");
     assert_eq!(u64::try_from(dropped)?, sim.counters(0).publishes_dropped);
-    let unsent: Vec<u64> = sim
+    let unsent: Vec<(u64, u64)> = sim
         .diagnostics(0)
         .iter()
         .filter_map(|(_, d)| match d {
-            Diagnostic::UnsentAtLinkEnd { frames, .. } => Some(*frames),
+            Diagnostic::UnsentAtLinkEnd { frames, handed, .. } => Some((*frames, *handed)),
             _ => None,
         })
         .collect();
     assert!(
-        unsent.iter().any(|frames| *frames > 1),
+        unsent.iter().any(|(frames, _)| *frames > 1),
         "no link ended with more than one frame waiting: {unsent:?}"
     );
     assert_eq!(
-        unsent.iter().sum::<u64>(),
+        unsent
+            .iter()
+            .map(|(frames, handed)| frames + handed)
+            .sum::<u64>(),
         sim.counters(0).frames_unsent_at_link_end
     );
     Ok(())

@@ -1,18 +1,18 @@
+mod link;
+mod log;
+mod tasks;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use messaging_identity::Membership;
 use messaging_link::{
-    Beacon, BeaconEvent, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver,
-    LinkSender, Transport,
+    Beacon, BeaconEvent, Lane, Link, LinkError, LinkErrorKind, LinkSender, Transport,
 };
 use messaging_proto::{
-    AttachmentId, CloseReason, Core, CoreOutput, Diagnostic, Dial, DialFailure, DialTarget, LANES,
-    LaneIndex, LinkId, LinkKind, LsaRequestDrop, MessageClass, PublishDrop, Refused, Sending,
-    StaticId, Timeout, Unroutable,
+    Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
+    Sending, StaticId, Timeout,
 };
 use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -22,10 +22,15 @@ use model::{
     RuntimeError, Status,
 };
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
 use tracing::field::{Empty, display};
 use tracing::{Instrument, Span, debug, error, info, info_span, trace, trace_span, warn};
 
+use self::link::Attached;
+use self::log::{Reason, source, timeout};
+use self::tasks::{
+    AnnounceBatch, accept_loop, beacon_recv_loop, beacon_rescan_loop, beacon_send_loop, dial_span,
+    dial_target,
+};
 use crate::TARGET;
 use crate::sys::{Clock, Supervisor};
 
@@ -86,161 +91,6 @@ impl Notices {
     }
 }
 
-fn source(kind: LinkKind) -> &'static str {
-    match kind {
-        LinkKind::Accepted => "accepted",
-        LinkKind::Dialed(DialTarget::Static(_)) => "static",
-        LinkKind::Dialed(DialTarget::Peer(_)) => "discovered",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reason {
-    Link(LinkErrorKind),
-    Dead,
-    FullQueue,
-    WriterGone,
-    Stopped,
-    NeighbourLimit,
-    NoAddress,
-    Replaced,
-}
-
-impl Reason {
-    fn of(reason: CloseReason) -> Self {
-        match reason {
-            CloseReason::Dead => Reason::Dead,
-            CloseReason::FullQueue => Reason::FullQueue,
-            CloseReason::Replaced => Reason::Replaced,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Reason::Link(LinkErrorKind::Closed) => "closed",
-            Reason::Link(LinkErrorKind::MessageTooLarge) => "message-too-large",
-            Reason::Link(LinkErrorKind::Untrusted) => "untrusted",
-            Reason::Link(LinkErrorKind::Transport) => "transport",
-            Reason::Link(_) => "link-error",
-            Reason::Dead => "dead",
-            Reason::FullQueue => "full-queue",
-            Reason::WriterGone => "writer-gone",
-            Reason::Stopped => "stopped",
-            Reason::NeighbourLimit => "neighbour-limit",
-            Reason::NoAddress => "no-address",
-            Reason::Replaced => "replaced",
-        }
-    }
-}
-
-struct Named {
-    src: NodeId,
-    dst: NodeId,
-    class: &'static str,
-    request: Option<u64>,
-}
-
-impl Named {
-    fn of(src: NodeId, dst: NodeId, class: MessageClass) -> Self {
-        match class {
-            MessageClass::Request(id) => Self {
-                src,
-                dst,
-                class: "request",
-                request: Some(id.as_raw()),
-            },
-            MessageClass::Response(id) => Self {
-                src: dst,
-                dst: src,
-                class: "response",
-                request: Some(id.as_raw()),
-            },
-            MessageClass::Notification => Self {
-                src,
-                dst,
-                class: "notification",
-                request: None,
-            },
-        }
-    }
-
-    fn dropped(
-        &self,
-        channel: Option<ChannelId>,
-        reason: &str,
-        stamp_run: Option<u64>,
-        number: Option<u64>,
-    ) {
-        warn!(
-            target: TARGET,
-            src = %self.src,
-            dst = %self.dst,
-            class = self.class,
-            request = self.request,
-            channel = channel.map(display),
-            stamp_run,
-            number,
-            reason,
-            "message dropped"
-        );
-    }
-}
-
-fn unroutable(reason: Unroutable) -> &'static str {
-    match reason {
-        Unroutable::NoRoute => "no-route",
-        Unroutable::NoTtl => "no-ttl",
-    }
-}
-
-fn lsa_request_drop(reason: LsaRequestDrop) -> &'static str {
-    match reason {
-        LsaRequestDrop::Untrusted => "untrusted",
-        LsaRequestDrop::NoRoute => "no-route",
-        LsaRequestDrop::NoTtl => "no-ttl",
-        LsaRequestDrop::NotNewer => "not-newer",
-        LsaRequestDrop::Pending => "pending",
-    }
-}
-
-fn publish_drop(reason: PublishDrop) -> &'static str {
-    match reason {
-        PublishDrop::Replaced => "replaced",
-        PublishDrop::NotNewer => "not-newer",
-        PublishDrop::Full => Reason::FullQueue.as_str(),
-    }
-}
-
-fn publish_dropped(origin: NodeId, seq: u64, peer: NodeId, reason: PublishDrop) {
-    let reason = publish_drop(reason);
-    if reason == Reason::FullQueue.as_str() {
-        warn!(
-            target: TARGET,
-            peer = %peer,
-            origin = %origin,
-            seq,
-            reason,
-            "publish dropped"
-        );
-    } else {
-        debug!(
-            target: TARGET,
-            peer = %peer,
-            origin = %origin,
-            seq,
-            reason,
-            "publish dropped"
-        );
-    }
-}
-
-fn timeout(reason: Timeout) -> &'static str {
-    match reason {
-        Timeout::Deadline => "deadline",
-        Timeout::MadeRoom => "make-room",
-    }
-}
-
 enum Input<S, R> {
     Up {
         link: Link<S, R>,
@@ -277,43 +127,6 @@ impl<S, R> Input<S, R> {
     }
 }
 
-struct Attached<S> {
-    sender: S,
-    lanes: BTreeMap<LaneIndex, Outbox>,
-    unwritten: Arc<Unwritten>,
-    reader: AbortHandle,
-    span: Span,
-}
-
-#[derive(Default)]
-struct Unwritten {
-    frames: AtomicU64,
-    bytes: AtomicU64,
-}
-
-impl Unwritten {
-    fn handed(&self, len: usize) {
-        self.frames.fetch_add(1, Ordering::SeqCst);
-        self.bytes.fetch_add(byte_count(len), Ordering::SeqCst);
-    }
-
-    fn written(&self, len: usize) {
-        self.frames.fetch_sub(1, Ordering::SeqCst);
-        self.bytes.fetch_sub(byte_count(len), Ordering::SeqCst);
-    }
-}
-
-fn byte_count(len: usize) -> u64 {
-    u64::try_from(len).unwrap_or(u64::MAX)
-}
-
-struct Outbox {
-    frames: mpsc::Sender<(Sending, Vec<u8>)>,
-    writer: AbortHandle,
-}
-
-type AnnounceBatch = Vec<(AttachmentId, Vec<u8>)>;
-
 enum Phase {
     Idle,
     Running {
@@ -336,7 +149,6 @@ pub struct LinkRuntime<T: Transport, B> {
     notices: mpsc::Sender<Notice>,
     notices_dropped: u64,
     announcements_dropped: u64,
-    frames_handed_at_link_end: u64,
     span: Span,
     requests: BTreeMap<RequestId, Span>,
     timed_out: BTreeMap<RequestId, Timeout>,
@@ -510,10 +322,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
     }
 
     fn status(&self) -> Status {
-        let mut counters = self.core.counters();
-        counters.frames_unsent_at_link_end = counters
-            .frames_unsent_at_link_end
-            .saturating_add(self.frames_handed_at_link_end);
         Status {
             node_id: self.core.node_id(),
             adjacent: self.core.adjacent_peers().into_iter().collect(),
@@ -523,7 +331,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
             subscriptions: self.core.subscriptions().count(),
             notices_dropped: self.notices_dropped,
             announcements_dropped: self.announcements_dropped,
-            counters,
+            counters: self.core.counters(),
             pending_requests: self.core.pending_requests(),
             open_channels: self.core.open_channels(),
             link_state_digest: self.core.link_state_digest(),
@@ -534,13 +342,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         let mut links = self.core.links(self.clock.now());
         for info in &mut links {
             if let Some(attached) = self.links.get(&LinkId::from_raw(info.link)) {
-                let unwritten = &attached.unwritten;
-                info.queued_frames = info
-                    .queued_frames
-                    .saturating_add(unwritten.frames.load(Ordering::SeqCst));
-                info.queued_bytes = info
-                    .queued_bytes
-                    .saturating_add(unwritten.bytes.load(Ordering::SeqCst));
                 info.transport = attached.sender.sample();
             }
         }
@@ -621,7 +422,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             notices,
             notices_dropped: 0,
             announcements_dropped: 0,
-            frames_handed_at_link_end: 0,
             span,
             requests: BTreeMap::new(),
             timed_out: BTreeMap::new(),
@@ -806,56 +606,6 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
     }
 
-    fn attach(
-        &mut self,
-        id: LinkId,
-        peer: NodeId,
-        link: Link<T::Sender, T::Receiver>,
-        kind: LinkKind,
-    ) {
-        let span = info_span!(
-            target: TARGET,
-            parent: &self.span,
-            "link",
-            peer = %peer,
-            link = id.as_raw(),
-            source = source(kind),
-            preference = link.preference.as_raw(),
-            reason = Empty,
-        );
-        info!(target: TARGET, parent: &span, "link up");
-        let unwritten = Arc::new(Unwritten::default());
-        let reader = self
-            .tasks
-            .spawn(read_loop(id, link.receiver, self.events.clone()));
-        let lanes = LANES
-            .into_iter()
-            .filter_map(|lane| Some((lane, link_lane(lane)?)))
-            .map(|(lane, on_link)| {
-                let (frames, queue) = mpsc::channel(1);
-                let writer = self.tasks.spawn(write_loop(
-                    id,
-                    link.sender.lane(on_link),
-                    queue,
-                    Arc::clone(&unwritten),
-                    self.events.clone(),
-                ));
-                let outbox = Outbox { frames, writer };
-                (lane, outbox)
-            })
-            .collect();
-        self.links.insert(
-            id,
-            Attached {
-                sender: link.sender,
-                lanes,
-                unwritten,
-                reader,
-                span,
-            },
-        );
-    }
-
     fn refused(&mut self, peer: NodeId, kind: LinkKind) {
         warn!(
             target: TARGET,
@@ -966,16 +716,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let mut progressed = false;
         let mut gone = Vec::new();
         for (link, attached) in &mut self.links {
-            let Attached {
-                lanes,
-                unwritten,
-                span,
-                ..
-            } = attached;
+            let Attached { lanes, span, .. } = attached;
             while let Some((sending, bytes)) = self.core.poll_transmit(now, *link) {
                 progressed = true;
                 trace!(target: TARGET, parent: &*span, len = bytes.len(), "frame queued");
-                unwritten.handed(bytes.len());
                 let queued = lanes
                     .get(&sending.lane())
                     .is_some_and(|outbox| outbox.frames.try_send((sending, bytes)).is_ok());
@@ -990,564 +734,10 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         }
         progressed
     }
-
-    fn link_span(&self, link: LinkId) -> Span {
-        self.links
-            .get(&link)
-            .map(|attached| attached.span.clone())
-            .or_else(|| self.ending.get(&link).cloned())
-            .unwrap_or_else(Span::current)
-    }
-
-    fn request_span(&self, request: RequestId) -> Option<&Span> {
-        self.requests.get(&request)
-    }
-
-    fn diagnosed(&mut self, diagnostic: &Diagnostic) {
-        match *diagnostic {
-            Diagnostic::Malformed { link } => {
-                warn!(
-                    target: TARGET,
-                    parent: &self.link_span(link),
-                    reason = "malformed",
-                    "frame dropped"
-                );
-            }
-            Diagnostic::Relayed {
-                src,
-                dst,
-                class,
-                channel,
-                link,
-            } => {
-                let named = Named::of(src, dst, class);
-                debug!(
-                    target: TARGET,
-                    src = %named.src,
-                    dst = %named.dst,
-                    class = named.class,
-                    request = named.request,
-                    channel = channel.map(display),
-                    link = link.as_raw(),
-                    "message relayed"
-                );
-            }
-            Diagnostic::Unroutable {
-                src,
-                dst,
-                class,
-                channel,
-                reason,
-            } => Named::of(src, dst, class).dropped(channel, unroutable(reason), None, None),
-            Diagnostic::Untrusted { src, dst, class } => {
-                Named::of(src, dst, class).dropped(None, "untrusted", None, None);
-            }
-            Diagnostic::Unmatched { src, dst, request } => {
-                let named = Named::of(src, dst, MessageClass::Response(request));
-                named.dropped(None, "unmatched", None, None);
-            }
-            Diagnostic::Unopened { src, dst, channel } => {
-                let named = Named::of(src, dst, MessageClass::Notification);
-                named.dropped(Some(channel), "unopened", None, None);
-            }
-            Diagnostic::OldRun {
-                src,
-                dst,
-                class,
-                channel,
-                run,
-            } => Named::of(src, dst, class).dropped(Some(channel), "old-run", Some(run), None),
-            Diagnostic::StaleResponse {
-                src,
-                dst,
-                request,
-                channel,
-                number,
-            } => {
-                let named = Named::of(src, dst, MessageClass::Response(request));
-                named.dropped(Some(channel), "stale", None, Some(number));
-            }
-            Diagnostic::StaleNotification {
-                src,
-                dst,
-                channel,
-                number,
-            } => {
-                let named = Named::of(src, dst, MessageClass::Notification);
-                named.dropped(Some(channel), "stale", None, Some(number));
-            }
-            Diagnostic::TimedOut {
-                request, reason, ..
-            } => {
-                self.timed_out.insert(request, reason);
-            }
-            Diagnostic::Retransmitted { request, dst, link } => {
-                self.retransmitted(request, dst, link);
-            }
-            Diagnostic::PublishDropped { .. }
-            | Diagnostic::LsaReplaced { .. }
-            | Diagnostic::LsaExpired { .. }
-            | Diagnostic::CopyReplaced { .. }
-            | Diagnostic::ResponseReplaced { .. }
-            | Diagnostic::CopyExpired { .. }
-            | Diagnostic::CopyEnded { .. }
-            | Diagnostic::LinkFull { .. }
-            | Diagnostic::UnsentAtLinkEnd { .. } => self.scheduled(diagnostic),
-            Diagnostic::LsaRequested { .. }
-            | Diagnostic::LsaRequestAnswered { .. }
-            | Diagnostic::LsaRequestForwarded { .. }
-            | Diagnostic::LsaRequestDropped { .. } => self.pulled(diagnostic),
-            Diagnostic::NoSubscriber { .. } | Diagnostic::LinkRefused { .. } => {}
-        }
-    }
-
-    fn retransmitted(&self, request: RequestId, dst: NodeId, link: LinkId) {
-        if let Some(span) = self.request_span(request) {
-            debug!(
-                target: TARGET,
-                parent: span,
-                link = link.as_raw(),
-                "request sent again"
-            );
-        } else {
-            debug!(
-                target: TARGET,
-                src = %self.core.node_id(),
-                request = request.as_raw(),
-                dst = %dst,
-                link = link.as_raw(),
-                "request sent again"
-            );
-        }
-    }
-
-    fn pulled(&self, diagnostic: &Diagnostic) {
-        match *diagnostic {
-            Diagnostic::LsaRequested {
-                origin,
-                held_seq,
-                link,
-            } => {
-                debug!(
-                    target: TARGET,
-                    parent: &self.link_span(link),
-                    origin = %origin,
-                    held_seq,
-                    "lsa requested"
-                );
-            }
-            Diagnostic::LsaRequestAnswered {
-                origin,
-                held_seq,
-                seq,
-                link,
-            } => {
-                debug!(
-                    target: TARGET,
-                    parent: &self.link_span(link),
-                    origin = %origin,
-                    held_seq,
-                    seq,
-                    "lsa request answered"
-                );
-            }
-            Diagnostic::LsaRequestForwarded {
-                origin,
-                held_seq,
-                from,
-                to,
-            } => {
-                debug!(
-                    target: TARGET,
-                    parent: &self.link_span(from),
-                    origin = %origin,
-                    held_seq,
-                    to = to.as_raw(),
-                    "lsa request forwarded"
-                );
-            }
-            Diagnostic::LsaRequestDropped {
-                origin,
-                held_seq,
-                link,
-                reason,
-            } => {
-                debug!(
-                    target: TARGET,
-                    parent: &self.link_span(link),
-                    origin = %origin,
-                    held_seq,
-                    reason = lsa_request_drop(reason),
-                    "lsa request dropped"
-                );
-            }
-            Diagnostic::Malformed { .. }
-            | Diagnostic::Relayed { .. }
-            | Diagnostic::Unroutable { .. }
-            | Diagnostic::Untrusted { .. }
-            | Diagnostic::Unmatched { .. }
-            | Diagnostic::Unopened { .. }
-            | Diagnostic::OldRun { .. }
-            | Diagnostic::StaleResponse { .. }
-            | Diagnostic::StaleNotification { .. }
-            | Diagnostic::TimedOut { .. }
-            | Diagnostic::Retransmitted { .. }
-            | Diagnostic::PublishDropped { .. }
-            | Diagnostic::LsaReplaced { .. }
-            | Diagnostic::LsaExpired { .. }
-            | Diagnostic::CopyReplaced { .. }
-            | Diagnostic::ResponseReplaced { .. }
-            | Diagnostic::CopyExpired { .. }
-            | Diagnostic::CopyEnded { .. }
-            | Diagnostic::LinkFull { .. }
-            | Diagnostic::UnsentAtLinkEnd { .. }
-            | Diagnostic::NoSubscriber { .. }
-            | Diagnostic::LinkRefused { .. } => {}
-        }
-    }
-
-    fn scheduled(&mut self, diagnostic: &Diagnostic) {
-        match *diagnostic {
-            Diagnostic::PublishDropped {
-                origin,
-                seq,
-                peer,
-                reason,
-            } => publish_dropped(origin, seq, peer, reason),
-            Diagnostic::LsaReplaced { origin, seq, peer } => {
-                debug!(
-                    target: TARGET,
-                    peer = %peer,
-                    origin = %origin,
-                    seq,
-                    reason = "replaced",
-                    "lsa dropped"
-                );
-            }
-            Diagnostic::LsaExpired { origin, seq, peer } => {
-                warn!(
-                    target: TARGET,
-                    peer = %peer,
-                    origin = %origin,
-                    seq,
-                    reason = "expired",
-                    "lsa dropped"
-                );
-            }
-            Diagnostic::CopyReplaced {
-                src,
-                dst,
-                request,
-                peer,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "replaced"),
-            Diagnostic::ResponseReplaced {
-                src,
-                dst,
-                request,
-                peer,
-            } => self.unsent_copy(src, dst, MessageClass::Response(request), peer, "replaced"),
-            Diagnostic::CopyExpired {
-                src,
-                dst,
-                request,
-                peer,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "expired"),
-            Diagnostic::CopyEnded {
-                src,
-                dst,
-                request,
-                peer,
-            } => self.unsent_copy(src, dst, MessageClass::Request(request), peer, "ended"),
-            Diagnostic::UnsentAtLinkEnd {
-                link,
-                frames,
-                requests,
-                responses,
-                notifications,
-            } => {
-                let span = self.link_span(link);
-                if requests + responses + notifications > 0 {
-                    warn!(
-                        target: TARGET,
-                        parent: &span,
-                        frames,
-                        requests,
-                        responses,
-                        notifications,
-                        "frames unsent at link end"
-                    );
-                } else {
-                    debug!(target: TARGET, parent: &span, frames, "frames unsent at link end");
-                }
-            }
-            Diagnostic::Malformed { .. }
-            | Diagnostic::Relayed { .. }
-            | Diagnostic::Unroutable { .. }
-            | Diagnostic::Untrusted { .. }
-            | Diagnostic::Unmatched { .. }
-            | Diagnostic::Unopened { .. }
-            | Diagnostic::OldRun { .. }
-            | Diagnostic::StaleResponse { .. }
-            | Diagnostic::StaleNotification { .. }
-            | Diagnostic::TimedOut { .. }
-            | Diagnostic::Retransmitted { .. }
-            | Diagnostic::LsaRequested { .. }
-            | Diagnostic::LsaRequestAnswered { .. }
-            | Diagnostic::LsaRequestForwarded { .. }
-            | Diagnostic::LsaRequestDropped { .. }
-            | Diagnostic::LinkFull { .. }
-            | Diagnostic::NoSubscriber { .. }
-            | Diagnostic::LinkRefused { .. } => {}
-        }
-    }
-
-    fn unsent_copy(
-        &self,
-        src: NodeId,
-        dst: NodeId,
-        class: MessageClass,
-        peer: NodeId,
-        reason: &'static str,
-    ) {
-        let own = match class {
-            MessageClass::Request(request) if src == self.core.node_id() => {
-                self.request_span(request)
-            }
-            _ => None,
-        };
-        if let Some(span) = own {
-            debug!(target: TARGET, parent: span, peer = %peer, reason, "request copy dropped");
-            return;
-        }
-        let named = Named::of(src, dst, class);
-        debug!(
-            target: TARGET,
-            peer = %peer,
-            src = %named.src,
-            dst = %named.dst,
-            class = named.class,
-            request = named.request,
-            reason,
-            "message dropped"
-        );
-    }
-
-    fn link_failed(&mut self, link: LinkId, reason: Reason, error: Option<&LinkError>) {
-        if self.detach(link, reason, error) {
-            self.core.link_down(self.clock.now(), link);
-        }
-    }
-
-    fn detach(&mut self, link: LinkId, reason: Reason, error: Option<&LinkError>) -> bool {
-        let Some(attached) = self.links.remove(&link) else {
-            return false;
-        };
-        attached.reader.abort();
-        for outbox in attached.lanes.values() {
-            outbox.writer.abort();
-        }
-        let error = error.map(display);
-        attached.span.record("reason", reason.as_str());
-        if reason == Reason::FullQueue {
-            warn!(
-                target: TARGET,
-                parent: &attached.span,
-                reason = reason.as_str(),
-                error,
-                "link down"
-            );
-        } else {
-            info!(
-                target: TARGET,
-                parent: &attached.span,
-                reason = reason.as_str(),
-                error,
-                "link down"
-            );
-        }
-        let handed = attached.unwritten.frames.swap(0, Ordering::SeqCst);
-        if handed > 0 {
-            self.frames_handed_at_link_end += handed;
-            warn!(
-                target: TARGET,
-                parent: &attached.span,
-                frames = handed,
-                "frames handed to the link unsent at link end"
-            );
-        }
-        self.ending.insert(link, attached.span.clone());
-        true
-    }
 }
 
 fn cannot_go_on(detail: impl Into<String>) -> RuntimeError {
     let error = RuntimeError::new(detail);
     error!(target: TARGET, %error, "the node cannot go on");
     error
-}
-
-async fn accept_loop<T: Transport>(
-    transport: Arc<T>,
-    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
-) {
-    loop {
-        match transport.accept().await {
-            Ok(link) => {
-                if events
-                    .send(Input::Up {
-                        link,
-                        kind: LinkKind::Accepted,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "accept failed"
-            ),
-        }
-    }
-}
-
-async fn read_loop<S, R: LinkReceiver>(
-    link: LinkId,
-    mut receiver: R,
-    events: mpsc::Sender<Input<S, R>>,
-) {
-    let error = loop {
-        match receiver.recv().await {
-            Ok(bytes) => {
-                if events.send(Input::Received { link, bytes }).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) => break error,
-        }
-    };
-    drop(events.send(Input::Down { link, error }).await);
-}
-
-async fn write_loop<L: LaneSender, S, R>(
-    link: LinkId,
-    mut sender: L,
-    mut queue: mpsc::Receiver<(Sending, Vec<u8>)>,
-    unwritten: Arc<Unwritten>,
-    events: mpsc::Sender<Input<S, R>>,
-) {
-    while let Some((sending, message)) = queue.recv().await {
-        let len = message.len();
-        if let Err(error) = sender.send(message).await {
-            drop(events.send(Input::Down { link, error }).await);
-            return;
-        }
-        unwritten.written(len);
-        if events.send(Input::Sent { sending }).await.is_err() {
-            return;
-        }
-    }
-}
-
-fn dial_span(target: DialTarget) -> Span {
-    let kind = LinkKind::Dialed(target);
-    match target {
-        DialTarget::Peer(peer) => {
-            info_span!(target: TARGET, "dial", peer = %peer, source = source(kind))
-        }
-        DialTarget::Static(_) => {
-            info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
-        }
-    }
-}
-
-async fn dial_target<T: Transport>(
-    transport: Arc<T>,
-    target: DialTarget,
-    addr: T::Addr,
-    members: Membership,
-    events: mpsc::Sender<Input<T::Sender, T::Receiver>>,
-) {
-    let dial = dial_span(target);
-    match transport.connect(&addr).instrument(dial.clone()).await {
-        Ok(link) => {
-            if let (DialTarget::Static(_), Some(reached)) =
-                (target, members.node_of(link.peer.as_bytes()))
-            {
-                dial.record("peer", display(reached));
-            }
-            drop(dial);
-            let kind = LinkKind::Dialed(target);
-            drop(events.send(Input::Up { link, kind }).await);
-        }
-        Err(error) => {
-            warn!(
-                target: TARGET,
-                parent: &dial,
-                reason = Reason::Link(error.kind()).as_str(),
-                error = %error,
-                "dial failed"
-            );
-            drop(dial);
-            let why = if error.kind() == LinkErrorKind::Untrusted {
-                DialFailure::Untrusted
-            } else {
-                DialFailure::Unreachable
-            };
-            drop(events.send(Input::DialFailed { target, why }).await);
-        }
-    }
-}
-
-async fn beacon_send_loop<B: Beacon>(beacon: Arc<B>, mut queue: mpsc::Receiver<AnnounceBatch>) {
-    while let Some(batch) = queue.recv().await {
-        for (attachment, datagram) in batch {
-            if let Err(error) = beacon.send(attachment, datagram).await {
-                warn!(
-                    target: TARGET,
-                    attachment = attachment.as_raw(),
-                    reason = Reason::Link(error.kind()).as_str(),
-                    %error,
-                    "beacon send failed"
-                );
-            }
-        }
-    }
-}
-
-async fn beacon_rescan_loop<B: Beacon>(beacon: Arc<B>, clock: Clock, every_ms: u64) {
-    loop {
-        if let Err(error) = beacon.rescan().await {
-            warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "beacon rescan failed"
-            );
-        }
-        clock.sleep_for(every_ms.max(1)).await;
-    }
-}
-
-async fn beacon_recv_loop<B: Beacon, S, R>(beacon: Arc<B>, events: mpsc::Sender<Input<S, R>>) {
-    loop {
-        match beacon.recv().await {
-            Ok(event) => {
-                if events.send(Input::Beacon(event)).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) if error.kind() == LinkErrorKind::Closed => return,
-            Err(error) => warn!(
-                target: TARGET,
-                reason = Reason::Link(error.kind()).as_str(),
-                %error,
-                "beacon receive failed"
-            ),
-        }
-    }
 }

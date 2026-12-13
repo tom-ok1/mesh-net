@@ -1162,6 +1162,7 @@ fn a_request_still_waiting_when_its_link_ends_is_counted_unsent() -> TestResult 
     assert!(diagnostics(&out).contains(&Diagnostic::UnsentAtLinkEnd {
         link: link(1),
         frames: 1,
+        handed: 0,
         requests: 0,
         responses: 0,
         notifications: 0,
