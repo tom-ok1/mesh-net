@@ -1007,6 +1007,41 @@ fn a_frame_taken_and_not_written_is_held_and_counted_unsent_at_link_end() -> Tes
     Ok(())
 }
 
+/// S14: a frame a link took and has not yet written when its peer stays silent for
+/// the dead interval is counted unsent with the link the timeout ends, as when the
+/// link goes down.
+#[test]
+fn a_frame_taken_and_not_written_is_counted_unsent_when_its_link_is_found_dead() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    let (_unwritten, taken) = h.start(1)?.ok_or("link 1 took nothing")?;
+    assert_eq!(taken, "data");
+    h.outputs();
+
+    h.now = h.now.plus_millis(config().dead_interval_ms);
+    h.node.handle_timeout(h.now);
+    let outputs = h.outputs();
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Close { link: closed } if *closed == link(1))),
+        "{outputs:?}"
+    );
+    assert_eq!(
+        unsent_at_link_end(&outputs),
+        [Diagnostic::UnsentAtLinkEnd {
+            link: link(1),
+            frames: 0,
+            handed: 1,
+            requests: 0,
+            responses: 0,
+            notifications: 0,
+        }]
+    );
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 1);
+    Ok(())
+}
+
 /// Node 0 of a star of `n` with a second two-way link, link 5, to peer 1, and
 /// everything its links owe taken.
 fn with_a_second_link_to_1(
