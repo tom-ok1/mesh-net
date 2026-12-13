@@ -183,6 +183,7 @@ pub enum Diagnostic {
     UnsentAtLinkEnd {
         link: LinkId,
         frames: u64,
+        handed: u64,
         requests: u64,
         responses: u64,
         notifications: u64,
@@ -230,8 +231,8 @@ impl Tally {
             Diagnostic::CopyExpired { .. } => counters.request_copies_expired += 1,
             Diagnostic::CopyEnded { .. } => counters.request_copies_ended += 1,
             Diagnostic::LinkFull { .. } => counters.links_ended_full_queue += 1,
-            Diagnostic::UnsentAtLinkEnd { frames, .. } => {
-                counters.frames_unsent_at_link_end += *frames;
+            Diagnostic::UnsentAtLinkEnd { frames, handed, .. } => {
+                counters.frames_unsent_at_link_end += *frames + *handed;
             }
             Diagnostic::LsaRequested { .. } => counters.lsa_requests_sent += 1,
             Diagnostic::LsaRequestAnswered { .. } => counters.lsa_requests_answered += 1,

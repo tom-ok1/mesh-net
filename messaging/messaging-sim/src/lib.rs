@@ -2245,7 +2245,9 @@ fn tally_of(tally: &mut Counters, diagnostic: &Diagnostic) {
         Diagnostic::CopyExpired { .. } => tally.request_copies_expired += 1,
         Diagnostic::CopyEnded { .. } => tally.request_copies_ended += 1,
         Diagnostic::LinkFull { .. } => tally.links_ended_full_queue += 1,
-        Diagnostic::UnsentAtLinkEnd { frames, .. } => tally.frames_unsent_at_link_end += *frames,
+        Diagnostic::UnsentAtLinkEnd { frames, handed, .. } => {
+            tally.frames_unsent_at_link_end += *frames + *handed;
+        }
         Diagnostic::LsaRequested { .. } => tally.lsa_requests_sent += 1,
         Diagnostic::LsaRequestAnswered { .. } => tally.lsa_requests_answered += 1,
         Diagnostic::LsaRequestForwarded { .. } => tally.lsa_requests_forwarded += 1,

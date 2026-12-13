@@ -10,7 +10,7 @@ pub mod net;
 use messaging_proto::{Config, LIVENESS, ORDERED};
 use messaging_wire::{Class, Frame};
 use model::Topic;
-use model_testkit::running::{Delivery, Source};
+use model_testkit::running::{Delivery, Running, Source};
 
 use crate::mesh::{Mesh, mesh, mesh_of, pattern, published};
 use crate::net::{
@@ -263,6 +263,57 @@ async fn a_stalled_link_reports_what_its_writers_hold_with_what_waits_for_its_pe
         link.queued_bytes >= u64::try_from(3 * note_len())?,
         "{link:?}"
     );
+    Ok(())
+}
+
+/// S14: a frame the writer of a link has written stays in what the link reports until
+/// the node takes the turn that hears it was written: while only the peer runs, and
+/// has received the notification, node 0's link still reports its frame and bytes;
+/// once node 0 runs, its link reports nothing held.
+#[tokio::test(start_paused = true)]
+async fn a_written_frame_leaves_what_the_link_reports_on_the_next_turn_of_its_node() -> TestResult {
+    let Mesh {
+        mut running, ids, ..
+    } = mesh_with(2, &[(0, 1)], 16 * note_len()).unwrap();
+    let peer = ids[1];
+    assert!(
+        running
+            .advance_until(0, 2_000, |s| s.reachable.contains(&peer))
+            .await?
+    );
+    running.advance(200).await?;
+    let held = |running: &Running| -> TestResult<(u64, u64)> {
+        let links = running.nodes[0].links();
+        let [link] = links.as_slice() else {
+            return Err(format!("node 0 lists {links:?}").into());
+        };
+        Ok((link.queued_frames, link.queued_bytes))
+    };
+    let before = held(&running)?;
+    running.nodes[0].notify(peer, None, b"x".to_vec()).unwrap();
+    let mut received = false;
+    for _ in 0..20 {
+        running.advance_only(1, 10).await?;
+        if running.events(1).any(|e| Delivery::of(e).is_some()) {
+            received = true;
+            break;
+        }
+    }
+    assert!(received, "node 1 did not receive the notification");
+    let written = held(&running)?;
+    assert_eq!(
+        written,
+        (before.0 + 1, before.1 + u64::try_from(note_len())?),
+        "before the notification {before:?}"
+    );
+
+    for _ in 0..20 {
+        running.advance_only(0, 10).await?;
+        if held(&running)? == (0, 0) {
+            break;
+        }
+    }
+    assert_eq!(held(&running)?, (0, 0));
     Ok(())
 }
 

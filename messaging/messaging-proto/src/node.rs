@@ -396,10 +396,11 @@ impl Node {
     fn forget_link(&mut self, ended: Ended) {
         let unsent = ended.queue.map(Queue::end).unwrap_or_default();
         let frames = unsent.frames.saturating_add(u64::from(ended.owed_hello));
-        if frames > 0 {
+        if frames > 0 || ended.handed > 0 {
             self.diagnose(Diagnostic::UnsentAtLinkEnd {
                 link: ended.link,
                 frames,
+                handed: ended.handed,
                 requests: unsent.requests,
                 responses: unsent.responses,
                 notifications: unsent.notifications,
@@ -413,7 +414,7 @@ impl Node {
         let mut report = self.tally.report(&mut self.outputs);
         LANES
             .into_iter()
-            .filter(|lane| !sender.busy.contains(lane))
+            .filter(|lane| !sender.in_flight.contains_key(lane))
             .find_map(|lane| {
                 let hello = (lane == Rank::Hello.lane())
                     .then(|| sender.hello.take_owed())
@@ -428,9 +429,12 @@ impl Node {
                 Some((lane, frame))
             })
             .map(|(lane, frame)| {
-                sender.busy.insert(lane);
                 *sender.carried_lsa |= matches!(frame, Frame::Lsa(_));
-                (Sending::new(link, lane), frame.encode())
+                let bytes = frame.encode();
+                sender
+                    .in_flight
+                    .insert(lane, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                (Sending::new(link, lane), bytes)
             })
     }
 
