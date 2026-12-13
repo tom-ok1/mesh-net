@@ -919,6 +919,7 @@ fn a_link_ended_at_its_limit_names_itself_and_what_waited() -> TestResult {
             Diagnostic::UnsentAtLinkEnd {
                 link: link(1),
                 frames: 3,
+                handed: 0,
                 requests: 0,
                 responses: 0,
                 notifications: 3,
@@ -951,12 +952,58 @@ fn what_waited_for_a_link_that_went_down_is_named_by_kind() -> TestResult {
         [Diagnostic::UnsentAtLinkEnd {
             link: link(1),
             frames: 4,
+            handed: 0,
             requests: 1,
             responses: 0,
             notifications: 1,
         }]
     );
     assert_eq!(h.node.counters().frames_unsent_at_link_end, 4);
+    Ok(())
+}
+
+/// S14: a frame a link took and has not yet written is still held for the peer: the
+/// link reports it and its bytes until the link writes it, and when the link goes
+/// down it is counted unsent with what waited for the peer.
+#[test]
+fn a_frame_taken_and_not_written_is_held_and_counted_unsent_at_link_end() -> TestResult {
+    let mut h = Harness::star(2, config(), &[])?;
+    for _ in 0..2 {
+        h.node.notify(h.now, h.id(1), None, payload(b"x"))?;
+    }
+    let (sending, bytes) = h
+        .node
+        .poll_sending(h.now, link(1))
+        .ok_or("link 1 took nothing")?;
+    let held = h.node.link_info(h.now, link(1)).ok_or("no link 1")?;
+    h.sent(sending);
+    let written = h.node.link_info(h.now, link(1)).ok_or("no link 1")?;
+    assert_eq!(held.queued_frames, 2, "{held:?}");
+    assert_eq!(
+        (held.queued_frames, held.queued_bytes),
+        (
+            written.queued_frames + 1,
+            written.queued_bytes + u64::try_from(bytes.len())?
+        ),
+        "{held:?} {written:?}"
+    );
+
+    let (_unwritten, taken) = h.start(1)?.ok_or("link 1 took nothing")?;
+    assert_eq!(taken, "data");
+    h.outputs();
+    h.node.link_down(h.now, link(1));
+    assert_eq!(
+        unsent_at_link_end(&h.outputs()),
+        [Diagnostic::UnsentAtLinkEnd {
+            link: link(1),
+            frames: 0,
+            handed: 1,
+            requests: 0,
+            responses: 0,
+            notifications: 0,
+        }]
+    );
+    assert_eq!(h.node.counters().frames_unsent_at_link_end, 1);
     Ok(())
 }
 
@@ -1352,6 +1399,7 @@ fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResul
             vec![Diagnostic::UnsentAtLinkEnd {
                 link: link(1),
                 frames: 1,
+                handed: 0,
                 requests: 0,
                 responses: 0,
                 notifications: 0,
@@ -1359,6 +1407,7 @@ fn what_waited_for_a_peer_is_counted_once_when_its_last_link_ends() -> TestResul
             vec![Diagnostic::UnsentAtLinkEnd {
                 link: link(5),
                 frames: 5,
+                handed: 0,
                 requests: 0,
                 responses: 0,
                 notifications: 1,
@@ -1439,6 +1488,7 @@ fn passing_the_limit_of_messages_for_a_peer_ends_every_link_to_it() -> TestResul
             Output::Diagnostic(Diagnostic::UnsentAtLinkEnd {
                 link: link(5),
                 frames: 3,
+                handed: 0,
                 requests: 0,
                 responses: 0,
                 notifications: 3,

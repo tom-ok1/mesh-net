@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     Config, Core, CoreConfig, CoreConfigError, CoreOutput, Counters, DeliveryTree, Diagnostic,
-    LinkId, LinkKind, MessageError, PeeringConfig, Preference, RequestError, Run, Sending, Time,
+    LinkId, LinkInfo, LinkKind, MessageError, PeeringConfig, Preference, RequestError, Run,
+    Sending, Time,
 };
 use messaging_wire::{
     ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
@@ -105,6 +106,16 @@ impl NodeSide {
     /// The links the test brought up, by the numbers it gave them.
     pub fn links(&self) -> impl Iterator<Item = LinkId> + '_ {
         self.given.keys().copied()
+    }
+
+    /// What link `link` reports about itself at `now`.
+    #[must_use]
+    pub fn link_info(&self, now: Time, link: LinkId) -> Option<LinkInfo> {
+        let given = self.given.get(&link)?;
+        self.core
+            .links(now)
+            .into_iter()
+            .find(|info| info.link == given.as_raw())
     }
 
     pub fn link_down(&mut self, now: Time, link: LinkId) {
@@ -374,12 +385,14 @@ impl NodeSide {
             Diagnostic::UnsentAtLinkEnd {
                 link,
                 frames,
+                handed,
                 requests,
                 responses,
                 notifications,
             } => Diagnostic::UnsentAtLinkEnd {
                 link: self.name(link),
                 frames,
+                handed,
                 requests,
                 responses,
                 notifications,
