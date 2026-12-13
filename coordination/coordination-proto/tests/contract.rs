@@ -145,10 +145,12 @@ impl Side {
 /// sent it last, so never less than the request has left when the copy is handed
 /// over, and one handed over at or after the deadline carries none. The owner may publish its entity again with a lifetime short enough to
 /// expire, so a Create or a Cancel can reach an owner that holds no live record of
-/// it. The model never replaces the owner's engine: an owner restart is checked by
-/// the engine test
-/// `a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task`
-/// and by coordination-sim. What each property catches, shown by breaking the
+/// it. The model never replaces the owner's engine, it only tells each side that the
+/// other restarted (`notice`): an owner restart is checked by the engine test
+/// `a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task`,
+/// which builds the restarted owner's engine anew, and by the DDIL test
+/// `a_node_started_again_rejoins_and_its_tasks_are_lost_at_their_authors` of
+/// coordination-ddil. What each property catches, shown by breaking the
 /// engine:
 /// T1 the DONE guard of `apply_status`; T2 the held check of `on_create`; T3 the
 /// cancelled flag of `store_owned` and a record check in `on_cancel`; T10 the "already requested" return of
