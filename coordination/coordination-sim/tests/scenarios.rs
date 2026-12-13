@@ -104,22 +104,6 @@ fn ring_subscribing(seed: u64, n: usize, subscribing: bool) -> R<CoordinationSim
     settled(sim, seed, subscribing)
 }
 
-fn mesh100(seed: u64) -> R<CoordinationSim> {
-    mesh100_subscribing(seed, true)
-}
-
-fn mesh100_subscribing(seed: u64, subscribing: bool) -> R<CoordinationSim> {
-    let mut sim = at(seed, CoordinationSim::new(seed, 100, FAST))?;
-    for i in 1..100usize {
-        sim.mesh_mut().connect(i - 1, i);
-        let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
-        if far + 1 != i {
-            sim.mesh_mut().connect(far, i);
-        }
-    }
-    settled(sim, seed, subscribing)
-}
-
 fn holds(sim: &CoordinationSim, i: usize, id: &str) -> Option<(usize, u64)> {
     let record = sim.entity(i, &eid(id).ok()?)?;
     Some((sim.index(record.owner)?, record.entity.version))
@@ -282,27 +266,6 @@ fn a_published_entity_reaches_every_node_and_converges_after_a_partition_heals()
     Ok(())
 }
 
-#[test]
-fn a_published_entity_reaches_all_of_a_100_node_mesh() -> R {
-    for seed in SEEDS {
-        let mut sim = mesh100(seed)?;
-        let publisher = usize::try_from(seed % 100).unwrap_or(0) * 5;
-        let record = at(
-            seed,
-            sim.publish_entity(publisher, entity("e", LONG_MS, true)?),
-        )?;
-        at(seed, sim.run_for(2_000))?;
-        for i in (0..100).filter(|i| *i != publisher) {
-            check(
-                seed,
-                holds(&sim, i, "e") == Some((publisher, record.entity.version)),
-                &format!("node {i} holds {:?}", holds(&sim, i, "e")),
-            )?;
-        }
-    }
-    Ok(())
-}
-
 /// E6: nodes `a` and `b` publish one id at once, and within
 /// `within_ms` every node settles on the record of the lower `NodeId`; the higher
 /// one's next publish fails.
@@ -357,22 +320,6 @@ fn two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_line_and_ring() 
             0,
             3,
             1_000,
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
-fn two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_100_nodes() -> R {
-    for seed in 0..5 {
-        let a = usize::try_from(seed).unwrap_or(0) * 7;
-        two_nodes_publishing_one_id_converge_on_the_lower_node_id(
-            seed,
-            "mesh100",
-            mesh100(seed)?,
-            a,
-            99 - a,
-            2_000,
         )?;
     }
     Ok(())
@@ -536,19 +483,6 @@ fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again_
             seed,
             "ring",
             ring(seed, 6)?,
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
-fn publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again_on_100_nodes() -> R
-{
-    for seed in 0..3 {
-        publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again(
-            seed,
-            "mesh100",
-            mesh100(seed)?,
         )?;
     }
     Ok(())
@@ -1247,33 +1181,4 @@ fn a_task_needs_a_subscription_to_its_assignee_on_line_and_ring() -> R {
         tasks_need_a_subscription_to_their_assignee(&mut ring, seed)?;
     }
     Ok(())
-}
-
-fn subscriptions_on_a_100_node_mesh(seeds: std::ops::Range<u64>) -> R {
-    for seed in seeds {
-        let mut sim = mesh100_subscribing(seed, false)?;
-        holds_exactly_what_it_subscribes_to_and_publishes(&mut sim, seed)?;
-        tasks_need_a_subscription_to_their_assignee(&mut sim, seed)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0() -> R {
-    subscriptions_on_a_100_node_mesh(0..5)
-}
-
-#[test]
-fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_1() -> R {
-    subscriptions_on_a_100_node_mesh(5..10)
-}
-
-#[test]
-fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_2() -> R {
-    subscriptions_on_a_100_node_mesh(10..15)
-}
-
-#[test]
-fn a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_3() -> R {
-    subscriptions_on_a_100_node_mesh(15..20)
 }

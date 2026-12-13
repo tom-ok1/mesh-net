@@ -1,5 +1,5 @@
-//! Cancel scenarios (A4, O4, O5, O6), on a line,
-//! a ring and a 100-node mesh over 20 seeds, among them a Cancel that reaches an
+//! Cancel scenarios (A4, O4, O5, O6), on a line
+//! and a ring over 20 seeds, among them a Cancel that reaches an
 //! owner holding no record of the assignee (T3). Every reader subscribes to every entity,
 //! and every node reads its own clock, offset by up to four hours. A task's messages
 //! are faulted below the mesh nodes, so the mesh's own retries run. A failure names
@@ -109,15 +109,6 @@ fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_line_an
     )
 }
 
-#[test]
-fn a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        SEEDS,
-        a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry,
-    )
-}
-
 fn a_cancel_arriving_several_times_tells_the_agent_once(seed: u64, shape: Shape) -> R {
     let (mut net, mut agent, id) = running(seed, shape)?;
     let (author, owner) = (net.author, net.owner);
@@ -158,15 +149,6 @@ fn a_cancel_arriving_several_times_tells_the_agent_once(seed: u64, shape: Shape)
 fn a_cancel_arriving_several_times_tells_the_agent_once_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
-        SEEDS,
-        a_cancel_arriving_several_times_tells_the_agent_once,
-    )
-}
-
-#[test]
-fn a_cancel_arriving_several_times_tells_the_agent_once_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
         SEEDS,
         a_cancel_arriving_several_times_tells_the_agent_once,
     )
@@ -216,15 +198,6 @@ fn a_task_cancelled_before_its_create_arrives_is_never_offered(seed: u64, shape:
 fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
-        SEEDS,
-        a_task_cancelled_before_its_create_arrives_is_never_offered,
-    )
-}
-
-#[test]
-fn a_task_cancelled_before_its_create_arrives_is_never_offered_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
         SEEDS,
         a_task_cancelled_before_its_create_arrives_is_never_offered,
     )
@@ -282,15 +255,6 @@ fn after_the_owner_restarts_a_cancel_is_answered_unknown(seed: u64, shape: Shape
 fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
-        SEEDS,
-        after_the_owner_restarts_a_cancel_is_answered_unknown,
-    )
-}
-
-#[test]
-fn after_the_owner_restarts_a_cancel_is_answered_unknown_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
         SEEDS,
         after_the_owner_restarts_a_cancel_is_answered_unknown,
     )

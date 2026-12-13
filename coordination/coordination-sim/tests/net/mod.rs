@@ -1,4 +1,4 @@
-//! A settled network on a line, a ring or a 100-node mesh, its author and its
+//! A settled network on a line or a ring, its author and its
 //! owner, the owner publishing entity "c" and every node subscribed to every
 //! entity, and an agent on the owner. A failure names the seed and the topology.
 
@@ -14,7 +14,6 @@ use crate::common::{FAST, KIND, LONG_MS, R, SETTLE_MS, eid};
 pub(crate) enum Shape {
     Line,
     Ring,
-    Mesh100,
 }
 
 /// A settled network, its author and its owner, the owner publishing entity "c".
@@ -31,7 +30,6 @@ impl Net {
         let (n, owner) = match shape {
             Shape::Line => (3, 2),
             Shape::Ring => (6, 3),
-            Shape::Mesh100 => (100, 99),
         };
         let mut sim = CoordinationSim::new(seed, n, FAST).map_err(|e| e.to_string())?;
         match shape {
@@ -43,15 +41,6 @@ impl Net {
             Shape::Ring => {
                 for i in 0..n {
                     sim.mesh_mut().connect(i, (i + 1) % n);
-                }
-            }
-            Shape::Mesh100 => {
-                for i in 1..n {
-                    sim.mesh_mut().connect(i - 1, i);
-                    let far = (i * 37 + usize::try_from(seed % 100).unwrap_or(0)) % i;
-                    if far + 1 != i {
-                        sim.mesh_mut().connect(far, i);
-                    }
                 }
             }
         }

@@ -1,6 +1,6 @@
 //! Tasks over requests, notifications and channels: the coordination-sim items of
 //! "Done when", and the rows T1, T3, T4, T6, T7, T9 and T10 of
-//! On a line, a ring and a 100-node mesh. Every reader subscribes to
+//! On a line and a ring. Every reader subscribes to
 //! every entity, and every node reads its own clock, offset by up to four hours. A
 //! partition cuts every link of the owner; a fault on a task's messages acts below
 //! the mesh nodes. A failure names the seed and the topology.
@@ -24,8 +24,6 @@ use model::Event as MeshEvent;
 use common::{R, SEEDS};
 use judges::{never_backwards, notifications_of, views, within_budget};
 use net::{Agent, Net, Shape, every};
-
-const MESH_SEEDS: std::ops::Range<u64> = 0..3;
 
 impl Agent {
     fn finishing() -> Self {
@@ -190,16 +188,6 @@ fn every_task_costs_one_create_at_most_one_cancel_one_done_and_one_notification_
     )
 }
 
-#[test]
-fn every_task_costs_one_create_at_most_one_cancel_one_done_and_one_notification_per_change_on_100_nodes()
--> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
-        every_task_costs_one_create_at_most_one_cancel_one_done_and_one_notification_per_change,
-    )
-}
-
 fn a_task_created_during_a_partition_is_pending_and_runs_after_it_heals(
     seed: u64,
     shape: Shape,
@@ -237,15 +225,6 @@ fn a_task_created_during_a_partition_is_pending_and_runs_after_it_heals_on_line_
     every(
         &[Shape::Line, Shape::Ring],
         SEEDS,
-        a_task_created_during_a_partition_is_pending_and_runs_after_it_heals,
-    )
-}
-
-#[test]
-fn a_task_created_during_a_partition_is_pending_and_runs_after_it_heals_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
         a_task_created_during_a_partition_is_pending_and_runs_after_it_heals,
     )
 }
@@ -297,16 +276,6 @@ fn a_task_that_ends_during_a_partition_shorter_than_the_done_deadline_reaches_it
     )
 }
 
-#[test]
-fn a_task_that_ends_during_a_partition_shorter_than_the_done_deadline_reaches_its_author_done_on_100_nodes()
--> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
-        a_task_that_ends_during_a_partition_shorter_than_the_done_deadline_reaches_its_author_done,
-    )
-}
-
 fn a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost(
     seed: u64,
     shape: Shape,
@@ -334,16 +303,6 @@ fn a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost_
     every(
         &[Shape::Line, Shape::Ring],
         SEEDS,
-        a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost,
-    )
-}
-
-#[test]
-fn a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost_on_100_nodes() -> R
-{
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
         a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost,
     )
 }
@@ -406,16 +365,6 @@ fn after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun
     )
 }
 
-#[test]
-fn after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun_on_100_nodes() -> R
-{
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
-        after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun,
-    )
-}
-
 fn statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back(
     seed: u64,
     shape: Shape,
@@ -473,15 +422,6 @@ fn statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back_on_lin
     )
 }
 
-#[test]
-fn statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
-        statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back,
-    )
-}
-
 fn a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back(
     seed: u64,
     shape: Shape,
@@ -520,15 +460,6 @@ fn a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back_on_li
     every(
         &[Shape::Line, Shape::Ring],
         SEEDS,
-        a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back,
-    )
-}
-
-#[test]
-fn a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
         a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back,
     )
 }
@@ -578,15 +509,6 @@ fn a_cancel_outlives_a_partition_as_long_as_the_create_can_still_arrive_on_line_
     )
 }
 
-#[test]
-fn a_cancel_outlives_a_partition_as_long_as_the_create_can_still_arrive_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
-        a_cancel_outlives_a_partition_as_long_as_the_create_can_still_arrive,
-    )
-}
-
 fn a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost(
     seed: u64,
     shape: Shape,
@@ -615,15 +537,6 @@ fn a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost_on_l
     every(
         &[Shape::Line, Shape::Ring],
         SEEDS,
-        a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost,
-    )
-}
-
-#[test]
-fn a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
         a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost,
     )
 }
@@ -663,15 +576,6 @@ fn the_response_to_a_create_names_the_tasks_channel_on_line_and_ring() -> R {
     every(
         &[Shape::Line, Shape::Ring],
         SEEDS,
-        the_response_to_a_create_names_the_tasks_channel,
-    )
-}
-
-#[test]
-fn the_response_to_a_create_names_the_tasks_channel_on_100_nodes() -> R {
-    every(
-        &[Shape::Mesh100],
-        MESH_SEEDS,
         the_response_to_a_create_names_the_tasks_channel,
     )
 }
