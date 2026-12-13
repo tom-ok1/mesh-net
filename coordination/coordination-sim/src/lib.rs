@@ -5,8 +5,8 @@ use std::time::Duration;
 use coordination_proto::wire::Message;
 use coordination_proto::{
     CancelError, Counters, CreateError, Diagnostic, Engine, EntityId, EntityRecord, Event,
-    NewEntity, NewTask, Output, Pattern, PublishError, RequestTag, SubscribeError, TaskId,
-    TaskState, TaskView, Time, UpdateError,
+    NewEntity, NewTask, Output, Pattern, PublishError, RequestTag, ServerEvent, ServerId,
+    SubscribeError, TaskId, TaskKind, TaskState, TaskView, Time, UpdateError,
 };
 use messaging_sim::SplitMix64;
 pub use messaging_sim::{
@@ -81,6 +81,7 @@ struct SimNode {
     clock_back: u64,
     starts: u64,
     events: Vec<Event>,
+    server_events: Vec<(ServerId, ServerEvent)>,
     diagnostics: Vec<(MessagingTime, Diagnostic)>,
     tally: Counters,
     sent: Vec<Sent>,
@@ -131,6 +132,7 @@ impl CoordinationSim {
                 clock_back: 0,
                 starts: 0,
                 events: Vec::new(),
+                server_events: Vec::new(),
                 diagnostics: Vec::new(),
                 tally: Counters::default(),
                 sent: Vec::new(),
@@ -209,6 +211,13 @@ impl CoordinationSim {
     #[must_use]
     pub fn events(&self, i: usize) -> &[Event] {
         self.nodes.get(i).map_or(&[], |n| n.events.as_slice())
+    }
+
+    #[must_use]
+    pub fn server_events(&self, i: usize) -> &[(ServerId, ServerEvent)] {
+        self.nodes
+            .get(i)
+            .map_or(&[], |n| n.server_events.as_slice())
     }
 
     #[must_use]
@@ -301,6 +310,61 @@ impl CoordinationSim {
         self.flush(i);
         self.catch_up();
         Ok(record)
+    }
+
+    pub fn server_opened(
+        &mut self,
+        i: usize,
+        id: EntityId,
+        kinds: Vec<TaskKind>,
+    ) -> Option<ServerId> {
+        self.catch_up();
+        let now = self.local_now(i);
+        let server = self.engine_mut(i)?.server_opened(now, id, kinds)?;
+        self.flush(i);
+        self.catch_up();
+        Some(server)
+    }
+
+    pub fn server_closed(&mut self, i: usize, server: &ServerId) {
+        self.catch_up();
+        let now = self.local_now(i);
+        if let Some(engine) = self.engine_mut(i) {
+            engine.server_closed(now, server);
+        }
+        self.flush(i);
+        self.catch_up();
+    }
+
+    pub fn publish_served(
+        &mut self,
+        i: usize,
+        entity: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
+        self.catch_up();
+        let now = self.local_now(i);
+        let engine = self.engine_mut(i).ok_or(PublishError::TooLarge)?;
+        let record = engine.publish_served(now, entity)?;
+        self.flush(i);
+        self.catch_up();
+        Ok(record)
+    }
+
+    pub fn server_update(
+        &mut self,
+        i: usize,
+        server: &ServerId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+    ) -> Result<TaskView, UpdateError> {
+        self.catch_up();
+        let now = self.local_now(i);
+        let engine = self.engine_mut(i).ok_or(UpdateError::UnknownTask)?;
+        let result = engine.server_update(now, server, id, state, detail);
+        self.flush(i);
+        self.catch_up();
+        result
     }
 
     pub fn create_task(&mut self, i: usize, task: NewTask) -> Result<TaskView, TaskError> {
@@ -547,6 +611,11 @@ impl CoordinationSim {
                 Output::Unsubscribe(pattern) => self.mesh.unsubscribe(i, &pattern),
                 Output::Publish { topic, payload } => {
                     let _ = self.mesh.publish(i, topic, &payload);
+                }
+                Output::Server { server, event } => {
+                    if let Some(node) = self.nodes.get_mut(i) {
+                        node.server_events.push((server, event));
+                    }
                 }
                 Output::Event(event) => {
                     if let Some(node) = self.nodes.get_mut(i) {

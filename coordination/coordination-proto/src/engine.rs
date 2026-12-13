@@ -14,6 +14,9 @@ use crate::rng::Xoshiro256;
 use crate::types::{Cause, EntityId, EntityKind, Outcome, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Cancel, Create, Entity, MAX_ACCEPTS, Message, TaskStatus};
 
+mod server;
+pub use server::{ServerEvent, ServerId};
+
 pub const TASK_RETENTION_MS: u64 = 60_000;
 
 pub const TASK_LOST_GRACE_MS: u64 = 60_000;
@@ -98,6 +101,10 @@ pub enum Output {
         payload: Vec<u8>,
     },
     Event(Event),
+    Server {
+        server: ServerId,
+        event: ServerEvent,
+    },
     OpenChannel {
         peer: NodeId,
         channel: ChannelId,
@@ -417,6 +424,7 @@ pub struct Engine {
     authored: BTreeMap<TaskId, Authored>,
     reachable: BTreeSet<NodeId>,
     requests: Requests,
+    servers: server::Servers,
     outputs: VecDeque<Output>,
     tally: Tally,
 }
@@ -434,6 +442,7 @@ impl Engine {
             authored: BTreeMap::new(),
             reachable: BTreeSet::new(),
             requests: Requests::default(),
+            servers: server::Servers::new(seed),
             outputs: VecDeque::new(),
             tally: Tally::default(),
         }
@@ -546,7 +555,11 @@ impl Engine {
     pub fn pending(&self, now: Time) -> Vec<TaskView> {
         self.owned
             .values()
-            .filter(|o| matches!(o.phase, OwnedPhase::Pending) && o.deadline > now)
+            .filter(|o| {
+                matches!(o.phase, OwnedPhase::Pending)
+                    && o.deadline > now
+                    && !self.servers.contains(&o.create.assignee)
+            })
             .map(Owned::view)
             .collect()
     }
@@ -1050,10 +1063,6 @@ impl Engine {
                 });
             }
         }
-    }
-
-    fn event(&mut self, event: Event) {
-        self.outputs.push_back(Output::Event(event));
     }
 
     fn diagnose(&mut self, diagnostic: Diagnostic) {

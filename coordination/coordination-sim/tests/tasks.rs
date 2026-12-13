@@ -14,14 +14,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use coordination_proto::{
-    Event, Outcome, Purpose, RequestTag, TASK_CANCEL_DEADLINE_MS, TASK_DONE_DEADLINE_MS,
-    TASK_LOST_GRACE_MS, TaskId, TaskState, TaskView,
+    Cause, Event, Outcome, Purpose, RequestTag, ServerEvent, TASK_CANCEL_DEADLINE_MS,
+    TASK_DONE_DEADLINE_MS, TASK_LOST_GRACE_MS, TaskId, TaskState, TaskView, UpdateError,
 };
 use coordination_sim::{DataClass, DataFault, RequestEnd, SentKind};
 use messaging_sim::LinkId;
 use model::Event as MeshEvent;
 
-use common::{R, SEEDS};
+use common::{KIND, R, SEEDS, eid};
 use judges::{never_backwards, notifications_of, views, within_budget};
 use net::{Agent, Net, Shape, every};
 
@@ -781,4 +781,68 @@ fn after_the_first_status_a_healed_partition_sends_no_copy_of_the_create_on_line
         SEEDS,
         after_the_first_status_a_healed_partition_sends_no_copy_of_the_create,
     )
+}
+
+#[test]
+fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> R {
+    let mut net = Net::new(0, Shape::Line)?;
+    let owner = net.owner;
+    let entity = eid("c")?;
+    let old = net
+        .sim
+        .server_opened(owner, entity.clone(), vec![KIND])
+        .ok_or("first registration failed")?;
+    let id = net.create(30_000)?;
+    net.run(1_000)?;
+    let pending = net.view(owner, id).ok_or("task never arrived")?;
+    assert_eq!(
+        net.sim.server_events(owner),
+        &[(old.clone(), ServerEvent::Offered(pending.clone()))]
+    );
+    assert_eq!(net.offered(id), 0);
+
+    net.sim.server_closed(owner, &old);
+    assert_eq!(net.sim.offered(owner), std::slice::from_ref(&pending));
+    net.run(1_000)?;
+    assert!(
+        net.sim
+            .entity(net.author, &entity)
+            .ok_or("entity vanished")?
+            .entity
+            .accepts
+            .is_empty()
+    );
+
+    let new = net
+        .sim
+        .server_opened(owner, entity, vec![KIND])
+        .ok_or("replacement registration failed")?;
+    assert_eq!(
+        net.sim.server_events(owner),
+        &[
+            (old.clone(), ServerEvent::Offered(pending.clone())),
+            (new.clone(), ServerEvent::Offered(pending))
+        ]
+    );
+    net.sim.server_closed(owner, &old);
+    assert_eq!(
+        net.sim
+            .server_update(owner, &old, id, TaskState::Running, Vec::new()),
+        Err(UpdateError::UnknownTask)
+    );
+    assert_eq!(net.state(owner, id), Some(TaskState::Pending));
+    let running = net
+        .sim
+        .server_update(owner, &new, id, TaskState::Running, Vec::new());
+    net.at(running)?;
+    net.run(1_000)?;
+    assert_eq!(net.state(net.author, id), Some(TaskState::Running));
+    net.sim.server_closed(owner, &new);
+    net.run(1_000)?;
+    assert_eq!(
+        net.state(net.author, id),
+        Some(TaskState::Done(Outcome::Failed(Cause::Agent)))
+    );
+    assert_eq!(net.offered(id), 1);
+    Ok(())
 }

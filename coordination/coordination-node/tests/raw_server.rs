@@ -260,7 +260,11 @@ async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -
         assert_eq!(agent.next().await.ok_or("no reoffer")?.id, task.id);
         let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
         assert_eq!(offered(&mut replacement).await?.id, task.id);
-        assert!(tokio::time::timeout(PROBE, replacement.next()).await.is_err());
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
         Ok(())
     })
     .await
