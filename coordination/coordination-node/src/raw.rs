@@ -12,21 +12,16 @@ use crate::{
     Subscription, Watch,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ServerEvent {
-    Offered(TaskView),
-    CancelRequested(TaskId),
-}
+pub use coordination_proto::ServerEvent;
 
 #[derive(Debug)]
 pub(crate) struct Release {
-    id: EntityId,
+    id: ServerId,
     closed: mpsc::UnboundedSender<Closed>,
 }
 
 impl Release {
-    pub(crate) fn new(id: EntityId, closed: mpsc::UnboundedSender<Closed>) -> Self {
+    pub(crate) fn new(id: ServerId, closed: mpsc::UnboundedSender<Closed>) -> Self {
         Self { id, closed }
     }
 }

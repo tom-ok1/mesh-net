@@ -245,3 +245,27 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
     })
     .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -> TestResult {
+    on_one_node(95, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, Vec::new()).await?;
+        let mut agent = m.agent().await?;
+        let task = m.create_task_raw(fill(&pump)).await?;
+        assert_eq!(offered(&mut server).await?.id, task.id);
+        assert!(tokio::time::timeout(PROBE, agent.next()).await.is_err());
+        drop(server);
+        assert_eq!(agent.next().await.ok_or("no reoffer")?.id, task.id);
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        assert_eq!(offered(&mut replacement).await?.id, task.id);
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+    .await
+}

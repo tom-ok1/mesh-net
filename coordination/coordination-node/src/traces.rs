@@ -14,6 +14,7 @@ struct Traced {
     state: Option<TaskState>,
     cancel_requested: bool,
     lost: bool,
+    offered: bool,
 }
 
 pub(crate) struct Traces {
@@ -57,6 +58,7 @@ impl Traces {
             state: None,
             cancel_requested: false,
             lost: false,
+            offered: false,
         });
         traced
             .span
@@ -202,6 +204,16 @@ impl Traces {
         }
     }
 
+    pub(crate) fn offered(&mut self, view: &TaskView) {
+        let span = self.span_for(view);
+        if let Some(traced) = self.tasks.get_mut(&view.id)
+            && !traced.offered
+        {
+            traced.offered = true;
+            info!(target: TARGET, parent: &span, len = view.spec.len(), "task offered");
+        }
+    }
+
     pub(crate) fn event(&mut self, event: &Event) {
         match event {
             Event::EntityChanged(record) => self.entity(record),
@@ -209,10 +221,7 @@ impl Traces {
                 debug!(target: TARGET, entity = %id, origin = %owner, "entity expired");
             }
             Event::TaskChanged(view) => self.changed(view),
-            Event::TaskOffered(view) => {
-                let span = self.span_for(view);
-                info!(target: TARGET, parent: &span, len = view.spec.len(), "task offered");
-            }
+            Event::TaskOffered(view) => self.offered(view),
             Event::TaskCancelRequested(_) => {}
             Event::TaskLost(view) => {
                 let span = self.span_for(view);

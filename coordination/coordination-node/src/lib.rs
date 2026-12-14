@@ -3,7 +3,7 @@ mod sys;
 mod traces;
 mod typed;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -16,7 +16,7 @@ pub use coordination_proto::{
     PublishError, SubscribeError, TASK_LOST_GRACE_MS, TaskId, TaskKind, TaskState, TaskType,
     TaskView, UpdateError, accepts, decode_body, encode_body,
 };
-use coordination_proto::{Engine, Output};
+use coordination_proto::{Engine, Output, ServerId};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
@@ -178,8 +178,7 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
         messaging,
         events,
         closed,
-        served: BTreeMap::new(),
-        generation: 0,
+        servers: BTreeMap::new(),
         traces,
     };
     driver.seed_reachable();
@@ -259,7 +258,7 @@ impl Drop for Open {
 #[derive(Debug)]
 enum Closed {
     Subscription(Pattern),
-    Server(EntityId),
+    Server(ServerId),
 }
 
 impl Subscription {
@@ -655,23 +654,10 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerId {
-    entity: EntityId,
-    generation: u64,
-}
-
 struct OpenedServer {
     server: ServerId,
     offers: mpsc::UnboundedReceiver<ServerEvent>,
     release: Release,
-}
-
-struct ServedEntity {
-    generation: u64,
-    kinds: Vec<TaskKind>,
-    offers: mpsc::UnboundedSender<ServerEvent>,
-    handed: BTreeSet<TaskId>,
 }
 
 impl fmt::Debug for Command {
@@ -716,8 +702,7 @@ struct Driver {
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
-    served: BTreeMap<EntityId, ServedEntity>,
-    generation: u64,
+    servers: BTreeMap<ServerId, mpsc::UnboundedSender<ServerEvent>>,
     traces: Traces,
 }
 
@@ -808,49 +793,11 @@ impl Driver {
     fn close(&mut self, closed: Closed) {
         match closed {
             Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
-            Closed::Server(id) => self.release(&id),
-        }
-    }
-
-    fn release(&mut self, id: &EntityId) {
-        let Some(entity) = self.served.remove(id) else {
-            return;
-        };
-        let now = self.clock.now();
-        for task in entity.handed {
-            match self.engine.task(&task) {
-                Some(view) if view.state == TaskState::Running => {
-                    let failed = TaskState::Done(Outcome::Failed(Cause::Agent));
-                    drop(self.engine.update_task(now, task, failed, Vec::new()));
-                }
-                Some(view) if view.state == TaskState::Pending => {
-                    drop(self.events.send(Event::TaskOffered(view)));
-                }
-                _ => {}
+            Closed::Server(server) => {
+                self.servers.remove(&server);
+                self.engine.server_closed(self.clock.now(), &server);
             }
         }
-        let republish = self
-            .engine
-            .entity(now, id)
-            .filter(|r| r.owner == self.engine.node_id() && !r.entity.accepts.is_empty())
-            .map(|r| NewEntity {
-                id: r.id.clone(),
-                kind: r.entity.kind,
-                lifetime: Duration::from_millis(r.entity.lifetime_ms),
-                accepts: Vec::new(),
-                live: r.entity.live,
-                body: r.entity.body.clone(),
-            });
-        if let Some(entity) = republish {
-            drop(self.engine.publish_entity(now, entity));
-        }
-    }
-
-    fn unserved(&self, tasks: Vec<TaskView>) -> Vec<TaskView> {
-        tasks
-            .into_iter()
-            .filter(|t| !self.served.contains_key(&t.assignee))
-            .collect()
     }
 
     fn serve(
@@ -859,59 +806,17 @@ impl Driver {
         id: EntityId,
         kinds: Vec<TaskKind>,
     ) -> Result<OpenedServer, Error> {
-        if self.served.contains_key(&id) {
-            return Err(Error::AlreadyServed);
-        }
+        let server = self
+            .engine
+            .server_opened(now, id, kinds)
+            .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::unbounded_channel();
-        let mut handed = BTreeSet::new();
-        for task in self.engine.pending(now) {
-            if task.assignee == id {
-                handed.insert(task.id);
-                drop(offers.send(ServerEvent::Offered(task)));
-            }
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.served.insert(
-            id.clone(),
-            ServedEntity {
-                generation: self.generation,
-                kinds,
-                offers,
-                handed,
-            },
-        );
+        self.servers.insert(server.clone(), offers);
         Ok(OpenedServer {
-            server: ServerId {
-                entity: id.clone(),
-                generation: self.generation,
-            },
+            release: Release::new(server.clone(), self.closed.clone()),
+            server,
             offers: received,
-            release: Release::new(id, self.closed.clone()),
         })
-    }
-
-    fn route(&mut self, event: Event) {
-        match &event {
-            Event::TaskOffered(view) => {
-                if let Some(served) = self.served.get_mut(&view.assignee) {
-                    served.handed.insert(view.id);
-                    drop(served.offers.send(ServerEvent::Offered(view.clone())));
-                    return;
-                }
-            }
-            Event::TaskCancelRequested(view) => {
-                if let Some(served) = self.served.get(&view.assignee) {
-                    drop(served.offers.send(ServerEvent::CancelRequested(view.id)));
-                }
-            }
-            Event::TaskChanged(view) if view.state.is_done() => {
-                if let Some(served) = self.served.get_mut(&view.assignee) {
-                    served.handed.remove(&view.id);
-                }
-            }
-            _ => {}
-        }
-        drop(self.events.send(event));
     }
 
     fn command(&mut self, command: Command) {
@@ -951,11 +856,11 @@ impl Driver {
                 drop(reply.send((self.engine.tasks(), self.events.subscribe())));
             }
             Command::Agent { reply } => {
-                let pending = self.unserved(self.engine.pending(now));
+                let pending = self.engine.pending(now);
                 drop(reply.send((pending, self.events.subscribe())));
             }
             Command::Pending { reply } => {
-                drop(reply.send(self.unserved(self.engine.pending(now))));
+                drop(reply.send(self.engine.pending(now)));
             }
             Command::CountUndecodable { bodies, reply } => {
                 let n = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
@@ -981,13 +886,8 @@ impl Driver {
             Command::Serve { id, kinds, reply } => {
                 drop(reply.send(self.serve(now, id, kinds)));
             }
-            Command::PublishServed { mut entity, reply } => {
-                entity.accepts = self
-                    .served
-                    .get(&entity.id)
-                    .map(|s| s.kinds.clone())
-                    .unwrap_or_default();
-                drop(reply.send(self.engine.publish_entity(now, entity)));
+            Command::PublishServed { entity, reply } => {
+                drop(reply.send(self.engine.publish_served(now, entity)));
             }
             Command::ServerUpdate {
                 server,
@@ -996,19 +896,7 @@ impl Driver {
                 detail,
                 reply,
             } => {
-                let current = self
-                    .served
-                    .get(&server.entity)
-                    .is_some_and(|s| s.generation == server.generation)
-                    && self
-                        .engine
-                        .task(&id)
-                        .is_some_and(|t| t.assignee == server.entity);
-                let result = if current {
-                    self.engine.update_task(now, id, state, detail)
-                } else {
-                    Err(UpdateError::UnknownTask)
-                };
+                let result = self.engine.server_update(now, &server, id, state, detail);
                 drop(reply.send(result));
             }
         }
@@ -1022,7 +910,15 @@ impl Driver {
                 Output::Publish { topic, payload } => drop(self.messaging.publish(topic, payload)),
                 Output::Event(event) => {
                     self.traces.event(&event);
-                    self.route(event);
+                    drop(self.events.send(event));
+                }
+                Output::Server { server, event } => {
+                    if let ServerEvent::Offered(view) = &event {
+                        self.traces.offered(view);
+                    }
+                    if let Some(offers) = self.servers.get(&server) {
+                        drop(offers.send(event));
+                    }
                 }
                 Output::OpenChannel { peer, channel } => {
                     drop(self.messaging.open_channel(peer, channel));

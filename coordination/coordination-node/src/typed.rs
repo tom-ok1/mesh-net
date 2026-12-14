@@ -240,6 +240,7 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                         cancel.send_replace(true);
                     }
                 }
+                Some(_) => {}
                 None => break,
             },
         }
