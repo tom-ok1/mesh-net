@@ -1,0 +1,40 @@
+---
+name: formal-verification
+description: Decide whether a mesh protocol change needs a formal model. Sketch its transitions, check the specification and replay traces against the real Rust implementation.
+---
+
+# Verify a protocol change
+
+Use a model when all three answers are yes.
+
+1. Can changing event order, retries, time or failure alter an externally visible result?
+2. Would a wrong result break a named promise, and can you describe a combination existing tests leave open?
+3. Can you bound the actors and inputs, state the property independently of the Rust code, and observe the result through its public API?
+
+Otherwise use the smallest direct check. Test a codec with examples or proptest, a socket with integration tests, and throughput under load. For an existing model, update it only if its contract changes. Skip unrelated tasks without adding paperwork.
+
+## Review the contract first
+
+Put the promise, exclusions and a Mermaid stateDiagram-v2 in the PR before implementation. Label edges with inputs, guards and visible effects. Include duplicates, ignored events and expiry. Name one forbidden trace and one allowed boundary case. Resolve ambiguous edges with the user before treating them as requirements.
+
+For example, one owner receives a valid Cancel before Create. The assignee remains available. Done can be acknowledged on either side of the deadlines.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Cancelled: pre-status Cancel / send Done
+    Cancelled --> Cancelled: Create / reply Cancelled without offer
+    Cancelled --> Cancelled: duplicate Cancel / no second Done
+    Cancelled --> Cancelled: receipt or early timeout
+    Cancelled --> Forgotten: timeout at or after both deadlines with Done resolved
+    Forgotten --> Pending: valid Create / offer once
+    Pending --> Pending: duplicate Create / no offer
+```
+
+## Check and replay
+
+1. In formal/ write named Quint actions, an independent safety property and a witness that reaches each critical edge. Record bounds and assumptions. Keep liveness claims separate and name fairness assumptions.
+2. Check the model before changing Rust. Break one rule and keep the counterexample in the PR. Restore it. For a bug, reproduce it in a failing Rust test first.
+3. Drive the public API from the same actions. Compare replies, events and state after each step, including absent outputs. Never compute expected answers in the driver. Keep tools and dependencies inside formal/.
+4. On mismatch, save the shortest trace, seed and tool versions. Check the adapter, contract and implementation separately. Review any change to properties, bounds or observations. Replay the failure as a named regression.
+5. Demonstrate that a Rust mutation fails replay. Restore it. Report the commands, bounds and uncovered cases in the PR. Run the normal repository checks too. A bounded model check covers only its model. Replay covers only the traces run.
