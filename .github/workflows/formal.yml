@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   task:
+    name: Task replay example
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

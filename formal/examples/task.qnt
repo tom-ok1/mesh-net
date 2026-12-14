@@ -1,3 +1,4 @@
+// Replay example only. Derive Task Lifecycle requirements separately with the user.
 module task {
   // One owner, a valid pre-status Cancel at t=0, and an available assignee.
   // The clock stops once the owner forgets the cancellation.

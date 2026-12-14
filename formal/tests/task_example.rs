@@ -1,3 +1,4 @@
+//! Replay example against the current Engine. Task Lifecycle requirements remain open.
 use std::time::Duration;
 
 use coordination_proto::wire::{Cancel, Create, Message};
@@ -170,22 +171,22 @@ impl State<Owner> for Observation {
     }
 }
 
-#[quint_test(spec = "task.qnt", test = "shortTest", max_samples = 1)]
+#[quint_test(spec = "examples/task.qnt", test = "shortTest", max_samples = 1)]
 fn retention_dominates() -> impl Driver {
     Owner::new()
 }
 
-#[quint_test(spec = "task.qnt", test = "longTest", max_samples = 1)]
+#[quint_test(spec = "examples/task.qnt", test = "longTest", max_samples = 1)]
 fn deadline_dominates() -> impl Driver {
     Owner::new()
 }
 
-#[quint_test(spec = "task.qnt", test = "lateReceiptTest", max_samples = 1)]
+#[quint_test(spec = "examples/task.qnt", test = "lateReceiptTest", max_samples = 1)]
 fn unresolved_done_delays_forgetting() -> impl Driver {
     Owner::new()
 }
 
-#[quint_run(spec = "task.qnt", max_samples = 100, max_steps = 16, seed = "42")]
+#[quint_run(spec = "examples/task.qnt", max_samples = 100, max_steps = 16, seed = "42")]
 fn generated_traces() -> impl Driver {
     Owner::new()
 }
