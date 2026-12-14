@@ -13,6 +13,8 @@ Use a model when all three answers are yes.
 
 Otherwise use the smallest direct check. Test a codec with examples or proptest, a socket with integration tests, and throughput under load. For an existing model, update it only if its contract changes. Skip unrelated tasks without adding paperwork.
 
+For Task, try an acknowledgement just after the longer deadline with duplicate requests on both sides. A premature offer breaks O6. One owner, one task and a finite clock suffice to observe the reply and offer count. The existing examples cover individual boundaries. The model explores their orderings.
+
 ## Review the contract first
 
 Put the promise, exclusions and a Mermaid stateDiagram-v2 in the PR before implementation. Label edges with inputs, guards and visible effects. Include duplicates, ignored events and expiry. Name one forbidden trace and one allowed boundary case. Resolve ambiguous edges with the user before treating them as requirements.
@@ -38,3 +40,9 @@ stateDiagram-v2
 3. Drive the public API from the same actions. Compare replies, events and state after each step, including absent outputs. Never compute expected answers in the driver. Keep tools and dependencies inside formal/.
 4. On mismatch, save the shortest trace, seed and tool versions. Check the adapter, contract and implementation separately. Review any change to properties, bounds or observations. Replay the failure as a named regression.
 5. Demonstrate that a Rust mutation fails replay. Restore it. Report the commands, bounds and uncovered cases in the PR. Run the normal repository checks too. A bounded model check covers only its model. Replay covers only the traces run.
+
+## Run the Task example
+
+From the repository root run `formal/check` with Rust, cargo-nextest, Node.js with npm and a JDK on PATH. The first run downloads Quint, its evaluator and the model checker. The command checks the three witnesses, explores the finite model with TLC and replays named and generated traces with Quint Connect. The separate workflow runs on relevant pull requests and on manual dispatch.
+
+The model samples time around 5, 60 and 90 seconds. Each tick invokes the timer. It stops advancing time after forgetting. It excludes restarts, invalid inputs, the network and running tasks. A Create after forgetting probes the owner API with a positive remaining lifetime. It makes no claim that a network would deliver an expired request.

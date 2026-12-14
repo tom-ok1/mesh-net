@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec npm exec --yes --package=@informalsystems/quint@0.35.0 -- sh -ec '
+  quint typecheck task.qnt
+  quint test task.qnt
+  quint verify task.qnt --backend=tlc --invariant=safety
+  cargo nextest run --locked --test task --test-threads=1 --no-tests=fail
+'
