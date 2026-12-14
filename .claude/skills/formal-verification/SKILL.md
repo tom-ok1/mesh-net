@@ -14,17 +14,13 @@ description: Walk through Task Lifecycle or another protocol from user goals to 
 
 ## Select a check
 
-For a proposed new guarantee, run `python3 .claude/skills/formal-verification/decide.py` from the repository root. Use the reviewed facts below. Leave uncertain inputs unset. Show the command and result in chat so the user can reproduce the decision.
+Use a model when all three answers are yes.
 
-| Flag | Evidence for the value |
-| --- | --- |
-| --interaction | Identify a pair of traces where order, retry, time or failure changes an observable result. Use the corresponding keyword or `none` if the result is independent of these factors. |
-| --gap | Use `uncovered` for a named interaction that existing checks do not assert, or `covered` if you can name the check that covers it. |
-| --property | Use `independent` if the user can state the required result without referring to implementation internals, otherwise `missing`. |
-| --domain | Use `bounded` if you can list finite actor and input domains and bound state or trace length while retaining the risk, otherwise `unbounded`. |
-| --observation | Use `public` if a public API exposes the result for replay, otherwise `unavailable`. |
+1. Can changing event order, retries, time or failure alter an externally visible result?
+2. Would a wrong result break a named promise, and can you describe a combination existing tests leave open?
+3. Can you bound the actors and inputs, state the property independently of the Rust code, and observe the result through its public API?
 
-Follow the command's result. `DIRECT` means use an existing check or the smallest appropriate test. `CLARIFY` means resolve missing facts and rerun. `MODEL_ONLY` means check the specification and report the gap in implementation evidence. `MODEL_AND_REPLAY` adds Rust conformance testing. This selects new work. Keep existing checks.
+Otherwise use the smallest direct check. Test a codec with examples or proptest, a socket with integration tests, and throughput under load. For an existing model, update it only if its contract changes. Skip unrelated tasks without adding paperwork.
 
 ## Walk through verification
 
