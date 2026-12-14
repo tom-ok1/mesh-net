@@ -15,7 +15,7 @@ const HUNDRED_NODE_TESTS: [&str; 2] = ["100_node", "hundred_nodes"];
 /// The crates the simulations of a hundred nodes live in. The simulations build
 /// these and no other. A test with such a name in another crate is
 /// no simulation to the gates: it runs in `check`.
-const SIMULATION_CRATES: [&str; 2] = ["coordination-sim", "messaging-sim"];
+const SIMULATION_CRATES: [&str; 1] = ["messaging-sim"];
 
 /// The test group of .config/nextest.toml whose tests measure against the real clock,
 /// one at a time. CI plays them in a job of their own, beside the gate.
@@ -241,13 +241,13 @@ fn tests(root: &Path, which: Tests) -> Outcome {
 
 /// The packages cargo builds for `which`.
 fn packages(which: Tests) -> Vec<&'static str> {
-    let only = |crates: [&'static str; 2]| crates.into_iter().flat_map(|name| ["-p", name]);
+    let only = |crates: &'static [&'static str]| crates.iter().flat_map(|&name| ["-p", name]);
     match which {
         Tests::AllButHundredNodes | Tests::AllButHundredNodesAndRealClock => {
             vec!["--workspace", "--exclude", CANARY]
         }
-        Tests::HundredNodesOnly => only(SIMULATION_CRATES).collect(),
-        Tests::RealClockOnly => only(REAL_CLOCK_CRATES).collect(),
+        Tests::HundredNodesOnly => only(&SIMULATION_CRATES).collect(),
+        Tests::RealClockOnly => only(&REAL_CLOCK_CRATES).collect(),
     }
 }
 
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(
             large,
             "(test(~100_node) | test(~hundred_nodes)) \
-             & (package(=coordination-sim) | package(=messaging-sim))"
+             & (package(=messaging-sim))"
         );
         assert_eq!(fast, format!("not ({large})"));
     }
@@ -511,8 +511,6 @@ mod tests {
             [
                 "nextest",
                 "run",
-                "-p",
-                "coordination-sim",
                 "-p",
                 "messaging-sim",
                 "--no-tests=pass",
@@ -546,15 +544,11 @@ mod tests {
                     "--exclude",
                     "harness-canary",
                     "--exclude",
-                    "coordination-sim",
-                    "--exclude",
                     "messaging-sim",
                     "--all-targets"
                 ],
                 vec![
                     "test",
-                    "-p",
-                    "coordination-sim",
                     "-p",
                     "messaging-sim",
                     "--all-targets",
@@ -570,8 +564,6 @@ mod tests {
             libtest_runs(Tests::HundredNodesOnly),
             Some(vec![vec![
                 "test",
-                "-p",
-                "coordination-sim",
                 "-p",
                 "messaging-sim",
                 "--all-targets",

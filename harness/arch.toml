@@ -18,7 +18,7 @@
 [[forbid]]
 rule = "R-018"
 why = "Pure crates and the link contract name no tracing or logging crate: `tracing` writes to a dispatcher global to the process. Say what happened as a value in the crate's outputs, or return the error, and let messaging-runtime or coordination-node emit it."
-crates = ["model", "messaging-wire", "messaging-identity", "messaging-proto", "messaging-sim", "coordination-proto", "coordination-sim", "messaging-link"]
+crates = ["model", "messaging-wire", "messaging-identity", "messaging-proto", "messaging-sim", "coordination-proto", "messaging-link"]
 transitive = ["tracing*", "log"]
 
 [[forbid]]
@@ -113,12 +113,6 @@ rule = "R-011"
 why = "coordination-proto is sans-IO like messaging-proto: deliveries, time and the task id seed arrive as inputs. It names no messaging crate, only the plain values of model, and never sees a frame."
 workspace-deps = ["model"]
 forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-wire"]
-
-[crate.coordination-sim]
-rule = "R-013"
-why = "coordination-sim is deterministic: one coordination-proto engine per node of a messaging-sim network, no runtime, sockets or OS randomness."
-workspace-deps = ["coordination-proto", "messaging-sim", "model"]
-forbid-transitive = ["tokio", "mio", "socket2", "quinn", "getrandom", "messaging-runtime", "messaging-link", "messaging-node"]
 
 [crate.coordination-node]
 rule = "R-012"

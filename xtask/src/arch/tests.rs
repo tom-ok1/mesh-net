@@ -732,14 +732,13 @@ fn pairs(crates: &[&str], rule: &str) -> BTreeSet<(String, String)> {
         .collect()
 }
 
-const PURE_AND_LINK_CONTRACT: [&str; 8] = [
+const PURE_AND_LINK_CONTRACT: [&str; 7] = [
     "model",
     "messaging-wire",
     "messaging-identity",
     "messaging-proto",
     "messaging-sim",
     "coordination-proto",
-    "coordination-sim",
     "messaging-link",
 ];
 
