@@ -10,49 +10,9 @@ use crate::run::Partition;
 /// takes.
 const SECONDS: &[(&str, &str, u32)] = &[
     (
-        "coordination-sim::tasks",
-        "a_task_that_ends_during_a_partition_longer_than_the_done_deadline_stays_lost_on_100_nodes",
-        357,
-    ),
-    (
-        "coordination-sim::tasks",
-        "a_task_that_ends_during_a_partition_shorter_than_the_done_deadline_reaches_its_author_done_on_100_nodes",
-        337,
-    ),
-    (
-        "coordination-sim::tasks",
-        "a_cancel_outlives_a_partition_as_long_as_the_create_can_still_arrive_on_100_nodes",
-        280,
-    ),
-    (
-        "coordination-sim::tasks",
-        "a_reachable_owner_whose_agent_never_takes_the_task_does_not_make_it_lost_on_100_nodes",
-        231,
-    ),
-    (
-        "coordination-sim::tasks",
-        "a_lost_task_can_be_cancelled_and_does_not_run_when_its_owner_comes_back_on_100_nodes",
-        218,
-    ),
-    (
-        "coordination-sim::cancel",
-        "a_cancel_whose_first_copy_is_lost_is_delivered_by_messagings_retry_on_100_nodes",
-        217,
-    ),
-    (
-        "coordination-sim::cancel",
-        "a_cancel_arriving_several_times_tells_the_agent_once_on_100_nodes",
-        204,
-    ),
-    (
         "messaging-sim::neighbours",
         "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_1",
         199,
-    ),
-    (
-        "coordination-sim::cancel",
-        "a_task_cancelled_before_its_create_arrives_is_never_offered_on_100_nodes",
-        187,
     ),
     (
         "messaging-sim::publish",
@@ -78,11 +38,6 @@ const SECONDS: &[(&str, &str, u32)] = &[
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_0",
         161,
-    ),
-    (
-        "coordination-sim::cancel",
-        "after_the_owner_restarts_a_cancel_is_answered_unknown_on_100_nodes",
-        154,
     ),
     (
         "messaging-sim::publish",
@@ -130,69 +85,9 @@ const SECONDS: &[(&str, &str, u32)] = &[
         110,
     ),
     (
-        "coordination-sim::tasks",
-        "statuses_delayed_lost_or_repeated_never_move_a_task_or_its_detail_back_on_100_nodes",
-        103,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "a_published_entity_reaches_all_of_a_100_node_mesh",
-        102,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_1",
-        93,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_0",
-        90,
-    ),
-    (
         "messaging-sim::publish",
         "hundred_nodes_with_ten_neighbours_deliver_to_exactly_the_subscribers_6",
         82,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_3",
-        65,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "a_100_node_mesh_holds_what_it_subscribes_to_and_tasks_need_a_subscription_2",
-        62,
-    ),
-    (
-        "coordination-sim::tasks",
-        "a_task_created_during_a_partition_is_pending_and_runs_after_it_heals_on_100_nodes",
-        53,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "publishes_lost_or_out_of_order_change_nothing_once_the_owner_publishes_again_on_100_nodes",
-        38,
-    ),
-    (
-        "coordination-sim::tasks",
-        "every_task_costs_one_create_at_most_one_cancel_one_done_and_one_notification_per_change_on_100_nodes",
-        37,
-    ),
-    (
-        "coordination-sim::scenarios",
-        "two_nodes_publishing_one_id_converge_on_the_lower_node_id_on_100_nodes",
-        21,
-    ),
-    (
-        "coordination-sim::tasks",
-        "after_the_owner_restarts_the_task_is_lost_by_the_restart_notice_and_not_rerun_on_100_nodes",
-        20,
-    ),
-    (
-        "coordination-sim::tasks",
-        "the_response_to_a_create_names_the_tasks_channel_on_100_nodes",
-        18,
     ),
 ];
 

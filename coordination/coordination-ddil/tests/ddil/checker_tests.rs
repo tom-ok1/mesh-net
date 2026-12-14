@@ -255,6 +255,27 @@ fn e1_wants_versions_of_one_owner_to_only_rise_until_expiry() -> Checked {
         e1(&transcript(versions(&[("entity-changed", 6)]))?),
         Verdict::NotExercised
     );
+    let sampled_lower = e1(&transcript(versions(&[
+        ("entity-changed", 6),
+        ("entity", 5),
+    ]))?);
+    assert!(unmet(&sampled_lower), "{sampled_lower:?}");
+    let sample_went_back = e1(&transcript(versions(&[("entity", 6), ("entity", 5)]))?);
+    assert!(unmet(&sample_went_back), "{sample_went_back:?}");
+    Ok(())
+}
+
+/// A sample reads what the node holds, while the changes that led there may still
+/// wait in the subscription's queue: lossy-100ms seed 1 on Netns sampled version 63
+/// and then heard 62 and 63, in that order, in the same millisecond.
+#[test]
+fn e1_lets_changes_heard_after_a_sample_catch_up_to_it() -> Checked {
+    let mut lines = starts(2);
+    lines.push(held(1_000, 0, "entity", "ddil/e1", 1, 61));
+    lines.push(held(2_000, 0, "entity", "ddil/e1", 1, 63));
+    lines.push(held(2_000, 0, "entity-changed", "ddil/e1", 1, 62));
+    lines.push(held(2_000, 0, "entity-changed", "ddil/e1", 1, 63));
+    assert_eq!(e1(&transcript(lines)?), Verdict::Met);
     Ok(())
 }
 

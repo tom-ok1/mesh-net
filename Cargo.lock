@@ -272,15 +272,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coordination-sim"
-version = "0.0.0"
-dependencies = [
- "coordination-proto",
- "messaging-sim",
- "model",
-]
-
-[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

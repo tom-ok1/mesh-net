@@ -1,5 +1,7 @@
 use coordination_proto::wire::{Entity, Message};
-use coordination_proto::{Cause, EntityKind, Outcome, Purpose, TaskId, TaskState, Time};
+use coordination_proto::{
+    Cause, EntityKind, Event, Outcome, Output, Purpose, TaskId, TaskState, Time,
+};
 use model::NodeId;
 use proptest::prelude::*;
 
@@ -38,11 +40,19 @@ proptest! {
         let mut held: Option<(NodeId, u64)> = None;
         for (origin, version) in deliveries {
             e.handle_published(at(0), node(origin), &topic("x").unwrap(), &entity_bytes(version).unwrap());
+            let applied = outputs(&mut e)
+                .iter()
+                .any(|o| matches!(o, Output::Event(Event::EntityChanged(_))));
             let now = e.entity(at(0), &eid("x").unwrap()).map(|r| (r.owner, r.entity.version));
             if let (Some((old_owner, old_version)), Some((owner, version))) = (held, now) {
                 prop_assert!(owner <= old_owner);
                 if owner == old_owner {
                     prop_assert!(version >= old_version);
+                    prop_assert_eq!(
+                        applied,
+                        version > old_version,
+                        "a publish that is not newer than the held version was applied"
+                    );
                 }
             }
             held = now;

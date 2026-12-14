@@ -1150,24 +1150,37 @@ pub fn e1(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
     for &node in &view.nodes {
-        let mut last: BTreeMap<(&str, usize), u64> = BTreeMap::new();
+        let mut heard: BTreeMap<(&str, usize), u64> = BTreeMap::new();
+        let mut sampled: BTreeMap<(&str, usize), u64> = BTreeMap::new();
         for (_, r) in view.at(node) {
-            match &r.what {
-                What::Mark(Mark::Start { .. }) => last.clear(),
+            let (h, before) = match &r.what {
+                What::Mark(Mark::Start { .. }) => {
+                    heard.clear();
+                    sampled.clear();
+                    continue;
+                }
                 What::EntityExpired { id, owner } => {
-                    last.remove(&(id.as_str(), *owner));
+                    heard.remove(&(id.as_str(), *owner));
+                    sampled.remove(&(id.as_str(), *owner));
+                    continue;
                 }
-                What::EntityChanged(h) | What::SampledEntity(h) => {
+                What::EntityChanged(h) => {
                     let key = (h.id.as_str(), h.owner);
-                    match last.insert(key, h.version) {
-                        Some(before) if h.version < before => instances.push(Err(format!(
-                            "at {} ms n{node} held version {} of {} of n{} after version {before}",
-                            r.at, h.version, h.id, h.owner
-                        ))),
-                        Some(before) if h.version > before => instances.push(Ok(None)),
-                        _ => {}
-                    }
+                    (h, heard.insert(key, h.version))
                 }
+                What::SampledEntity(h) => {
+                    let key = (h.id.as_str(), h.owner);
+                    let before = sampled.insert(key, h.version);
+                    (h, before.max(heard.get(&key).copied()))
+                }
+                _ => continue,
+            };
+            match before {
+                Some(before) if h.version < before => instances.push(Err(format!(
+                    "at {} ms n{node} held version {} of {} of n{} after version {before}",
+                    r.at, h.version, h.id, h.owner
+                ))),
+                Some(before) if h.version > before => instances.push(Ok(None)),
                 _ => {}
             }
         }

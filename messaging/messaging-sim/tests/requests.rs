@@ -36,7 +36,10 @@ fn run_answering(sim: &mut Sim, ms: u64) -> TestResult {
 
 /// How each request of node `i` ended, by id: (instant, answer payload or `None`
 /// for a timeout), every end listed.
-type Ends = BTreeMap<RequestId, Vec<(Time, Option<Option<Vec<u8>>>)>>;
+type Ends = BTreeMap<RequestId, Vec<End>>;
+
+/// When a request ended, and with what answer payload, or `None` for a timeout.
+type End = (Time, Option<Option<Vec<u8>>>);
 
 fn results(sim: &Sim, i: usize) -> Ends {
     let mut out: BTreeMap<RequestId, Vec<_>> = BTreeMap::new();
@@ -1152,4 +1155,131 @@ fn requests_released_by_a_heal_are_paced_and_all_answered_without_ending_a_link(
         assert_eq!(ends, vec![Some(Some(b"re:q".to_vec()))], "{id:?}");
     }
     Ok(())
+}
+
+/// A chain of 100 nodes, each also linked to one node further back, settled, and the
+/// links between nodes 0 to 79 and nodes 80 to 99.
+fn hundred(seed: u64) -> TestResult<(Sim, Vec<LinkId>)> {
+    let mut sim = Sim::new(seed, 100, Config::default())?;
+    let mut crossing = Vec::new();
+    for i in 1..100usize {
+        let far = (i * 37 + usize::try_from(seed % 100)?) % i;
+        let ends = if far + 1 == i {
+            vec![far]
+        } else {
+            vec![i - 1, far]
+        };
+        for a in ends {
+            let link = sim.connect(a, i);
+            if (a < 80) != (i < 80) {
+                crossing.push(link);
+            }
+        }
+    }
+    sim.run_for(20_000)?;
+    sim.check_converged()?;
+    Ok((sim, crossing))
+}
+
+/// The one end of request `id` of node `i`, failing if it ended other than once.
+fn ended_once(sim: &Sim, i: usize, id: RequestId) -> TestResult<End> {
+    let ends = results(sim, i).remove(&id).unwrap_or_default();
+    match ends.as_slice() {
+        [end] => Ok(end.clone()),
+        _ => Err(format!("request {id:?} of node {i} ended {} times", ends.len()).into()),
+    }
+}
+
+/// Across the 100-node mesh, between node 0 and node 99: a request whose first copy
+/// is lost is answered once by a retry; a partition of nodes 80 to 99 is reported
+/// unreachable once at each end and reachable after the heal; a request made in the
+/// partition times out once if its deadline comes first and is answered once before
+/// its deadline if the heal does; a restart of node 99 is reported once to every node.
+fn hundred_nodes_requests_and_notices(seeds: std::ops::Range<u64>) -> TestResult {
+    for seed in seeds {
+        let at = |e: Box<dyn std::error::Error>| format!("seed {seed}: {e}");
+        let (mut sim, crossing) = hundred(seed).map_err(at)?;
+        let near = sim.id(0).ok_or("no node 0")?;
+        let far = sim.id(99).ok_or("no node 99")?;
+
+        let mut dropped = false;
+        sim.set_data_fault(move |arrival| {
+            if arrival.to == 99 && arrival.class == DataClass::Request && !dropped {
+                dropped = true;
+                DataFault::Drop
+            } else {
+                DataFault::Deliver
+            }
+        });
+        let retransmitted = sim.counters(0).request_retransmissions;
+        let retried = sim.request(0, 99, None, b"q", 20_000)?;
+        run_answering(&mut sim, 20_000)?;
+        sim.clear_data_fault();
+        let (_, answer) = ended_once(&sim, 0, retried).map_err(at)?;
+        assert_eq!(answer, Some(Some(b"re:q".to_vec())), "seed {seed}");
+        assert!(
+            sim.counters(0).request_retransmissions > retransmitted,
+            "seed {seed}: the lost copy was not sent again"
+        );
+
+        let cut = sim.now();
+        for link in &crossing {
+            sim.disconnect(*link);
+        }
+        let short = sim.request(0, 99, None, b"short", 5_000)?;
+        let long = sim.request(0, 99, None, b"long", 60_000)?;
+        run_answering(&mut sim, 15_000)?;
+        assert_eq!(
+            count(&sim, 0, cut, &Event::Unreachable(far)),
+            1,
+            "seed {seed}: node 0 of node 99"
+        );
+        assert_eq!(
+            count(&sim, 99, cut, &Event::Unreachable(near)),
+            1,
+            "seed {seed}: node 99 of node 0"
+        );
+        let (when, answer) = ended_once(&sim, 0, short).map_err(at)?;
+        assert_eq!(answer, None, "seed {seed}: answered across the partition");
+        assert!(
+            when <= cut.plus_millis(5_000),
+            "seed {seed}: timed out late"
+        );
+
+        let heal = sim.now();
+        for link in &crossing {
+            sim.reconnect(*link);
+        }
+        run_answering(&mut sim, 20_000)?;
+        let (when, answer) = ended_once(&sim, 0, long).map_err(at)?;
+        assert_eq!(answer, Some(Some(b"re:long".to_vec())), "seed {seed}");
+        assert!(when < cut.plus_millis(60_000), "seed {seed}: answered late");
+        assert_eq!(
+            count(&sim, 0, heal, &Event::Reachable(far)),
+            1,
+            "seed {seed}: node 0 of node 99 after the heal"
+        );
+
+        let restarted = sim.now();
+        sim.restart(99)?;
+        sim.run_for(20_000)?;
+        for i in 0..99 {
+            assert_eq!(
+                count(&sim, i, restarted, &Event::Restarted(far)),
+                1,
+                "seed {seed}: node {i} of the restart"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hundred_nodes_answer_requests_and_report_notices_0() -> TestResult {
+    hundred_nodes_requests_and_notices(0..10)
+}
+
+#[test]
+fn hundred_nodes_answer_requests_and_report_notices_1() -> TestResult {
+    hundred_nodes_requests_and_notices(10..20)
 }
