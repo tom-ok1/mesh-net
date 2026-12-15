@@ -332,16 +332,44 @@ pub(crate) async fn follow(
     changes: &mut Watch,
     view: &mut TaskView,
 ) -> Option<()> {
-    match changes.next_or_lag().await? {
-        Heard::Event(
-            Event::TaskChanged(now) | Event::TaskLost(now) | Event::TaskCancelRequested(now),
-        ) if now.id == view.id => *view = now,
-        Heard::Event(_) => {}
-        Heard::Lagged => {
-            let id = view.id;
-            let held = handle.ask(|reply| Command::Task { id, reply }).await;
-            *view = held.ok().flatten()?;
+    let (owner, id, revision) = (view.owner, view.id, view.revision);
+    let reconcile = async {
+        let mut refresh = tokio::time::interval(Duration::from_secs(5));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        refresh.tick().await;
+        loop {
+            refresh.tick().await;
+            if let Ok(record) = handle.inspect_owned(owner, id, false).await
+                && let Some(latest) = record.view()
+                && latest.revision > revision
+            {
+                return latest;
+            }
+        }
+    };
+    tokio::pin!(reconcile);
+    loop {
+        let heard = tokio::select! {
+            event = changes.next_or_lag() => event?,
+            latest = &mut reconcile => {
+                *view = latest;
+                return Some(());
+            }
+        };
+        match heard {
+            Heard::Event(Event::TaskChanged(now) | Event::TaskCancelRequested(now))
+                if now.id == view.id && now.revision >= view.revision =>
+            {
+                *view = now;
+                return Some(());
+            }
+            Heard::Event(_) => {}
+            Heard::Lagged => {
+                let id = view.id;
+                let held = handle.ask(|reply| Command::Task { id, reply }).await;
+                *view = held.ok().flatten()?;
+                return Some(());
+            }
         }
     }
-    Some(())
 }

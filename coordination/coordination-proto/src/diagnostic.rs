@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 
 use model::NodeId;
 
-use crate::engine::{Counters, Output, RequestTag};
-use crate::types::{EntityId, TaskId};
+use crate::engine::{Counters, Output};
+use crate::types::EntityId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
@@ -18,29 +18,6 @@ pub enum EntityDrop {
     OwnedElsewhere,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateDrop {
-    Invalid,
-    OtherAuthor,
-    NotPublished,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelDrop {
-    Invalid,
-    OtherAuthor,
-    OtherOwner,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusDrop {
-    NotOwner,
-    UnknownTask,
-    Inconsistent,
-    Behind,
-    AfterDone,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Diagnostic {
     EntityDropped {
@@ -53,24 +30,6 @@ pub enum Diagnostic {
     Unsubscribed {
         entity: EntityId,
         origin: NodeId,
-    },
-    CreateDropped {
-        task: TaskId,
-        src: NodeId,
-        reason: CreateDrop,
-    },
-    CancelDropped {
-        task: TaskId,
-        src: NodeId,
-        reason: CancelDrop,
-    },
-    StatusDropped {
-        task: TaskId,
-        src: Option<NodeId>,
-        reason: StatusDrop,
-    },
-    AnswerDropped {
-        tag: RequestTag,
     },
     Undecodable {
         delivery: Delivery,
@@ -90,15 +49,20 @@ impl Tally {
         self.0.bodies_undecodable = self.0.bodies_undecodable.saturating_add(n);
     }
 
+    pub(crate) fn task_drop(&mut self, op: u32) {
+        let count = match op {
+            crate::lifecycle::RUN => &mut self.0.creates_dropped,
+            crate::lifecycle::CANCEL => &mut self.0.cancels_dropped,
+            crate::lifecycle::GET => &mut self.0.statuses_dropped,
+            _ => &mut self.0.answers_dropped,
+        };
+        *count = count.saturating_add(1);
+    }
     pub(crate) fn record(&mut self, outputs: &mut VecDeque<Output>, diagnostic: Diagnostic) {
         let counters = &mut self.0;
         match &diagnostic {
             Diagnostic::EntityDropped { .. } => counters.entities_dropped += 1,
             Diagnostic::Unsubscribed { .. } => counters.unsubscribed += 1,
-            Diagnostic::CreateDropped { .. } => counters.creates_dropped += 1,
-            Diagnostic::CancelDropped { .. } => counters.cancels_dropped += 1,
-            Diagnostic::StatusDropped { .. } => counters.statuses_dropped += 1,
-            Diagnostic::AnswerDropped { .. } => counters.answers_dropped += 1,
             Diagnostic::Undecodable { .. } => counters.undecodable += 1,
         }
         outputs.push_back(Output::Diagnostic(diagnostic));

@@ -145,10 +145,11 @@ where
                 drop(link.update(id, failed, Vec::new()).await);
                 return id;
             };
-            if link
-                .update(id, TaskState::Running, Vec::new())
-                .await
-                .is_err()
+            if view.state == TaskState::Pending
+                && link
+                    .update(id, TaskState::Running, Vec::new())
+                    .await
+                    .is_err()
             {
                 return id;
             }
@@ -181,6 +182,7 @@ pub struct ServeBuilder<E> {
     handle: CoordinationHandle,
     id: EntityId,
     handlers: BTreeMap<TaskKind, Erased>,
+    recovery: BTreeMap<TaskKind, Erased>,
     entity: PhantomData<fn() -> E>,
 }
 
@@ -205,10 +207,21 @@ impl<E: EntityType> ServeBuilder<E> {
         self
     }
 
+    #[must_use]
+    pub fn on_recover<T, H>(mut self, handler: H) -> Self
+    where
+        E: Accepts<T>,
+        T: TaskType + Send + 'static,
+        H: Handler<T>,
+    {
+        self.recovery.insert(TaskKind::of::<T>(), erase(handler));
+        self
+    }
+
     pub async fn start(self) -> Result<(Served<E>, Tasks), Error> {
         let kinds: Vec<TaskKind> = self.handlers.keys().copied().collect();
         let raw = self.handle.serve_raw(&self.id, kinds).await?;
-        let tasks = Tasks(Box::pin(run_server(raw, self.handlers)));
+        let tasks = Tasks(Box::pin(run_server(raw, self.handlers, self.recovery)));
         let served = Served {
             handle: self.handle,
             id: self.id,
@@ -218,7 +231,11 @@ impl<E: EntityType> ServeBuilder<E> {
     }
 }
 
-async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>) {
+async fn run_server(
+    mut server: RawServer,
+    handlers: BTreeMap<TaskKind, Erased>,
+    recovery: BTreeMap<TaskKind, Erased>,
+) {
     let mut running = FuturesUnordered::new();
     let mut cancels: BTreeMap<TaskId, watch::Sender<bool>> = BTreeMap::new();
     loop {
@@ -228,9 +245,10 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                 cancels.remove(&id);
             }
             event = server.next() => match event {
-                Some(ServerEvent::Offered(view)) => {
-                    if let Some(handler) = handlers.get(&view.kind) {
-                        let (cancel, asked) = watch::channel(false);
+                Some(ServerEvent::Offered(view) | ServerEvent::Recover(view)) => {
+                    let callbacks = if view.state == TaskState::Running { &recovery } else { &handlers };
+                    if let Some(handler) = callbacks.get(&view.kind) {
+                        let (cancel, asked) = watch::channel(view.cancel_requested);
                         cancels.insert(view.id, cancel);
                         running.push(handler(server.link().clone(), view, asked));
                     }
@@ -343,6 +361,7 @@ impl CoordinationHandle {
             handle: self.clone(),
             id: id.clone(),
             handlers: BTreeMap::new(),
+            recovery: BTreeMap::new(),
             entity: PhantomData,
         }
     }
@@ -391,7 +410,6 @@ pub enum Step<F, R> {
     Pending,
     Running(F),
     Done(Outcome, R),
-    Lost,
 }
 
 pub type TaskStep<T> = Step<<T as TaskType>::Feedback, <T as TaskType>::Result>;
@@ -400,7 +418,7 @@ pub struct TypedTask<T> {
     pub view: TaskView,
     handle: CoordinationHandle,
     changes: Watch,
-    reported: Option<(TaskState, Vec<u8>, bool)>,
+    reported: Option<(TaskState, Vec<u8>)>,
     kind: PhantomData<fn() -> T>,
 }
 
@@ -435,11 +453,11 @@ impl<T: TaskType> TypedTask<T> {
     }
 
     fn ended(&self) -> bool {
-        self.reported.as_ref().is_some_and(|(s, _, _)| s.is_done())
+        self.reported.as_ref().is_some_and(|(s, _)| s.is_done())
     }
 
     fn step(&mut self) -> Option<Result<TaskStep<T>, BodyError>> {
-        let now = (self.view.state, self.view.detail.clone(), self.view.lost);
+        let now = (self.view.state, self.view.detail.clone());
         if self.ended() || self.reported.as_ref() == Some(&now) {
             return None;
         }
@@ -447,7 +465,6 @@ impl<T: TaskType> TypedTask<T> {
         let detail = &self.view.detail;
         Some(match self.view.state {
             TaskState::Done(outcome) => decode_body(detail).map(|r| Step::Done(outcome, r)),
-            _ if self.view.lost => Ok(Step::Lost),
             TaskState::Pending => Ok(Step::Pending),
             TaskState::Running => decode_body(detail).map(Step::Running),
         })

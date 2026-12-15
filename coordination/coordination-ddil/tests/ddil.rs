@@ -85,7 +85,51 @@ fn a_partition_longer_than_the_grace_period_loses_tasks_and_finds_them_again() -
 
 #[test]
 fn a_node_started_again_rejoins_and_its_tasks_are_lost_at_their_authors() -> TestResult {
-    let (report, _) = play_named("restart", 4)?;
+    use coordination_ddil::transcript::{Mark, State, TaskEvent, What};
+
+    let (report, transcript) = play_named("restart", 4)?;
+    let restart = transcript
+        .records
+        .iter()
+        .find(|r| r.node == 3 && matches!(r.what, What::Mark(Mark::Start { run: 1, .. })))
+        .ok_or("no restart")?
+        .at;
+    let task = transcript
+        .records
+        .iter()
+        .find_map(|r| match &r.what {
+            What::Task(TaskEvent::Queried, t)
+                if r.node == 1 && r.at >= restart && t.state == State::Running =>
+            {
+                Some(&t.task)
+            }
+            _ => None,
+        })
+        .ok_or("author never queried recovered Running task")?;
+    let mut offered = Vec::new();
+    let mut started = false;
+    let mut restored = false;
+    for r in transcript.records.iter().filter(|r| r.node == 3) {
+        match &r.what {
+            What::Task(TaskEvent::Offered, t) if t.task == *task => offered.push(r.at),
+            What::Task(TaskEvent::Changed, t)
+                if t.task == *task && t.state == State::Running && r.at < restart =>
+            {
+                started = true;
+            }
+            What::SampledTask(t)
+                if t.task == *task && t.state == State::Running && r.at >= restart =>
+            {
+                restored = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        matches!(offered.as_slice(),[at] if *at < restart),
+        "{offered:?}"
+    );
+    assert!(started && restored);
     expect(&report, &["N4", "T7", "N1"])
 }
 

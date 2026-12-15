@@ -741,8 +741,17 @@ impl Stage<'_> {
         let log_path = self.log(node, run);
         let log =
             File::create(&log_path).map_err(|e| failed(format!("{}: {e}", log_path.display())))?;
+        let store = self.logs.join(format!(
+            "{}.n{node}.{}.redb",
+            stem(self.scenario),
+            std::process::id()
+        ));
+        if run == 0 {
+            File::create_new(&store).map_err(|e| failed(format!("{}: {e}", store.display())))?;
+        }
         let mut child = tokio::process::Command::new(&spawn.program)
             .args(&spawn.args)
+            .env("MESH_DDIL_STORE", &store)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)

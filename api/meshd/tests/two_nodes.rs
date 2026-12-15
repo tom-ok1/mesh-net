@@ -153,9 +153,15 @@ where
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
-    let a = coordination_node::start_on_with_store(a.node, Some(&dir.join("a.redb")))?;
+    let a = coordination_node::start_on_with_store(
+        a.node,
+        coordination_node::RedbTaskStore::open(&dir.join("a.redb")).map_err(|e| e.to_string())?,
+    )?;
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
-    let b = coordination_node::start_on_with_store(b.node, Some(&dir.join("b.redb")))?;
+    let b = coordination_node::start_on_with_store(
+        b.node,
+        coordination_node::RedbTaskStore::open(&dir.join("b.redb")).map_err(|e| e.to_string())?,
+    )?;
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
         admin: meshd::Socket::bind(dir.join("a-admin.sock"), meshd::Access::Owner)?,

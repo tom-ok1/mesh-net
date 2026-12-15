@@ -161,12 +161,14 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
             .await?;
         drop(server);
 
-        let mut last = None;
-        while let Some(view) = task.next().await {
-            last = Some(view);
-        }
-        let last = last.ok_or("the task was never seen")?;
-        assert_eq!(last.state, TaskState::Done(Outcome::Failed(Cause::Agent)));
+        assert_eq!(
+            m.tasks()
+                .await?
+                .first()
+                .ok_or("missing running task")?
+                .state,
+            TaskState::Running
+        );
         let records = m.entities_raw().await?;
         let [record] = records.as_slice() else {
             return Err(format!("the node holds {records:?}").into());
@@ -177,7 +179,19 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         );
         assert_eq!(record.entity.body, b"on");
 
-        let later = m.serve_raw(&pump, vec![FILL]).await?;
+        let mut later = m.serve_raw(&pump, vec![FILL]).await?;
+        let Some(ServerEvent::Recover(recovered)) = later.next().await else {
+            return Err("no recovery on reconnect".into());
+        };
+        assert_eq!(recovered.id, offer.id);
+        assert_eq!(recovered.state, TaskState::Running);
+        let failed = TaskState::Done(Outcome::Failed(Cause::RecoveryFailed));
+        later.update(offer.id, failed, Vec::new()).await?;
+        let mut last = None;
+        while let Some(view) = task.next().await {
+            last = Some(view);
+        }
+        assert_eq!(last.ok_or("the task was never seen")?.state, failed);
         let refused = later
             .update(offer.id, TaskState::Done(Outcome::Ok), Vec::new())
             .await

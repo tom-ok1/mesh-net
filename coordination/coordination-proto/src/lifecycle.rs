@@ -6,6 +6,56 @@ use crate::{
 };
 use prost::Message as _;
 
+pub const PREFIX: &[u8] = b"task1";
+pub const GET: u32 = 1;
+pub const RUN: u32 = 2;
+pub const CANCEL: u32 = 3;
+pub const LIST: u32 = 4;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Request {
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    #[prost(bytes, tag = "2")]
+    pub id: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub entity: String,
+    #[prost(uint64, tag = "4")]
+    pub kind: u64,
+    #[prost(bytes, tag = "5")]
+    pub spec: Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub lifetime: u64,
+    #[prost(uint32, tag = "7")]
+    pub limit: u32,
+}
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Response {
+    #[prost(message, repeated, tag = "1")]
+    pub records: Vec<Record>,
+    #[prost(uint32, tag = "2")]
+    pub error: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Fault {
+    Missing = 1,
+    Conflict = 2,
+    Forbidden = 3,
+    Invalid = 4,
+    Unavailable = 5,
+    Timeout = 6,
+    Storage = 7,
+    TooLarge = 8,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task request failed: {self:?}")
+    }
+}
+impl std::error::Error for Fault {}
+
 fn transition(from: TaskState, to: TaskState, cancel: bool) -> Result<(), UpdateError> {
     match (from, to) {
         (
@@ -41,10 +91,44 @@ pub struct Record {
 }
 
 impl Record {
+    pub fn matches_run(&self, create: &Create, lifetime: u64) -> Result<(), Fault> {
+        if self.lifetime != lifetime
+            || self.create
+                != Message::Create(create.clone())
+                    .encode()
+                    .map_err(|_| Fault::TooLarge)?
+        {
+            return Err(Fault::Conflict);
+        }
+        Ok(())
+    }
+    pub fn authorize(&self, caller: model::NodeId, op: u32) -> Result<(), Fault> {
+        let view = self.view().ok_or(Fault::Storage)?;
+        if !matches!(op, GET | CANCEL) {
+            return Err(Fault::Invalid);
+        }
+        if caller != view.author && (op != GET || caller != view.owner) {
+            return Err(Fault::Forbidden);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn precedes(&self, other: &Self) -> bool {
+        let (Some(from), Some(to)) = (self.view(), other.view()) else {
+            return false;
+        };
         self.create == other.create
-            && (other.revision, other.feedback_seq) > (self.revision, self.feedback_seq)
+            && self.lifetime == other.lifetime
+            && !from.state.is_done()
+            && to.state >= from.state
+            && (!self.cancelled || other.cancelled)
+            && (other.revision > self.revision
+                || (other.revision == self.revision
+                    && from.state == TaskState::Running
+                    && to.state == TaskState::Running
+                    && self.cancelled == other.cancelled
+                    && other.feedback_seq > self.feedback_seq))
     }
     pub fn pending(create: Create, deadline: u64, lifetime: u64) -> Result<Self, UpdateError> {
         let record = Self {
@@ -85,7 +169,6 @@ impl Record {
             state: state_from_code(u8::try_from(self.state).ok()?).ok()?,
             detail: self.detail.clone(),
             cancel_requested: self.cancelled,
-            lost: false,
             revision: self.revision,
         })
     }
@@ -129,6 +212,104 @@ impl Record {
             }
             _ => {}
         }
+    }
+}
+
+impl Request {
+    pub fn task_id(&self) -> Result<crate::TaskId, Fault> {
+        Ok(crate::TaskId::from_bytes(
+            self.id.as_slice().try_into().map_err(|_| Fault::Invalid)?,
+        ))
+    }
+    pub fn create(&self, author: model::NodeId, owner: model::NodeId) -> Result<Create, Fault> {
+        if self.op != RUN {
+            return Err(Fault::Invalid);
+        }
+        Ok(Create {
+            task: self.task_id()?,
+            author,
+            owner,
+            assignee: crate::EntityId::new(self.entity.clone()).map_err(|_| Fault::Invalid)?,
+            kind: crate::TaskKind::from_raw(self.kind),
+            spec: self.spec.clone(),
+        })
+    }
+    pub fn run(
+        &self,
+        engine: &crate::Engine,
+        now: crate::Time,
+        wall_ms: u64,
+        author: model::NodeId,
+        remaining: std::time::Duration,
+        existing: Option<Record>,
+    ) -> Result<(Record, bool), Fault> {
+        let create = self.create(author, engine.node_id())?;
+        if let Some(record) = existing {
+            record.matches_run(&create, self.lifetime)?;
+            return Ok((record, false));
+        }
+        engine.validate_create(now, &create)?;
+        let budget = u64::try_from(remaining.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+            .min(self.lifetime);
+        let mut record = Record::pending(create, wall_ms.saturating_add(budget), self.lifetime)
+            .map_err(|_| Fault::TooLarge)?;
+        record.expire(wall_ms);
+        Ok((record, true))
+    }
+    pub fn inspect(
+        &self,
+        caller: model::NodeId,
+        wall_ms: u64,
+        existing: Option<Record>,
+    ) -> Result<(Record, bool), Fault> {
+        let mut record = existing.ok_or(Fault::Missing)?;
+        if record.view().ok_or(Fault::Storage)?.id != self.task_id()? {
+            return Err(Fault::Missing);
+        }
+        record.authorize(caller, self.op)?;
+        let revision = record.revision;
+        if self.op == CANCEL {
+            record.expire(wall_ms);
+            record.cancel();
+        }
+        let changed = revision != record.revision;
+        Ok((record, changed))
+    }
+}
+
+impl From<Result<Vec<Record>, Fault>> for Response {
+    fn from(result: Result<Vec<Record>, Fault>) -> Self {
+        match result {
+            Ok(records) => Self { records, error: 0 },
+            Err(fault) => Self {
+                records: Vec::new(),
+                error: u32::try_from(i32::from(fault)).unwrap_or_default(),
+            },
+        }
+    }
+}
+impl Response {
+    pub fn result(self) -> Result<Vec<Record>, Fault> {
+        if self.error == 0 {
+            if self.records.iter().any(|r| r.view().is_none()) {
+                return Err(Fault::Invalid);
+            }
+            Ok(self.records)
+        } else {
+            Err(
+                Fault::try_from(i32::try_from(self.error).unwrap_or_default())
+                    .unwrap_or(Fault::Unavailable),
+            )
+        }
+    }
+}
+
+impl Record {
+    #[must_use]
+    pub fn sent_to(&self, owner: model::NodeId, author: model::NodeId) -> bool {
+        self.view()
+            .is_some_and(|v| v.owner == owner && v.author == author)
     }
 }
 

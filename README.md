@@ -46,6 +46,21 @@ Keep the directory private and writable, with enough space for specifications
 and results. Use a distinct seed file per running daemon. Moving the seed
 without its database starts an empty task history.
 
+Rust applications can start a node with `coordination_node::start_with_store`
+or `start_on_with_store` and a `RedbTaskStore::open(path)?`. The shorter
+`start` and `start_on` use a fresh `MemoryTaskStore`. To simulate a node
+restart, keep a clone of that store and pass it to the replacement node.
+Use one writer per owner. Both stores run the same protocol and state transitions.
+
+A custom `TaskStore` must commit a record and its entity index atomically in
+`put`, return records in ascending task ID order after the exclusive cursor in
+`list`, and reject another owner's data in `load_active`. Use `inspect_owned`
+and `list_owned` to query the owner. The local `tasks()` snapshot includes
+active work and recent observations, with at most 1,024 finished records.
+Register `ServeBuilder::on_recover` alongside `on` to reconcile running tasks
+in a typed Rust server. A restart never invokes the normal handler again for
+a task already running.
+
 The first `RunTask` snapshot confirms the owner committed the task. To retry
 an ambiguous call, supply the same 16-byte task ID and creation parameters.
 Save the returned owner and ID for `GetTask`, `WatchTask` and `CancelTask`.

@@ -1,12 +1,16 @@
+//! Examples keep historical scenario names. Task IDs travel in the request,
+//! responses replace receipts and record revisions order all committed updates.
+
+use coordination_proto::lifecycle::{CANCEL, Fault, RUN, Request, Response};
+use prost::Message as _;
 use std::error::Error;
 use std::time::Duration;
 
 use coordination_proto::wire::Message;
 use coordination_proto::{
-    Accepts, BodyError, CancelDrop, Cause, CreateDrop, Delivery, Diagnostic, Engine, EntityDrop,
-    EntityId, EntityKind, EntityType, InvalidEntityId, NewEntity, NewTask, Outcome, Output,
-    Purpose, Reply, RequestTag, StatusDrop, TaskId, TaskKind, TaskState, TaskType, Time, accepts,
-    decode_body, encode_body,
+    Accepts, BodyError, Cause, Delivery, Diagnostic, Engine, EntityDrop, EntityId, EntityKind,
+    EntityType, InvalidEntityId, NewEntity, Outcome, Output, TaskId, TaskKind, TaskState, TaskType,
+    Time, accepts, decode_body, encode_body,
 };
 use model::{Event as MessagingEvent, NodeId, RequestId, ResponseToken, Topic};
 
@@ -24,20 +28,29 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
             body: Vec::new(),
         },
     )?;
-    let task = engine.create_task(
+    let q = Request {
+        op: RUN,
+        id: vec![9; 16],
+        entity: "pump".into(),
+        kind: 2,
+        lifetime: 1000,
+        spec: b"start".to_vec(),
+        limit: 0,
+    };
+    let (mut task, created) = q.run(
+        &engine,
         Time::ZERO,
-        NewTask {
-            assignee: EntityId::new("pump")?,
-            kind: TaskKind::from_raw(2),
-            lifetime: Duration::from_secs(1),
-            spec: b"start".to_vec(),
-        },
+        0,
+        engine.node_id(),
+        Duration::from_secs(1),
+        None,
     )?;
-    let task = engine.update_task(Time::ZERO, task.id, TaskState::Running, Vec::new())?;
-    assert_eq!(task.state, TaskState::Running);
-    let sent = std::iter::from_fn(|| engine.poll_output())
-        .any(|o| matches!(o, Output::Request { .. } | Output::Notify { .. }));
-    assert!(!sent, "a task this node owns itself sends nothing");
+    assert!(created);
+    task.update(TaskState::Running, Vec::new())?;
+    assert_eq!(task.view().unwrap().state, TaskState::Running);
+    assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
+    assert!(matches!(engine.poll_output(), Some(Output::Event(_))));
+    assert!(engine.poll_output().is_none());
     Ok(())
 }
 
@@ -125,7 +138,12 @@ fn a_task_id_wraps_16_bytes_and_displays_as_lowercase_hex() {
 #[test]
 fn a_task_channel_has_the_bytes_of_the_task_id() {
     let task = TaskId::from_bytes([4; 16]);
-    assert_eq!(task.channel().as_bytes(), task.as_bytes());
+    let request = Request {
+        op: CANCEL,
+        id: task.as_bytes().to_vec(),
+        ..Request::default()
+    };
+    assert_eq!(request.task_id(), Ok(task));
 }
 
 #[test]
@@ -147,17 +165,17 @@ fn not_newer_and_owned_elsewhere_are_different_entity_drops() {
 
 #[test]
 fn invalid_and_not_published_are_different_create_drops() {
-    assert_ne!(CreateDrop::Invalid, CreateDrop::NotPublished);
+    assert_ne!(Fault::Invalid, Fault::Missing);
 }
 
 #[test]
 fn invalid_and_other_owner_are_different_cancel_drops() {
-    assert_ne!(CancelDrop::Invalid, CancelDrop::OtherOwner);
+    assert_ne!(Fault::Invalid, Fault::Forbidden);
 }
 
 #[test]
 fn not_owner_and_unknown_task_are_different_status_drops() {
-    assert_ne!(StatusDrop::NotOwner, StatusDrop::UnknownTask);
+    assert_ne!(Fault::Forbidden, Fault::Missing);
 }
 
 #[test]
@@ -165,7 +183,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
     let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
     let sender = NodeId::from_raw(2);
     let token = ResponseToken::new(sender, RequestId::from_raw(3), None);
-    let reply = engine.handle_event(
+    engine.handle_event(
         Time::ZERO,
         MessagingEvent::Request {
             claimed: sender,
@@ -176,11 +194,18 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
         },
     );
     assert_eq!(
-        reply,
-        Some(Reply {
-            token,
-            payload: Vec::new()
-        })
+        engine.poll_output(),
+        Some(Output::Diagnostic(Diagnostic::Undecodable {
+            delivery: Delivery::Request,
+            src: sender
+        }))
+    );
+    let reply = Response::from(Err(Fault::Invalid));
+    assert_eq!(
+        Response::decode(reply.encode_to_vec().as_slice())
+            .unwrap()
+            .result(),
+        Err(Fault::Invalid)
     );
 }
 
@@ -188,7 +213,14 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
 fn an_undecodable_notification_leaves_as_a_diagnostic_naming_its_sender_and_is_counted() {
     let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
     let sender = NodeId::from_raw(2);
-    engine.handle_notification(Time::ZERO, sender, None, b"not a message");
+    engine.handle_event(
+        Time::ZERO,
+        MessagingEvent::Notification {
+            claimed: sender,
+            channel: None,
+            payload: b"not a message".to_vec(),
+        },
+    );
     assert_eq!(
         engine.poll_output(),
         Some(Output::Diagnostic(Diagnostic::Undecodable {
@@ -202,31 +234,44 @@ fn an_undecodable_notification_leaves_as_a_diagnostic_naming_its_sender_and_is_c
 #[test]
 fn a_receipt_encodes_its_format_version_and_kind_first_and_decodes_back()
 -> Result<(), Box<dyn Error>> {
-    let receipt = Message::Receipt(TaskId::from_bytes([7; 16]));
-    let bytes = receipt.encode()?;
-    assert_eq!(bytes[..2], [4, 7]);
-    assert_eq!(Message::decode(&bytes)?, receipt);
+    let response = Response::from(Err(Fault::Missing));
+    let bytes = response.encode_to_vec();
+    assert_eq!(bytes, [16, 1]);
+    assert_eq!(Response::decode(bytes.as_slice())?, response);
+    assert!(Message::decode(&[4, 7]).is_err());
     Ok(())
 }
 
 #[test]
 fn a_task_message_names_its_task() {
     let task = TaskId::from_bytes([2; 16]);
-    assert_eq!(Message::Unknown(task).task(), Some(task));
+    let q = Request {
+        op: RUN,
+        id: task.as_bytes().to_vec(),
+        entity: "e".into(),
+        ..Request::default()
+    };
+    assert_eq!(
+        Message::Create(q.create(NodeId::from_raw(1), NodeId::from_raw(2)).unwrap()).task(),
+        Some(task)
+    );
 }
 
 #[test]
 fn a_create_request_tag_orders_before_the_done_tag_of_the_same_task() {
-    let tag = RequestTag {
-        task: TaskId::from_bytes([1; 16]),
-        purpose: Purpose::Create,
+    let q = Request {
+        op: RUN,
+        id: vec![1; 16],
+        entity: "e".into(),
+        ..Request::default()
     };
-    assert!(
-        tag < RequestTag {
-            purpose: Purpose::Done,
-            ..tag
-        }
-    );
+    let c = q.create(NodeId::from_raw(1), NodeId::from_raw(2)).unwrap();
+    let first = coordination_proto::lifecycle::Record::pending(c, 10, 10).unwrap();
+    let mut done = first.clone();
+    done.update(TaskState::Running, vec![]).unwrap();
+    done.update(TaskState::Done(Outcome::Ok), vec![]).unwrap();
+    assert!(first.precedes(&done));
+    assert!(!done.precedes(&first));
 }
 
 #[test]

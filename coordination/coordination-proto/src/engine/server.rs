@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
-use super::{Engine, EntityRecord, Event, NewEntity, Output, PublishError, TaskView, UpdateError};
-use crate::types::{Cause, EntityId, Outcome, TaskId, TaskKind, TaskState, Time};
+use super::{Engine, EntityRecord, NewEntity, PublishError, TaskView};
+use crate::types::{EntityId, TaskId, TaskKind, Time};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ServerId {
@@ -23,7 +23,6 @@ pub enum ServerEvent {
 struct Registration {
     id: ServerId,
     kinds: Vec<TaskKind>,
-    handed: BTreeSet<TaskId>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +63,7 @@ impl Engine {
     }
     pub fn server_opened(
         &mut self,
-        now: Time,
+        _now: Time,
         entity: EntityId,
         kinds: Vec<TaskKind>,
     ) -> Option<ServerId> {
@@ -76,24 +75,11 @@ impl Engine {
             entity: entity.clone(),
             generation: self.servers.generation,
         };
-        let mut handed = BTreeSet::new();
-        for task in self
-            .pending(now)
-            .into_iter()
-            .filter(|t| t.assignee == entity)
-        {
-            handed.insert(task.id);
-            self.outputs.push_back(Output::Server {
-                server: id.clone(),
-                event: ServerEvent::Offered(task),
-            });
-        }
         self.servers.active.insert(
             entity,
             Registration {
                 id: id.clone(),
                 kinds,
-                handed,
             },
         );
         Some(id)
@@ -113,44 +99,11 @@ impl Engine {
         self.publish_entity(now, entity)
     }
 
-    pub fn server_update(
-        &mut self,
-        now: Time,
-        server: &ServerId,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-    ) -> Result<TaskView, UpdateError> {
-        if !self.servers.current(server)
-            || self
-                .owned
-                .get(&id)
-                .is_none_or(|o| o.create.assignee != server.entity)
-        {
-            return Err(UpdateError::UnknownTask);
-        }
-        self.update_task(now, id, state, detail)
-    }
-
     pub fn server_closed(&mut self, now: Time, server: &ServerId) {
         if !self.servers.current(server) {
             return;
         }
-        let Some(registration) = self.servers.active.remove(&server.entity) else {
-            return;
-        };
-        for task in registration.handed {
-            match self.task(&task) {
-                Some(view) if view.state == TaskState::Running => {
-                    let failed = TaskState::Done(Outcome::Failed(Cause::Agent));
-                    drop(self.update_task(now, task, failed, Vec::new()));
-                }
-                Some(view) if view.state == TaskState::Pending => {
-                    self.event(Event::TaskOffered(view));
-                }
-                _ => {}
-            }
-        }
+        self.servers.active.remove(&server.entity);
         if let Some(r) = self.entity(now, &server.entity)
             && r.owner == self.me
             && !r.entity.accepts.is_empty()
@@ -165,35 +118,5 @@ impl Engine {
             };
             drop(self.publish_entity(now, entity));
         }
-    }
-
-    pub(super) fn event(&mut self, event: Event) {
-        match &event {
-            Event::TaskOffered(view) => {
-                if let Some(r) = self.servers.active.get_mut(&view.assignee) {
-                    r.handed.insert(view.id);
-                    self.outputs.push_back(Output::Server {
-                        server: r.id.clone(),
-                        event: ServerEvent::Offered(view.clone()),
-                    });
-                    return;
-                }
-            }
-            Event::TaskCancelRequested(view) => {
-                if let Some(r) = self.servers.active.get(&view.assignee) {
-                    self.outputs.push_back(Output::Server {
-                        server: r.id.clone(),
-                        event: ServerEvent::CancelRequested(view.id),
-                    });
-                }
-            }
-            Event::TaskChanged(view) if view.state.is_done() => {
-                if let Some(r) = self.servers.active.get_mut(&view.assignee) {
-                    r.handed.remove(&view.id);
-                }
-            }
-            _ => {}
-        }
-        self.outputs.push_back(Output::Event(event));
     }
 }

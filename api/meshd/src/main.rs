@@ -213,9 +213,13 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let discover = run.quic.discovery != Discovery::Off;
     let mut store = run.seed_file.as_os_str().to_owned();
     store.push(format!(".{}.tasks.redb", run.mesh));
-    let node =
-        coordination_node::start_with_store(&config, run.quic, Some(std::path::Path::new(&store)))
-            .map_err(|e| failed("cannot start the node", &e))?;
+    let node = coordination_node::start_with_store(
+        &config,
+        run.quic,
+        coordination_node::RedbTaskStore::open(std::path::Path::new(&store))
+            .map_err(|e| failed("cannot open task store", &e))?,
+    )
+    .map_err(|e| failed("cannot start the node", &e))?;
     tracing::info!(
         target: TARGET,
         node_id = %node.node_id,

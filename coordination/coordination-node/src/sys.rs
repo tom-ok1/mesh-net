@@ -6,15 +6,23 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     origin: Instant,
+    epoch: u64,
 }
 
 impl Clock {
     pub(crate) fn start() -> Self {
         Self {
             origin: read_clocks().0,
+            epoch: wall_clock_ms(),
         }
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub(crate) fn timestamp(&self) -> u64 {
+        self.epoch.saturating_add(self.now().as_millis())
+    }
     pub(crate) fn now(&self) -> Time {
         let elapsed = read_clocks().0.saturating_duration_since(self.origin);
         Time::from_millis(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))

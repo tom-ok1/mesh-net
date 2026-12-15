@@ -5,7 +5,8 @@ use coordination_node::{
     Agent, CoordinationHandle, EntityId, EntityKind, Error, Event, NewEntity, NewTask, NodeId,
     Outcome, Pattern, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
 };
-use futures_util::future::{Either, select_all};
+use futures_util::future::{Either, LocalBoxFuture, select_all};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -39,6 +40,18 @@ enum Due {
     Cancel(TaskId),
 }
 
+enum Response {
+    Create {
+        started: Millis,
+        assignee: String,
+        lifetime: Millis,
+        cancel_after: Option<Millis>,
+        result: Result<TaskView, String>,
+    },
+    Cancel(TaskId, Result<TaskView, Error>),
+    Query(TaskId, Option<TaskView>),
+}
+
 #[derive(Debug)]
 pub struct App<R> {
     node: usize,
@@ -52,6 +65,8 @@ pub struct App<R> {
     work: BTreeMap<TaskId, Work>,
     due: BTreeMap<(Millis, u64), Due>,
     next_due: u64,
+    pending: FuturesUnordered<LocalBoxFuture<'static, Response>>,
+    queried: BTreeMap<TaskId, Millis>,
 }
 
 impl<R: Recorder> App<R> {
@@ -68,6 +83,8 @@ impl<R: Recorder> App<R> {
             work: BTreeMap::new(),
             due: BTreeMap::new(),
             next_due: 0,
+            pending: FuturesUnordered::new(),
+            queried: BTreeMap::new(),
         }
     }
 
@@ -116,6 +133,7 @@ impl<R: Recorder> App<R> {
                 tokio::select! {
                     biased;
                     command = commands.recv() => Heard::Command(command),
+                    Some(response) = self.pending.next(), if !self.pending.is_empty() => Heard::Response(response),
                     () = timer => Heard::Due,
                     event = task => Heard::Event(event),
                     event = entity => Heard::Event(event),
@@ -125,6 +143,10 @@ impl<R: Recorder> App<R> {
             let ended = match heard {
                 Heard::Command(None | Some(Command::Stop)) => Some(Ended::Stopped),
                 Heard::Command(Some(command)) => self.carry_out(command).await,
+                Heard::Response(response) => {
+                    self.respond(response);
+                    None
+                }
                 Heard::Due => {
                     self.fire().await;
                     None
@@ -160,8 +182,7 @@ impl<R: Recorder> App<R> {
                 work,
                 cancel_after,
             } => {
-                self.create(assignee, size, lifetime, work, cancel_after)
-                    .await;
+                self.create(assignee, size, lifetime, work, cancel_after);
             }
             Command::Agent { policy } => {
                 self.policy = policy;
@@ -174,6 +195,7 @@ impl<R: Recorder> App<R> {
                     Err(e) => Err(error_token(&e)),
                 };
                 self.record(What::Call(Call {
+                    started: None,
                     op: Op::Agent,
                     target: match policy {
                         Policy::Never => "never".to_owned(),
@@ -211,6 +233,7 @@ impl<R: Recorder> App<R> {
             },
         };
         self.record(What::Call(Call {
+            started: None,
             op: Op::Subscribe,
             target: pattern,
             lifetime: None,
@@ -239,6 +262,7 @@ impl<R: Recorder> App<R> {
                 .map_err(|e| error_token(&e)),
         };
         self.record(What::Call(Call {
+            started: None,
             op: Op::Publish,
             target: entity,
             lifetime: Some(lifetime),
@@ -246,7 +270,7 @@ impl<R: Recorder> App<R> {
         }));
     }
 
-    async fn create(
+    fn create(
         &mut self,
         assignee: String,
         size: usize,
@@ -254,32 +278,63 @@ impl<R: Recorder> App<R> {
         work: Option<Work>,
         cancel_after: Option<Millis>,
     ) {
-        let result = match EntityId::new(assignee.clone()) {
-            Err(_) => Err("bad-id".to_owned()),
-            Ok(id) => self
-                .handle
-                .create_task_raw(NewTask {
-                    assignee: id,
-                    kind: TASK_KIND,
-                    lifetime: Duration::from_millis(lifetime),
-                    spec: spec(size, work),
-                })
-                .await
-                .map_err(|e| error_token(&e)),
-        };
-        if let (Ok(view), Some(after)) = (&result, cancel_after) {
-            self.schedule(self.recorder.now() + after, Due::Cancel(view.id));
-        }
-        let result = result.map(|view| Answer {
-            version: None,
-            task: Some(self.task(&view)),
-        });
-        self.record(What::Call(Call {
-            op: Op::Create,
-            target: assignee,
-            lifetime: Some(lifetime),
-            result,
+        let started = self.recorder.now();
+        let handle = self.handle.clone();
+        self.pending.push(Box::pin(async move {
+            let result = match EntityId::new(assignee.clone()) {
+                Err(_) => Err("bad-id".to_owned()),
+                Ok(id) => handle
+                    .create_task_raw(NewTask {
+                        assignee: id,
+                        kind: TASK_KIND,
+                        lifetime: Duration::from_millis(lifetime),
+                        spec: spec(size, work),
+                    })
+                    .await
+                    .map_err(|e| error_token(&e)),
+            };
+            Response::Create {
+                started,
+                assignee,
+                lifetime,
+                cancel_after,
+                result,
+            }
         }));
+    }
+
+    fn respond(&mut self, response: Response) {
+        match response {
+            Response::Create {
+                started,
+                assignee,
+                lifetime,
+                cancel_after,
+                result,
+            } => {
+                if let (Ok(view), Some(after)) = (&result, cancel_after) {
+                    self.schedule(self.recorder.now() + after, Due::Cancel(view.id));
+                }
+                let result = result.map(|view| Answer {
+                    version: None,
+                    task: Some(self.task(&view)),
+                });
+                self.record(What::Call(Call {
+                    started: Some(started),
+                    op: Op::Create,
+                    target: assignee,
+                    lifetime: Some(lifetime),
+                    result,
+                }));
+            }
+            Response::Cancel(task, result) => self.update_call(Op::Cancel, task, result),
+            Response::Query(task, view) => {
+                self.queried.insert(task, self.recorder.now());
+                if let Some(view) = view {
+                    self.record(What::Task(TaskEvent::Queried, self.task(&view)));
+                }
+            }
+        }
     }
 
     fn schedule(&mut self, at: Millis, due: Due) {
@@ -295,8 +350,10 @@ impl<R: Recorder> App<R> {
             }
             match entry.remove() {
                 Due::Cancel(task) => {
-                    let result = self.handle.cancel_task(task).await;
-                    self.update_call(Op::Cancel, task, result);
+                    let handle = self.handle.clone();
+                    self.pending.push(Box::pin(async move {
+                        Response::Cancel(task, handle.cancel_task(task).await)
+                    }));
                 }
                 Due::Work { task, report } => self.work_on(task, report).await,
             }
@@ -336,6 +393,7 @@ impl<R: Recorder> App<R> {
             })
             .map_err(|e| error_token(&e));
         self.record(What::Call(Call {
+            started: None,
             op,
             target: task.to_string(),
             lifetime: None,
@@ -350,7 +408,7 @@ impl<R: Recorder> App<R> {
         };
         let work = work_of(&task.spec).unwrap_or(default);
         self.work.insert(task.id, work);
-        self.work_on(task.id, 1).await;
+        self.work_on(task.id, u32::from(work.reports > 0)).await;
     }
 
     async fn heard(&mut self, event: Event) {
@@ -366,7 +424,6 @@ impl<R: Recorder> App<R> {
                 owner: self.index(owner),
             },
             Event::TaskChanged(view) => What::Task(TaskEvent::Changed, self.task(&view)),
-            Event::TaskLost(view) => What::Task(TaskEvent::Lost, self.task(&view)),
             Event::TaskOffered(view) => What::Task(TaskEvent::Offered, self.task(&view)),
             Event::TaskCancelRequested(view) => {
                 let rec = self.task(&view);
@@ -389,6 +446,34 @@ impl<R: Recorder> App<R> {
         let counters = self.handle.counters().await?;
         let tasks = self.handle.tasks().await?;
         let entities = self.handle.entities_raw().await?;
+        if !last {
+            let now = self.recorder.now();
+            for task in &tasks {
+                if task.author != self.handle.node_id()
+                    || task.state.is_done()
+                    || !status.reachable.contains(&task.owner)
+                {
+                    continue;
+                }
+                let (id, owner) = (task.id, task.owner);
+                let last = self.queried.entry(id).or_insert(now);
+                if now.saturating_sub(*last) < 5_000 {
+                    continue;
+                }
+                *last = Millis::MAX;
+                let handle = self.handle.clone();
+                self.pending.push(Box::pin(async move {
+                    Response::Query(
+                        id,
+                        handle
+                            .inspect_owned(owner, id, false)
+                            .await
+                            .ok()
+                            .and_then(|r| r.view()),
+                    )
+                }));
+            }
+        }
         let skipped = self
             .subscriptions
             .iter()
@@ -455,7 +540,6 @@ impl<R: Recorder> App<R> {
             owner: self.index(view.owner),
             assignee: view.assignee.as_str().to_owned(),
             state: state(view.state),
-            lost: view.lost,
             cancel: view.cancel_requested,
             detail: view.detail.clone(),
         }
@@ -465,6 +549,7 @@ impl<R: Recorder> App<R> {
 enum Heard {
     Command(Option<Command>),
     Due,
+    Response(Response),
     Event(Option<Event>),
     Offer(Option<TaskView>),
 }
@@ -536,6 +621,7 @@ fn state(state: TaskState) -> State {
 fn error_token(error: &Error) -> String {
     let token = match error {
         Error::Publish(e) => format!("{e:?}"),
+        Error::Task(e) => format!("{e:?}"),
         Error::Create(e) => format!("{e:?}"),
         Error::Update(e) => format!("{e:?}"),
         Error::Subscribe(e) => format!("{e:?}"),

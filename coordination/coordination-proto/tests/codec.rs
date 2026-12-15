@@ -1,10 +1,10 @@
-use coordination_proto::wire::{
-    Cancel, Create, DecodeError, Entity, FORMAT_VERSION, Message, TaskStatus, TooLarge,
-};
+use coordination_proto::lifecycle::{CANCEL, GET, LIST, RUN, Record, Request, Response};
+use coordination_proto::wire::{Create, DecodeError, Entity, FORMAT_VERSION, Message, TooLarge};
 use coordination_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
 };
 use model::{MAX_PAYLOAD_LEN, NodeId};
+use prost::Message as _;
 
 fn id(s: &str) -> Result<EntityId, InvalidEntityId> {
     EntityId::new(s)
@@ -17,8 +17,6 @@ fn envelope(bytes: &mut Vec<u8>, task: u8) {
     bytes.extend([1, b'b']);
     bytes.extend([0, 0, 0, 0, 0, 0, 0, 6]);
 }
-
-const CANCEL_FLAGS_AT: usize = 2 + 16 + 2 + 2 + 2 + 8 + 8;
 
 fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
     let mut entity = vec![4, 1];
@@ -33,21 +31,6 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
     let mut create = vec![4, 2];
     envelope(&mut create, 1);
     create.extend([0, 2, b'g', b'o']);
-
-    let mut status = vec![4, 4];
-    envelope(&mut status, 9);
-    status.extend([6, 0, 2, b'o', b'k']);
-
-    let mut cancel = vec![4, 5];
-    envelope(&mut cancel, 5);
-    cancel.extend([0, 0, 0, 0, 0, 0, 0, 7]);
-    cancel.push(1);
-
-    let mut unknown = vec![4, 6];
-    unknown.extend([9; 16]);
-
-    let mut receipt = vec![4, 7];
-    receipt.extend([8; 16]);
 
     Ok(vec![
         (
@@ -72,32 +55,6 @@ fn golden() -> Result<Vec<(Message, Vec<u8>)>, InvalidEntityId> {
             }),
             create,
         ),
-        (
-            Message::Status(TaskStatus {
-                task: TaskId::from_bytes([9; 16]),
-                author: NodeId::from_be_bytes([2; 2]),
-                owner: NodeId::from_be_bytes([3; 2]),
-                assignee: id("b")?,
-                kind: TaskKind::from_raw(6),
-                state: TaskState::Done(Outcome::Cancelled),
-                detail: b"ok".to_vec(),
-            }),
-            status,
-        ),
-        (
-            Message::Cancel(Cancel {
-                task: TaskId::from_bytes([5; 16]),
-                author: NodeId::from_be_bytes([2; 2]),
-                owner: NodeId::from_be_bytes([3; 2]),
-                assignee: id("b")?,
-                kind: TaskKind::from_raw(6),
-                remaining_ms: 7,
-                before_status: true,
-            }),
-            cancel,
-        ),
-        (Message::Unknown(TaskId::from_bytes([9; 16])), unknown),
-        (Message::Receipt(TaskId::from_bytes([8; 16])), receipt),
     ])
 }
 
@@ -112,7 +69,18 @@ fn golden_of(kind: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 #[test]
 fn golden_vectors_encode_and_decode() {
     let vectors = golden().unwrap();
-    assert_eq!(vectors.len(), 6);
+    assert_eq!(vectors.len(), 2);
+    for op in [GET, RUN, CANCEL, LIST] {
+        let q = Request {
+            op,
+            id: vec![9; 16],
+            ..Request::default()
+        };
+        let mut golden = vec![8, u8::try_from(op).unwrap(), 18, 16];
+        golden.extend([9; 16]);
+        assert_eq!(q.encode_to_vec(), golden);
+        assert_eq!(Request::decode(golden.as_slice()).unwrap(), q);
+    }
     for (message, bytes) in vectors {
         assert_eq!(message.encode().unwrap(), bytes, "{message:?}");
         assert_eq!(Message::decode(&bytes).unwrap(), message);
@@ -132,29 +100,22 @@ fn every_state_round_trips() {
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
         TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
     ];
-    let message = |state| {
-        Message::Status(TaskStatus {
-            task: TaskId::from_bytes([0; 16]),
-            author: NodeId::from_raw(1),
-            owner: NodeId::from_raw(1),
-            assignee: id("e").unwrap(),
-            kind: TaskKind::from_raw(0),
-            state,
-            detail: Vec::new(),
-        })
+    let mut record = Record {
+        create: golden_of(2).unwrap(),
+        version: 1,
+        revision: 1,
+        ..Record::default()
     };
-    for (code, state) in (0u8..).zip(states) {
-        let mut bytes = message(state).encode().unwrap();
-        let state_at = bytes.len() - 3;
-        assert_eq!(bytes[state_at], code, "{state:?}");
-        assert_eq!(Message::decode(&bytes).unwrap(), message(state));
-        for unknown in u8::try_from(states.len()).unwrap()..=u8::MAX {
-            bytes[state_at] = unknown;
-            assert_eq!(
-                Message::decode(&bytes),
-                Err(DecodeError::Invalid("task state"))
-            );
-        }
+    for (code, state) in (0u32..).zip(states) {
+        record.state = code;
+        let decoded = Record::decode(record.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.view().unwrap().state, state);
+        assert_eq!(decoded, record);
+    }
+    for code in (u32::try_from(states.len()).unwrap()..=256).chain([u32::MAX]) {
+        record.state = code;
+        assert!(record.view().is_none());
+        assert!(Response::from(Ok(vec![record.clone()])).result().is_err());
     }
 }
 
@@ -182,11 +143,11 @@ fn trailing_bytes_are_rejected() {
 #[test]
 fn unknown_version_and_kind_are_rejected() {
     assert_eq!(FORMAT_VERSION, 4);
-    let mut bytes = golden_of(6).unwrap();
+    let mut bytes = golden_of(2).unwrap();
     bytes[0] = 5;
     assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownVersion(5)));
     bytes[0] = 4;
-    for kind in [0, 8, 9, 0xff] {
+    for kind in [0, 4, 5, 6, 7, 8, 9, 0xff] {
         bytes[1] = kind;
         assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownKind(kind)));
     }
@@ -261,20 +222,22 @@ fn a_version_1_or_2_message_is_rejected() {
 
 #[test]
 fn cancel_flags_other_than_bit_0_are_rejected() {
-    let cancel = golden_of(5).unwrap();
-    assert_eq!(cancel.len(), CANCEL_FLAGS_AT + 1);
-    assert_eq!(cancel[CANCEL_FLAGS_AT], 1);
-    for flags in [0b10, 0b11, 0x80, 0xff] {
-        let mut c = cancel.clone();
-        c[CANCEL_FLAGS_AT] = flags;
-        assert_eq!(Message::decode(&c), Err(DecodeError::Invalid("flags")));
+    for flags in 0..=255 {
+        let mut bytes = vec![FORMAT_VERSION, 5];
+        envelope(&mut bytes, 5);
+        bytes.extend(7u64.to_be_bytes());
+        bytes.push(flags);
+        assert_eq!(Message::decode(&bytes), Err(DecodeError::UnknownKind(5)));
     }
-    let mut after_status = cancel.clone();
-    after_status[CANCEL_FLAGS_AT] = 0;
-    let Ok(Message::Cancel(decoded)) = Message::decode(&after_status) else {
-        panic!("not a Cancel");
+    let cancel = Request {
+        op: CANCEL,
+        id: vec![9; 16],
+        ..Request::default()
     };
-    assert!(!decoded.before_status);
+    assert_eq!(
+        Request::decode(cancel.encode_to_vec().as_slice()).unwrap(),
+        cancel
+    );
 }
 
 #[test]
@@ -293,8 +256,8 @@ fn invalid_fields_are_rejected() {
         Err(DecodeError::Invalid("live flag"))
     );
     let id_at = 2 + 16 + 2 + 2;
-    for kind in [2, 4, 5] {
-        let bytes = golden_of(kind).unwrap();
+    {
+        let bytes = golden_of(2).unwrap();
         let mut empty_id = bytes[..id_at].to_vec();
         empty_id.push(0);
         empty_id.extend_from_slice(&bytes[id_at + 2..]);
@@ -414,22 +377,21 @@ mod prop {
             let owner = NodeId::from_raw(owner);
             let assignee = id(&assignee).unwrap();
             let kind = TaskKind::from_raw(kind);
-            let messages = [
-                Message::Create(Create {
-                    task, author, owner, assignee: assignee.clone(), kind, spec: bytes.clone(),
-                }),
-                Message::Cancel(Cancel {
-                    task, author, owner, assignee: assignee.clone(), kind, remaining_ms, before_status,
-                }),
-                Message::Status(TaskStatus {
-                    task, author, owner, assignee, kind, state: state(code), detail: bytes,
-                }),
-                Message::Unknown(task),
-                Message::Receipt(task),
-            ];
-            for message in messages {
-                prop_assert_eq!(message.task(), Some(task));
-                prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
+            let create=Create {task,author,owner,assignee,kind,spec:bytes.clone()};
+            let message=Message::Create(create.clone());
+            prop_assert_eq!(message.task(),Some(task));
+            prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(),message);
+            let mut record=Record::pending(create.clone(),remaining_ms,remaining_ms).unwrap();
+            record.state=u32::from(code%9);
+            record.detail=bytes.clone();
+            record.cancelled=before_status;
+            prop_assert_eq!(record.view().unwrap().state,state(code));
+            let response=Response::from(Ok(vec![record.clone()]));
+            prop_assert_eq!(Response::decode(response.encode_to_vec().as_slice()).unwrap().result().unwrap(),vec![record]);
+            for op in [RUN,CANCEL,GET,LIST] {
+                let request=Request{op,id:task.as_bytes().to_vec(),entity:create.assignee.to_string(),kind:kind.as_raw(),lifetime:remaining_ms,spec:bytes.clone(),limit:u32::from(code)};
+                let decoded=Request::decode(request.encode_to_vec().as_slice()).unwrap();
+                prop_assert_eq!(decoded,request);
             }
         }
     }

@@ -15,9 +15,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use coordination_node::{
-    CancelError, Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error,
-    Event, Finished, Handler, NewEntity, NewTask, Outcome, Pattern, Running, StartedOn, Step,
-    TASK_LOST_GRACE_MS, TaskKind, TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
+    Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
+    Finished, Handler, NewEntity, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
+    TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
 use messaging_node::{MeshConfig, start_with_static};
@@ -236,7 +236,9 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
                 until(&mut held, done).await?,
                 Step::Done(Outcome::Cancelled, Filled::default())
             );
-            assert_eq!(held.cancel().await, Err(Error::Cancel(CancelError::Ended)));
+            held.cancel().await?;
+            let after = ma.inspect_owned(mc.node_id(), held.id(), false).await?;
+            assert_eq!(after.view(), Some(held.view.clone()));
 
             assert!(keep_b.tasks().await?.is_empty(), "the relay held a task");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -286,11 +288,12 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
             () = tasks => return Err("the server stopped".into()),
             r = until(&mut task, reported_level) => { r?; }
         }
-        // `tasks` was moved into the select and dropped with it.
+        assert_eq!(task.view.state, TaskState::Running);
         assert_eq!(
-            until(&mut task, done).await?,
-            Step::Done(Outcome::Failed(Cause::Agent), Filled::default())
+            m.tasks().await?.first().ok_or("task missing")?.state,
+            TaskState::Running
         );
+        m.cancel_task(task.id()).await?;
         let record = m.entities_raw().await?;
         assert!(
             record.iter().all(|r| r.entity.accepts.is_empty()),
@@ -298,10 +301,20 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
         );
         let (_, tasks) = m
             .serve::<Pump>(&id)
-            .on::<Fill, _>(filler(gate, calls))
+            .on::<Fill, _>(filler(gate, Arc::clone(&calls)))
+            .on_recover::<Fill, _>(|running: Running<Fill>| async move {
+                assert!(running.cancel_requested());
+                running.fail(None)
+            })
             .start()
             .await?;
-        drop(tasks);
+        tokio::select! {
+            () = tasks => return Err("the replacement server stopped".into()),
+            result = until(&mut task, done) => {
+                assert_eq!(result?, Step::Done(Outcome::Failed(Cause::Agent), Filled::default()));
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         Ok(())
     })
     .await
@@ -550,14 +563,32 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
             );
 
             air.set_range(a_addr, c_addr, false);
-            let grace = Duration::from_millis(TASK_LOST_GRACE_MS);
-            let lost = tokio::time::timeout(grace * 2, until(&mut task, |s| *s == Step::Lost))
-                .await
-                .map_err(|_| "the task never stepped to lost")??;
-            assert_eq!(lost, Step::Lost);
-            assert!(task.view.lost);
-
+            assert!(
+                tokio::time::timeout(Duration::from_mins(2), task.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(task.view.state, TaskState::Running);
+            assert!(
+                !ma.messaging_status()
+                    .await?
+                    .reachable
+                    .contains(&mc.node_id())
+            );
             gate.notify_one();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), task.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                mc.tasks().await?.first().ok_or("task missing")?.state,
+                TaskState::Done(Outcome::Ok)
+            );
+            assert_eq!(
+                ma.tasks().await?.first().ok_or("task missing")?.state,
+                TaskState::Running
+            );
             air.set_range(a_addr, c_addr, true);
             assert_eq!(
                 until(&mut task, done).await?,

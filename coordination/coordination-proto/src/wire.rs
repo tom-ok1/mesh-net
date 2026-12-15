@@ -10,13 +10,6 @@ pub const MAX_ACCEPTS: usize = 255;
 
 const KIND_ENTITY: u8 = 1;
 const KIND_CREATE: u8 = 2;
-const KIND_STATUS: u8 = 4;
-const KIND_CANCEL: u8 = 5;
-const KIND_UNKNOWN: u8 = 6;
-const KIND_RECEIPT: u8 = 7;
-
-const FLAG_BEFORE_STATUS: u8 = 0b1;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
     pub kind: EntityKind,
@@ -38,35 +31,9 @@ pub struct Create {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskStatus {
-    pub task: TaskId,
-    pub author: NodeId,
-    pub owner: NodeId,
-    pub assignee: EntityId,
-    pub kind: TaskKind,
-    pub state: TaskState,
-    pub detail: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cancel {
-    pub task: TaskId,
-    pub author: NodeId,
-    pub owner: NodeId,
-    pub assignee: EntityId,
-    pub kind: TaskKind,
-    pub remaining_ms: u64,
-    pub before_status: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Entity(Entity),
     Create(Create),
-    Status(TaskStatus),
-    Cancel(Cancel),
-    Unknown(TaskId),
-    Receipt(TaskId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,30 +97,6 @@ impl Message {
                 w.envelope(c.task, c.author, c.owner, &c.assignee, c.kind);
                 w.bytes(&c.spec)?;
             }
-            Message::Status(s) => {
-                w.u8(KIND_STATUS);
-                w.envelope(s.task, s.author, s.owner, &s.assignee, s.kind);
-                w.u8(state_code(s.state));
-                w.bytes(&s.detail)?;
-            }
-            Message::Cancel(c) => {
-                w.u8(KIND_CANCEL);
-                w.envelope(c.task, c.author, c.owner, &c.assignee, c.kind);
-                w.u64(c.remaining_ms);
-                w.u8(if c.before_status {
-                    FLAG_BEFORE_STATUS
-                } else {
-                    0
-                });
-            }
-            Message::Unknown(task) => {
-                w.u8(KIND_UNKNOWN);
-                w.0.extend_from_slice(task.as_bytes());
-            }
-            Message::Receipt(task) => {
-                w.u8(KIND_RECEIPT);
-                w.0.extend_from_slice(task.as_bytes());
-            }
         }
         if w.0.len() > MAX_PAYLOAD_LEN {
             return Err(TooLarge);
@@ -166,9 +109,6 @@ impl Message {
         match self {
             Message::Entity(_) => None,
             Message::Create(c) => Some(c.task),
-            Message::Status(s) => Some(s.task),
-            Message::Cancel(c) => Some(c.task),
-            Message::Unknown(task) | Message::Receipt(task) => Some(*task),
         }
     }
 
@@ -213,26 +153,6 @@ impl Message {
                 kind: TaskKind::from_raw(r.u64()?),
                 spec: r.bytes()?,
             }),
-            KIND_STATUS => Message::Status(TaskStatus {
-                task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_be_bytes(r.array()?),
-                owner: NodeId::from_be_bytes(r.array()?),
-                assignee: r.entity_id()?,
-                kind: TaskKind::from_raw(r.u64()?),
-                state: state_from_code(r.u8()?)?,
-                detail: r.bytes()?,
-            }),
-            KIND_CANCEL => Message::Cancel(Cancel {
-                task: TaskId::from_bytes(r.array()?),
-                author: NodeId::from_be_bytes(r.array()?),
-                owner: NodeId::from_be_bytes(r.array()?),
-                assignee: r.entity_id()?,
-                kind: TaskKind::from_raw(r.u64()?),
-                remaining_ms: r.u64()?,
-                before_status: r.flags()?,
-            }),
-            KIND_UNKNOWN => Message::Unknown(TaskId::from_bytes(r.array()?)),
-            KIND_RECEIPT => Message::Receipt(TaskId::from_bytes(r.array()?)),
             other => return Err(DecodeError::UnknownKind(other)),
         };
         if !r.0.is_empty() {
@@ -332,14 +252,6 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Result<u16, DecodeError> {
         self.array().map(u16::from_be_bytes)
-    }
-
-    fn flags(&mut self) -> Result<bool, DecodeError> {
-        match self.u8()? {
-            0 => Ok(false),
-            FLAG_BEFORE_STATUS => Ok(true),
-            _ => Err(DecodeError::Invalid("flags")),
-        }
     }
 
     fn u64(&mut self) -> Result<u64, DecodeError> {

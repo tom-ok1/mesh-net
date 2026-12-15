@@ -5,7 +5,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use coordination_node::{
-    Issuer, MemberRecord, MeshId, Messaging, MessagingStartError, NodeId, StartedOn, public_key,
+    Issuer, MemberRecord, MemoryTaskStore, MeshId, Messaging, MessagingStartError, NodeId,
+    StartedOn, public_key,
 };
 use futures_util::StreamExt;
 use futures_util::future::LocalBoxFuture;
@@ -166,6 +167,7 @@ struct Stage<'a> {
     recording: Recording,
     senders: Vec<Option<mpsc::UnboundedSender<Command>>>,
     runs: Vec<u32>,
+    stores: Vec<MemoryTaskStore>,
     nodes: FuturesUnordered<Running>,
 }
 
@@ -234,8 +236,14 @@ impl Stage<'_> {
             .radio
             .start(node, &config, dial)
             .map_err(|e| failed(e.to_string()))?;
-        let StartedOn { handle, runner, .. } =
-            coordination_node::start_on(messaging).map_err(|e| failed(e.to_string()))?;
+        let StartedOn { handle, runner, .. } = coordination_node::start_on_with_store(
+            messaging,
+            self.stores
+                .get(node)
+                .ok_or_else(|| failed("missing task store".into()))?
+                .clone(),
+        )
+        .map_err(|e| failed(e.to_string()))?;
         let run = self.runs.get(node).copied().unwrap_or(0);
         if let Some(runs) = self.runs.get_mut(node) {
             *runs += 1;
@@ -306,6 +314,9 @@ impl Player for InProcess {
             recording: recording.clone(),
             senders: vec![None; scenario.nodes],
             runs: vec![0; scenario.nodes],
+            stores: (0..scenario.nodes)
+                .map(|_| MemoryTaskStore::default())
+                .collect(),
             nodes: FuturesUnordered::new(),
         };
         for &(a, b) in &scenario.links {
