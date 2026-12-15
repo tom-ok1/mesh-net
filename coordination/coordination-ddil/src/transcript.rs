@@ -122,6 +122,7 @@ pub enum Failure {
     Agent,
     Expired,
     KindNotAccepted,
+    RecoveryFailed,
     SpecUndecodable,
 }
 
@@ -350,6 +351,7 @@ impl fmt::Display for State {
             State::Failed(Failure::Agent) => "failed:agent",
             State::Failed(Failure::Expired) => "failed:expired",
             State::Failed(Failure::KindNotAccepted) => "failed:kind-not-accepted",
+            State::Failed(Failure::RecoveryFailed) => "failed:recovery-failed",
             State::Failed(Failure::SpecUndecodable) => "failed:spec-undecodable",
         })
     }
@@ -367,6 +369,7 @@ impl FromStr for State {
             "failed:agent" => State::Failed(Failure::Agent),
             "failed:expired" => State::Failed(Failure::Expired),
             "failed:kind-not-accepted" => State::Failed(Failure::KindNotAccepted),
+            "failed:recovery-failed" => State::Failed(Failure::RecoveryFailed),
             "failed:spec-undecodable" => State::Failed(Failure::SpecUndecodable),
             other => return Err(bad(format!("`{other}` is not a task state"))),
         })

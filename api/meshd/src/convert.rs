@@ -227,7 +227,7 @@ impl Names {
             spec: view.spec,
             detail: view.detail,
             cancel_requested: view.cancel_requested,
-            lost: view.lost,
+            revision: view.revision,
         }
     }
 }
@@ -296,6 +296,7 @@ fn failure(cause: Cause) -> pb::Cause {
         Cause::Agent => pb::Cause::Agent,
         Cause::Expired => pb::Cause::Expired,
         Cause::KindNotAccepted => pb::Cause::KindNotAccepted,
+        Cause::RecoveryFailed => pb::Cause::RecoveryFailed,
         Cause::SpecUndecodable => pb::Cause::SpecUndecodable,
     }
 }
@@ -312,6 +313,7 @@ pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> 
                     pb::Cause::Unspecified | pb::Cause::Agent => Cause::Agent,
                     pb::Cause::Expired => Cause::Expired,
                     pb::Cause::KindNotAccepted => Cause::KindNotAccepted,
+                    pb::Cause::RecoveryFailed => Cause::RecoveryFailed,
                     pb::Cause::SpecUndecodable => Cause::SpecUndecodable,
                 }),
                 pb::Outcome::Unspecified => return Err(invalid("a DONE update names no outcome")),
@@ -342,7 +344,7 @@ fn code(error: &Error) -> Code {
         | Error::Cancel(CancelError::UnknownTask) => Code::NotFound,
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
-        Error::Stopped => Code::Unavailable,
+        Error::Stopped | Error::Update(UpdateError::Storage) => Code::Unavailable,
         _ => Code::Unknown,
     }
 }

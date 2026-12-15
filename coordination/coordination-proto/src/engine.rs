@@ -67,6 +67,7 @@ pub struct TaskView {
     pub detail: Vec<u8>,
     pub cancel_requested: bool,
     pub lost: bool,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +219,7 @@ impl std::error::Error for CancelError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UpdateError {
+    Storage,
     UnknownTask,
     InvalidTransition { from: TaskState, to: TaskState },
     TooLarge,
@@ -226,6 +228,7 @@ pub enum UpdateError {
 impl fmt::Display for UpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UpdateError::Storage => f.write_str("task storage unavailable"),
             UpdateError::UnknownTask => f.write_str("this node does not own the task"),
             UpdateError::InvalidTransition { from, to } => {
                 write!(f, "a task cannot move from {from:?} to {to:?}")
@@ -316,6 +319,7 @@ impl Owned {
             detail: self.detail.clone(),
             cancel_requested: self.cancel_requested(),
             lost: false,
+            revision: 0,
         }
     }
 
@@ -843,6 +847,7 @@ impl Engine {
             detail: Vec::new(),
             cancel_requested: false,
             lost: false,
+            revision: 0,
         };
         let grace_until =
             (!self.reachable.contains(&owner)).then(|| now.plus_millis(TASK_LOST_GRACE_MS));

@@ -527,6 +527,7 @@ fn state(state: TaskState) -> State {
             coordination_node::Cause::Agent => Failure::Agent,
             coordination_node::Cause::Expired => Failure::Expired,
             coordination_node::Cause::KindNotAccepted => Failure::KindNotAccepted,
+            coordination_node::Cause::RecoveryFailed => Failure::RecoveryFailed,
             coordination_node::Cause::SpecUndecodable => Failure::SpecUndecodable,
         }),
     }

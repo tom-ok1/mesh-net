@@ -137,23 +137,24 @@ async fn serve(socket: &str, id: &str) -> Result {
                             task.type_name,
                             hex(&task.id)
                         ))?;
-                        for (state, outcome, detail) in [
-                            (pb::TaskState::Running, pb::Outcome::Unspecified, Progress { percent: 50 }.encode_to_vec()),
-                            (pb::TaskState::Done, pb::Outcome::Ok, Arrived { x: goto.x, y: goto.y }.encode_to_vec()),
-                        ] {
-                            request_id = request_id.saturating_add(1);
-                            requests.send(request(ServeRequest::Update(pb::Update {
-                                request_id,
-                                task_id: task.id.clone(),
-                                state: state.into(),
-                                outcome: outcome.into(),
-                                cause: pb::Cause::Unspecified.into(),
-                                detail,
-                            }))).await?;
-                        }
+                        request_id=request_id.saturating_add(1);
+                        requests.send(request(ServeRequest::Update(pb::Update {
+                            request_id, task_id:task.id,state:pb::TaskState::Running.into(),
+                            detail:Progress{percent:50}.encode_to_vec(),..Default::default()
+                        }))).await?;
                     }
+                    ServeEvent::Recover(task)=>say(&format!("reconcile {} before retrying",hex(&task.id)))?,
                     ServeEvent::Updated(updated) => {
                         if let Some(task) = updated.task {
+                            if task.state()==pb::TaskState::Running {
+                                let goto=GoTo::decode(task.spec.as_slice())?;
+                                request_id=request_id.saturating_add(1);
+                                requests.send(request(ServeRequest::Update(pb::Update{
+                                    request_id,task_id:task.id.clone(),state:pb::TaskState::Done.into(),
+                                    outcome:pb::Outcome::Ok.into(),detail:Arrived{x:goto.x,y:goto.y}.encode_to_vec(),
+                                    ..Default::default()
+                                }))).await?;
+                            }
                             say(&format!("serve: updated {} to {:?} {:?}", hex(&task.id), task.state(), task.outcome()))?;
                         }
                     }
@@ -201,6 +202,7 @@ async fn run(socket: &str, id: &str, x: i32, y: i32) -> Result {
     ))?;
     let mut steps = mesh
         .run_task(pb::RunTaskRequest {
+            task_id: Vec::new(),
             assignee: id.to_owned(),
             task_type: GOTO.to_owned(),
             entity_type: DRONE.to_owned(),

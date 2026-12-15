@@ -3,7 +3,8 @@ use std::pin::Pin;
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
 use coordination_node::{
-    CoordinationHandle, EntityKind, Error, Event, NewEntity, RawServer, ServerEvent, TaskKind,
+    CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId, RawServer,
+    Record, ServerEvent, TaskId, TaskKind,
 };
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
@@ -185,63 +186,94 @@ impl Mesh for MeshService {
                     ))
                 })?
         };
-        held.map_err(|e| status(&e))?;
-        let mut task = client
-            .create(kind, millis(request.lifetime_ms), request.spec)
+        let owner = held.map_err(|e| status(&e))?.owner;
+        let changes = self.node.task_changes().await.map_err(fault)?;
+        let first = self
+            .node
+            .run_owned(
+                owner,
+                optional_id(&request.task_id)?,
+                NewTask {
+                    assignee: client.assignee().clone(),
+                    kind,
+                    lifetime: millis(request.lifetime_ms),
+                    spec: request.spec,
+                },
+            )
             .await
-            .map_err(|e| status(&e))?;
-        let names = Names::new([&request.task_type]);
-        let open = OpenStream::new("RunTask", client.assignee().to_string());
-        let views = async_stream::stream! {
-            let _open = open;
-            let _subscribed = client;
-            while let Some(view) = task.next().await {
-                yield Ok(names.task(view));
-            }
-            if !task.view().state.is_done() {
-                yield Err(stopped());
-            }
-        };
-        Ok(Response::new(Box::pin(views)))
+            .map_err(fault)?;
+        self.stream_task(first, changes, Names::new([&request.task_type]))
     }
 
     async fn cancel_task(
         &self,
         request: Request<pb::CancelTaskRequest>,
     ) -> Result<Response<pb::Task>, Status> {
-        let request = request.into_inner();
-        let view = self
+        let req = request.into_inner();
+        let record = self
             .node
-            .cancel_task(task_id(&request.task_id)?)
+            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, true)
             .await
-            .map_err(|e| status(&e))?;
-        Ok(Response::new(Names::new(&request.known_types).task(view)))
+            .map_err(fault)?;
+        Ok(Response::new(snapshot(
+            &Names::new(&req.known_types),
+            &record,
+        )?))
+    }
+
+    async fn get_task(
+        &self,
+        request: Request<pb::WatchTaskRequest>,
+    ) -> Result<Response<pb::Task>, Status> {
+        let req = request.into_inner();
+        let record = self
+            .node
+            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, false)
+            .await
+            .map_err(fault)?;
+        Ok(Response::new(snapshot(
+            &Names::new(&req.known_types),
+            &record,
+        )?))
+    }
+
+    async fn list_tasks(
+        &self,
+        request: Request<pb::ListTasksRequest>,
+    ) -> Result<Response<pb::TaskPage>, Status> {
+        let req = request.into_inner();
+        let names = Names::new(&req.known_types);
+        let records = self
+            .node
+            .list_owned(
+                owner_id(req.owner)?,
+                entity_id(req.assignee)?,
+                optional_id(&req.after)?,
+                if req.limit == 0 { 100 } else { req.limit },
+            )
+            .await
+            .map_err(fault)?;
+        let tasks = records
+            .iter()
+            .map(|record| snapshot(&names, record))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next = tasks.last().map(|task| task.id.clone()).unwrap_or_default();
+        Ok(Response::new(pb::TaskPage { tasks, next }))
     }
 
     type WatchTaskStream = Answers<pb::Task>;
-
     async fn watch_task(
         &self,
         request: Request<pb::WatchTaskRequest>,
     ) -> Result<Response<Self::WatchTaskStream>, Status> {
-        let request = request.into_inner();
-        let id = task_id(&request.task_id)?;
-        let mut task = self
+        let req = request.into_inner();
+        let changes = self.node.task_changes().await.map_err(fault)?;
+        let first = self
             .node
-            .follow_task_raw(id)
+            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, false)
             .await
-            .map_err(|e| status(&e))?
-            .ok_or_else(|| Status::not_found(format!("this node holds no task {id}")))?;
-        let names = Names::new(&request.known_types);
-        let views = async_stream::stream! {
-            while let Some(view) = task.next().await {
-                yield Ok(names.task(view));
-            }
-            if !task.view().state.is_done() {
-                yield Err(stopped());
-            }
-        };
-        Ok(Response::new(Box::pin(views)))
+            .map_err(fault)?;
+        self.stream_task(first, changes, Names::new(&req.known_types))
     }
 
     type ServeStream = Answers<pb::ServeEvent>;
@@ -313,6 +345,7 @@ fn served(
             let (answer, last) = match heard {
                 Heard::Client(Ok(Some(message))) => answer(&server, kind, &names, message).await,
                 Heard::Client(Ok(None) | Err(_)) => break,
+                Heard::Server(Some(ServerEvent::Recover(view))) => (Ok(serve_event(ServeEvent::Recover(names.task(view)))),false),
                 Heard::Server(Some(ServerEvent::Offered(view))) => {
                     (Ok(serve_event(ServeEvent::Offered(names.task(view)))), false)
                 }
@@ -383,5 +416,73 @@ fn refusal(request_id: u64, error: &Error) -> Answer {
         (Err(stopped()), true)
     } else {
         (Ok(refused(request_id, &status(error))), false)
+    }
+}
+fn owner_id(id: u32) -> Result<NodeId, Status> {
+    Ok(NodeId::from_raw(
+        u16::try_from(id).map_err(|_| Status::invalid_argument("invalid owner"))?,
+    ))
+}
+fn optional_id(bytes: &[u8]) -> Result<Option<TaskId>, Status> {
+    (!bytes.is_empty()).then(|| task_id(bytes)).transpose()
+}
+fn fault(error: Fault) -> Status {
+    match error {
+        Fault::Missing => Status::not_found("unknown task or entity"),
+        Fault::Forbidden => Status::permission_denied("foreign task"),
+        Fault::Invalid => Status::failed_precondition("invalid task request"),
+        Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
+        Fault::Timeout => Status::deadline_exceeded("owner did not respond"),
+        Fault::Unavailable => Status::unavailable("owner unavailable"),
+        Fault::Storage => Status::internal("task storage failed"),
+        Fault::Conflict => Status::already_exists("task ID conflict"),
+    }
+}
+fn snapshot(names: &Names, record: &Record) -> Result<pb::Task, Status> {
+    let task = names.task(
+        record
+            .view()
+            .ok_or_else(|| Status::data_loss("invalid task"))?,
+    );
+    Ok(task)
+}
+impl MeshService {
+    fn stream_task(
+        &self,
+        first: Record,
+        mut changes: tokio::sync::broadcast::Receiver<Record>,
+        names: Names,
+    ) -> Result<Response<Answers<pb::Task>>, Status> {
+        let view = first
+            .view()
+            .ok_or_else(|| Status::data_loss("invalid task"))?;
+        let node = self.node.clone();
+        let stream = async_stream::try_stream! {
+            let mut current = first;
+            loop {
+                let task = snapshot(&names, &current)?;
+                let done = task.state() == pb::TaskState::Done;
+                yield task;
+                if done { break }
+                loop {
+                    let update = async {
+                        loop {
+                            let record = changes.recv().await?;
+                            if current.precedes(&record) { return Ok(record) }
+                        }
+                    };
+                    match tokio::time::timeout(millis(5_000), update).await {
+                        Ok(Ok(record)) => { current = record; break }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => Err(stopped())?,
+                        _ => match node.inspect_owned(view.owner, view.id, false).await {
+                            Ok(record) if current.precedes(&record) => { current = record; break }
+                            Ok(_) | Err(Fault::Timeout | Fault::Unavailable) => {}
+                            Err(error) => Err(fault(error))?,
+                        },
+                    }
+                }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
     }
 }

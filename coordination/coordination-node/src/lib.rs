@@ -1,4 +1,6 @@
+mod durable;
 mod raw;
+mod store;
 mod sys;
 mod traces;
 mod typed;
@@ -7,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -38,6 +41,8 @@ use crate::traces::Traces;
 pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
+use durable::Durable;
+pub use durable::{Fault, Record};
 
 const TARGET: &str = "coordination_node";
 const COMMAND_QUEUE: usize = 64;
@@ -74,6 +79,7 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StartError {
+    Storage(String),
     Messaging(MessagingStartError),
     Random(getrandom::Error),
 }
@@ -81,6 +87,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartError::Storage(e) => f.write_str(e),
             StartError::Messaging(e) => e.fmt(f),
             StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
         }
@@ -90,6 +97,7 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            StartError::Storage(_) => None,
             StartError::Messaging(e) => Some(e),
             StartError::Random(e) => Some(e),
         }
@@ -148,12 +156,19 @@ impl Runner {
 }
 
 pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
+    start_with_store(mesh, quic, None)
+}
+pub fn start_with_store(
+    mesh: &MeshConfig,
+    quic: QuicConfig,
+    path: Option<&Path>,
+) -> Result<Started, StartError> {
     let (started, local_addr) = messaging_node::start(mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
         runner,
-    } = start_on(started.node)?;
+    } = start_on_with_store(started.node, path)?;
     Ok(Started {
         node_id,
         local_addr,
@@ -164,7 +179,20 @@ pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError>
 }
 
 pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
+    start_on_with_store(messaging, None)
+}
+pub fn start_on_with_store(
+    messaging: Box<dyn Messaging>,
+    path: Option<&Path>,
+) -> Result<StartedOn, StartError> {
     let node_id = messaging.node_id();
+    let durable = path
+        .map(|p| {
+            store::Store::open(p, node_id)
+                .map(Durable::new)
+                .map_err(|e| StartError::Storage(e.to_string()))
+        })
+        .transpose()?;
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
@@ -173,6 +201,7 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
     let traces = Traces::new(node_id);
     let coordination = traces.coordination();
     let mut driver = Driver {
+        durable,
         engine,
         clock: Clock::start(),
         messaging,
@@ -570,6 +599,14 @@ struct OpenedSubscription {
 }
 
 enum Command {
+    Exchange {
+        owner: NodeId,
+        request: durable::Request,
+        reply: Reply<durable::Answer>,
+    },
+    Changes {
+        reply: Reply<Result<broadcast::Receiver<Record>, Fault>>,
+    },
     Publish {
         entity: NewEntity,
         reply: Reply<Result<EntityRecord, PublishError>>,
@@ -663,6 +700,8 @@ struct OpenedServer {
 impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Command::Exchange { .. } => "Exchange",
+            Command::Changes { .. } => "Changes",
             Command::Publish { .. } => "Publish",
             Command::Records { .. } => "Records",
             Command::Subscribe { .. } => "Subscribe",
@@ -697,6 +736,7 @@ enum Input {
 }
 
 struct Driver {
+    durable: Option<Durable>,
     engine: Engine,
     clock: Clock,
     messaging: Box<dyn Messaging>,
@@ -714,7 +754,12 @@ impl Driver {
     ) -> Result<(), RuntimeError> {
         let mut commands_first = true;
         loop {
-            let deadline = self.engine.poll_timeout();
+            let deadline = self
+                .engine
+                .poll_timeout()
+                .into_iter()
+                .chain(self.durable_timeout())
+                .min();
             let input = if commands_first {
                 tokio::select! {
                     biased;
@@ -732,6 +777,7 @@ impl Driver {
                     command = inbox.recv() => Input::Command(command),
                 }
             };
+            self.expire_tasks()?;
             match input {
                 Input::Command(Some(command)) => {
                     commands_first = false;
@@ -777,6 +823,9 @@ impl Driver {
     }
 
     fn handle(&mut self, event: MessagingEvent) {
+        if self.durable_event(&event) {
+            return;
+        }
         let now = self.clock.now();
         if let Some(reply) = self.engine.handle_event(now, event) {
             self.flush();
@@ -803,15 +852,16 @@ impl Driver {
     fn serve(
         &mut self,
         now: coordination_proto::Time,
-        id: EntityId,
+        id: &EntityId,
         kinds: Vec<TaskKind>,
     ) -> Result<OpenedServer, Error> {
         let server = self
             .engine
-            .server_opened(now, id, kinds)
+            .server_opened(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::unbounded_channel();
         self.servers.insert(server.clone(), offers);
+        self.recover(id);
         Ok(OpenedServer {
             release: Release::new(server.clone(), self.closed.clone()),
             server,
@@ -822,6 +872,19 @@ impl Driver {
     fn command(&mut self, command: Command) {
         let now = self.clock.now();
         match command {
+            Command::Exchange {
+                owner,
+                request,
+                reply,
+            } => self.exchange(owner, request, reply),
+            Command::Changes { reply } => drop(
+                reply.send(
+                    self.durable
+                        .as_ref()
+                        .map(|d| d.changes.subscribe())
+                        .ok_or(Fault::Unavailable),
+                ),
+            ),
             Command::Publish { entity, reply } => {
                 drop(reply.send(self.engine.publish_entity(now, entity)));
             }
@@ -884,7 +947,7 @@ impl Driver {
             Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),
             Command::Serve { id, kinds, reply } => {
-                drop(reply.send(self.serve(now, id, kinds)));
+                drop(reply.send(self.serve(now, &id, kinds)));
             }
             Command::PublishServed { entity, reply } => {
                 drop(reply.send(self.engine.publish_served(now, entity)));
@@ -896,7 +959,11 @@ impl Driver {
                 detail,
                 reply,
             } => {
-                let result = self.engine.server_update(now, &server, id, state, detail);
+                let result = if self.durable.is_some() {
+                    self.agent_update(&server, id, state, detail)
+                } else {
+                    self.engine.server_update(now, &server, id, state, detail)
+                };
                 drop(reply.send(result));
             }
         }

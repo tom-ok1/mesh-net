@@ -138,9 +138,13 @@ class Counter:
                 if kind == "opened":
                     self.opened.set()
                 elif kind == "offered":
-                    asked = Int32Value.FromString(event.offered.spec).value
                     self.requests.put(pb.ServeRequest(update=pb.Update(
                         request_id=next(self.request_ids), task_id=event.offered.id,
+                        state=pb.TASK_STATE_RUNNING)))
+                elif kind == "updated" and event.updated.task.state == pb.TASK_STATE_RUNNING:
+                    asked = Int32Value.FromString(event.updated.task.spec).value
+                    self.requests.put(pb.ServeRequest(update=pb.Update(
+                        request_id=next(self.request_ids), task_id=event.updated.task.id,
                         state=pb.TASK_STATE_DONE, outcome=pb.OUTCOME_OK,
                         detail=Int32Value(value=asked + 1).SerializeToString())))
                 elif kind == "refused":

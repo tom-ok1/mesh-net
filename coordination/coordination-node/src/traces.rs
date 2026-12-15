@@ -365,6 +365,7 @@ fn names(state: TaskState) -> (&'static str, Option<&'static str>, Option<&'stat
                 Cause::Agent => "agent",
                 Cause::Expired => "expired",
                 Cause::KindNotAccepted => "kind-not-accepted",
+                Cause::RecoveryFailed => "recovery-failed",
                 Cause::SpecUndecodable => "spec-undecodable",
             }),
         ),

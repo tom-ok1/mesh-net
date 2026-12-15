@@ -72,9 +72,13 @@ def serve(socket, entity_id):
             goto = GoTo.FromString(task.spec)
             print(f"serve: offered {task.type_name} {task.id.hex()} {show(goto)}", flush=True)
             update(task.id, pb.TASK_STATE_RUNNING, pb.OUTCOME_UNSPECIFIED, Progress(percent=50))
-            update(task.id, pb.TASK_STATE_DONE, pb.OUTCOME_OK, Arrived(x=goto.x, y=goto.y))
+        elif kind == "recover":
+            print(f"reconcile {event.recover.id.hex()} before retrying", flush=True)
         elif kind == "updated":
             task = event.updated.task
+            if task.state == pb.TASK_STATE_RUNNING:
+                goto = GoTo.FromString(task.spec)
+                update(task.id, pb.TASK_STATE_DONE, pb.OUTCOME_OK, Arrived(x=goto.x, y=goto.y))
             print(f"serve: updated {task.id.hex()} to {pb.TaskState.Name(task.state)} "
                   f"{pb.Outcome.Name(task.outcome)}", flush=True)
         elif kind == "refused":

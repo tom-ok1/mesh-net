@@ -153,9 +153,9 @@ where
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
-    let a = coordination_node::start_on(a.node)?;
+    let a = coordination_node::start_on_with_store(a.node, Some(&dir.join("a.redb")))?;
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
-    let b = coordination_node::start_on(b.node)?;
+    let b = coordination_node::start_on_with_store(b.node, Some(&dir.join("b.redb")))?;
     let a_sockets = meshd::Sockets {
         mesh: meshd::Socket::bind(dir.join("a.sock"), meshd::Access::Umask)?,
         admin: meshd::Socket::bind(dir.join("a-admin.sock"), meshd::Access::Owner)?,
@@ -326,6 +326,7 @@ fn drone() -> Drone {
 
 fn goto_request(task_type: &str, wait_ms: u64) -> pb::RunTaskRequest {
     pb::RunTaskRequest {
+        task_id: Vec::new(),
         assignee: "drone/a".into(),
         task_type: task_type.into(),
         entity_type: DRONE.into(),
@@ -852,6 +853,7 @@ async fn cancel_task_reaches_the_serve_client_and_the_task_ends_cancelled() -> T
 
         let cancelled = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: task.id.clone(),
                 known_types: vec![GOTO.into()],
             })
@@ -907,6 +909,7 @@ async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() ->
 
         let mut b = mesh.b().await?;
         let watch = |known: Vec<String>| pb::WatchTaskRequest {
+            owner: 1,
             task_id: task.id.clone(),
             known_types: known,
         };
@@ -952,6 +955,7 @@ async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() ->
 
         let unknown = b
             .watch_task(pb::WatchTaskRequest {
+                owner: 1,
                 task_id: vec![9; 16],
                 known_types: Vec::new(),
             })
@@ -961,6 +965,7 @@ async fn a_task_is_followed_again_by_its_id_after_its_run_task_stream_ended() ->
         assert_eq!(unknown.code(), tonic::Code::NotFound);
         let malformed = b
             .watch_task(pb::WatchTaskRequest {
+                owner: 1,
                 task_id: vec![9; 3],
                 known_types: Vec::new(),
             })
@@ -1009,11 +1014,6 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
 
         drop(served);
 
-        let done = last_task(&mut steps).await?;
-        assert_eq!(
-            (done.outcome(), done.cause()),
-            (pb::Outcome::Failed, pb::Cause::Agent)
-        );
         let freed = loop {
             match records.message().await?.and_then(|e| e.event) {
                 Some(EntityEvent::Changed(record)) if record.accepts.is_empty() => break record,
@@ -1025,6 +1025,25 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
         assert_eq!(Drone::decode(freed.body.as_slice())?, drone());
 
         let mut again = Served::open(&mut a).await?;
+        let ServeEvent::Recover(recovered) = again.next_but_published().await? else {
+            return Err("expected recovery".into());
+        };
+        assert_eq!(recovered.id, offer.id);
+        assert_eq!(recovered.state(), pb::TaskState::Running);
+        let failed = again
+            .update(
+                &offer.id,
+                pb::TaskState::Done,
+                pb::Outcome::Failed,
+                Vec::new(),
+            )
+            .await?;
+        again.updated(failed).await?;
+        let done = last_task(&mut steps).await?;
+        assert_eq!(
+            (done.outcome(), done.cause()),
+            (pb::Outcome::Failed, pb::Cause::Agent)
+        );
         let refused = again
             .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
             .await?;
@@ -1058,6 +1077,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         let code = |r: Result<tonic::Response<pb::Task>, tonic::Status>| r.err().map(|s| s.code());
         let unknown = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: vec![9; 16],
                 known_types: Vec::new(),
             })
@@ -1065,6 +1085,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         assert_eq!(code(unknown), Some(Code::NotFound));
         let short = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: vec![9; 3],
                 known_types: Vec::new(),
             })
@@ -1117,6 +1138,7 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
             }
             other => return Err(format!("a DONE without an outcome: {other:?}").into()),
         }
+        require_start(&mut served, &offer.id).await?;
         let done = served
             .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
             .await?;
@@ -1124,11 +1146,12 @@ async fn refusals_and_errors_carry_the_documented_status_codes() -> TestResult {
         last_task(&mut steps).await?;
         let ended = b
             .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
                 task_id: task.id,
                 known_types: Vec::new(),
             })
             .await;
-        assert_eq!(code(ended), Some(Code::FailedPrecondition));
+        assert_eq!(ended?.into_inner().outcome(), pb::Outcome::Ok);
 
         Ok(())
     })
@@ -1269,6 +1292,7 @@ async fn mesh_calls(client: &mut Client) -> Vec<(&'static str, Option<Code>)> {
             refused(
                 client
                     .cancel_task(pb::CancelTaskRequest {
+                        owner: 1,
                         task_id: task_id.clone(),
                         known_types: vec![],
                     })
@@ -1280,11 +1304,20 @@ async fn mesh_calls(client: &mut Client) -> Vec<(&'static str, Option<Code>)> {
             refused(
                 client
                     .watch_task(pb::WatchTaskRequest {
+                        owner: 1,
                         task_id,
                         known_types: vec![],
                     })
                     .await,
             ),
+        ),
+        (
+            "GetTask",
+            refused(client.get_task(pb::WatchTaskRequest::default()).await),
+        ),
+        (
+            "ListTasks",
+            refused(client.list_tasks(pb::ListTasksRequest::default()).await),
         ),
         ("Serve", refused(client.serve(tokio_stream::empty()).await)),
     ]
@@ -1307,7 +1340,7 @@ async fn each_socket_answers_its_own_service_and_the_other_service_is_unimplemen
             );
         }
         let on_admin = mesh_calls(&mut connect(&mesh.a_admin).await?).await;
-        assert_eq!(on_admin.len(), 8);
+        assert_eq!(on_admin.len(), 10);
         for (call, code) in on_admin {
             assert_eq!(
                 code,
@@ -1332,4 +1365,195 @@ async fn each_socket_answers_its_own_service_and_the_other_service_is_unimplemen
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn durable_tasks_survive_restart_and_retries_without_another_offer() -> TestResult {
+    let dir = scratch("durable")?;
+    let mut request = goto_request(GOTO, 5000);
+    request.task_id = vec![17; 16];
+    let id = request.task_id.clone();
+    run_two_nodes(&dir, |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut stream = run_task_while_publishing(&mut b, &mut served, request.clone()).await?;
+        let pending = next_task(&mut stream).await?;
+        assert_eq!(pending.id, request.task_id);
+        assert_eq!(served.offered().await?.id, pending.id);
+        let start = served
+            .update(
+                &pending.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                vec![1],
+            )
+            .await?;
+        served.updated(start).await?;
+        assert_eq!(
+            next_task(&mut stream).await?.state(),
+            pb::TaskState::Running
+        );
+        let mut duplicate = run_task_while_publishing(&mut b, &mut served, request.clone()).await?;
+        assert_eq!(
+            next_task(&mut duplicate).await?.state(),
+            pb::TaskState::Running
+        );
+        reject_conflict(&mut b, &mut served, request).await?;
+        let cancelled = b
+            .cancel_task(pb::CancelTaskRequest {
+                owner: 1,
+                task_id: pending.id,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert!(cancelled.cancel_requested);
+        assert!(matches!(
+            served.next_but_published().await?,
+            ServeEvent::CancelRequested(_)
+        ));
+        Ok(())
+    })
+    .await?;
+    let query = pb::WatchTaskRequest {
+        owner: 1,
+        task_id: id.clone(),
+        ..Default::default()
+    };
+    let again = query.clone();
+    run_two_nodes(&dir, |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let ServeEvent::Recover(task) = served.next_but_published().await? else {
+            return Err("expected recover".into());
+        };
+        assert_eq!(task.id, id);
+        assert!(task.cancel_requested);
+        assert!(task.detail.is_empty());
+        let result = served
+            .update(&id, pb::TaskState::Done, pb::Outcome::Cancelled, vec![42])
+            .await?;
+        served.updated(result).await?;
+        assert_eq!(
+            b.get_task(query).await?.into_inner().outcome(),
+            pb::Outcome::Cancelled
+        );
+        Ok(())
+    })
+    .await?;
+    run_two_nodes(&dir, |mesh| async move {
+        let mut b = mesh.b().await?;
+        let task = b.get_task(again).await?.into_inner();
+        assert_eq!(task.detail, vec![42]);
+        assert_eq!(task.outcome(), pb::Outcome::Cancelled);
+        let mut list = pb::ListTasksRequest {
+            owner: 1,
+            assignee: "drone/a".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        let page = b.list_tasks(list.clone()).await?.into_inner();
+        assert_eq!(page.tasks, vec![task]);
+        list.after = page.next;
+        assert!(b.list_tasks(list).await?.into_inner().tasks.is_empty());
+        Ok(())
+    })
+    .await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+async fn require_start(served: &mut Served, id: &[u8]) -> TestResult {
+    let premature = served
+        .update(id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())
+        .await?;
+    let ServeEvent::Refused(reason) = served.next_but_published().await? else {
+        return Err("completed without start".into());
+    };
+    assert_eq!(reason.request_id, premature);
+    assert_eq!(Code::from_i32(reason.code), Code::FailedPrecondition);
+    let started = served
+        .update(
+            id,
+            pb::TaskState::Running,
+            pb::Outcome::Unspecified,
+            Vec::new(),
+        )
+        .await?;
+    served.updated(started).await?;
+    Ok(())
+}
+
+async fn reject_conflict(
+    b: &mut Client,
+    served: &mut Served,
+    request: pb::RunTaskRequest,
+) -> TestResult {
+    let mut conflict = request;
+    conflict.spec.push(1);
+    let err = run_task_while_publishing(b, served, conflict)
+        .await
+        .err()
+        .ok_or("accepted conflicting create")?;
+    assert_eq!(
+        err.downcast_ref::<tonic::Status>()
+            .ok_or("missing status")?
+            .code(),
+        Code::AlreadyExists
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_pending_reopens_once_and_cancel_wins_before_start() -> TestResult {
+    let dir = scratch("pending-restart")?;
+    run_two_nodes(&dir, |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut request = goto_request(GOTO, 5000);
+        request.task_id = vec![23; 16];
+        let mut stream = run_task_while_publishing(&mut b, &mut served, request).await?;
+        let pending = next_task(&mut stream).await?;
+        assert_eq!(pending.state(), pb::TaskState::Pending);
+        assert_eq!(served.offered().await?.id, pending.id);
+        Ok(())
+    })
+    .await?;
+    run_two_nodes(&dir, |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let offer = served.offered().await?;
+        assert_eq!(offer.id, vec![23; 16]);
+        let request = pb::CancelTaskRequest {
+            owner: 1,
+            task_id: offer.id.clone(),
+            ..Default::default()
+        };
+        let denied = a
+            .cancel_task(request.clone())
+            .await
+            .err()
+            .ok_or("owner cancelled another author's task")?;
+        assert_eq!(denied.code(), Code::PermissionDenied);
+        let cancelled = b.cancel_task(request.clone()).await?.into_inner();
+        assert_eq!(cancelled.outcome(), pb::Outcome::Cancelled);
+        assert_eq!(b.cancel_task(request).await?.into_inner(), cancelled);
+        let late = served
+            .update(
+                &offer.id,
+                pb::TaskState::Running,
+                pb::Outcome::Unspecified,
+                vec![],
+            )
+            .await?;
+        let ServeEvent::Refused(reason) = served.next_but_published().await? else {
+            return Err("started cancelled task".into());
+        };
+        assert_eq!(reason.request_id, late);
+        assert_eq!(Code::from_i32(reason.code), Code::FailedPrecondition);
+        Ok(())
+    })
+    .await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

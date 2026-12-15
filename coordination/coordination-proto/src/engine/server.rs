@@ -15,6 +15,7 @@ pub struct ServerId {
 #[non_exhaustive]
 pub enum ServerEvent {
     Offered(TaskView),
+    Recover(TaskView),
     CancelRequested(TaskId),
 }
 
@@ -53,6 +54,14 @@ impl Servers {
 }
 
 impl Engine {
+    #[must_use]
+    pub fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
+        self.servers
+            .active
+            .get(entity)
+            .filter(|s| s.kinds.contains(&kind))
+            .map(|s| &s.id)
+    }
     pub fn server_opened(
         &mut self,
         now: Time,

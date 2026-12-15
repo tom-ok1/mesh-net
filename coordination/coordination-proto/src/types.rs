@@ -230,4 +230,5 @@ pub enum Cause {
     Expired,
     KindNotAccepted,
     SpecUndecodable,
+    RecoveryFailed,
 }

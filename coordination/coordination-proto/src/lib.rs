@@ -17,3 +17,4 @@ pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_bo
 pub use types::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState, Time,
 };
+pub mod lifecycle;

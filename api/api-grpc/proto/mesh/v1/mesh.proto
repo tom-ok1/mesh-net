@@ -65,8 +65,7 @@
 //                          outcome, a body, spec or detail too large for one
 //                          message of the mesh, or a Serve stream used out of
 //                          order
-//     NOT_FOUND            a task this node did not author (CancelTask), one it
-//                          does not hold (WatchTask), or one of another entity
+//     NOT_FOUND            a task the owner does not hold, or one of another entity
 //                          than the Serve stream's (Update)
 //     FAILED_PRECONDITION  the assignee does not accept the task's type, a task
 //                          cannot move to the state asked for, the task has ended,
@@ -98,31 +97,15 @@ service Mesh {
   // as the stream is open. The subscription is released when the stream ends.
   rpc Subscribe(SubscribeRequest) returns (stream EntityEvent);
 
-  // Runs a task as one call. meshd subscribes to the assignee, waits until it
-  // holds a record of it that accepts the task's type (and has the entity type, if
-  // the request names one), creates the task, and sends the task at once and at
-  // each change until DONE; then the stream ends. The response, and with it the
-  // first message, arrives only once the task is created: the wait is bounded by
-  // the call's deadline, or by `wait_ms`. Ending the stream does not cancel the
-  // task; CancelTask asks.
+  // The first snapshot confirms the owner committed the task. Closing does not cancel it.
   rpc RunTask(RunTaskRequest) returns (stream Task);
-
-  // Asks the node that runs a task this node authored to stop it. Asking again
-  // sends nothing. The outcome the RunTask stream ends with tells what came of it.
+  // Returns the current state after the owner commits the request.
   rpc CancelTask(CancelTaskRequest) returns (Task);
-
-  // Follows a task this node holds, as its author or as the owner of its assignee:
-  // the task as it is now, then each change until DONE; then the stream ends. It
-  // takes up a task whose RunTask stream ended, after the client restarted for
-  // instance, by the id the first message of RunTask carried. A DONE task is sent
-  // once and the stream ends. NOT_FOUND if this node does not hold the task: it
-  // never did, or it has forgotten it, a retention period after DONE or after it
-  // was reported lost, or because the node restarted.
+  rpc GetTask(WatchTaskRequest) returns (Task);
+  rpc ListTasks(ListTasksRequest) returns (TaskPage);
+  // Current snapshot and subsequent changes through DONE.
   rpc WatchTask(WatchTaskRequest) returns (stream Task);
-
-  // Serves an entity as one stream: see ServeRequest. When the stream ends, for
-  // any reason, the entity is no longer served: the RUNNING tasks the client was
-  // offered end failed, and the entity is published once more accepting nothing.
+  // Disconnecting releases the entity. Reconnect to reconcile RUNNING tasks.
   rpc Serve(stream ServeRequest) returns (stream ServeEvent);
 }
 
@@ -232,6 +215,8 @@ message Skipped {
 }
 
 message RunTaskRequest {
+  // Optional 16-byte idempotency key.
+  bytes task_id = 7;
   // The entity the task is for.
   string assignee = 1;
   // The full name of the task's protobuf message, such as "acme.GoTo". The record
@@ -287,6 +272,7 @@ enum Cause {
   CAUSE_KIND_NOT_ACCEPTED = 3;
   // The server could not decode its spec; nothing ran.
   CAUSE_SPEC_UNDECODABLE = 4;
+  CAUSE_RECOVERY_FAILED = 5;
 }
 
 // A task as this node holds it, as its author or as the owner of its assignee.
@@ -316,15 +302,27 @@ message Task {
   // a result. Empty reads as the default value of its type, and a DONE the node
   // wrote (expired, cancelled before it ran) is empty.
   bytes detail = 11;
-  // At the author: it asked to cancel the task. At the owner: the author asked
-  // while the task was RUNNING. Not a state.
+  // The owner recorded a stop request while RUNNING.
   bool cancel_requested = 12;
-  // At the author only: it has reason to think the owner does not hold the task
-  // (unreachable, restarted, or forgot it). A later change clears it.
-  bool lost = 13;
+  // Monotonic across commits. Feedback does not advance it.
+  uint64 revision = 13;
+}
+
+message ListTasksRequest {
+  uint32 owner = 1;
+  string assignee = 2;
+  bytes after = 3;
+  uint32 limit = 4;
+  repeated string known_types = 5;
+}
+message TaskPage {
+  repeated Task tasks = 1;
+  // Pass back as after. An empty page ends iteration.
+  bytes next = 2;
 }
 
 message WatchTaskRequest {
+  uint32 owner = 3;
   // The task, 16 bytes.
   bytes task_id = 1;
   // Names that fill `type_name` in the tasks sent.
@@ -332,6 +330,7 @@ message WatchTaskRequest {
 }
 
 message CancelTaskRequest {
+  uint32 owner = 3;
   // The task, 16 bytes.
   bytes task_id = 1;
   // Names that fill `type_name` in the task returned.
@@ -412,6 +411,8 @@ message ServeEvent {
     Updated updated = 5;
     // A publish or update was refused; the stream goes on.
     Refused refused = 6;
+    // Reconcile existing work. Never start automatically.
+    Task recover = 7;
   }
 }
 

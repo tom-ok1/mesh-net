@@ -40,6 +40,23 @@ commands call. A call of one service on the other's socket fails with UNIMPLEMEN
 so an application given only the first cannot read the node's links, routes, link
 state, peers, counts or log; `GetNode` still tells it which nodes are adjacent and
 which the node reaches.
+
+The entity owner stores tasks indefinitely in `<seed-file>.<mesh-id>.tasks.redb`.
+Keep the directory private and writable, with enough space for specifications
+and results. Use a distinct seed file per running daemon. Moving the seed
+without its database starts an empty task history.
+
+The first `RunTask` snapshot confirms the owner committed the task. To retry
+an ambiguous call, supply the same 16-byte task ID and creation parameters.
+Save the returned owner and ID for `GetTask`, `WatchTask` and `CancelTask`.
+`ListTasks` takes the owner and entity ID. Pass the last page's `next` as
+`after` until a page is empty. An author sees its own tasks; the owner sees all.
+
+Wait for `Updated(RUNNING)` before acting on an offer. On reconnect, reconcile
+each `Recover` with the application before acting. A disconnect leaves the
+task running. Feedback is volatile. Report `FAILED / RECOVERY_FAILED` when
+the application determines it cannot recover the outcome.
+
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full
 names of your own messages (`acme.Drone`), and bodies are those messages, encoded by
