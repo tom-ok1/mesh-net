@@ -130,6 +130,7 @@ fn every_state_round_trips() {
         TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
         TaskState::Done(Outcome::Cancelled),
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+        TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
     ];
     let message = |state| {
         Message::Status(TaskStatus {
@@ -147,11 +148,13 @@ fn every_state_round_trips() {
         let state_at = bytes.len() - 3;
         assert_eq!(bytes[state_at], code, "{state:?}");
         assert_eq!(Message::decode(&bytes).unwrap(), message(state));
-        bytes[state_at] = 8;
-        assert_eq!(
-            Message::decode(&bytes),
-            Err(DecodeError::Invalid("task state"))
-        );
+        for unknown in u8::try_from(states.len()).unwrap()..=u8::MAX {
+            bytes[state_at] = unknown;
+            assert_eq!(
+                Message::decode(&bytes),
+                Err(DecodeError::Invalid("task state"))
+            );
+        }
     }
 }
 
@@ -355,7 +358,7 @@ mod prop {
     use super::*;
 
     fn state(code: u8) -> TaskState {
-        match code % 8 {
+        match code % 9 {
             0 => TaskState::Pending,
             1 => TaskState::Running,
             2 => TaskState::Done(Outcome::Ok),
@@ -363,7 +366,8 @@ mod prop {
             4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
             5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
             6 => TaskState::Done(Outcome::Cancelled),
-            _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+            7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
+            _ => TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
         }
     }
 
