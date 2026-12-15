@@ -172,3 +172,55 @@ def test_a_task_runs_from_one_node_on_an_entity_served_at_another(daemons):
         assert done.type_name == COUNT_TO
         assert done.owner == a.node_id and done.author == b.node_id
 
+
+
+def test_owner_crash_recovers_running_and_committed_result(daemons):
+    owner = daemons("recover").start()
+    task_id = bytes(range(16))
+    query = pb.WatchTaskRequest(owner=owner.node_id, task_id=task_id)
+
+    def crash_and_restart(name):
+        owner.process.kill()
+        owner.process.wait(timeout=10)
+        owner.socket = owner.socket.with_name(name + ".sock")
+        owner.admin_socket = owner.admin_socket.with_name(name + "-admin.sock")
+        owner.start()
+
+    def serve(client):
+        requests = queue.Queue()
+        requests.put(pb.ServeRequest(open=pb.Open(
+            entity_id="counter/1", entity_type=NOTE, task_types=[COUNT_TO])))
+        events = client.Serve(iter(requests.get, None), timeout=WITHIN_S)
+        assert next(events).HasField("opened")
+        return requests, events
+
+    with connect(owner.socket) as client:
+        requests, events = serve(client)
+        requests.put(pb.ServeRequest(publish=pb.Publish(request_id=1, lifetime_ms=60_000)))
+        assert next(events).HasField("published")
+        steps = client.RunTask(pb.RunTaskRequest(
+            task_id=task_id, assignee="counter/1", task_type=COUNT_TO, lifetime_ms=30_000,
+            wait_ms=10_000), timeout=WITHIN_S)
+        assert next(steps).state == pb.TASK_STATE_PENDING
+        assert next(events).offered.id == task_id
+        requests.put(pb.ServeRequest(update=pb.Update(
+            request_id=2, task_id=task_id, state=pb.TASK_STATE_RUNNING)))
+        assert next(events).updated.task.state == pb.TASK_STATE_RUNNING
+        crash_and_restart("running")
+        requests.put(None)
+
+    with connect(owner.socket) as client:
+        requests, events = serve(client)
+        recovered = next(events).recover
+        assert (recovered.id, recovered.state) == (task_id, pb.TASK_STATE_RUNNING)
+        requests.put(pb.ServeRequest(update=pb.Update(
+            request_id=3, task_id=task_id, state=pb.TASK_STATE_DONE, outcome=pb.OUTCOME_OK,
+            detail=Int32Value(value=42).SerializeToString())))
+        result = next(events).updated.task
+        assert result.outcome == pb.OUTCOME_OK
+        crash_and_restart("done")
+        requests.put(None)
+
+    with connect(owner.socket) as client:
+        query.known_types.append(COUNT_TO)
+        assert client.GetTask(query, timeout=WITHIN_S) == result
