@@ -1,5 +1,5 @@
 use super::profiles::{self, quiet_from};
-use super::scenario::{Creation, Fault, FaultKind, Profile, Publish, Scenario, entity_of};
+use super::scenario::{Contact, Creation, Fault, FaultKind, Profile, Publish, Scenario, entity_of};
 use super::transcript::{Millis, Work};
 
 pub const SCENARIOS: [&str; 6] = [
@@ -70,7 +70,7 @@ pub fn named(name: &str, profile: &Profile, seed: u64) -> Option<(Scenario, &'st
             let mut scenario = nominal(130_000);
             scenario.faults.push(fault(40_000, FaultKind::Stop(3)));
             scenario.faults.push(fault(60_000, FaultKind::Start(3)));
-            scenario.creations.push(Creation {
+            let running = Creation {
                 at: o + 30_750,
                 node: 1,
                 assignee: entity_of(3),
@@ -81,7 +81,16 @@ pub fn named(name: &str, profile: &Profile, seed: u64) -> Option<(Scenario, &'st
                     every: 5_000,
                 }),
                 cancel_after: None,
-            });
+            };
+            scenario.creations.push(running.clone());
+            if let Contact::Periodic { up, period } = profile.contact
+                && period + up / 2 < 40_000
+            {
+                scenario.creations.push(Creation {
+                    at: o + period + up / 2,
+                    ..running
+                });
+            }
             scenario
         }
         "shared-id" => {
