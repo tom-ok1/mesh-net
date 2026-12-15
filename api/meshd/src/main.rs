@@ -213,7 +213,7 @@ async fn run(run: Run, mut stop: Stop) -> Result<(), Failure> {
     let discover = run.quic.discovery != Discovery::Off;
     let mut store = run.seed_file.as_os_str().to_owned();
     store.push(format!(".{}.tasks.redb", run.mesh));
-    let node = coordination_node::start_with_store(
+    let node = coordination_node::start(
         &config,
         run.quic,
         coordination_node::RedbTaskStore::open(std::path::Path::new(&store))

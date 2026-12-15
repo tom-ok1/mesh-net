@@ -448,3 +448,29 @@ fn a_local_task_opens_no_channel_and_sends_nothing() -> TestResult {
     assert!(outputs(&mut e).is_empty());
     Ok(())
 }
+
+#[test]
+fn delayed_run_reply_cannot_overwrite_an_authenticated_newer_notification() -> TestResult {
+    let mut e = engine(1);
+    let q = request();
+    let id = q.task_id()?;
+    let req = RequestId::from_raw(1);
+    e.task_sent(req, node(2), q);
+    let mut notification = coordination_proto::lifecycle::PREFIX.to_vec();
+    let running = running()?;
+    notification.extend(running.encode_to_vec());
+    assert!(e.task_notification(node(3), &notification));
+    assert!(e.task(&id).is_none());
+    assert!(e.task_notification(node(2), &notification));
+    let reply = Response::from(Ok(vec![pending()?])).encode_to_vec();
+    assert_eq!(e.task_answer(req, Some(&reply))?, [running]);
+    assert_eq!(e.task(&id).unwrap().state, RUNNING);
+    assert_eq!(
+        outputs(&mut e)
+            .iter()
+            .filter(|o| matches!(o, coordination_proto::Output::Snapshot(_)))
+            .count(),
+        1
+    );
+    Ok(())
+}

@@ -177,12 +177,15 @@ fn an_undecodable_request_is_answered_and_counted() -> TestResult {
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() -> TestResult {
     let mut r = pending()?;
     let mut e = owner()?;
-    e.set_task_timeout(Some(at(r.deadline)));
-    assert_eq!(e.poll_timeout(), Some(at(r.deadline)));
+    r.deadline += 1000;
+    e.restore_task(r.clone())?;
+    assert_eq!(e.poll_timeout(), Some(at(r.deadline - 1000)));
     r.expire(r.deadline - 1);
     assert_eq!(r.view().unwrap().state, TaskState::Pending);
     r.expire(r.deadline);
-    e.handle_timeout(at(r.deadline));
+    let plan = e.next_expiration(at(r.deadline - 1000))?.unwrap();
+    assert_eq!(e.apply_task(plan), r);
+    e.handle_timeout(at(r.deadline - 1000));
     assert_eq!(e.poll_timeout(), Some(at(60_000)));
     assert_eq!(
         r.view().unwrap().state,
@@ -330,5 +333,68 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() -> T
         request().run(&e, at(60_001), 60_001, node(1), ms(10), None),
         Err(Fault::Missing)
     );
+    Ok(())
+}
+
+#[test]
+fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
+    let mut e = owner()?;
+    let q = request();
+    let id = q.task_id()?;
+    let create = e.plan_task(at(10), node(1), &q, ms(50), None)?;
+    assert!(e.task(&id).is_none());
+    assert!(outputs(&mut e).is_empty());
+    let pending = e.apply_task(create);
+    assert_eq!(e.poll_timeout(), Some(at(60)));
+    assert_eq!(
+        outputs(&mut e)
+            .iter()
+            .filter(|o| matches!(
+                o,
+                coordination_proto::Output::Event(coordination_proto::Event::TaskOffered(_))
+            ))
+            .count(),
+        1
+    );
+    let grant = e.plan_update(at(11), None, pending.clone(), RUNNING, vec![9])?;
+    assert!(grant.write().unwrap().detail.is_empty());
+    drop(grant);
+    assert_eq!(e.task(&id).unwrap().state, TaskState::Pending);
+    assert!(outputs(&mut e).is_empty());
+    let grant = e.plan_update(at(12), None, pending, RUNNING, vec![9])?;
+    e.apply_task(grant);
+    assert_eq!(e.task(&id).unwrap().state, RUNNING);
+    assert_eq!(e.poll_timeout(), Some(at(60_000)));
+    let mut reopened = engine(2);
+    reopened.restore_task(e.active_task(id).unwrap().clone())?;
+    reopened
+        .server_opened(at(1), eid("e")?, vec![KIND])
+        .unwrap();
+    assert!(matches!(
+        outputs(&mut reopened).as_slice(),
+        [coordination_proto::Output::Server {
+            event: coordination_proto::ServerEvent::Recover(_),
+            ..
+        }]
+    ));
+    Ok(())
+}
+
+#[test]
+fn reopening_never_resets_the_pending_budget() -> TestResult {
+    let e = owner()?;
+    let create = e.plan_task(at(5), node(1), &request(), ms(20), None)?;
+    let persisted = create.write().unwrap();
+    assert_eq!(persisted.deadline, 1025);
+    let mut reopened = coordination_proto::Engine::new(node(2), 1020, [2; 32]);
+    reopened.restore_task(persisted.clone())?;
+    assert_eq!(reopened.poll_timeout(), Some(at(5)));
+    assert!(reopened.next_expiration(at(4))?.is_none());
+    let expire = reopened.next_expiration(at(5))?.unwrap();
+    assert!(expire.write().unwrap().view().unwrap().state.is_done());
+    let mut late = coordination_proto::Engine::new(node(2), 1030, [2; 32]);
+    late.restore_task(persisted)?;
+    assert_eq!(late.poll_timeout(), Some(at(0)));
+    assert!(late.next_expiration(at(0))?.is_some());
     Ok(())
 }

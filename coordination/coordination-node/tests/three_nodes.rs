@@ -85,7 +85,10 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
+    let node = coordination_node::start_on(
+        start_with_static(config, dial, transport)?.node,
+        coordination_node::MemoryTaskStore::default(),
+    )?;
     Ok((node, station))
 }
 
@@ -384,7 +387,8 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
     let mesh = start_with_static(&config([63; 32], &[]), Vec::new(), transport)?;
-    let node = coordination_node::start_on(mesh.node)?;
+    let node =
+        coordination_node::start_on(mesh.node, coordination_node::MemoryTaskStore::default())?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
     Ok(())
@@ -399,11 +403,13 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     let b = coordination_node::start(
         &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
         quic.clone(),
+        coordination_node::MemoryTaskStore::default(),
     )?;
     quic.dial = vec![b.local_addr];
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
         quic,
+        coordination_node::MemoryTaskStore::default(),
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
@@ -448,9 +454,13 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         config.protocol.validate().map_err(|e| e.to_string()),
         Err(reason.to_owned())
     );
-    let refused = coordination_node::start(&config, quic.clone())
-        .err()
-        .ok_or("started")?;
+    let refused = coordination_node::start(
+        &config,
+        quic.clone(),
+        coordination_node::MemoryTaskStore::default(),
+    )
+    .err()
+    .ok_or("started")?;
     assert!(refused.to_string().ends_with(reason), "{refused}");
 
     config.protocol = ProtocolConfig::default();
@@ -483,7 +493,8 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
     config.neighbours.probe_max_ms = 500;
     config.protocol.validate()?;
     config.neighbours.validate()?;
-    let started = coordination_node::start(&config, quic)?;
+    let started =
+        coordination_node::start(&config, quic, coordination_node::MemoryTaskStore::default())?;
     assert_eq!(started.node_id, node_id([67; 32]));
     Ok(())
 }

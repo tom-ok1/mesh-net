@@ -153,12 +153,12 @@ where
     let mut b_config = MeshConfig::new(sb, mesh, issuer.public_key(), members);
     fast(&mut b_config);
     let a = start_with_static(&a_config, Vec::new(), air.radio(1).0)?;
-    let a = coordination_node::start_on_with_store(
+    let a = coordination_node::start_on(
         a.node,
         coordination_node::RedbTaskStore::open(&dir.join("a.redb")).map_err(|e| e.to_string())?,
     )?;
     let b = start_with_static(&b_config, vec![1], air.radio(2).0)?;
-    let b = coordination_node::start_on_with_store(
+    let b = coordination_node::start_on(
         b.node,
         coordination_node::RedbTaskStore::open(&dir.join("b.redb")).map_err(|e| e.to_string())?,
     )?;

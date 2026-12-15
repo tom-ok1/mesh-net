@@ -9,7 +9,9 @@ use crate::wire::{Create, Entity, MAX_ACCEPTS, Message};
 use model::{Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 
 mod server;
+mod tasks;
 pub use server::{ServerEvent, ServerId};
+pub use tasks::{TaskPage, TaskPlan};
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -68,9 +70,26 @@ pub enum Event {
 pub enum Output {
     Subscribe(Pattern),
     Unsubscribe(Pattern),
-    Publish { topic: Topic, payload: Vec<u8> },
+    Publish {
+        topic: Topic,
+        payload: Vec<u8>,
+    },
     Event(Event),
     Diagnostic(Diagnostic),
+    Server {
+        server: ServerId,
+        event: ServerEvent,
+    },
+    Notify {
+        author: NodeId,
+        payload: Vec<u8>,
+    },
+    Snapshot(crate::lifecycle::Record),
+    StatusDropped {
+        id: TaskId,
+        src: NodeId,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +212,8 @@ pub struct Engine {
     next_version: u64,
     entities: BTreeMap<EntityId, EntityRecord>,
     subscriptions: BTreeMap<Pattern, usize>,
-    task_timeout: Option<Time>,
+    epoch: u64,
+    tasks: tasks::Tasks,
     servers: server::Servers,
     outputs: VecDeque<Output>,
     tally: Tally,
@@ -207,7 +227,8 @@ impl Engine {
             next_version: wall_clock_ms.saturating_mul(1_000),
             entities: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
-            task_timeout: None,
+            epoch: wall_clock_ms,
+            tasks: tasks::Tasks::default(),
             servers: server::Servers::new(seed),
             outputs: VecDeque::new(),
             tally: Tally::default(),
@@ -403,15 +424,12 @@ impl Engine {
         self.event(Event::EntityChanged(record));
     }
 
-    pub fn set_task_timeout(&mut self, deadline: Option<Time>) {
-        self.task_timeout = deadline;
-    }
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         self.entities
             .values()
             .map(|r| r.expires_at)
-            .chain(self.task_timeout)
+            .chain(self.task_timeout())
             .min()
     }
 
@@ -429,10 +447,6 @@ impl Engine {
                     owner: record.owner,
                 });
             }
-        }
-
-        if self.task_timeout.is_some_and(|deadline| deadline <= now) {
-            self.task_timeout = None;
         }
     }
     fn event(&mut self, event: Event) {

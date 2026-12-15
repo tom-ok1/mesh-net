@@ -63,9 +63,10 @@ fn start(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<StartedOn> {
-    Ok(coordination_node::start_on(mesh_node(
-        air, seed, trust, dial,
-    )?)?)
+    Ok(coordination_node::start_on(
+        mesh_node(air, seed, trust, dial)?,
+        coordination_node::MemoryTaskStore::default(),
+    )?)
 }
 
 /// The messaging node of [`start`], without coordination.
@@ -1205,6 +1206,7 @@ mod link_local {
         let h = coordination_node::start(
             &MeshConfig::new(SH, members::MESH, members::issuer(), records.clone()),
             h_quic,
+            coordination_node::MemoryTaskStore::default(),
         )?;
         let mut l_quic = QuicConfig::new(any_port());
         l_quic.discovery = Discovery::Off;
@@ -1219,6 +1221,7 @@ mod link_local {
         let l = coordination_node::start(
             &MeshConfig::new(SL, members::MESH, members::issuer(), records),
             l_quic,
+            coordination_node::MemoryTaskStore::default(),
         )?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
@@ -1267,7 +1270,10 @@ mod link_local {
             quic.interface_preference = interface_preference;
             let (started, local_addr) = messaging_node::start(&config, quic)?;
             Ok((
-                coordination_node::start_on(started.node)?,
+                coordination_node::start_on(
+                    started.node,
+                    coordination_node::MemoryTaskStore::default(),
+                )?,
                 local_addr.port(),
             ))
         };

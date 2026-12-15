@@ -46,10 +46,10 @@ Keep the directory private and writable, with enough space for specifications
 and results. Use a distinct seed file per running daemon. Moving the seed
 without its database starts an empty task history.
 
-Rust applications can start a node with `coordination_node::start_with_store`
-or `start_on_with_store` and a `RedbTaskStore::open(path)?`. The shorter
-`start` and `start_on` use a fresh `MemoryTaskStore`. To simulate a node
-restart, keep a clone of that store and pass it to the replacement node.
+Rust callers pass a `TaskStore` to `coordination_node::start` or `start_on`.
+Use `RedbTaskStore::open(path)?` for persistence, as meshd and the DDIL
+process harness do. Tests can pass `MemoryTaskStore::default()`. To simulate
+a restart, keep a clone and pass it to the replacement node.
 Use one writer per owner. Both stores run the same protocol and state transitions.
 
 A custom `TaskStore` must commit a record and its entity index atomically in

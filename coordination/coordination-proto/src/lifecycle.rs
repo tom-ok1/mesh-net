@@ -68,7 +68,7 @@ fn transition(from: TaskState, to: TaskState, cancel: bool) -> Result<(), Update
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Record {
     #[prost(bytes, tag = "1")]
     pub create: Vec<u8>,

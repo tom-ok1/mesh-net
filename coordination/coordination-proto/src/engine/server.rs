@@ -82,6 +82,7 @@ impl Engine {
                 kinds,
             },
         );
+        self.handoff(&id, true);
         Some(id)
     }
 
@@ -103,6 +104,7 @@ impl Engine {
         if !self.servers.current(server) {
             return;
         }
+        self.handoff(server, false);
         self.servers.active.remove(&server.entity);
         if let Some(r) = self.entity(now, &server.entity)
             && r.owner == self.me

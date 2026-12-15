@@ -6,22 +6,18 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     origin: Instant,
-    epoch: u64,
 }
 
 impl Clock {
-    pub(crate) fn start() -> Self {
-        Self {
-            origin: read_clocks().0,
-            epoch: wall_clock_ms(),
-        }
-    }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    pub(crate) fn timestamp(&self) -> u64 {
-        self.epoch.saturating_add(self.now().as_millis())
+    pub(crate) fn start() -> (Self, u64) {
+        let (origin, wall) = read_clocks();
+        let elapsed = wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        (
+            Self { origin },
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        )
     }
     pub(crate) fn now(&self) -> Time {
         let elapsed = read_clocks().0.saturating_duration_since(self.origin);
@@ -38,14 +34,6 @@ impl Clock {
             None => std::future::pending().await,
         }
     }
-}
-
-pub(crate) fn wall_clock_ms() -> u64 {
-    let since_epoch = read_clocks()
-        .1
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[expect(

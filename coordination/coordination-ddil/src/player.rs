@@ -236,7 +236,7 @@ impl Stage<'_> {
             .radio
             .start(node, &config, dial)
             .map_err(|e| failed(e.to_string()))?;
-        let StartedOn { handle, runner, .. } = coordination_node::start_on_with_store(
+        let StartedOn { handle, runner, .. } = coordination_node::start_on(
             messaging,
             self.stores
                 .get(node)

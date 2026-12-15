@@ -107,7 +107,10 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
+    let node = coordination_node::start_on(
+        start_with_static(config, dial, transport)?.node,
+        coordination_node::MemoryTaskStore::default(),
+    )?;
     Ok((node, station))
 }
 

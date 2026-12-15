@@ -157,10 +157,7 @@ impl Runner {
     }
 }
 
-pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
-    start_with_store(mesh, quic, MemoryTaskStore::default())
-}
-pub fn start_with_store(
+pub fn start(
     mesh: &MeshConfig,
     quic: QuicConfig,
     store: impl TaskStore,
@@ -170,7 +167,7 @@ pub fn start_with_store(
         node_id,
         handle,
         runner,
-    } = start_on_with_store(started.node, store)?;
+    } = start_on(started.node, store)?;
     Ok(Started {
         node_id,
         local_addr,
@@ -180,20 +177,23 @@ pub fn start_with_store(
     })
 }
 
-pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
-    start_on_with_store(messaging, MemoryTaskStore::default())
-}
-pub fn start_on_with_store(
+pub fn start_on(
     messaging: Box<dyn Messaging>,
     store: impl TaskStore,
 ) -> Result<StartedOn, StartError> {
     let node_id = messaging.node_id();
-    let tasks = TaskRuntime::new(
-        store::Store::new(Box::new(store), node_id)
-            .map_err(|e| StartError::Storage(e.to_string()))?,
-    );
+    let records = store
+        .load_active(node_id)
+        .map_err(|e| StartError::Storage(e.to_string()))?;
+    let tasks = TaskRuntime::new(store);
     let seed = sys::os_seed().map_err(StartError::Random)?;
-    let engine = Engine::new(node_id, sys::wall_clock_ms(), seed);
+    let (clock, epoch) = Clock::start();
+    let mut engine = Engine::new(node_id, epoch, seed);
+    for record in records {
+        engine
+            .restore_task(record)
+            .map_err(|e| StartError::Storage(e.to_string()))?;
+    }
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
@@ -202,7 +202,7 @@ pub fn start_on_with_store(
     let driver = Driver {
         tasks,
         engine,
-        clock: Clock::start(),
+        clock,
         messaging,
         events,
         closed,
@@ -762,10 +762,6 @@ impl Driver {
     ) -> Result<(), RuntimeError> {
         let mut commands_first = true;
         loop {
-            self.engine
-                .set_task_timeout(self.tasks.store.deadlines.first().map(|(at, _)| {
-                    coordination_proto::Time::from_millis(at.saturating_sub(self.clock.epoch()))
-                }));
             let deadline = self.engine.poll_timeout();
             let input = if commands_first {
                 tokio::select! {
@@ -836,21 +832,7 @@ impl Driver {
             Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
             Closed::Server(server) => {
                 self.servers.remove(&server);
-                let pending = self
-                    .tasks
-                    .store
-                    .active
-                    .values()
-                    .filter_map(Record::view)
-                    .filter(|v| {
-                        v.state == TaskState::Pending
-                            && self.engine.task_server(&v.assignee, v.kind) == Some(&server)
-                    })
-                    .collect::<Vec<_>>();
                 self.engine.server_closed(self.clock.now(), &server);
-                for view in pending {
-                    drop(self.events.send(Event::TaskOffered(view)));
-                }
             }
         }
     }
@@ -867,7 +849,7 @@ impl Driver {
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::unbounded_channel();
         self.servers.insert(server.clone(), offers);
-        self.recover(id);
+
         Ok(OpenedServer {
             release: Release::new(server.clone(), self.closed.clone()),
             server,
@@ -909,16 +891,16 @@ impl Driver {
                 });
                 drop(reply.send(result));
             }
-            Command::Tasks { reply } => drop(reply.send(self.tasks.views())),
+            Command::Tasks { reply } => drop(reply.send(self.engine.tasks())),
             Command::WatchTasks { reply } => {
-                drop(reply.send((self.tasks.views(), self.events.subscribe())));
+                drop(reply.send((self.engine.tasks(), self.events.subscribe())));
             }
             Command::Agent { reply } => {
-                let pending = self.tasks.pending(&self.engine);
+                let pending = self.engine.pending();
                 drop(reply.send((pending, self.events.subscribe())));
             }
             Command::Pending { reply } => {
-                drop(reply.send(self.tasks.pending(&self.engine)));
+                drop(reply.send(self.engine.pending()));
             }
             Command::CountUndecodable { bodies, reply } => {
                 let n = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
@@ -938,7 +920,7 @@ impl Driver {
             Command::Routes { reply } => drop(reply.send(self.messaging.routes())),
             Command::LinkState { reply } => drop(reply.send(self.messaging.link_state())),
             Command::Peering { reply } => drop(reply.send(self.messaging.peering())),
-            Command::Task { id, reply } => drop(reply.send(self.tasks.view(id))),
+            Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),
             Command::Serve { id, kinds, reply } => {
                 drop(reply.send(self.serve(now, &id, kinds)));
@@ -968,6 +950,21 @@ impl Driver {
                 Output::Event(event) => {
                     self.traces.event(&event);
                     drop(self.events.send(event));
+                }
+                Output::Snapshot(record) => drop(self.tasks.changes.send(record)),
+                Output::Notify { author, payload } => {
+                    drop(self.messaging.notify(author, None, payload));
+                }
+                Output::Server { server, event } => {
+                    if let ServerEvent::Offered(view) = &event {
+                        self.traces.offered(view);
+                    }
+                    if let Some(tx) = self.servers.get(&server) {
+                        drop(tx.send(event));
+                    }
+                }
+                Output::StatusDropped { id, src, reason } => {
+                    self.traces.status_dropped(id, src, reason);
                 }
                 Output::Diagnostic(diagnostic) => Traces::diagnostic(&diagnostic),
             }

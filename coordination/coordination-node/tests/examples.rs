@@ -16,7 +16,11 @@ async fn start_a_node_on_the_member_records_of_a_file_and_publish_an_entity()
         .map(str::parse)
         .collect::<Result<_, _>>()?;
     let config = MeshConfig::new([7; 32], mesh, issuer, records);
-    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
+    let node = coordination_node::start(
+        &config,
+        QuicConfig::new("[::]:7300".parse()?),
+        coordination_node::MemoryTaskStore::default(),
+    )?;
     let coordination = node.handle.clone();
     let running = node.runner.run();
     coordination

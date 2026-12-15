@@ -83,21 +83,23 @@ proptest! {
     fn a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed(
         ops in proptest::collection::vec((0u8..10,0u64..20_000),1..80),
     ) {
-        let mut e=engine(2);
         let mut task=pending().unwrap();
         for (op,now) in ops {
             if op==0 {task=pending().unwrap();}
             if op==1 {task.cancel();}
             if op==2 {let _=task.update(RUNNING,vec![]);}
             let old=task.clone();
-            e.set_task_timeout(Some(at(task.deadline)));
+            let mut e=coordination_proto::Engine::new(node(2),0,[0;32]);
+            if !old.view().unwrap().state.is_done(){e.restore_task(old.clone()).unwrap();}
+            let expiration=e.next_expiration(at(now)).unwrap();
             e.handle_timeout(at(now));
             task.expire(now);
             prop_assert!(outputs(&mut e).is_empty());
             if old.view().unwrap().state==TaskState::Pending && now>=old.deadline {
                 prop_assert_eq!(task.view().unwrap().state,TaskState::Done(Outcome::Failed(Cause::Expired)));
                 prop_assert_eq!(task.revision,old.revision+1);
-            }else{prop_assert_eq!(&task,&old);}
+                prop_assert_eq!(e.apply_task(expiration.unwrap()),task.clone());
+            }else{prop_assert!(expiration.is_none());prop_assert_eq!(&task,&old);}
         }
     }
 }
