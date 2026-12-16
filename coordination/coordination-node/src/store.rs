@@ -220,10 +220,10 @@ mod tests {
         cancel(&mut engine, &mut backend, TaskId::from_bytes([0; 16])).await?;
         let id = TaskId::from_bytes([1; 16]);
         let server = engine
-            .server_opened(Time::ZERO, entity.clone(), vec![TaskKind::named("work")])
+            .agent_connected(Time::ZERO, entity.clone(), vec![TaskKind::named("work")])
             .ok_or("no server")?;
-        assert!(matches!(engine.poll_output(), Some(Output::Server { .. })));
-        engine.server_update(
+        assert!(matches!(engine.poll_output(), Some(Output::Agent { .. })));
+        engine.agent_update(
             Time::ZERO,
             CallId(2),
             server,
@@ -301,7 +301,7 @@ mod tests {
         backend.put(&pending).await?;
         let mut engine = restore(&mut backend, owner).await?;
         let server = engine
-            .server_opened(
+            .agent_connected(
                 Time::ZERO,
                 EntityId::new("entity")?,
                 vec![TaskKind::named("test")],
@@ -313,7 +313,7 @@ mod tests {
         let wrong: TableDefinition<'_, u64, u64> = TableDefinition::new("tasks_by_entity");
         write.open_table(wrong)?;
         write.commit()?;
-        engine.server_update(
+        engine.agent_update(
             Time::ZERO,
             CallId(1),
             server,

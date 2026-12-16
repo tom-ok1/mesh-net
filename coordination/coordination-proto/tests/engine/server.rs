@@ -6,26 +6,26 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
     let mut task = pending()?;
     let id = eid("e")?;
     let first = e
-        .server_opened(at(0), id.clone(), vec![KIND])
+        .agent_connected(at(0), id.clone(), vec![KIND])
         .ok_or("missing server")?;
-    assert_eq!(e.task_server(&id, KIND), Some(&first));
-    assert!(e.server_opened(at(1), id.clone(), vec![KIND]).is_none());
-    e.server_closed(at(2), &first);
-    assert!(e.task_server(&id, KIND).is_none());
+    assert_eq!(e.agent_for(&id, KIND), Some(&first));
+    assert!(e.agent_connected(at(1), id.clone(), vec![KIND]).is_none());
+    e.agent_disconnected(at(2), &first);
+    assert!(e.agent_for(&id, KIND).is_none());
     let mut author = engine(1);
     for (topic, bytes) in published(&mut e) {
         author.handle_published(at(2), node(2), &topic, &bytes);
     }
     assert!(author.entity(at(2), &id).unwrap().entity.accepts.is_empty());
     let second = e
-        .server_opened(at(3), id.clone(), vec![KIND])
+        .agent_connected(at(3), id.clone(), vec![KIND])
         .ok_or("missing replacement")?;
     assert_ne!(first, second);
-    e.server_closed(at(4), &first);
+    e.agent_disconnected(at(4), &first);
     assert!(outputs(&mut e).is_empty());
-    assert_eq!(e.task_server(&id, KIND), Some(&second));
+    assert_eq!(e.agent_for(&id, KIND), Some(&second));
     assert!(
-        e.task_server(&id, coordination_proto::TaskKind::named("other"))
+        e.agent_for(&id, coordination_proto::TaskKind::named("other"))
             .is_none()
     );
     assert_eq!(
@@ -33,8 +33,8 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         coordination_proto::TaskState::Pending
     );
     task.update(RUNNING, vec![])?;
-    e.server_closed(at(5), &second);
-    assert!(e.task_server(&id, KIND).is_none());
+    e.agent_disconnected(at(5), &second);
+    assert!(e.agent_for(&id, KIND).is_none());
     assert_eq!(read(&task)?.view().unwrap().state, RUNNING);
     Ok(())
 }

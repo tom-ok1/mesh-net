@@ -9,8 +9,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    Cause, CoordinationHandle, EntityId, EntityKind, Error, NewTask, Outcome, RawServer,
-    ServerEvent, TaskKind, TaskState, TaskView, UpdateError,
+    AgentEvent, Cause, CoordinationHandle, EntityId, EntityKind, Error, NewTask, Outcome,
+    RawServer, TaskKind, TaskState, TaskView, UpdateError,
 };
 use messaging_link_memory::Air;
 use messaging_node::start_with_static;
@@ -51,7 +51,7 @@ where
 
 async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
     match server.next().await {
-        Some(ServerEvent::Offered(task)) => Ok(task),
+        Some(AgentEvent::Offered(task)) => Ok(task),
         other => Err(format!("expected an offer, got {other:?}").into()),
     }
 }
@@ -123,7 +123,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
         m.cancel_task(created.key()).await?;
         assert_eq!(
             server.next().await,
-            Some(ServerEvent::CancelRequested(created.id))
+            Some(AgentEvent::CancelRequested(created.id))
         );
         let ended = server
             .update(
@@ -173,7 +173,7 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         assert_eq!(record.entity.body, b"on");
 
         let mut later = m.serve_raw(&pump, vec![FILL]).await?;
-        let Some(ServerEvent::Recover(recovered)) = later.next().await else {
+        let Some(AgentEvent::Recover(recovered)) = later.next().await else {
             return Err("no recovery on reconnect".into());
         };
         assert_eq!(recovered.id, offer.id);
@@ -395,7 +395,7 @@ async fn blocked_start_allows_mesh_publish_and_replacement_only_recovers_after_c
         );
         assert_eq!(m.tasks().await?[0].state, TaskState::Pending);
         resume.notify_one();
-        let Some(ServerEvent::Recover(view)) = replacement.next().await else {
+        let Some(AgentEvent::Recover(view)) = replacement.next().await else {
             return Err("expected Recover".into());
         };
         assert_eq!((view.id, view.state), (task.id, TaskState::Running));

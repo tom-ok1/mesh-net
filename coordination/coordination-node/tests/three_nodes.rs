@@ -157,7 +157,7 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         let task = ma
             .create_task(&pump, Duration::from_secs(30), &Start { litres: 5 })
             .await?;
-        let Some(coordination_node::ServerEvent::Offered(offered)) = server.next().await else {
+        let Some(coordination_node::AgentEvent::Offered(offered)) = server.next().await else {
             return Err("missing offer".into());
         };
         assert_eq!(offered.id, task.view.id);
@@ -364,7 +364,7 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
         let mut got = Vec::new();
         for _ in &want {
             let event = tokio::time::timeout(DEADLINE, server.next()).await?;
-            let Some(coordination_node::ServerEvent::Offered(t)) = event else {
+            let Some(coordination_node::AgentEvent::Offered(t)) = event else {
                 return Err("missing offer".into());
             };
             got.push(t.id);

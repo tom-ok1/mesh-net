@@ -14,11 +14,11 @@ use prost::Message;
 mod author;
 mod entities;
 pub use entities::Entities;
+mod agents;
 mod owner;
-mod server;
+pub use agents::{AgentEvent, AgentSessionId};
 pub use author::{CallId, RequestTag, RequestTrace, TaskObservation};
 pub use owner::{StoreOp, StoreResult};
-pub use server::{ServerEvent, ServerId};
 
 pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -116,9 +116,9 @@ pub enum Output {
     },
     Event(Event),
     Diagnostic(Diagnostic),
-    Server {
-        server: ServerId,
-        event: ServerEvent,
+    Agent {
+        session: AgentSessionId,
+        event: AgentEvent,
     },
     Notify {
         author: NodeId,
@@ -258,7 +258,7 @@ pub struct Engine {
 
     owner: owner::TaskOwner,
     author: author::TaskAuthor,
-    servers: server::Servers,
+    agents: agents::Agents,
     effects: Effects,
 }
 #[derive(Default)]
@@ -283,7 +283,7 @@ impl Engine {
 
             owner: owner::TaskOwner::new(me, wall_clock_ms),
             author: author::TaskAuthor::new(me),
-            servers: server::Servers::new(seed),
+            agents: agents::Agents::new(seed),
             effects: Effects::default(),
         }
     }

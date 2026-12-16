@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
-use crate::raw::{Link, RawServer, RawTask, ServerEvent, create_raw, wait_for_record};
+use crate::raw::{AgentEvent, Link, RawServer, RawTask, create_raw, wait_for_record};
 use crate::{CoordinationHandle, Error, Seen, TARGET, seen_published};
 
 pub struct Running<T: TaskType> {
@@ -280,9 +280,9 @@ async fn run_server(
             }
             event = server.next() => {
                 let (view, callbacks) = match event {
-                    Some(ServerEvent::Offered(view)) => (view, &handlers),
-                    Some(ServerEvent::Recover(view)) => (view, &recovery),
-                    Some(ServerEvent::CancelRequested(id)) => {
+                    Some(AgentEvent::Offered(view)) => (view, &handlers),
+                    Some(AgentEvent::Recover(view)) => (view, &recovery),
+                    Some(AgentEvent::CancelRequested(id)) => {
                         if let Some(cancel) = cancels.get(&id) {
                             cancel.send_replace(true);
                         }

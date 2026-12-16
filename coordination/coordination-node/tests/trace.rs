@@ -1320,7 +1320,7 @@ async fn next_offer(
     server: &mut coordination_node::RawServer,
 ) -> Option<coordination_node::TaskView> {
     match server.next().await? {
-        coordination_node::ServerEvent::Offered(v) => Some(v),
+        coordination_node::AgentEvent::Offered(v) => Some(v),
         _ => None,
     }
 }

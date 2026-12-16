@@ -21,7 +21,7 @@ pub use coordination_proto::{
     PublishError, SubscribeError, TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView,
     UpdateError, accepts, decode_body, encode_body,
 };
-use coordination_proto::{Engine, Output, ServerId, StoreOp, StoreResult};
+use coordination_proto::{AgentSessionId, Engine, Output, StoreOp, StoreResult};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
@@ -37,7 +37,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
 use crate::raw::Release;
-pub use crate::raw::{RawServer, RawTask, RawTaskClient, ServerEvent};
+pub use crate::raw::{AgentEvent, RawServer, RawTask, RawTaskClient};
 use crate::sys::Clock;
 use crate::traces::Traces;
 pub use crate::typed::{
@@ -204,7 +204,7 @@ pub fn start_on(
             messaging,
             events,
             closed,
-            servers: BTreeMap::new(),
+            agents: BTreeMap::new(),
             traces,
         };
         driver
@@ -280,7 +280,7 @@ impl Drop for Open {
 #[derive(Debug)]
 enum Closed {
     Subscription(Pattern),
-    Server(ServerId),
+    Agent(AgentSessionId),
 }
 
 impl Subscription {
@@ -613,15 +613,15 @@ enum Command {
     Serve {
         id: EntityId,
         kinds: Vec<TaskKind>,
-        reply: Reply<Result<OpenedServer, Error>>,
+        reply: Reply<Result<OpenedAgent, Error>>,
     },
     PublishServed {
-        server: ServerId,
+        session: AgentSessionId,
         entity: NewEntity,
         reply: Reply<Result<EntityRecord, PublishError>>,
     },
-    ServerUpdate {
-        server: ServerId,
+    AgentUpdate {
+        session: AgentSessionId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
@@ -629,9 +629,9 @@ enum Command {
     },
 }
 
-struct OpenedServer {
-    server: ServerId,
-    offers: mpsc::UnboundedReceiver<ServerEvent>,
+struct OpenedAgent {
+    session: AgentSessionId,
+    offers: mpsc::UnboundedReceiver<AgentEvent>,
     release: Release,
 }
 
@@ -655,7 +655,7 @@ impl fmt::Debug for Command {
             Command::Peering { .. } => "Peering",
             Command::Serve { .. } => "Serve",
             Command::PublishServed { .. } => "PublishServed",
-            Command::ServerUpdate { .. } => "ServerUpdate",
+            Command::AgentUpdate { .. } => "AgentUpdate",
         })
     }
 }
@@ -676,7 +676,7 @@ struct Driver {
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
-    servers: BTreeMap<ServerId, mpsc::UnboundedSender<ServerEvent>>,
+    agents: BTreeMap<AgentSessionId, mpsc::UnboundedSender<AgentEvent>>,
     traces: Traces,
 }
 
@@ -761,9 +761,9 @@ impl Driver {
     fn close(&mut self, closed: Closed) {
         match closed {
             Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
-            Closed::Server(server) => {
-                self.servers.remove(&server);
-                self.engine.server_closed(self.clock.now(), &server);
+            Closed::Agent(session) => {
+                self.agents.remove(&session);
+                self.engine.agent_disconnected(self.clock.now(), &session);
             }
         }
     }
@@ -773,17 +773,17 @@ impl Driver {
         now: coordination_proto::Time,
         id: &EntityId,
         kinds: Vec<TaskKind>,
-    ) -> Result<OpenedServer, Error> {
-        let server = self
+    ) -> Result<OpenedAgent, Error> {
+        let session = self
             .engine
-            .server_opened(now, id.clone(), kinds)
+            .agent_connected(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::unbounded_channel();
-        self.servers.insert(server.clone(), offers);
+        self.agents.insert(session.clone(), offers);
 
-        Ok(OpenedServer {
-            release: Release::new(server.clone(), self.closed.clone()),
-            server,
+        Ok(OpenedAgent {
+            release: Release::new(session.clone(), self.closed.clone()),
+            session,
             offers: received,
         })
     }
@@ -851,14 +851,14 @@ impl Driver {
                 drop(reply.send(self.serve(now, &id, kinds)));
             }
             Command::PublishServed {
-                server,
+                session,
                 entity,
                 reply,
             } => {
-                drop(reply.send(self.engine.publish_served(now, &server, entity)));
+                drop(reply.send(self.engine.publish_served(now, &session, entity)));
             }
-            Command::ServerUpdate {
-                server,
+            Command::AgentUpdate {
+                session,
                 id,
                 state,
                 detail,
@@ -867,7 +867,7 @@ impl Driver {
                 let call = self.tasks.call();
                 self.tasks.updates.insert(call, reply);
                 self.engine
-                    .server_update(now, call, server, id, state, detail);
+                    .agent_update(now, call, session, id, state, detail);
             }
         }
     }
@@ -886,11 +886,11 @@ impl Driver {
                 Output::Notify { author, payload } => {
                     drop(self.messaging.notify(author, None, payload));
                 }
-                Output::Server { server, event } => {
-                    if let ServerEvent::Offered(view) = &event {
+                Output::Agent { session, event } => {
+                    if let AgentEvent::Offered(view) = &event {
                         self.traces.offered(view);
                     }
-                    if let Some(tx) = self.servers.get(&server) {
+                    if let Some(tx) = self.agents.get(&session) {
                         drop(tx.send(event));
                     }
                 }

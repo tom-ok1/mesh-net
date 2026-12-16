@@ -1,6 +1,6 @@
 use super::{
-    CallId, Effects, Engine, Entities, Event, Output, ServerEvent, ServerId, TaskView, UpdateError,
-    author::TaskAuthor, server::Servers,
+    AgentEvent, AgentSessionId, CallId, Effects, Engine, Entities, Event, Output, TaskView,
+    UpdateError, agents::Agents, author::TaskAuthor,
 };
 use crate::lifecycle::{CANCEL, Fault, GET, LIST, PREFIX, RUN, Record, Request, Response};
 use crate::{EntityId, TaskId, TaskState, Time};
@@ -65,7 +65,7 @@ struct Query {
 #[derive(Debug)]
 struct Update {
     call: CallId,
-    server: ServerId,
+    session: AgentSessionId,
     id: TaskId,
     state: TaskState,
     detail: Vec<u8>,
@@ -86,7 +86,7 @@ struct Commit {
     record: Record,
     view: TaskView,
     change: Change,
-    previous: Option<ServerId>,
+    previous: Option<AgentSessionId>,
     receipt: Receipt,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ enum Change {
 
 struct OwnerContext<'a> {
     entities: &'a Entities,
-    servers: &'a Servers,
+    agents: &'a Agents,
     author: &'a mut TaskAuthor,
     effects: &'a mut Effects,
 }
@@ -111,7 +111,7 @@ impl Engine {
             &mut self.owner,
             OwnerContext {
                 entities: &self.entities,
-                servers: &self.servers,
+                agents: &self.agents,
                 author: &mut self.author,
                 effects: &mut self.effects,
             },
@@ -163,11 +163,11 @@ impl Engine {
             }),
         );
     }
-    pub fn server_update(
+    pub fn agent_update(
         &mut self,
         now: Time,
         call: CallId,
-        server: ServerId,
+        session: AgentSessionId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
@@ -178,7 +178,7 @@ impl Engine {
             now,
             Work::Update(Update {
                 call,
-                server,
+                session,
                 id,
                 state,
                 detail,
@@ -286,9 +286,9 @@ impl TaskOwner {
     pub(super) fn handoff(
         &self,
         now: Time,
-        servers: &Servers,
+        agents: &Agents,
         effects: &mut Effects,
-        server: &ServerId,
+        session: &AgentSessionId,
     ) {
         for record in self.active.values() {
             let Some(view) = record.view() else { continue };
@@ -296,17 +296,17 @@ impl TaskOwner {
                 continue;
             }
             if matches!(&self.pending,Some(InFlight::Put(plan)) if plan.view.id==view.id)
-                || servers.task_server(&view.assignee, view.kind) != Some(server)
+                || agents.agent_for(&view.assignee, view.kind) != Some(session)
             {
                 continue;
             }
             let event = if view.state == TaskState::Running {
-                ServerEvent::Recover(view)
+                AgentEvent::Recover(view)
             } else {
-                ServerEvent::Offered(view)
+                AgentEvent::Offered(view)
             };
-            effects.outputs.push_back(Output::Server {
-                server: server.clone(),
+            effects.outputs.push_back(Output::Agent {
+                session: session.clone(),
                 event,
             });
         }
@@ -481,8 +481,8 @@ impl TaskOwner {
         let (record, changed) = if q.op == RUN {
             if existing.is_none()
                 && ctx
-                    .servers
-                    .task_server(
+                    .agents
+                    .agent_for(
                         &EntityId::new(q.entity.clone()).map_err(|_| Fault::Invalid)?,
                         crate::TaskKind::from_raw(q.kind),
                     )
@@ -514,7 +514,7 @@ impl TaskOwner {
         let old = record.view().ok_or(UpdateError::UnknownTask)?;
         if old.id != update.id
             || old.owner != self.me
-            || ctx.servers.task_server(&old.assignee, old.kind) != Some(&update.server)
+            || ctx.agents.agent_for(&old.assignee, old.kind) != Some(&update.session)
         {
             return Err(UpdateError::UnknownTask);
         }
@@ -561,7 +561,7 @@ impl TaskOwner {
                     stored.detail.clear();
                     stored.feedback_seq = 0;
                 }
-                let previous = ctx.servers.task_server(&view.assignee, view.kind).cloned();
+                let previous = ctx.agents.agent_for(&view.assignee, view.kind).cloned();
                 let plan = Commit {
                     record,
                     view,
@@ -581,7 +581,7 @@ impl TaskOwner {
             previous,
             change,
         } = plan;
-        let replaced = previous.as_ref() != ctx.servers.task_server(&view.assignee, view.kind);
+        let replaced = previous.as_ref() != ctx.agents.agent_for(&view.assignee, view.kind);
         if !success {
             if replaced && !matches!(receipt, Receipt::Expiration) {
                 self.redeliver(ctx, view.id);
@@ -608,16 +608,16 @@ impl TaskOwner {
 impl TaskOwner {
     fn redeliver(&mut self, ctx: &mut OwnerContext<'_>, id: TaskId) {
         if let Some(view) = self.active_task(id).and_then(Record::view)
-            && let Some(server) = ctx.servers.task_server(&view.assignee, view.kind).cloned()
+            && let Some(session) = ctx.agents.agent_for(&view.assignee, view.kind).cloned()
         {
             let event = if view.state == TaskState::Running {
-                ServerEvent::Recover(view)
+                AgentEvent::Recover(view)
             } else {
-                ServerEvent::Offered(view)
+                AgentEvent::Offered(view)
             };
             ctx.effects
                 .outputs
-                .push_back(Output::Server { server, event });
+                .push_back(Output::Agent { session, event });
         }
     }
     fn publish_commit(
@@ -637,19 +637,19 @@ impl TaskOwner {
                 payload,
             });
         }
-        let server = ctx.servers.task_server(&view.assignee, view.kind).cloned();
-        match (change, view.state, server) {
-            (Change::Created, TaskState::Pending, Some(server)) => {
-                ctx.effects.outputs.push_back(Output::Server {
-                    server,
-                    event: ServerEvent::Offered(view.clone()),
+        let session = ctx.agents.agent_for(&view.assignee, view.kind).cloned();
+        match (change, view.state, session) {
+            (Change::Created, TaskState::Pending, Some(session)) => {
+                ctx.effects.outputs.push_back(Output::Agent {
+                    session,
+                    event: AgentEvent::Offered(view.clone()),
                 });
             }
             (Change::Cancel, TaskState::Running, target) => {
-                if let Some(server) = target {
-                    ctx.effects.outputs.push_back(Output::Server {
-                        server,
-                        event: ServerEvent::CancelRequested(view.id),
+                if let Some(session) = target {
+                    ctx.effects.outputs.push_back(Output::Agent {
+                        session,
+                        event: AgentEvent::CancelRequested(view.id),
                     });
                 }
                 ctx.effects.event(Event::TaskCancelRequested(view.clone()));

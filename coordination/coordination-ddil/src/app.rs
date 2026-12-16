@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, EntityId, EntityKind, Error, Event, NewTask, NodeId, Outcome, Pattern,
-    RawServer, ServerEvent, Subscription, TaskId, TaskKey, TaskKind, TaskState, TaskView, Watch,
+    AgentEvent, CoordinationHandle, EntityId, EntityKind, Error, Event, NewTask, NodeId, Outcome,
+    Pattern, RawServer, Subscription, TaskId, TaskKey, TaskKind, TaskState, TaskView, Watch,
 };
 use futures_util::future::{Either, LocalBoxFuture, select_all};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -153,11 +153,11 @@ impl<R: Recorder> App<R> {
                 }
                 Heard::Offer(Some(event)) => {
                     match event {
-                        ServerEvent::Offered(task) => self.offered(task).await,
-                        ServerEvent::Recover(task) => {
+                        AgentEvent::Offered(task) => self.offered(task).await,
+                        AgentEvent::Recover(task) => {
                             self.record(What::Task(TaskEvent::Recovered, self.task(&task)));
                         }
-                        ServerEvent::CancelRequested(id) => {
+                        AgentEvent::CancelRequested(id) => {
                             if let Some((entity, _)) = self.work.remove(&id)
                                 && let Some(server) = self.servers.get(&entity)
                             {
@@ -551,10 +551,10 @@ enum Heard {
     Due,
     Response(Response),
     Event(Option<Event>),
-    Offer(Option<ServerEvent>),
+    Offer(Option<AgentEvent>),
 }
 
-async fn next_server(servers: &mut BTreeMap<EntityId, RawServer>) -> Option<ServerEvent> {
+async fn next_server(servers: &mut BTreeMap<EntityId, RawServer>) -> Option<AgentEvent> {
     if servers.is_empty() {
         return std::future::pending().await;
     }

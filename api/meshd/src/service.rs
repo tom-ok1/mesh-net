@@ -3,8 +3,8 @@ use std::pin::Pin;
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
 use coordination_node::{
-    CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId, RawServer,
-    RawTask, Record, ServerEvent, TaskId, TaskKey, TaskKind,
+    AgentEvent, CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId,
+    RawServer, RawTask, Record, TaskId, TaskKey, TaskKind,
 };
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
@@ -322,7 +322,7 @@ fn out_of_order(what: &str) -> Status {
 
 enum Heard {
     Client(Result<Option<pb::ServeRequest>, Status>),
-    Server(Option<ServerEvent>),
+    Server(Option<AgentEvent>),
 }
 
 type Answer = (Result<pb::ServeEvent, Status>, bool);
@@ -346,11 +346,11 @@ fn served(
             let (answer, last) = match heard {
                 Heard::Client(Ok(Some(message))) => answer(&server, kind, &names, message).await,
                 Heard::Client(Ok(None) | Err(_)) => break,
-                Heard::Server(Some(ServerEvent::Recover(view))) => (Ok(serve_event(ServeEvent::Recover(names.task(view)))),false),
-                Heard::Server(Some(ServerEvent::Offered(view))) => {
+                Heard::Server(Some(AgentEvent::Recover(view))) => (Ok(serve_event(ServeEvent::Recover(names.task(view)))),false),
+                Heard::Server(Some(AgentEvent::Offered(view))) => {
                     (Ok(serve_event(ServeEvent::Offered(names.task(view)))), false)
                 }
-                Heard::Server(Some(ServerEvent::CancelRequested(id))) => {
+                Heard::Server(Some(AgentEvent::CancelRequested(id))) => {
                     let asked = pb::CancelRequested { task_id: id.as_bytes().to_vec() };
                     (Ok(serve_event(ServeEvent::CancelRequested(asked))), false)
                 }

@@ -239,7 +239,7 @@ fn create_pending(e: &mut Engine, now: u64, budget: u64) -> TestResult<(Record, 
 #[test]
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() -> TestResult {
     let mut e = owner()?;
-    e.server_opened(at(0), eid("e")?, vec![KIND]).unwrap();
+    e.agent_connected(at(0), eid("e")?, vec![KIND]).unwrap();
     let (mut r, _) = create_pending(&mut e, 1, 9999)?;
     let key = r.view().unwrap().key();
     let deadline = r.deadline - 1000;
@@ -431,7 +431,7 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() -> T
 #[test]
 fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
     let mut e = owner()?;
-    let server = e.server_opened(at(0), eid("e")?, vec![KIND]).unwrap();
+    let server = e.agent_connected(at(0), eid("e")?, vec![KIND]).unwrap();
     let id = request().task_id()?;
     assert!(e.active_task(id).is_none());
     let (pending, out) = create_pending(&mut e, 10, 50)?;
@@ -441,15 +441,15 @@ fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
         out.iter()
             .filter(|o| matches!(
                 o,
-                Output::Server {
-                    event: coordination_proto::ServerEvent::Offered(_),
+                Output::Agent {
+                    event: coordination_proto::AgentEvent::Offered(_),
                     ..
                 }
             ))
             .count(),
         1
     );
-    e.server_update(at(11), CallId(1), server.clone(), id, RUNNING, vec![9]);
+    e.agent_update(at(11), CallId(1), server.clone(), id, RUNNING, vec![9]);
     let first = write(&mut e)?;
     assert_eq!(e.active_task(id), Some(&pending));
     e.store_completed(at(11), StoreResult::Failed)?;
@@ -463,7 +463,7 @@ fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
     assert_eq!(e.active_task(id), Some(&pending));
     assert_eq!(e.task(key).unwrap().state, TaskState::Pending);
     assert_eq!(e.poll_timeout(), Some(at(60)));
-    e.server_update(at(12), CallId(2), server, id, RUNNING, vec![9]);
+    e.agent_update(at(12), CallId(2), server, id, RUNNING, vec![9]);
     let stored = write(&mut e)?;
     assert_eq!(first, stored);
     assert!(stored.detail.is_empty());
@@ -480,12 +480,12 @@ fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
     let mut reopened = Engine::new(node(2), 1100, [2; 32]);
     reopened.restore_task(stored)?;
     reopened
-        .server_opened(at(1), eid("e")?, vec![KIND])
+        .agent_connected(at(1), eid("e")?, vec![KIND])
         .unwrap();
     assert!(matches!(
         outputs(&mut reopened).as_slice(),
-        [Output::Server {
-            event: coordination_proto::ServerEvent::Recover(_),
+        [Output::Agent {
+            event: coordination_proto::AgentEvent::Recover(_),
             ..
         }]
     ));
@@ -495,7 +495,7 @@ fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
 #[test]
 fn reopening_never_resets_the_pending_budget() -> TestResult {
     let mut e = owner()?;
-    e.server_opened(at(0), eid("e")?, vec![KIND]).unwrap();
+    e.agent_connected(at(0), eid("e")?, vec![KIND]).unwrap();
     let (persisted, _) = create_pending(&mut e, 5, 20)?;
     assert_eq!(persisted.deadline, 1025);
     let key = persisted.view().unwrap().key();
@@ -522,15 +522,17 @@ fn a_session_handoff_during_start_replays_the_commit_before_recovery() -> TestRe
     fn replay() -> TestResult<Vec<Output>> {
         let mut e = owner()?;
         let entity = eid("e")?;
-        let first = e.server_opened(at(0), entity.clone(), vec![KIND]).unwrap();
+        let first = e
+            .agent_connected(at(0), entity.clone(), vec![KIND])
+            .unwrap();
         let (pending, _) = create_pending(&mut e, 1, 1000)?;
         let id = pending.view().unwrap().id;
-        e.server_update(at(2), CallId(1), first.clone(), id, RUNNING, vec![]);
+        e.agent_update(at(2), CallId(1), first.clone(), id, RUNNING, vec![]);
         let start = write(&mut e)?;
         let running = start.view().unwrap();
         assert_eq!(running.state, RUNNING);
-        e.server_closed(at(3), &first);
-        let replacement = e.server_opened(at(4), entity, vec![KIND]).unwrap();
+        e.agent_disconnected(at(3), &first);
+        let replacement = e.agent_connected(at(4), entity, vec![KIND]).unwrap();
         let token = deliver(&mut e, 5, &get(), 100);
         assert_eq!(e.active_task(id), Some(&pending));
         let mut trace = outputs(&mut e);
@@ -542,14 +544,14 @@ fn a_session_handoff_during_start_replays_the_commit_before_recovery() -> TestRe
         let committed = outputs(&mut e);
         let deliveries: Vec<_> = committed
             .iter()
-            .filter(|o| matches!(o, Output::Server { .. }))
+            .filter(|o| matches!(o, Output::Agent { .. }))
             .cloned()
             .collect();
         assert_eq!(
             deliveries,
-            [Output::Server {
-                server: replacement,
-                event: coordination_proto::ServerEvent::Recover(running)
+            [Output::Agent {
+                session: replacement,
+                event: coordination_proto::AgentEvent::Recover(running)
             }]
         );
         assert_eq!(
@@ -570,7 +572,8 @@ fn a_session_handoff_during_start_replays_the_commit_before_recovery() -> TestRe
 fn failed_reads_lists_and_commits_only_fail_their_call() -> TestResult {
     let mut e = engine(2);
     let entity = eid("e")?;
-    e.server_opened(at(0), entity.clone(), vec![KIND]).unwrap();
+    e.agent_connected(at(0), entity.clone(), vec![KIND])
+        .unwrap();
     e.publish_entity(at(0), new_entity("e", 60_000, vec![KIND])?)?;
     outputs(&mut e);
     let me = e.node_id();
@@ -643,6 +646,29 @@ fn delayed_failures_do_not_starve_requests() -> TestResult {
         assert_eq!(
             retry.view().unwrap().id,
             coordination_proto::TaskId::from_bytes([1; 16])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_after_read_checks_only_new_tasks() -> TestResult {
+    for existing in [None, Some(done()?)] {
+        let mut e = owner()?;
+        e.agent_connected(at(0), eid("e")?, vec![KIND]).unwrap();
+        let token = deliver(&mut e, 59_999, &request(), 100);
+        assert_eq!(
+            outputs(&mut e),
+            [Output::Store(StoreOp::Get(request().task_id()?))]
+        );
+        e.store_completed(at(60_000), StoreResult::Loaded(existing.clone()))?;
+        let result = existing.map(|r| vec![r]).ok_or(Fault::Missing);
+        assert_eq!(
+            outputs(&mut e),
+            [Output::Respond {
+                token,
+                payload: Response::from(result).encode_to_vec()
+            }]
         );
     }
     Ok(())

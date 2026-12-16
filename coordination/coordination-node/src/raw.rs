@@ -9,27 +9,27 @@ use coordination_proto::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Closed, Command, CoordinationHandle, Error, Fault, Heard, OpenedServer, Record, ServerId,
+    AgentSessionId, Closed, Command, CoordinationHandle, Error, Fault, Heard, OpenedAgent, Record,
     Subscription, TaskKey, Watch,
 };
 
-pub use coordination_proto::ServerEvent;
+pub use coordination_proto::AgentEvent;
 
 #[derive(Debug)]
 pub(crate) struct Release {
-    id: ServerId,
+    id: AgentSessionId,
     closed: mpsc::UnboundedSender<Closed>,
 }
 
 impl Release {
-    pub(crate) fn new(id: ServerId, closed: mpsc::UnboundedSender<Closed>) -> Self {
+    pub(crate) fn new(id: AgentSessionId, closed: mpsc::UnboundedSender<Closed>) -> Self {
         Self { id, closed }
     }
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
-        drop(self.closed.send(Closed::Server(self.id.clone())));
+        drop(self.closed.send(Closed::Agent(self.id.clone())));
     }
 }
 
@@ -37,15 +37,15 @@ impl Drop for Release {
 pub(crate) struct Link {
     commands: mpsc::WeakSender<Command>,
     node_id: crate::NodeId,
-    server: ServerId,
+    session: AgentSessionId,
 }
 
 impl Link {
-    fn new(handle: &CoordinationHandle, server: ServerId) -> Self {
+    fn new(handle: &CoordinationHandle, session: AgentSessionId) -> Self {
         Self {
             commands: handle.commands.downgrade(),
             node_id: handle.node_id,
-            server,
+            session,
         }
     }
 
@@ -63,10 +63,10 @@ impl Link {
         state: TaskState,
         detail: Vec<u8>,
     ) -> Result<TaskView, Error> {
-        let server = self.server.clone();
+        let session = self.session.clone();
         self.handle()?
-            .ask(|reply| Command::ServerUpdate {
-                server,
+            .ask(|reply| Command::AgentUpdate {
+                session,
                 id,
                 state,
                 detail,
@@ -79,7 +79,7 @@ impl Link {
     pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
         self.handle()?
             .ask(|reply| Command::PublishServed {
-                server: self.server.clone(),
+                session: self.session.clone(),
                 entity,
                 reply,
             })
@@ -92,7 +92,7 @@ pub struct RawServer {
     id: EntityId,
     kinds: Vec<TaskKind>,
     link: Link,
-    offers: mpsc::UnboundedReceiver<ServerEvent>,
+    offers: mpsc::UnboundedReceiver<AgentEvent>,
     _release: Release,
 }
 
@@ -116,7 +116,7 @@ impl RawServer {
         &self.kinds
     }
 
-    pub async fn next(&mut self) -> Option<ServerEvent> {
+    pub async fn next(&mut self) -> Option<AgentEvent> {
         self.offers.recv().await
     }
 
@@ -297,8 +297,8 @@ impl CoordinationHandle {
         kinds.sort_unstable();
         kinds.dedup();
         let (entity, accepts) = (id.clone(), kinds.clone());
-        let OpenedServer {
-            server,
+        let OpenedAgent {
+            session,
             offers,
             release,
         } = self
@@ -311,7 +311,7 @@ impl CoordinationHandle {
         Ok(RawServer {
             id: id.clone(),
             kinds,
-            link: Link::new(self, server),
+            link: Link::new(self, session),
             offers,
             _release: release,
         })

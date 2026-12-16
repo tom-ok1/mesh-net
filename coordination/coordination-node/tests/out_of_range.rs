@@ -136,7 +136,7 @@ async fn offered(server: &mut coordination_node::RawServer, within: Duration) ->
         .ok()
         .flatten()
         .and_then(|e| match e {
-            coordination_node::ServerEvent::Offered(t) => Some(t),
+            coordination_node::AgentEvent::Offered(t) => Some(t),
             _ => None,
         })
 }

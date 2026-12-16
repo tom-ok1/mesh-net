@@ -6,14 +6,14 @@ use super::{Engine, EntityRecord, NewEntity, PublishError, TaskView};
 use crate::types::{EntityId, TaskId, TaskKind, Time};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ServerId {
+pub struct AgentSessionId {
     entity: EntityId,
     generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ServerEvent {
+pub enum AgentEvent {
     Offered(TaskView),
     Recover(TaskView),
     CancelRequested(TaskId),
@@ -21,17 +21,17 @@ pub enum ServerEvent {
 
 #[derive(Debug, Clone)]
 struct Registration {
-    id: ServerId,
+    id: AgentSessionId,
     kinds: Vec<TaskKind>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Servers {
+pub(super) struct Agents {
     active: BTreeMap<EntityId, Registration>,
     generation: u64,
 }
 
-impl Servers {
+impl Agents {
     pub(super) fn new(seed: [u8; 32]) -> Self {
         let mut generation = DefaultHasher::new();
         seed.hash(&mut generation);
@@ -45,27 +45,27 @@ impl Servers {
         self.active.contains_key(entity)
     }
 
-    fn current(&self, server: &ServerId) -> bool {
+    fn current(&self, session: &AgentSessionId) -> bool {
         self.active
-            .get(&server.entity)
-            .is_some_and(|r| r.id == *server)
+            .get(&session.entity)
+            .is_some_and(|r| r.id == *session)
     }
 }
 
-impl Servers {
+impl Agents {
     #[must_use]
-    pub(super) fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
+    pub(super) fn agent_for(&self, entity: &EntityId, kind: TaskKind) -> Option<&AgentSessionId> {
         self.active
             .get(entity)
             .filter(|s| s.kinds.contains(&kind))
             .map(|s| &s.id)
     }
-    fn open(&mut self, entity: EntityId, kinds: Vec<TaskKind>) -> Option<ServerId> {
+    fn open(&mut self, entity: EntityId, kinds: Vec<TaskKind>) -> Option<AgentSessionId> {
         if self.contains(&entity) {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
-        let id = ServerId {
+        let id = AgentSessionId {
             entity: entity.clone(),
             generation: self.generation,
         };
@@ -80,53 +80,53 @@ impl Servers {
         Some(id)
     }
 
-    fn close(&mut self, server: &ServerId) -> bool {
-        self.current(server) && self.active.remove(&server.entity).is_some()
+    fn close(&mut self, session: &AgentSessionId) -> bool {
+        self.current(session) && self.active.remove(&session.entity).is_some()
     }
     fn capabilities(
         &self,
-        server: &ServerId,
+        session: &AgentSessionId,
         entity: &EntityId,
     ) -> Result<Vec<TaskKind>, PublishError> {
         self.active
             .get(entity)
-            .filter(|r| r.id == *server)
+            .filter(|r| r.id == *session)
             .map(|r| r.kinds.clone())
             .ok_or(PublishError::InvalidSession)
     }
 }
 impl Engine {
     #[must_use]
-    pub fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
-        self.servers.task_server(entity, kind)
+    pub fn agent_for(&self, entity: &EntityId, kind: TaskKind) -> Option<&AgentSessionId> {
+        self.agents.agent_for(entity, kind)
     }
-    pub fn server_opened(
+    pub fn agent_connected(
         &mut self,
         now: Time,
         entity: EntityId,
         kinds: Vec<TaskKind>,
-    ) -> Option<ServerId> {
-        let id = self.servers.open(entity, kinds)?;
+    ) -> Option<AgentSessionId> {
+        let id = self.agents.open(entity, kinds)?;
         self.owner
-            .handoff(now, &self.servers, &mut self.effects, &id);
+            .handoff(now, &self.agents, &mut self.effects, &id);
         Some(id)
     }
     pub fn publish_served(
         &mut self,
         now: Time,
-        server: &ServerId,
+        session: &AgentSessionId,
         mut entity: NewEntity,
     ) -> Result<EntityRecord, PublishError> {
-        entity.accepts = self.servers.capabilities(server, &entity.id)?;
+        entity.accepts = self.agents.capabilities(session, &entity.id)?;
         self.publish_entity(now, entity)
     }
 
-    pub fn server_closed(&mut self, now: Time, server: &ServerId) {
-        if !self.servers.close(server) {
+    pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) {
+        if !self.agents.close(session) {
             return;
         }
 
-        if let Some(r) = self.entity(now, &server.entity)
+        if let Some(r) = self.entity(now, &session.entity)
             && r.owner == self.me
             && !r.entity.accepts.is_empty()
         {

@@ -1,7 +1,7 @@
 mod members;
 use coordination_node::{
-    EntityId, EntityKind, EntityType, Fault, MemoryTaskStore, NewTask, NodeId, Outcome, Record,
-    Running, ServerEvent, StartedOn, StoreError, TaskId, TaskKey, TaskKind, TaskState, TaskStore,
+    AgentEvent, EntityId, EntityKind, EntityType, Fault, MemoryTaskStore, NewTask, NodeId, Outcome,
+    Record, Running, StartedOn, StoreError, TaskId, TaskKey, TaskKind, TaskState, TaskStore,
     TaskType, accepts, start_on,
 };
 use coordination_proto::lifecycle::Response;
@@ -207,7 +207,7 @@ async fn raw_follower_should_reconcile_after_lag_and_cache_eviction() {
         let c = m.task_client_raw(&e).await.unwrap();
         let mut job = c.create(K, TTL, vec![]).await.unwrap();
         assert_eq!(job.next().await.unwrap().state, TaskState::Pending);
-        assert!(matches!(s.next().await, Some(ServerEvent::Offered(_))));
+        assert!(matches!(s.next().await, Some(AgentEvent::Offered(_))));
         s.update(job.id(), TaskState::Running, vec![])
             .await
             .unwrap();
@@ -381,7 +381,7 @@ async fn review_transient_expiry_failure_keeps_other_entities_available() {
         assert_eq!(other.state, TaskState::Pending);
         drop(s);
         let mut replacement = m.serve_raw(&e, vec![K]).await.unwrap();
-        assert_eq!(replacement.next().await, Some(ServerEvent::Offered(other)));
+        assert_eq!(replacement.next().await, Some(AgentEvent::Offered(other)));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), replacement.next())
                 .await
@@ -436,7 +436,7 @@ async fn review_running_work_is_never_classified_as_unexecuted() {
         let mut job = new_task(e.clone(), TTL);
         job.spec = PriorJob { bytes: vec![255] }.encode_to_vec();
         let v = m.create_task_raw(job).await.unwrap();
-        let Some(ServerEvent::Offered(offer)) = s.next().await else {
+        let Some(AgentEvent::Offered(offer)) = s.next().await else {
             panic!()
         };
         assert_eq!(
