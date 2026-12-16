@@ -9,11 +9,11 @@ use crate::common::*;
 
 #[test]
 fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> TestResult {
-    let mut owner = engine(2)?;
+    let mut owner = engine(2);
     owner.publish_entity(at(0), new_entity("e", 600_000, vec![KIND])?)?;
     let (_, entity) = published(&mut owner).remove(0);
 
-    let mut author = engine(1)?;
+    let mut author = engine(1);
     let channel = Some(ChannelId::from_bytes([1; 16]));
     author.handle_event(
         at(0),
@@ -44,9 +44,9 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> 
 }
 
 #[test]
-fn a_lower_id_takes_an_entity_and_the_other_publish_fails() -> TestResult {
-    let mut low = engine(1)?;
-    let mut high = engine(2)?;
+fn a_lower_id_takes_an_entity_and_the_other_publish_fails() {
+    let mut low = engine(1);
+    let mut high = engine(2);
     high.publish_entity(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
         .unwrap();
     low.publish_entity(at(0), new_entity("x", 10_000, Vec::new()).unwrap())
@@ -70,13 +70,12 @@ fn a_lower_id_takes_an_entity_and_the_other_publish_fails() -> TestResult {
         Err(PublishError::OwnedElsewhere(node(1)))
     );
     assert_eq!(low.counters().entities_dropped, 1);
-    Ok(())
 }
 
 #[test]
 fn an_entity_that_loses_names_its_publisher_both_versions_and_why() -> TestResult {
-    let mut low = engine(1)?;
-    let mut high = engine(2)?;
+    let mut low = engine(1);
+    let mut high = engine(2);
     let first = high.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
     let second = high.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
     let mine = low.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
@@ -97,7 +96,7 @@ fn an_entity_that_loses_names_its_publisher_both_versions_and_why() -> TestResul
         })
     );
 
-    let mut reader = engine(3)?;
+    let mut reader = engine(3);
     for (t, p) in publishes.iter().rev() {
         reader.handle_published(at(1), node(2), t, p);
     }
@@ -115,9 +114,9 @@ fn an_entity_that_loses_names_its_publisher_both_versions_and_why() -> TestResul
 }
 
 #[test]
-fn an_expired_record_is_forgotten_and_taken_by_anyone() -> TestResult {
-    let mut low = engine(1)?;
-    let mut high = engine(2)?;
+fn an_expired_record_is_forgotten_and_taken_by_anyone() {
+    let mut low = engine(1);
+    let mut high = engine(2);
     low.publish_entity(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
         .unwrap();
     for (t, p) in published(&mut low) {
@@ -136,16 +135,15 @@ fn an_expired_record_is_forgotten_and_taken_by_anyone() -> TestResult {
         high.publish_entity(at(1_000), new_entity("x", 1_000, Vec::new()).unwrap())
             .is_ok()
     );
-    Ok(())
 }
 
 #[test]
-fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock() -> TestResult {
-    let mut owner = engine(2)?;
+fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock() {
+    let mut owner = engine(2);
     owner
         .publish_entity(at(0), new_entity("x", 1_000, Vec::new()).unwrap())
         .unwrap();
-    let mut receiver = engine(1)?;
+    let mut receiver = engine(1);
     for (t, p) in published(&mut owner) {
         receiver.handle_published(at(500), node(2), &t, &p);
     }
@@ -166,13 +164,12 @@ fn a_record_expires_its_lifetime_after_it_arrived_by_the_receiving_nodes_clock()
         })]
     );
     assert!(receiver.entity(at(1_500), &id).is_none());
-    Ok(())
 }
 
 #[test]
-fn a_deletion_keeps_its_owner_and_its_accepted_kinds() -> TestResult {
+fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     let mut e = owner().unwrap();
-    let mut author = engine(1)?;
+    let mut author = engine(1);
     let mut gone = new_entity("e", 600_000, vec![KIND]).unwrap();
     gone.live = false;
     e.publish_entity(at(1), gone).unwrap();
@@ -188,7 +185,6 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() -> TestResult {
         .unwrap();
     assert!(created);
     assert_eq!(task.view().unwrap().state, TaskState::Pending);
-    Ok(())
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -247,7 +243,7 @@ fn mesh_subscriptions(out: &[Output]) -> Vec<Output> {
 
 #[test]
 fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult {
-    let mut owner = bare(2)?;
+    let mut owner = bare(2);
     owner.publish_entity(at(0), new_entity("drone-a", 10_000, vec![KIND])?)?;
     let sent = published(&mut owner);
     let [(t, payload)] = sent.as_slice() else {
@@ -259,7 +255,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
     };
     assert_eq!(entity.accepts, vec![KIND]);
 
-    let mut reader = bare(1)?;
+    let mut reader = bare(1);
     reader.subscribe(pattern("**")?)?;
     reader.handle_published(at(0), node(2), &topic("drone-b")?, payload);
     let record = reader.entity(at(0), &eid("drone-b")?).ok_or("not held")?;
@@ -270,7 +266,7 @@ fn an_entity_is_published_on_its_id_and_its_envelope_names_no_id() -> TestResult
 
 #[test]
 fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
-    let mut e = bare(1)?;
+    let mut e = bare(1);
     e.subscribe(pattern("drone**")?)?;
     e.subscribe(pattern("drone**")?)?;
     e.subscribe(pattern("car-a")?)?;
@@ -296,7 +292,7 @@ fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
 
 #[test]
 fn the_65th_subscribed_pattern_is_refused() -> TestResult {
-    let mut e = bare(1)?;
+    let mut e = bare(1);
     for i in 0..MAX_SUBSCRIPTIONS {
         e.subscribe(pattern(&format!("p{i}"))?)?;
     }
@@ -313,10 +309,10 @@ fn the_65th_subscribed_pattern_is_refused() -> TestResult {
 #[test]
 fn a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_counted()
 -> TestResult {
-    let mut owner = bare(2)?;
+    let mut owner = bare(2);
     owner.publish_entity(at(0), new_entity("car-a", 10_000, vec![KIND])?)?;
     let (_, payload) = published(&mut owner).pop().ok_or("no publish")?;
-    let mut reader = bare(1)?;
+    let mut reader = bare(1);
     reader.subscribe(pattern("drone**")?)?;
     reader.handle_published(at(0), node(2), &topic("car-a")?, &payload);
     reader.handle_published(at(0), node(2), &Topic::new(vec![b'd', 0xff])?, &payload);
@@ -342,11 +338,11 @@ fn a_delivery_no_subscription_covers_or_whose_topic_is_not_utf8_is_dropped_and_c
 #[test]
 fn closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_node_publishes_it()
 -> TestResult {
-    let mut other = bare(2)?;
+    let mut other = bare(2);
     for id in ["drone-a", "drone-b", "car-a"] {
         other.publish_entity(at(0), new_entity(id, 10_000, vec![KIND])?)?;
     }
-    let mut reader = bare(1)?;
+    let mut reader = bare(1);
     reader.publish_entity(at(0), new_entity("mine", 10_000, vec![KIND])?)?;
     reader.subscribe(pattern("drone**")?)?;
     reader.subscribe(pattern("drone-a")?)?;
@@ -366,10 +362,10 @@ fn closing_the_last_subscription_that_covers_a_record_forgets_it_unless_this_nod
 
 #[test]
 fn a_publisher_learns_of_another_owner_only_while_it_subscribes_to_the_id() -> TestResult {
-    let mut low = bare(1)?;
+    let mut low = bare(1);
     low.publish_entity(at(0), new_entity("x", 10_000, Vec::new())?)?;
     let sent = published(&mut low);
-    let mut high = bare(2)?;
+    let mut high = bare(2);
     for (t, p) in &sent {
         high.handle_published(at(0), node(1), t, p);
     }

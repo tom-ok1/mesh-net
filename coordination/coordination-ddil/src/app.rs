@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use coordination_node::{
-    Agent, CoordinationHandle, EntityId, EntityKind, Error, Event, NewEntity, NewTask, NodeId,
-    Outcome, Pattern, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
+    CoordinationHandle, EntityId, EntityKind, Error, Event, NewTask, NodeId, Outcome, Pattern,
+    RawServer, ServerEvent, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
 };
 use futures_util::future::{Either, LocalBoxFuture, select_all};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -60,9 +60,9 @@ pub struct App<R> {
     recorder: R,
     subscriptions: Vec<Subscription>,
     watch: Option<Watch>,
-    agent: Option<Agent>,
+    servers: BTreeMap<EntityId, RawServer>,
     policy: Policy,
-    work: BTreeMap<TaskId, Work>,
+    work: BTreeMap<TaskId, (EntityId, Work)>,
     due: BTreeMap<(Millis, u64), Due>,
     next_due: u64,
     pending: FuturesUnordered<LocalBoxFuture<'static, Response>>,
@@ -78,7 +78,7 @@ impl<R: Recorder> App<R> {
             recorder,
             subscriptions: Vec::new(),
             watch: None,
-            agent: None,
+            servers: BTreeMap::new(),
             policy: Policy::Never,
             work: BTreeMap::new(),
             due: BTreeMap::new(),
@@ -116,7 +116,7 @@ impl<R: Recorder> App<R> {
                         None => std::future::pending().await,
                     }
                 };
-                let (watch, agent) = (&mut self.watch, &mut self.agent);
+                let watch = &mut self.watch;
                 let entity = next_entity(&mut self.subscriptions);
                 let task = async {
                     match watch.as_mut() {
@@ -124,12 +124,7 @@ impl<R: Recorder> App<R> {
                         None => std::future::pending().await,
                     }
                 };
-                let offer = async {
-                    match agent.as_mut() {
-                        Some(agent) => agent.next().await,
-                        None => std::future::pending().await,
-                    }
-                };
+                let offer = next_server(&mut self.servers);
                 tokio::select! {
                     biased;
                     command = commands.recv() => Heard::Command(command),
@@ -153,11 +148,27 @@ impl<R: Recorder> App<R> {
                 }
                 Heard::Event(None) | Heard::Offer(None) => Some(Ended::Closed),
                 Heard::Event(Some(event)) => {
-                    self.heard(event).await;
+                    self.heard(event);
                     None
                 }
-                Heard::Offer(Some(task)) => {
-                    self.offered(task).await;
+                Heard::Offer(Some(event)) => {
+                    match event {
+                        ServerEvent::Offered(task) => self.offered(task).await,
+                        ServerEvent::Recover(task) => {
+                            self.record(What::Task(TaskEvent::Recovered, self.task(&task)));
+                        }
+                        ServerEvent::CancelRequested(id) => {
+                            if let Some((entity, _)) = self.work.remove(&id)
+                                && let Some(server) = self.servers.get(&entity)
+                            {
+                                let result = server
+                                    .update(id, TaskState::Done(Outcome::Cancelled), Vec::new())
+                                    .await;
+                                self.update_call(Op::Update, id, result);
+                            }
+                        }
+                        _ => {}
+                    }
                     None
                 }
             };
@@ -184,19 +195,12 @@ impl<R: Recorder> App<R> {
             } => {
                 self.create(assignee, size, lifetime, work, cancel_after);
             }
-            Command::Agent { policy } => {
+            Command::Policy { policy } => {
                 self.policy = policy;
-                let result = self.handle.agent().await;
-                let result = match result {
-                    Ok(agent) => {
-                        self.agent = Some(agent);
-                        Ok(Answer::default())
-                    }
-                    Err(e) => Err(error_token(&e)),
-                };
+                let result = Ok(Answer::default());
                 self.record(What::Call(Call {
                     started: None,
-                    op: Op::Agent,
+                    op: Op::Policy,
                     target: match policy {
                         Policy::Never => "never".to_owned(),
                         Policy::Take(work) => format!("take:{work}"),
@@ -241,19 +245,29 @@ impl<R: Recorder> App<R> {
         }));
     }
 
+    async fn publish_served(
+        &mut self,
+        id: EntityId,
+        size: usize,
+        lifetime: Millis,
+    ) -> Result<coordination_node::EntityRecord, Error> {
+        let server = match self.servers.entry(id) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let server = self.handle.serve_raw(e.key(), vec![TASK_KIND]).await?;
+                e.insert(server)
+            }
+        };
+        server
+            .publish(ENTITY_KIND, Duration::from_millis(lifetime), vec![0; size])
+            .await
+    }
+
     async fn publish(&mut self, entity: String, size: usize, lifetime: Millis) {
         let result = match EntityId::new(entity.clone()) {
             Err(_) => Err("bad-id".to_owned()),
             Ok(id) => self
-                .handle
-                .publish_entity_raw(NewEntity {
-                    id,
-                    kind: ENTITY_KIND,
-                    lifetime: Duration::from_millis(lifetime),
-                    accepts: vec![TASK_KIND],
-                    live: true,
-                    body: vec![0; size],
-                })
+                .publish_served(id, size, lifetime)
                 .await
                 .map(|record| Answer {
                     version: Some(record.entity.version),
@@ -361,7 +375,7 @@ impl<R: Recorder> App<R> {
     }
 
     async fn work_on(&mut self, task: TaskId, report: u32) {
-        let Some(work) = self.work.get(&task).copied() else {
+        let Some((entity, work)) = self.work.get(&task).cloned() else {
             return;
         };
         let (state, detail) = if report > work.reports {
@@ -369,7 +383,10 @@ impl<R: Recorder> App<R> {
         } else {
             (TaskState::Running, report.to_be_bytes().to_vec())
         };
-        let result = self.handle.update_task(task, state, detail).await;
+        let Some(server) = self.servers.get(&entity) else {
+            return;
+        };
+        let result = server.update(task, state, detail).await;
         let carry_on = result.as_ref().is_ok_and(|view| !view.state.is_done());
         self.update_call(Op::Update, task, result);
         if carry_on {
@@ -407,11 +424,11 @@ impl<R: Recorder> App<R> {
             return;
         };
         let work = work_of(&task.spec).unwrap_or(default);
-        self.work.insert(task.id, work);
+        self.work.insert(task.id, (task.assignee, work));
         self.work_on(task.id, u32::from(work.reports > 0)).await;
     }
 
-    async fn heard(&mut self, event: Event) {
+    fn heard(&mut self, event: Event) {
         let what = match event {
             Event::EntityChanged(record) => What::EntityChanged(Held {
                 id: record.id.as_str().to_owned(),
@@ -424,18 +441,8 @@ impl<R: Recorder> App<R> {
                 owner: self.index(owner),
             },
             Event::TaskChanged(view) => What::Task(TaskEvent::Changed, self.task(&view)),
-            Event::TaskOffered(view) => What::Task(TaskEvent::Offered, self.task(&view)),
             Event::TaskCancelRequested(view) => {
-                let rec = self.task(&view);
-                self.record(What::Task(TaskEvent::CancelRequested, rec));
-                if self.work.remove(&view.id).is_some() {
-                    let result = self
-                        .handle
-                        .update_task(view.id, TaskState::Done(Outcome::Cancelled), Vec::new())
-                        .await;
-                    self.update_call(Op::Update, view.id, result);
-                }
-                return;
+                What::Task(TaskEvent::CancelRequested, self.task(&view))
             }
         };
         self.record(what);
@@ -551,7 +558,16 @@ enum Heard {
     Due,
     Response(Response),
     Event(Option<Event>),
-    Offer(Option<TaskView>),
+    Offer(Option<ServerEvent>),
+}
+
+async fn next_server(servers: &mut BTreeMap<EntityId, RawServer>) -> Option<ServerEvent> {
+    if servers.is_empty() {
+        return std::future::pending().await;
+    }
+    select_all(servers.values_mut().map(|s| Box::pin(s.next())))
+        .await
+        .0
 }
 
 async fn next_entity(subscriptions: &mut [Subscription]) -> Option<Event> {
@@ -609,7 +625,7 @@ fn state(state: TaskState) -> State {
         TaskState::Done(Outcome::Ok) => State::Ok,
         TaskState::Done(Outcome::Cancelled) => State::Cancelled,
         TaskState::Done(Outcome::Failed(cause)) => State::Failed(match cause {
-            coordination_node::Cause::Agent => Failure::Agent,
+            coordination_node::Cause::Application => Failure::Application,
             coordination_node::Cause::Expired => Failure::Expired,
             coordination_node::Cause::KindNotAccepted => Failure::KindNotAccepted,
             coordination_node::Cause::RecoveryFailed => Failure::RecoveryFailed,

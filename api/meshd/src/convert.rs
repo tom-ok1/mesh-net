@@ -293,7 +293,7 @@ fn state(state: TaskState) -> (pb::TaskState, pb::Outcome, pb::Cause) {
 
 fn failure(cause: Cause) -> pb::Cause {
     match cause {
-        Cause::Agent => pb::Cause::Agent,
+        Cause::Application => pb::Cause::Application,
         Cause::Expired => pb::Cause::Expired,
         Cause::KindNotAccepted => pb::Cause::KindNotAccepted,
         Cause::RecoveryFailed => pb::Cause::RecoveryFailed,
@@ -310,7 +310,7 @@ pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> 
                 pb::Outcome::Ok => Outcome::Ok,
                 pb::Outcome::Cancelled => Outcome::Cancelled,
                 pb::Outcome::Failed => Outcome::Failed(match update.cause() {
-                    pb::Cause::Unspecified | pb::Cause::Agent => Cause::Agent,
+                    pb::Cause::Unspecified | pb::Cause::Application => Cause::Application,
                     pb::Cause::Expired => Cause::Expired,
                     pb::Cause::KindNotAccepted => Cause::KindNotAccepted,
                     pb::Cause::RecoveryFailed => Cause::RecoveryFailed,
@@ -332,7 +332,7 @@ pub(crate) fn status(error: &Error) -> Status {
 
 fn code(error: &Error) -> Code {
     match error {
-        Error::Publish(PublishError::OwnedElsewhere(_))
+        Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_))
         | Error::Create(CreateError::KindNotAccepted)
         | Error::Update(UpdateError::InvalidTransition { .. })
         | Error::Cancel(CancelError::Ended) => Code::FailedPrecondition,
@@ -732,7 +732,7 @@ mod tests {
             TaskState::Running,
             TaskState::Done(Outcome::Ok),
             TaskState::Done(Outcome::Cancelled),
-            TaskState::Done(Outcome::Failed(Cause::Agent)),
+            TaskState::Done(Outcome::Failed(Cause::Application)),
             TaskState::Done(Outcome::Failed(Cause::Expired)),
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
             TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
@@ -778,7 +778,7 @@ mod tests {
         }
         assert_eq!(
             requested_state(&failed).ok(),
-            Some(TaskState::Done(Outcome::Failed(Cause::Agent)))
+            Some(TaskState::Done(Outcome::Failed(Cause::Application)))
         );
     }
 

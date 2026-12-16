@@ -1048,7 +1048,7 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
         let done = last_task(&mut steps).await?;
         assert_eq!(
             (done.outcome(), done.cause()),
-            (pb::Outcome::Failed, pb::Cause::Agent)
+            (pb::Outcome::Failed, pb::Cause::Application)
         );
         let refused = again
             .update(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, Vec::new())

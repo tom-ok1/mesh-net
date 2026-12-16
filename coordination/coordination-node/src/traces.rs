@@ -178,7 +178,6 @@ impl Traces {
                 debug!(target: TARGET, entity = %id, origin = %owner, "entity expired");
             }
             Event::TaskChanged(view) => self.changed(view),
-            Event::TaskOffered(view) => self.offered(view),
             Event::TaskCancelRequested(_) => {}
         }
     }
@@ -259,7 +258,7 @@ fn names(state: TaskState) -> (&'static str, Option<&'static str>, Option<&'stat
             "done",
             Some("failed"),
             Some(match cause {
-                Cause::Agent => "agent",
+                Cause::Application => "application",
                 Cause::Expired => "expired",
                 Cause::KindNotAccepted => "kind-not-accepted",
                 Cause::RecoveryFailed => "recovery-failed",

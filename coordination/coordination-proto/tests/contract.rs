@@ -61,12 +61,7 @@ struct Model {
 
 impl Model {
     fn new() -> Check<Self> {
-        let mut engine = ok(Engine::new(
-            owner(),
-            0,
-            [7; 32],
-            coordination_proto::MemoryTaskStore::default(),
-        ))?;
+        let mut engine = Engine::new(owner(), 0, [7; 32]);
         ok(engine.publish_entity(at(0), entity(600_000)?))?;
         Ok(Self {
             now: 0,
@@ -191,7 +186,7 @@ impl Model {
         }
         Ok(())
     }
-    fn agent(&mut self, k: usize, to: TaskState, detail: Vec<u8>) -> Check {
+    fn report(&mut self, k: usize, to: TaskState, detail: Vec<u8>) -> Check {
         if let Some(mut record) = self.owned.values().nth(k).cloned() {
             let before = record.clone();
             let from = view(&before)?.state;
@@ -252,7 +247,7 @@ impl Model {
                     }
                 }
             }
-            6 => self.agent(
+            6 => self.report(
                 pick(self.owned.len()),
                 TaskState::Running,
                 vec![ok(u8::try_from(b % 4))?],
@@ -260,10 +255,10 @@ impl Model {
             7 => {
                 let end = match b % 3 {
                     0 => Outcome::Ok,
-                    1 => Outcome::Failed(Cause::Agent),
+                    1 => Outcome::Failed(Cause::Application),
                     _ => Outcome::Cancelled,
                 };
-                self.agent(pick(self.owned.len()), TaskState::Done(end), Vec::new())?;
+                self.report(pick(self.owned.len()), TaskState::Done(end), Vec::new())?;
             }
             8 => {
                 if let Some((q, _)) = self.calls.get(pick(self.calls.len())) {

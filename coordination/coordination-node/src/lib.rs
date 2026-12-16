@@ -82,7 +82,6 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StartError {
-    Storage(String),
     Messaging(MessagingStartError),
     Random(getrandom::Error),
 }
@@ -90,7 +89,6 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartError::Storage(e) => f.write_str(e),
             StartError::Messaging(e) => e.fmt(f),
             StartError::Random(e) => write!(f, "could not read the OS random source: {e}"),
         }
@@ -100,7 +98,6 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            StartError::Storage(_) => None,
             StartError::Messaging(e) => Some(e),
             StartError::Random(e) => Some(e),
         }
@@ -186,30 +183,40 @@ pub fn start_on(
     let tasks = TaskRuntime::new();
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let (clock, epoch) = Clock::start();
-    let engine =
-        Engine::new(node_id, epoch, seed, store).map_err(|e| StartError::Storage(e.to_string()))?;
+    let engine = Engine::new(node_id, epoch, seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
     let traces = Traces::new(node_id);
     let coordination = traces.coordination();
-    let driver = Driver {
-        tasks,
-        engine,
-        clock,
-        messaging,
-        events,
-        closed,
-        servers: BTreeMap::new(),
-        traces,
+    let runner = async move {
+        let service = coordination_proto::TaskService::open(engine, store)
+            .await
+            .map_err(|e| RuntimeError::new(e.to_string()))?;
+        let (owner, requests) = mpsc::channel(COMMAND_QUEUE);
+        let driver = Driver {
+            tasks,
+            engine: service.shared(),
+            owner,
+            clock,
+            messaging,
+            events,
+            closed,
+            servers: BTreeMap::new(),
+            traces,
+        };
+        driver
+            .run(
+                inbox,
+                dropped,
+                tasks::owner_events(service, requests, clock),
+            )
+            .await
     };
-
     Ok(StartedOn {
         node_id,
         handle: CoordinationHandle { commands, node_id },
-        runner: Runner(Box::pin(
-            driver.run(inbox, dropped).instrument(coordination),
-        )),
+        runner: Runner(Box::pin(runner.instrument(coordination))),
     })
 }
 
@@ -247,7 +254,6 @@ pub struct Subscription {
 enum Filter {
     Entities(Pattern),
     Tasks,
-    Offers,
 }
 
 impl Filter {
@@ -255,8 +261,7 @@ impl Filter {
         match (self, event) {
             (Filter::Entities(p), Event::EntityChanged(r)) => p.matches(r.id.topic()),
             (Filter::Entities(p), Event::EntityExpired { id, .. }) => p.matches(id.topic()),
-            (Filter::Tasks, Event::TaskChanged(_) | Event::TaskCancelRequested(_))
-            | (Filter::Offers, Event::TaskOffered(_)) => true,
+            (Filter::Tasks, Event::TaskChanged(_) | Event::TaskCancelRequested(_)) => true,
             _ => false,
         }
     }
@@ -325,39 +330,6 @@ enum Heard {
     Lagged,
 }
 
-#[derive(Debug)]
-pub struct Agent {
-    coordination: CoordinationHandle,
-    pending: std::collections::VecDeque<TaskView>,
-    reread: std::collections::BTreeSet<TaskId>,
-    offers: Watch,
-}
-
-impl Agent {
-    pub async fn next(&mut self) -> Option<TaskView> {
-        loop {
-            if let Some(task) = self.pending.pop_front() {
-                return Some(task);
-            }
-            match self.offers.next_or_lag().await? {
-                Heard::Lagged => {
-                    let pending = self
-                        .coordination
-                        .ask(|reply| Command::Pending { reply })
-                        .await
-                        .ok()?;
-                    self.reread = pending.iter().map(|t| t.id).collect();
-                    self.pending = pending.into();
-                }
-                Heard::Event(Event::TaskOffered(task)) if !self.reread.contains(&task.id) => {
-                    return Some(task);
-                }
-                Heard::Event(_) => {}
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct CoordinationHandle {
     commands: mpsc::Sender<Command>,
@@ -380,6 +352,9 @@ impl CoordinationHandle {
     }
 
     pub async fn publish_entity_raw(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
+        if !entity.accepts.is_empty() {
+            return Err(Error::Publish(PublishError::InvalidSession));
+        }
         self.ask(|reply| Command::Publish { entity, reply })
             .await?
             .map_err(Error::Publish)
@@ -448,36 +423,6 @@ impl CoordinationHandle {
                 skipped: 0,
             },
         ))
-    }
-
-    pub async fn agent(&self) -> Result<Agent, Error> {
-        let (pending, events) = self.ask(|reply| Command::Agent { reply }).await?;
-        Ok(Agent {
-            coordination: self.clone(),
-            pending: pending.into(),
-            reread: std::collections::BTreeSet::new(),
-            offers: Watch {
-                events,
-                filter: Filter::Offers,
-                skipped: 0,
-            },
-        })
-    }
-
-    pub async fn update_task(
-        &self,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-    ) -> Result<TaskView, Error> {
-        self.ask(|reply| Command::UpdateTask {
-            id,
-            state,
-            detail,
-            reply,
-        })
-        .await?
-        .map_err(Error::Update)
     }
 
     pub async fn cancel_task(&self, id: TaskId) -> Result<TaskView, Error> {
@@ -636,21 +581,9 @@ enum Command {
     WatchTasks {
         reply: Reply<(Vec<TaskView>, broadcast::Receiver<Event>)>,
     },
-    Agent {
-        reply: Reply<(Vec<TaskView>, broadcast::Receiver<Event>)>,
-    },
-    Pending {
-        reply: Reply<Vec<TaskView>>,
-    },
     CountUndecodable {
         bodies: Vec<(EntityId, NodeId)>,
         reply: Reply<()>,
-    },
-    UpdateTask {
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-        reply: Reply<Result<TaskView, UpdateError>>,
     },
     Counters {
         reply: Reply<Counters>,
@@ -683,6 +616,7 @@ enum Command {
         reply: Reply<Result<OpenedServer, Error>>,
     },
     PublishServed {
+        server: ServerId,
         entity: NewEntity,
         reply: Reply<Result<EntityRecord, PublishError>>,
     },
@@ -711,10 +645,7 @@ impl fmt::Debug for Command {
             Command::Subscribe { .. } => "Subscribe",
             Command::Tasks { .. } => "Tasks",
             Command::WatchTasks { .. } => "WatchTasks",
-            Command::Agent { .. } => "Agent",
-            Command::Pending { .. } => "Pending",
             Command::CountUndecodable { .. } => "CountUndecodable",
-            Command::UpdateTask { .. } => "UpdateTask",
             Command::Counters { .. } => "Counters",
             Command::MessagingStatus { .. } => "MessagingStatus",
             Command::Links { .. } => "Links",
@@ -731,6 +662,7 @@ impl fmt::Debug for Command {
 }
 
 enum Input {
+    Owner(Option<Result<tasks::Completed, RuntimeError>>),
     Dropped(Closed),
     Timer,
     Command(Option<Command>),
@@ -739,7 +671,8 @@ enum Input {
 
 struct Driver {
     tasks: TaskRuntime,
-    engine: Engine,
+    engine: coordination_proto::SharedState,
+    owner: mpsc::Sender<tasks::Work>,
     clock: Clock,
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
@@ -753,14 +686,18 @@ impl Driver {
         mut self,
         mut inbox: mpsc::Receiver<Command>,
         mut dropped: mpsc::UnboundedReceiver<Closed>,
+        events: impl futures_util::Stream<Item = Result<tasks::Completed, RuntimeError>>,
     ) -> Result<(), RuntimeError> {
+        use futures_util::StreamExt;
+        tokio::pin!(events);
         let mut commands_first = true;
         loop {
-            let deadline = self.engine.poll_timeout();
+            let deadline = self.engine.state().entity_timeout();
             let input = if commands_first {
                 tokio::select! {
                     biased;
                     Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    done=events.next()=>Input::Owner(done),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     command = inbox.recv() => Input::Command(command),
                     event = self.messaging.next() => Input::Mesh(event),
@@ -769,16 +706,18 @@ impl Driver {
                 tokio::select! {
                     biased;
                     Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    done=events.next()=>Input::Owner(done),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     event = self.messaging.next() => Input::Mesh(event),
                     command = inbox.recv() => Input::Command(command),
                 }
             };
-            self.engine
-                .expire_tasks(self.clock.now())
-                .map_err(|_| RuntimeError::new("failed to persist expiration"))?;
-            self.flush();
             match input {
+                Input::Owner(done) => {
+                    let completed = done.ok_or_else(|| RuntimeError::new("owner stopped"))??;
+                    self.flush();
+                    completed.deliver(self.messaging.as_mut());
+                }
                 Input::Command(Some(command)) => {
                     commands_first = false;
                     trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
@@ -804,7 +743,7 @@ impl Driver {
                 }
                 Input::Timer => {
                     trace_span!(target: TARGET, "turn", input = "timer").in_scope(|| {
-                        self.engine.handle_timeout(self.clock.now());
+                        self.engine.state().handle_timeout(self.clock.now());
                         self.flush();
                     });
                 }
@@ -814,7 +753,7 @@ impl Driver {
 
     fn handle(&mut self, event: MessagingEvent) {
         if !self.task_event(&event) {
-            self.engine.handle_event(self.clock.now(), event);
+            self.engine.state().handle_event(self.clock.now(), event);
         }
     }
 
@@ -826,10 +765,10 @@ impl Driver {
 
     fn close(&mut self, closed: Closed) {
         match closed {
-            Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
+            Closed::Subscription(pattern) => self.engine.state().unsubscribe(&pattern),
             Closed::Server(server) => {
                 self.servers.remove(&server);
-                self.engine.server_closed(self.clock.now(), &server);
+                self.engine.state().server_closed(self.clock.now(), &server);
             }
         }
     }
@@ -842,6 +781,7 @@ impl Driver {
     ) -> Result<OpenedServer, Error> {
         let server = self
             .engine
+            .state()
             .server_opened(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::unbounded_channel();
@@ -864,15 +804,15 @@ impl Driver {
             } => self.exchange(owner, request, reply),
             Command::Changes { reply } => drop(reply.send(Ok(self.tasks.changes.subscribe()))),
             Command::Publish { entity, reply } => {
-                drop(reply.send(self.engine.publish_entity(now, entity)));
+                drop(reply.send(self.engine.state().publish_entity(now, entity)));
             }
             Command::Records { reply } => {
-                drop(reply.send(self.engine.entities(now).cloned().collect()));
+                drop(reply.send(self.engine.state().entities(now).cloned().collect()));
             }
             Command::Subscribe { pattern, reply } => {
-                let result = self.engine.subscribe(pattern.clone()).map(|()| {
-                    let records = self
-                        .engine
+                let mut engine = self.engine.state();
+                let result = engine.subscribe(pattern.clone()).map(|()| {
+                    let records = engine
                         .entities(now)
                         .filter(|r| pattern.matches(r.id.topic()))
                         .cloned()
@@ -888,42 +828,33 @@ impl Driver {
                 });
                 drop(reply.send(result));
             }
-            Command::Tasks { reply } => drop(reply.send(self.engine.tasks())),
+            Command::Tasks { reply } => drop(reply.send(self.engine.state().tasks())),
             Command::WatchTasks { reply } => {
-                drop(reply.send((self.engine.tasks(), self.events.subscribe())));
-            }
-            Command::Agent { reply } => {
-                let pending = self.engine.pending();
-                drop(reply.send((pending, self.events.subscribe())));
-            }
-            Command::Pending { reply } => {
-                drop(reply.send(self.engine.pending()));
+                drop(reply.send((self.engine.state().tasks(), self.events.subscribe())));
             }
             Command::CountUndecodable { bodies, reply } => {
                 let n = u64::try_from(bodies.len()).unwrap_or(u64::MAX);
-                self.engine.count_undecodable_bodies(n);
+                self.engine.state().count_undecodable_bodies(n);
                 Traces::undecodable(&bodies);
                 let _ = reply.send(());
             }
-            Command::UpdateTask {
-                id,
-                state,
-                detail,
-                reply,
-            } => drop(reply.send(self.engine.update_task(now, None, id, state, detail))),
-            Command::Counters { reply } => drop(reply.send(self.engine.counters())),
+            Command::Counters { reply } => drop(reply.send(self.engine.state().counters())),
             Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
             Command::Links { reply } => drop(reply.send(self.messaging.links())),
             Command::Routes { reply } => drop(reply.send(self.messaging.routes())),
             Command::LinkState { reply } => drop(reply.send(self.messaging.link_state())),
             Command::Peering { reply } => drop(reply.send(self.messaging.peering())),
-            Command::Task { id, reply } => drop(reply.send(self.engine.task(&id))),
+            Command::Task { id, reply } => drop(reply.send(self.engine.state().task(&id))),
             Command::Events { reply } => drop(reply.send(self.events.subscribe())),
             Command::Serve { id, kinds, reply } => {
                 drop(reply.send(self.serve(now, &id, kinds)));
             }
-            Command::PublishServed { entity, reply } => {
-                drop(reply.send(self.engine.publish_served(now, entity)));
+            Command::PublishServed {
+                server,
+                entity,
+                reply,
+            } => {
+                drop(reply.send(self.engine.state().publish_served(now, &server, entity)));
             }
             Command::ServerUpdate {
                 server,
@@ -932,16 +863,19 @@ impl Driver {
                 detail,
                 reply,
             } => {
-                let result = self
-                    .engine
-                    .update_task(now, Some(&server), id, state, detail);
-                drop(reply.send(result));
+                self.submit(tasks::Work::Update {
+                    server,
+                    id,
+                    state,
+                    detail,
+                    reply,
+                });
             }
         }
     }
 
     fn flush(&mut self) {
-        while let Some(output) = self.engine.poll_output() {
+        while let Some(output) = self.engine.state().poll_output() {
             match output {
                 Output::Subscribe(pattern) => drop(self.messaging.subscribe(pattern)),
                 Output::Unsubscribe(pattern) => self.messaging.unsubscribe(&pattern),

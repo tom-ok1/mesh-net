@@ -33,7 +33,7 @@ pub enum Command {
         work: Option<Work>,
         cancel_after: Option<Millis>,
     },
-    Agent {
+    Policy {
         policy: Policy,
     },
     Sample,
@@ -102,6 +102,7 @@ pub struct Held {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEvent {
+    Recovered,
     Offered,
     Changed,
     CancelRequested,
@@ -119,7 +120,7 @@ pub enum State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Failure {
-    Agent,
+    Application,
     Expired,
     KindNotAccepted,
     RecoveryFailed,
@@ -166,7 +167,7 @@ pub enum Op {
     Create,
     Update,
     Cancel,
-    Agent,
+    Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,7 +349,7 @@ impl fmt::Display for State {
             State::Running => "running",
             State::Ok => "ok",
             State::Cancelled => "cancelled",
-            State::Failed(Failure::Agent) => "failed:agent",
+            State::Failed(Failure::Application) => "failed:application",
             State::Failed(Failure::Expired) => "failed:expired",
             State::Failed(Failure::KindNotAccepted) => "failed:kind-not-accepted",
             State::Failed(Failure::RecoveryFailed) => "failed:recovery-failed",
@@ -366,7 +367,7 @@ impl FromStr for State {
             "running" => State::Running,
             "ok" => State::Ok,
             "cancelled" => State::Cancelled,
-            "failed:agent" => State::Failed(Failure::Agent),
+            "failed:application" => State::Failed(Failure::Application),
             "failed:expired" => State::Failed(Failure::Expired),
             "failed:kind-not-accepted" => State::Failed(Failure::KindNotAccepted),
             "failed:recovery-failed" => State::Failed(Failure::RecoveryFailed),
@@ -438,7 +439,7 @@ impl Op {
             Op::Create => "create",
             Op::Update => "update",
             Op::Cancel => "cancel",
-            Op::Agent => "agent",
+            Op::Policy => "execution",
         }
     }
 }
@@ -453,7 +454,7 @@ impl FromStr for Op {
             Op::Create,
             Op::Update,
             Op::Cancel,
-            Op::Agent,
+            Op::Policy,
         ]
         .into_iter()
         .find(|op| op.name() == s)
@@ -587,6 +588,7 @@ impl Counters {
 impl TaskEvent {
     fn tag(self) -> &'static str {
         match self {
+            TaskEvent::Recovered => "task-recovered",
             TaskEvent::Offered => "task-offered",
             TaskEvent::Changed => "task-changed",
             TaskEvent::CancelRequested => "task-cancel-requested",
@@ -702,6 +704,7 @@ impl FromStr for Record {
                 id: fields.string("id")?,
                 owner: fields.node("owner")?,
             },
+            "task-recovered" => task_event(TaskEvent::Recovered)?,
             "task-offered" => task_event(TaskEvent::Offered)?,
             "task-changed" => task_event(TaskEvent::Changed)?,
             "task-cancel-requested" => task_event(TaskEvent::CancelRequested)?,
@@ -777,7 +780,7 @@ impl fmt::Display for Command {
                 }
                 Ok(())
             }
-            Command::Agent { policy } => write!(f, "agent {policy}"),
+            Command::Policy { policy } => write!(f, "execution {policy}"),
             Command::Sample => f.write_str("sample"),
             Command::Final => f.write_str("final"),
             Command::Stop => f.write_str("stop"),
@@ -808,7 +811,7 @@ impl FromStr for Command {
                 work: fields.maybe("work").map(str::parse).transpose()?,
                 cancel_after: fields.maybe_number("cancel_after")?,
             },
-            "agent" => Command::Agent {
+            "execution" => Command::Policy {
                 policy: match fields.text("policy")? {
                     "never" => Policy::Never,
                     "take" => Policy::Take(fields.text("work")?.parse()?),
@@ -928,10 +931,10 @@ mod tests {
                 }),
                 cancel_after: Some(5_000),
             },
-            Command::Agent {
+            Command::Policy {
                 policy: Policy::Never,
             },
-            Command::Agent {
+            Command::Policy {
                 policy: Policy::Take(Work {
                     reports: 3,
                     every: 1_000,
@@ -963,7 +966,7 @@ mod tests {
         ] {
             assert!(line.parse::<Record>().is_err(), "{line}");
         }
-        for line in ["", "publish entity=a", "agent policy=sometimes", "fly"] {
+        for line in ["", "publish entity=a", "execution policy=sometimes", "fly"] {
             assert!(line.parse::<Command>().is_err(), "{line}");
         }
     }

@@ -11,6 +11,7 @@ use model::{Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 mod server;
 mod tasks;
 pub use server::{ServerEvent, ServerId};
+pub use tasks::{SharedState, TaskService};
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -61,7 +62,6 @@ pub enum Event {
     EntityChanged(EntityRecord),
     EntityExpired { id: EntityId, owner: NodeId },
     TaskChanged(TaskView),
-    TaskOffered(TaskView),
     TaskCancelRequested(TaskView),
 }
 
@@ -94,6 +94,7 @@ pub enum Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PublishError {
+    InvalidSession,
     OwnedElsewhere(NodeId),
     TooLarge,
 }
@@ -103,6 +104,9 @@ impl fmt::Display for PublishError {
         match self {
             PublishError::OwnedElsewhere(owner) => {
                 write!(f, "the entity is owned by {owner}")
+            }
+            PublishError::InvalidSession => {
+                f.write_str("publishing capabilities requires the current Serve session")
             }
             PublishError::TooLarge => f.write_str("the entity is too large"),
         }
@@ -206,7 +210,6 @@ pub struct Counters {
 }
 
 pub struct Engine {
-    store: Box<dyn crate::TaskStore>,
     me: NodeId,
     next_version: u64,
     entities: BTreeMap<EntityId, EntityRecord>,
@@ -226,15 +229,9 @@ impl fmt::Debug for Engine {
     }
 }
 impl Engine {
-    pub fn new(
-        me: NodeId,
-        wall_clock_ms: u64,
-        seed: [u8; 32],
-        store: impl crate::TaskStore,
-    ) -> Result<Self, crate::StoreError> {
-        let records = store.load_active(me)?;
-        let mut engine = Self {
-            store: Box::new(store),
+    #[must_use]
+    pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
+        Self {
             me,
             next_version: wall_clock_ms.saturating_mul(1_000),
             entities: BTreeMap::new(),
@@ -244,11 +241,7 @@ impl Engine {
             servers: server::Servers::new(seed),
             outputs: VecDeque::new(),
             tally: Tally::default(),
-        };
-        for record in records {
-            engine.restore_task(record)?;
         }
-        Ok(engine)
     }
 
     #[must_use]
@@ -442,11 +435,14 @@ impl Engine {
 
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
-        self.entities
-            .values()
-            .map(|r| r.expires_at)
+        self.entity_timeout()
+            .into_iter()
             .chain(self.task_timeout())
             .min()
+    }
+    #[must_use]
+    pub fn entity_timeout(&self) -> Option<Time> {
+        self.entities.values().map(|r| r.expires_at).min()
     }
 
     pub fn handle_timeout(&mut self, now: Time) {

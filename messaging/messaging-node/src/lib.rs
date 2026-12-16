@@ -211,3 +211,5 @@ where
         notices,
     })
 }
+
+pub use messaging_runtime::run_blocking;

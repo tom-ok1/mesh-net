@@ -4,11 +4,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, StoreError>;
-pub trait TaskStore: Send + 'static {
-    fn get(&self, id: TaskId) -> Result<Option<Record>>;
-    fn put(&mut self, record: &Record) -> Result<()>;
-    fn list(&self, entity: &EntityId, after: Option<TaskId>, limit: usize) -> Result<Vec<Record>>;
-    fn load_active(&self, owner: NodeId) -> Result<Vec<Record>>;
+pub trait TaskStore: Send + Sync + 'static {
+    fn get(&self, id: TaskId) -> impl Future<Output = Result<Option<Record>>> + Send;
+    fn put(&mut self, record: &Record) -> impl Future<Output = Result<()>> + Send;
+    fn list(
+        &self,
+        entity: &EntityId,
+        after: Option<TaskId>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Record>>> + Send;
+    fn load_active(&self, owner: NodeId) -> impl Future<Output = Result<Vec<Record>>> + Send;
 }
 
 #[derive(Default, Clone, Debug)]
@@ -21,15 +26,20 @@ impl MemoryTaskStore {
 }
 
 impl TaskStore for MemoryTaskStore {
-    fn get(&self, id: TaskId) -> Result<Option<Record>> {
+    async fn get(&self, id: TaskId) -> Result<Option<Record>> {
         Ok(self.records()?.get(&id).cloned())
     }
-    fn put(&mut self, record: &Record) -> Result<()> {
+    async fn put(&mut self, record: &Record) -> Result<()> {
         self.records()?
             .insert(record.view().ok_or("invalid record")?.id, record.clone());
         Ok(())
     }
-    fn list(&self, entity: &EntityId, after: Option<TaskId>, limit: usize) -> Result<Vec<Record>> {
+    async fn list(
+        &self,
+        entity: &EntityId,
+        after: Option<TaskId>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
         Ok(self
             .records()?
             .iter()
@@ -40,7 +50,7 @@ impl TaskStore for MemoryTaskStore {
             .map(|(_, r)| r.clone())
             .collect())
     }
-    fn load_active(&self, owner: NodeId) -> Result<Vec<Record>> {
+    async fn load_active(&self, owner: NodeId) -> Result<Vec<Record>> {
         let mut active = Vec::new();
         for r in self.records()?.values() {
             let view = r.view().ok_or("bad record")?;

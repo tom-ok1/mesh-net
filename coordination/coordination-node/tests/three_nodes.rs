@@ -56,16 +56,15 @@ async fn publish_pump(
     at: &CoordinationHandle,
     id: &EntityId,
     lifetime: Duration,
-) -> TestResult<Seen<Pump>> {
-    at.publish_entity_raw(NewEntity {
-        id: id.clone(),
-        kind: EntityKind::of::<Pump>(),
-        lifetime,
-        accepts: vec![TaskKind::of::<Start>()],
-        live: true,
-        body: encode_body(&Pump { on: true }),
-    })
-    .await?;
+) -> TestResult<(Seen<Pump>, coordination_node::RawServer)> {
+    let server = at.serve_raw(id, vec![TaskKind::of::<Start>()]).await?;
+    server
+        .publish(
+            EntityKind::of::<Pump>(),
+            lifetime,
+            encode_body(&Pump { on: true }),
+        )
+        .await?;
     let pattern = Pattern::topic(id.topic());
     let seen = at
         .entities::<Pump>(&pattern)
@@ -73,7 +72,7 @@ async fn publish_pump(
         .into_iter()
         .find_map(Result::ok)
         .ok_or("the pump vanished")?;
-    Ok(seen)
+    Ok((seen, server))
 }
 
 fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
@@ -98,11 +97,18 @@ async fn until_seen(
     at: &CoordinationHandle,
     owner: &CoordinationHandle,
     id: &EntityId,
-) -> TestResult<(Seen<Pump>, Subscription)> {
+) -> TestResult<(Seen<Pump>, Subscription, coordination_node::RawServer)> {
+    let server = owner.serve_raw(id, vec![TaskKind::of::<Start>()]).await?;
     let pattern = Pattern::topic(id.topic());
     let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
-        publish_pump(owner, id, Duration::from_mins(1)).await?;
+        server
+            .publish(
+                EntityKind::of::<Pump>(),
+                Duration::from_mins(1),
+                encode_body(&Pump { on: true }),
+            )
+            .await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -124,7 +130,7 @@ async fn until_seen(
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
         .ok_or("the entity vanished")?;
-    Ok((seen, subscription))
+    Ok((seen, subscription, server))
 }
 
 #[tokio::test(start_paused = true)]
@@ -143,21 +149,24 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
     };
     let driver = async {
         let id = EntityId::new("pump-c")?;
-        let (pump, pump_subscription) = until_seen(&ma, &mc, &id).await?;
+        let (pump, pump_subscription, mut server) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(pump.owner, node_id(sc));
         assert_eq!(pump.accepts, vec![TaskKind::of::<Start>()]);
 
-        let mut agent = mc.agent().await?;
         let (_, mut watch) = ma.watch_tasks().await?;
         let task = ma
             .create_task(&pump, Duration::from_secs(30), &Start { litres: 5 })
             .await?;
-        let offered = agent.next().await.ok_or("agent stopped")?;
+        let Some(coordination_node::ServerEvent::Offered(offered)) = server.next().await else {
+            return Err("missing offer".into());
+        };
         assert_eq!(offered.id, task.view.id);
         assert_eq!(decode_body::<Start>(&offered.spec)?, Start { litres: 5 });
-        mc.update_task(offered.id, TaskState::Running, b"filling".to_vec())
+        server
+            .update(offered.id, TaskState::Running, b"filling".to_vec())
             .await?;
-        mc.update_task(offered.id, TaskState::Done(Outcome::Ok), b"5 l".to_vec())
+        server
+            .update(offered.id, TaskState::Done(Outcome::Ok), b"5 l".to_vec())
             .await?;
         loop {
             match watch.next().await.ok_or("watch closed")? {
@@ -309,7 +318,7 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
         let runner = node.runner.run();
         let first = async {
             let id = EntityId::new("self")?;
-            let pump = publish_pump(&coordination, &id, Duration::from_mins(1)).await?;
+            let (pump, _server) = publish_pump(&coordination, &id, Duration::from_mins(1)).await?;
             let task = coordination
                 .create_task(&pump, Duration::from_secs(1), &Start { litres: 1 })
                 .await?;
@@ -333,23 +342,40 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
     let runner = node.runner.run();
     let body = async {
         let id = EntityId::new("pump")?;
-        let pump = publish_pump(&m, &id, Duration::from_mins(10)).await?;
-        let mut agent = m.agent().await?;
+        let (pump, mut server) = publish_pump(&m, &id, Duration::from_mins(10)).await?;
+
         let task = m
             .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
             .await?;
+        let mut want = vec![task.view.id];
         for _ in 0..1_100 {
-            m.publish_entity(&id, Duration::from_mins(10), &Pump { on: true })
+            server
+                .publish(
+                    EntityKind::of::<Pump>(),
+                    Duration::from_mins(10),
+                    encode_body(&Pump { on: true }),
+                )
                 .await?;
+            let next = m
+                .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
+                .await?;
+            want.push(next.view.id);
         }
-        let got = tokio::time::timeout(DEADLINE, agent.next()).await?;
-        Ok::<_, Box<dyn std::error::Error>>((task.view.id, got.map(|t| t.id)))
+        let mut got = Vec::new();
+        for _ in &want {
+            let event = tokio::time::timeout(DEADLINE, server.next()).await?;
+            let Some(coordination_node::ServerEvent::Offered(t)) = event else {
+                return Err("missing offer".into());
+            };
+            got.push(t.id);
+        }
+        Ok::<_, Box<dyn std::error::Error>>((want, got))
     };
     let (want, got) = tokio::select! {
         r = runner => return Err(format!("stopped: {r:?}").into()),
         r = body => r?,
     };
-    assert_eq!(got, Some(want));
+    assert_eq!(got, want);
     Ok(())
 }
 
@@ -420,7 +446,7 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     };
     let driver = async {
         let id = EntityId::new("pump-b")?;
-        let (pump, _subscription) = until_seen(&ma, &mb, &id).await?;
+        let (pump, _subscription, _server) = until_seen(&ma, &mb, &id).await?;
         assert_eq!(pump.owner, node_id(sb));
         assert_eq!(pump.value, Pump { on: true });
         Ok::<_, Box<dyn std::error::Error>>(())

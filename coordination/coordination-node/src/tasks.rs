@@ -8,8 +8,13 @@ pub(super) use coordination_proto::lifecycle::Request;
 use coordination_proto::lifecycle::{CANCEL, GET, LIST, PREFIX, RUN, Response};
 pub use coordination_proto::lifecycle::{Fault, Record};
 
+use coordination_proto::{
+    ServerId, TaskService, TaskState, TaskStore, TaskView, Time, UpdateError,
+};
+use model::{ResponseToken, RuntimeError};
+
 use prost::Message;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 pub(crate) type Answer = Result<Vec<Record>, Fault>;
 type Waiting = (Option<TaskId>, Reply<Answer>);
@@ -108,18 +113,28 @@ impl CoordinationHandle {
 }
 
 impl Driver {
-    fn perform(&mut self, author: NodeId, q: Request, remaining: Duration) -> Answer {
-        let result = self
-            .engine
-            .task_request(self.clock.now(), author, q, remaining);
-        self.flush();
-        result
+    pub(super) fn submit(&mut self, work: Work) {
+        if let Err(error) = self.owner.try_send(work) {
+            let result = match error.into_inner() {
+                Work::Request { to, .. } => Completed::Reply(to, Err(Fault::Unavailable)),
+                Work::Update { reply, .. } => {
+                    Completed::Updated(reply, Err(crate::UpdateError::Storage))
+                }
+            };
+            result.deliver(self.messaging.as_mut());
+        }
     }
     pub(super) fn exchange(&mut self, owner: NodeId, request: Request, reply: Reply<Answer>) {
         let timeout = request.timeout();
-        let me = self.engine.node_id();
+        let me = self.engine.state().node_id();
         if owner == me {
-            drop(reply.send(self.perform(me, request, timeout)));
+            self.submit(Work::Request {
+                author: me,
+                q: request,
+                remaining: timeout,
+                received: self.clock.now(),
+                to: Destination::Local(reply),
+            });
             return;
         }
         let mut bytes = PREFIX.to_vec();
@@ -130,7 +145,13 @@ impl Driver {
         }
         let task = request.task_id().ok();
         let (purpose, span) = match (request.op, task) {
-            (RUN, Some(id)) if self.engine.task(&id).is_some_and(|v| v.state.is_done()) => {
+            (RUN, Some(id))
+                if self
+                    .engine
+                    .state()
+                    .task(&id)
+                    .is_some_and(|v| v.state.is_done()) =>
+            {
                 ("create", tracing::Span::current())
             }
             (RUN, Some(id)) => {
@@ -156,7 +177,7 @@ impl Driver {
         if let Ok(id) = span.in_scope(|| self.messaging.request(owner, None, bytes, timeout)) {
             self.traces.request_made(&span, purpose, id);
             self.tasks.waiting.insert(id, (task, reply));
-            self.engine.task_sent(id, owner, request);
+            self.engine.state().task_sent(id, owner, request);
         } else {
             if let Some(id) = task {
                 self.traces.failed(id);
@@ -174,35 +195,39 @@ impl Driver {
                 remaining,
                 payload,
             } => {
-                let result = payload
+                let to = Destination::Remote(*token);
+                if let Some(q) = payload
                     .strip_prefix(PREFIX)
                     .and_then(|bytes| Request::decode(bytes).ok())
-                    .ok_or(Fault::Invalid)
-                    .and_then(|q| {
-                        let op = q.op;
-                        let result = self.perform(*claimed, q, *remaining);
-                        if result.is_err() && matches!(op, RUN | CANCEL) {
-                            self.engine.count_task_drop(op);
-                        }
-                        result
+                {
+                    self.submit(Work::Request {
+                        author: *claimed,
+                        q,
+                        remaining: *remaining,
+                        received: self.clock.now(),
+                        to,
                     });
-                let answer = Response::from(result);
-                drop(self.messaging.respond(*token, answer.encode_to_vec()));
+                } else {
+                    Completed::Reply(to, Err(Fault::Invalid)).deliver(self.messaging.as_mut());
+                }
             }
             MessagingEvent::Notification {
                 claimed,
                 channel: None,
                 payload,
             } => {
-                return self.engine.task_notification(*claimed, payload);
+                return self.engine.state().task_notification(*claimed, payload);
             }
             MessagingEvent::Answered { request, payload } => {
                 let Some((task, reply)) = self.tasks.waiting.remove(request) else {
                     return false;
                 };
-                let result = self.engine.task_answer(*request, payload.as_deref());
+                let result = self
+                    .engine
+                    .state()
+                    .task_answer(*request, payload.as_deref());
                 if matches!(result, Err(Fault::Invalid | Fault::Unavailable)) {
-                    self.engine.count_task_drop(0);
+                    self.engine.state().count_task_drop(0);
                 }
                 if result.is_err()
                     && let Some(id) = task
@@ -215,7 +240,7 @@ impl Driver {
                 let Some((task, reply)) = self.tasks.waiting.remove(request) else {
                     return false;
                 };
-                self.engine.task_timed_out(*request);
+                self.engine.state().task_timed_out(*request);
                 if let Some(id) = task {
                     self.traces.failed(id);
                 }
@@ -226,4 +251,101 @@ impl Driver {
         }
         true
     }
+}
+
+pub(super) enum Destination {
+    Local(Reply<Answer>),
+    Remote(ResponseToken),
+}
+pub(super) enum Work {
+    Request {
+        author: NodeId,
+        q: Request,
+        received: Time,
+        remaining: Duration,
+        to: Destination,
+    },
+    Update {
+        server: ServerId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+        reply: Reply<Result<TaskView, UpdateError>>,
+    },
+}
+pub(super) enum Completed {
+    Reply(Destination, Answer),
+    Updated(
+        Reply<Result<TaskView, UpdateError>>,
+        Result<TaskView, UpdateError>,
+    ),
+    Expired,
+}
+impl Completed {
+    pub(super) fn deliver(self, mesh: &mut dyn model::Messaging) {
+        match self {
+            Self::Reply(Destination::Local(reply), result) => drop(reply.send(result)),
+            Self::Reply(Destination::Remote(token), result) => {
+                drop(mesh.respond(token, Response::from(result).encode_to_vec()));
+            }
+            Self::Updated(reply, result) => drop(reply.send(result)),
+            Self::Expired => {}
+        }
+    }
+}
+pub(super) fn owner_events<S: TaskStore>(
+    service: TaskService<S>,
+    requests: mpsc::Receiver<Work>,
+    clock: sys::Clock,
+) -> impl futures_util::Stream<Item = Result<Completed, RuntimeError>> {
+    futures_util::stream::unfold(
+        (service, requests),
+        move |(mut service, mut requests)| async move {
+            let deadline = service.state().task_timeout();
+            let work = tokio::select! {
+                biased;
+                ()=clock.sleep_until(deadline)=>None,
+                item=requests.recv()=>Some(item?),
+            };
+            let outcome = match work {
+                None => service
+                    .expire_tasks(clock.now())
+                    .await
+                    .map(|()| Completed::Expired)
+                    .map_err(|_| RuntimeError::new("failed to persist expiration")),
+                Some(Work::Request {
+                    author,
+                    q,
+                    remaining,
+                    received,
+                    to,
+                }) => {
+                    let op = q.op;
+                    let answer = service
+                        .task_request(|| clock.now(), received, author, q, remaining)
+                        .await;
+                    if matches!(to, Destination::Remote(_))
+                        && answer.is_err()
+                        && matches!(op, RUN | CANCEL)
+                    {
+                        service.state().count_task_drop(op);
+                    }
+                    Ok(Completed::Reply(to, answer))
+                }
+                Some(Work::Update {
+                    server,
+                    id,
+                    state,
+                    detail,
+                    reply,
+                }) => {
+                    let result = service
+                        .update_task(|| clock.now(), &server, id, state, detail)
+                        .await;
+                    Ok(Completed::Updated(reply, result))
+                }
+            };
+            Some((outcome, (service, requests)))
+        },
+    )
 }

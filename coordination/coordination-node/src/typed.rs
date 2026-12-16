@@ -17,7 +17,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
 use crate::raw::{Link, RawServer, ServerEvent, create_raw, follow, wait_for_record};
-use crate::{Command, CoordinationHandle, Error, Seen, Watch, seen_published};
+use crate::{CoordinationHandle, Error, Seen, Watch, seen_published};
 
 pub struct Running<T: TaskType> {
     id: TaskId,
@@ -74,7 +74,7 @@ impl<T: TaskType> Running<T> {
 
     #[must_use]
     pub fn fail(self, result: Option<&T::Result>) -> Finished<T> {
-        self.end(Outcome::Failed(Cause::Agent), result)
+        self.end(Outcome::Failed(Cause::Application), result)
     }
 
     #[must_use]
@@ -160,7 +160,7 @@ where
                 cancel,
             };
             let finished = handler.call(running).await;
-            let failed = TaskState::Done(Outcome::Failed(Cause::Agent));
+            let failed = TaskState::Done(Outcome::Failed(Cause::Application));
             let written = if finished.id == id {
                 let state = TaskState::Done(finished.outcome);
                 link.update(id, state, finished.detail).await
@@ -221,9 +221,10 @@ impl<E: EntityType> ServeBuilder<E> {
     pub async fn start(self) -> Result<(Served<E>, Tasks), Error> {
         let kinds: Vec<TaskKind> = self.handlers.keys().copied().collect();
         let raw = self.handle.serve_raw(&self.id, kinds).await?;
+        let link = raw.link().clone();
         let tasks = Tasks(Box::pin(run_server(raw, self.handlers, self.recovery)));
         let served = Served {
-            handle: self.handle,
+            link,
             id: self.id,
             entity: PhantomData,
         };
@@ -283,7 +284,7 @@ impl Future for Tasks {
 }
 
 pub struct Served<E> {
-    handle: CoordinationHandle,
+    link: Link,
     id: EntityId,
     entity: PhantomData<fn() -> E>,
 }
@@ -311,11 +312,7 @@ impl<E: EntityType + Clone> Served<E> {
             live: true,
             body: encode_body(value),
         };
-        let record = self
-            .handle
-            .ask(|reply| Command::PublishServed { entity, reply })
-            .await?
-            .map_err(Error::Publish)?;
+        let record = self.link.publish(entity).await?;
         Ok(seen_published(record, value))
     }
 }

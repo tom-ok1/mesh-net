@@ -6,8 +6,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    Agent, CoordinationHandle, EntityId, EntityKind, EntityType, Event, NewEntity, Pattern, Seen,
-    Subscription, TaskId, TaskKind, TaskState, TaskType, TaskView, Watch, accepts, encode_body,
+    CoordinationHandle, EntityId, EntityKind, EntityType, Event, Pattern, Seen, Subscription,
+    TaskId, TaskKind, TaskState, TaskType, TaskView, Watch, accepts, encode_body,
 };
 use members::id as node_id;
 use messaging_link_memory::Air;
@@ -63,30 +63,24 @@ fn messaging(
     Ok(start_with_static(&config, dial, transport)?.node)
 }
 
-async fn publish_pump(at: &CoordinationHandle, id: &EntityId) -> TestResult {
-    at.publish_entity_raw(NewEntity {
-        id: id.clone(),
-        kind: EntityKind::of::<Pump>(),
-        lifetime: LONG,
-        accepts: vec![TaskKind::of::<Start>()],
-        live: true,
-        body: encode_body(&Pump { on: true }),
-    })
-    .await?;
-    Ok(())
-}
-
 /// Subscribes to `id` at `at` until a publish of it by `owner` arrives and `owner`
 /// is reachable; the subscription keeps the record held.
 async fn until_seen(
     at: &CoordinationHandle,
     owner: &CoordinationHandle,
     id: &EntityId,
-) -> TestResult<(Seen<Pump>, Subscription)> {
+) -> TestResult<(Seen<Pump>, Subscription, coordination_node::RawServer)> {
+    let server = owner.serve_raw(id, vec![TaskKind::of::<Start>()]).await?;
     let pattern = Pattern::topic(id.topic());
     let (_, mut subscription) = at.subscribe(pattern.clone()).await?;
     loop {
-        publish_pump(owner, id).await?;
+        server
+            .publish(
+                EntityKind::of::<Pump>(),
+                LONG,
+                encode_body(&Pump { on: true }),
+            )
+            .await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -102,7 +96,7 @@ async fn until_seen(
         .into_iter()
         .find_map(|p| p.ok().filter(|p| &p.id == id))
         .ok_or("the entity vanished")?;
-    Ok((seen, subscription))
+    Ok((seen, subscription, server))
 }
 
 async fn reachable(at: &CoordinationHandle, node: NodeId) -> TestResult<bool> {
@@ -136,11 +130,15 @@ async fn task_event(
     }
 }
 
-async fn offered(agent: &mut Agent, within: Duration) -> Option<TaskView> {
-    tokio::time::timeout(within, agent.next())
+async fn offered(server: &mut coordination_node::RawServer, within: Duration) -> Option<TaskView> {
+    tokio::time::timeout(within, server.next())
         .await
         .ok()
         .flatten()
+        .and_then(|e| match e {
+            coordination_node::ServerEvent::Offered(t) => Some(t),
+            _ => None,
+        })
 }
 
 /// Runs `body` beside the runners, failing if a runner stops or `DEADLINE` passes.
@@ -187,17 +185,18 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let (pump, _subscription) = until_seen(&ma, &mc, &id).await?;
-        let mut agent = mc.agent().await?;
+        let (pump, _subscription, mut server) = until_seen(&ma, &mc, &id).await?;
+
         let (_, mut watch) = ma.watch_tasks().await?;
         let task = ma
             .create_task(&pump, LONG, &Start { litres: 3 })
             .await?
             .view;
-        offered(&mut agent, Duration::from_secs(10))
+        offered(&mut server, Duration::from_secs(10))
             .await
             .ok_or("the owner was never offered the task")?;
-        mc.update_task(task.id, TaskState::Running, Vec::new())
+        server
+            .update(task.id, TaskState::Running, Vec::new())
             .await?;
         let running = task_event(
             &mut watch,
@@ -234,7 +233,7 @@ async fn a_task_beyond_the_open_channel_limit_is_lost_at_once() -> TestResult {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let (pump, _subscription) = until_seen(&ma, &mc, &id).await?;
+        let (pump, _subscription, _server) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(
             ma.messaging_status().await?.open_channels,
             MAX_OPEN_CHANNELS

@@ -22,7 +22,7 @@ fn state(code: u8) -> TaskState {
         0 => TaskState::Pending,
         1 => TaskState::Running,
         2 => TaskState::Done(Outcome::Ok),
-        3 => TaskState::Done(Outcome::Failed(Cause::Agent)),
+        3 => TaskState::Done(Outcome::Failed(Cause::Application)),
         4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
         5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
         6 => TaskState::Done(Outcome::Cancelled),
@@ -36,7 +36,7 @@ proptest! {
     fn duplicated_and_reordered_versions_never_apply_an_older_one(
         deliveries in proptest::collection::vec((1u8..4, 0u64..20), 1..60),
     ) {
-        let mut e = engine(9).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut e = engine(9);
         let mut held: Option<(NodeId, u64)> = None;
         for (origin, version) in deliveries {
             e.handle_published(at(0), node(origin), &topic("x").unwrap(), &entity_bytes(version).unwrap());
@@ -90,18 +90,18 @@ proptest! {
             if op==2 {let _=task.update(RUNNING,vec![]);}
             let old=task.clone();
             let mut db=coordination_proto::MemoryTaskStore::default();
-            db.put(&old).unwrap();
-            let mut e=coordination_proto::Engine::new(node(2),0,[0;32],db.clone()).unwrap();
-            e.handle_timeout(at(now));
-            prop_assert!(outputs(&mut e).is_empty());
-            e.expire_tasks(at(now)).unwrap();
+            ready(db.put(&old)).unwrap().unwrap();
+            let mut e=ready(coordination_proto::TaskService::open(coordination_proto::Engine::new(node(2),0,[0;32]),db.clone())).unwrap().unwrap();
+            e.state().handle_timeout(at(now));
+            prop_assert!(outputs(&mut e.state()).is_empty());
+            ready(e.expire_tasks(at(now))).unwrap().unwrap();
             task.expire(now);
-            prop_assert_eq!(db.get(old.view().unwrap().id).unwrap(),Some(task.clone()));
+            prop_assert_eq!(ready(db.get(old.view().unwrap().id)).unwrap().unwrap(),Some(task.clone()));
             if old.view().unwrap().state==TaskState::Pending && now>=old.deadline {
                 prop_assert_eq!(task.view().unwrap().state,TaskState::Done(Outcome::Failed(Cause::Expired)));
                 prop_assert_eq!(task.revision,old.revision+1);
-                prop_assert_eq!(e.task(&task.view().unwrap().id),task.view());
-            }else{prop_assert!(outputs(&mut e).is_empty());prop_assert_eq!(&task,&old);}
+                prop_assert_eq!(e.state().task(&task.view().unwrap().id),task.view());
+            }else{prop_assert!(outputs(&mut e.state()).is_empty());prop_assert_eq!(&task,&old);}
         }
     }
 }

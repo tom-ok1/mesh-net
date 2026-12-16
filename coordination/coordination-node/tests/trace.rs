@@ -15,9 +15,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    CoordinationHandle, EntityId, EntityKind, EntityType, Event, Messaging, NewEntity, NewTask,
-    Outcome, Pattern, RuntimeError, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView,
-    Watch, encode_body,
+    CoordinationHandle, EntityId, EntityKind, EntityType, Event, Messaging, NewTask, Outcome,
+    Pattern, RuntimeError, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
+    encode_body,
 };
 use coordination_proto::lifecycle::{Fault, PREFIX, Record};
 use coordination_proto::wire::{Create, Entity, Message};
@@ -145,19 +145,11 @@ async fn until_seen(
     id: &EntityId,
     body: &[u8],
     lifetime: Duration,
-) -> TestResult<Subscription> {
+) -> TestResult<(Subscription, coordination_node::RawServer)> {
     let (_, mut subscription) = at.subscribe(Pattern::topic(id.topic())).await?;
+    let server = owner.serve_raw(id, vec![START]).await?;
     loop {
-        owner
-            .publish_entity_raw(NewEntity {
-                id: id.clone(),
-                kind: PUMP,
-                lifetime,
-                accepts: vec![START],
-                live: true,
-                body: body.to_vec(),
-            })
-            .await?;
+        server.publish(PUMP, lifetime, body.to_vec()).await?;
         let heard = tokio::time::timeout(PROBE, subscription.next()).await;
         let from_owner = matches!(
             heard,
@@ -169,7 +161,7 @@ async fn until_seen(
             .reachable
             .contains(&owner.node_id());
         if from_owner && reachable {
-            return Ok(subscription);
+            return Ok((subscription, server));
         }
     }
 }
@@ -323,18 +315,19 @@ async fn follow(capture: &Capture, bytes: &Bytes<'_>) -> TestResult<Followed> {
     let runners = async { tokio::join!(a.runner.run(), b.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let subscription = until_seen(&ma, &mc, &id, bytes.body, LIFETIME).await?;
+        let (subscription, mut server) = until_seen(&ma, &mc, &id, bytes.body, LIFETIME).await?;
         ma.entities::<Pump>(&Pattern::topic(id.topic())).await?;
-        let mut agent = mc.agent().await?;
+
         let (_, mut watch) = ma.watch_tasks().await?;
         let task = ma
             .create_task_raw(new_task(&id, Duration::from_secs(30), bytes.spec))
             .await?;
-        let offered = tokio::time::timeout(Duration::from_secs(10), agent.next())
+        let offered = tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
             .await?
             .ok_or("the agent stopped")?;
         assert_eq!(offered.id, task.id);
-        mc.update_task(task.id, TaskState::Running, bytes.detail.to_vec())
+        server
+            .update(task.id, TaskState::Running, bytes.detail.to_vec())
             .await?;
         task_event(
             &mut watch,
@@ -345,7 +338,7 @@ async fn follow(capture: &Capture, bytes: &Bytes<'_>) -> TestResult<Followed> {
         .await?
         .ok_or("the author never saw the task run")?;
         let done = TaskState::Done(Outcome::Ok);
-        mc.update_task(task.id, done, bytes.result.to_vec()).await?;
+        server.update(task.id, done, bytes.result.to_vec()).await?;
         let at_owner_done = capture.seen();
         task_event(
             &mut watch,
@@ -408,14 +401,15 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run(), forger(d, ordered)) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
-        let mut agent = mc.agent().await?;
+        let (_subscription, mut server) = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
+
         let (_, mut watch) = ma.watch_tasks().await?;
         let task = ma.create_task_raw(new_task(&id, DEADLINE, mark)).await?;
-        tokio::time::timeout(Duration::from_secs(10), agent.next())
+        tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
             .await?
             .ok_or("the agent stopped")?;
-        mc.update_task(task.id, TaskState::Running, mark.to_vec())
+        server
+            .update(task.id, TaskState::Running, mark.to_vec())
             .await?;
         task_event(
             &mut watch,
@@ -737,15 +731,16 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     let (task, seen) = beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
-        let mut agent = mc.agent().await?;
+        let (_subscription, mut server) = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
+
         let (_, mut at_author) = ma.watch_tasks().await?;
         let (_, mut at_owner) = mc.watch_tasks().await?;
         let task = ma.create_task_raw(new_task(&id, DEADLINE, b"")).await?;
-        tokio::time::timeout(Duration::from_secs(10), agent.next())
+        tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
             .await?
             .ok_or("the agent stopped")?;
-        mc.update_task(task.id, TaskState::Running, Vec::new())
+        server
+            .update(task.id, TaskState::Running, Vec::new())
             .await?;
         task_event(
             &mut at_author,
@@ -761,7 +756,7 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
             .await?
             .ok_or("the owner was never asked to cancel")?;
         let cancelled = TaskState::Done(Outcome::Cancelled);
-        mc.update_task(task.id, cancelled, Vec::new()).await?;
+        server.update(task.id, cancelled, Vec::new()).await?;
         task_event(
             &mut at_author,
             task.id,
@@ -820,8 +815,8 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
     let task_id = TaskId::from_bytes([0x22; 16]);
     let (at_timeout, at_cancel, seen) = beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let _subscription = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
-        let mut agent = mc.agent().await?;
+        let (_subscription, mut server) = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
+
         let (_, mut watch) = ma.watch_tasks().await?;
         air.set_range(station(SA), station(SC), false);
         let run = || {
@@ -846,8 +841,12 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         }
         let task = run().await?.view().ok_or("missing task")?;
         assert_eq!(task.id, task_id);
-        assert_eq!(agent.next().await.ok_or("missing offer")?.id, task_id);
-        mc.update_task(task.id, TaskState::Running, Vec::new())
+        assert_eq!(
+            next_offer(&mut server).await.ok_or("missing offer")?.id,
+            task_id
+        );
+        server
+            .update(task.id, TaskState::Running, Vec::new())
             .await?;
         task_event(
             &mut watch,
@@ -860,7 +859,7 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         ma.cancel_task(task.id).await?;
         let at_cancel = capture.seen();
         let cancelled = TaskState::Done(Outcome::Cancelled);
-        mc.update_task(task.id, cancelled, Vec::new()).await?;
+        server.update(task.id, cancelled, Vec::new()).await?;
         task_event(
             &mut watch,
             task.id,
@@ -1314,5 +1313,14 @@ mod link_local {
             ]
         );
         Ok(())
+    }
+}
+
+async fn next_offer(
+    server: &mut coordination_node::RawServer,
+) -> Option<coordination_node::TaskView> {
+    match server.next().await? {
+        coordination_node::ServerEvent::Offered(v) => Some(v),
+        _ => None,
     }
 }

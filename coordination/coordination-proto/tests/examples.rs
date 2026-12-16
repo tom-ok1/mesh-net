@@ -16,13 +16,7 @@ use model::{Event as MessagingEvent, NodeId, RequestId, ResponseToken, Topic};
 
 #[test]
 fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Box<dyn Error>> {
-    let mut engine = Engine::new(
-        NodeId::from_raw(1),
-        1,
-        [9; 32],
-        coordination_proto::MemoryTaskStore::default(),
-    )
-    .unwrap();
+    let mut engine = Engine::new(NodeId::from_raw(1), 1, [9; 32]);
     engine.publish_entity(
         Time::ZERO,
         NewEntity {
@@ -186,13 +180,7 @@ fn not_owner_and_unknown_task_are_different_status_drops() {
 
 #[test]
 fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
-    let mut engine = Engine::new(
-        NodeId::from_raw(1),
-        1_000,
-        [7; 32],
-        coordination_proto::MemoryTaskStore::default(),
-    )
-    .unwrap();
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
     let sender = NodeId::from_raw(2);
     let token = ResponseToken::new(sender, RequestId::from_raw(3), None);
     engine.handle_event(
@@ -223,13 +211,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
 
 #[test]
 fn an_undecodable_notification_leaves_as_a_diagnostic_naming_its_sender_and_is_counted() {
-    let mut engine = Engine::new(
-        NodeId::from_raw(1),
-        1_000,
-        [7; 32],
-        coordination_proto::MemoryTaskStore::default(),
-    )
-    .unwrap();
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
     let sender = NodeId::from_raw(2);
     engine.handle_event(
         Time::ZERO,
@@ -295,13 +277,7 @@ fn a_create_request_tag_orders_before_the_done_tag_of_the_same_task() {
 #[test]
 fn a_published_entity_takes_its_version_from_the_wall_clock_and_queues_a_publish()
 -> Result<(), Box<dyn Error>> {
-    let mut engine = Engine::new(
-        NodeId::from_raw(1),
-        1_000,
-        [7; 32],
-        coordination_proto::MemoryTaskStore::default(),
-    )
-    .unwrap();
+    let mut engine = Engine::new(NodeId::from_raw(1), 1_000, [7; 32]);
     let record = engine.publish_entity(
         Time::ZERO,
         NewEntity {

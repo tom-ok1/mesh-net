@@ -79,7 +79,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     r.expire(u64::MAX);
     assert_eq!(
         request().run(
-            &engine(2)?,
+            &engine(2),
             at(u64::MAX),
             u64::MAX,
             node(1),
@@ -95,7 +95,10 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
 #[test]
 fn a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with_the_status()
 -> TestResult {
-    for end in [SUCCESS, TaskState::Done(Outcome::Failed(Cause::Agent))] {
+    for end in [
+        SUCCESS,
+        TaskState::Done(Outcome::Failed(Cause::Application)),
+    ] {
         let mut r = running()?;
         r.update(end, vec![9])?;
         assert_eq!(cancel().inspect(node(1), 20, Some(r.clone()))?, (r, false));
@@ -137,7 +140,7 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
     assert!(changed);
     assert_eq!(read(&r)?.view().unwrap().state, CANCELLED);
     assert_eq!(
-        request().run(&bare(2)?, at(3), 3, node(1), ms(1), Some(r.clone()))?,
+        request().run(&bare(2), at(3), 3, node(1), ms(1), Some(r.clone()))?,
         (r, false)
     );
     Ok(())

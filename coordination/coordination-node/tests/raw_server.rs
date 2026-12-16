@@ -9,7 +9,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    Cause, CoordinationHandle, EntityId, EntityKind, Error, NewEntity, NewTask, Outcome, RawServer,
+    Cause, CoordinationHandle, EntityId, EntityKind, Error, NewTask, Outcome, RawServer,
     ServerEvent, TaskKind, TaskState, TaskView, UpdateError,
 };
 use messaging_link_memory::Air;
@@ -77,17 +77,8 @@ async fn a_raw_server_is_offered_the_tasks_of_its_entity_only() -> TestResult {
         let record = server.publish(PUMP, LIFETIME, b"on".to_vec()).await?;
         assert_eq!(record.entity.accepts, server.kinds());
         assert_eq!(record.entity.kind, PUMP);
-        m.publish_entity_raw(NewEntity {
-            id: other.clone(),
-            kind: PUMP,
-            lifetime: LIFETIME,
-            accepts: vec![FILL],
-            live: true,
-            body: Vec::new(),
-        })
-        .await?;
-        let mut agent = m.agent().await?;
-
+        let mut other_server = m.serve_raw(&other, vec![FILL]).await?;
+        other_server.publish(PUMP, LIFETIME, Vec::new()).await?;
         let for_other = m.create_task_raw(fill(&other)).await?;
         let for_pump = m.create_task_raw(fill(&pump)).await?;
         let task = offered(&mut server).await?;
@@ -95,7 +86,7 @@ async fn a_raw_server_is_offered_the_tasks_of_its_entity_only() -> TestResult {
         assert_eq!(task.spec, b"two litres");
         let none = tokio::time::timeout(PROBE, server.next()).await;
         assert!(none.is_err(), "the server was offered {none:?}");
-        let to_agent = agent.next().await.ok_or("the node stopped")?;
+        let to_agent = offered(&mut other_server).await?;
         assert_eq!(to_agent.id, for_other.id);
 
         assert_eq!(
@@ -268,12 +259,23 @@ async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -
         let pump = EntityId::new("pump")?;
         let mut server = m.serve_raw(&pump, vec![FILL]).await?;
         server.publish(PUMP, LIFETIME, Vec::new()).await?;
-        let mut agent = m.agent().await?;
+        assert!(matches!(
+            m.serve_raw(&pump, vec![FILL]).await,
+            Err(Error::AlreadyServed)
+        ));
         let task = m.create_task_raw(fill(&pump)).await?;
         assert_eq!(offered(&mut server).await?.id, task.id);
-        assert!(tokio::time::timeout(PROBE, agent.next()).await.is_err());
+        assert!(tokio::time::timeout(PROBE, server.next()).await.is_err());
         drop(server);
-        assert_eq!(agent.next().await.ok_or("no reoffer")?.id, task.id);
+        assert!(
+            m.tasks()
+                .await?
+                .iter()
+                .any(|v| v.id == task.id && v.state == TaskState::Pending)
+        );
+        let mut intermediate = m.serve_raw(&pump, vec![FILL]).await?;
+        assert_eq!(offered(&mut intermediate).await?.id, task.id);
+        drop(intermediate);
         let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
         assert_eq!(offered(&mut replacement).await?.id, task.id);
         assert!(
@@ -284,4 +286,134 @@ async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -
         Ok(())
     })
     .await
+}
+
+use coordination_node::{MemoryTaskStore, NodeId, Record, StoreError, TaskId, TaskStore};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+struct GatedStore {
+    inner: MemoryTaskStore,
+    entered: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+impl TaskStore for GatedStore {
+    async fn get(&self, id: TaskId) -> Result<Option<Record>, StoreError> {
+        self.inner.get(id).await
+    }
+    async fn put(&mut self, r: &Record) -> Result<(), StoreError> {
+        if r.view().is_some_and(|v| v.state == TaskState::Running) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.put(r).await
+    }
+    async fn list(
+        &self,
+        e: &EntityId,
+        after: Option<TaskId>,
+        limit: usize,
+    ) -> Result<Vec<Record>, StoreError> {
+        self.inner.list(e, after, limit).await
+    }
+    async fn load_active(&self, owner: NodeId) -> Result<Vec<Record>, StoreError> {
+        self.inner.load_active(owner).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_start_allows_mesh_publish_and_replacement_only_recovers_after_commit() -> TestResult
+{
+    let air = Air::new();
+    let (radio, _) = air.radio(51);
+    let (peer, _) = air.radio(52);
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let db = MemoryTaskStore::default();
+    let owner = coordination_node::start_on(
+        start_with_static(&members::mesh_config([51; 32], &[[52; 32]]), vec![], radio)?.node,
+        GatedStore {
+            inner: db.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+        },
+    )?;
+    let reader = coordination_node::start_on(
+        start_with_static(&members::mesh_config([52; 32], &[[51; 32]]), vec![51], peer)?.node,
+        MemoryTaskStore::default(),
+    )?;
+    let m = owner.handle;
+    let body = async {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let task = m.create_task_raw(fill(&pump)).await?;
+        assert_eq!(offered(&mut server).await?.id, task.id);
+        tokio::select! {
+            result=server.update(task.id,TaskState::Running,vec![])=>return Err(format!("premature grant {result:?}").into()),
+            ()=entered.notified()=>{}
+        }
+        drop(server);
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        let id = EntityId::new("independent")?;
+        let (_, mut changes) = reader
+            .handle
+            .subscribe(coordination_node::Pattern::topic(id.topic()))
+            .await?;
+        loop {
+            m.publish_entity_raw(coordination_node::NewEntity {
+                id: id.clone(),
+                kind: PUMP,
+                lifetime: LIFETIME,
+                accepts: vec![],
+                live: true,
+                body: vec![5],
+            })
+            .await?;
+            if let Ok(Some(coordination_node::Event::EntityChanged(r))) =
+                tokio::time::timeout(PROBE, changes.next()).await
+            {
+                assert_eq!(r.entity.body, [5]);
+                break;
+            }
+        }
+        assert!(
+            tokio::time::timeout(PROBE, replacement.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.get(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .view()
+                .unwrap()
+                .state,
+            TaskState::Pending
+        );
+        assert_eq!(m.tasks().await?[0].state, TaskState::Pending);
+        resume.notify_one();
+        let Some(ServerEvent::Recover(view)) = replacement.next().await else {
+            return Err("expected Recover".into());
+        };
+        assert_eq!((view.id, view.state), (task.id, TaskState::Running));
+        assert_eq!(
+            db.get(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .view()
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    tokio::select! {
+        result=owner.runner.run()=>Err(format!("owner stopped: {result:?}").into()),
+        result=reader.runner.run()=>Err(format!("reader stopped: {result:?}").into()),
+        result=tokio::time::timeout(DEADLINE,body)=>result?,
+    }
 }

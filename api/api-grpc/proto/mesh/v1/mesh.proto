@@ -225,7 +225,7 @@ message RunTaskRequest {
   // If not empty, the full name of the assignee's type: meshd waits for a record of
   // the assignee of that type.
   string entity_type = 3;
-  // How long the task may wait for its owner's agent to take it, and how long its
+  // How long the task may wait for its owner's application to take it, and how long its
   // creation is retried, in milliseconds.
   uint64 lifetime_ms = 4;
   // The parameters: one encoded message of `task_type`.
@@ -238,9 +238,9 @@ message RunTaskRequest {
 // Where a task is. It only moves forward.
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
-  // Created; no agent has taken it.
+  // Created; no application has taken it.
   TASK_STATE_PENDING = 1;
-  // The owner's agent runs it.
+  // The owner's application runs it.
   TASK_STATE_RUNNING = 2;
   // Ended; `outcome` says how.
   TASK_STATE_DONE = 3;
@@ -250,12 +250,12 @@ enum TaskState {
 enum Outcome {
   // The task has not ended.
   OUTCOME_UNSPECIFIED = 0;
-  // The agent finished it.
+  // The application finished it.
   OUTCOME_OK = 1;
   // It failed; `cause` says why.
   OUTCOME_FAILED = 2;
-  // It stopped because its author asked: before an agent took it, or by the
-  // agent after the request.
+  // It stopped because its author asked: before an application took it, or by the
+  // application after the request.
   OUTCOME_CANCELLED = 3;
 }
 
@@ -263,8 +263,8 @@ enum Outcome {
 enum Cause {
   // The task has not failed.
   CAUSE_UNSPECIFIED = 0;
-  // The agent said so, or the server that held it went away.
-  CAUSE_AGENT = 1;
+  // The serving application reported failure. Disconnecting preserves the task.
+  CAUSE_APPLICATION = 1;
   // It was still PENDING at its deadline, or reached its owner with no lifetime
   // left.
   CAUSE_EXPIRED = 2;
@@ -298,7 +298,7 @@ message Task {
   Cause cause = 9;
   // The parameters, fixed at creation.
   bytes spec = 10;
-  // The agent's latest detail: while RUNNING a feedback, in a DONE the agent wrote
+  // The application's latest detail: while RUNNING a feedback, in a DONE the application wrote
   // a result. Empty reads as the default value of its type, and a DONE the node
   // wrote (expired, cancelled before it ran) is empty.
   bytes detail = 11;
@@ -387,7 +387,7 @@ message Update {
   TaskState state = 3;
   // With DONE: how it ended. Required.
   Outcome outcome = 4;
-  // With DONE and OUTCOME_FAILED: why. CAUSE_UNSPECIFIED is read as CAUSE_AGENT.
+  // With DONE and OUTCOME_FAILED: why. CAUSE_UNSPECIFIED is read as CAUSE_APPLICATION.
   Cause cause = 5;
   // While RUNNING a feedback, with DONE a result: one encoded message of the task
   // type's feedback or result, or empty for the default.

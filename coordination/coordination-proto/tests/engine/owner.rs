@@ -57,7 +57,7 @@ fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once()
 #[test]
 fn the_owner_checks_the_source_and_its_own_record() -> TestResult {
     assert_eq!(
-        request().run(&engine(2)?, at(0), 0, node(1), ms(10), None),
+        request().run(&engine(2), at(0), 0, node(1), ms(10), None),
         Err(Fault::Missing)
     );
     let mut create = request().create(node(1), node(3))?;
@@ -178,22 +178,32 @@ fn an_undecodable_request_is_answered_and_counted() -> TestResult {
 #[test]
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() -> TestResult {
     let mut e = owner()?;
-    let mut r = e
-        .task_request(at(1), node(1), request(), ms(9999))?
-        .remove(0);
+    e.server_opened(at(0), eid("e")?, vec![KIND]).unwrap();
+    let mut e = ready(coordination_proto::TaskService::open(
+        e,
+        MemoryTaskStore::default(),
+    ))?
+    .unwrap();
+    let mut r = ready(e.task_request(|| at(1), at(1), node(1), request(), ms(9999)))??.remove(0);
     let id = r.view().unwrap().id;
-    assert_eq!(e.poll_timeout(), Some(at(r.deadline - 1000)));
+    assert_eq!(e.state().poll_timeout(), Some(at(r.deadline - 1000)));
     r.expire(r.deadline - 1);
     assert_eq!(r.view().unwrap().state, TaskState::Pending);
     r.expire(r.deadline);
-    e.expire_tasks(at(r.deadline - 1000))?;
-    assert_eq!(e.task(&id), r.view());
+    ready(e.expire_tasks(at(r.deadline - 1000)))??;
+    assert_eq!(e.state().task(&id), r.view());
     assert_eq!(
-        e.task_request(at(r.deadline - 1000), node(1), get(), ms(1))?,
+        ready(e.task_request(
+            || at(r.deadline - 1000),
+            at(r.deadline - 1000),
+            node(1),
+            get(),
+            ms(1)
+        ))??,
         [r.clone()]
     );
-    e.handle_timeout(at(r.deadline - 1000));
-    assert_eq!(e.poll_timeout(), Some(at(60_000)));
+    e.state().handle_timeout(at(r.deadline - 1000));
+    assert_eq!(e.state().poll_timeout(), Some(at(60_000)));
     assert_eq!(
         r.view().unwrap().state,
         TaskState::Done(Outcome::Failed(Cause::Expired))
@@ -236,7 +246,7 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() -> Test
     assert_eq!(read(&restored)?, r);
     assert_eq!(
         request().run(
-            &bare(2)?,
+            &bare(2),
             at(100_000),
             100_000,
             node(1),
@@ -348,79 +358,88 @@ struct FailSecondWrite {
     writes: usize,
 }
 impl TaskStore for FailSecondWrite {
-    fn get(&self, id: TaskId) -> Result<Option<Record>, StoreError> {
-        self.inner.get(id)
+    async fn get(&self, id: TaskId) -> Result<Option<Record>, StoreError> {
+        self.inner.get(id).await
     }
-    fn put(&mut self, r: &Record) -> Result<(), StoreError> {
+    async fn put(&mut self, r: &Record) -> Result<(), StoreError> {
         self.writes += 1;
         if self.writes == 2 {
             return Err("injected failure".into());
         }
-        self.inner.put(r)
+        self.inner.put(r).await
     }
-    fn list(
+    async fn list(
         &self,
         entity: &EntityId,
         after: Option<TaskId>,
         limit: usize,
     ) -> Result<Vec<Record>, StoreError> {
-        self.inner.list(entity, after, limit)
+        self.inner.list(entity, after, limit).await
     }
-    fn load_active(&self, owner: model::NodeId) -> Result<Vec<Record>, StoreError> {
-        self.inner.load_active(owner)
+    async fn load_active(&self, owner: model::NodeId) -> Result<Vec<Record>, StoreError> {
+        self.inner.load_active(owner).await
     }
 }
 
 #[test]
 fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
     let db = MemoryTaskStore::default();
-    let mut e = Engine::new(
-        node(2),
-        1000,
-        [2; 32],
+    let mut e = ready(coordination_proto::TaskService::open(
+        Engine::new(node(2), 1000, [2; 32]),
         FailSecondWrite {
             inner: db.clone(),
             writes: 0,
         },
-    )
+    ))?
     .unwrap();
-    e.publish_entity(at(0), new_entity("e", 60000, vec![KIND])?)?;
-    outputs(&mut e);
+    e.state()
+        .server_opened(at(0), eid("e")?, vec![KIND])
+        .unwrap();
+    e.state()
+        .publish_entity(at(0), new_entity("e", 60000, vec![KIND])?)?;
+    let server = e.state().task_server(&eid("e")?, KIND).unwrap().clone();
+    outputs(&mut e.state());
     let id = request().task_id()?;
-    assert!(e.task(&id).is_none());
-    let pending = e
-        .task_request(at(10), node(1), request(), ms(50))?
-        .remove(0);
-    assert_eq!(e.poll_timeout(), Some(at(60)));
+    assert!(e.state().task(&id).is_none());
+    let pending = ready(e.task_request(|| at(10), at(10), node(1), request(), ms(50)))??.remove(0);
+    assert_eq!(e.state().poll_timeout(), Some(at(60)));
     assert_eq!(
-        outputs(&mut e)
+        outputs(&mut e.state())
             .iter()
             .filter(|o| matches!(
                 o,
-                coordination_proto::Output::Event(coordination_proto::Event::TaskOffered(_))
+                coordination_proto::Output::Server {
+                    event: coordination_proto::ServerEvent::Offered(_),
+                    ..
+                }
             ))
             .count(),
         1
     );
     assert_eq!(
-        e.update_task(at(11), None, id, RUNNING, vec![9]),
+        ready(e.update_task(|| at(11), &server, id, RUNNING, vec![9]))?,
         Err(coordination_proto::UpdateError::Storage)
     );
-    assert_eq!(db.get(id).unwrap(), Some(pending));
-    assert_eq!(e.task(&id).unwrap().state, TaskState::Pending);
-    assert_eq!(e.poll_timeout(), Some(at(60)));
-    assert!(outputs(&mut e).is_empty());
-    e.update_task(at(12), None, id, RUNNING, vec![9])?;
-    assert!(db.get(id).unwrap().unwrap().detail.is_empty());
-    assert_eq!(e.task(&id).unwrap().state, RUNNING);
-    assert_eq!(e.poll_timeout(), Some(at(60_000)));
+    assert_eq!(ready(db.get(id))?.unwrap(), Some(pending));
+    assert_eq!(e.state().task(&id).unwrap().state, TaskState::Pending);
+    assert_eq!(e.state().poll_timeout(), Some(at(60)));
+    assert!(outputs(&mut e.state()).is_empty());
+    ready(e.update_task(|| at(12), &server, id, RUNNING, vec![9]))??;
+    assert!(ready(db.get(id))?.unwrap().unwrap().detail.is_empty());
+    assert_eq!(e.state().task(&id).unwrap().state, RUNNING);
+    assert_eq!(e.state().poll_timeout(), Some(at(60_000)));
     drop(e);
-    let mut reopened = Engine::new(node(2), 1100, [2; 32], db).unwrap();
+    let reopened = ready(coordination_proto::TaskService::open(
+        Engine::new(node(2), 1100, [2; 32]),
+        db,
+    ))?
+    .unwrap();
     reopened
+        .state()
         .server_opened(at(1), eid("e")?, vec![KIND])
         .unwrap();
     assert!(matches!(
-        outputs(&mut reopened).as_slice(),
+        outputs(&mut reopened.state()).as_slice(),
         [coordination_proto::Output::Server {
             event: coordination_proto::ServerEvent::Recover(_),
             ..
@@ -432,24 +451,48 @@ fn an_uncommitted_start_never_reaches_the_agent_or_observers() -> TestResult {
 #[test]
 fn reopening_never_resets_the_pending_budget() -> TestResult {
     let db = MemoryTaskStore::default();
-    let mut e = Engine::new(node(2), 1000, [2; 32], db.clone()).unwrap();
-    e.publish_entity(at(0), new_entity("e", 60000, vec![KIND])?)?;
+    let mut e = ready(coordination_proto::TaskService::open(
+        Engine::new(node(2), 1000, [2; 32]),
+        db.clone(),
+    ))?
+    .unwrap();
+    e.state()
+        .server_opened(at(0), eid("e")?, vec![KIND])
+        .unwrap();
+    e.state()
+        .publish_entity(at(0), new_entity("e", 60000, vec![KIND])?)?;
     let id = request().task_id()?;
-    e.task_request(at(5), node(1), request(), ms(20))?;
+    ready(e.task_request(|| at(5), at(5), node(1), request(), ms(20)))??;
     drop(e);
-    let persisted = db.get(id).unwrap().unwrap();
+    let persisted = ready(db.get(id))?.unwrap().unwrap();
     assert_eq!(persisted.deadline, 1025);
     let mut other = MemoryTaskStore::default();
-    other.put(&persisted).unwrap();
-    let mut reopened = Engine::new(node(2), 1020, [2; 32], db.clone()).unwrap();
-    assert_eq!(reopened.poll_timeout(), Some(at(5)));
-    reopened.expire_tasks(at(4))?;
-    assert_eq!(reopened.active_task(id), Some(&persisted));
-    reopened.expire_tasks(at(5))?;
-    assert!(db.get(id).unwrap().unwrap().view().unwrap().state.is_done());
-    let mut late = Engine::new(node(2), 1030, [2; 32], other).unwrap();
-    assert_eq!(late.poll_timeout(), Some(at(0)));
-    late.expire_tasks(at(0))?;
-    assert!(late.task(&id).unwrap().state.is_done());
+    ready(other.put(&persisted))?.unwrap();
+    let mut reopened = ready(coordination_proto::TaskService::open(
+        Engine::new(node(2), 1020, [2; 32]),
+        db.clone(),
+    ))?
+    .unwrap();
+    assert_eq!(reopened.state().poll_timeout(), Some(at(5)));
+    ready(reopened.expire_tasks(at(4)))??;
+    assert_eq!(reopened.state().active_task(id), Some(&persisted));
+    ready(reopened.expire_tasks(at(5)))??;
+    assert!(
+        ready(db.get(id))?
+            .unwrap()
+            .unwrap()
+            .view()
+            .unwrap()
+            .state
+            .is_done()
+    );
+    let mut late = ready(coordination_proto::TaskService::open(
+        Engine::new(node(2), 1030, [2; 32]),
+        other,
+    ))?
+    .unwrap();
+    assert_eq!(late.state().poll_timeout(), Some(at(0)));
+    ready(late.expire_tasks(at(0)))??;
+    assert!(late.state().task(&id).unwrap().state.is_done());
     Ok(())
 }

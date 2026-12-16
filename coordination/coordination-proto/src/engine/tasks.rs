@@ -4,12 +4,14 @@ use crate::{EntityId, TaskId, TaskState, Time};
 use model::{NodeId, RequestId};
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const HISTORY: usize = 1024;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Tasks {
+    writing: Option<TaskId>,
     active: BTreeMap<TaskId, Record>,
     deadlines: BTreeSet<(u64, TaskId)>,
     observed: BTreeMap<TaskId, Record>,
@@ -31,24 +33,12 @@ impl Engine {
         self.epoch.saturating_add(now.as_millis())
     }
 
-    pub(super) fn task_timeout(&self) -> Option<Time> {
+    #[must_use]
+    pub fn task_timeout(&self) -> Option<Time> {
         self.tasks
             .deadlines
             .first()
             .map(|(at, _)| Time::from_millis(at.saturating_sub(self.epoch)))
-    }
-
-    pub fn expire_tasks(&mut self, now: Time) -> Result<(), Fault> {
-        let wall = self.timestamp(now);
-        while let Some(&(at, id)) = self.tasks.deadlines.first() {
-            if at > wall {
-                break;
-            }
-            let mut record = self.active_task(id).cloned().ok_or(Fault::Storage)?;
-            record.expire(wall);
-            self.commit(&record, Change::Update)?;
-        }
-        Ok(())
     }
 
     fn cache(&mut self, view: &TaskView, record: Record) {
@@ -91,48 +81,86 @@ impl Engine {
             .or_else(|| self.tasks.observed.get(id))
             .and_then(Record::view)
     }
-    #[must_use]
-    pub fn pending(&self) -> Vec<TaskView> {
-        self.tasks
-            .active
-            .values()
-            .filter_map(Record::view)
-            .filter(|v| {
-                v.state == TaskState::Pending && self.task_server(&v.assignee, v.kind).is_none()
-            })
-            .collect()
-    }
-    pub(super) fn handoff(&mut self, server: &ServerId, opening: bool) {
+    pub(super) fn handoff(&mut self, server: &ServerId) {
         for view in self.tasks.active.values().filter_map(Record::view) {
-            if self.task_server(&view.assignee, view.kind) != Some(server) {
+            if self.tasks.writing == Some(view.id)
+                || self.task_server(&view.assignee, view.kind) != Some(server)
+            {
                 continue;
             }
-            if opening {
-                let event = if view.state == TaskState::Running {
-                    ServerEvent::Recover(view)
-                } else {
-                    ServerEvent::Offered(view)
+            let event = if view.state == TaskState::Running {
+                ServerEvent::Recover(view)
+            } else {
+                ServerEvent::Offered(view)
+            };
+            self.outputs.push_back(Output::Server {
+                server: server.clone(),
+                event,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedState(Arc<Mutex<Engine>>);
+impl SharedState {
+    pub fn state(&self) -> MutexGuard<'_, Engine> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+pub struct TaskService<S> {
+    shared: SharedState,
+    store: S,
+}
+
+impl<S: crate::TaskStore> TaskService<S> {
+    pub async fn open(mut engine: Engine, store: S) -> Result<Self, crate::StoreError> {
+        for record in store.load_active(engine.node_id()).await? {
+            engine.restore_task(record)?;
+        }
+        Ok(Self {
+            shared: SharedState(Arc::new(Mutex::new(engine))),
+            store,
+        })
+    }
+    pub fn shared(&self) -> SharedState {
+        self.shared.clone()
+    }
+    pub fn state(&self) -> MutexGuard<'_, Engine> {
+        self.shared.state()
+    }
+
+    pub async fn expire_tasks(&mut self, now: Time) -> Result<(), Fault> {
+        loop {
+            let mut record = {
+                let e = self.state();
+                let Some(&(deadline, id)) = e.tasks.deadlines.first() else {
+                    return Ok(());
                 };
-                self.outputs.push_back(Output::Server {
-                    server: server.clone(),
-                    event,
-                });
-            } else if view.state == TaskState::Pending {
-                self.outputs
-                    .push_back(Output::Event(Event::TaskOffered(view)));
-            }
+                if deadline > e.timestamp(now) {
+                    return Ok(());
+                }
+                e.active_task(id).cloned().ok_or(Fault::Storage)?
+            };
+            record.expire(self.state().timestamp(now));
+            self.commit(&record, Change::Update).await?;
         }
     }
 
-    fn load_task(&self, id: TaskId) -> Result<Option<Record>, Fault> {
-        if let Some(record) = self.active_task(id) {
-            return Ok(Some(record.clone()));
+    async fn load_task(&self, id: TaskId) -> Result<Option<Record>, Fault> {
+        if let Some(record) = self.state().active_task(id).cloned() {
+            return Ok(Some(record));
         }
-        self.store.get(id).map_err(|_| Fault::Storage)
+        self.store.get(id).await.map_err(|_| Fault::Storage)
     }
-    pub fn task_request(
+    pub async fn task_request(
         &mut self,
-        now: Time,
+        clock: impl Fn() -> Time,
+        received: Time,
         author: NodeId,
         q: Request,
         remaining: Duration,
@@ -143,16 +171,32 @@ impl Engine {
                 let page = self
                     .store
                     .list(&list.entity, list.cursor, list.limit)
+                    .await
                     .map_err(|_| Fault::Storage)?;
-                if list.accept(self, page)? {
+                if list.accept(&self.state(), page)? {
                     return Ok(list.finish());
                 }
             }
         }
-        let existing = self.load_task(q.task_id()?)?;
-        let wall = self.timestamp(now);
+        let existing = self.load_task(q.task_id()?).await?;
+        let now = clock();
+        let remaining = remaining.saturating_sub(Duration::from_millis(
+            now.as_millis().saturating_sub(received.as_millis()),
+        ));
+        let wall = self.state().timestamp(now);
         let (record, changed) = if q.op == RUN {
-            q.run(self, now, wall, author, remaining, existing)?
+            if existing.is_none()
+                && self
+                    .state()
+                    .task_server(
+                        &EntityId::new(q.entity.clone()).map_err(|_| Fault::Invalid)?,
+                        crate::TaskKind::from_raw(q.kind),
+                    )
+                    .is_none()
+            {
+                return Err(Fault::Invalid);
+            }
+            q.run(&self.state(), now, wall, author, remaining, existing)?
         } else {
             q.inspect(author, wall, existing)?
         };
@@ -163,30 +207,35 @@ impl Engine {
         } else {
             Change::Cancel
         };
-        self.commit(&record, change)?;
+        self.commit(&record, change).await?;
         Ok(vec![record])
     }
 
-    pub fn update_task(
+    pub async fn update_task(
         &mut self,
-        now: Time,
-        server: Option<&ServerId>,
+        clock: impl Fn() -> Time,
+        server: &ServerId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
     ) -> Result<TaskView, UpdateError> {
         let mut record = self
             .load_task(id)
+            .await
             .map_err(|_| UpdateError::Storage)?
             .ok_or(UpdateError::UnknownTask)?;
         let old = record.view().ok_or(UpdateError::UnknownTask)?;
-        if old.owner != self.me || self.task_server(&old.assignee, old.kind) != server {
-            return Err(UpdateError::UnknownTask);
+        {
+            let e = self.state();
+            if old.owner != e.me || e.task_server(&old.assignee, old.kind) != Some(server) {
+                return Err(UpdateError::UnknownTask);
+            }
         }
-        record.expire(self.timestamp(now));
+        record.expire(self.state().timestamp(clock()));
         if record.revision != old.revision {
             let expired = self
                 .commit(&record, Change::Update)
+                .await
                 .map_err(|_| UpdateError::Storage)?;
             return Err(UpdateError::InvalidTransition {
                 from: expired.state,
@@ -204,24 +253,62 @@ impl Engine {
             record.update(state, detail)?;
         }
         self.commit(&record, change)
+            .await
             .map_err(|_| UpdateError::Storage)
     }
 
-    fn commit(&mut self, record: &Record, change: Change) -> Result<TaskView, Fault> {
+    async fn commit(&mut self, record: &Record, change: Change) -> Result<TaskView, Fault> {
         let view = record.view().ok_or(Fault::Storage)?;
         if change == Change::Current {
             return Ok(view);
         }
-        if change != Change::Feedback {
+        if change == Change::Feedback {
+            self.state().publish_commit(record, &view, change);
+        } else {
             let mut stored = record.clone();
             if view.state == TaskState::Running {
                 stored.detail.clear();
                 stored.feedback_seq = 0;
             }
-            self.store.put(&stored).map_err(|_| Fault::Storage)?;
+            let previous = {
+                let mut e = self.state();
+                e.tasks.writing = Some(view.id);
+                e.task_server(&view.assignee, view.kind).cloned()
+            };
+            let result = self.store.put(&stored).await;
+            let mut e = self.state();
+            e.tasks.writing = None;
+            let current = e.task_server(&view.assignee, view.kind).cloned();
+            if result.is_err() {
+                if previous != current {
+                    e.redeliver(view.id);
+                }
+                return Err(Fault::Storage);
+            }
+            e.publish_commit(record, &view, change);
+            if previous != current && change != Change::Created {
+                e.redeliver(view.id);
+            }
         }
-        self.cache(&view, record.clone());
-        self.observe(record, &view);
+        Ok(view)
+    }
+}
+impl Engine {
+    fn redeliver(&mut self, id: TaskId) {
+        if let Some(view) = self.active_task(id).and_then(Record::view)
+            && let Some(server) = self.task_server(&view.assignee, view.kind).cloned()
+        {
+            let event = if view.state == TaskState::Running {
+                ServerEvent::Recover(view)
+            } else {
+                ServerEvent::Offered(view)
+            };
+            self.outputs.push_back(Output::Server { server, event });
+        }
+    }
+    fn publish_commit(&mut self, record: &Record, view: &TaskView, change: Change) {
+        self.cache(view, record.clone());
+        self.observe(record, view);
         if view.author != self.me {
             let mut payload = PREFIX.to_vec();
             payload.extend(record.encode_to_vec());
@@ -238,9 +325,6 @@ impl Engine {
                     event: ServerEvent::Offered(view.clone()),
                 });
             }
-            (Change::Created, TaskState::Pending, None) => {
-                self.event(Event::TaskOffered(view.clone()));
-            }
             (Change::Cancel, TaskState::Running, target) => {
                 if let Some(server) = target {
                     self.outputs.push_back(Output::Server {
@@ -252,7 +336,6 @@ impl Engine {
             }
             _ => {}
         }
-        Ok(view)
     }
 }
 impl Engine {

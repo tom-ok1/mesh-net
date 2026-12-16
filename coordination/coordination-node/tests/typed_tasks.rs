@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use coordination_node::{
     Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
-    Finished, Handler, NewEntity, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
-    TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
+    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
+    TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
 use messaging_node::{MeshConfig, start_with_static};
@@ -314,7 +314,7 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
         tokio::select! {
             () = tasks => return Err("the replacement server stopped".into()),
             result = until(&mut task, done) => {
-                assert_eq!(result?, Step::Done(Outcome::Failed(Cause::Agent), Filled::default()));
+                assert_eq!(result?, Step::Done(Outcome::Failed(Cause::Application), Filled::default()));
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -381,7 +381,9 @@ async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
             .start()
             .await?;
         let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
-        let mut agent = m.agent().await?;
+        let mut other = m
+            .serve_raw(&EntityId::new("other")?, vec![TaskKind::of::<Fill>()])
+            .await?;
         let work = async {
             let mut task = m
                 .create_task(
@@ -394,7 +396,7 @@ async fn tasks_of_a_served_entity_are_not_offered_to_the_agent() -> TestResult {
                 )
                 .await?;
             until(&mut task, reported_level).await?;
-            let offered = tokio::time::timeout(PROBE, agent.next()).await;
+            let offered = tokio::time::timeout(PROBE, other.next()).await;
             assert!(offered.is_err(), "the agent was offered {offered:?}");
             task.cancel().await?;
             assert_eq!(
@@ -453,15 +455,14 @@ async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -
 async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult {
     on_one_node(86, |m| async move {
         let id = EntityId::new("pump")?;
-        m.publish_entity_raw(NewEntity {
-            id: id.clone(),
-            kind: EntityKind::of::<Pump>(),
-            lifetime: LIFETIME,
-            accepts: vec![TaskKind::of::<Fill>()],
-            live: true,
-            body: encode_body(&Pump { on: true }),
-        })
-        .await?;
+        let server = m.serve_raw(&id, vec![TaskKind::of::<Fill>()]).await?;
+        server
+            .publish(
+                EntityKind::of::<Pump>(),
+                LIFETIME,
+                encode_body(&Pump { on: true }),
+            )
+            .await?;
         let seen = m
             .entities::<Pump>(&Pattern::topic(id.topic()))
             .await?
@@ -614,4 +615,18 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
     })
     .await;
     outcome.map_err(|_| "timed out")?
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_publisher_cannot_publish_as_a_replacement() -> TestResult {
+    on_one_node(104, |m| async move {
+        let id = EntityId::new("session")?;
+        let (old, runner) = m.serve::<Pump>(&id).start().await?;
+        drop(runner);
+        let (new, _runner) = m.serve::<Pump>(&id).start().await?;
+        new.publish(LIFETIME, &Pump { on: true }).await?;
+        assert!(old.publish(LIFETIME, &Pump { on: false }).await.is_err());
+        Ok(())
+    })
+    .await
 }

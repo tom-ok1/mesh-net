@@ -75,9 +75,13 @@ impl Link {
             .map_err(Error::Update)
     }
 
-    async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
+    pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
         self.handle()?
-            .ask(|reply| Command::PublishServed { entity, reply })
+            .ask(|reply| Command::PublishServed {
+                server: self.server.clone(),
+                entity,
+                reply,
+            })
             .await?
             .map_err(Error::Publish)
     }

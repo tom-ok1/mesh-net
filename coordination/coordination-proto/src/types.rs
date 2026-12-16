@@ -208,7 +208,7 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cause {
-    Agent,
+    Application,
     Expired,
     KindNotAccepted,
     SpecUndecodable,

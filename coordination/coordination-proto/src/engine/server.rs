@@ -82,15 +82,19 @@ impl Engine {
                 kinds,
             },
         );
-        self.handoff(&id, true);
+        self.handoff(&id);
         Some(id)
     }
 
     pub fn publish_served(
         &mut self,
         now: Time,
+        server: &ServerId,
         mut entity: NewEntity,
     ) -> Result<EntityRecord, PublishError> {
+        if server.entity != entity.id || !self.servers.current(server) {
+            return Err(PublishError::InvalidSession);
+        }
         entity.accepts = self
             .servers
             .active
@@ -104,7 +108,7 @@ impl Engine {
         if !self.servers.current(server) {
             return;
         }
-        self.handoff(server, false);
+
         self.servers.active.remove(&server.entity);
         if let Some(r) = self.entity(now, &server.entity)
             && r.owner == self.me

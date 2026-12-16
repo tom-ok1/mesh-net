@@ -12,7 +12,7 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
     assert!(e.server_opened(at(1), id.clone(), vec![KIND]).is_none());
     e.server_closed(at(2), &first);
     assert!(e.task_server(&id, KIND).is_none());
-    let mut author = engine(1)?;
+    let mut author = engine(1);
     for (topic, bytes) in published(&mut e) {
         author.handle_published(at(2), node(2), &topic, &bytes);
     }

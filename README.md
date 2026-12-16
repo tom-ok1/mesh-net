@@ -52,7 +52,15 @@ process harness do. Tests can pass `MemoryTaskStore::default()`. To simulate
 a restart, keep a clone and pass it to the replacement node.
 Use one writer per owner. Both stores run the same protocol and state transitions.
 
-A custom `TaskStore` must commit a record and its entity index atomically in
+Use `serve_raw` or the typed `serve` builder to publish an entity that accepts tasks.
+Only the current Serve session can publish its capabilities or update its work.
+Closing it withdraws those capabilities. A replacement receives pending offers
+and separate recovery events for running work.
+
+The owner awaits one store operation at a time while the node keeps processing
+entity and mesh events. The runner loads active tasks before servicing requests.
+A load failure ends the runner. redb transactions run on supervised blocking threads.
+A custom `TaskStore` must return nonblocking, Send futures and commit a record and its entity index atomically in
 `put`, return records in ascending task ID order after the exclusive cursor in
 `list`, and reject another owner's data in `load_active`. Use `inspect_owned`
 and `list_owned` to query the owner. The local `tasks()` snapshot includes
