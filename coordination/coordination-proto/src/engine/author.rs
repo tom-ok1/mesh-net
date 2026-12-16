@@ -201,7 +201,7 @@ impl Engine {
             if !old.advance(record) {
                 return;
             }
-            last_feedback = old.last_feedback.clone();
+            last_feedback.clone_from(&old.last_feedback);
         } else if view.owner != self.me || view.state.is_done() {
             self.author
                 .observed
