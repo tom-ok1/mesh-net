@@ -626,3 +626,44 @@ fn a_restarted_owner_supersedes_volatile_feedback_without_advancing_the_commit()
     assert_eq!(author.task(key), fresh.view());
     Ok(())
 }
+
+#[test]
+fn cancellation_after_restart_preserves_progress_for_existing_observers() -> TestResult {
+    for saw_restart in [true, false] {
+        let mut author = engine(1);
+        let mut prior = running()?;
+        prior.update(RUNNING, vec![7])?;
+        let key = prior.view().unwrap().key();
+        let req = RequestId::from_raw(1);
+        send(&mut author, node(2), get(), req)?;
+        answer(&mut author, req, prior.clone())?;
+
+        let mut owner = engine(2);
+        let mut restored = owner
+            .restore_task(prior)?
+            .ok_or("missing running checkpoint")?;
+        if saw_restart {
+            let req = RequestId::from_raw(2);
+            send(&mut author, node(2), get(), req)?;
+            assert!(answer(&mut author, req, restored.clone())?.1.is_empty());
+        }
+        restored.cancel();
+        notify(&mut author, node(2), &restored);
+        let visible = author.task(key).ok_or("lost task")?;
+        assert!(visible.cancel_requested);
+        assert_eq!(visible.detail, [7]);
+        assert!(outputs(&mut author).contains(&Output::Event(
+            coordination_proto::Event::TaskChanged(visible)
+        )));
+        let req = RequestId::from_raw(3);
+        send(&mut author, node(2), get(), req)?;
+        assert_eq!(
+            answer(&mut author, req, restored.clone())?.0,
+            std::slice::from_ref(&restored)
+        );
+        restored.update(CANCELLED, Vec::new())?;
+        notify(&mut author, node(2), &restored);
+        assert_eq!(author.task(key), restored.view());
+    }
+    Ok(())
+}

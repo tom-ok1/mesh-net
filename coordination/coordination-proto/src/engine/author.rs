@@ -36,18 +36,19 @@ impl TaskObservation {
         if !self.current.precedes(next) {
             return false;
         }
-        let restart = next.revision == self.current.revision
-            && next.feedback_epoch > self.current.feedback_epoch
+        let committed = next.revision > self.current.revision;
+        let awaiting_feedback = self.current.state == next.state
+            && (next.feedback_epoch > self.current.feedback_epoch || self.last_feedback.is_some())
             && next.feedback_seq == 0
             && next.detail.is_empty();
-        if restart {
+        if awaiting_feedback {
             self.last_feedback
                 .get_or_insert_with(|| std::mem::take(&mut self.current.detail));
         } else {
             self.last_feedback = None;
         }
         self.current.clone_from(next);
-        !restart
+        committed || !awaiting_feedback
     }
 }
 
@@ -195,10 +196,12 @@ impl Engine {
         }
     }
     pub(super) fn observe(&mut self, record: &Record, view: &TaskView) {
+        let mut last_feedback = None;
         if let Some(old) = self.author.observed.get_mut(&view.key()) {
             if !old.advance(record) {
                 return;
             }
+            last_feedback = old.last_feedback.clone();
         } else if view.owner != self.me || view.state.is_done() {
             self.author
                 .observed
@@ -213,7 +216,11 @@ impl Engine {
             }
         }
         self.outputs.push_back(Output::Snapshot(record.clone()));
-        self.event(Event::TaskChanged(view.clone()));
+        let mut visible = view.clone();
+        if let Some(detail) = last_feedback {
+            visible.detail = detail;
+        }
+        self.event(Event::TaskChanged(visible));
     }
     fn task_answer(
         &mut self,
