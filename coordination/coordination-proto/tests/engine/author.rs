@@ -12,7 +12,8 @@ fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lif
     let q = request();
     let remote = Request::decode(q.encode_to_vec().as_slice())?;
     assert_eq!(remote, q);
-    let (first, created) = remote.run(&owner()?, at(50), 50, node(1), ms(15_000), None)?;
+    let (first, created) =
+        remote.run(owner()?.directory(), at(50), 50, node(1), ms(15_000), None)?;
     assert!(created);
     assert_eq!(first.deadline, 50 + q.lifetime);
     assert_eq!(first.view().unwrap().id, q.task_id()?);
@@ -101,7 +102,7 @@ fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() -> Tes
     e.handle_event(at(0), Event::Unreachable(node(2)));
     let q = request();
     assert_eq!(e.poll_timeout(), None);
-    let (r, created) = q.run(&owner()?, at(5), 5, node(1), ms(50), None)?;
+    let (r, created) = q.run(owner()?.directory(), at(5), 5, node(1), ms(50), None)?;
     assert!(created);
     assert_eq!(r.deadline, 55);
     Ok(())
@@ -137,7 +138,7 @@ fn a_create_that_times_out_without_any_status_makes_the_task_lost() -> TestResul
     );
     assert!(outputs(&mut e).is_empty());
     assert_eq!(get().inspect(node(1), 11, None), Err(Fault::Missing));
-    let (_, created) = request().run(&owner()?, at(11), 11, node(1), ms(10), None)?;
+    let (_, created) = request().run(owner()?.directory(), at(11), 11, node(1), ms(10), None)?;
     assert!(created);
     Ok(())
 }
@@ -154,7 +155,14 @@ fn a_create_that_times_out_after_a_status_changes_nothing() -> TestResult {
     );
     assert!(outputs(&mut e).is_empty());
     assert_eq!(
-        request().run(&owner()?, at(11), 11, node(1), ms(10), Some(restore(&r)?))?,
+        request().run(
+            owner()?.directory(),
+            at(11),
+            11,
+            node(1),
+            ms(10),
+            Some(restore(&r)?)
+        )?,
         (r, false)
     );
     Ok(())
@@ -167,7 +175,14 @@ fn the_first_status_abandons_the_create_whichever_way_it_came() -> TestResult {
         let observed = read(&current)?;
         assert!(!observed.precedes(&pending()?));
         assert_eq!(
-            q.run(&owner()?, at(99), 99, node(1), ms(0), Some(current))?,
+            q.run(
+                owner()?.directory(),
+                at(99),
+                99,
+                node(1),
+                ms(0),
+                Some(current)
+            )?,
             (observed, false)
         );
     }
@@ -176,7 +191,7 @@ fn the_first_status_abandons_the_create_whichever_way_it_came() -> TestResult {
 
 #[test]
 fn a_status_that_answers_the_create_abandons_nothing() -> TestResult {
-    let (first, created) = request().run(&owner()?, at(1), 1, node(1), ms(900), None)?;
+    let (first, created) = request().run(owner()?.directory(), at(1), 1, node(1), ms(900), None)?;
     assert!(created);
     let reply = read(&first)?;
     assert_eq!(reply, first);
@@ -188,13 +203,20 @@ fn a_status_that_answers_the_create_abandons_nothing() -> TestResult {
 fn a_create_given_up_before_its_request_was_named_is_abandoned_once_named() -> TestResult {
     let task = pending()?;
     assert_eq!(
-        request().run(&owner()?, at(70), 70, node(1), ms(1), Some(task.clone()))?,
+        request().run(
+            owner()?.directory(),
+            at(70),
+            70,
+            node(1),
+            ms(1),
+            Some(task.clone())
+        )?,
         (task.clone(), false)
     );
     let mut changed = request();
     changed.spec.push(0);
     assert_eq!(
-        changed.run(&owner()?, at(70), 70, node(1), ms(1), Some(task)),
+        changed.run(owner()?.directory(), at(70), 70, node(1), ms(1), Some(task)),
         Err(Fault::Conflict)
     );
     Ok(())
@@ -206,7 +228,14 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() -> Tes
     let current = read(&done()?)?;
     assert!(delayed.precedes(&current));
     assert!(!current.precedes(&delayed));
-    let (_, retry) = request().run(&owner()?, at(55), 55, node(1), ms(1), Some(current))?;
+    let (_, retry) = request().run(
+        owner()?.directory(),
+        at(55),
+        55,
+        node(1),
+        ms(1),
+        Some(current),
+    )?;
     assert!(!retry);
     Ok(())
 }
@@ -264,7 +293,23 @@ fn an_answer_naming_another_task_is_counted_and_one_for_an_unknown_request_is_ig
     let mut q = get();
     q.id[5] ^= 1;
     assert_eq!(q.inspect(node(1), 1, Some(pending()?)), Err(Fault::Missing));
-    e.count_task_drop(0);
+    let id = RequestId::from_raw(1);
+    send(&mut e, node(2), q, id)?;
+    let payload = Response::from(Ok(vec![pending()?])).encode_to_vec();
+    e.handle_event(
+        at(1),
+        Event::Answered {
+            request: id,
+            payload: Some(payload),
+        },
+    );
+    assert!(matches!(
+        outputs(&mut e).last(),
+        Some(Output::Answer {
+            result: Err(Fault::Invalid),
+            ..
+        })
+    ));
     e.handle_event(
         at(1),
         Event::Answered {
@@ -282,7 +327,7 @@ fn a_dropped_answer_names_its_request() -> TestResult {
     let q = request();
     let mut other = q.clone();
     other.id[0] ^= 1;
-    let (r, _) = other.run(&owner()?, at(1), 1, node(1), ms(1), None)?;
+    let (r, _) = other.run(owner()?.directory(), at(1), 1, node(1), ms(1), None)?;
     assert_ne!(r.view().unwrap().id, q.task_id()?);
     assert!(!pending()?.precedes(&r));
     assert_eq!(
@@ -312,7 +357,7 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() -> TestR
     let r = running()?;
     assert_eq!(
         request().run(
-            &bare(2),
+            bare(2).directory(),
             at(100_000),
             100_000,
             node(1),
@@ -341,13 +386,13 @@ fn creation_checks_the_assignee_record() -> TestResult {
     let mut q = request();
     q.entity = "x".to_string();
     assert_eq!(
-        q.run(&e, at(1), 1, node(1), ms(1), None),
+        q.run(e.directory(), at(1), 1, node(1), ms(1), None),
         Err(Fault::Missing)
     );
     q.entity = "e".to_string();
     q.kind += 1;
     assert_eq!(
-        q.run(&e, at(1), 1, node(1), ms(1), None),
+        q.run(e.directory(), at(1), 1, node(1), ms(1), None),
         Err(Fault::Invalid)
     );
     Ok(())
@@ -372,7 +417,16 @@ fn a_status_not_applied_names_its_task_its_sender_and_why() -> TestResult {
     let mut e = engine(1);
     assert_eq!(r.view().unwrap().id, request().task_id()?);
     assert!(!r.sent_to(node(3), node(1)));
-    e.count_task_drop(coordination_proto::lifecycle::GET);
+    send(&mut e, node(2), get(), RequestId::from_raw(1))?;
+    notify(&mut e, node(3), &r);
+    assert_eq!(
+        outputs(&mut e),
+        [Output::StatusDropped {
+            key: r.view().unwrap().key(),
+            src: node(3),
+            reason: "not-owner"
+        }]
+    );
     assert_eq!(e.counters().statuses_dropped, 1);
     assert_eq!(r.authorize(node(3), get().op), Err(Fault::Forbidden));
     Ok(())
@@ -391,7 +445,7 @@ fn a_publish_a_creation_and_an_update_one_byte_over_fail_too_large() -> TestResu
     let mut q = request();
     q.spec = vec![0; MAX_PAYLOAD_LEN];
     assert_eq!(
-        q.run(&owner()?, at(1), 1, node(1), ms(1), None),
+        q.run(owner()?.directory(), at(1), 1, node(1), ms(1), None),
         Err(Fault::TooLarge)
     );
     let mut r = running()?;
@@ -411,7 +465,7 @@ fn two_seeds_give_different_task_ids() -> TestResult {
     let mut ids = std::collections::BTreeSet::new();
     for seed in [0, 1, 2, 255] {
         q.id = vec![seed; 16];
-        let (r, _) = q.run(&e, at(1), 1, node(1), ms(1), None)?;
+        let (r, _) = q.run(e.directory(), at(1), 1, node(1), ms(1), None)?;
         assert_eq!(r.view().unwrap().id.as_bytes(), &[seed; 16]);
         assert!(ids.insert(r.view().unwrap().id));
     }
@@ -437,7 +491,7 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() -> TestResult {
 #[test]
 fn a_local_task_opens_no_channel_and_sends_nothing() -> TestResult {
     let mut e = owner()?;
-    let (mut task, created) = request().run(&e, at(0), 0, node(2), ms(4), None)?;
+    let (mut task, created) = request().run(e.directory(), at(0), 0, node(2), ms(4), None)?;
     assert!(created && task.sent_to(node(2), node(2)));
     task.update(RUNNING, vec![])?;
     task.update(SUCCESS, vec![])?;
@@ -665,5 +719,24 @@ fn cancellation_after_restart_preserves_progress_for_existing_observers() -> Tes
         notify(&mut author, node(2), &restored);
         assert_eq!(author.task(key), restored.view());
     }
+    Ok(())
+}
+
+#[test]
+fn review_delayed_status_counted() -> TestResult {
+    let mut e = engine(1);
+    let req = RequestId::from_raw(1);
+    let final_record = done()?;
+    let key = final_record.view().unwrap().key();
+    send(&mut e, node(2), get(), req)?;
+    answer(&mut e, req, final_record.clone())?;
+    assert_eq!(e.counters().statuses_dropped, 0);
+    notify(&mut e, node(2), &running()?);
+    assert_eq!(e.task(key), final_record.view());
+    assert_eq!(
+        e.counters().statuses_dropped,
+        1,
+        "late Running from correct owner after Done"
+    );
     Ok(())
 }

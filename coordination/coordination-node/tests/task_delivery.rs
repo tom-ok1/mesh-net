@@ -336,3 +336,260 @@ async fn with_queued_reads(count: usize) -> Result<(), Box<dyn std::error::Error
         r = tokio::time::timeout(Duration::from_mins(3), drive) => r?,
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn review_transient_expiry_failure_keeps_other_entities_available() {
+    let failed = Arc::new(Notify::new());
+    let (_air, started) = new_node(FailFirstDone {
+        inner: MemoryTaskStore::default(),
+        failed: failed.clone(),
+        seen: false,
+    })
+    .unwrap();
+    let m = started.handle;
+    let drive = async {
+        let e = EntityId::new("e").unwrap();
+        let s = m.serve_raw(&e, vec![K]).await.unwrap();
+        s.publish(EntityKind::named("test.Entity"), TTL, vec![])
+            .await
+            .unwrap();
+        let v = m
+            .create_task_raw(new_task(e.clone(), Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert_eq!(v.state, TaskState::Pending);
+        failed.notified().await;
+        wait(Duration::from_millis(10)).await;
+        m.publish_entity(&EntityId::new("independent").unwrap(), TTL, &Object {})
+            .await
+            .unwrap();
+        assert_eq!(
+            m.get_task(v.key()).await,
+            Err(coordination_node::Error::Task(Fault::Storage))
+        );
+        assert_eq!(
+            s.update(v.id, TaskState::Running, vec![]).await,
+            Err(coordination_node::Error::Update(
+                coordination_node::UpdateError::Storage
+            ))
+        );
+        assert_eq!(
+            m.list_owned(m.node_id(), e.clone(), None, 10).await,
+            Err(Fault::Storage)
+        );
+        let other = m.create_task_raw(new_task(e.clone(), TTL)).await.unwrap();
+        assert_eq!(other.state, TaskState::Pending);
+        drop(s);
+        let mut replacement = m.serve_raw(&e, vec![K]).await.unwrap();
+        assert_eq!(replacement.next().await, Some(ServerEvent::Offered(other)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), replacement.next())
+                .await
+                .is_err()
+        );
+        wait(Duration::from_secs(1)).await;
+        assert_eq!(
+            m.get_task(v.key()).await.unwrap().state,
+            TaskState::Done(Outcome::Failed(coordination_node::Cause::Expired))
+        );
+    };
+    tokio::select! {
+        r = started.runner.run() => panic!("runner stopped at expiry {r:?}"),
+        r = tokio::time::timeout(TTL, drive) => r.unwrap(),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PriorJob {
+    #[prost(bytes, tag = "1")]
+    bytes: Vec<u8>,
+}
+#[derive(Clone, PartialEq, prost::Message)]
+struct NewJob {
+    #[prost(string, tag = "1")]
+    label: String,
+}
+impl TaskType for NewJob {
+    const NAME: &'static str = "test.Job";
+    type Feedback = ();
+    type Result = ();
+}
+impl TaskType for PriorJob {
+    const NAME: &'static str = "test.Job";
+    type Feedback = ();
+    type Result = ();
+}
+accepts!(Object: NewJob, PriorJob);
+
+#[tokio::test(start_paused = true)]
+async fn review_running_work_is_never_classified_as_unexecuted() {
+    // The old schema accepts the bytes. The replacement expects UTF-8.
+    let db = MemoryTaskStore::default();
+    let (_air, started) = new_node(db.clone()).unwrap();
+    let m = started.handle;
+    let drive = async {
+        let e = EntityId::new("e").unwrap();
+        let mut s = m.serve_raw(&e, vec![K]).await.unwrap();
+        s.publish(EntityKind::named("test.Entity"), TTL, vec![])
+            .await
+            .unwrap();
+        let mut job = new_task(e.clone(), TTL);
+        job.spec = PriorJob { bytes: vec![255] }.encode_to_vec();
+        let v = m.create_task_raw(job).await.unwrap();
+        let Some(ServerEvent::Offered(offer)) = s.next().await else {
+            panic!()
+        };
+        assert_eq!(
+            PriorJob::decode(offer.spec.as_slice()).unwrap().bytes,
+            [255]
+        );
+        assert_eq!(
+            s.update(v.id, TaskState::Running, vec![])
+                .await
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+        drop(s);
+        let (_s, tasks) = m
+            .serve::<Object>(&e)
+            .on(|t: Running<NewJob>| async move { panic!("ran normal handler {}", t.id()) })
+            .on_recover(|t: Running<NewJob>| async move {
+                panic!("decoded incompatible spec {}", t.id())
+            })
+            .start()
+            .await
+            .unwrap();
+        let probe = async {
+            wait(Duration::from_secs(1)).await;
+            let stored = db.get(v.id).await.unwrap().unwrap().view().unwrap();
+            assert_eq!(stored.state, m.get_task(v.key()).await.unwrap().state);
+            assert_ne!(
+                stored.state,
+                TaskState::Done(Outcome::Failed(coordination_node::Cause::SpecUndecodable)),
+                "a previously running task cannot be reported as never run"
+            );
+        };
+        tokio::select! { () = tasks => panic!("server ended"), () = probe => () }
+        assert_eq!(m.get_task(v.key()).await.unwrap().state, TaskState::Running);
+        let (_, compatible) = m
+            .serve::<Object>(&e)
+            .on(|_: Running<PriorJob>| async move { panic!("repeated execution") })
+            .on_recover(|task: Running<PriorJob>| async move { task.recovery_failed() })
+            .start()
+            .await
+            .unwrap();
+        let check = async {
+            wait(Duration::from_secs(1)).await;
+            assert_eq!(
+                m.get_task(v.key()).await.unwrap().state,
+                TaskState::Done(Outcome::Failed(coordination_node::Cause::RecoveryFailed))
+            );
+        };
+        tokio::select! { ()=compatible=>panic!("compatible session ended"),()=check=>() }
+    };
+    tokio::select! {
+        r = started.runner.run() => panic!("runner stopped {r:?}"),
+        r = tokio::time::timeout(TTL, drive) => r.unwrap(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_follower_rechecks_after_cancelled_waits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let air = Air::new();
+    let (a, _) = air.radio(1);
+    let (b, _) = air.radio(2);
+    let sender =
+        messaging_node::start_with_static(&members::mesh_config([1; 32], &[[2; 32]]), vec![2], a)
+            .unwrap()
+            .node;
+    let mut owner =
+        messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)
+            .unwrap()
+            .node;
+    let started = start_on(sender, MemoryTaskStore::default()).unwrap();
+    let key = TaskKey {
+        owner: node(2),
+        id: TaskId::from_bytes([5; 16]),
+    };
+    let mut running = Record::pending(
+        coordination_proto::wire::Create {
+            task: key.id,
+            author: node(1),
+            owner: key.owner,
+            assignee: EntityId::new("e").unwrap(),
+            kind: K,
+            spec: vec![],
+        },
+        1000,
+        1000,
+    )
+    .unwrap();
+    running.update(TaskState::Running, vec![]).unwrap();
+    let mut done = running.clone();
+    done.update(TaskState::Done(Outcome::Ok), vec![]).unwrap();
+    let queries = AtomicUsize::new(0);
+    let completed = std::sync::atomic::AtomicBool::new(false);
+    // The owner answers GET, but no completion notification reaches this follower.
+    let serve_get_only = async {
+        loop {
+            if let model::Event::Request { token, .. } = owner.next().await.unwrap() {
+                queries.fetch_add(1, Ordering::SeqCst);
+                let state = if completed.load(Ordering::SeqCst) {
+                    &done
+                } else {
+                    &running
+                };
+                owner
+                    .respond(
+                        token,
+                        Response::from(Ok(vec![state.clone()])).encode_to_vec(),
+                    )
+                    .unwrap();
+            }
+        }
+    };
+    let drive = async {
+        while !started
+            .handle
+            .messaging_status()
+            .await
+            .unwrap()
+            .reachable
+            .contains(&node(2))
+        {
+            wait(Duration::from_millis(50)).await;
+        }
+        let mut task = started.handle.follow_task_raw(key).await.unwrap();
+        assert_eq!(
+            task.try_next().await.unwrap().unwrap().state,
+            TaskState::Running
+        );
+        completed.store(true, Ordering::SeqCst);
+        let initial = queries.load(Ordering::SeqCst);
+        for _ in 0..30 {
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), task.try_next()).await
+            {
+                assert_eq!(result.unwrap().unwrap().state, TaskState::Done(Outcome::Ok));
+                return;
+            }
+        }
+        let rechecks = queries.load(Ordering::SeqCst) - initial;
+        let control = tokio::time::timeout(Duration::from_secs(8), task.try_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(control.state, TaskState::Done(Outcome::Ok));
+        panic!(
+            "30 x 1s waits produced {rechecks} GETs. One continuous wait recovered {:?}",
+            control.state
+        );
+    };
+    tokio::select! {
+        r = started.runner.run() => panic!("runner stopped {r:?}"),
+        () = serve_get_only => panic!("owner stopped"),
+        r = tokio::time::timeout(TTL, drive) => r.unwrap(),
+    }
+}

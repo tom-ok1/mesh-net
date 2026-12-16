@@ -13,6 +13,7 @@ use prost::Message;
 
 mod author;
 mod entities;
+pub use entities::Entities;
 mod owner;
 mod server;
 pub use author::{CallId, RequestTag, RequestTrace, TaskObservation};
@@ -254,10 +255,14 @@ pub struct Counters {
 pub struct Engine {
     me: NodeId,
     entities: entities::Entities,
-    epoch: u64,
+
     owner: owner::TaskOwner,
     author: author::TaskAuthor,
     servers: server::Servers,
+    effects: Effects,
+}
+#[derive(Default)]
+struct Effects {
     outputs: VecDeque<Output>,
     tally: Tally,
 }
@@ -274,13 +279,12 @@ impl Engine {
     pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
         Self {
             me,
-            entities: entities::Entities::new(wall_clock_ms),
-            epoch: wall_clock_ms,
-            owner: owner::TaskOwner::default(),
-            author: author::TaskAuthor::default(),
+            entities: entities::Entities::new(me, wall_clock_ms),
+
+            owner: owner::TaskOwner::new(me, wall_clock_ms),
+            author: author::TaskAuthor::new(me),
             servers: server::Servers::new(seed),
-            outputs: VecDeque::new(),
-            tally: Tally::default(),
+            effects: Effects::default(),
         }
     }
 
@@ -291,11 +295,11 @@ impl Engine {
 
     #[must_use]
     pub fn counters(&self) -> Counters {
-        self.tally.counters()
+        self.effects.tally.counters()
     }
 
     pub fn count_undecodable_bodies(&mut self, n: u64) {
-        self.tally.bodies_undecodable(n);
+        self.effects.tally.bodies_undecodable(n);
     }
 
     pub fn handle_event(&mut self, now: Time, event: MessagingEvent) {
@@ -319,7 +323,7 @@ impl Engine {
                 {
                     self.owner_request(now, claimed, q, remaining, Destination::Remote(token));
                 } else {
-                    self.diagnose(Diagnostic::Undecodable {
+                    self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Request,
                         src: claimed,
                     });
@@ -331,28 +335,32 @@ impl Engine {
                 channel,
                 payload,
             } => {
-                if channel.is_some() || !self.task_notification(claimed, &payload) {
-                    self.diagnose(Diagnostic::Undecodable {
+                if channel.is_some()
+                    || !self
+                        .author
+                        .task_notification(&mut self.effects, claimed, &payload)
+                {
+                    self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Notification,
                         src: claimed,
                     });
                 }
             }
             MessagingEvent::Answered { request, payload } => {
-                self.answered(request, payload.as_deref());
+                self.author
+                    .answered(&mut self.effects, request, payload.as_deref());
             }
-            MessagingEvent::TimedOut { request } => self.timed_out(request),
+            MessagingEvent::TimedOut { request } => {
+                self.author.timed_out(&mut self.effects, request);
+            }
             _ => {}
         }
     }
 
     pub fn poll_output(&mut self) -> Option<Output> {
-        self.outputs.pop_front()
+        self.effects.outputs.pop_front()
     }
 
-    pub fn count_task_drop(&mut self, op: u32) {
-        self.tally.task_drop(op);
-    }
     pub fn publish_unserved(
         &mut self,
         now: Time,
@@ -369,23 +377,15 @@ impl Engine {
         id: &EntityId,
         kind: TaskKind,
     ) -> Result<NodeId, CreateError> {
-        let entity = self.entity(now, id).ok_or(CreateError::UnknownAssignee)?;
-        if !entity.entity.accepts.contains(&kind) {
-            return Err(CreateError::KindNotAccepted);
-        }
-        Ok(entity.owner)
+        self.entities.resolve_task(now, id, kind)
     }
     pub fn validate_create(&self, now: Time, create: &Create) -> Result<(), Fault> {
-        let entity = self.entity(now, &create.assignee).ok_or(Fault::Missing)?;
-        if create.owner != self.me
-            || entity.owner != self.me
-            || !entity.entity.accepts.contains(&create.kind)
-        {
-            return Err(Fault::Invalid);
-        }
-        Ok(())
+        self.entities.validate_create(now, create)
     }
-
+    #[must_use]
+    pub fn directory(&self) -> &Entities {
+        &self.entities
+    }
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         self.entity_timeout()
@@ -394,9 +394,11 @@ impl Engine {
             .min()
     }
     pub fn handle_timeout(&mut self, now: Time) {
-        self.expire_entities(now);
+        self.entities.expire_entities(&mut self.effects, now);
         self.drive_owner(now);
     }
+}
+impl Effects {
     fn event(&mut self, event: Event) {
         self.outputs.push_back(Output::Event(event));
     }

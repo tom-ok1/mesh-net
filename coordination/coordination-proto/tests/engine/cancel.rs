@@ -1,7 +1,7 @@
 use crate::common::*;
 use coordination_proto::{
     Cause, Outcome, TaskState,
-    lifecycle::{CANCEL, Fault, Request},
+    lifecycle::{Fault, Request},
 };
 use prost::Message as _;
 
@@ -55,7 +55,14 @@ fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() 
     assert_eq!(r.view().unwrap().state, CANCELLED);
     assert!(r.update(RUNNING, vec![]).is_err());
     assert_eq!(
-        request().run(&owner()?, at(4), 4, node(1), ms(10), Some(r.clone()))?,
+        request().run(
+            owner()?.directory(),
+            at(4),
+            4,
+            node(1),
+            ms(10),
+            Some(r.clone())
+        )?,
         (r, false)
     );
     Ok(())
@@ -79,7 +86,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     r.expire(u64::MAX);
     assert_eq!(
         request().run(
-            &engine(2),
+            engine(2).directory(),
             at(u64::MAX),
             u64::MAX,
             node(1),
@@ -126,7 +133,13 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() -> Tes
         cancel().inspect(node(2), 10, Some(r.clone())),
         Err(Fault::Forbidden)
     );
-    e.count_task_drop(CANCEL);
+    rejected_request(
+        &mut e,
+        node(2),
+        &cancel(),
+        Some(r.clone()),
+        Fault::Forbidden,
+    )?;
     assert_eq!(e.counters().cancels_dropped, 1);
     assert_eq!(get().inspect(node(2), 10, Some(r.clone()))?, (r, false));
     Ok(())
@@ -140,7 +153,14 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
     assert!(changed);
     assert_eq!(read(&r)?.view().unwrap().state, CANCELLED);
     assert_eq!(
-        request().run(&bare(2), at(3), 3, node(1), ms(1), Some(r.clone()))?,
+        request().run(
+            bare(2).directory(),
+            at(3),
+            3,
+            node(1),
+            ms(1),
+            Some(r.clone())
+        )?,
         (r, false)
     );
     Ok(())
@@ -195,7 +215,13 @@ fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() -> TestResul
             cancel().inspect(caller, 3, Some(pending()?)),
             Err(Fault::Forbidden)
         );
-        e.count_task_drop(CANCEL);
+        rejected_request(
+            &mut e,
+            caller,
+            &cancel(),
+            Some(pending()?),
+            Fault::Forbidden,
+        )?;
     }
     assert_eq!(e.counters().cancels_dropped, 2);
     assert_eq!(e.counters().creates_dropped, 0);
@@ -226,7 +252,7 @@ fn a_lost_task_can_be_cancelled() -> TestResult {
 
 #[test]
 fn a_task_this_node_authored_and_owns_is_cancelled_here() -> TestResult {
-    let (r, _) = request().run(&owner()?, at(0), 0, node(2), ms(5), None)?;
+    let (r, _) = request().run(owner()?.directory(), at(0), 0, node(2), ms(5), None)?;
     assert!(r.sent_to(node(2), node(2)));
     let (r, changed) = cancel().inspect(node(2), 1, Some(r))?;
     assert!(changed);

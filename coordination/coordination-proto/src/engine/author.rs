@@ -1,5 +1,5 @@
 use super::owner::Destination;
-use super::{Engine, EntityId, Event, Output, TaskKey, TaskKind, TaskView, Time};
+use super::{Effects, Engine, EntityId, Event, Output, TaskKey, TaskKind, TaskView, Time};
 use crate::lifecycle::{CANCEL, Fault, GET, LIST, PREFIX, RUN, Record, Request, Response};
 use model::{NodeId, RequestError, RequestId};
 use prost::Message;
@@ -52,8 +52,9 @@ impl TaskObservation {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct TaskAuthor {
+    me: NodeId,
     observed: BTreeMap<TaskKey, TaskObservation>,
     completed: VecDeque<TaskKey>,
     waiting: BTreeMap<RequestId, RequestTag>,
@@ -108,6 +109,28 @@ impl Engine {
             .and_then(TaskObservation::view)
     }
 
+    pub fn exchange(&mut self, now: Time, call: CallId, owner: NodeId, request: Request) {
+        let timeout = request.timeout();
+        if owner == self.me {
+            self.owner_request(now, self.me, request, timeout, Destination::Local(call));
+            return;
+        }
+        self.author
+            .exchange(&mut self.effects, call, owner, request);
+    }
+    pub fn request_sent(&mut self, tag: RequestTag, result: &Result<RequestId, RequestError>) {
+        self.author.request_sent(&mut self.effects, tag, result);
+    }
+}
+impl TaskAuthor {
+    pub(super) fn new(me: NodeId) -> Self {
+        Self {
+            me,
+            observed: BTreeMap::new(),
+            completed: VecDeque::new(),
+            waiting: BTreeMap::new(),
+        }
+    }
     fn trace_request(&self, owner: NodeId, q: &Request) -> Result<RequestTrace, Fault> {
         if q.op == LIST {
             return Ok(RequestTrace::List);
@@ -117,7 +140,14 @@ impl Engine {
             id: q.task_id()?,
         };
         let purpose = match q.op {
-            RUN if self.task(key).is_some_and(|v| v.state.is_done()) => "create",
+            RUN if self
+                .observed
+                .get(&key)
+                .and_then(TaskObservation::view)
+                .is_some_and(|v| v.state.is_done()) =>
+            {
+                "create"
+            }
             RUN => {
                 return Ok(RequestTrace::Create {
                     key,
@@ -132,12 +162,8 @@ impl Engine {
         Ok(RequestTrace::Existing { key, purpose })
     }
 
-    pub fn exchange(&mut self, now: Time, call: CallId, owner: NodeId, request: Request) {
+    fn exchange(&mut self, effects: &mut Effects, call: CallId, owner: NodeId, request: Request) {
         let timeout = request.timeout();
-        if owner == self.me {
-            self.owner_request(now, self.me, request, timeout, Destination::Local(call));
-            return;
-        }
         let mut payload = PREFIX.to_vec();
         payload.extend(request.encode_to_vec());
         let trace = if payload.len() > model::MAX_PAYLOAD_LEN {
@@ -146,7 +172,7 @@ impl Engine {
             self.trace_request(owner, &request)
         };
         match trace {
-            Ok(trace) => self.outputs.push_back(Output::Request {
+            Ok(trace) => effects.outputs.push_back(Output::Request {
                 tag: RequestTag {
                     call,
                     request,
@@ -156,74 +182,84 @@ impl Engine {
                 payload,
                 timeout,
             }),
-            Err(error) => self.outputs.push_back(Output::Answer {
+            Err(error) => effects.outputs.push_back(Output::Answer {
                 call,
                 result: Err(error),
             }),
         }
     }
 
-    pub fn request_sent(&mut self, tag: RequestTag, result: &Result<RequestId, RequestError>) {
+    fn request_sent(
+        &mut self,
+        effects: &mut Effects,
+        tag: RequestTag,
+        result: &Result<RequestId, RequestError>,
+    ) {
         if let Ok(id) = result {
-            self.author.waiting.insert(*id, tag);
+            self.waiting.insert(*id, tag);
         } else {
-            self.finish_request(&tag, Err(Fault::Unavailable));
+            Self::finish_request(effects, &tag, Err(Fault::Unavailable));
         }
     }
-    fn finish_request(&mut self, tag: &RequestTag, result: Result<Vec<Record>, Fault>) {
+    fn finish_request(effects: &mut Effects, tag: &RequestTag, result: Result<Vec<Record>, Fault>) {
         if result.is_err()
             && let RequestTrace::Create { key, .. } | RequestTrace::Existing { key, .. } = tag.trace
         {
-            self.outputs.push_back(Output::RequestFailed(key));
+            effects.outputs.push_back(Output::RequestFailed(key));
         }
-        self.outputs.push_back(Output::Answer {
+        effects.outputs.push_back(Output::Answer {
             call: tag.call,
             result,
         });
     }
-    pub(super) fn answered(&mut self, request: RequestId, payload: Option<&[u8]>) {
-        if let Some(tag) = self.author.waiting.remove(&request) {
-            let result = self.task_answer(tag.owner, &tag.request, payload);
+    pub(super) fn answered(
+        &mut self,
+        effects: &mut Effects,
+        request: RequestId,
+        payload: Option<&[u8]>,
+    ) {
+        if let Some(tag) = self.waiting.remove(&request) {
+            let result = self.task_answer(effects, tag.owner, &tag.request, payload);
             if matches!(result, Err(Fault::Invalid | Fault::Unavailable)) {
-                self.count_task_drop(0);
+                effects.tally.task_drop(0);
             }
-            self.finish_request(&tag, result);
+            Self::finish_request(effects, &tag, result);
         }
     }
-    pub(super) fn timed_out(&mut self, request: RequestId) {
-        if let Some(tag) = self.author.waiting.remove(&request) {
-            self.finish_request(&tag, Err(Fault::Timeout));
+    pub(super) fn timed_out(&mut self, effects: &mut Effects, request: RequestId) {
+        if let Some(tag) = self.waiting.remove(&request) {
+            Self::finish_request(effects, &tag, Err(Fault::Timeout));
         }
     }
-    pub(super) fn observe(&mut self, record: &Record, view: &TaskView) {
+    pub(super) fn observe(&mut self, effects: &mut Effects, record: &Record, view: &TaskView) {
         let mut last_feedback = None;
-        if let Some(old) = self.author.observed.get_mut(&view.key()) {
+        if let Some(old) = self.observed.get_mut(&view.key()) {
             if !old.advance(record) {
                 return;
             }
             last_feedback.clone_from(&old.last_feedback);
         } else if view.owner != self.me || view.state.is_done() {
-            self.author
-                .observed
+            self.observed
                 .insert(view.key(), TaskObservation::new(record.clone()));
         }
         if view.state.is_done() {
-            self.author.completed.push_back(view.key());
-            if self.author.completed.len() > HISTORY
-                && let Some(id) = self.author.completed.pop_front()
+            self.completed.push_back(view.key());
+            if self.completed.len() > HISTORY
+                && let Some(id) = self.completed.pop_front()
             {
-                self.author.observed.remove(&id);
+                self.observed.remove(&id);
             }
         }
-        self.outputs.push_back(Output::Snapshot(record.clone()));
+        effects.outputs.push_back(Output::Snapshot(record.clone()));
         let mut visible = view.clone();
         if let Some(detail) = last_feedback {
             visible.detail = detail;
         }
-        self.event(Event::TaskChanged(visible));
+        effects.event(Event::TaskChanged(visible));
     }
     fn task_answer(
         &mut self,
+        effects: &mut Effects,
         owner: NodeId,
         request: &Request,
         payload: Option<&[u8]>,
@@ -250,17 +286,22 @@ impl Engine {
         }
         for r in &mut records {
             let v = r.view().ok_or(Fault::Invalid)?;
-            if let Some(held) = self.author.observed.get(&v.key())
+            if let Some(held) = self.observed.get(&v.key())
                 && r.precedes(&held.current)
             {
                 r.clone_from(&held.current);
             } else {
-                self.observe(r, &v);
+                self.observe(effects, r, &v);
             }
         }
         Ok(records)
     }
-    pub(super) fn task_notification(&mut self, claimed: NodeId, payload: &[u8]) -> bool {
+    pub(super) fn task_notification(
+        &mut self,
+        effects: &mut Effects,
+        claimed: NodeId,
+        payload: &[u8],
+    ) -> bool {
         let Some(record) = payload
             .strip_prefix(PREFIX)
             .and_then(|bytes| Record::decode(bytes).ok())
@@ -271,8 +312,8 @@ impl Engine {
             return false;
         };
 
-        let expected = self.author.observed.contains_key(&v.key())
-            || self.author.waiting.values().any(|tag| {
+        let expected = self.observed.contains_key(&v.key())
+            || self.waiting.values().any(|tag| {
                 let q = &tag.request;
                 tag.owner == v.owner
                     && q.op != LIST
@@ -283,17 +324,24 @@ impl Engine {
                             .is_ok())
             });
         if expected && record.sent_to(claimed, self.me) {
-            self.observe(&record, &v);
+            if self
+                .observed
+                .get(&v.key())
+                .is_some_and(|old| !old.current.precedes(&record))
+            {
+                effects.tally.task_drop(GET);
+            } else {
+                self.observe(effects, &record, &v);
+            }
         } else {
-            self.count_task_drop(GET);
+            effects.tally.task_drop(GET);
             let known = expected
-                || self.author.observed.keys().any(|key| key.id == v.id)
+                || self.observed.keys().any(|key| key.id == v.id)
                 || self
-                    .author
                     .waiting
                     .values()
                     .any(|tag| tag.request.id == v.id.as_bytes());
-            self.outputs.push_back(Output::StatusDropped {
+            effects.outputs.push_back(Output::StatusDropped {
                 key: v.key(),
                 src: claimed,
                 reason: if known { "not-owner" } else { "unknown-task" },

@@ -122,7 +122,7 @@ pub(crate) fn owner() -> TestResult<Engine> {
     Ok(e)
 }
 pub(crate) fn pending() -> TestResult<Record> {
-    let (r, created) = request().run(&owner()?, at(1), 1, node(1), ms(9999), None)?;
+    let (r, created) = request().run(owner()?.directory(), at(1), 1, node(1), ms(9999), None)?;
     assert!(created);
     Ok(r)
 }
@@ -146,4 +146,41 @@ pub(crate) fn read(record: &Record) -> TestResult<Record> {
 }
 pub(crate) fn restore(record: &Record) -> TestResult<Record> {
     Ok(Record::decode(record.encode_to_vec().as_slice())?)
+}
+
+pub(crate) fn rejected_request(
+    e: &mut Engine,
+    author: NodeId,
+    q: &Request,
+    held: Option<Record>,
+    fault: coordination_proto::lifecycle::Fault,
+) -> TestResult {
+    let token = model::ResponseToken::new(author, model::RequestId::from_raw(9), None);
+    let mut payload = coordination_proto::lifecycle::PREFIX.to_vec();
+    payload.extend(q.encode_to_vec());
+    e.handle_event(
+        at(1),
+        model::Event::Request {
+            claimed: author,
+            channel: None,
+            remaining: ms(10),
+            token,
+            payload,
+        },
+    );
+    if let Ok(id) = q.task_id() {
+        assert_eq!(
+            outputs(e),
+            [Output::Store(coordination_proto::StoreOp::Get(id))]
+        );
+        e.store_completed(at(2), coordination_proto::StoreResult::Loaded(held))?;
+    }
+    assert_eq!(
+        outputs(e),
+        [Output::Respond {
+            token,
+            payload: Response::from(Err(fault)).encode_to_vec()
+        }]
+    );
+    Ok(())
 }

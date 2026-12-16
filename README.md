@@ -61,7 +61,11 @@ The owner awaits one store operation at a time while the node keeps processing
 entity and mesh events. The runner loads active tasks before servicing requests.
 On restart it checkpoints a new feedback generation for each running task
 so a delayed notification cannot restore stale progress. A load or checkpoint
-failure ends the runner. redb transactions run on supervised blocking threads.
+failure ends the runner. Once started, the node reports store failures to
+the affected caller. Automatic expiration has no caller. If its write fails,
+the owner retries after one second. Until the write succeeds the task cannot
+start and requests for it return a storage error. Other work can continue.
+redb transactions run on supervised blocking threads.
 A custom `TaskStore` must return nonblocking, Send futures and commit a record and its entity index atomically in
 `put`, return records in ascending task ID order after the exclusive cursor in
 `list`, and reject another owner's data in `load_active`.
@@ -71,7 +75,10 @@ lag and every five seconds without progress. Use `list_owned` for a page
 of records from the owner. The local `tasks()` snapshot includes
 active work and recent observations, with at most 1,024 finished records.
 Register `ServeBuilder::on_recover` alongside `on` to reconcile running tasks
-in a typed Rust server. A restart never invokes the normal handler again for
+in a typed Rust server. If a replacement cannot decode a running task, it
+logs the problem and leaves the task running for a compatible session.
+A recovery handler can return `task.recovery_failed()` when reconciliation
+is impossible. A restart never invokes the normal handler again for
 a task already running. While the session is live, typed servers retry
 start and completion on a full owner queue or a storage error. Raw servers
 receive `UpdateError::Busy` or `UpdateError::Storage` and can retry the update.

@@ -198,6 +198,8 @@ impl RawTaskClient {
     }
 }
 
+type Refresh = std::pin::Pin<Box<dyn Future<Output = Result<Record, Fault>> + Send + Sync>>;
+
 #[derive(Debug)]
 pub struct RawTask {
     view: TaskView,
@@ -205,6 +207,8 @@ pub struct RawTask {
     handle: CoordinationHandle,
     changes: broadcast::Receiver<Record>,
     reported: bool,
+    tick: tokio::time::Interval,
+    refresh: FuturesUnordered<Refresh>,
 }
 
 impl RawTask {
@@ -214,7 +218,12 @@ impl RawTask {
         changes: broadcast::Receiver<Record>,
     ) -> Result<Self, Fault> {
         let view = record.view().ok_or(Fault::Invalid)?;
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.reset();
         Ok(Self {
+            tick,
+            refresh: FuturesUnordered::new(),
             view,
             observation: TaskObservation::new(record),
             handle: handle.clone(),
@@ -240,16 +249,16 @@ impl RawTask {
             return Ok(None);
         } else {
             self.follow().await?;
+            self.tick.reset();
+            self.refresh.clear();
             self.view = self.observation.view().ok_or(Fault::Invalid)?;
         }
         Ok(Some(self.view.clone()))
     }
     async fn follow(&mut self) -> Result<(), Fault> {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
         let key = self.view.key();
-        let mut refresh = FuturesUnordered::new();
+        let refresh = &mut self.refresh;
+        let tick = &mut self.tick;
         loop {
             tokio::select! {
                 biased;
@@ -259,7 +268,8 @@ impl RawTask {
                     Err(err) => return Err(err),
                 },
                 _ = tick.tick(), if refresh.is_empty() => {
-                    refresh.push(self.handle.inspect(key, false));
+                    let handle = self.handle.clone();
+                    refresh.push(Box::pin(async move {handle.inspect(key, false).await}));
                 }
                 event = self.changes.recv() => match event {
                     Ok(r) if self.observation.advance(&r) => return Ok(()),

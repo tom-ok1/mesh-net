@@ -52,64 +52,80 @@ impl Servers {
     }
 }
 
-impl Engine {
+impl Servers {
     #[must_use]
-    pub fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
-        self.servers
-            .active
+    pub(super) fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
+        self.active
             .get(entity)
             .filter(|s| s.kinds.contains(&kind))
             .map(|s| &s.id)
     }
-    pub fn server_opened(
-        &mut self,
-        _now: Time,
-        entity: EntityId,
-        kinds: Vec<TaskKind>,
-    ) -> Option<ServerId> {
-        if self.servers.contains(&entity) {
+    fn open(&mut self, entity: EntityId, kinds: Vec<TaskKind>) -> Option<ServerId> {
+        if self.contains(&entity) {
             return None;
         }
-        self.servers.generation = self.servers.generation.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
         let id = ServerId {
             entity: entity.clone(),
-            generation: self.servers.generation,
+            generation: self.generation,
         };
-        self.servers.active.insert(
+        self.active.insert(
             entity,
             Registration {
                 id: id.clone(),
                 kinds,
             },
         );
-        self.handoff(&id);
+
         Some(id)
     }
 
+    fn close(&mut self, server: &ServerId) -> bool {
+        self.current(server) && self.active.remove(&server.entity).is_some()
+    }
+    fn capabilities(
+        &self,
+        server: &ServerId,
+        entity: &EntityId,
+    ) -> Result<Vec<TaskKind>, PublishError> {
+        self.active
+            .get(entity)
+            .filter(|r| r.id == *server)
+            .map(|r| r.kinds.clone())
+            .ok_or(PublishError::InvalidSession)
+    }
+}
+impl Engine {
+    #[must_use]
+    pub fn task_server(&self, entity: &EntityId, kind: TaskKind) -> Option<&ServerId> {
+        self.servers.task_server(entity, kind)
+    }
+    pub fn server_opened(
+        &mut self,
+        now: Time,
+        entity: EntityId,
+        kinds: Vec<TaskKind>,
+    ) -> Option<ServerId> {
+        let id = self.servers.open(entity, kinds)?;
+        self.owner
+            .handoff(now, &self.servers, &mut self.effects, &id);
+        Some(id)
+    }
     pub fn publish_served(
         &mut self,
         now: Time,
         server: &ServerId,
         mut entity: NewEntity,
     ) -> Result<EntityRecord, PublishError> {
-        if server.entity != entity.id || !self.servers.current(server) {
-            return Err(PublishError::InvalidSession);
-        }
-        entity.accepts = self
-            .servers
-            .active
-            .get(&entity.id)
-            .map(|r| r.kinds.clone())
-            .unwrap_or_default();
+        entity.accepts = self.servers.capabilities(server, &entity.id)?;
         self.publish_entity(now, entity)
     }
 
     pub fn server_closed(&mut self, now: Time, server: &ServerId) {
-        if !self.servers.current(server) {
+        if !self.servers.close(server) {
             return;
         }
 
-        self.servers.active.remove(&server.entity);
         if let Some(r) = self.entity(now, &server.entity)
             && r.owner == self.me
             && !r.entity.accepts.is_empty()

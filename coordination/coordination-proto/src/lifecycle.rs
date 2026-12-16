@@ -270,19 +270,19 @@ impl Request {
     }
     pub fn run(
         &self,
-        engine: &crate::Engine,
+        directory: &crate::Entities,
         now: crate::Time,
         wall_ms: u64,
         author: model::NodeId,
         remaining: std::time::Duration,
         existing: Option<Record>,
     ) -> Result<(Record, bool), Fault> {
-        let create = self.create(author, engine.node_id())?;
+        let create = self.create(author, directory.me)?;
         if let Some(record) = existing {
             record.matches_run(&create, self.lifetime)?;
             return Ok((record, false));
         }
-        engine.validate_create(now, &create)?;
+        directory.validate_create(now, &create)?;
         let budget = u64::try_from(remaining.as_nanos().div_ceil(1_000_000))
             .unwrap_or(u64::MAX)
             .min(self.lifetime);

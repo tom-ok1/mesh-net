@@ -17,7 +17,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
 use crate::raw::{Link, RawServer, RawTask, ServerEvent, create_raw, wait_for_record};
-use crate::{CoordinationHandle, Error, Seen, seen_published};
+use crate::{CoordinationHandle, Error, Seen, TARGET, seen_published};
 
 pub struct Running<T: TaskType> {
     id: TaskId,
@@ -75,6 +75,11 @@ impl<T: TaskType> Running<T> {
     #[must_use]
     pub fn fail(self, result: Option<&T::Result>) -> Finished<T> {
         self.end(Outcome::Failed(Cause::Application), result)
+    }
+
+    #[must_use]
+    pub fn recovery_failed(self) -> Finished<T> {
+        self.end(Outcome::Failed(Cause::RecoveryFailed), None)
     }
 
     #[must_use]
@@ -147,7 +152,13 @@ async fn deliver(
     }
 }
 
-fn erase<T, H>(handler: H) -> Erased
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Start,
+    Recover,
+}
+
+fn erase<T, H>(handler: H, dispatch: Dispatch) -> Erased
 where
     T: TaskType + Send + 'static,
     H: Handler<T>,
@@ -158,11 +169,15 @@ where
         Box::pin(async move {
             let id = view.id;
             let Ok(spec) = decode_body::<T>(&view.spec) else {
+                if let Dispatch::Recover = dispatch {
+                    tracing::warn!(target: TARGET, task = %id, "cannot decode recovery spec, leaving task running");
+                    return id;
+                }
                 let failed = TaskState::Done(Outcome::Failed(Cause::SpecUndecodable));
                 drop(deliver(&link, id, failed, Vec::new()).await);
                 return id;
             };
-            if view.state == TaskState::Pending
+            if let Dispatch::Start = dispatch
                 && deliver(&link, id, TaskState::Running, Vec::new())
                     .await
                     .is_err()
@@ -219,7 +234,8 @@ impl<E: EntityType> ServeBuilder<E> {
         T: TaskType + Send + 'static,
         H: Handler<T>,
     {
-        self.handlers.insert(TaskKind::of::<T>(), erase(handler));
+        self.handlers
+            .insert(TaskKind::of::<T>(), erase(handler, Dispatch::Start));
         self
     }
 
@@ -230,7 +246,8 @@ impl<E: EntityType> ServeBuilder<E> {
         T: TaskType + Send + 'static,
         H: Handler<T>,
     {
-        self.recovery.insert(TaskKind::of::<T>(), erase(handler));
+        self.recovery
+            .insert(TaskKind::of::<T>(), erase(handler, Dispatch::Recover));
         self
     }
 
@@ -261,23 +278,25 @@ async fn run_server(
             Some(id) = running.next(), if !running.is_empty() => {
                 cancels.remove(&id);
             }
-            event = server.next() => match event {
-                Some(ServerEvent::Offered(view) | ServerEvent::Recover(view)) => {
-                    let callbacks = if view.state == TaskState::Running { &recovery } else { &handlers };
-                    if let Some(handler) = callbacks.get(&view.kind) {
-                        let (cancel, asked) = watch::channel(view.cancel_requested);
-                        cancels.insert(view.id, cancel);
-                        running.push(handler(server.link().clone(), view, asked));
+            event = server.next() => {
+                let (view, callbacks) = match event {
+                    Some(ServerEvent::Offered(view)) => (view, &handlers),
+                    Some(ServerEvent::Recover(view)) => (view, &recovery),
+                    Some(ServerEvent::CancelRequested(id)) => {
+                        if let Some(cancel) = cancels.get(&id) {
+                            cancel.send_replace(true);
+                        }
+                        continue;
                     }
+                    Some(_) => continue,
+                    None => break,
+                };
+                if let Some(handler) = callbacks.get(&view.kind) {
+                    let (cancel, asked) = watch::channel(view.cancel_requested);
+                    cancels.insert(view.id, cancel);
+                    running.push(handler(server.link().clone(), view, asked));
                 }
-                Some(ServerEvent::CancelRequested(id)) => {
-                    if let Some(cancel) = cancels.get(&id) {
-                        cancel.send_replace(true);
-                    }
-                }
-                Some(_) => {}
-                None => break,
-            },
+            }
         }
     }
     drop(server);
