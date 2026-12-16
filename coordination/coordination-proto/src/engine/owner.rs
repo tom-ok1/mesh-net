@@ -15,7 +15,9 @@ const MAX_WAITING: usize = 64;
 pub(super) struct TaskOwner {
     me: NodeId,
     epoch: u64,
-    retries: BTreeMap<TaskId, u64>,
+    retrying: BTreeSet<TaskId>,
+    retry_times: BTreeSet<(u64, TaskId)>,
+    yield_to_queue: bool,
     active: BTreeMap<TaskId, Record>,
     deadlines: BTreeSet<(u64, TaskId)>,
     queue: VecDeque<Work>,
@@ -221,7 +223,9 @@ impl TaskOwner {
             deadlines: BTreeSet::new(),
             queue: VecDeque::new(),
             pending: None,
-            retries: BTreeMap::new(),
+            retrying: BTreeSet::new(),
+            retry_times: BTreeSet::new(),
+            yield_to_queue: false,
         }
     }
     fn timestamp(&self, now: Time) -> u64 {
@@ -235,14 +239,17 @@ impl TaskOwner {
         }
         self.deadlines
             .first()
+            .into_iter()
+            .chain(self.retry_times.first())
+            .min()
             .map(|(at, _)| Time::from_millis(at.saturating_sub(self.epoch)))
     }
 
     fn cache(&mut self, view: &TaskView, record: Record) {
         let id = view.id;
         if let Some(old) = self.active.remove(&id) {
-            self.deadlines
-                .remove(&(self.retries.remove(&id).unwrap_or(old.deadline), id));
+            self.deadlines.remove(&(old.deadline, id));
+            self.retrying.remove(&id);
         }
         if view.state == TaskState::Pending {
             self.deadlines.insert((record.deadline, id));
@@ -331,13 +338,32 @@ impl TaskOwner {
         self.begin(ctx, op, InFlight::List(list, to));
     }
 
+    fn due_expiration(&mut self, now: Time) -> Option<Record> {
+        let wall = self.timestamp(now);
+        let id = if let Some(&(at, id)) = self.deadlines.first()
+            && at <= wall
+        {
+            id
+        } else {
+            if self.yield_to_queue && !self.queue.is_empty() {
+                return None;
+            }
+            let &(at, id) = self.retry_times.first()?;
+            if at > wall {
+                return None;
+            }
+            self.retry_times.pop_first();
+            id
+        };
+        self.yield_to_queue = true;
+        let mut record = self.active_task(id)?.clone();
+        record.expire(wall);
+        Some(record)
+    }
+
     fn drive_owner(&mut self, ctx: &mut OwnerContext<'_>, now: Time) {
         while self.pending.is_none() {
-            if let Some(&(deadline, id)) = self.deadlines.first()
-                && deadline <= self.timestamp(now)
-                && let Some(mut r) = self.active_task(id).cloned()
-            {
-                r.expire(self.timestamp(now));
+            if let Some(r) = self.due_expiration(now) {
                 let Some(view) = r.view() else {
                     return;
                 };
@@ -347,6 +373,7 @@ impl TaskOwner {
             let Some(work) = self.queue.pop_front() else {
                 return;
             };
+            self.yield_to_queue = false;
             let id = match &work {
                 Work::Request(Query { q, author, to, .. }) if q.op == LIST => {
                     match TaskPage::new(q.clone(), *author) {
@@ -364,7 +391,7 @@ impl TaskOwner {
                 },
                 Work::Update(update) => update.id,
             };
-            if self.retries.contains_key(&id) {
+            if self.retrying.contains(&id) {
                 self.loaded(ctx, now, work, Err(Fault::Storage));
             } else if let Some(record) = self.active_task(id).cloned() {
                 self.loaded(ctx, now, work, Ok(Some(record)));
@@ -564,12 +591,9 @@ impl TaskOwner {
                 Receipt::Updated(call, _) => ctx.effects.updated(call, Err(UpdateError::Storage)),
                 Receipt::Expiration => {
                     let retry = self.timestamp(now).saturating_add(1_000);
-                    let previous = self
-                        .retries
-                        .insert(view.id, retry)
-                        .unwrap_or(record.deadline);
-                    self.deadlines.remove(&(previous, view.id));
-                    self.deadlines.insert((retry, view.id));
+                    self.retrying.insert(view.id);
+                    self.deadlines.remove(&(record.deadline, view.id));
+                    self.retry_times.insert((retry, view.id));
                 }
             }
             return;
@@ -673,7 +697,7 @@ impl TaskPage {
             if record.authorize(self.caller, GET).is_err() {
                 continue;
             }
-            if owner.retries.contains_key(&v.id) {
+            if owner.retrying.contains(&v.id) {
                 return Err(Fault::Storage);
             }
             let r = owner.active_task(v.id).cloned().unwrap_or(record);

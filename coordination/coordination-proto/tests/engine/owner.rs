@@ -609,3 +609,41 @@ fn failed_reads_lists_and_commits_only_fail_their_call() -> TestResult {
     assert_eq!(e.active_task(request().task_id()?), Some(&r));
     Ok(())
 }
+
+#[test]
+fn delayed_failures_do_not_starve_requests() -> TestResult {
+    for delay in [800, 1100] {
+        let mut e = owner()?;
+        let mut q = request();
+        for id in [1, 2] {
+            q.id = vec![id; 16];
+            e.restore_task(Record::pending(q.create(node(1), node(2))?, 1100, 100)?)?;
+        }
+        e.handle_timeout(at(100));
+        let read = get();
+        let id = read.task_id()?;
+        e.exchange(at(101), CallId(1), node(2), read);
+        for i in 1..=2 {
+            assert_eq!(
+                write(&mut e)?.view().unwrap().state,
+                TaskState::Done(Outcome::Failed(Cause::Expired))
+            );
+            e.store_completed(at(100 + i * delay), StoreResult::Failed)?;
+        }
+        assert_eq!(outputs(&mut e), [Output::Store(StoreOp::Get(id))]);
+        e.store_completed(at(2700), StoreResult::Loaded(None))?;
+        assert_eq!(
+            e.poll_output(),
+            Some(Output::Answer {
+                call: CallId(1),
+                result: Err(Fault::Missing)
+            })
+        );
+        let retry = write(&mut e)?;
+        assert_eq!(
+            retry.view().unwrap().id,
+            coordination_proto::TaskId::from_bytes([1; 16])
+        );
+    }
+    Ok(())
+}
