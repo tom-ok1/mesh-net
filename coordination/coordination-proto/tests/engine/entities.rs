@@ -181,7 +181,7 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     assert_eq!(record.owner, node(2));
     assert_eq!(record.entity.accepts, [KIND]);
     let (task, created) = request()
-        .run(e.directory(), at(3), 3, node(1), ms(10_000), None)
+        .run(e.admission(at(3)), 3, node(1), ms(10_000), None)
         .unwrap();
     assert!(created);
     assert_eq!(task.view().unwrap().state, TaskState::Pending);

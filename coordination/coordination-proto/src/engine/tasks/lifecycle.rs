@@ -218,6 +218,11 @@ impl Record {
     }
 }
 
+#[derive(Debug)]
+pub struct Admission<F> {
+    pub(crate) owner: model::NodeId,
+    pub(crate) validate: F,
+}
 impl Request {
     #[must_use]
     pub fn new_task(id: crate::TaskId, task: crate::NewTask) -> Self {
@@ -270,19 +275,18 @@ impl Request {
     }
     pub fn run(
         &self,
-        directory: &crate::Entities,
-        now: crate::Time,
+        admission: Admission<impl FnOnce(&Create) -> Result<(), Fault>>,
         wall_ms: u64,
         author: model::NodeId,
         remaining: std::time::Duration,
         existing: Option<Record>,
     ) -> Result<(Record, bool), Fault> {
-        let create = self.create(author, directory.me)?;
+        let create = self.create(author, admission.owner)?;
         if let Some(record) = existing {
             record.matches_run(&create, self.lifetime)?;
             return Ok((record, false));
         }
-        directory.validate_create(now, &create)?;
+        (admission.validate)(&create)?;
         let budget = u64::try_from(remaining.as_nanos().div_ceil(1_000_000))
             .unwrap_or(u64::MAX)
             .min(self.lifetime);

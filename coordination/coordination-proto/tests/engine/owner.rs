@@ -10,7 +10,7 @@ use prost::Message as _;
 #[test]
 fn a_task_reaches_its_owner_and_its_end_reaches_the_author() -> TestResult {
     let q = Request::decode(request().encode_to_vec().as_slice())?;
-    let (mut r, created) = q.run(owner()?.directory(), at(5), 5, node(1), ms(9), None)?;
+    let (mut r, created) = q.run(owner()?.admission(at(5)), 5, node(1), ms(9), None)?;
     assert!(created && r.sent_to(node(2), node(1)));
     assert_eq!(r.deadline, 14);
     r.update(RUNNING, vec![7])?;
@@ -25,8 +25,7 @@ fn a_task_reaches_its_owner_and_its_end_reaches_the_author() -> TestResult {
 #[test]
 fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offered() -> TestResult
 {
-    let (mut task, created) =
-        request().run(owner()?.directory(), at(3), 3, node(1), ms(0), None)?;
+    let (mut task, created) = request().run(owner()?.admission(at(3)), 3, node(1), ms(0), None)?;
     assert!(created);
     assert_eq!(
         task.view().unwrap().state,
@@ -39,7 +38,7 @@ fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offe
 #[test]
 fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once() -> TestResult {
     let e = owner()?;
-    let (mut r, created) = request().run(e.directory(), at(0), 0, node(1), ms(1000), None)?;
+    let (mut r, created) = request().run(e.admission(at(0)), 0, node(1), ms(1000), None)?;
     assert!(created);
     for state in [TaskState::Pending, RUNNING, SUCCESS] {
         if state != TaskState::Pending {
@@ -47,7 +46,7 @@ fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once()
         }
         for t in 1..10 {
             assert_eq!(
-                request().run(e.directory(), at(t), t, node(1), ms(1), Some(r.clone()))?,
+                request().run(e.admission(at(t)), t, node(1), ms(1), Some(r.clone()))?,
                 (r.clone(), false)
             );
         }
@@ -58,7 +57,7 @@ fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once()
 #[test]
 fn the_owner_checks_the_source_and_its_own_record() -> TestResult {
     assert_eq!(
-        request().run(engine(2).directory(), at(0), 0, node(1), ms(10), None),
+        request().run(engine(2).admission(at(0)), 0, node(1), ms(10), None),
         Err(Fault::Missing)
     );
     let mut create = request().create(node(1), node(3))?;
@@ -81,7 +80,7 @@ fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed(
     let mut q = request();
     q.entity.clear();
     assert_eq!(
-        q.run(e.directory(), at(1), 1, node(3), ms(10), None),
+        q.run(e.admission(at(1)), 1, node(3), ms(10), None),
         Err(Fault::Invalid)
     );
     rejected_request(&mut e, node(3), &q, None, Fault::Invalid)?;
@@ -95,7 +94,7 @@ fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted(
     let mut e = owner()?;
     let r = running()?;
     assert_eq!(
-        request().run(e.directory(), at(2), 2, node(3), ms(1), Some(r.clone())),
+        request().run(e.admission(at(2)), 2, node(3), ms(1), Some(r.clone())),
         Err(Fault::Conflict)
     );
     rejected_request(
@@ -116,12 +115,12 @@ fn a_request_whose_channel_is_not_its_task_is_answered_unknown_and_counted() -> 
     let mut q = request();
     q.id[0] ^= 1;
     assert_eq!(
-        q.run(e.directory(), at(1), 1, node(1), ms(10), Some(pending()?)),
+        q.run(e.admission(at(1)), 1, node(1), ms(10), Some(pending()?)),
         Err(Fault::Conflict)
     );
     q.id.pop();
     assert_eq!(
-        q.run(e.directory(), at(1), 1, node(1), ms(10), None),
+        q.run(e.admission(at(1)), 1, node(1), ms(10), None),
         Err(Fault::Invalid)
     );
     rejected_request(&mut e, node(1), &q, None, Fault::Invalid)?;
@@ -314,8 +313,7 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() -> Test
     assert_eq!(read(&restored)?, r);
     assert_eq!(
         request().run(
-            bare(2).directory(),
-            at(100_000),
+            bare(2).admission(at(100_000)),
             100_000,
             node(1),
             ms(0),
@@ -338,7 +336,7 @@ fn what_messaging_reports_about_an_author_changes_nothing_at_the_owner() -> Test
         e.handle_event(at(2), event);
         assert!(outputs(&mut e).is_empty());
         assert_eq!(
-            request().run(e.directory(), at(2), 2, node(1), ms(2), Some(r.clone()))?,
+            request().run(e.admission(at(2)), 2, node(1), ms(2), Some(r.clone()))?,
             (r.clone(), false)
         );
     }
@@ -367,11 +365,11 @@ fn a_kind_the_owner_no_longer_accepts_is_stored_failed() -> TestResult {
     let r = pending()?;
     e.publish_entity(at(2), new_entity("e", 100, vec![TaskKind::from_raw(8)])?)?;
     assert_eq!(
-        request().run(e.directory(), at(2), 2, node(1), ms(10), None),
+        request().run(e.admission(at(2)), 2, node(1), ms(10), None),
         Err(Fault::Invalid)
     );
     assert_eq!(
-        request().run(e.directory(), at(2), 2, node(1), ms(10), Some(r.clone()))?,
+        request().run(e.admission(at(2)), 2, node(1), ms(10), Some(r.clone()))?,
         (r, false)
     );
     Ok(())
@@ -380,8 +378,7 @@ fn a_kind_the_owner_no_longer_accepts_is_stored_failed() -> TestResult {
 #[test]
 fn a_lifetime_under_a_millisecond_is_not_zero() -> TestResult {
     let (task, _) = request().run(
-        owner()?.directory(),
-        at(2),
+        owner()?.admission(at(2)),
         2,
         node(1),
         std::time::Duration::from_nanos(1),
@@ -412,8 +409,7 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() -> T
     let task = done()?;
     assert_eq!(
         request().run(
-            e.directory(),
-            at(60_001),
+            e.admission(at(60_001)),
             60_001,
             node(1),
             ms(10),
@@ -422,7 +418,7 @@ fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() -> T
         (task, false)
     );
     assert_eq!(
-        request().run(e.directory(), at(60_001), 60_001, node(1), ms(10), None),
+        request().run(e.admission(at(60_001)), 60_001, node(1), ms(10), None),
         Err(Fault::Missing)
     );
     Ok(())
@@ -671,5 +667,39 @@ fn admission_after_read_checks_only_new_tasks() -> TestResult {
             }]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn failed_start_hands_only_committed_pending_work_to_the_new_session() -> TestResult {
+    let mut e = owner()?;
+    let id = eid("e")?;
+    let first = e.agent_connected(at(0), id.clone(), vec![KIND]).unwrap();
+    let (pending, _) = create_pending(&mut e, 1, 1000)?;
+    let view = pending.view().unwrap();
+    e.agent_update(at(2), CallId(1), first.clone(), view.id, RUNNING, vec![]);
+    let start = write(&mut e)?;
+    assert_eq!(start.view().unwrap().state, RUNNING);
+    e.agent_disconnected(at(3), &first);
+    let replacement = e.agent_connected(at(4), id, vec![KIND]).unwrap();
+    assert!(outputs(&mut e).iter().all(|o| matches!(
+        o,
+        Output::Publish { .. } | Output::Event(coordination_proto::Event::EntityChanged(_))
+    )));
+    e.store_completed(at(5), StoreResult::Failed)?;
+    assert_eq!(e.active_task(view.id), Some(&pending));
+    assert_eq!(
+        outputs(&mut e),
+        [
+            Output::Agent {
+                session: replacement,
+                event: coordination_proto::AgentEvent::Offered(view)
+            },
+            Output::Updated {
+                call: CallId(1),
+                result: Err(coordination_proto::UpdateError::Storage)
+            }
+        ]
+    );
     Ok(())
 }

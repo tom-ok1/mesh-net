@@ -122,7 +122,7 @@ pub(crate) fn owner() -> TestResult<Engine> {
     Ok(e)
 }
 pub(crate) fn pending() -> TestResult<Record> {
-    let (r, created) = request().run(owner()?.directory(), at(1), 1, node(1), ms(9999), None)?;
+    let (r, created) = request().run(owner()?.admission(at(1)), 1, node(1), ms(9999), None)?;
     assert!(created);
     Ok(r)
 }

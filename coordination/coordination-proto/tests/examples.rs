@@ -38,8 +38,7 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
         limit: 0,
     };
     let (mut task, created) = q.run(
-        engine.directory(),
-        Time::ZERO,
+        engine.admission(Time::ZERO),
         0,
         engine.node_id(),
         Duration::from_secs(1),

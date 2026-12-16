@@ -1,5 +1,5 @@
 use super::{
-    Create, CreateError, Effects, Engine, EntityId, EntityRecord, Event, Fault, NewEntity, Output,
+    Create, CreateError, Effects, EntityId, EntityRecord, Event, Fault, NewEntity, Output,
     PublishError, SubscribeError, TaskKind, Time, millis,
 };
 use crate::diagnostic::{Delivery, Diagnostic, EntityDrop};
@@ -8,8 +8,8 @@ use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
-pub struct Entities {
-    pub(crate) me: NodeId,
+pub(super) struct Entities {
+    me: NodeId,
     next_version: u64,
     records: BTreeMap<EntityId, EntityRecord>,
     subscriptions: BTreeMap<Pattern, usize>,
@@ -222,36 +222,21 @@ impl Entities {
     }
 }
 
-impl Engine {
-    pub fn subscribe(&mut self, p: Pattern) -> Result<(), SubscribeError> {
-        self.entities.subscribe(&mut self.effects, p)
-    }
-    pub fn unsubscribe(&mut self, p: &Pattern) {
-        self.entities.unsubscribe(&mut self.effects, p);
-    }
-    pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
-        self.entities.subscriptions()
-    }
-    #[must_use]
-    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
-        self.entities.entity(now, id)
-    }
-    pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
-        self.entities.entities(now)
-    }
-    pub fn publish_entity(
-        &mut self,
-        now: Time,
-        new: NewEntity,
-    ) -> Result<EntityRecord, PublishError> {
-        self.entities.publish_entity(&mut self.effects, now, new)
-    }
-    pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
-        self.entities
-            .handle_published(&mut self.effects, now, origin, topic, payload);
-    }
-    #[must_use]
-    pub fn entity_timeout(&self) -> Option<Time> {
-        self.entities.entity_timeout()
+impl Entities {
+    pub(super) fn clear_capabilities(&mut self, effects: &mut Effects, now: Time, id: &EntityId) {
+        if let Some(r) = self.entity(now, id)
+            && r.owner == self.me
+            && !r.entity.accepts.is_empty()
+        {
+            let entity = NewEntity {
+                id: r.id.clone(),
+                kind: r.entity.kind,
+                lifetime: std::time::Duration::from_millis(r.entity.lifetime_ms),
+                accepts: Vec::new(),
+                live: r.entity.live,
+                body: r.entity.body.clone(),
+            };
+            drop(self.publish_entity(effects, now, entity));
+        }
     }
 }

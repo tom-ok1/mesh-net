@@ -1,25 +1,26 @@
-use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use crate::diagnostic::{Delivery, Diagnostic, Tally};
+use crate::diagnostic::{Delivery, Diagnostic};
+use crate::lifecycle::{Admission, Record};
 use crate::lifecycle::{Fault, PREFIX, Request};
 use crate::types::{EntityId, EntityKind, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Create, Entity};
 use model::Event as MessagingEvent;
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
-use owner::Destination;
 use prost::Message;
-
-mod author;
+mod effects;
+use effects::Effects;
+pub use effects::{Counters, Event, Output};
 mod entities;
-pub use entities::Entities;
-mod agents;
-mod owner;
-pub use agents::{AgentEvent, AgentSessionId};
-pub use author::{CallId, RequestTag, RequestTrace, TaskObservation};
-pub use owner::{StoreOp, StoreResult};
-
+mod tasks;
+use entities::Entities;
+pub use tasks::lifecycle;
+pub use tasks::{
+    AgentEvent, AgentSessionId, CallId, RequestTag, RequestTrace, StoreOp, StoreResult,
+    TaskObservation,
+};
+use tasks::{Destination, Tasks, Turn};
 pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
@@ -77,59 +78,6 @@ impl TaskView {
             id: self.id,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
-    EntityChanged(EntityRecord),
-    EntityExpired { id: EntityId, owner: NodeId },
-    TaskChanged(TaskView),
-    TaskCancelRequested(TaskView),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Output {
-    Store(StoreOp),
-    Request {
-        tag: RequestTag,
-        payload: Vec<u8>,
-        timeout: Duration,
-    },
-    Respond {
-        token: model::ResponseToken,
-        payload: Vec<u8>,
-    },
-    Answer {
-        call: CallId,
-        result: Result<Vec<crate::lifecycle::Record>, Fault>,
-    },
-    Updated {
-        call: CallId,
-        result: Result<TaskView, UpdateError>,
-    },
-    RequestFailed(TaskKey),
-    Subscribe(Pattern),
-    Unsubscribe(Pattern),
-    Publish {
-        topic: Topic,
-        payload: Vec<u8>,
-    },
-    Event(Event),
-    Diagnostic(Diagnostic),
-    Agent {
-        session: AgentSessionId,
-        event: AgentEvent,
-    },
-    Notify {
-        author: NodeId,
-        payload: Vec<u8>,
-    },
-    Snapshot(crate::lifecycle::Record),
-    StatusDropped {
-        key: TaskKey,
-        src: NodeId,
-        reason: &'static str,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,34 +187,12 @@ impl fmt::Display for UpdateError {
 
 impl std::error::Error for UpdateError {}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Counters {
-    pub entities_dropped: u64,
-    pub creates_dropped: u64,
-    pub cancels_dropped: u64,
-    pub statuses_dropped: u64,
-    pub answers_dropped: u64,
-    pub undecodable: u64,
-    pub unsubscribed: u64,
-    pub bodies_undecodable: u64,
-}
-
 pub struct Engine {
     me: NodeId,
-    entities: entities::Entities,
-
-    owner: owner::TaskOwner,
-    author: author::TaskAuthor,
-    agents: agents::Agents,
+    entities: Entities,
+    tasks: Tasks,
     effects: Effects,
 }
-#[derive(Default)]
-struct Effects {
-    outputs: VecDeque<Output>,
-    tally: Tally,
-}
-
 impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
@@ -279,11 +205,8 @@ impl Engine {
     pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
         Self {
             me,
-            entities: entities::Entities::new(me, wall_clock_ms),
-
-            owner: owner::TaskOwner::new(me, wall_clock_ms),
-            author: author::TaskAuthor::new(me),
-            agents: agents::Agents::new(seed),
+            entities: Entities::new(me, wall_clock_ms),
+            tasks: Tasks::new(me, wall_clock_ms, seed),
             effects: Effects::default(),
         }
     }
@@ -321,13 +244,16 @@ impl Engine {
                         .strip_prefix(PREFIX)
                         .and_then(|bytes| Request::decode(bytes).ok())
                 {
-                    self.owner_request(now, claimed, q, remaining, Destination::Remote(token));
+                    self.with_tasks(now, |mut turn| {
+                        turn.request(claimed, q, remaining, Destination::Remote(token));
+                    });
                 } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Request,
                         src: claimed,
                     });
-                    self.reply(Destination::Remote(token), Err(Fault::Invalid));
+                    self.effects
+                        .reply(Destination::Remote(token), Err(Fault::Invalid));
                 }
             }
             MessagingEvent::Notification {
@@ -337,7 +263,7 @@ impl Engine {
             } => {
                 if channel.is_some()
                     || !self
-                        .author
+                        .tasks
                         .task_notification(&mut self.effects, claimed, &payload)
                 {
                     self.effects.diagnose(Diagnostic::Undecodable {
@@ -347,11 +273,11 @@ impl Engine {
                 }
             }
             MessagingEvent::Answered { request, payload } => {
-                self.author
+                self.tasks
                     .answered(&mut self.effects, request, payload.as_deref());
             }
             MessagingEvent::TimedOut { request } => {
-                self.author.timed_out(&mut self.effects, request);
+                self.tasks.timed_out(&mut self.effects, request);
             }
             _ => {}
         }
@@ -383,8 +309,20 @@ impl Engine {
         self.entities.validate_create(now, create)
     }
     #[must_use]
-    pub fn directory(&self) -> &Entities {
-        &self.entities
+    pub fn admission(
+        &self,
+        now: Time,
+    ) -> Admission<impl FnOnce(&Create) -> Result<(), Fault> + '_> {
+        Admission {
+            owner: self.me,
+            validate: move |c: &Create| self.entities.validate_create(now, c),
+        }
+    }
+    fn with_tasks<R>(&mut self, now: Time, run: impl FnOnce(Turn<'_>) -> R) -> R {
+        let entities = &self.entities;
+        run(self.tasks.turn(now, &mut self.effects, &|create| {
+            entities.validate_create(now, create)
+        }))
     }
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
@@ -395,14 +333,117 @@ impl Engine {
     }
     pub fn handle_timeout(&mut self, now: Time) {
         self.entities.expire_entities(&mut self.effects, now);
-        self.drive_owner(now);
+        self.with_tasks(now, |mut turn| turn.drive());
     }
 }
-impl Effects {
-    fn event(&mut self, event: Event) {
-        self.outputs.push_back(Output::Event(event));
+impl Engine {
+    pub fn subscribe(&mut self, p: Pattern) -> Result<(), SubscribeError> {
+        self.entities.subscribe(&mut self.effects, p)
     }
-    fn diagnose(&mut self, diagnostic: Diagnostic) {
-        self.tally.record(&mut self.outputs, diagnostic);
+    pub fn unsubscribe(&mut self, p: &Pattern) {
+        self.entities.unsubscribe(&mut self.effects, p);
+    }
+    pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
+        self.entities.subscriptions()
+    }
+    #[must_use]
+    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
+        self.entities.entity(now, id)
+    }
+    pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
+        self.entities.entities(now)
+    }
+    pub fn publish_entity(
+        &mut self,
+        now: Time,
+        new: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
+        self.entities.publish_entity(&mut self.effects, now, new)
+    }
+    pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
+        self.entities
+            .handle_published(&mut self.effects, now, origin, topic, payload);
+    }
+    #[must_use]
+    pub fn entity_timeout(&self) -> Option<Time> {
+        self.entities.entity_timeout()
+    }
+}
+impl Engine {
+    #[must_use]
+    pub fn agent_for(&self, entity: &EntityId, kind: TaskKind) -> Option<&AgentSessionId> {
+        self.tasks.agent_for(entity, kind)
+    }
+    pub fn agent_connected(
+        &mut self,
+        now: Time,
+        entity: EntityId,
+        kinds: Vec<TaskKind>,
+    ) -> Option<AgentSessionId> {
+        self.tasks.connect(&mut self.effects, now, entity, kinds)
+    }
+    pub fn publish_served(
+        &mut self,
+        now: Time,
+        session: &AgentSessionId,
+        mut entity: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
+        entity.accepts = self.tasks.capabilities(session, &entity.id)?;
+        self.publish_entity(now, entity)
+    }
+
+    pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) {
+        if let Some(id) = self.tasks.disconnect(session) {
+            self.entities
+                .clear_capabilities(&mut self.effects, now, &id);
+        }
+    }
+}
+
+impl Engine {
+    #[must_use]
+    pub fn tasks(&self) -> Vec<TaskView> {
+        self.tasks.views()
+    }
+    #[must_use]
+    pub fn task(&self, key: TaskKey) -> Option<TaskView> {
+        self.tasks.view(key)
+    }
+    pub fn exchange(&mut self, now: Time, call: CallId, owner: NodeId, request: Request) {
+        self.with_tasks(now, |mut turn| turn.exchange(call, owner, request));
+    }
+    pub fn request_sent(
+        &mut self,
+        tag: RequestTag,
+        result: &Result<model::RequestId, model::RequestError>,
+    ) {
+        self.tasks.request_sent(&mut self.effects, tag, result);
+    }
+    #[must_use]
+    pub fn task_timeout(&self) -> Option<Time> {
+        self.tasks.timeout()
+    }
+    pub fn restore_task(&mut self, record: Record) -> Result<Option<Record>, Fault> {
+        self.tasks.restore(record)
+    }
+    #[must_use]
+    pub fn active_task(&self, id: TaskId) -> Option<&Record> {
+        self.tasks.active_task(id)
+    }
+    pub fn store_completed(&mut self, now: Time, result: StoreResult) -> Result<(), Fault> {
+        self.with_tasks(now, |mut turn| turn.store_completed(result))
+    }
+    pub fn agent_update(
+        &mut self,
+        now: Time,
+        call: CallId,
+        session: AgentSessionId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+    ) {
+        self.with_tasks(now, |mut turn| {
+            turn.update(call, session, id, state, detail);
+        });
     }
 }

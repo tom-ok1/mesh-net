@@ -126,8 +126,7 @@ impl Model {
         let held = self.owned.get(&id).cloned();
         let result = if wire.op == RUN {
             wire.run(
-                self.engine.directory(),
-                at(self.now),
+                self.engine.admission(at(self.now)),
                 self.now,
                 author(),
                 Duration::from_millis(remaining),

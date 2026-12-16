@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Duration;
 
-use super::{Engine, EntityRecord, NewEntity, PublishError, TaskView};
-use crate::types::{EntityId, TaskId, TaskKind, Time};
+use super::{PublishError, TaskView};
+use crate::types::{EntityId, TaskId, TaskKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
@@ -60,7 +59,11 @@ impl Agents {
             .filter(|s| s.kinds.contains(&kind))
             .map(|s| &s.id)
     }
-    fn open(&mut self, entity: EntityId, kinds: Vec<TaskKind>) -> Option<AgentSessionId> {
+    pub(super) fn open(
+        &mut self,
+        entity: EntityId,
+        kinds: Vec<TaskKind>,
+    ) -> Option<AgentSessionId> {
         if self.contains(&entity) {
             return None;
         }
@@ -80,10 +83,13 @@ impl Agents {
         Some(id)
     }
 
-    fn close(&mut self, session: &AgentSessionId) -> bool {
-        self.current(session) && self.active.remove(&session.entity).is_some()
+    pub(super) fn close(&mut self, session: &AgentSessionId) -> Option<EntityId> {
+        self.current(session)
+            .then(|| self.active.remove_entry(&session.entity))
+            .flatten()
+            .map(|(id, _)| id)
     }
-    fn capabilities(
+    pub(super) fn capabilities(
         &self,
         session: &AgentSessionId,
         entity: &EntityId,
@@ -93,52 +99,5 @@ impl Agents {
             .filter(|r| r.id == *session)
             .map(|r| r.kinds.clone())
             .ok_or(PublishError::InvalidSession)
-    }
-}
-impl Engine {
-    #[must_use]
-    pub fn agent_for(&self, entity: &EntityId, kind: TaskKind) -> Option<&AgentSessionId> {
-        self.agents.agent_for(entity, kind)
-    }
-    pub fn agent_connected(
-        &mut self,
-        now: Time,
-        entity: EntityId,
-        kinds: Vec<TaskKind>,
-    ) -> Option<AgentSessionId> {
-        let id = self.agents.open(entity, kinds)?;
-        self.owner
-            .handoff(now, &self.agents, &mut self.effects, &id);
-        Some(id)
-    }
-    pub fn publish_served(
-        &mut self,
-        now: Time,
-        session: &AgentSessionId,
-        mut entity: NewEntity,
-    ) -> Result<EntityRecord, PublishError> {
-        entity.accepts = self.agents.capabilities(session, &entity.id)?;
-        self.publish_entity(now, entity)
-    }
-
-    pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) {
-        if !self.agents.close(session) {
-            return;
-        }
-
-        if let Some(r) = self.entity(now, &session.entity)
-            && r.owner == self.me
-            && !r.entity.accepts.is_empty()
-        {
-            let entity = NewEntity {
-                id: r.id.clone(),
-                kind: r.entity.kind,
-                lifetime: Duration::from_millis(r.entity.lifetime_ms),
-                accepts: Vec::new(),
-                live: r.entity.live,
-                body: r.entity.body.clone(),
-            };
-            drop(self.publish_entity(now, entity));
-        }
     }
 }

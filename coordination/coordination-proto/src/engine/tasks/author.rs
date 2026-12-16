@@ -1,5 +1,4 @@
-use super::owner::Destination;
-use super::{Effects, Engine, EntityId, Event, Output, TaskKey, TaskKind, TaskView, Time};
+use super::{Effects, EntityId, Event, Output, TaskKey, TaskKind, TaskView};
 use crate::lifecycle::{CANCEL, Fault, GET, LIST, PREFIX, RUN, Record, Request, Response};
 use model::{NodeId, RequestError, RequestId};
 use prost::Message;
@@ -83,46 +82,14 @@ pub struct RequestTag {
     pub owner: NodeId,
     pub trace: RequestTrace,
 }
-impl Engine {
-    #[must_use]
-    pub fn tasks(&self) -> Vec<TaskView> {
-        self.active_records()
-            .filter_map(Record::view)
-            .chain(
-                self.author
-                    .observed
-                    .values()
-                    .filter_map(TaskObservation::view),
-            )
-            .collect()
+impl TaskAuthor {
+    pub(super) fn views(&self) -> impl Iterator<Item = TaskView> + '_ {
+        self.observed.values().filter_map(TaskObservation::view)
     }
-    #[must_use]
-    pub fn task(&self, key: TaskKey) -> Option<TaskView> {
-        if key.owner == self.me
-            && let Some(r) = self.active_task(key.id)
-        {
-            return r.view();
-        }
-        self.author
-            .observed
-            .get(&key)
-            .and_then(TaskObservation::view)
+    pub(super) fn view(&self, key: TaskKey) -> Option<TaskView> {
+        self.observed.get(&key).and_then(TaskObservation::view)
     }
 
-    pub fn exchange(&mut self, now: Time, call: CallId, owner: NodeId, request: Request) {
-        let timeout = request.timeout();
-        if owner == self.me {
-            self.owner_request(now, self.me, request, timeout, Destination::Local(call));
-            return;
-        }
-        self.author
-            .exchange(&mut self.effects, call, owner, request);
-    }
-    pub fn request_sent(&mut self, tag: RequestTag, result: &Result<RequestId, RequestError>) {
-        self.author.request_sent(&mut self.effects, tag, result);
-    }
-}
-impl TaskAuthor {
     pub(super) fn new(me: NodeId) -> Self {
         Self {
             me,
@@ -162,7 +129,13 @@ impl TaskAuthor {
         Ok(RequestTrace::Existing { key, purpose })
     }
 
-    fn exchange(&mut self, effects: &mut Effects, call: CallId, owner: NodeId, request: Request) {
+    pub(super) fn exchange(
+        &mut self,
+        effects: &mut Effects,
+        call: CallId,
+        owner: NodeId,
+        request: Request,
+    ) {
         let timeout = request.timeout();
         let mut payload = PREFIX.to_vec();
         payload.extend(request.encode_to_vec());
@@ -189,7 +162,7 @@ impl TaskAuthor {
         }
     }
 
-    fn request_sent(
+    pub(super) fn request_sent(
         &mut self,
         effects: &mut Effects,
         tag: RequestTag,
