@@ -1,5 +1,5 @@
 use coordination_proto::wire::{Entity, Message};
-use coordination_proto::{Cause, EntityKind, Event, Outcome, Output, TaskState};
+use coordination_proto::{Cause, EntityKind, Event, Outcome, Output, TaskState, TaskStore};
 use model::NodeId;
 use proptest::prelude::*;
 
@@ -36,7 +36,7 @@ proptest! {
     fn duplicated_and_reordered_versions_never_apply_an_older_one(
         deliveries in proptest::collection::vec((1u8..4, 0u64..20), 1..60),
     ) {
-        let mut e = engine(9);
+        let mut e = engine(9).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let mut held: Option<(NodeId, u64)> = None;
         for (origin, version) in deliveries {
             e.handle_published(at(0), node(origin), &topic("x").unwrap(), &entity_bytes(version).unwrap());
@@ -89,17 +89,19 @@ proptest! {
             if op==1 {task.cancel();}
             if op==2 {let _=task.update(RUNNING,vec![]);}
             let old=task.clone();
-            let mut e=coordination_proto::Engine::new(node(2),0,[0;32]);
-            if !old.view().unwrap().state.is_done(){e.restore_task(old.clone()).unwrap();}
-            let expiration=e.next_expiration(at(now)).unwrap();
+            let mut db=coordination_proto::MemoryTaskStore::default();
+            db.put(&old).unwrap();
+            let mut e=coordination_proto::Engine::new(node(2),0,[0;32],db.clone()).unwrap();
             e.handle_timeout(at(now));
-            task.expire(now);
             prop_assert!(outputs(&mut e).is_empty());
+            e.expire_tasks(at(now)).unwrap();
+            task.expire(now);
+            prop_assert_eq!(db.get(old.view().unwrap().id).unwrap(),Some(task.clone()));
             if old.view().unwrap().state==TaskState::Pending && now>=old.deadline {
                 prop_assert_eq!(task.view().unwrap().state,TaskState::Done(Outcome::Failed(Cause::Expired)));
                 prop_assert_eq!(task.revision,old.revision+1);
-                prop_assert_eq!(e.apply_task(expiration.unwrap()),task.clone());
-            }else{prop_assert!(expiration.is_none());prop_assert_eq!(&task,&old);}
+                prop_assert_eq!(e.task(&task.view().unwrap().id),task.view());
+            }else{prop_assert!(outputs(&mut e).is_empty());prop_assert_eq!(&task,&old);}
         }
     }
 }

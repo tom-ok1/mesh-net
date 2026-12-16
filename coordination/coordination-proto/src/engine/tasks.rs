@@ -26,44 +26,6 @@ enum Change {
     Feedback,
 }
 
-#[derive(Debug)]
-#[must_use]
-pub struct TaskPlan {
-    record: Record,
-    view: TaskView,
-    change: Change,
-    rejection: Option<UpdateError>,
-}
-impl TaskPlan {
-    fn new(record: Record, change: Change) -> Result<Self, Fault> {
-        let view = record.view().ok_or(Fault::Storage)?;
-        Ok(Self {
-            record,
-            view,
-            change,
-            rejection: None,
-        })
-    }
-    #[must_use]
-    pub fn write(&self) -> Option<Record> {
-        if matches!(self.change, Change::Current | Change::Feedback) {
-            return None;
-        }
-        let mut stored = self.record.clone();
-        if self.view.state == TaskState::Running {
-            stored.detail.clear();
-            stored.feedback_seq = 0;
-        }
-        Some(stored)
-    }
-    pub fn update_result(&self) -> Result<TaskView, UpdateError> {
-        match &self.rejection {
-            Some(err) => Err(*err),
-            None => Ok(self.view.clone()),
-        }
-    }
-}
-
 impl Engine {
     fn timestamp(&self, now: Time) -> u64 {
         self.epoch.saturating_add(now.as_millis())
@@ -76,16 +38,17 @@ impl Engine {
             .map(|(at, _)| Time::from_millis(at.saturating_sub(self.epoch)))
     }
 
-    pub fn next_expiration(&self, now: Time) -> Result<Option<TaskPlan>, Fault> {
-        let Some(&(at, id)) = self.tasks.deadlines.first() else {
-            return Ok(None);
-        };
-        if at > self.timestamp(now) {
-            return Ok(None);
+    pub fn expire_tasks(&mut self, now: Time) -> Result<(), Fault> {
+        let wall = self.timestamp(now);
+        while let Some(&(at, id)) = self.tasks.deadlines.first() {
+            if at > wall {
+                break;
+            }
+            let mut record = self.active_task(id).cloned().ok_or(Fault::Storage)?;
+            record.expire(wall);
+            self.commit(&record, Change::Update)?;
         }
-        let mut record = self.active_task(id).cloned().ok_or(Fault::Storage)?;
-        record.expire(self.timestamp(now));
-        TaskPlan::new(record, Change::Update).map(Some)
+        Ok(())
     }
 
     fn cache(&mut self, view: &TaskView, record: Record) {
@@ -101,7 +64,7 @@ impl Engine {
         }
     }
 
-    pub fn restore_task(&mut self, record: Record) -> Result<(), Fault> {
+    pub(super) fn restore_task(&mut self, record: Record) -> Result<(), Fault> {
         let view = record.view().ok_or(Fault::Storage)?;
         if view.owner != self.me || view.state.is_done() || self.active_task(view.id).is_some() {
             return Err(Fault::Storage);
@@ -161,14 +124,32 @@ impl Engine {
         }
     }
 
-    pub fn plan_task(
-        &self,
+    fn load_task(&self, id: TaskId) -> Result<Option<Record>, Fault> {
+        if let Some(record) = self.active_task(id) {
+            return Ok(Some(record.clone()));
+        }
+        self.store.get(id).map_err(|_| Fault::Storage)
+    }
+    pub fn task_request(
+        &mut self,
         now: Time,
         author: NodeId,
-        q: &Request,
+        q: Request,
         remaining: Duration,
-        existing: Option<Record>,
-    ) -> Result<TaskPlan, Fault> {
+    ) -> Result<Vec<Record>, Fault> {
+        if q.op == LIST {
+            let mut list = TaskPage::new(q, author)?;
+            loop {
+                let page = self
+                    .store
+                    .list(&list.entity, list.cursor, list.limit)
+                    .map_err(|_| Fault::Storage)?;
+                if list.accept(self, page)? {
+                    return Ok(list.finish());
+                }
+            }
+        }
+        let existing = self.load_task(q.task_id()?)?;
         let wall = self.timestamp(now);
         let (record, changed) = if q.op == RUN {
             q.run(self, now, wall, author, remaining, existing)?
@@ -182,30 +163,35 @@ impl Engine {
         } else {
             Change::Cancel
         };
-        TaskPlan::new(record, change)
+        self.commit(&record, change)?;
+        Ok(vec![record])
     }
 
-    pub fn plan_update(
-        &self,
+    pub fn update_task(
+        &mut self,
         now: Time,
         server: Option<&ServerId>,
-        mut record: Record,
+        id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
-    ) -> Result<TaskPlan, UpdateError> {
+    ) -> Result<TaskView, UpdateError> {
+        let mut record = self
+            .load_task(id)
+            .map_err(|_| UpdateError::Storage)?
+            .ok_or(UpdateError::UnknownTask)?;
         let old = record.view().ok_or(UpdateError::UnknownTask)?;
         if old.owner != self.me || self.task_server(&old.assignee, old.kind) != server {
             return Err(UpdateError::UnknownTask);
         }
         record.expire(self.timestamp(now));
         if record.revision != old.revision {
-            let mut plan =
-                TaskPlan::new(record, Change::Update).map_err(|_| UpdateError::Storage)?;
-            plan.rejection = Some(UpdateError::InvalidTransition {
-                from: plan.view.state,
+            let expired = self
+                .commit(&record, Change::Update)
+                .map_err(|_| UpdateError::Storage)?;
+            return Err(UpdateError::InvalidTransition {
+                from: expired.state,
                 to: state,
             });
-            return Ok(plan);
         }
         let change = if old.state != state {
             Change::Update
@@ -217,21 +203,25 @@ impl Engine {
         if change != Change::Current || state == TaskState::Pending {
             record.update(state, detail)?;
         }
-        TaskPlan::new(record, change).map_err(|_| UpdateError::Storage)
+        self.commit(&record, change)
+            .map_err(|_| UpdateError::Storage)
     }
 
-    pub fn apply_task(&mut self, plan: TaskPlan) -> Record {
-        let TaskPlan {
-            view,
-            record,
-            change,
-            ..
-        } = plan;
+    fn commit(&mut self, record: &Record, change: Change) -> Result<TaskView, Fault> {
+        let view = record.view().ok_or(Fault::Storage)?;
         if change == Change::Current {
-            return record;
+            return Ok(view);
+        }
+        if change != Change::Feedback {
+            let mut stored = record.clone();
+            if view.state == TaskState::Running {
+                stored.detail.clear();
+                stored.feedback_seq = 0;
+            }
+            self.store.put(&stored).map_err(|_| Fault::Storage)?;
         }
         self.cache(&view, record.clone());
-        self.observe(&record, &view);
+        self.observe(record, &view);
         if view.author != self.me {
             let mut payload = PREFIX.to_vec();
             payload.extend(record.encode_to_vec());
@@ -245,10 +235,12 @@ impl Engine {
             (Change::Created, TaskState::Pending, Some(server)) => {
                 self.outputs.push_back(Output::Server {
                     server,
-                    event: ServerEvent::Offered(view),
+                    event: ServerEvent::Offered(view.clone()),
                 });
             }
-            (Change::Created, TaskState::Pending, None) => self.event(Event::TaskOffered(view)),
+            (Change::Created, TaskState::Pending, None) => {
+                self.event(Event::TaskOffered(view.clone()));
+            }
             (Change::Cancel, TaskState::Running, target) => {
                 if let Some(server) = target {
                     self.outputs.push_back(Output::Server {
@@ -256,11 +248,11 @@ impl Engine {
                         event: ServerEvent::CancelRequested(view.id),
                     });
                 }
-                self.event(Event::TaskCancelRequested(view));
+                self.event(Event::TaskCancelRequested(view.clone()));
             }
             _ => {}
         }
-        record
+        Ok(view)
     }
 }
 impl Engine {
@@ -381,16 +373,16 @@ impl Engine {
 }
 
 #[derive(Debug)]
-pub struct TaskPage {
-    pub entity: EntityId,
-    pub cursor: Option<TaskId>,
-    pub limit: usize,
+struct TaskPage {
+    entity: EntityId,
+    cursor: Option<TaskId>,
+    limit: usize,
     caller: NodeId,
     records: Vec<Record>,
     size: usize,
 }
 impl TaskPage {
-    pub fn new(q: Request, caller: NodeId) -> Result<Self, Fault> {
+    fn new(q: Request, caller: NodeId) -> Result<Self, Fault> {
         let cursor = if q.id.is_empty() {
             None
         } else {
@@ -405,7 +397,7 @@ impl TaskPage {
             size: 64,
         })
     }
-    pub fn accept(&mut self, engine: &Engine, page: Vec<Record>) -> Result<bool, Fault> {
+    fn accept(&mut self, engine: &Engine, page: Vec<Record>) -> Result<bool, Fault> {
         let last = page.len() < self.limit;
         for record in page {
             let v = record.view().ok_or(Fault::Storage)?;
@@ -432,7 +424,7 @@ impl TaskPage {
         Ok(last)
     }
     #[must_use]
-    pub fn finish(self) -> Vec<Record> {
+    fn finish(self) -> Vec<Record> {
         self.records
     }
 }

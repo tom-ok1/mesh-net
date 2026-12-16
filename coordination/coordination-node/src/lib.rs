@@ -5,13 +5,14 @@ mod tasks;
 mod traces;
 mod typed;
 
+pub use coordination_proto::{MemoryTaskStore, StoreError, TaskStore};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
-pub use store::{MemoryTaskStore, RedbTaskStore, StoreError, TaskStore};
+pub use store::RedbTaskStore;
 
 pub use coordination_proto::{
     Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
@@ -182,18 +183,11 @@ pub fn start_on(
     store: impl TaskStore,
 ) -> Result<StartedOn, StartError> {
     let node_id = messaging.node_id();
-    let records = store
-        .load_active(node_id)
-        .map_err(|e| StartError::Storage(e.to_string()))?;
-    let tasks = TaskRuntime::new(store);
+    let tasks = TaskRuntime::new();
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let (clock, epoch) = Clock::start();
-    let mut engine = Engine::new(node_id, epoch, seed);
-    for record in records {
-        engine
-            .restore_task(record)
-            .map_err(|e| StartError::Storage(e.to_string()))?;
-    }
+    let engine =
+        Engine::new(node_id, epoch, seed, store).map_err(|e| StartError::Storage(e.to_string()))?;
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
@@ -780,7 +774,10 @@ impl Driver {
                     command = inbox.recv() => Input::Command(command),
                 }
             };
-            self.expire_tasks()?;
+            self.engine
+                .expire_tasks(self.clock.now())
+                .map_err(|_| RuntimeError::new("failed to persist expiration"))?;
+            self.flush();
             match input {
                 Input::Command(Some(command)) => {
                     commands_first = false;
@@ -913,7 +910,7 @@ impl Driver {
                 state,
                 detail,
                 reply,
-            } => drop(reply.send(self.agent_update(None, id, state, detail))),
+            } => drop(reply.send(self.engine.update_task(now, None, id, state, detail))),
             Command::Counters { reply } => drop(reply.send(self.engine.counters())),
             Command::MessagingStatus { reply } => drop(reply.send(self.messaging.status())),
             Command::Links { reply } => drop(reply.send(self.messaging.links())),
@@ -935,7 +932,9 @@ impl Driver {
                 detail,
                 reply,
             } => {
-                let result = self.agent_update(Some(&server), id, state, detail);
+                let result = self
+                    .engine
+                    .update_task(now, Some(&server), id, state, detail);
                 drop(reply.send(result));
             }
         }

@@ -14,13 +14,13 @@ pub(crate) fn node(n: u8) -> NodeId {
     NodeId::from_raw(u16::from(n))
 }
 
-pub(crate) fn engine(n: u8) -> Engine {
-    let mut e = Engine::new(node(n), 1_000, [n; 32]);
+pub(crate) fn engine(n: u8) -> TestResult<Engine> {
+    let mut e = bare(n)?;
     if let Ok(everything) = Pattern::prefix(Vec::new()) {
         assert_eq!(e.subscribe(everything), Ok(()));
     }
     outputs(&mut e);
-    e
+    Ok(e)
 }
 
 pub(crate) fn topic(s: &str) -> TestResult<Topic> {
@@ -79,8 +79,14 @@ pub(crate) fn diagnostics(out: &[Output]) -> Vec<Diagnostic> {
         .collect()
 }
 
-pub(crate) fn bare(n: u8) -> Engine {
-    Engine::new(node(n), 1_000, [n; 32])
+pub(crate) fn bare(n: u8) -> TestResult<Engine> {
+    Engine::new(
+        node(n),
+        1_000,
+        [n; 32],
+        coordination_proto::MemoryTaskStore::default(),
+    )
+    .map_err(|e| e.to_string().into())
 }
 
 pub(crate) fn pattern(s: &str) -> TestResult<Pattern> {
@@ -116,7 +122,7 @@ pub(crate) fn cancel() -> Request {
     }
 }
 pub(crate) fn owner() -> TestResult<Engine> {
-    let mut e = engine(2);
+    let mut e = engine(2)?;
     e.publish_entity(at(0), new_entity("e", 60_000, vec![KIND])?)?;
     outputs(&mut e);
     Ok(e)

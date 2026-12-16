@@ -61,7 +61,12 @@ struct Model {
 
 impl Model {
     fn new() -> Check<Self> {
-        let mut engine = Engine::new(owner(), 0, [7; 32]);
+        let mut engine = ok(Engine::new(
+            owner(),
+            0,
+            [7; 32],
+            coordination_proto::MemoryTaskStore::default(),
+        ))?;
         ok(engine.publish_entity(at(0), entity(600_000)?))?;
         Ok(Self {
             now: 0,

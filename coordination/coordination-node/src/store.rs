@@ -1,66 +1,10 @@
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-
-use coordination_proto::lifecycle::Record;
+use crate::{EntityId, NodeId, TaskId};
+use coordination_proto::{StoreError, TaskStore, lifecycle::Record};
 use prost::Message;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
-
-use crate::{EntityId, NodeId, TaskId};
-
-pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
+use std::path::Path;
+use std::sync::Arc;
 type Result<T> = std::result::Result<T, StoreError>;
-pub trait TaskStore: Send + 'static {
-    fn get(&self, id: TaskId) -> Result<Option<Record>>;
-    fn put(&mut self, record: &Record) -> Result<()>;
-    fn list(&self, entity: &EntityId, after: Option<TaskId>, limit: usize) -> Result<Vec<Record>>;
-    fn load_active(&self, owner: NodeId) -> Result<Vec<Record>>;
-}
-
-#[derive(Default, Clone, Debug)]
-pub struct MemoryTaskStore(Arc<Mutex<BTreeMap<TaskId, Record>>>);
-
-impl MemoryTaskStore {
-    fn records(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<TaskId, Record>>> {
-        self.0.lock().map_err(|_| "task store poisoned".into())
-    }
-}
-
-impl TaskStore for MemoryTaskStore {
-    fn get(&self, id: TaskId) -> Result<Option<Record>> {
-        Ok(self.records()?.get(&id).cloned())
-    }
-    fn put(&mut self, record: &Record) -> Result<()> {
-        self.records()?
-            .insert(record.view().ok_or("invalid record")?.id, record.clone());
-        Ok(())
-    }
-    fn list(&self, entity: &EntityId, after: Option<TaskId>, limit: usize) -> Result<Vec<Record>> {
-        Ok(self
-            .records()?
-            .iter()
-            .filter(|(id, r)| {
-                after.is_none_or(|a| **id > a) && r.view().is_some_and(|v| &v.assignee == entity)
-            })
-            .take(limit)
-            .map(|(_, r)| r.clone())
-            .collect())
-    }
-    fn load_active(&self, owner: NodeId) -> Result<Vec<Record>> {
-        let mut active = Vec::new();
-        for r in self.records()?.values() {
-            let view = r.view().ok_or("bad record")?;
-            if view.owner != owner {
-                return Err("task identity mismatch".into());
-            }
-            if !view.state.is_done() {
-                active.push(r.clone());
-            }
-        }
-        Ok(active)
-    }
-}
-
 const TASKS: TableDefinition<'static, &[u8], &[u8]> = TableDefinition::new("tasks");
 const INDEX: TableDefinition<'static, (&str, &[u8]), ()> = TableDefinition::new("tasks_by_entity");
 
@@ -169,21 +113,20 @@ impl TaskStore for RedbTaskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::commit;
+    use crate::MemoryTaskStore;
     use coordination_proto::{
         Engine, TaskKind, TaskState, Time,
         lifecycle::{CANCEL, Request},
         wire::Create,
     };
     use std::time::Duration;
-    fn cancel(engine: &mut Engine, backend: &mut dyn TaskStore, r: Record) -> Result<()> {
+    fn cancel(engine: &mut Engine, id: TaskId) -> Result<()> {
         let q = Request {
             op: CANCEL,
-            id: r.view().ok_or("bad record")?.id.as_bytes().to_vec(),
+            id: id.as_bytes().to_vec(),
             ..Request::default()
         };
-        let plan = engine.plan_task(Time::ZERO, engine.node_id(), &q, Duration::ZERO, Some(r))?;
-        commit(backend, engine, plan)?;
+        engine.task_request(Time::ZERO, engine.node_id(), q, Duration::ZERO)?;
         Ok(())
     }
     use redb::backends::InMemoryBackend;
@@ -191,74 +134,70 @@ mod tests {
     #[test]
     fn stores_agree_on_recovery_feedback_and_cursor_boundaries() -> Result<()> {
         let db = Database::builder().create_with_backend(InMemoryBackend::new())?;
-        let backends: [Box<dyn TaskStore>; 2] = [
-            Box::<MemoryTaskStore>::default(),
-            Box::new(RedbTaskStore::initialize(db)?),
-        ];
+        let memory = MemoryTaskStore::default();
+        check_store(memory.clone(), memory)?;
+        let disk = RedbTaskStore::initialize(db)?;
+        check_store(
+            RedbTaskStore {
+                db: disk.db.clone(),
+            },
+            disk,
+        )
+    }
+    fn check_store(mut backend: impl TaskStore, reader: impl TaskStore) -> Result<()> {
         let owner = NodeId::from_raw(1);
         let entity = EntityId::new("a")?;
-        for mut backend in backends {
-            let mut engine = Engine::new(owner, 0, [0; 32]);
-            for n in [2, 0, 1] {
-                let create = Create {
-                    author: owner,
-                    owner,
-                    task: TaskId::from_bytes([n; 16]),
-                    kind: TaskKind::named("work"),
-                    assignee: if n == 2 {
-                        EntityId::new("b")?
-                    } else {
-                        entity.clone()
-                    },
-                    spec: vec![n],
-                };
-                let r = Record::pending(create, 100 + u64::from(n), 100)?;
-                backend.put(&r)?;
-                engine.restore_task(r.clone())?;
-                if n == 0 {
-                    cancel(&mut engine, &mut *backend, r)?;
-                } else if n == 1 {
-                    let plan =
-                        engine.plan_update(Time::ZERO, None, r, TaskState::Running, vec![42])?;
-                    let running = commit(&mut *backend, &mut engine, plan)?;
-                    cancel(&mut engine, &mut *backend, running)?;
-                    assert_eq!(
-                        engine
-                            .active_task(TaskId::from_bytes([1; 16]))
-                            .ok_or("missing running")?
-                            .detail,
-                        vec![42]
-                    );
-                }
-            }
-            let zero = TaskId::from_bytes([0; 16]);
-            let one = TaskId::from_bytes([1; 16]);
-            assert_eq!(
-                backend.list(&entity, None, 1)?,
-                vec![backend.get(zero)?.ok_or("missing result")?]
-            );
-            assert_eq!(
-                backend.list(&entity, Some(zero), 2)?,
-                vec![backend.get(one)?.ok_or("missing running")?]
-            );
-            assert!(backend.list(&entity, Some(one), 2)?.is_empty());
-            assert!(backend.load_active(NodeId::from_raw(2)).is_err());
-            let mut reopened = Engine::new(owner, 0, [0; 32]);
-            for record in backend.load_active(owner)? {
-                reopened.restore_task(record)?;
-            }
-            assert_eq!(reopened.tasks().len(), 2);
-            assert_eq!(reopened.poll_timeout(), Some(Time::from_millis(102)));
-            assert_eq!(
-                reopened.pending().iter().map(|v| v.id).collect::<Vec<_>>(),
-                vec![TaskId::from_bytes([2; 16])]
-            );
-            assert!(reopened.active_task(zero).is_none());
-            let running = reopened.active_task(one).ok_or("missing running")?;
-            assert!(running.detail.is_empty());
-            assert!(running.cancelled);
-            assert_eq!(running.view().ok_or("bad")?.state, TaskState::Running);
+        for n in [2, 0, 1] {
+            let create = Create {
+                author: owner,
+                owner,
+                task: TaskId::from_bytes([n; 16]),
+                kind: TaskKind::named("work"),
+                assignee: if n == 2 {
+                    EntityId::new("b")?
+                } else {
+                    entity.clone()
+                },
+                spec: vec![n],
+            };
+            let r = Record::pending(create, 100 + u64::from(n), 100)?;
+            backend.put(&r)?;
         }
+        let mut engine = Engine::new(owner, 0, [0; 32], backend)?;
+        cancel(&mut engine, TaskId::from_bytes([0; 16]))?;
+        let id = TaskId::from_bytes([1; 16]);
+        engine.update_task(Time::ZERO, None, id, TaskState::Running, vec![42])?;
+        cancel(&mut engine, id)?;
+        assert_eq!(
+            engine.active_task(id).ok_or("missing running")?.detail,
+            vec![42]
+        );
+        drop(engine);
+        let backend = reader;
+        let zero = TaskId::from_bytes([0; 16]);
+        let one = TaskId::from_bytes([1; 16]);
+        assert_eq!(
+            backend.list(&entity, None, 1)?,
+            vec![backend.get(zero)?.ok_or("missing result")?]
+        );
+        assert_eq!(
+            backend.list(&entity, Some(zero), 2)?,
+            vec![backend.get(one)?.ok_or("missing running")?]
+        );
+        assert!(backend.list(&entity, Some(one), 2)?.is_empty());
+        assert!(backend.load_active(NodeId::from_raw(2)).is_err());
+        let reopened = Engine::new(owner, 0, [0; 32], backend)?;
+        assert_eq!(reopened.tasks().len(), 2);
+        assert_eq!(reopened.poll_timeout(), Some(Time::from_millis(102)));
+        assert_eq!(
+            reopened.pending().iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![TaskId::from_bytes([2; 16])]
+        );
+        assert!(reopened.active_task(zero).is_none());
+        let running = reopened.active_task(one).ok_or("missing running")?;
+        assert!(running.detail.is_empty());
+        assert!(running.cancelled);
+        assert_eq!(running.view().ok_or("bad")?.state, TaskState::Running);
         Ok(())
     }
 
@@ -268,7 +207,7 @@ mod tests {
         let mut backend = RedbTaskStore::initialize(db)?;
         let db = backend.db.clone();
         let owner = NodeId::from_raw(1);
-        let mut engine = Engine::new(owner, 0, [0; 32]);
+
         let task = TaskId::from_bytes([1; 16]);
         let create = Create {
             author: owner,
@@ -280,23 +219,19 @@ mod tests {
         };
         let pending = Record::pending(create, 1000, 1000)?;
         backend.put(&pending)?;
-        engine.restore_task(pending.clone())?;
+        let mut engine = Engine::new(owner, 0, [0; 32], backend)?;
         let write = db.begin_write()?;
         write.delete_table(INDEX)?;
         let wrong: TableDefinition<'_, u64, u64> = TableDefinition::new("tasks_by_entity");
         write.open_table(wrong)?;
         write.commit()?;
-        let plan = engine.plan_update(
-            Time::ZERO,
-            None,
-            pending.clone(),
-            TaskState::Running,
-            vec![],
-        )?;
-        assert!(commit(&mut backend, &mut engine, plan).is_err());
+        assert_eq!(
+            engine.update_task(Time::ZERO, None, task, TaskState::Running, vec![]),
+            Err(crate::UpdateError::Storage)
+        );
         assert_eq!(engine.active_task(task), Some(&pending));
         assert!(engine.poll_output().is_none());
-        assert_eq!(backend.get(task)?, Some(pending));
+        assert_eq!(RedbTaskStore { db }.get(task)?, Some(pending));
         Ok(())
     }
 }

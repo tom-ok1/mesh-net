@@ -11,7 +11,6 @@ use model::{Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
 mod server;
 mod tasks;
 pub use server::{ServerEvent, ServerId};
-pub use tasks::{TaskPage, TaskPlan};
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -206,8 +205,8 @@ pub struct Counters {
     pub bodies_undecodable: u64,
 }
 
-#[derive(Debug, Clone)]
 pub struct Engine {
+    store: Box<dyn crate::TaskStore>,
     me: NodeId,
     next_version: u64,
     entities: BTreeMap<EntityId, EntityRecord>,
@@ -219,10 +218,23 @@ pub struct Engine {
     tally: Tally,
 }
 
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
 impl Engine {
-    #[must_use]
-    pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
-        Self {
+    pub fn new(
+        me: NodeId,
+        wall_clock_ms: u64,
+        seed: [u8; 32],
+        store: impl crate::TaskStore,
+    ) -> Result<Self, crate::StoreError> {
+        let records = store.load_active(me)?;
+        let mut engine = Self {
+            store: Box::new(store),
             me,
             next_version: wall_clock_ms.saturating_mul(1_000),
             entities: BTreeMap::new(),
@@ -232,7 +244,11 @@ impl Engine {
             servers: server::Servers::new(seed),
             outputs: VecDeque::new(),
             tally: Tally::default(),
+        };
+        for record in records {
+            engine.restore_task(record)?;
         }
+        Ok(engine)
     }
 
     #[must_use]

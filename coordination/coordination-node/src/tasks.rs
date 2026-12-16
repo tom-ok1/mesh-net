@@ -2,27 +2,24 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::{
-    Command, CoordinationHandle, Driver, EntityId, MessagingEvent, NodeId, Reply, ServerId, TARGET,
-    TaskId, TaskState, TaskStore, TaskView, UpdateError, sys,
+    Command, CoordinationHandle, Driver, EntityId, MessagingEvent, NodeId, Reply, TaskId, sys,
 };
 pub(super) use coordination_proto::lifecycle::Request;
 use coordination_proto::lifecycle::{CANCEL, GET, LIST, PREFIX, RUN, Response};
 pub use coordination_proto::lifecycle::{Fault, Record};
-use coordination_proto::{TaskPage, TaskPlan};
+
 use prost::Message;
 use tokio::sync::broadcast;
 
 pub(crate) type Answer = Result<Vec<Record>, Fault>;
 type Waiting = (Option<TaskId>, Reply<Answer>);
 pub(super) struct TaskRuntime {
-    store: Box<dyn TaskStore>,
     waiting: BTreeMap<model::RequestId, Waiting>,
     pub changes: broadcast::Sender<Record>,
 }
 impl TaskRuntime {
-    pub(super) fn new(store: impl TaskStore) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            store: Box::new(store),
             waiting: BTreeMap::new(),
             changes: broadcast::channel(256).0,
         }
@@ -110,81 +107,13 @@ impl CoordinationHandle {
     }
 }
 
-pub(super) fn commit(
-    store: &mut dyn TaskStore,
-    engine: &mut crate::Engine,
-    plan: TaskPlan,
-) -> Result<Record, Fault> {
-    if let Some(record) = plan.write() {
-        store.put(&record).map_err(|e| {
-            tracing::error!(target: TARGET, error=%e,"task commit failed");
-            Fault::Storage
-        })?;
-    }
-    Ok(engine.apply_task(plan))
-}
-
 impl Driver {
-    fn load_task(&self, id: TaskId) -> Result<Option<Record>, Fault> {
-        if let Some(r) = self.engine.active_task(id) {
-            return Ok(Some(r.clone()));
-        }
-        self.tasks.store.get(id).map_err(|_| Fault::Storage)
-    }
-    fn commit(&mut self, plan: TaskPlan) -> Result<Record, Fault> {
-        let result = commit(&mut *self.tasks.store, &mut self.engine, plan)?;
-        self.flush();
-        Ok(result)
-    }
-    pub(super) fn expire_tasks(&mut self) -> Result<(), model::RuntimeError> {
-        let now = self.clock.now();
-        while let Some(plan) = self
-            .engine
-            .next_expiration(now)
-            .map_err(|_| model::RuntimeError::new("invalid task deadline"))?
-        {
-            self.commit(plan)
-                .map_err(|_| model::RuntimeError::new("failed to persist expiration"))?;
-        }
-        Ok(())
-    }
-    pub(super) fn agent_update(
-        &mut self,
-        server: Option<&ServerId>,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-    ) -> Result<TaskView, UpdateError> {
-        let record = self
-            .load_task(id)
-            .map_err(|_| UpdateError::Storage)?
-            .ok_or(UpdateError::UnknownTask)?;
-        let plan = self
-            .engine
-            .plan_update(self.clock.now(), server, record, state, detail)?;
-        let result = plan.update_result();
-        self.commit(plan).map_err(|_| UpdateError::Storage)?;
-        result
-    }
     fn perform(&mut self, author: NodeId, q: Request, remaining: Duration) -> Answer {
-        if q.op == LIST {
-            let mut list = TaskPage::new(q, author)?;
-            loop {
-                let page = self
-                    .tasks
-                    .store
-                    .list(&list.entity, list.cursor, list.limit)
-                    .map_err(|_| Fault::Storage)?;
-                if list.accept(&self.engine, page)? {
-                    return Ok(list.finish());
-                }
-            }
-        }
-        let existing = self.load_task(q.task_id()?)?;
-        let plan = self
+        let result = self
             .engine
-            .plan_task(self.clock.now(), author, &q, remaining, existing)?;
-        Ok(vec![self.commit(plan)?])
+            .task_request(self.clock.now(), author, q, remaining);
+        self.flush();
+        result
     }
     pub(super) fn exchange(&mut self, owner: NodeId, request: Request, reply: Reply<Answer>) {
         let timeout = request.timeout();

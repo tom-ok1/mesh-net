@@ -21,7 +21,7 @@ fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lif
 
 #[test]
 fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(at(0), Event::Unreachable(node(2)));
     assert!(outputs(&mut e).is_empty());
     assert_eq!(
@@ -44,7 +44,7 @@ fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() -
 
 #[test]
 fn an_answer_with_no_payload_changes_nothing() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(
         at(1),
         Event::Answered {
@@ -60,7 +60,7 @@ fn an_answer_with_no_payload_changes_nothing() -> TestResult {
 
 #[test]
 fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(at(1), Event::Unreachable(node(2)));
     assert_eq!(e.poll_timeout(), None);
     e.handle_timeout(at(90_000));
@@ -72,17 +72,18 @@ fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() -
 }
 
 #[test]
-fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
-    let mut e = engine(1);
+fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() -> TestResult {
+    let mut e = engine(1)?;
     e.handle_event(at(1), Event::Reachable(node(2)));
     e.handle_timeout(at(u64::MAX));
     assert_eq!(e.poll_timeout(), None);
     assert!(outputs(&mut e).is_empty());
+    Ok(())
 }
 
 #[test]
 fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     for (t, notice) in [
         (1, Event::Unreachable(node(2))),
         (40_000, Event::Reachable(node(2))),
@@ -97,7 +98,7 @@ fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost(
 
 #[test]
 fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(at(0), Event::Unreachable(node(2)));
     let q = request();
     assert_eq!(e.poll_timeout(), None);
@@ -109,7 +110,7 @@ fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() -> Tes
 
 #[test]
 fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     for event in [
         Event::Restarted(node(2)),
         Event::ChannelPeerRestarted {
@@ -128,7 +129,7 @@ fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() -> TestResult {
 
 #[test]
 fn a_create_that_times_out_without_any_status_makes_the_task_lost() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(
         at(10),
         Event::TimedOut {
@@ -145,7 +146,7 @@ fn a_create_that_times_out_without_any_status_makes_the_task_lost() -> TestResul
 #[test]
 fn a_create_that_times_out_after_a_status_changes_nothing() -> TestResult {
     let r = running()?;
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(
         at(10),
         Event::TimedOut {
@@ -213,7 +214,7 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() -> Tes
 
 #[test]
 fn lost_is_reported_once_per_transition() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     for t in [1, 10, 65_000] {
         e.handle_event(at(t), Event::Unreachable(node(2)));
         e.handle_timeout(at(t));
@@ -260,7 +261,7 @@ fn a_status_in_the_same_state_replaces_the_detail() -> TestResult {
 #[test]
 fn an_answer_naming_another_task_is_counted_and_one_for_an_unknown_request_is_ignored() -> TestResult
 {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     let mut q = get();
     q.id[5] ^= 1;
     assert_eq!(q.inspect(node(1), 1, Some(pending()?)), Err(Fault::Missing));
@@ -295,7 +296,7 @@ fn a_dropped_answer_names_its_request() -> TestResult {
 #[test]
 fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended()
 -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_timeout(at(60_001));
     assert!(outputs(&mut e).is_empty());
     assert_eq!(e.poll_timeout(), None);
@@ -305,14 +306,14 @@ fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_reque
 
 #[test]
 fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     e.handle_event(at(1), Event::Unreachable(node(2)));
     e.handle_timeout(at(100_000));
     assert!(outputs(&mut e).is_empty());
     let r = running()?;
     assert_eq!(
         request().run(
-            &bare(2),
+            &bare(2)?,
             at(100_000),
             100_000,
             node(1),
@@ -369,7 +370,7 @@ fn a_status_from_another_node_or_behind_is_not_applied() -> TestResult {
 #[test]
 fn a_status_not_applied_names_its_task_its_sender_and_why() -> TestResult {
     let r = running()?;
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     assert_eq!(r.view().unwrap().id, request().task_id()?);
     assert!(!r.sent_to(node(3), node(1)));
     e.count_task_drop(coordination_proto::lifecycle::GET);
@@ -420,7 +421,7 @@ fn two_seeds_give_different_task_ids() -> TestResult {
 
 #[test]
 fn a_task_needs_a_record_of_its_assignee_from_a_subscription() -> TestResult {
-    let mut author = bare(1);
+    let mut author = bare(1)?;
     let mut e = owner()?;
     e.publish_entity(at(1), new_entity("e", 500, vec![KIND])?)?;
     let (topic, bytes) = published(&mut e).remove(0);
@@ -451,7 +452,7 @@ fn a_local_task_opens_no_channel_and_sends_nothing() -> TestResult {
 
 #[test]
 fn delayed_run_reply_cannot_overwrite_an_authenticated_newer_notification() -> TestResult {
-    let mut e = engine(1);
+    let mut e = engine(1)?;
     let q = request();
     let id = q.task_id()?;
     let req = RequestId::from_raw(1);
