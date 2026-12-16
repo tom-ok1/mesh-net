@@ -449,28 +449,180 @@ fn a_local_task_opens_no_channel_and_sends_nothing() -> TestResult {
     Ok(())
 }
 
+use coordination_proto::{CallId, Output, TaskKey};
+
+fn send(
+    e: &mut coordination_proto::Engine,
+    owner: model::NodeId,
+    q: Request,
+    req: RequestId,
+) -> TestResult {
+    e.exchange(at(0), CallId(req.as_raw()), owner, q);
+    let Some(Output::Request {
+        tag,
+        payload,
+        timeout,
+    }) = e.poll_output()
+    else {
+        return Err("missing outbound request".into());
+    };
+    let decoded = Request::decode(
+        payload
+            .strip_prefix(coordination_proto::lifecycle::PREFIX)
+            .ok_or("missing prefix")?,
+    )?;
+    assert_eq!(decoded.timeout(), timeout);
+    e.request_sent(tag, &Ok(req));
+    Ok(())
+}
+
+fn notify(e: &mut coordination_proto::Engine, claimed: model::NodeId, r: &Record) {
+    let mut payload = coordination_proto::lifecycle::PREFIX.to_vec();
+    payload.extend(r.encode_to_vec());
+    e.handle_event(
+        at(1),
+        Event::Notification {
+            claimed,
+            channel: None,
+            payload,
+        },
+    );
+}
+
+fn answer(
+    e: &mut coordination_proto::Engine,
+    req: RequestId,
+    r: Record,
+) -> TestResult<(Vec<Record>, Vec<Output>)> {
+    let payload = Response::from(Ok(vec![r])).encode_to_vec();
+    e.handle_event(
+        at(2),
+        Event::Answered {
+            request: req,
+            payload: Some(payload),
+        },
+    );
+    let mut out = outputs(e);
+    let Some(Output::Answer { call, result }) = out.pop() else {
+        return Err("missing result".into());
+    };
+    assert_eq!(call, CallId(req.as_raw()));
+    Ok((result?, out))
+}
+
 #[test]
 fn delayed_run_reply_cannot_overwrite_an_authenticated_newer_notification() -> TestResult {
     let mut e = engine(1);
     let q = request();
-    let id = q.task_id()?;
+    let key = TaskKey {
+        owner: node(2),
+        id: q.task_id()?,
+    };
     let req = RequestId::from_raw(1);
-    e.task_sent(req, node(2), q);
-    let mut notification = coordination_proto::lifecycle::PREFIX.to_vec();
+    send(&mut e, node(2), q, req)?;
     let running = running()?;
-    notification.extend(running.encode_to_vec());
-    assert!(e.task_notification(node(3), &notification));
-    assert!(e.task(&id).is_none());
-    assert!(e.task_notification(node(2), &notification));
-    let reply = Response::from(Ok(vec![pending()?])).encode_to_vec();
-    assert_eq!(e.task_answer(req, Some(&reply))?, [running]);
-    assert_eq!(e.task(&id).unwrap().state, RUNNING);
+    notify(&mut e, node(3), &running);
+    assert!(e.task(key).is_none());
+    notify(&mut e, node(2), &running);
+    let (records, out) = answer(&mut e, req, pending()?)?;
+    assert_eq!(records, [running]);
+    assert_eq!(e.task(key).unwrap().state, RUNNING);
     assert_eq!(
-        outputs(&mut e)
-            .iter()
-            .filter(|o| matches!(o, coordination_proto::Output::Snapshot(_)))
+        out.iter()
+            .filter(|o| matches!(o, Output::Snapshot(_)))
             .count(),
         1
     );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::StatusDropped { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn distinct_owners_same_id_should_both_be_observable() -> TestResult {
+    let mut e = engine(1);
+    for n in [2, 3] {
+        let q = Request {
+            entity: format!("e-{n}"),
+            ..request()
+        };
+        let owner = node(n);
+        let req = RequestId::from_raw(n.into());
+        let mut r = Record::pending(q.create(node(1), owner)?, 1000, q.lifetime)?;
+        let key = TaskKey {
+            owner,
+            id: q.task_id()?,
+        };
+        send(&mut e, owner, q, req)?;
+        assert_eq!(answer(&mut e, req, r.clone())?.0, [r.clone()]);
+        r.update(RUNNING, vec![n])?;
+        notify(&mut e, owner, &r);
+        assert_eq!(e.task(key), r.view());
+        outputs(&mut e);
+    }
+    assert_eq!(
+        e.tasks().iter().map(|v| v.owner).collect::<Vec<_>>(),
+        vec![node(2), node(3)]
+    );
+    Ok(())
+}
+
+#[test]
+fn delayed_get_should_return_newer_feedback() -> TestResult {
+    let mut e = engine(1);
+    let req = RequestId::from_raw(1);
+    let mut r = running()?;
+    r.update(RUNNING, vec![1])?;
+    let old = r.clone();
+    send(&mut e, node(2), get(), req)?;
+    r.update(RUNNING, vec![2])?;
+    notify(&mut e, node(2), &r);
+    assert_eq!(e.task(r.view().unwrap().key()).unwrap().detail, [2]);
+    assert_eq!(answer(&mut e, req, old)?.0, [r]);
+    Ok(())
+}
+
+#[test]
+fn a_restarted_owner_supersedes_volatile_feedback_without_advancing_the_commit() -> TestResult {
+    let mut author = engine(1);
+    let mut prior = running()?;
+    prior.update(RUNNING, vec![2])?;
+    let key = prior.view().unwrap().key();
+    let req = RequestId::from_raw(1);
+    send(&mut author, node(2), get(), req)?;
+    answer(&mut author, req, prior.clone())?;
+    let mut durable = prior.clone();
+    durable.detail.clear();
+    durable.feedback_seq = 0;
+    let mut owner = coordination_proto::Engine::new(node(2), 2000, [2; 32]);
+    owner.restore_task(durable)?;
+    let current = owner
+        .active_task(key.id)
+        .ok_or("missing restored work")?
+        .clone();
+    assert_eq!(current.revision, prior.revision);
+    assert!(current.detail.is_empty());
+    author.handle_event(at(2), Event::Restarted(node(2)));
+    let req = RequestId::from_raw(2);
+    send(&mut author, node(2), get(), req)?;
+    let (reply, events) = answer(&mut author, req, current.clone())?;
+    assert_eq!(reply, std::slice::from_ref(&current));
+    assert!(events.is_empty(), "no progress regression on recovery");
+    assert!(prior.precedes(&current));
+    notify(&mut author, node(2), &prior);
+    assert_eq!(author.task(key), prior.view());
+    assert!(outputs(&mut author).is_empty());
+    let req = RequestId::from_raw(3);
+    send(&mut author, node(2), get(), req)?;
+    assert_eq!(
+        answer(&mut author, req, prior)?.0,
+        std::slice::from_ref(&current)
+    );
+    let mut fresh = current;
+    fresh.update(RUNNING, vec![3])?;
+    notify(&mut author, node(2), &fresh);
+    assert_eq!(author.task(key), fresh.view());
     Ok(())
 }

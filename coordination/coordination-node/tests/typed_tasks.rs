@@ -240,8 +240,9 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
                 Step::Done(Outcome::Cancelled, Filled::default())
             );
             held.cancel().await?;
-            let after = ma.inspect_owned(mc.node_id(), held.id(), false).await?;
-            assert_eq!(after.view(), Some(held.view.clone()));
+            assert_eq!(held.view.owner, mc.node_id());
+            let after = ma.get_task(held.view.key()).await?;
+            assert_eq!(after, held.view);
 
             assert!(keep_b.tasks().await?.is_empty(), "the relay held a task");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -296,7 +297,7 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
             m.tasks().await?.first().ok_or("task missing")?.state,
             TaskState::Running
         );
-        m.cancel_task(task.id()).await?;
+        m.cancel_task(task.view.key()).await?;
         let record = m.entities_raw().await?;
         assert!(
             record.iter().all(|r| r.entity.accepts.is_empty()),

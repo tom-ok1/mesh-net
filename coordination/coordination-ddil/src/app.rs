@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use coordination_node::{
     CoordinationHandle, EntityId, EntityKind, Error, Event, NewTask, NodeId, Outcome, Pattern,
-    RawServer, ServerEvent, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
+    RawServer, ServerEvent, Subscription, TaskId, TaskKey, TaskKind, TaskState, TaskView, Watch,
 };
 use futures_util::future::{Either, LocalBoxFuture, select_all};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -37,7 +37,7 @@ pub enum Ended {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Due {
     Work { task: TaskId, report: u32 },
-    Cancel(TaskId),
+    Cancel(TaskKey),
 }
 
 enum Response {
@@ -49,7 +49,7 @@ enum Response {
         result: Result<TaskView, String>,
     },
     Cancel(TaskId, Result<TaskView, Error>),
-    Query(TaskId, Option<TaskView>),
+    Query(TaskKey, Option<TaskView>),
 }
 
 #[derive(Debug)]
@@ -66,7 +66,7 @@ pub struct App<R> {
     due: BTreeMap<(Millis, u64), Due>,
     next_due: u64,
     pending: FuturesUnordered<LocalBoxFuture<'static, Response>>,
-    queried: BTreeMap<TaskId, Millis>,
+    queried: BTreeMap<TaskKey, Millis>,
 }
 
 impl<R: Recorder> App<R> {
@@ -327,7 +327,7 @@ impl<R: Recorder> App<R> {
                 result,
             } => {
                 if let (Ok(view), Some(after)) = (&result, cancel_after) {
-                    self.schedule(self.recorder.now() + after, Due::Cancel(view.id));
+                    self.schedule(self.recorder.now() + after, Due::Cancel(view.key()));
                 }
                 let result = result.map(|view| Answer {
                     version: None,
@@ -366,7 +366,7 @@ impl<R: Recorder> App<R> {
                 Due::Cancel(task) => {
                     let handle = self.handle.clone();
                     self.pending.push(Box::pin(async move {
-                        Response::Cancel(task, handle.cancel_task(task).await)
+                        Response::Cancel(task.id, handle.cancel_task(task).await)
                     }));
                 }
                 Due::Work { task, report } => self.work_on(task, report).await,
@@ -462,22 +462,15 @@ impl<R: Recorder> App<R> {
                 {
                     continue;
                 }
-                let (id, owner) = (task.id, task.owner);
-                let last = self.queried.entry(id).or_insert(now);
+                let key = task.key();
+                let last = self.queried.entry(key).or_insert(now);
                 if now.saturating_sub(*last) < 5_000 {
                     continue;
                 }
                 *last = Millis::MAX;
                 let handle = self.handle.clone();
                 self.pending.push(Box::pin(async move {
-                    Response::Query(
-                        id,
-                        handle
-                            .inspect_owned(owner, id, false)
-                            .await
-                            .ok()
-                            .and_then(|r| r.view()),
-                    )
+                    Response::Query(key, handle.get_task(key).await.ok())
                 }));
             }
         }

@@ -1,5 +1,7 @@
 use coordination_proto::wire::{Entity, Message};
-use coordination_proto::{Cause, EntityKind, Event, Outcome, Output, TaskState, TaskStore};
+use coordination_proto::{
+    Cause, EntityKind, Event, Outcome, Output, StoreOp, StoreResult, TaskState,
+};
 use model::NodeId;
 use proptest::prelude::*;
 
@@ -89,19 +91,19 @@ proptest! {
             if op==1 {task.cancel();}
             if op==2 {let _=task.update(RUNNING,vec![]);}
             let old=task.clone();
-            let mut db=coordination_proto::MemoryTaskStore::default();
-            ready(db.put(&old)).unwrap().unwrap();
-            let mut e=ready(coordination_proto::TaskService::open(coordination_proto::Engine::new(node(2),0,[0;32]),db.clone())).unwrap().unwrap();
-            e.state().handle_timeout(at(now));
-            prop_assert!(outputs(&mut e.state()).is_empty());
-            ready(e.expire_tasks(at(now))).unwrap().unwrap();
+            let mut e=coordination_proto::Engine::new(node(2),0,[0;32]);
+            if !old.view().unwrap().state.is_done(){e.restore_task(old.clone()).unwrap();}
+            e.handle_timeout(at(now));
             task.expire(now);
-            prop_assert_eq!(ready(db.get(old.view().unwrap().id)).unwrap().unwrap(),Some(task.clone()));
             if old.view().unwrap().state==TaskState::Pending && now>=old.deadline {
+                prop_assert_eq!(outputs(&mut e),[Output::Store(StoreOp::Put(task.clone()))]);
+                prop_assert_eq!(e.active_task(old.view().unwrap().id),Some(&old));
+                e.store_completed(at(now),StoreResult::Committed).unwrap();
                 prop_assert_eq!(task.view().unwrap().state,TaskState::Done(Outcome::Failed(Cause::Expired)));
                 prop_assert_eq!(task.revision,old.revision+1);
-                prop_assert_eq!(e.state().task(&task.view().unwrap().id),task.view());
-            }else{prop_assert!(outputs(&mut e.state()).is_empty());prop_assert_eq!(&task,&old);}
+                prop_assert_eq!(e.task(task.view().unwrap().key()),task.view());
+                prop_assert_eq!(outputs(&mut e).iter().filter(|o| matches!(o, Output::Notify{..})).count(),1);
+            }else{prop_assert!(outputs(&mut e).is_empty());prop_assert_eq!(&task,&old);}
         }
     }
 }

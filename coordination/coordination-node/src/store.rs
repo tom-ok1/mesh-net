@@ -1,5 +1,5 @@
 use crate::{EntityId, NodeId, TaskId};
-use coordination_proto::{StoreError, TaskStore, lifecycle::Record};
+use crate::{Record, StoreError, TaskStore};
 use prost::Message;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
@@ -149,25 +149,36 @@ impl TaskStore for RedbTaskStore {
 mod tests {
     use super::*;
     use crate::MemoryTaskStore;
+    use coordination_proto::{CallId, Output};
     use coordination_proto::{
         Engine, TaskKind, TaskState, Time,
         lifecycle::{CANCEL, Request},
         wire::Create,
     };
-    use std::time::Duration;
-    async fn cancel(
-        engine: &mut coordination_proto::TaskService<impl TaskStore>,
-        id: TaskId,
-    ) -> Result<()> {
+    async fn restore(store: &mut impl TaskStore, owner: NodeId) -> Result<Engine> {
+        let mut engine = Engine::new(owner, 0, [0; 32]);
+        crate::tasks::restore(&mut engine, store).await?;
+        Ok(engine)
+    }
+    async fn persist(engine: &mut Engine, store: &mut impl TaskStore) -> Result<()> {
+        let Some(Output::Store(op)) = engine.poll_output() else {
+            return Err("expected storage operation".into());
+        };
+        assert!(engine.poll_output().is_none());
+        let result = crate::tasks::execute(store, op).await;
+        engine.store_completed(Time::ZERO, result)?;
+        Ok(())
+    }
+    async fn cancel(engine: &mut Engine, store: &mut impl TaskStore, id: TaskId) -> Result<()> {
         let q = Request {
             op: CANCEL,
             id: id.as_bytes().to_vec(),
             ..Request::default()
         };
-        let me = engine.state().node_id();
-        engine
-            .task_request(|| Time::ZERO, Time::ZERO, me, q, Duration::ZERO)
-            .await?;
+        engine.exchange(Time::ZERO, CallId(1), engine.node_id(), q);
+        persist(engine, store).await?;
+        let out = std::iter::from_fn(|| engine.poll_output()).last();
+        assert!(matches!(out, Some(Output::Answer { result: Ok(_), .. })));
         Ok(())
     }
     use redb::backends::InMemoryBackend;
@@ -205,28 +216,33 @@ mod tests {
             let r = Record::pending(create, 100 + u64::from(n), 100)?;
             backend.put(&r).await?;
         }
-        let mut engine =
-            coordination_proto::TaskService::open(Engine::new(owner, 0, [0; 32]), backend).await?;
-        cancel(&mut engine, TaskId::from_bytes([0; 16])).await?;
+        let mut engine = restore(&mut backend, owner).await?;
+        cancel(&mut engine, &mut backend, TaskId::from_bytes([0; 16])).await?;
         let id = TaskId::from_bytes([1; 16]);
         let server = engine
-            .state()
             .server_opened(Time::ZERO, entity.clone(), vec![TaskKind::named("work")])
             .ok_or("no server")?;
-        engine
-            .update_task(|| Time::ZERO, &server, id, TaskState::Running, vec![42])
-            .await?;
-        cancel(&mut engine, id).await?;
+        assert!(matches!(engine.poll_output(), Some(Output::Server { .. })));
+        engine.server_update(
+            Time::ZERO,
+            CallId(2),
+            server,
+            id,
+            TaskState::Running,
+            vec![42],
+        );
+        persist(&mut engine, &mut backend).await?;
+        assert!(matches!(
+            std::iter::from_fn(|| engine.poll_output()).last(),
+            Some(Output::Updated { result: Ok(_), .. })
+        ));
+        cancel(&mut engine, &mut backend, id).await?;
         assert_eq!(
-            engine
-                .state()
-                .active_task(id)
-                .ok_or("missing running")?
-                .detail,
+            engine.active_task(id).ok_or("missing running")?.detail,
             vec![42]
         );
         drop(engine);
-        let backend = reader;
+        let mut backend = reader;
         let zero = TaskId::from_bytes([0; 16]);
         let one = TaskId::from_bytes([1; 16]);
         assert_eq!(
@@ -239,9 +255,13 @@ mod tests {
         );
         assert!(backend.list(&entity, Some(one), 2).await?.is_empty());
         assert!(backend.load_active(NodeId::from_raw(2)).await.is_err());
-        let reopened =
-            coordination_proto::TaskService::open(Engine::new(owner, 0, [0; 32]), backend).await?;
-        let reopened = reopened.state();
+        let reopened = restore(&mut backend, owner).await?;
+        let again = restore(&mut backend, owner).await?;
+        let first = reopened.active_task(one).ok_or("missing first recovery")?;
+        let second = again.active_task(one).ok_or("missing second recovery")?;
+        assert_eq!(first.revision, second.revision);
+        assert!(first.precedes(second));
+        assert_eq!(backend.get(one).await?.as_ref(), Some(second));
         assert_eq!(reopened.tasks().len(), 2);
         assert_eq!(reopened.poll_timeout(), Some(Time::from_millis(102)));
         assert_eq!(
@@ -279,30 +299,38 @@ mod tests {
         };
         let pending = Record::pending(create, 1000, 1000)?;
         backend.put(&pending).await?;
-        let mut engine =
-            coordination_proto::TaskService::open(Engine::new(owner, 0, [0; 32]), backend).await?;
+        let mut engine = restore(&mut backend, owner).await?;
         let server = engine
-            .state()
             .server_opened(
                 Time::ZERO,
                 EntityId::new("entity")?,
                 vec![TaskKind::named("test")],
             )
             .ok_or("no server")?;
-        assert!(engine.state().poll_output().is_some());
+        assert!(engine.poll_output().is_some());
         let write = db.begin_write()?;
         write.delete_table(INDEX)?;
         let wrong: TableDefinition<'_, u64, u64> = TableDefinition::new("tasks_by_entity");
         write.open_table(wrong)?;
         write.commit()?;
-        assert_eq!(
-            engine
-                .update_task(|| Time::ZERO, &server, task, TaskState::Running, vec![])
-                .await,
-            Err(crate::UpdateError::Storage)
+        engine.server_update(
+            Time::ZERO,
+            CallId(1),
+            server,
+            task,
+            TaskState::Running,
+            vec![],
         );
-        assert_eq!(engine.state().active_task(task), Some(&pending));
-        assert!(engine.state().poll_output().is_none());
+        persist(&mut engine, &mut backend).await?;
+        assert_eq!(
+            engine.poll_output(),
+            Some(Output::Updated {
+                call: CallId(1),
+                result: Err(crate::UpdateError::Storage)
+            })
+        );
+        assert_eq!(engine.active_task(task), Some(&pending));
+        assert!(engine.poll_output().is_none());
         assert_eq!(RedbTaskStore { db }.get(task).await?, Some(pending));
         Ok(())
     }

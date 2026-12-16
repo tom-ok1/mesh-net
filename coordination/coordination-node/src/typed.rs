@@ -16,8 +16,8 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
-use crate::raw::{Link, RawServer, ServerEvent, create_raw, follow, wait_for_record};
-use crate::{CoordinationHandle, Error, Seen, Watch, seen_published};
+use crate::raw::{Link, RawServer, RawTask, ServerEvent, create_raw, wait_for_record};
+use crate::{CoordinationHandle, Error, Seen, seen_published};
 
 pub struct Running<T: TaskType> {
     id: TaskId,
@@ -130,6 +130,23 @@ where
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Erased = Arc<dyn Fn(Link, TaskView, watch::Receiver<bool>) -> BoxFuture<TaskId> + Send + Sync>;
 
+async fn deliver(
+    link: &Link,
+    id: TaskId,
+    state: TaskState,
+    detail: Vec<u8>,
+) -> Result<TaskView, Error> {
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        retry.tick().await;
+        match link.update(id, state, detail.clone()).await {
+            Err(Error::Update(UpdateError::Busy | UpdateError::Storage)) => {}
+            other => return other,
+        }
+    }
+}
+
 fn erase<T, H>(handler: H) -> Erased
 where
     T: TaskType + Send + 'static,
@@ -142,12 +159,11 @@ where
             let id = view.id;
             let Ok(spec) = decode_body::<T>(&view.spec) else {
                 let failed = TaskState::Done(Outcome::Failed(Cause::SpecUndecodable));
-                drop(link.update(id, failed, Vec::new()).await);
+                drop(deliver(&link, id, failed, Vec::new()).await);
                 return id;
             };
             if view.state == TaskState::Pending
-                && link
-                    .update(id, TaskState::Running, Vec::new())
+                && deliver(&link, id, TaskState::Running, Vec::new())
                     .await
                     .is_err()
             {
@@ -163,15 +179,15 @@ where
             let failed = TaskState::Done(Outcome::Failed(Cause::Application));
             let written = if finished.id == id {
                 let state = TaskState::Done(finished.outcome);
-                link.update(id, state, finished.detail).await
+                deliver(&link, id, state, finished.detail).await
             } else {
-                link.update(id, failed, Vec::new()).await
+                deliver(&link, id, failed, Vec::new()).await
             };
             if let Err(Error::Update(
                 UpdateError::InvalidTransition { .. } | UpdateError::TooLarge,
             )) = written
             {
-                drop(link.update(id, failed, Vec::new()).await);
+                drop(deliver(&link, id, failed, Vec::new()).await);
             }
             id
         })
@@ -383,7 +399,7 @@ pub(crate) async fn create<T: TaskType>(
     lifetime: Duration,
     spec: &T,
 ) -> Result<TypedTask<T>, Error> {
-    let (view, changes) = create_raw(
+    let raw = create_raw(
         handle,
         NewTask {
             assignee: assignee.clone(),
@@ -394,9 +410,8 @@ pub(crate) async fn create<T: TaskType>(
     )
     .await?;
     Ok(TypedTask {
-        view,
-        handle: handle.clone(),
-        changes,
+        view: raw.view().clone(),
+        raw,
         reported: None,
         kind: PhantomData,
     })
@@ -413,8 +428,7 @@ pub type TaskStep<T> = Step<<T as TaskType>::Feedback, <T as TaskType>::Result>;
 
 pub struct TypedTask<T> {
     pub view: TaskView,
-    handle: CoordinationHandle,
-    changes: Watch,
+    raw: RawTask,
     reported: Option<(TaskState, Vec<u8>)>,
     kind: PhantomData<fn() -> T>,
 }
@@ -441,12 +455,12 @@ impl<T: TaskType> TypedTask<T> {
             if self.ended() {
                 return None;
             }
-            follow(&self.handle, &mut self.changes, &mut self.view).await?;
+            self.view = self.raw.next().await?;
         }
     }
 
     pub async fn cancel(&self) -> Result<(), Error> {
-        self.handle.cancel_task(self.view.id).await.map(drop)
+        self.raw.cancel().await
     }
 
     fn ended(&self) -> bool {

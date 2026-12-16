@@ -83,14 +83,6 @@ pub(crate) fn bare(n: u8) -> Engine {
     Engine::new(node(n), 1000, [n; 32])
 }
 
-pub(crate) fn ready<F: Future>(future: F) -> TestResult<F::Output> {
-    use std::task::{Context, Poll, Waker};
-    match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => Ok(value),
-        Poll::Pending => Err("memory store yielded".into()),
-    }
-}
-
 pub(crate) fn pattern(s: &str) -> TestResult<Pattern> {
     Ok(s.parse()?)
 }

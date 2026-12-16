@@ -1,4 +1,4 @@
-use crate::{EntityId, TaskId, lifecycle::Record};
+use crate::{EntityId, Record, TaskId};
 use model::NodeId;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

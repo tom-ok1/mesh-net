@@ -12,7 +12,7 @@ pub const RUN: u32 = 2;
 pub const CANCEL: u32 = 3;
 pub const LIST: u32 = 4;
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Request {
     #[prost(uint32, tag = "1")]
     pub op: u32,
@@ -88,6 +88,8 @@ pub struct Record {
     pub version: u32,
     #[prost(uint64, tag = "9")]
     pub feedback_seq: u64,
+    #[prost(uint64, tag = "10")]
+    pub feedback_epoch: u64,
 }
 
 impl Record {
@@ -128,7 +130,8 @@ impl Record {
                     && from.state == TaskState::Running
                     && to.state == TaskState::Running
                     && self.cancelled == other.cancelled
-                    && other.feedback_seq > self.feedback_seq))
+                    && (other.feedback_epoch, other.feedback_seq)
+                        > (self.feedback_epoch, self.feedback_seq)))
     }
     pub fn pending(create: Create, deadline: u64, lifetime: u64) -> Result<Self, UpdateError> {
         let record = Self {
@@ -216,6 +219,37 @@ impl Record {
 }
 
 impl Request {
+    #[must_use]
+    pub fn new_task(id: crate::TaskId, task: crate::NewTask) -> Self {
+        Self {
+            op: RUN,
+            id: id.as_bytes().to_vec(),
+            entity: task.assignee.to_string(),
+            kind: task.kind.as_raw(),
+            spec: task.spec,
+            lifetime: crate::engine::millis(task.lifetime),
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn inspect_task(id: crate::TaskId, cancel: bool) -> Self {
+        Self {
+            op: if cancel { CANCEL } else { GET },
+            id: id.as_bytes().to_vec(),
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub fn list_tasks(entity: &crate::EntityId, after: Option<crate::TaskId>, limit: u32) -> Self {
+        Self {
+            op: LIST,
+            entity: entity.to_string(),
+            id: after.map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
+            limit,
+            ..Self::default()
+        }
+    }
+
     pub fn task_id(&self) -> Result<crate::TaskId, Fault> {
         Ok(crate::TaskId::from_bytes(
             self.id.as_slice().try_into().map_err(|_| Fault::Invalid)?,

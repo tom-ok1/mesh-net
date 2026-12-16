@@ -750,7 +750,7 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
         )
         .await?
         .ok_or("the author never saw the task run")?;
-        ma.cancel_task(task.id).await?;
+        ma.cancel_task(task.key()).await?;
         let asked = |e: &Event| matches!(e, Event::TaskCancelRequested(_));
         task_event(&mut at_owner, task.id, Duration::from_secs(10), asked)
             .await?
@@ -856,7 +856,7 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         )
         .await?
         .ok_or("not running")?;
-        ma.cancel_task(task.id).await?;
+        ma.cancel_task(task.key()).await?;
         let at_cancel = capture.seen();
         let cancelled = TaskState::Done(Outcome::Cancelled);
         server.update(task.id, cancelled, Vec::new()).await?;

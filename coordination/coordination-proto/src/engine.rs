@@ -1,19 +1,25 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use crate::diagnostic::{Delivery, Diagnostic, EntityDrop, Tally};
-use crate::lifecycle::Fault;
+use crate::diagnostic::{Delivery, Diagnostic, Tally};
+use crate::lifecycle::{Fault, PREFIX, Request};
 use crate::types::{EntityId, EntityKind, TaskId, TaskKind, TaskState, Time};
-use crate::wire::{Create, Entity, MAX_ACCEPTS, Message};
-use model::{Event as MessagingEvent, MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
+use crate::wire::{Create, Entity};
+use model::Event as MessagingEvent;
+use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
+use owner::Destination;
+use prost::Message;
 
+mod author;
+mod entities;
+mod owner;
 mod server;
-mod tasks;
+pub use author::{CallId, RequestTag, RequestTrace, TaskObservation};
+pub use owner::{StoreOp, StoreResult};
 pub use server::{ServerEvent, ServerId};
-pub use tasks::{SharedState, TaskService};
 
-fn millis(d: Duration) -> u64 {
+pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
@@ -57,6 +63,21 @@ pub struct TaskView {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskKey {
+    pub owner: NodeId,
+    pub id: TaskId,
+}
+impl TaskView {
+    #[must_use]
+    pub fn key(&self) -> TaskKey {
+        TaskKey {
+            owner: self.owner,
+            id: self.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     EntityChanged(EntityRecord),
@@ -67,6 +88,25 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
+    Store(StoreOp),
+    Request {
+        tag: RequestTag,
+        payload: Vec<u8>,
+        timeout: Duration,
+    },
+    Respond {
+        token: model::ResponseToken,
+        payload: Vec<u8>,
+    },
+    Answer {
+        call: CallId,
+        result: Result<Vec<crate::lifecycle::Record>, Fault>,
+    },
+    Updated {
+        call: CallId,
+        result: Result<TaskView, UpdateError>,
+    },
+    RequestFailed(TaskKey),
     Subscribe(Pattern),
     Unsubscribe(Pattern),
     Publish {
@@ -85,7 +125,7 @@ pub enum Output {
     },
     Snapshot(crate::lifecycle::Record),
     StatusDropped {
-        id: TaskId,
+        key: TaskKey,
         src: NodeId,
         reason: &'static str,
     },
@@ -175,6 +215,7 @@ impl std::error::Error for CancelError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UpdateError {
+    Busy,
     Storage,
     UnknownTask,
     InvalidTransition { from: TaskState, to: TaskState },
@@ -184,6 +225,7 @@ pub enum UpdateError {
 impl fmt::Display for UpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UpdateError::Busy => f.write_str("task owner busy"),
             UpdateError::Storage => f.write_str("task storage unavailable"),
             UpdateError::UnknownTask => f.write_str("this node does not own the task"),
             UpdateError::InvalidTransition { from, to } => {
@@ -211,11 +253,10 @@ pub struct Counters {
 
 pub struct Engine {
     me: NodeId,
-    next_version: u64,
-    entities: BTreeMap<EntityId, EntityRecord>,
-    subscriptions: BTreeMap<Pattern, usize>,
+    entities: entities::Entities,
     epoch: u64,
-    tasks: tasks::Tasks,
+    owner: owner::TaskOwner,
+    author: author::TaskAuthor,
     servers: server::Servers,
     outputs: VecDeque<Output>,
     tally: Tally,
@@ -233,11 +274,10 @@ impl Engine {
     pub fn new(me: NodeId, wall_clock_ms: u64, seed: [u8; 32]) -> Self {
         Self {
             me,
-            next_version: wall_clock_ms.saturating_mul(1_000),
-            entities: BTreeMap::new(),
-            subscriptions: BTreeMap::new(),
+            entities: entities::Entities::new(wall_clock_ms),
             epoch: wall_clock_ms,
-            tasks: tasks::Tasks::default(),
+            owner: owner::TaskOwner::default(),
+            author: author::TaskAuthor::default(),
             servers: server::Servers::new(seed),
             outputs: VecDeque::new(),
             tally: Tally::default(),
@@ -258,12 +298,82 @@ impl Engine {
         self.tally.bodies_undecodable(n);
     }
 
+    pub fn handle_event(&mut self, now: Time, event: MessagingEvent) {
+        match event {
+            MessagingEvent::Published {
+                origin,
+                topic,
+                payload,
+            } => self.handle_published(now, origin, &topic, &payload),
+            MessagingEvent::Request {
+                claimed,
+                channel,
+                token,
+                remaining,
+                payload,
+            } => {
+                if channel.is_none()
+                    && let Some(q) = payload
+                        .strip_prefix(PREFIX)
+                        .and_then(|bytes| Request::decode(bytes).ok())
+                {
+                    self.owner_request(now, claimed, q, remaining, Destination::Remote(token));
+                } else {
+                    self.diagnose(Diagnostic::Undecodable {
+                        delivery: Delivery::Request,
+                        src: claimed,
+                    });
+                    self.reply(Destination::Remote(token), Err(Fault::Invalid));
+                }
+            }
+            MessagingEvent::Notification {
+                claimed,
+                channel,
+                payload,
+            } => {
+                if channel.is_some() || !self.task_notification(claimed, &payload) {
+                    self.diagnose(Diagnostic::Undecodable {
+                        delivery: Delivery::Notification,
+                        src: claimed,
+                    });
+                }
+            }
+            MessagingEvent::Answered { request, payload } => {
+                self.answered(request, payload.as_deref());
+            }
+            MessagingEvent::TimedOut { request } => self.timed_out(request),
+            _ => {}
+        }
+    }
+
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
 
     pub fn count_task_drop(&mut self, op: u32) {
         self.tally.task_drop(op);
+    }
+    pub fn publish_unserved(
+        &mut self,
+        now: Time,
+        entity: NewEntity,
+    ) -> Result<EntityRecord, PublishError> {
+        if !entity.accepts.is_empty() {
+            return Err(PublishError::InvalidSession);
+        }
+        self.publish_entity(now, entity)
+    }
+    pub fn resolve_task(
+        &self,
+        now: Time,
+        id: &EntityId,
+        kind: TaskKind,
+    ) -> Result<NodeId, CreateError> {
+        let entity = self.entity(now, id).ok_or(CreateError::UnknownAssignee)?;
+        if !entity.entity.accepts.contains(&kind) {
+            return Err(CreateError::KindNotAccepted);
+        }
+        Ok(entity.owner)
     }
     pub fn validate_create(&self, now: Time, create: &Create) -> Result<(), Fault> {
         let entity = self.entity(now, &create.assignee).ok_or(Fault::Missing)?;
@@ -276,163 +386,6 @@ impl Engine {
         Ok(())
     }
 
-    pub fn subscribe(&mut self, pattern: Pattern) -> Result<(), SubscribeError> {
-        if let Some(count) = self.subscriptions.get_mut(&pattern) {
-            *count = count.saturating_add(1);
-            return Ok(());
-        }
-        if self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
-            return Err(SubscribeError::TooManyPatterns);
-        }
-        self.subscriptions.insert(pattern.clone(), 1);
-        self.outputs.push_back(Output::Subscribe(pattern));
-        Ok(())
-    }
-
-    pub fn unsubscribe(&mut self, pattern: &Pattern) {
-        let Some(count) = self.subscriptions.get_mut(pattern) else {
-            return;
-        };
-        *count = count.saturating_sub(1);
-        if *count > 0 {
-            return;
-        }
-        self.subscriptions.remove(pattern);
-        self.outputs.push_back(Output::Unsubscribe(pattern.clone()));
-        let me = self.me;
-        let subscriptions = &self.subscriptions;
-        self.entities.retain(|id, record| {
-            record.owner == me || subscriptions.keys().any(|p| p.matches(id.topic()))
-        });
-    }
-
-    pub fn subscriptions(&self) -> impl Iterator<Item = (&Pattern, usize)> {
-        self.subscriptions.iter().map(|(p, n)| (p, *n))
-    }
-
-    fn subscribed(&self, id: &EntityId) -> bool {
-        self.subscriptions.keys().any(|p| p.matches(id.topic()))
-    }
-
-    #[must_use]
-    pub fn entity(&self, now: Time, id: &EntityId) -> Option<&EntityRecord> {
-        self.entities.get(id).filter(|r| r.expires_at > now)
-    }
-
-    pub fn entities(&self, now: Time) -> impl Iterator<Item = &EntityRecord> {
-        self.entities.values().filter(move |r| r.expires_at > now)
-    }
-
-    pub fn publish_entity(
-        &mut self,
-        now: Time,
-        new: NewEntity,
-    ) -> Result<EntityRecord, PublishError> {
-        if let Some(held) = self.entity(now, &new.id)
-            && held.owner < self.me
-        {
-            return Err(PublishError::OwnedElsewhere(held.owner));
-        }
-        if new.accepts.len() > MAX_ACCEPTS {
-            return Err(PublishError::TooLarge);
-        }
-        let entity = Entity {
-            kind: new.kind,
-            version: self.next_version,
-            live: new.live,
-            lifetime_ms: millis(new.lifetime),
-            accepts: new.accepts,
-            body: new.body,
-        };
-        let payload = Message::Entity(entity.clone())
-            .encode()
-            .map_err(|_| PublishError::TooLarge)?;
-        self.next_version = self.next_version.saturating_add(1);
-        let record = EntityRecord {
-            id: new.id,
-            owner: self.me,
-            expires_at: now.plus_millis(entity.lifetime_ms),
-            entity,
-        };
-        self.entities.insert(record.id.clone(), record.clone());
-        self.outputs.push_back(Output::Publish {
-            topic: record.id.topic().clone(),
-            payload,
-        });
-        self.event(Event::EntityChanged(record.clone()));
-        Ok(record)
-    }
-
-    pub fn handle_event(&mut self, now: Time, event: MessagingEvent) {
-        match event {
-            MessagingEvent::Published {
-                origin,
-                topic,
-                payload,
-            } => self.handle_published(now, origin, &topic, &payload),
-            MessagingEvent::Request { claimed, .. } => self.diagnose(Diagnostic::Undecodable {
-                delivery: Delivery::Request,
-                src: claimed,
-            }),
-            MessagingEvent::Notification { claimed, .. } => {
-                self.diagnose(Diagnostic::Undecodable {
-                    delivery: Delivery::Notification,
-                    src: claimed,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    pub fn handle_published(&mut self, now: Time, origin: NodeId, topic: &Topic, payload: &[u8]) {
-        if origin == self.me {
-            return;
-        }
-        let undecodable = Diagnostic::Undecodable {
-            delivery: Delivery::Publish,
-            src: origin,
-        };
-        let Some(id) = EntityId::from_topic(topic) else {
-            self.diagnose(undecodable);
-            return;
-        };
-        if !self.subscribed(&id) {
-            self.diagnose(Diagnostic::Unsubscribed { entity: id, origin });
-            return;
-        }
-        let Ok(Message::Entity(entity)) = Message::decode(payload) else {
-            self.diagnose(undecodable);
-            return;
-        };
-        let lost = self.entity(now, &id).and_then(|held| {
-            let newer = held.owner == origin && entity.version > held.entity.version;
-            let reason = if held.owner == origin {
-                EntityDrop::NotNewer
-            } else {
-                EntityDrop::OwnedElsewhere
-            };
-            (!newer && origin >= held.owner).then_some((held.entity.version, reason))
-        });
-        if let Some((held, reason)) = lost {
-            self.diagnose(Diagnostic::EntityDropped {
-                entity: id,
-                origin,
-                version: entity.version,
-                held,
-                reason,
-            });
-            return;
-        }
-        let record = EntityRecord {
-            id,
-            owner: origin,
-            expires_at: now.plus_millis(entity.lifetime_ms),
-            entity,
-        };
-        self.entities.insert(record.id.clone(), record.clone());
-        self.event(Event::EntityChanged(record));
-    }
-
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         self.entity_timeout()
@@ -440,26 +393,9 @@ impl Engine {
             .chain(self.task_timeout())
             .min()
     }
-    #[must_use]
-    pub fn entity_timeout(&self) -> Option<Time> {
-        self.entities.values().map(|r| r.expires_at).min()
-    }
-
     pub fn handle_timeout(&mut self, now: Time) {
-        let expired: Vec<EntityId> = self
-            .entities
-            .iter()
-            .filter(|(_, r)| r.expires_at <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(record) = self.entities.remove(&id) {
-                self.event(Event::EntityExpired {
-                    id,
-                    owner: record.owner,
-                });
-            }
-        }
+        self.expire_entities(now);
+        self.drive_owner(now);
     }
     fn event(&mut self, event: Event) {
         self.outputs.push_back(Output::Event(event));

@@ -120,7 +120,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
         server
             .update(task.id, TaskState::Running, Vec::new())
             .await?;
-        m.cancel_task(created.id).await?;
+        m.cancel_task(created.key()).await?;
         assert_eq!(
             server.next().await,
             Some(ServerEvent::CancelRequested(created.id))

@@ -4,7 +4,7 @@ use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
 use coordination_node::{
     CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId, RawServer,
-    Record, ServerEvent, TaskId, TaskKind,
+    RawTask, Record, ServerEvent, TaskId, TaskKey, TaskKind,
 };
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
@@ -187,10 +187,9 @@ impl Mesh for MeshService {
                 })?
         };
         let owner = held.map_err(|e| status(&e))?.owner;
-        let changes = self.node.task_changes().await.map_err(fault)?;
         let first = self
             .node
-            .run_owned(
+            .run_and_follow(
                 owner,
                 optional_id(&request.task_id)?,
                 NewTask {
@@ -202,7 +201,7 @@ impl Mesh for MeshService {
             )
             .await
             .map_err(fault)?;
-        self.stream_task(first, changes, Names::new([&request.task_type]))
+        Ok(stream_task(first, Names::new([&request.task_type])))
     }
 
     async fn cancel_task(
@@ -210,15 +209,15 @@ impl Mesh for MeshService {
         request: Request<pb::CancelTaskRequest>,
     ) -> Result<Response<pb::Task>, Status> {
         let req = request.into_inner();
-        let record = self
+        let view = self
             .node
-            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, true)
+            .cancel_task(TaskKey {
+                owner: owner_id(req.owner)?,
+                id: task_id(&req.task_id)?,
+            })
             .await
-            .map_err(fault)?;
-        Ok(Response::new(snapshot(
-            &Names::new(&req.known_types),
-            &record,
-        )?))
+            .map_err(task_error)?;
+        Ok(Response::new(Names::new(&req.known_types).task(view)))
     }
 
     async fn get_task(
@@ -226,15 +225,15 @@ impl Mesh for MeshService {
         request: Request<pb::WatchTaskRequest>,
     ) -> Result<Response<pb::Task>, Status> {
         let req = request.into_inner();
-        let record = self
+        let view = self
             .node
-            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, false)
+            .get_task(TaskKey {
+                owner: owner_id(req.owner)?,
+                id: task_id(&req.task_id)?,
+            })
             .await
-            .map_err(fault)?;
-        Ok(Response::new(snapshot(
-            &Names::new(&req.known_types),
-            &record,
-        )?))
+            .map_err(task_error)?;
+        Ok(Response::new(Names::new(&req.known_types).task(view)))
     }
 
     async fn list_tasks(
@@ -267,13 +266,15 @@ impl Mesh for MeshService {
         request: Request<pb::WatchTaskRequest>,
     ) -> Result<Response<Self::WatchTaskStream>, Status> {
         let req = request.into_inner();
-        let changes = self.node.task_changes().await.map_err(fault)?;
         let first = self
             .node
-            .inspect_owned(owner_id(req.owner)?, task_id(&req.task_id)?, false)
+            .follow_task_raw(TaskKey {
+                owner: owner_id(req.owner)?,
+                id: task_id(&req.task_id)?,
+            })
             .await
             .map_err(fault)?;
-        self.stream_task(first, changes, Names::new(&req.known_types))
+        Ok(stream_task(first, Names::new(&req.known_types)))
     }
 
     type ServeStream = Answers<pb::ServeEvent>;
@@ -438,6 +439,12 @@ fn fault(error: Fault) -> Status {
         Fault::Conflict => Status::already_exists("task ID conflict"),
     }
 }
+fn task_error(error: Error) -> Status {
+    match error {
+        Error::Task(reason) => fault(reason),
+        other => status(&other),
+    }
+}
 fn snapshot(names: &Names, record: &Record) -> Result<pb::Task, Status> {
     let task = names.task(
         record
@@ -446,43 +453,11 @@ fn snapshot(names: &Names, record: &Record) -> Result<pb::Task, Status> {
     );
     Ok(task)
 }
-impl MeshService {
-    fn stream_task(
-        &self,
-        first: Record,
-        mut changes: tokio::sync::broadcast::Receiver<Record>,
-        names: Names,
-    ) -> Result<Response<Answers<pb::Task>>, Status> {
-        let view = first
-            .view()
-            .ok_or_else(|| Status::data_loss("invalid task"))?;
-        let node = self.node.clone();
-        let stream = async_stream::try_stream! {
-            let mut current = first;
-            loop {
-                let task = snapshot(&names, &current)?;
-                let done = task.state() == pb::TaskState::Done;
-                yield task;
-                if done { break }
-                loop {
-                    let update = async {
-                        loop {
-                            let record = changes.recv().await?;
-                            if current.precedes(&record) { return Ok(record) }
-                        }
-                    };
-                    match tokio::time::timeout(millis(5_000), update).await {
-                        Ok(Ok(record)) => { current = record; break }
-                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => Err(stopped())?,
-                        _ => match node.inspect_owned(view.owner, view.id, false).await {
-                            Ok(record) if current.precedes(&record) => { current = record; break }
-                            Ok(_) | Err(Fault::Timeout | Fault::Unavailable) => {}
-                            Err(error) => Err(fault(error))?,
-                        },
-                    }
-                }
-            }
-        };
-        Ok(Response::new(Box::pin(stream)))
-    }
+fn stream_task(mut follow: RawTask, names: Names) -> Response<Answers<pb::Task>> {
+    let stream = async_stream::try_stream! {
+        while let Some(view) = follow.try_next().await.map_err(fault)? {
+            yield names.task(view);
+        }
+    };
+    Response::new(Box::pin(stream))
 }

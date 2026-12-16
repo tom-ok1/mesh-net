@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use coordination_proto::{
-    Cause, Delivery, Diagnostic, EntityDrop, EntityId, EntityRecord, Event, Outcome, TaskId,
-    TaskKind, TaskState, TaskView,
+    Cause, Delivery, Diagnostic, EntityDrop, EntityId, EntityRecord, Event, Outcome, RequestTrace,
+    TaskId, TaskKey, TaskKind, TaskState, TaskView,
 };
 use model::{NodeId, RequestId};
 use tracing::{Span, debug, info, info_span, warn};
@@ -19,7 +19,7 @@ struct Traced {
 pub(crate) struct Traces {
     node: NodeId,
     coordination: Span,
-    tasks: BTreeMap<TaskId, Traced>,
+    tasks: BTreeMap<TaskKey, Traced>,
 }
 
 impl Traces {
@@ -35,7 +35,18 @@ impl Traces {
         self.coordination.clone()
     }
 
-    pub(crate) fn request_span(
+    pub(crate) fn outgoing(&mut self, trace: &RequestTrace) -> (Span, &'static str) {
+        match trace {
+            RequestTrace::Create { key, kind, entity } => (
+                self.request_span(key.id, *kind, self.node, key.owner, entity),
+                "create",
+            ),
+            RequestTrace::Existing { key, purpose } => (self.open_span(key), purpose),
+            RequestTrace::List => (Span::current(), "list"),
+        }
+    }
+
+    fn request_span(
         &mut self,
         id: TaskId,
         kind: TaskKind,
@@ -44,7 +55,7 @@ impl Traces {
         assignee: &EntityId,
     ) -> Span {
         self.tasks
-            .entry(id)
+            .entry(TaskKey { owner, id })
             .or_insert_with(|| Traced {
                 span: info_span!(
                     target: TARGET,
@@ -79,7 +90,7 @@ impl Traces {
         );
     }
 
-    pub(crate) fn failed(&mut self, id: TaskId) {
+    pub(crate) fn failed(&mut self, id: TaskKey) {
         if let Some(task) = self.tasks.get(&id) {
             warn!(target: TARGET, parent: &task.span, "task request failed");
             if task.state.is_none() {
@@ -88,8 +99,8 @@ impl Traces {
         }
     }
 
-    pub(crate) fn status_dropped(&self, id: TaskId, src: NodeId, reason: &'static str) {
-        warn!(target: TARGET, parent: &self.open_span(&id), task = %id, src = %src, reason, "status dropped");
+    pub(crate) fn status_dropped(&self, id: TaskKey, src: NodeId, reason: &'static str) {
+        warn!(target: TARGET, parent: &self.open_span(&id), task = %id.id, src = %src, reason, "status dropped");
     }
 
     pub(crate) fn diagnostic(diagnostic: &Diagnostic) {
@@ -149,7 +160,7 @@ impl Traces {
         }
     }
 
-    pub(crate) fn open_span(&self, id: &TaskId) -> Span {
+    fn open_span(&self, id: &TaskKey) -> Span {
         self.tasks
             .get(id)
             .map_or_else(Span::current, |traced| traced.span.clone())
@@ -163,7 +174,7 @@ impl Traces {
 
     pub(crate) fn offered(&mut self, view: &TaskView) {
         let span = self.span_for(view);
-        if let Some(traced) = self.tasks.get_mut(&view.id)
+        if let Some(traced) = self.tasks.get_mut(&view.key())
             && !traced.offered
         {
             traced.offered = true;
@@ -209,7 +220,7 @@ impl Traces {
 
     fn changed(&mut self, view: &TaskView) {
         let span = self.span_for(view);
-        let Some(traced) = self.tasks.get_mut(&view.id) else {
+        let Some(traced) = self.tasks.get_mut(&view.key()) else {
             return;
         };
         let mut said = false;
@@ -236,7 +247,7 @@ impl Traces {
             debug!(target: TARGET, parent: &span, len = view.detail.len(), "task detail changed");
         }
         if view.state.is_done() {
-            self.tasks.remove(&view.id);
+            self.tasks.remove(&view.key());
         }
     }
 }

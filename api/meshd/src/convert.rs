@@ -342,7 +342,9 @@ fn code(error: &Error) -> Code {
         Error::Create(CreateError::UnknownAssignee)
         | Error::Update(UpdateError::UnknownTask)
         | Error::Cancel(CancelError::UnknownTask) => Code::NotFound,
-        Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
+        Error::Subscribe(SubscribeError::TooManyPatterns) | Error::Update(UpdateError::Busy) => {
+            Code::ResourceExhausted
+        }
         Error::AlreadyServed => Code::AlreadyExists,
         Error::Stopped | Error::Update(UpdateError::Storage) => Code::Unavailable,
         _ => Code::Unknown,

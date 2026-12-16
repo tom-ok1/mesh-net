@@ -200,13 +200,14 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
             src: sender
         }))
     );
-    let reply = Response::from(Err(Fault::Invalid));
     assert_eq!(
-        Response::decode(reply.encode_to_vec().as_slice())
-            .unwrap()
-            .result(),
-        Err(Fault::Invalid)
+        engine.poll_output(),
+        Some(Output::Respond {
+            token,
+            payload: Response::from(Err(Fault::Invalid)).encode_to_vec(),
+        })
     );
+    assert!(engine.poll_output().is_none());
 }
 
 #[test]
