@@ -479,3 +479,40 @@ fn delayed_feedback_is_counted_and_identified() {
     assert_eq!(e.counters().statuses_dropped, 1);
     assert!(matches!(e.poll_output(),Some(Output::StatusDropped{key:k,..})if k==key()));
 }
+
+#[test]
+fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ack() -> TestResult {
+    for reversed in [false, true] {
+        let mut e = starting()?;
+        let mut stray = update(99, 2);
+        stray.session = 9;
+        let valid = update(1, 2);
+        let (first, last) = if reversed {
+            (&valid, &stray)
+        } else {
+            (&stray, &valid)
+        };
+        deliver(&mut e, 1, 2, first, 90_000)?;
+        deliver(&mut e, 2, 2, last, 90_000)?;
+        assert!(outputs(&mut e).is_empty());
+        answer(&mut e, 1, Ok(7));
+        let events = outputs(&mut e);
+        for (n, expected) in [(1, first), (2, last)] {
+            let reply = events
+                .iter()
+                .find(|o| matches!(o,Output::Respond{token,..} if token.request()==id(n)))
+                .ok_or("no reply")?;
+            assert_eq!(
+                replied(std::slice::from_ref(reply)),
+                if expected.session == 7 {
+                    Ok(7)
+                } else {
+                    Err(Fault::Forbidden)
+                }
+            );
+        }
+        assert!(events.iter().any(|o|matches!(o,Output::Progress{result:Ok(view),..} if view.state.is_done() && view.detail==valid.spec)));
+        assert!(e.tasks().is_empty());
+    }
+    Ok(())
+}

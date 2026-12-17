@@ -21,6 +21,8 @@ impl Update {
         }
     }
 }
+const MAX_EARLY_SESSIONS: usize = 2;
+
 struct Call {
     id: CallId,
     view: TaskView,
@@ -28,7 +30,7 @@ struct Call {
     total: Time,
     session: Option<u64>,
     cancelling: bool,
-    early: Option<Update>,
+    early: BTreeMap<u64, Update>,
 }
 #[derive(Default)]
 pub(in crate::engine) struct Author {
@@ -56,7 +58,7 @@ impl Author {
             if now < c.deadline {
                 return true;
             }
-            if let Some(u) = c.early.take() {
+            for u in std::mem::take(&mut c.early).into_values() {
                 u.reply(effects, Err(Fault::Timeout));
             }
             if c.session.is_some() {
@@ -123,7 +125,7 @@ impl Author {
                         total: now.plus_millis(millis(total)),
                         session: None,
                         cancelling: false,
-                        early: None,
+                        early: BTreeMap::new(),
                     },
                 );
             }
@@ -139,14 +141,18 @@ impl Author {
         let Some(c) = self.calls.get_mut(&key).filter(|c| c.id == call) else {
             return;
         };
-        let early = c.early.take();
+        let mut early = std::mem::take(&mut c.early);
         match result {
             Ok(session) => {
                 c.session = Some(session);
                 c.deadline = c.total;
                 effects.answer(call, Ok(c.view.clone()));
                 effects.event(Event::TaskChanged(c.view.clone()));
-                if let Some(u) = early {
+                let accepted = early.remove(&session);
+                for stale in early.into_values() {
+                    self.apply(effects, key, stale);
+                }
+                if let Some(u) = accepted {
                     self.apply(effects, key, u);
                 }
             }
@@ -154,7 +160,7 @@ impl Author {
                 self.calls.remove(&key);
                 effects.answer(call, Err(err));
                 effects.outputs.push_back(Output::RequestFailed(key));
-                if let Some(u) = early {
+                for u in early.into_values() {
                     u.reply(effects, Err(err));
                 }
             }
@@ -230,7 +236,7 @@ impl Author {
             Ok(c.view.clone())
         });
         effects.answer(call, result);
-        if let Some(u) = c.early.take() {
+        for u in std::mem::take(&mut c.early).into_values() {
             self.apply(effects, key, u);
         }
     }
@@ -323,13 +329,17 @@ impl Author {
             return;
         }
         if c.session.is_none() || (cancelled && c.cancelling) {
-            if c.early.as_ref().is_some_and(|e| {
+            if c.early.get(&u.session).is_some_and(|e| {
                 e.state.is_done() || (!u.state.is_done() && e.sequence >= u.sequence)
             }) {
                 u.reply(effects, Err(Fault::Conflict));
                 return;
             }
-            c.early = Some(u);
+            if c.early.len() >= MAX_EARLY_SESSIONS && !c.early.contains_key(&u.session) {
+                u.reply(effects, Err(Fault::Busy));
+                return;
+            }
+            c.early.insert(u.session, u);
             return;
         }
         c.view.state = u.state;
@@ -338,7 +348,7 @@ impl Author {
         effects.progress(c.id, Ok(c.view.clone()));
         effects.event(Event::TaskChanged(c.view.clone()));
         if u.state.is_done() {
-            if let Some(early) = c.early.take() {
+            for early in std::mem::take(&mut c.early).into_values() {
                 early.reply(effects, Err(Fault::Conflict));
             }
             self.calls.remove(&key);
