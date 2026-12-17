@@ -267,6 +267,7 @@ fn peering(rng: &mut Rng) -> PeeringConfig {
         backoff_max_ms,
         probe_max_ms: (backoff_min_ms * 4).min(backoff_max_ms),
         select_hold_ms: rng.range(0, 1_000.min(expiry_ms - 1)),
+        adaptive: false,
         max_neighbors: usize::try_from(rng.range(1, 4)).unwrap_or(1),
         stable_link_ms: if rng.chance(20) {
             0

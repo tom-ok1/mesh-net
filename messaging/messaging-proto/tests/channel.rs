@@ -968,6 +968,7 @@ fn a_request_waits_before_the_lsas_of_its_link() -> TestResult {
         .iter()
         .filter(|(l, _)| *l == link(1))
         .map(|(_, frame)| match frame {
+            Frame::Release | Frame::Retain => "topology",
             Frame::LsaRequest(_) => "lsa-request",
             Frame::Lsa(_) => "lsa",
             Frame::Hello(_) | Frame::Data(_) | Frame::Publish(_) => "other",

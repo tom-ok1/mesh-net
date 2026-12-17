@@ -2,6 +2,7 @@ mod announcements;
 mod connections;
 #[cfg(test)]
 mod tests;
+mod topology;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -32,6 +33,7 @@ pub struct PeeringConfig {
     pub probe_max_ms: u64,
     pub select_hold_ms: u64,
     pub max_neighbors: usize,
+    pub adaptive: bool,
     pub stable_link_ms: u64,
 }
 
@@ -46,6 +48,7 @@ impl Default for PeeringConfig {
             backoff_max_ms: 30_000,
             probe_max_ms: 2_000,
             select_hold_ms: 1_000,
+            adaptive: false,
             max_neighbors: 10,
             stable_link_ms: 10_000,
         }
@@ -305,6 +308,11 @@ impl Peering {
             &mut self.outputs,
         );
         self.dial_due(now, links);
+    }
+
+    pub(crate) fn review(&mut self, now: Time, node: &mut crate::node::Node) {
+        self.connections
+            .review(now, node, self.announcements.known(), &mut self.outputs);
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Time, links: &Links) {

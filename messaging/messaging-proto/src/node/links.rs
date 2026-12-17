@@ -19,6 +19,7 @@ pub(crate) struct Link {
     up_at: Time,
     pub(crate) adjacent_at: Option<Time>,
     pub(crate) preference: Preference,
+    pub(crate) release_received: Option<Time>,
     hello: Option<Hello>,
     in_flight: BytesInFlight,
     carried_lsa: bool,
@@ -40,6 +41,7 @@ impl Link {
             up_at,
             adjacent_at: None,
             preference: Preference::default(),
+            release_received: None,
             hello: None,
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
@@ -57,7 +59,7 @@ impl Link {
         Self { preference, ..self }
     }
 
-    fn is_two_way(&self) -> bool {
+    pub(crate) fn is_two_way(&self) -> bool {
         self.hello
             .as_ref()
             .is_some_and(|hello| hello.state == HelloState::TwoWay)
@@ -88,6 +90,8 @@ pub(super) struct Hello {
     state: HelloState,
     owed: bool,
     last_heard: Time,
+    release: bool,
+    vote: Option<bool>,
 }
 
 impl Hello {
@@ -96,11 +100,28 @@ impl Hello {
             state: HelloState::Unheard,
             owed: true,
             last_heard: now,
+            release: false,
+            vote: None,
         }
     }
 
-    pub(super) fn take_owed(&mut self) -> Option<bool> {
-        std::mem::take(&mut self.owed).then_some(self.state != HelloState::Unheard)
+    pub(super) fn take_owed(&mut self) -> Option<messaging_wire::Frame> {
+        use messaging_wire::Frame;
+        if std::mem::take(&mut self.owed) {
+            if self.release {
+                self.vote = Some(true);
+            }
+            return Some(Frame::Hello(messaging_wire::Hello {
+                heard: self.state != HelloState::Unheard,
+            }));
+        }
+        self.vote.take().map(|release| {
+            if release {
+                Frame::Release
+            } else {
+                Frame::Retain
+            }
+        })
     }
 }
 
@@ -321,6 +342,21 @@ impl Links {
         self.by_id
             .iter()
             .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (*id, hello.last_heard)))
+    }
+
+    pub(super) fn receive_vote(&mut self, id: LinkId, vote: Option<Time>) {
+        if let Some(link) = self.by_id.get_mut(&id) {
+            link.release_received = vote;
+        }
+    }
+
+    pub(crate) fn vote(&mut self, id: LinkId, release: bool) {
+        if let Some(hello) = self.hello_mut(id)
+            && hello.release != release
+        {
+            hello.release = release;
+            hello.vote = Some(release);
+        }
     }
 
     pub(super) fn owe_hellos(&mut self) {

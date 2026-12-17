@@ -975,3 +975,22 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
     );
     Ok(())
 }
+
+#[test]
+fn adaptive_first_contact_does_not_schedule_a_review_in_the_past() -> TestResult {
+    let mut config = CONFIG;
+    config.adaptive = true;
+    let mut d = started(
+        key(1)?,
+        trusted(&[1, 2])?,
+        config,
+        addrs("here")?,
+        0,
+        0,
+        Time::ZERO,
+    )?;
+    let now = Time::from_millis(50);
+    d.receive(now, ATTACHMENT, &announcement(2, 5, "remote")?);
+    assert!(wakes_at(&d) >= now);
+    Ok(())
+}

@@ -1188,3 +1188,14 @@ fn an_lsa_request_cut_short_or_with_a_trailing_byte_is_rejected() {
         DecodeErrorKind::TrailingBytes
     );
 }
+
+#[test]
+fn link_release_votes_are_distinct_and_exactly_framed() {
+    assert_ne!(Frame::Release.encode(), Frame::Retain.encode());
+    for vote in [Frame::Release, Frame::Retain] {
+        let mut bytes = vote.encode();
+        assert_eq!(Frame::decode(&bytes), Ok(vote));
+        bytes.push(0);
+        assert!(Frame::decode(&bytes).is_err());
+    }
+}
