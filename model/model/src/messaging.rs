@@ -169,6 +169,7 @@ pub enum RequestError {
     NotFound(NodeId),
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
+    ResponseCacheFull,
     PayloadTooLarge,
     TooManySubscriptions,
 }
@@ -180,6 +181,9 @@ impl fmt::Display for RequestError {
             RequestError::NotFound(node) => write!(f, "{node} is not trusted"),
             RequestError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
+            }
+            RequestError::ResponseCacheFull => {
+                f.write_str("replacement response exceeds the reply cache budget")
             }
             RequestError::TooManyChannels => {
                 f.write_str("the node holds as many open channels as it may")

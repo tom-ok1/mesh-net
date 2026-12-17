@@ -557,6 +557,11 @@ fn every_copy_of_a_request_is_handed_over() -> TestResult {
     let out = h.deliver(1, retry);
     assert!(events(&out).is_empty());
     assert_eq!(sent(&out), first);
+    h.node.respond(h.now, token, payload(b"new answer"))?;
+    let replacement = sent(&h.drain());
+    assert_eq!(replacement[0].1.payload, payload(b"new answer"));
+    let retry = incoming(&h, 1, 7, 2_000, b"again");
+    assert_eq!(sent(&h.deliver(1, retry)), replacement);
     Ok(())
 }
 
@@ -1041,7 +1046,15 @@ fn a_full_incoming_reply_budget_blocks_new_work_but_never_forgets_live_requests(
     )?;
     h.drain();
     assert_eq!(events(&h.deliver(1, extra)).len(), 1);
-    assert_eq!(sent(&h.deliver(1, first)).len(), 1);
+    let token = ResponseToken::new(h.id(1), RequestId::from_raw(0), None);
+    assert_eq!(
+        h.node
+            .respond(h.now, token, payload(&vec![0; MAX_PAYLOAD_LEN])),
+        Err(MessageError::ResponseCacheFull)
+    );
+    let replay = sent(&h.deliver(1, first));
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].1.payload, payload(b"r"));
     h.advance(500);
     for n in 0..capacity {
         let frame = incoming(&h, 1, n, 500, b"new");

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{ChannelStamp, Data, MAX_PAYLOAD_LEN, NodeId, RequestId, ResponseToken};
 
-use crate::message::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS};
+use crate::message::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, MessageError};
 use crate::time::Time;
 
 const MAX_WINDOW_MS: u64 = 3_600_000;
@@ -104,22 +104,23 @@ impl IncomingRequests {
         Receipt::First
     }
 
-    pub(super) fn record(&mut self, token: ResponseToken, data: Data) -> Data {
+    pub(super) fn record(&mut self, token: ResponseToken, data: &Data) -> Result<(), MessageError> {
         let key = Key {
             source: token.claimed(),
             id: token.request(),
         };
         let Some(entry) = self.entries.get_mut(&key) else {
-            return data;
+            return Ok(());
         };
         if entry.channel.map(|stamp| stamp.id) != token.channel() {
-            return data;
+            return Ok(());
         }
-        if let Some(cached) = &entry.response {
-            return cached.clone();
+        let updated = self.response_bytes - entry.reserved() + data.payload.as_bytes().len();
+        if updated > MAX_PENDING_BYTES {
+            return Err(MessageError::ResponseCacheFull);
         }
-        self.response_bytes -= MAX_PAYLOAD_LEN - data.payload.as_bytes().len();
+        self.response_bytes = updated;
         entry.response = Some(data.clone());
-        data
+        Ok(())
     }
 }

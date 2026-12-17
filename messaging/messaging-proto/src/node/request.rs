@@ -215,7 +215,7 @@ impl Node {
             channel: stamp,
             payload,
         };
-        let data = self.incoming.record(token, data);
+        self.incoming.record(token, &data)?;
         self.send_response(data)?;
         self.settle();
         Ok(())

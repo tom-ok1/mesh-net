@@ -18,6 +18,7 @@ pub enum MessageError {
     NoRoute(NodeId),
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
+    ResponseCacheFull,
 }
 
 impl fmt::Display for MessageError {
@@ -27,6 +28,9 @@ impl fmt::Display for MessageError {
             MessageError::NoRoute(node) => write!(f, "no route to {node}"),
             MessageError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
+            }
+            MessageError::ResponseCacheFull => {
+                f.write_str("replacement response exceeds the reply cache budget")
             }
             MessageError::TooManyChannels => {
                 write!(f, "a node holds at most {MAX_OPEN_CHANNELS} open channels")
@@ -46,6 +50,7 @@ impl From<MessageError> for RequestError {
                 RequestError::ChannelNotOpen { peer, channel }
             }
             MessageError::TooManyChannels => RequestError::TooManyChannels,
+            MessageError::ResponseCacheFull => RequestError::ResponseCacheFull,
         }
     }
 }
