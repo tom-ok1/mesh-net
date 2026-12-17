@@ -90,20 +90,12 @@ impl<T: Send + 'static> Supervisor<T> {
         }
     }
 
-    pub(crate) fn spawn(&mut self, task: impl Future<Output = T> + Send + 'static) -> AbortHandle {
-        self.launch(Job::Async(task))
-    }
-
     #[expect(
         clippy::disallowed_methods,
         reason = "R-003: the supervisor is the single spawn site; exits and panics come back through next_exit"
     )]
-    fn launch(&mut self, job: Job<impl Future<Output = T> + Send + 'static, T>) -> AbortHandle {
-        let span = self.span.clone();
-        match job {
-            Job::Async(task) => self.tasks.spawn(task.instrument(span)),
-            Job::Blocking(work) => self.tasks.spawn_blocking(move || span.in_scope(work)),
-        }
+    pub(crate) fn spawn(&mut self, task: impl Future<Output = T> + Send + 'static) -> AbortHandle {
+        self.tasks.spawn(task.instrument(self.span.clone()))
     }
 
     pub(crate) async fn next_exit(&mut self) -> Option<Result<T, JoinError>> {
@@ -112,21 +104,4 @@ impl<T: Send + 'static> Supervisor<T> {
         }
         self.tasks.join_next().await
     }
-}
-
-enum Job<F, T> {
-    Async(F),
-    Blocking(Box<dyn FnOnce() -> T + Send>),
-}
-
-pub async fn run_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> std::io::Result<T> {
-    let mut supervisor = Supervisor::new(Span::current());
-    supervisor.launch(Job::<std::future::Pending<T>, T>::Blocking(Box::new(work)));
-    supervisor
-        .next_exit()
-        .await
-        .ok_or_else(|| std::io::Error::other("missing blocking task"))?
-        .map_err(std::io::Error::other)
 }
