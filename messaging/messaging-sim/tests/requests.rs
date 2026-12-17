@@ -153,7 +153,7 @@ fn a_lost_response_is_made_up_by_a_retry() -> TestResult {
         .iter()
         .filter(|(_, e)| matches!(e, Event::Request { .. }))
         .count();
-    assert!(copies >= 2, "{copies} copies");
+    assert_eq!(copies, 1, "a lost reply must not repeat the operation");
     assert!(sim.counters(0).request_retransmissions >= 1);
     Ok(())
 }

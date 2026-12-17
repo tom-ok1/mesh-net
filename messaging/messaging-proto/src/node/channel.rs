@@ -1,3 +1,4 @@
+use super::request::Receipt;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -156,6 +157,18 @@ impl Node {
             let class = diagnostic::MessageClass::of(&data.class);
             self.diagnose(Diagnostic::Untrusted { src, dst, class });
             return;
+        }
+        if let Class::Request { id, remaining_ms } = data.class
+            && arrived.is_some()
+        {
+            match self.incoming.receive(self.latest, &data, id, remaining_ms) {
+                Receipt::First => {}
+                Receipt::Suppress => return,
+                Receipt::Replay(response) => {
+                    let _ = self.send_response(response);
+                    return;
+                }
+            }
         }
         let order = self.order(src, data.channel, arrived);
         let payload = data.payload.into_bytes();

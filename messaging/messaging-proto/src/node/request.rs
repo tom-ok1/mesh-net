@@ -1,3 +1,5 @@
+mod incoming;
+pub(super) use incoming::{IncomingRequests, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{
@@ -98,13 +100,13 @@ impl Attempt {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Requests {
+pub(super) struct OutgoingRequests {
     pending: BTreeMap<RequestId, Pending>,
     bytes: usize,
     next: u64,
 }
 
-impl Requests {
+impl OutgoingRequests {
     pub(super) fn starting_at(run: u64) -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -201,11 +203,6 @@ impl Node {
     ) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
-        let peer = if dst == self.node_id() {
-            None
-        } else {
-            Some(self.next_peer(dst)?)
-        };
         let stamp = token
             .channel()
             .filter(|c| self.is_open(dst, *c))
@@ -218,8 +215,20 @@ impl Node {
             channel: stamp,
             payload,
         };
-        self.dispatch(peer, data);
+        let data = self.incoming.record(token, data);
+        self.send_response(data)?;
         self.settle();
+        Ok(())
+    }
+
+    pub(super) fn send_response(&mut self, data: Data) -> Result<(), MessageError> {
+        let dst = data.dst;
+        let peer = if dst == self.node_id() {
+            None
+        } else {
+            Some(self.next_peer(dst)?)
+        };
+        self.dispatch(peer, data);
         Ok(())
     }
 
@@ -351,6 +360,7 @@ impl Node {
     }
 
     pub(super) fn expire(&mut self, now: Time) {
+        self.incoming.expire(now);
         let mut due: Vec<(Time, RequestId, NodeId)> = self
             .requests
             .pending

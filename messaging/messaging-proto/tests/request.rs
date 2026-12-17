@@ -530,7 +530,7 @@ fn every_copy_of_a_request_is_handed_over() -> TestResult {
         handed.extend(events(&h.deliver(1, copy)));
     }
     let token = ResponseToken::new(h.id(1), id, None);
-    let expected: Vec<Event> = [5_000, 4_000, 4_000]
+    let expected: Vec<Event> = [5_000]
         .into_iter()
         .map(|left| Event::Request {
             claimed: h.id(1),
@@ -541,6 +541,22 @@ fn every_copy_of_a_request_is_handed_over() -> TestResult {
         })
         .collect();
     assert_eq!(handed, expected);
+    h.node.respond(h.now, token, payload(b"first"))?;
+    let first = sent(&h.drain());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1.payload, payload(b"first"));
+    let retry = h.data_from(
+        1,
+        Class::Request {
+            id,
+            remaining_ms: 3_000,
+        },
+        None,
+        b"again",
+    );
+    let out = h.deliver(1, retry);
+    assert!(events(&out).is_empty());
+    assert_eq!(sent(&out), first);
     Ok(())
 }
 
@@ -958,5 +974,78 @@ fn abandoning_an_ended_or_unknown_request_does_nothing() -> TestResult {
     assert_eq!(h.node.counters(), before);
     assert_eq!(h.node.pending_requests(), 1);
     assert_eq!(timed_out(&h.advance(5_000)), vec![running]);
+    Ok(())
+}
+
+fn incoming(h: &Harness, peer: usize, n: u64, remaining_ms: u64, body: &[u8]) -> Data {
+    h.data_from(
+        peer,
+        Class::Request {
+            id: RequestId::from_raw(n),
+            remaining_ms,
+        },
+        None,
+        body,
+    )
+}
+
+#[test]
+fn an_answer_cached_while_unrouted_survives_healing_and_expires_at_the_first_deadline() -> TestResult
+{
+    let mut h = Harness::new(3)?;
+    h.connect(1, 1);
+    h.connect(2, 2);
+    let token = ResponseToken::new(h.id(1), RequestId::from_raw(9), None);
+    let first = incoming(&h, 1, 9, 500, b"q");
+    assert_eq!(events(&h.deliver(1, first)).len(), 1);
+    h.link_down(1);
+    assert_eq!(
+        h.node.respond(h.now, token, payload(b"reply")),
+        Err(MessageError::NoRoute(h.id(1)))
+    );
+    h.advance(200);
+    h.connect(3, 1);
+    let foreign = incoming(&h, 2, 9, 500, b"q");
+    assert_eq!(events(&h.deliver(2, foreign)).len(), 1);
+    let conflict = incoming(&h, 1, 9, 500, b"other");
+    assert!(h.deliver(3, conflict).is_empty());
+    let copy = incoming(&h, 1, 9, 500, b"q");
+    let out = h.deliver(3, copy.clone());
+    assert!(events(&out).is_empty());
+    let data = sent(&out);
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].1.payload, payload(b"reply"));
+    assert_eq!(data[0].1.class, Class::Response(token.request()));
+    h.advance(300);
+    assert_eq!(events(&h.deliver(3, copy)).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_full_incoming_reply_budget_blocks_new_work_but_never_forgets_live_requests() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let capacity = u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN)?;
+    for n in 0..capacity {
+        let frame = incoming(&h, 1, n, 500, b"q");
+        assert_eq!(events(&h.deliver(1, frame)).len(), 1);
+    }
+    let extra = incoming(&h, 1, capacity, 500, b"x");
+    assert!(h.deliver(1, extra.clone()).is_empty());
+    let first = incoming(&h, 1, 0, 500, b"q");
+    assert!(h.deliver(1, first.clone()).is_empty());
+    h.node.respond(
+        h.now,
+        ResponseToken::new(h.id(1), RequestId::from_raw(0), None),
+        payload(b"r"),
+    )?;
+    h.drain();
+    assert_eq!(events(&h.deliver(1, extra)).len(), 1);
+    assert_eq!(sent(&h.deliver(1, first)).len(), 1);
+    h.advance(500);
+    for n in 0..capacity {
+        let frame = incoming(&h, 1, n, 500, b"new");
+        assert_eq!(events(&h.deliver(1, frame)).len(), 1);
+    }
     Ok(())
 }
