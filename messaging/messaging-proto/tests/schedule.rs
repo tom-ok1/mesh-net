@@ -142,6 +142,7 @@ fn a_hello_taken_after_an_lsa_and_a_publish_were_queued_leaves_first() -> TestRe
             Frame::Lsa(_) => "lsa",
             Frame::Data(_) => "data",
             Frame::Publish(_) => "publish",
+            Frame::Release | Frame::Retain => "topology",
             Frame::LsaRequest(_) => "lsa-request",
         })
         .collect();
@@ -1062,6 +1063,7 @@ fn kind(frame: &Frame) -> &'static str {
         Frame::Lsa(_) => "lsa",
         Frame::Data(_) => "data",
         Frame::Publish(_) => "publish",
+        Frame::Release | Frame::Retain => "topology",
         Frame::LsaRequest(_) => "lsa-request",
     }
 }

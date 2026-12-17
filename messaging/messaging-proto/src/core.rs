@@ -212,6 +212,7 @@ impl Core {
 
     pub fn handle_timeout(&mut self, now: Time) {
         self.node.handle_timeout(now);
+        self.peering.review(now, &mut self.node);
         self.peering.handle_timeout(now, self.node.links());
         self.settle(now);
     }

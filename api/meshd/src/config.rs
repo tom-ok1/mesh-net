@@ -52,9 +52,17 @@ struct AdminSection {
     group: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Topology {
+    Fixed,
+    Adaptive,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct DiscoverySection {
+    topology: Option<Topology>,
     enabled: Option<bool>,
     max_neighbors: Option<usize>,
     announce_interval_ms: Option<u64>,
@@ -238,9 +246,11 @@ impl File {
             backoff_max_ms,
             probe_max_ms,
             select_hold_ms,
+            adaptive,
             max_neighbors,
             stable_link_ms,
         } = &mut neighbours;
+        *adaptive = discovery.topology == Some(Topology::Adaptive);
         set(max_neighbors, discovery.max_neighbors);
         set(announce_interval_ms, discovery.announce_interval_ms);
         set(startup_announces, discovery.startup_announces);
@@ -458,6 +468,16 @@ mod tests {
 
     fn issuer_key() -> [u8; 32] {
         bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+    }
+
+    #[test]
+    fn adaptive_peering_is_explicit() {
+        let run = resolved(
+            Layer::default(),
+            &format!("{NODE}[discovery]\ntopology = 'adaptive'\n"),
+        )
+        .unwrap();
+        assert!(run.neighbours.adaptive);
     }
 
     #[test]

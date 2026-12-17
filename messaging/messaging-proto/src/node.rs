@@ -201,6 +201,14 @@ impl Node {
         &self.links
     }
 
+    pub(crate) fn vote(&mut self, id: LinkId, release: bool) {
+        self.links.vote(id, release);
+    }
+
+    pub(crate) fn vote_lifetime(&self) -> u64 {
+        self.config.hello_interval_ms.saturating_mul(2)
+    }
+
     pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
         if link.peer == self.node_id() || !self.members.contains(&link.peer) {
             self.links.insert(id, link, None);
@@ -244,6 +252,8 @@ impl Node {
             self.links.heard_at(now, link);
         }
         match frame {
+            Ok(Frame::Release) => self.links.receive_vote(link, Some(now)),
+            Ok(Frame::Retain) => self.links.receive_vote(link, None),
             Ok(Frame::Hello(hello)) => self.on_hello(now, link, hello),
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(now, link, data),
@@ -418,8 +428,7 @@ impl Node {
             .find_map(|lane| {
                 let hello = (lane == Rank::Hello.lane())
                     .then(|| sender.hello.take_owed())
-                    .flatten()
-                    .map(|heard| Frame::Hello(Hello { heard }));
+                    .flatten();
                 let frame = hello.or_else(|| {
                     sender
                         .queue

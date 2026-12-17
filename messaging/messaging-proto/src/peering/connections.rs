@@ -6,6 +6,7 @@ use messaging_wire::{AddrList, NodeId};
 use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
 
 use super::announcements::{Accepted, Known};
+use super::topology::{FULL_MESH_DEGREE, Graph, rank};
 use super::{Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId};
 use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
@@ -36,6 +37,10 @@ pub(super) struct Connections {
     targets: BTreeMap<DialTarget, Schedule>,
     in_flight: BTreeMap<DialTarget, InFlight>,
     rng: SplitMix64,
+    review_at: Time,
+    selected: Option<NodeId>,
+    redundant: BTreeMap<LinkId, u8>,
+    tried: BTreeMap<NodeId, Time>,
 }
 
 impl Connections {
@@ -47,6 +52,10 @@ impl Connections {
             serves: BTreeMap::new(),
             replaced: BTreeSet::new(),
             last_reached: BTreeMap::new(),
+            review_at: Time::ZERO,
+            selected: None,
+            redundant: BTreeMap::new(),
+            tried: BTreeMap::new(),
             statics: 0,
             targets: BTreeMap::new(),
             in_flight: BTreeMap::new(),
@@ -73,14 +82,95 @@ impl Connections {
         self.linked(links).any(|(_, link)| link.peer == peer)
     }
 
+    fn limit(&self) -> usize {
+        if self.config.adaptive {
+            messaging_wire::MAX_NEIGHBORS
+        } else {
+            self.config.max_neighbors
+        }
+    }
+
+    pub(super) fn review(
+        &mut self,
+        now: Time,
+        node: &mut crate::node::Node,
+        known: &Known,
+        outputs: &mut VecDeque<PeeringOutput>,
+    ) {
+        if !self.config.adaptive || now < self.review_at {
+            return;
+        }
+        self.review_at = now.plus_millis(self.rng.jittered(1000));
+        let graph = Graph::new(node);
+        let sparse = known.peers().count() <= FULL_MESH_DEGREE;
+        let mut votes = Vec::new();
+        for (id, link) in self.linked(node.links()) {
+            let peer = link.peer;
+            let release = !sparse
+                && link.is_two_way()
+                && link
+                    .adjacent_at
+                    .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms)
+                && !self.last_reached.values().any(|other| *other == peer)
+                && self
+                    .linked(node.links())
+                    .filter(|(_, l)| l.peer == peer)
+                    .count()
+                    == 1
+                && graph.protected(peer);
+            let consent = link
+                .release_received
+                .is_some_and(|at| now.millis_since(at) < node.vote_lifetime());
+            votes.push((id, release, consent));
+        }
+        self.selected = known
+            .peers()
+            .copied()
+            .filter(|peer| {
+                let target = DialTarget::Peer(*peer);
+                !self.is_linked(node.links(), *peer)
+                    && !self.in_flight.contains_key(&target)
+                    && self
+                        .targets
+                        .get(&target)
+                        .is_some_and(|s| s.next_attempt <= now)
+                    && self.dialable(*peer, known, node.links()).next().is_some()
+                    && (sparse || !graph.protected(*peer))
+            })
+            .min_by_key(|peer| {
+                (
+                    self.targets
+                        .get(&DialTarget::Peer(*peer))
+                        .is_some_and(|s| s.failed.is_some()),
+                    node.next_hop(*peer).is_some(),
+                    self.tried.get(peer),
+                    rank(self.me, *peer),
+                )
+            });
+        for (id, release, consent) in votes {
+            let ready = if release {
+                let n = self.redundant.entry(id).or_default();
+                *n = n.saturating_add(1);
+                *n >= 3
+            } else {
+                self.redundant.remove(&id);
+                false
+            };
+            node.vote(id, ready);
+            if ready && consent {
+                outputs.push_back(PeeringOutput::Close { link: id });
+            }
+        }
+    }
+
     pub(super) fn is_full(&self, links: &Links) -> bool {
-        self.neighbours(links).len() >= self.config.max_neighbors
+        self.neighbours(links).len() >= self.limit()
     }
 
     pub(super) fn is_full_with(&self, links: &Links, peer: NodeId) -> bool {
         let mut neighbours = self.neighbours(links);
         neighbours.insert(peer);
-        neighbours.len() >= self.config.max_neighbors
+        neighbours.len() >= self.limit()
     }
 
     pub(super) fn could_link(&self, links: &Links, peer: NodeId) -> bool {
@@ -105,7 +195,10 @@ impl Connections {
         let in_flight = own_target.and_then(|target| self.in_flight.remove(&target));
         let attachment = attachment.or(in_flight.as_ref().and_then(|dial| dial.on));
         let dialed = own_target.filter(|_| in_flight.is_some() || is_static);
-        if !self.is_linked(links, peer) && !is_static && self.is_full(links) {
+        if !self.is_linked(links, peer)
+            && (self.neighbours(links).len() >= messaging_wire::MAX_NEIGHBORS
+                || (!is_static && self.is_full(links)))
+        {
             return None;
         }
         if let Some(target @ DialTarget::Static(id)) = own_target {
@@ -147,6 +240,7 @@ impl Connections {
         link: &Link,
         links: &Links,
     ) -> Option<NodeId> {
+        self.redundant.remove(&id);
         if self.replaced.remove(&id) {
             return None;
         }
@@ -174,7 +268,7 @@ impl Connections {
     ) {
         let rest = self.in_flight.remove(&target);
         if let DialTarget::Peer(peer) = target
-            && let Some(mut dial) = rest.filter(|_| self.can_dial(target, known, links))
+            && let Some(mut dial) = rest.filter(|_| self.held(target, known, links, true).is_none())
             && let Some((attachment, addr)) = self.next_address(peer, &mut dial, known, links)
         {
             outputs.push_back(PeeringOutput::Dial(Dial::Peer {
@@ -220,6 +314,7 @@ impl Connections {
     }
 
     pub(super) fn reselect(&mut self, now: Time, known: &Known) {
+        self.review_at = self.review_at.max(now);
         let fresh = self.fresh(now.plus_millis(self.config.select_hold_ms));
         let chosen: BTreeSet<DialTarget> =
             known.peers().map(|peer| DialTarget::Peer(*peer)).collect();
@@ -227,6 +322,8 @@ impl Connections {
             DialTarget::Static(_) => true,
             DialTarget::Peer(_) => chosen.contains(target),
         });
+        self.tried
+            .retain(|peer, _| chosen.contains(&DialTarget::Peer(*peer)));
         for target in chosen {
             self.targets.entry(target).or_insert(fresh);
         }
@@ -278,6 +375,10 @@ impl Connections {
                 attachment,
                 addr,
             }));
+            if self.config.adaptive && self.selected == Some(peer) {
+                self.selected = None;
+                self.tried.insert(peer, now);
+            }
             self.in_flight.insert(
                 target,
                 InFlight {
@@ -291,8 +392,14 @@ impl Connections {
     pub(super) fn next_dial(&self, known: &Known, links: &Links) -> Option<Time> {
         self.targets
             .iter()
+            .take_while(|(target, _)| {
+                !self.config.adaptive || matches!(target, DialTarget::Static(_))
+            })
             .filter(|(target, _)| self.can_dial(**target, known, links))
             .map(|(_, schedule)| schedule.next_attempt)
+            .chain(
+                (self.config.adaptive && known.peers().next().is_some()).then_some(self.review_at),
+            )
             .min()
     }
 
@@ -356,7 +463,7 @@ impl Connections {
                 DialTarget::Peer(peer) => !self.is_linked(links, *peer),
             })
             .count();
-        self.neighbours(links).len() + dialing < self.config.max_neighbors
+        self.neighbours(links).len() + dialing < self.limit()
     }
 
     pub(super) fn candidates(&self, now: Time, known: &Known, links: &Links) -> Vec<PeerCandidate> {
@@ -395,17 +502,23 @@ impl Connections {
                 DialTarget::Peer(_) | DialTarget::Static(_) => CandidateState::NotSelected,
             };
         };
-        self.held(target, known, links)
+        self.held(target, known, links, false)
             .unwrap_or_else(|| CandidateState::Waiting {
                 retry_in: Duration::from_millis(schedule.next_attempt.millis_since(now)),
             })
     }
 
     fn can_dial(&self, target: DialTarget, known: &Known, links: &Links) -> bool {
-        self.held(target, known, links).is_none()
+        self.held(target, known, links, false).is_none()
     }
 
-    fn held(&self, target: DialTarget, known: &Known, links: &Links) -> Option<CandidateState> {
+    fn held(
+        &self,
+        target: DialTarget,
+        known: &Known,
+        links: &Links,
+        continuing: bool,
+    ) -> Option<CandidateState> {
         if self.in_flight.contains_key(&target) {
             return Some(CandidateState::Dialing);
         }
@@ -417,6 +530,9 @@ impl Connections {
                 .then_some(CandidateState::Linked);
         };
         let linked = self.is_linked(links, peer);
+        if !linked && !continuing && self.config.adaptive && self.selected != Some(peer) {
+            return Some(CandidateState::NotSelected);
+        }
         if self.dialable(peer, known, links).next().is_none() {
             return Some(if linked {
                 CandidateState::Linked
@@ -457,7 +573,7 @@ impl Connections {
         };
         let floor = to_peer().map(|(_, link)| link.preference).max();
         let first = floor.is_none()
-            && self.me < peer
+            && (self.config.adaptive || self.me < peer)
             && !self.last_reached.values().any(|reached| *reached == peer);
         known
             .addresses(peer)

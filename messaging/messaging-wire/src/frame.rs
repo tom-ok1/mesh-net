@@ -18,6 +18,8 @@ pub(crate) const MAX_DATA_HEADER_LEN: usize =
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
+const KIND_RELEASE: u8 = 8;
+const KIND_RETAIN: u8 = 9;
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
@@ -34,6 +36,8 @@ const PUBLISH_SIGNING_TAG: &[u8] = b"mesh-publish-v2";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Hello(Hello),
+    Release,
+    Retain,
     Lsa(Lsa),
     Data(Data),
     Publish(Publish),
@@ -346,6 +350,8 @@ impl Frame {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
+            Frame::Release => header(KIND_RELEASE, FRAME_HEADER_LEN),
+            Frame::Retain => header(KIND_RETAIN, FRAME_HEADER_LEN),
             Frame::Hello(hello) => {
                 let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
                 out.push(u8::from(hello.heard));
@@ -406,6 +412,8 @@ impl Frame {
             )));
         }
         let frame = match r.u8()? {
+            KIND_RELEASE => Frame::Release,
+            KIND_RETAIN => Frame::Retain,
             KIND_HELLO => {
                 let heard = match r.u8()? {
                     0 => false,
