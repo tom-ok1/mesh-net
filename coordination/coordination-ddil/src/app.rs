@@ -399,7 +399,7 @@ impl<R: Recorder> App<R> {
         let Some(server) = self.servers.get(&view.assignee) else {
             return;
         };
-        self.record(What::Task(TaskEvent::Changed, self.task(view)));
+        self.record(What::Task(TaskEvent::Reported, self.task(view)));
         let id = view.id;
         let report = server.report(view.author, id, view.state, view.detail.clone());
         self.pending.push(Box::pin(
@@ -420,7 +420,7 @@ impl<R: Recorder> App<R> {
             && let Some((mut view, _)) = self.work.remove(&key)
         {
             view.cancel_requested = true;
-            self.record(What::Task(TaskEvent::CancelRequested, self.task(&view)));
+            self.record(What::Task(TaskEvent::Reported, self.task(&view)));
             view.state = TaskState::Done(Outcome::Cancelled);
             view.detail.clear();
             self.report(&view);
@@ -455,7 +455,7 @@ impl<R: Recorder> App<R> {
         if server.reply(request, true).await.is_err() {
             return;
         }
-        self.record(What::Task(TaskEvent::Changed, self.task(&task)));
+        self.record(What::Task(TaskEvent::Reported, self.task(&task)));
         let work = work_of(&task.spec).unwrap_or(default);
         let key = (task.author, task.id);
         self.work.insert(key, (task, work));
@@ -526,7 +526,9 @@ impl<R: Recorder> App<R> {
             self.record(What::Memory { peak_kib });
         }
         let mut tasks: Vec<TaskRec> = tasks.iter().map(|t| self.task(t)).collect();
-        tasks.extend(self.work.values().map(|(view, _)| self.task(view)));
+        for (view, _) in self.work.values() {
+            self.record(What::Task(TaskEvent::AgentSample, self.task(view)));
+        }
         tasks.sort_by(|a, b| a.task.cmp(&b.task));
         for task in tasks {
             self.record(What::SampledTask(task));

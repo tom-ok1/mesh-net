@@ -106,7 +106,7 @@ fn a_node_started_again_rejoins_and_its_tasks_are_lost_at_their_authors() -> Tes
         .iter()
         .rev()
         .find_map(|r| {
-            let What::Task(TaskEvent::Changed, t) = &r.what else {
+            let What::Task(TaskEvent::Reported, t) = &r.what else {
                 return None;
             };
             (r.node == 3 && r.at < restart && t.state == State::Running && still_active(&t.task))

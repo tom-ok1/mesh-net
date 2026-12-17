@@ -283,8 +283,11 @@ impl<'a> View<'a> {
             .find(|&(at, _, s)| {
                 at >= from
                     && at <= to
-                    && s.reachable.contains(&peer)
-                    && self.connected(node, at).contains(&peer)
+                    && if node == peer {
+                        self.running(node, at)
+                    } else {
+                        s.reachable.contains(&peer) && self.connected(node, at).contains(&peer)
+                    }
             })
             .map(|(at, _, _)| at)
     }
@@ -724,6 +727,16 @@ enum Seen<'a> {
 }
 
 impl<'a> Seen<'a> {
+    fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Seen::Event(
+                TaskEvent::Offered | TaskEvent::Reported | TaskEvent::AgentSample,
+                _
+            )
+        )
+    }
+
     fn rec(self) -> &'a TaskRec {
         match self {
             Seen::Event(_, rec) | Seen::Sample(rec) | Seen::Answer(rec) => rec,
@@ -1328,11 +1341,19 @@ pub fn t1(transcript: &Transcript) -> Verdict {
     let mut instances = Vec::new();
     for (author, _, _, _, rec) in view.creations() {
         let seen = view.task_seen(author, &rec.task);
-        let mut before: Option<(Millis, &TaskRec)> = None;
+        let mut agent: Option<(Millis, &TaskRec)> = None;
+        let mut observer: Option<(Millis, &TaskRec)> = None;
+        let mut observations = 0;
         let mut broken = None;
         for &(at, now) in &seen {
+            let before = if now.is_agent() {
+                &mut agent
+            } else {
+                observations += 1;
+                &mut observer
+            };
             let now_rec = now.rec();
-            if let Some((then_at, then)) = before {
+            if let Some((then_at, then)) = *before {
                 let back = now_rec.state.rank() < then.state.rank()
                     || (now_rec.state == State::Running
                         && then.state == State::Running
@@ -1354,12 +1375,12 @@ pub fn t1(transcript: &Transcript) -> Verdict {
                 }
             }
             if before.is_none_or(|(_, then)| !then.state.is_done()) {
-                before = Some((at, now_rec));
+                *before = Some((at, now_rec));
             }
         }
         match broken {
             Some(why) => instances.push(Err(why)),
-            None if seen.len() > 1 => instances.push(Ok(None)),
+            None if observations > 1 => instances.push(Ok(None)),
             None => {}
         }
     }
@@ -1493,7 +1514,10 @@ pub fn t6(transcript: &Transcript) -> Verdict {
         let Some(contact) = view.in_contact(author, owner, created, deadline) else {
             continue;
         };
-        let at_owner = view.task_seen(owner, &rec.task);
+        let mut at_owner = view.task_seen(owner, &rec.task);
+        if author == owner {
+            at_owner.retain(|(_, s)| s.is_agent());
+        }
         if at_owner.is_empty() {
             if view.end - contact >= SETTLE {
                 instances.push(Err(format!(
@@ -1521,7 +1545,8 @@ pub fn t6(transcript: &Transcript) -> Verdict {
         if view.end - back < SLACK {
             continue;
         }
-        let at_author = view.task_seen(author, &rec.task);
+        let mut at_author = view.task_seen(author, &rec.task);
+        at_author.retain(|(_, s)| !s.is_agent());
         instances.push(match first_done(&at_author) {
             Some(_) => Ok(None),
             None => Err(format!(
@@ -1566,9 +1591,9 @@ fn after_outage(
             ));
         }
     }
-    let changed = at_owner
-        .iter()
-        .find(|(at, s)| *at >= back && matches!(s, Seen::Event(TaskEvent::Changed, _)));
+    let changed = at_owner.iter().find(|(at, s)| {
+        *at >= back && matches!(s, Seen::Event(TaskEvent::Changed | TaskEvent::Reported, _))
+    });
     if let Some((at, change)) = changed
         && view.end.min(deadline).saturating_sub(*at) >= SLACK
         && !at_author

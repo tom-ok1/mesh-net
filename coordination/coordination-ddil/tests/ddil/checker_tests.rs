@@ -1146,3 +1146,41 @@ fn n6_wants_the_peak_memory_of_every_run_of_every_node_within_its_bound() -> Che
     assert_eq!(n6_bound(&transcript(starts(2))?), Verdict::NotExercised);
     Ok(())
 }
+
+#[test]
+fn local_calls_track_agent_reports_and_author_observations_independently() -> Checked {
+    let mut lines = starts(1);
+    lines.push(task(1000, 0, "task-offered", (0, 0), "pending", false, "-"));
+    lines.push(task(
+        1000,
+        0,
+        "task-reported",
+        (0, 0),
+        "running",
+        false,
+        "00000001",
+    ));
+    lines.push(create(1000, 0, 0, 60_000));
+    lines.push(task(1000, 0, "task-changed", (0, 0), "pending", false, "-"));
+    lines.push(task(
+        1001,
+        0,
+        "task-changed",
+        (0, 0),
+        "running",
+        false,
+        "00000001",
+    ));
+    assert_eq!(t1(&transcript(lines.clone())?), Verdict::Met);
+    for event in ["task-reported", "task-changed"] {
+        let mut broken = lines.clone();
+        broken.push(task(1002, 0, event, (0, 0), "pending", false, "-"));
+        assert!(unmet(&t1(&transcript(broken)?)), "{event}");
+    }
+    lines.extend(samples(0, 1000, 60_000, "-", "-"));
+    lines.push(task(2000, 0, "task-reported", (0, 0), "ok", false, "-"));
+    assert!(unmet(&t6(&transcript(lines.clone())?)));
+    lines.push(task(2001, 0, "task-changed", (0, 0), "ok", false, "-"));
+    assert_eq!(t6(&transcript(lines)?), Verdict::Met);
+    Ok(())
+}
