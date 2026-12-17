@@ -102,11 +102,9 @@ pub struct Held {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEvent {
-    Recovered,
     Offered,
     Changed,
     CancelRequested,
-    Queried,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,7 +121,6 @@ pub enum Failure {
     Application,
     Expired,
     KindNotAccepted,
-    RecoveryFailed,
     SpecUndecodable,
 }
 
@@ -352,7 +349,6 @@ impl fmt::Display for State {
             State::Failed(Failure::Application) => "failed:application",
             State::Failed(Failure::Expired) => "failed:expired",
             State::Failed(Failure::KindNotAccepted) => "failed:kind-not-accepted",
-            State::Failed(Failure::RecoveryFailed) => "failed:recovery-failed",
             State::Failed(Failure::SpecUndecodable) => "failed:spec-undecodable",
         })
     }
@@ -370,7 +366,6 @@ impl FromStr for State {
             "failed:application" => State::Failed(Failure::Application),
             "failed:expired" => State::Failed(Failure::Expired),
             "failed:kind-not-accepted" => State::Failed(Failure::KindNotAccepted),
-            "failed:recovery-failed" => State::Failed(Failure::RecoveryFailed),
             "failed:spec-undecodable" => State::Failed(Failure::SpecUndecodable),
             other => return Err(bad(format!("`{other}` is not a task state"))),
         })
@@ -588,11 +583,9 @@ impl Counters {
 impl TaskEvent {
     fn tag(self) -> &'static str {
         match self {
-            TaskEvent::Recovered => "task-recovered",
             TaskEvent::Offered => "task-offered",
             TaskEvent::Changed => "task-changed",
             TaskEvent::CancelRequested => "task-cancel-requested",
-            TaskEvent::Queried => "task-queried",
         }
     }
 }
@@ -704,11 +697,9 @@ impl FromStr for Record {
                 id: fields.string("id")?,
                 owner: fields.node("owner")?,
             },
-            "task-recovered" => task_event(TaskEvent::Recovered)?,
             "task-offered" => task_event(TaskEvent::Offered)?,
             "task-changed" => task_event(TaskEvent::Changed)?,
             "task-cancel-requested" => task_event(TaskEvent::CancelRequested)?,
-            "task-queried" => task_event(TaskEvent::Queried)?,
             "call" => What::Call(Call::parse(&fields)?),
             "status" => What::Status(Status::parse(&fields)?),
             "counters" => What::Counters(Counters::parse(&fields)?),
@@ -854,7 +845,7 @@ mod tests {
 9 n4 task-offered task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=pending cancel=0 detail=-
 9 n0 task-changed task=0011223344556677889900aabbccddeeff author=n0 owner=n4 assignee=ddil/e4 state=running cancel=0 detail=00000002
 9 n4 task-cancel-requested task=00 author=n0 owner=n4 assignee=ddil/e4 state=running cancel=1 detail=-
-9 n0 task-queried task=00 author=n0 owner=n4 assignee=ddil/e4 state=failed:expired cancel=1 detail=-
+9 n0 task-changed task=00 author=n0 owner=n4 assignee=ddil/e4 state=failed:expired cancel=1 detail=-
 10 n0 call op=create target=ddil/e4 lifetime=60000 result=ok task=00 author=n0 owner=n4 assignee=ddil/e4 state=pending cancel=0 detail=-
 10 n0 call op=create target=ddil/e9 lifetime=60000 result=unknown-assignee
 10 n0 call op=publish target=ddil/e0 lifetime=10000 result=ok version=17

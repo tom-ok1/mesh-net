@@ -34,7 +34,6 @@ coordination-proto = { path = "coordination/coordination-proto" }
 coordination-node = { path = "coordination/coordination-node" }
 coordination-ddil = { path = "coordination/coordination-ddil" }
 api-grpc = { path = "api/api-grpc" }
-redb = "5"
 proptest = "1"
 ed25519-dalek = "3"
 curve25519-dalek = "5"

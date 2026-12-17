@@ -375,15 +375,15 @@ fn t1_wants_the_author_to_never_see_a_task_go_back() -> Checked {
     ]))?);
     assert!(unmet(&state_back), "{state_back:?}");
     let mut restart = followed(&[("running", "00000002")]);
-    restart.push(task(5000, 0, "task-queried", (0, 1), "running", false, "-"));
+    restart.push(task(5000, 0, "task-changed", (0, 1), "running", false, "-"));
     assert!(unmet(&t1(&transcript(restart.clone())?)));
     restart.push("3000 n1 mark-stop".into());
     restart.push(start(1, 1, 4000));
-    assert_eq!(t1(&transcript(restart.clone())?), Verdict::Met);
+    assert!(unmet(&t1(&transcript(restart.clone())?)));
     restart.push(task(
         6000,
         0,
-        "task-queried",
+        "task-changed",
         (0, 1),
         "running",
         false,
@@ -529,7 +529,7 @@ fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
     again.push(task(
         back + 510,
         0,
-        "task-queried",
+        "task-changed",
         (0, 1),
         "running",
         false,
@@ -550,9 +550,10 @@ fn t7_wants_a_task_lost_after_the_grace_period_and_reported_again() -> Checked {
         false,
         "00000001",
     ));
-    assert!(unmet(&t7(&transcript(restarted.clone())?)));
-    restarted.push(task(30_000, 1, "task", (0, 1), "running", false, "-"));
     assert_eq!(t7(&transcript(restarted.clone())?), Verdict::Met);
+    let mut stale = restarted.clone();
+    stale.push(task(30_000, 1, "task", (0, 1), "running", false, "-"));
+    assert!(unmet(&t7(&transcript(stale)?)));
     restarted.push(task(
         31_000,
         1,
@@ -763,18 +764,22 @@ fn t7_does_not_want_a_task_still_lost_lost_again_when_its_owner_stops() -> Check
     lines.push(create(1_000, 0, 1, 300_000));
     lines.push("100000 n1 mark-stop".into());
     lines.push(start(1, 1, 105_000));
-    lines.push(task(106_000, 1, "task", (0, 1), "running", false, "-"));
     lines.extend(samples(0, 2_000, 100_000 + OBSERVATION + SLACK, "n1", "n1"));
-    assert!(unmet(&t7(&transcript(lines.clone())?)));
     lines.push(task(
-        107_000,
+        100_000 + OBSERVATION + SLACK,
         0,
-        "task-queried",
+        "task",
         (0, 1),
-        "running",
+        "pending",
         false,
         "-",
     ));
+    let mut restored = lines.clone();
+    restored.push(task(106_000, 1, "task", (0, 1), "running", false, "-"));
+    assert!(unmet(&t7(&transcript(restored)?)));
+    let mut invented = lines.clone();
+    invented.push(task(107_000, 0, "task-changed", (0, 1), "ok", false, "-"));
+    assert!(unmet(&t7(&transcript(invented)?)));
     assert_eq!(t7(&transcript(lines)?), Verdict::Met);
     Ok(())
 }

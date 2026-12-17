@@ -1,16 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::Duration;
 
 use coordination_proto::{
-    Cause, Engine, EntityId, EntityKind, NewEntity, Outcome, TaskId, TaskKind, TaskState, TaskView,
-    Time,
-    lifecycle::{CANCEL, Fault, GET, RUN, Record, Request, Response},
+    AgentEvent, AgentSessionId, CallId, Engine, EntityId, EntityKind, NewEntity, NewTask, Outcome,
+    Output, Report, TaskId, TaskKind, TaskState, Time,
 };
 use model::{Event as MessagingEvent, NodeId};
+use model::{RequestId, ResponseToken};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
-use prost::Message as _;
 
 const KIND: TaskKind = TaskKind::from_raw(7);
 
@@ -41,298 +40,275 @@ fn author() -> NodeId {
 fn owner() -> NodeId {
     NodeId::from_raw(2)
 }
-fn view(record: &Record) -> Check<TaskView> {
-    record
-        .view()
-        .ok_or_else(|| TestCaseError::fail("invalid task"))
-}
 
 struct Model {
-    now: u64,
-    engine: Engine,
-    calls: Vec<(Request, u64)>,
-    owned: BTreeMap<TaskId, Record>,
-    observed: BTreeMap<TaskId, Record>,
-    offers: BTreeSet<TaskId>,
-    pending_cancelled: BTreeSet<TaskId>,
-    answers: Vec<Vec<u8>>,
-    notices: Vec<Record>,
+    a: Engine,
+    o: Engine,
+    session: AgentSessionId,
+    requests: BTreeMap<u64, MessagingEvent>,
+    answers: BTreeMap<u64, MessagingEvent>,
+    notes: Vec<MessagingEvent>,
+    offers: usize,
+    revision: u64,
+    accepted: bool,
+    cancelled: bool,
+    ended: bool,
+    receipts: usize,
 }
-
 impl Model {
     fn new() -> Check<Self> {
-        let mut engine = Engine::new(owner(), 0, [7; 32]);
-        ok(engine.publish_entity(at(0), entity(600_000)?))?;
-        Ok(Self {
-            now: 0,
-            engine,
-            calls: Vec::new(),
-            owned: BTreeMap::new(),
-            observed: BTreeMap::new(),
-            offers: BTreeSet::new(),
-            pending_cancelled: BTreeSet::new(),
-            answers: Vec::new(),
-            notices: Vec::new(),
-        })
-    }
-    fn create(&mut self, lifetime: u64) {
-        let q = Request {
-            op: RUN,
-            id: u128::try_from(self.calls.len())
-                .unwrap_or_default()
-                .to_be_bytes()
-                .to_vec(),
-            entity: "e".into(),
-            kind: KIND.as_raw(),
-            spec: b"opaque".to_vec(),
-            lifetime,
-            limit: 0,
+        let mut o = Engine::new(owner(), 0, [2; 32]);
+        let mut a = Engine::new(author(), 0, [1; 32]);
+        let entity = entity(600_000)?;
+        let session = o
+            .agent_connected(at(0), entity.id.clone(), vec![KIND])
+            .ok_or_else(|| TestCaseError::fail("no agent"))?;
+        ok(o.publish_served(at(0), &session, entity.clone()))?;
+        while o.poll_output().is_some() {}
+        a.start(
+            at(0),
+            CallId(1),
+            owner(),
+            TaskId::from_bytes([1; 16]),
+            NewTask {
+                assignee: entity.id,
+                kind: KIND,
+                lifetime: Duration::from_mins(1),
+                spec: vec![5],
+            },
+        );
+        let mut m = Self {
+            a,
+            o,
+            session,
+            requests: BTreeMap::new(),
+            answers: BTreeMap::new(),
+            notes: vec![],
+            offers: 0,
+            revision: 0,
+            accepted: false,
+            cancelled: false,
+            ended: false,
+            receipts: 0,
         };
-        self.calls.push((q, self.now + lifetime));
+        m.drain()?;
+        Ok(m)
     }
-    fn persist(&mut self, record: Record) -> Check {
-        let next = view(&record)?;
-        prop_assert!(record.sent_to(owner(), author()));
-        if let Some(old) = self.owned.get(&next.id) {
-            let prev = view(old)?;
-            prop_assert_eq!(&old.create, &record.create);
-            prop_assert!(next.state >= prev.state);
-            if prev.state.is_done() {
-                prop_assert_eq!(old, &record);
+    fn agent(&mut self, event: AgentEvent, session: &AgentSessionId) -> Check {
+        prop_assert_eq!(session, &self.session);
+        let request = match event {
+            AgentEvent::Start { task, request } => {
+                self.offers += 1;
+                prop_assert_eq!(self.offers, 1);
+                prop_assert_eq!(task.author, author());
+                prop_assert_eq!(task.spec, [5]);
+                request
             }
-            if prev.state == TaskState::Pending && next.state == TaskState::Done(Outcome::Cancelled)
-            {
-                self.pending_cancelled.insert(next.id);
+            AgentEvent::Cancel {
+                request,
+                author: src,
+                id,
+            } => {
+                prop_assert_eq!(src, author());
+                prop_assert_eq!(id, TaskId::from_bytes([1; 16]));
+                prop_assert!(!self.cancelled);
+                self.cancelled = true;
+                request
             }
-            if prev.state == TaskState::Pending && next.state == TaskState::Running {
-                prop_assert!(self.now < old.deadline);
-                prop_assert!(self.offers.contains(&next.id));
-            }
-            if old == &record {
-                return Ok(());
-            }
-            prop_assert!(old.precedes(&record));
+            _ => return Err(TestCaseError::fail("unknown event")),
+        };
+        ok(self.o.agent_reply(at(1), session, request, true))?;
+        if self.cancelled {
+            self.report(TaskState::Done(Outcome::Cancelled), vec![17]);
         }
-        if self.pending_cancelled.contains(&next.id) {
-            prop_assert_eq!(next.state, TaskState::Done(Outcome::Cancelled));
-        }
-        self.notices.push(record.clone());
-        self.owned.insert(next.id, record);
         Ok(())
     }
-    fn deliver(&mut self, q: &Request, remaining: u64) -> Check {
-        let wire = ok(Request::decode(q.encode_to_vec().as_slice()))?;
-        let id = ok(wire.task_id())?;
-        let held = self.owned.get(&id).cloned();
-        let result = if wire.op == RUN {
-            wire.run(
-                self.engine.admission(at(self.now)),
-                self.now,
-                author(),
-                Duration::from_millis(remaining),
-                held.clone(),
-            )
+    fn progress(&mut self, v: &coordination_proto::TaskView) -> Check {
+        prop_assert!(self.accepted && !self.ended);
+        prop_assert!(v.revision > self.revision);
+        self.revision = v.revision;
+        if v.state.is_done() {
+            prop_assert!(v.cancel_requested);
+            prop_assert_eq!(v.state, TaskState::Done(Outcome::Cancelled));
+            prop_assert_eq!(&v.detail, &[17]);
+            self.ended = true;
         } else {
-            wire.inspect(author(), self.now, held.clone())
-        };
-        let reply = match result {
-            Ok((record, changed)) => {
-                if wire.op == RUN {
-                    prop_assert_eq!(changed, held.is_none());
-                    if changed && view(&record)?.state == TaskState::Pending {
-                        prop_assert!(remaining > 0);
-                        prop_assert!(self.offers.insert(id));
+            prop_assert_eq!(v.state, TaskState::Running);
+        }
+        Ok(())
+    }
+    fn drain(&mut self) -> Check {
+        while let Some((is_author, out)) = self
+            .a
+            .poll_output()
+            .map(|o| (true, o))
+            .or_else(|| self.o.poll_output().map(|o| (false, o)))
+        {
+            match out {
+                Output::Request {
+                    tag,
+                    payload,
+                    timeout,
+                } => {
+                    let n = if !is_author {
+                        3
+                    } else if self.accepted {
+                        2
+                    } else {
+                        1
+                    };
+                    let source = if is_author { &mut self.a } else { &mut self.o };
+                    let id = RequestId::from_raw(n);
+                    source.request_sent(tag, &Ok(id));
+                    let claimed = source.node_id();
+                    let prev = self.requests.insert(
+                        n,
+                        MessagingEvent::Request {
+                            claimed,
+                            channel: None,
+                            token: ResponseToken::new(claimed, id, None),
+                            remaining: timeout,
+                            payload,
+                        },
+                    );
+                    prop_assert!(prev.is_none());
+                }
+                Output::Respond { token, payload } => {
+                    let request = token.request();
+                    let prev = self.answers.insert(
+                        request.as_raw(),
+                        MessagingEvent::Answered {
+                            request,
+                            payload: Some(payload),
+                        },
+                    );
+                    prop_assert!(prev.is_none());
+                }
+                Output::Agent { event, session } => self.agent(event, &session)?,
+                Output::Notify {
+                    author: src,
+                    payload,
+                } => {
+                    prop_assert_eq!(src, author());
+                    self.notes.push(MessagingEvent::Notification {
+                        claimed: owner(),
+                        channel: None,
+                        payload,
+                    });
+                }
+                Output::Delivered { call, result } => {
+                    ok(result)?;
+                    if call == CallId(3) {
+                        prop_assert!(self.ended);
+                        self.receipts += 1;
+                        prop_assert_eq!(self.receipts, 1);
                     }
                 }
-                if changed {
-                    self.persist(record.clone())?;
-                } else {
-                    prop_assert_eq!(held.as_ref(), Some(&record));
+                Output::Answer { call, result } => {
+                    let v = ok(result)?;
+                    if call == CallId(1) {
+                        prop_assert!(!self.accepted);
+                        prop_assert_eq!(v.state, TaskState::Pending);
+                        self.accepted = true;
+                    } else {
+                        prop_assert_eq!(call, CallId(2));
+                        prop_assert!(v.cancel_requested);
+                    }
                 }
-                Response::from(Ok(vec![record]))
-            }
-            Err(fault) => {
-                prop_assert_eq!(fault, Fault::Missing);
-                prop_assert!(held.is_none());
-                Response::from(Err(fault))
-            }
-        };
-        self.answers.push(reply.encode_to_vec());
-        Ok(())
-    }
-    fn observe(&mut self, record: Record) -> Check {
-        let next = view(&record)?;
-        prop_assert!(record.sent_to(owner(), author()));
-        if let Some(old) = self.observed.get(&next.id) {
-            if !old.precedes(&record) {
-                return Ok(());
-            }
-            let prev = view(old)?;
-            prop_assert!(!prev.state.is_done());
-            prop_assert!(next.state >= prev.state);
-            prop_assert!(next.revision >= prev.revision);
-        }
-        self.observed.insert(next.id, record);
-        Ok(())
-    }
-    fn answer(&mut self, k: usize) -> Check {
-        if let Some(bytes) = self.answers.get(k)
-            && let Ok(records) = ok(Response::decode(bytes.as_slice()))?.result()
-        {
-            for record in records {
-                self.observe(record)?;
+                Output::Progress { result, .. } => self.progress(&ok(result)?)?,
+                Output::StatusDropped { .. } | Output::Event(_) => {}
+                other => return Err(TestCaseError::fail(format!("{other:?}"))),
             }
         }
+        prop_assert!(self.o.tasks().is_empty());
+        prop_assert_eq!(
+            self.a.tasks().len(),
+            usize::from(self.accepted && !self.ended)
+        );
         Ok(())
     }
-    fn report(&mut self, k: usize, to: TaskState, detail: Vec<u8>) -> Check {
-        if let Some(mut record) = self.owned.values().nth(k).cloned() {
-            let before = record.clone();
-            let from = view(&before)?.state;
-            if record.update(to, detail).is_ok() {
-                if to == TaskState::Done(Outcome::Ok) && !from.is_done() {
-                    prop_assert_eq!(from, TaskState::Running);
-                }
-                if to == TaskState::Done(Outcome::Cancelled) && !from.is_done() {
-                    prop_assert!(before.cancelled);
-                }
-                self.persist(record)?;
+    fn report(&mut self, state: TaskState, detail: Vec<u8>) {
+        self.o.agent_report(
+            at(1),
+            if state.is_done() {
+                CallId(3)
             } else {
-                prop_assert_eq!(record, before);
-            }
-        }
-        Ok(())
-    }
-    fn advance(&mut self, delta: u64) -> Check {
-        self.now += delta;
-        self.engine.handle_timeout(at(self.now));
-        for mut r in self.owned.values().cloned().collect::<Vec<_>>() {
-            let prev = view(&r)?.state;
-            r.expire(self.now);
-            if self.now >= r.deadline && prev == TaskState::Pending {
-                prop_assert_eq!(
-                    view(&r)?.state,
-                    TaskState::Done(Outcome::Failed(Cause::Expired))
-                );
-                self.persist(r)?;
-            } else {
-                prop_assert_eq!(view(&r)?.state, prev);
-            }
-        }
-        Ok(())
+                CallId(4)
+            },
+            &self.session,
+            Report {
+                author: author(),
+                id: TaskId::from_bytes([1; 16]),
+                state,
+                detail,
+            },
+        );
     }
     fn step(&mut self, op: u8, a: u16, b: u16) -> Check {
-        let pick = |len: usize| usize::from(a) % len.max(1);
         match op {
-            0 => self.create(u64::from(a) * 4),
-            1 => {
-                if let Some((q, deadline)) = self.calls.get(pick(self.calls.len())).cloned() {
-                    self.deliver(&q, deadline.saturating_sub(self.now + u64::from(b) * 8))?;
-                }
-            }
-            2 => self.answer(pick(self.answers.len()))?,
-            3 => {
-                if !self.answers.is_empty() {
-                    self.answers.remove(pick(self.answers.len()));
-                }
-            }
-            4 | 5 => {
-                if !self.notices.is_empty() {
-                    let k = pick(self.notices.len());
-                    if op == 4 {
-                        self.observe(ok(self.notices.get(k).cloned().ok_or("notice"))?)?;
+            0..=2 => {
+                let n = u64::from(op) + 1;
+                if let Some(request) = self.requests.remove(&n) {
+                    if n == 3 {
+                        self.a.handle_event(at(1), request);
                     } else {
-                        self.notices.remove(k);
+                        self.o.handle_event(at(1), request);
                     }
                 }
             }
-            6 => self.report(
-                pick(self.owned.len()),
-                TaskState::Running,
-                vec![ok(u8::try_from(b % 4))?],
-            )?,
-            7 => {
-                let end = match b % 3 {
-                    0 => Outcome::Ok,
-                    1 => Outcome::Failed(Cause::Application),
-                    _ => Outcome::Cancelled,
-                };
-                self.report(pick(self.owned.len()), TaskState::Done(end), Vec::new())?;
-            }
-            8 => {
-                if let Some((q, _)) = self.calls.get(pick(self.calls.len())) {
-                    let cancel = Request {
-                        op: CANCEL,
-                        id: q.id.clone(),
-                        ..Request::default()
-                    };
-                    self.deliver(&cancel, 0)?;
+            3..=5 => {
+                let n = u64::from(op) - 2;
+                if let Some(reply) = self.answers.remove(&n) {
+                    if n == 3 {
+                        self.o.handle_event(at(1), reply);
+                    } else {
+                        self.a.handle_event(at(1), reply);
+                    }
                 }
             }
-            9 => {
-                let event = match b % 3 {
-                    0 => MessagingEvent::Restarted(author()),
-                    1 => MessagingEvent::Unreachable(author()),
-                    _ => MessagingEvent::Reachable(author()),
-                };
-                self.engine.handle_event(at(self.now), event);
-                for r in self.owned.values_mut() {
-                    let restored = ok(Record::decode(r.encode_to_vec().as_slice()))?;
-                    prop_assert_eq!(&restored, &*r);
-                    *r = restored;
-                }
+            6 if self.accepted
+                && !self.ended
+                && !self.cancelled
+                && !self.requests.contains_key(&2) =>
+            {
+                self.a.cancel(
+                    at(1),
+                    CallId(2),
+                    self.a
+                        .tasks()
+                        .first()
+                        .ok_or_else(|| TestCaseError::fail("no call"))?
+                        .key(),
+                );
             }
-            10 => {
-                ok(self
-                    .engine
-                    .publish_entity(at(self.now), entity(u64::from(b % 64) * 1000 + 1)?))?;
+            7 if self.offers > 0 && !self.cancelled => {
+                self.report(TaskState::Running, a.to_le_bytes().to_vec());
             }
-            _ => self.advance(u64::from(a % 30_000))?,
+            8 | 9 if !self.notes.is_empty() => self.a.handle_event(
+                at(1),
+                self.notes
+                    .get(usize::from(b) % self.notes.len())
+                    .ok_or_else(|| TestCaseError::fail("no note"))?
+                    .clone(),
+            ),
+            10 => self
+                .a
+                .handle_event(at(1), MessagingEvent::Unreachable(owner())),
+            _ => self
+                .a
+                .handle_event(at(1), MessagingEvent::Reachable(owner())),
         }
-        Ok(())
+        self.drain()
     }
     fn heal(&mut self) -> Check {
-        ok(self.engine.publish_entity(at(self.now), entity(600_000)?))?;
-        for (q, deadline) in self.calls.clone() {
-            let id = ok(q.task_id())?;
-            self.deliver(&q, deadline.saturating_sub(self.now))?;
-            self.deliver(&q, deadline.saturating_sub(self.now))?;
-            let cancel = Request {
-                op: CANCEL,
-                id: q.id.clone(),
-                ..Request::default()
-            };
-            self.deliver(&cancel, 0)?;
-            let mut r = ok(self
-                .owned
-                .get(&id)
-                .cloned()
-                .ok_or("no task after successful Run"))?;
-            if !view(&r)?.state.is_done() {
-                prop_assert!(r.cancelled);
-                ok(r.update(TaskState::Done(Outcome::Cancelled), vec![]))?;
-                self.persist(r)?;
-            }
-            self.deliver(
-                &Request {
-                    op: GET,
-                    id: q.id,
-                    ..Request::default()
-                },
-                0,
-            )?;
+        for op in [0, 3, 7, 8, 6, 1, 2, 4, 5, 9] {
+            self.step(op, 0, 0)?;
         }
-        for k in (0..self.answers.len()).rev() {
-            self.answer(k)?;
-        }
-        for note in self.notices.clone() {
-            self.observe(note)?;
-        }
-        prop_assert_eq!(&self.observed, &self.owned);
-        prop_assert_eq!(self.owned.len(), self.calls.len());
-        for r in self.owned.values() {
-            prop_assert!(view(r)?.state.is_done());
-        }
+        prop_assert_eq!(self.offers, 1);
+        prop_assert!(self.accepted && self.cancelled && self.ended && self.receipts == 1);
+        prop_assert!(self.requests.is_empty() && self.answers.is_empty());
+        prop_assert_eq!(self.a.task_timeout(), None);
+        prop_assert_eq!(self.o.task_timeout(), None);
         Ok(())
     }
 }
@@ -341,8 +317,10 @@ fn an_owner_holds_a_task_that_ended_while_its_create_can_still_arrive() -> Check
     let mut m = Model::new()?;
     for (op, a, b) in [
         (0, 18_515, 0),
-        (1, 0, 1),
+        (3, 0, 0),
         (6, 0, 0),
+        (1, 0, 1),
+        (2, 0, 0),
         (7, 0, 0),
         (11, 29_999, 0),
         (11, 29_999, 0),

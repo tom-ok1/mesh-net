@@ -19,13 +19,15 @@ use coordination_node::{
     Pattern, RuntimeError, StartedOn, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
     encode_body,
 };
-use coordination_proto::lifecycle::{Fault, PREFIX, Record};
-use coordination_proto::wire::{Create, Entity, Message};
+use coordination_proto::wire::{Entity, Message};
+use coordination_proto::{
+    Fault,
+    protocol::{FEEDBACK, Request},
+};
 use members::id as node_id;
 use messaging_link_memory::Air;
 use messaging_node::{Config, start_with_static};
 use model_testkit::capture::{Capture, EventSeen, Seen, SpanSeen};
-use prost::Message as _;
 use tokio::sync::mpsc;
 use tracing::Level;
 
@@ -63,10 +65,9 @@ fn start(
     trust: &[[u8; 32]],
     dial: &[[u8; 32]],
 ) -> TestResult<StartedOn> {
-    Ok(coordination_node::start_on(
-        mesh_node(air, seed, trust, dial)?,
-        coordination_node::MemoryTaskStore::default(),
-    )?)
+    Ok(coordination_node::start_on(mesh_node(
+        air, seed, trust, dial,
+    )?)?)
 }
 
 /// The messaging node of [`start`], without coordination.
@@ -319,15 +320,19 @@ async fn follow(capture: &Capture, bytes: &Bytes<'_>) -> TestResult<Followed> {
         ma.entities::<Pump>(&Pattern::topic(id.topic())).await?;
 
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma
-            .create_task_raw(new_task(&id, Duration::from_secs(30), bytes.spec))
-            .await?;
-        let offered = tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
-            .await?
-            .ok_or("the agent stopped")?;
-        assert_eq!(offered.id, task.id);
+        let task = start_task(
+            &ma,
+            &mut server,
+            new_task(&id, Duration::from_secs(30), bytes.spec),
+        )
+        .await?;
         server
-            .update(task.id, TaskState::Running, bytes.detail.to_vec())
+            .report(
+                task.author,
+                task.id,
+                TaskState::Running,
+                bytes.detail.to_vec(),
+            )
             .await?;
         task_event(
             &mut watch,
@@ -338,7 +343,9 @@ async fn follow(capture: &Capture, bytes: &Bytes<'_>) -> TestResult<Followed> {
         .await?
         .ok_or("the author never saw the task run")?;
         let done = TaskState::Done(Outcome::Ok);
-        server.update(task.id, done, bytes.result.to_vec()).await?;
+        server
+            .report(task.author, task.id, done, bytes.result.to_vec())
+            .await?;
         let at_owner_done = capture.seen();
         task_event(
             &mut watch,
@@ -404,12 +411,9 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
         let (_subscription, mut server) = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
 
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma.create_task_raw(new_task(&id, DEADLINE, mark)).await?;
-        tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
-            .await?
-            .ok_or("the agent stopped")?;
+        let task = start_task(&ma, &mut server, new_task(&id, DEADLINE, mark)).await?;
         server
-            .update(task.id, TaskState::Running, mark.to_vec())
+            .report(task.author, task.id, TaskState::Running, mark.to_vec())
             .await?;
         task_event(
             &mut watch,
@@ -425,24 +429,18 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
         }
 
         let (author, unheld) = (ma.node_id(), TaskId::from_bytes([0x5a; 16]));
-        let forged = |task| -> TestResult<Vec<u8>> {
-            let mut record = Record::pending(
-                Create {
-                    task,
-                    author,
-                    owner: mc.node_id(),
-                    assignee: id.clone(),
-                    kind: START,
-                    spec: mark.to_vec(),
-                },
-                60_000,
-                60_000,
-            )?;
-            record.update(TaskState::Running, Vec::new())?;
-            record.update(TaskState::Done(Outcome::Ok), mark.to_vec())?;
-            let mut bytes = PREFIX.to_vec();
-            bytes.extend(record.encode_to_vec());
-            Ok(bytes)
+        let forged = |task: TaskId| {
+            Request {
+                op: FEEDBACK,
+                id: task.as_bytes().to_vec(),
+                entity: id.to_string(),
+                kind: 0,
+                spec: mark.to_vec(),
+                session: 1,
+                state: 1,
+                sequence: 4,
+            }
+            .encode_packet()
         };
         let entity = Message::Entity(Entity {
             kind: PUMP,
@@ -607,8 +605,8 @@ async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner()
                 Some("pump-c")
             ]
         );
-        assert_eq!(states(seen, at), wanted, "on {node}");
         if node == &author {
+            assert_eq!(states(seen, at), wanted);
             let (request, _) = only(requests_of(seen, node, task))?;
             assert_eq!(seen.spans[request].parent, Some(at), "on {node}");
             assert_eq!(
@@ -616,7 +614,8 @@ async fn a_task_through_a_relay_is_one_span_on_its_author_and_one_on_its_owner()
                 vec![(Level::DEBUG, Some("create"), Some(request))]
             );
         } else {
-            assert!(requests_of(seen, node, task).is_empty());
+            assert_delivery(seen, node, task)?;
+            assert!(states(seen, at).is_empty());
             assert!(made_for(seen, at).is_empty());
         }
         assert!(span.closed);
@@ -693,12 +692,12 @@ async fn the_authors_span_closes_at_the_final_state_and_the_owners_once_its_done
 
     let seen = &followed.at_owner_done;
     let (at, span) = only(task_spans(seen, &owner, task))?;
-    assert_eq!(
-        states(seen, at).last(),
-        Some(&(Level::INFO, Some("done"), Some("ok")))
+    assert!(states(seen, at).is_empty());
+    assert_delivery(seen, &owner, task)?;
+    assert!(
+        span.closed,
+        "the owner's offer span outlived the acknowledgement"
     );
-    assert!(requests_of(seen, &owner, task).is_empty());
-    assert!(span.closed, "the owner's task span outlived its commit");
     assert!(
         seen.events_saying("notification sent")
             .any(|e| node_in(seen, e.span, "node") == Some(owner.as_str()))
@@ -715,7 +714,7 @@ async fn the_authors_span_closes_at_the_final_state_and_the_owners_once_its_done
         &followed.after,
     ] {
         let (_, span) = only(task_spans(seen, &owner, task))?;
-        assert!(requests_of(seen, &owner, task).is_empty());
+        assert_delivery(seen, &owner, task)?;
         assert!(span.closed, "the owner's task span reopened after Done");
     }
     Ok(())
@@ -734,13 +733,9 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
         let (_subscription, mut server) = until_seen(&ma, &mc, &id, &pump(), DEADLINE).await?;
 
         let (_, mut at_author) = ma.watch_tasks().await?;
-        let (_, mut at_owner) = mc.watch_tasks().await?;
-        let task = ma.create_task_raw(new_task(&id, DEADLINE, b"")).await?;
-        tokio::time::timeout(Duration::from_secs(10), next_offer(&mut server))
-            .await?
-            .ok_or("the agent stopped")?;
+        let task = start_task(&ma, &mut server, new_task(&id, DEADLINE, b"")).await?;
         server
-            .update(task.id, TaskState::Running, Vec::new())
+            .report(task.author, task.id, TaskState::Running, Vec::new())
             .await?;
         task_event(
             &mut at_author,
@@ -750,13 +745,15 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
         )
         .await?
         .ok_or("the author never saw the task run")?;
-        ma.cancel_task(task.key()).await?;
+        cancel(&ma, &mut server, &task).await?;
         let asked = |e: &Event| matches!(e, Event::TaskCancelRequested(_));
-        task_event(&mut at_owner, task.id, Duration::from_secs(10), asked)
+        task_event(&mut at_author, task.id, Duration::from_secs(10), asked)
             .await?
-            .ok_or("the owner was never asked to cancel")?;
+            .ok_or("the author did not observe the accepted cancel")?;
         let cancelled = TaskState::Done(Outcome::Cancelled);
-        server.update(task.id, cancelled, Vec::new()).await?;
+        server
+            .report(task.author, task.id, cancelled, Vec::new())
+            .await?;
         task_event(
             &mut at_author,
             task.id,
@@ -791,15 +788,13 @@ async fn a_cancel_is_requested_inside_the_span_of_its_task() -> TestResult {
     assert_eq!(seen.spans[cancel].parent, Some(at));
     assert_eq!(seen.spans[cancel].field("channel"), None);
     let cancelled = (Level::INFO, Some("done"), Some("cancelled"));
-    for (node, at) in [
-        (&author, at),
-        (&owner, only(task_spans(&seen, &owner, &task))?.0),
-    ] {
-        let asked = only(inside(&seen, at, "task cancel requested"))?;
-        assert_eq!(asked.level, Level::INFO, "on {node}");
-        assert_eq!(states(&seen, at).last(), Some(&cancelled), "on {node}");
-        assert!(seen.spans[at].closed, "on {node}");
-    }
+    let asked = only(inside(&seen, at, "task cancel requested"))?;
+    assert_eq!(asked.level, Level::INFO);
+    assert_eq!(states(&seen, at).last(), Some(&cancelled));
+    assert_delivery(&seen, &owner, &task)?;
+    let (at, offered) = only(task_spans(&seen, &owner, &task))?;
+    assert!(offered.closed);
+    assert!(states(&seen, at).is_empty());
     assert!(span.closed);
     Ok(())
 }
@@ -820,13 +815,13 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         let (_, mut watch) = ma.watch_tasks().await?;
         air.set_range(station(SA), station(SC), false);
         let run = || {
-            ma.run_owned(
+            ma.run_and_follow(
                 mc.node_id(),
                 Some(task_id),
                 new_task(&id, Duration::from_secs(5), b""),
             )
         };
-        assert_eq!(run().await, Err(Fault::Timeout));
+        assert_eq!(run().await.map(drop), Err(Fault::Timeout));
         assert!(ma.tasks().await?.is_empty());
         assert!(mc.tasks().await?.is_empty());
         let at_timeout = capture.seen();
@@ -839,14 +834,12 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         {
             pass(PROBE).await;
         }
-        let task = run().await?.view().ok_or("missing task")?;
+        let (task, offer) = tokio::join!(run(), next_offer(&mut server));
+        let task = task?.view().clone();
         assert_eq!(task.id, task_id);
-        assert_eq!(
-            next_offer(&mut server).await.ok_or("missing offer")?.id,
-            task_id
-        );
+        assert_eq!(offer.ok_or("missing offer")?.id, task_id);
         server
-            .update(task.id, TaskState::Running, Vec::new())
+            .report(task.author, task.id, TaskState::Running, Vec::new())
             .await?;
         task_event(
             &mut watch,
@@ -856,10 +849,12 @@ async fn a_lost_task_warns_inside_its_span_and_the_span_closes() -> TestResult {
         )
         .await?
         .ok_or("not running")?;
-        ma.cancel_task(task.key()).await?;
+        cancel(&ma, &mut server, &task).await?;
         let at_cancel = capture.seen();
         let cancelled = TaskState::Done(Outcome::Cancelled);
-        server.update(task.id, cancelled, Vec::new()).await?;
+        server
+            .report(task.author, task.id, cancelled, Vec::new())
+            .await?;
         task_event(
             &mut watch,
             task.id,
@@ -926,18 +921,15 @@ fn check_retry_spans(
     }
 
     let (at, span) = only(task_spans(seen, &owner, &task))?;
-    assert!(requests_of(seen, &owner, &task).is_empty());
+    assert_delivery(seen, &owner, &task)?;
     assert!(made_for(seen, at).is_empty());
-    assert_eq!(
-        states(seen, at).last(),
-        Some(&(Level::INFO, Some("done"), Some("cancelled")))
-    );
+    assert!(states(seen, at).is_empty());
     assert!(span.closed);
     let spans = task_spans(seen, &author, &task);
     assert_eq!(spans.len(), 2);
     assert_eq!(
-        states(seen, spans.get(1).ok_or("missing retry span")?.0),
-        states(seen, at)
+        states(seen, spans.get(1).ok_or("missing retry span")?.0).last(),
+        Some(&(Level::INFO, Some("done"), Some("cancelled")))
     );
     assert!(spans.iter().all(|(_, span)| span.closed), "{spans:?}");
     Ok(())
@@ -1071,7 +1063,18 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
         node_in(seen, undecodable.span, "coordination"),
         Some(author.as_str())
     );
-    assert!(seen.events_saying("task state changed").count() >= 6);
+    let (at, _) = only(task_spans(seen, &author, &followed.task))?;
+    assert_eq!(
+        states(seen, at),
+        vec![
+            (Level::INFO, Some("pending"), None),
+            (Level::INFO, Some("running"), None),
+            (Level::INFO, Some("done"), Some("ok")),
+        ]
+    );
+    assert_eq!(seen.events_saying("task offered").count(), 1);
+    assert_eq!(seen.events_saying("task request made").count(), 2);
+    assert_delivery(seen, &owner, &followed.task)?;
 
     let hex: String = mark
         .iter()
@@ -1205,7 +1208,6 @@ mod link_local {
         let h = coordination_node::start(
             &MeshConfig::new(SH, members::MESH, members::issuer(), records.clone()),
             h_quic,
-            coordination_node::MemoryTaskStore::default(),
         )?;
         let mut l_quic = QuicConfig::new(any_port());
         l_quic.discovery = Discovery::Off;
@@ -1220,7 +1222,6 @@ mod link_local {
         let l = coordination_node::start(
             &MeshConfig::new(SL, members::MESH, members::issuer(), records),
             l_quic,
-            coordination_node::MemoryTaskStore::default(),
         )?;
         let runners = async {
             let (h, l) = tokio::join!(h.runner.run(), l.runner.run());
@@ -1269,10 +1270,7 @@ mod link_local {
             quic.interface_preference = interface_preference;
             let (started, local_addr) = messaging_node::start(&config, quic)?;
             Ok((
-                coordination_node::start_on(
-                    started.node,
-                    coordination_node::MemoryTaskStore::default(),
-                )?,
+                coordination_node::start_on(started.node)?,
                 local_addr.port(),
             ))
         };
@@ -1320,7 +1318,64 @@ async fn next_offer(
     server: &mut coordination_node::RawServer,
 ) -> Option<coordination_node::TaskView> {
     match server.next().await? {
-        coordination_node::AgentEvent::Offered(v) => Some(v),
+        coordination_node::AgentEvent::Start { task, request } => {
+            server.reply(request, true).await.ok()?;
+            Some(task)
+        }
         _ => None,
     }
+}
+
+fn assert_delivery(seen: &Seen, owner: &str, task: &str) -> TestResult {
+    let (request, span) = only(requests_of(seen, owner, task))?;
+    let delivery = span.parent.ok_or("missing delivery span")?;
+    assert_eq!(
+        made_for(seen, delivery),
+        vec![(Level::DEBUG, Some("done"), Some(request))]
+    );
+    assert!(span.closed);
+    assert!(
+        seen.spans
+            .get(delivery)
+            .ok_or("missing delivery span")?
+            .closed
+    );
+    Ok(())
+}
+
+async fn start_task(
+    author: &CoordinationHandle,
+    server: &mut coordination_node::RawServer,
+    new: NewTask,
+) -> TestResult<TaskView> {
+    let (result, offer) = tokio::join!(
+        author.create_task_raw(new),
+        tokio::time::timeout(Duration::from_secs(10), next_offer(server))
+    );
+    let task = result?;
+    assert_eq!(task.id, offer?.ok_or("no offer")?.id);
+    Ok(task)
+}
+
+async fn cancel(
+    author: &CoordinationHandle,
+    server: &mut coordination_node::RawServer,
+    task: &TaskView,
+) -> TestResult {
+    let (result, reply) = tokio::join!(author.cancel_task(task.key()), async {
+        let Some(coordination_node::AgentEvent::Cancel {
+            request,
+            author,
+            id,
+        }) = server.next().await
+        else {
+            return Err("no cancel".into());
+        };
+        assert_eq!((author, id), (task.author, task.id));
+        server.reply(request, true).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    reply?;
+    assert!(result?.cancel_requested);
+    Ok(())
 }

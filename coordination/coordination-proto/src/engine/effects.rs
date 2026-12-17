@@ -1,6 +1,6 @@
 use super::{
-    AgentEvent, AgentSessionId, CallId, EntityId, EntityRecord, Fault, RequestTag, StoreOp,
-    TaskKey, TaskView, UpdateError,
+    AgentEvent, AgentSessionId, CallId, EntityId, EntityRecord, Fault, RequestTag, TaskKey,
+    TaskView,
 };
 use crate::diagnostic::{Diagnostic, Tally};
 use model::{NodeId, Pattern, Topic};
@@ -16,7 +16,6 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    Store(StoreOp),
     Request {
         tag: RequestTag,
         payload: Vec<u8>,
@@ -28,11 +27,11 @@ pub enum Output {
     },
     Answer {
         call: CallId,
-        result: Result<Vec<crate::lifecycle::Record>, Fault>,
+        result: Result<TaskView, Fault>,
     },
-    Updated {
+    Progress {
         call: CallId,
-        result: Result<TaskView, UpdateError>,
+        result: Result<TaskView, Fault>,
     },
     RequestFailed(TaskKey),
     Subscribe(Pattern),
@@ -51,7 +50,10 @@ pub enum Output {
         author: NodeId,
         payload: Vec<u8>,
     },
-    Snapshot(crate::lifecycle::Record),
+    Delivered {
+        call: CallId,
+        result: Result<(), Fault>,
+    },
     StatusDropped {
         key: TaskKey,
         src: NodeId,

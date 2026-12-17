@@ -1,7 +1,5 @@
 use coordination_proto::wire::{Entity, Message};
-use coordination_proto::{
-    Cause, EntityKind, Event, Outcome, Output, StoreOp, StoreResult, TaskState,
-};
+use coordination_proto::{Cause, EntityKind, Event, Outcome, Output, TaskState};
 use model::NodeId;
 use proptest::prelude::*;
 
@@ -20,7 +18,7 @@ fn entity_bytes(version: u64) -> TestResult<Vec<u8>> {
 }
 
 fn state(code: u8) -> TaskState {
-    match code % 9 {
+    match code % 8 {
         0 => TaskState::Pending,
         1 => TaskState::Running,
         2 => TaskState::Done(Outcome::Ok),
@@ -28,8 +26,7 @@ fn state(code: u8) -> TaskState {
         4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
         5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
         6 => TaskState::Done(Outcome::Cancelled),
-        7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-        _ => TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
+        _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
     }
 }
 
@@ -65,45 +62,34 @@ proptest! {
     fn duplicated_and_reordered_statuses_never_move_a_task_backwards(
         statuses in proptest::collection::vec((0u8..9, any::<bool>(), 0u8..3, 0u8..3), 1..60),
     ) {
-        let mut held=pending().unwrap();
-        for (code, from_owner, detail,path) in statuses {
-            let mut next=pending().unwrap();
-            if code>0 { next.update(RUNNING,vec![detail]).unwrap(); }
-            if code==6 { next.cancel(); }
-            if code>1 { next.update(state(code),vec![detail]).unwrap(); }
-            let candidate=match path {0=>next,1=>read(&next).unwrap(),_=>restore(&next).unwrap()};
-            let old=held.clone();
-            let src=if from_owner { node(2) } else {node(3)};
-            if candidate.sent_to(src,node(1)) && held.precedes(&candidate) {held=candidate;}
-            prop_assert!(held.view().unwrap().state>=old.view().unwrap().state);
-            if !from_owner || old.view().unwrap().state.is_done() {
-                prop_assert_eq!(&held,&old);
-            }
-        }
-    }
+let mut e=active().unwrap();let mut rev=0;let mut latest=TaskState::Pending;
+for(code,from_owner,detail,path)in statuses{
+let seq=u64::from(detail)+1;let src=if from_owner{2}else{3};
+let mut q=update(seq,u32::from(code%8));if path==2{q.session=8;}
+if path==0{notify(&mut e,src,&q).unwrap();}else{deliver(&mut e,3,src,&q,100).unwrap();}
+let expected=state(code);
+let valid=from_owner&&!latest.is_done()&&seq>rev&&((path==0&&expected==RUNNING)||(path==1&&expected.is_done()&&expected!=CANCELLED));
+let out=outputs(&mut e);
+let updates=out.iter().filter_map(|o|if let Output::Progress{result:Ok(v),..}=o{Some(v)}else{None}).collect::<Vec<_>>();
+prop_assert_eq!(updates.len(),usize::from(valid));
+if valid{prop_assert!(expected>=latest);latest=expected;rev=seq;prop_assert_eq!(updates[0].state,latest);}
+prop_assert_eq!(e.task(key()).map(|v|(v.state,v.revision)),(!latest.is_done()).then_some((latest,rev)));
+}
+}
     #[test]
     fn a_timer_sends_no_notification_and_no_request_but_the_done_of_a_task_it_failed(
         ops in proptest::collection::vec((0u8..10,0u64..20_000),1..80),
     ) {
-        let mut task=pending().unwrap();
-        for (op,now) in ops {
-            if op==0 {task=pending().unwrap();}
-            if op==1 {task.cancel();}
-            if op==2 {let _=task.update(RUNNING,vec![]);}
-            let old=task.clone();
-            let mut e=coordination_proto::Engine::new(node(2),0,[0;32]);
-            if !old.view().unwrap().state.is_done(){e.restore_task(old.clone()).unwrap();}
-            e.handle_timeout(at(now));
-            task.expire(now);
-            if old.view().unwrap().state==TaskState::Pending && now>=old.deadline {
-                prop_assert_eq!(outputs(&mut e),[Output::Store(StoreOp::Put(task.clone()))]);
-                prop_assert_eq!(e.active_task(old.view().unwrap().id),Some(&old));
-                e.store_completed(at(now),StoreResult::Committed).unwrap();
-                prop_assert_eq!(task.view().unwrap().state,TaskState::Done(Outcome::Failed(Cause::Expired)));
-                prop_assert_eq!(task.revision,old.revision+1);
-                prop_assert_eq!(e.task(task.view().unwrap().key()),task.view());
-                prop_assert_eq!(outputs(&mut e).iter().filter(|o| matches!(o, Output::Notify{..})).count(),1);
-            }else{prop_assert!(outputs(&mut e).is_empty());prop_assert_eq!(&task,&old);}
-        }
-    }
+let mut e=starting().unwrap();let mut waiting=true;
+for(op,now)in ops{
+if op==0{e=starting().unwrap();waiting=true;}
+if op==1{e.handle_event(at(now),model::Event::Unreachable(node(2)));}
+if op==2{notify(&mut e,2,&update(1,1)).unwrap();outputs(&mut e);}
+e.handle_timeout(at(now));let out=outputs(&mut e);
+if waiting && now>=10_000{
+prop_assert_eq!(out,[Output::Answer{call:coordination_proto::CallId(1),result:Err(coordination_proto::Fault::Timeout)},Output::RequestFailed(key())]);waiting=false;
+}else{prop_assert!(out.is_empty());}
+prop_assert_eq!(e.task_timeout(),waiting.then_some(at(10_000)));
+}
+}
 }

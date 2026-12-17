@@ -9,8 +9,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use coordination_node::{
-    AgentEvent, Cause, CoordinationHandle, EntityId, EntityKind, Error, NewTask, Outcome,
-    RawServer, TaskKind, TaskState, TaskView, UpdateError,
+    AgentEvent, Cause, CoordinationHandle, EntityId, EntityKind, Error, Fault, NewTask, Outcome,
+    RawServer, TaskKind, TaskState, TaskView,
 };
 use messaging_link_memory::Air;
 use messaging_node::start_with_static;
@@ -32,10 +32,8 @@ where
     let air = Air::new();
     let (transport, _) = air.radio(usize::from(seed));
     let config = members::mesh_config([seed; 32], &[]);
-    let node = coordination_node::start_on(
-        start_with_static(&config, Vec::new(), transport)?.node,
-        coordination_node::MemoryTaskStore::default(),
-    )?;
+    let node =
+        coordination_node::start_on(start_with_static(&config, Vec::new(), transport)?.node)?;
     assert_eq!(node.node_id, members::id([seed; 32]));
     let handle = node.handle.clone();
     let runner = node.runner.run();
@@ -51,7 +49,10 @@ where
 
 async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
     match server.next().await {
-        Some(AgentEvent::Offered(task)) => Ok(task),
+        Some(AgentEvent::Start { task, request }) => {
+            server.reply(request, true).await?;
+            Ok(task)
+        }
         other => Err(format!("expected an offer, got {other:?}").into()),
     }
 }
@@ -79,28 +80,45 @@ async fn a_raw_server_is_offered_the_tasks_of_its_entity_only() -> TestResult {
         assert_eq!(record.entity.kind, PUMP);
         let mut other_server = m.serve_raw(&other, vec![FILL]).await?;
         other_server.publish(PUMP, LIFETIME, Vec::new()).await?;
-        let for_other = m.create_task_raw(fill(&other)).await?;
-        let for_pump = m.create_task_raw(fill(&pump)).await?;
-        let task = offered(&mut server).await?;
-        assert_eq!(task.id, for_pump.id);
+        let ((for_other, to_agent), (for_pump, task)) = tokio::join!(
+            async { tokio::join!(m.create_task_raw(fill(&other)), offered(&mut other_server)) },
+            async { tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut server)) }
+        );
+        let (task, to_agent) = (task?, to_agent?);
+        assert_eq!(task.id, for_pump?.id);
         assert_eq!(task.spec, b"two litres");
         let none = tokio::time::timeout(PROBE, server.next()).await;
         assert!(none.is_err(), "the server was offered {none:?}");
-        let to_agent = offered(&mut other_server).await?;
-        assert_eq!(to_agent.id, for_other.id);
-
+        assert_eq!(to_agent.id, for_other?.id);
         assert_eq!(
             server
-                .update(for_other.id, TaskState::Running, Vec::new())
-                .await
-                .map(drop),
-            Err(Error::Update(UpdateError::UnknownTask)),
-            "a server moved a task of another entity"
+                .report(
+                    to_agent.author,
+                    to_agent.id,
+                    TaskState::Done(Outcome::Ok),
+                    vec![]
+                )
+                .await,
+            Err(Error::Task(Fault::Forbidden))
         );
-        let running = server
-            .update(task.id, TaskState::Running, b"one litre".to_vec())
+        server
+            .report(
+                task.author,
+                task.id,
+                TaskState::Running,
+                b"one litre".to_vec(),
+            )
             .await?;
-        assert_eq!(running.state, TaskState::Running);
+        let running = loop {
+            if let Some(view) = m
+                .tasks()
+                .await?
+                .into_iter()
+                .find(|v| v.id == task.id && v.state == TaskState::Running)
+            {
+                break view;
+            }
+        };
         assert_eq!(running.detail, b"one litre");
         let again = m.serve_raw(&pump, vec![FILL]).await.map(drop);
         assert_eq!(again, Err(Error::AlreadyServed));
@@ -115,24 +133,45 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
         let pump = EntityId::new("pump")?;
         let mut server = m.serve_raw(&pump, vec![FILL]).await?;
         server.publish(PUMP, LIFETIME, Vec::new()).await?;
-        let created = m.create_task_raw(fill(&pump)).await?;
-        let task = offered(&mut server).await?;
-        server
-            .update(task.id, TaskState::Running, Vec::new())
-            .await?;
-        m.cancel_task(created.key()).await?;
-        assert_eq!(
-            server.next().await,
-            Some(AgentEvent::CancelRequested(created.id))
+        let (created, task) = tokio::join!(
+            m.run_and_follow(m.node_id(), None, fill(&pump)),
+            offered(&mut server)
         );
-        let ended = server
-            .update(
+        let (mut created, task) = (created?, task?);
+        assert_eq!(created.id(), task.id);
+        server
+            .report(task.author, task.id, TaskState::Running, vec![])
+            .await?;
+        let (cancel, reply) = tokio::join!(created.cancel(), async {
+            let Some(AgentEvent::Cancel {
+                request,
+                author,
+                id,
+            }) = server.next().await
+            else {
+                return Err("cancel missing".into());
+            };
+            assert_eq!((author, id), (task.author, task.id));
+            server.reply(request, true).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        });
+        reply?;
+        cancel?;
+        server
+            .report(
+                task.author,
                 task.id,
                 TaskState::Done(Outcome::Cancelled),
                 b"kept".to_vec(),
             )
             .await?;
+        assert_eq!(
+            created.try_next().await?.ok_or("no pending")?.state,
+            TaskState::Pending
+        );
+        let ended = created.try_next().await?.ok_or("no done")?;
         assert_eq!(ended.state, TaskState::Done(Outcome::Cancelled));
+        assert_eq!(ended.detail, b"kept");
         Ok(())
     })
     .await
@@ -147,13 +186,23 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         server.publish(PUMP, LIFETIME, b"on".to_vec()).await?;
         let mut client = m.task_client_raw(&pump).await?;
         client.ready(Some(PUMP), FILL).await?;
-        let mut task = client.create(FILL, LIFETIME, Vec::new()).await?;
-        let offer = offered(&mut server).await?;
+        let (task, offer) =
+            tokio::join!(client.create(FILL, LIFETIME, vec![]), offered(&mut server));
+        let (mut task, offer) = (task?, offer?);
         server
-            .update(offer.id, TaskState::Running, Vec::new())
+            .report(offer.author, offer.id, TaskState::Running, vec![])
             .await?;
+        assert_eq!(
+            task.next().await.ok_or("missing acceptance")?.state,
+            TaskState::Pending
+        );
+        assert_eq!(
+            task.next().await.ok_or("missing feedback")?.state,
+            TaskState::Running
+        );
+        let stale = server.report(offer.author, offer.id, TaskState::Done(Outcome::Ok), vec![]);
         drop(server);
-
+        assert_eq!(stale.await, Err(Error::Task(Fault::Forbidden)));
         assert_eq!(
             m.tasks()
                 .await?
@@ -173,28 +222,16 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         assert_eq!(record.entity.body, b"on");
 
         let mut later = m.serve_raw(&pump, vec![FILL]).await?;
-        let Some(AgentEvent::Recover(recovered)) = later.next().await else {
-            return Err("no recovery on reconnect".into());
-        };
-        assert_eq!(recovered.id, offer.id);
-        assert_eq!(recovered.state, TaskState::Running);
-        let failed = TaskState::Done(Outcome::Failed(Cause::RecoveryFailed));
-        later.update(offer.id, failed, Vec::new()).await?;
-        let mut last = None;
-        while let Some(view) = task.next().await {
-            last = Some(view);
-        }
-        assert_eq!(last.ok_or("the task was never seen")?.state, failed);
-        let refused = later
-            .update(offer.id, TaskState::Done(Outcome::Ok), Vec::new())
-            .await
-            .map(drop);
-        assert!(
-            matches!(
-                refused,
-                Err(Error::Update(UpdateError::InvalidTransition { .. }))
-            ),
-            "{refused:?}"
+        assert!(tokio::time::timeout(PROBE, later.next()).await.is_err());
+        let failed = TaskState::Done(Outcome::Failed(Cause::Application));
+        assert_eq!(
+            later.report(offer.author, offer.id, failed, vec![]).await,
+            Err(Error::Task(Fault::Forbidden))
+        );
+        assert!(tokio::time::timeout(PROBE, task.try_next()).await.is_err());
+        assert_eq!(
+            m.tasks().await?.first().ok_or("missing call")?.state,
+            TaskState::Running
         );
         Ok(())
     })
@@ -225,14 +262,18 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
         let record = client.ready(Some(PUMP), FILL).await?;
         assert_eq!(record.entity.accepts, vec![FILL]);
 
-        let mut task = client.create(FILL, LIFETIME, b"spec".to_vec()).await?;
+        let (task, offer) = tokio::join!(
+            client.create(FILL, LIFETIME, b"spec".to_vec()),
+            offered(&mut server)
+        );
+        let (mut task, offer) = (task?, offer?);
         assert_eq!(task.view().spec, b"spec");
         let first = task.next().await.ok_or("no first view")?;
         assert_eq!(first.state, TaskState::Pending);
-        let offer = offered(&mut server).await?;
+
         assert_eq!(offer.id, task.id());
         server
-            .update(offer.id, TaskState::Running, b"half".to_vec())
+            .report(offer.author, offer.id, TaskState::Running, b"half".to_vec())
             .await?;
         let running = task.next().await.ok_or("no RUNNING view")?;
         assert_eq!(
@@ -240,7 +281,12 @@ async fn a_raw_task_client_waits_for_a_record_that_accepts_the_kind_then_follows
             (TaskState::Running, b"half".to_vec())
         );
         server
-            .update(offer.id, TaskState::Done(Outcome::Ok), b"full".to_vec())
+            .report(
+                offer.author,
+                offer.id,
+                TaskState::Done(Outcome::Ok),
+                b"full".to_vec(),
+            )
             .await?;
         let done = task.next().await.ok_or("no DONE view")?;
         assert_eq!(
@@ -263,157 +309,49 @@ async fn closing_a_server_returns_pending_work_to_agents_and_the_next_server() -
             m.serve_raw(&pump, vec![FILL]).await,
             Err(Error::AlreadyServed)
         ));
-        let task = m.create_task_raw(fill(&pump)).await?;
-        assert_eq!(offered(&mut server).await?.id, task.id);
-        assert!(tokio::time::timeout(PROBE, server.next()).await.is_err());
+        let mut pending=Box::pin(m.create_task_raw(fill(&pump)));
+        let task=tokio::select!{
+            result=&mut pending=>return Err(format!("premature acceptance {result:?}").into()),
+            event=server.next()=>match event{Some(AgentEvent::Start{task,..})=>task,_=>return Err("missing start".into())}
+        };
         drop(server);
-        assert!(
-            m.tasks()
-                .await?
-                .iter()
-                .any(|v| v.id == task.id && v.state == TaskState::Pending)
-        );
-        let mut intermediate = m.serve_raw(&pump, vec![FILL]).await?;
-        assert_eq!(offered(&mut intermediate).await?.id, task.id);
-        drop(intermediate);
-        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
-        assert_eq!(offered(&mut replacement).await?.id, task.id);
-        assert!(
-            tokio::time::timeout(PROBE, replacement.next())
-                .await
-                .is_err()
-        );
+        assert_eq!(pending.await,Err(Error::Task(Fault::Unavailable)));
+        assert!(m.tasks().await?.is_empty());
+        let mut replacement=m.serve_raw(&pump,vec![FILL]).await?;
+        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
+        replacement.publish(PUMP,LIFETIME,vec![]).await?;
+        let (retry,offer)=tokio::join!(m.create_task_raw(fill(&pump)),offered(&mut replacement));
+        let offer=offer?;
+        assert_eq!(retry?.id,offer.id);
+        assert_ne!(task.id,offer.id);
+        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
         Ok(())
-    })
-    .await
-}
-
-use coordination_node::{MemoryTaskStore, NodeId, Record, StoreError, TaskId, TaskStore};
-use std::sync::Arc;
-use tokio::sync::Notify;
-
-struct GatedStore {
-    inner: MemoryTaskStore,
-    entered: Arc<Notify>,
-    resume: Arc<Notify>,
-}
-
-impl TaskStore for GatedStore {
-    async fn get(&self, id: TaskId) -> Result<Option<Record>, StoreError> {
-        self.inner.get(id).await
-    }
-    async fn put(&mut self, r: &Record) -> Result<(), StoreError> {
-        if r.view().is_some_and(|v| v.state == TaskState::Running) {
-            self.entered.notify_one();
-            self.resume.notified().await;
-        }
-        self.inner.put(r).await
-    }
-    async fn list(
-        &self,
-        e: &EntityId,
-        after: Option<TaskId>,
-        limit: usize,
-    ) -> Result<Vec<Record>, StoreError> {
-        self.inner.list(e, after, limit).await
-    }
-    async fn load_active(&self, owner: NodeId) -> Result<Vec<Record>, StoreError> {
-        self.inner.load_active(owner).await
-    }
+    }).await
 }
 
 #[tokio::test(start_paused = true)]
-async fn blocked_start_allows_mesh_publish_and_replacement_only_recovers_after_commit() -> TestResult
-{
-    let air = Air::new();
-    let (radio, _) = air.radio(51);
-    let (peer, _) = air.radio(52);
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let db = MemoryTaskStore::default();
-    let owner = coordination_node::start_on(
-        start_with_static(&members::mesh_config([51; 32], &[[52; 32]]), vec![], radio)?.node,
-        GatedStore {
-            inner: db.clone(),
-            entered: entered.clone(),
-            resume: resume.clone(),
-        },
-    )?;
-    let reader = coordination_node::start_on(
-        start_with_static(&members::mesh_config([52; 32], &[[51; 32]]), vec![51], peer)?.node,
-        MemoryTaskStore::default(),
-    )?;
-    let m = owner.handle;
-    let body = async {
-        let pump = EntityId::new("pump")?;
-        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
-        server.publish(PUMP, LIFETIME, vec![]).await?;
-        let task = m.create_task_raw(fill(&pump)).await?;
-        assert_eq!(offered(&mut server).await?.id, task.id);
-        tokio::select! {
-            result=server.update(task.id,TaskState::Running,vec![])=>return Err(format!("premature grant {result:?}").into()),
-            ()=entered.notified()=>{}
-        }
-        drop(server);
-        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
-        let id = EntityId::new("independent")?;
-        let (_, mut changes) = reader
-            .handle
-            .subscribe(coordination_node::Pattern::topic(id.topic()))
-            .await?;
-        loop {
-            m.publish_entity_raw(coordination_node::NewEntity {
-                id: id.clone(),
-                kind: PUMP,
-                lifetime: LIFETIME,
-                accepts: vec![],
-                live: true,
-                body: vec![5],
-            })
-            .await?;
-            if let Ok(Some(coordination_node::Event::EntityChanged(r))) =
-                tokio::time::timeout(PROBE, changes.next()).await
-            {
-                assert_eq!(r.entity.body, [5]);
-                break;
-            }
-        }
-        assert!(
-            tokio::time::timeout(PROBE, replacement.next())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            db.get(task.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .view()
-                .unwrap()
-                .state,
-            TaskState::Pending
-        );
-        assert_eq!(m.tasks().await?[0].state, TaskState::Pending);
-        resume.notify_one();
-        let Some(AgentEvent::Recover(view)) = replacement.next().await else {
-            return Err("expected Recover".into());
+async fn pending_start_allows_publish_and_only_the_current_agent_can_reply() -> TestResult {
+    on_one_node(96,|m|async move{
+        let pump=EntityId::new("pump")?;
+        let other=EntityId::new("other")?;
+        let mut server=m.serve_raw(&pump,vec![FILL]).await?;
+        server.publish(PUMP,LIFETIME,vec![]).await?;
+        let mut start=Box::pin(m.create_task_raw(fill(&pump)));
+        let request=tokio::select!{
+            result=&mut start=>return Err(format!("premature grant {result:?}").into()),
+            offer=server.next()=>match offer{Some(AgentEvent::Start{request,..})=>request,_=>return Err("missing request".into())}
         };
-        assert_eq!((view.id, view.state), (task.id, TaskState::Running));
-        assert_eq!(
-            db.get(task.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .view()
-                .unwrap()
-                .state,
-            TaskState::Running
-        );
-        Ok::<(), Box<dyn std::error::Error>>(())
-    };
-    tokio::select! {
-        result=owner.runner.run()=>Err(format!("owner stopped: {result:?}").into()),
-        result=reader.runner.run()=>Err(format!("reader stopped: {result:?}").into()),
-        result=tokio::time::timeout(DEADLINE,body)=>result?,
-    }
+        let peer=m.serve_raw(&other,vec![FILL]).await?;
+        let record=peer.publish(PUMP,LIFETIME,b"online".to_vec()).await?;
+        assert!(m.entities_raw().await?.contains(&record));
+        assert_eq!(peer.reply(request,true).await,Err(Error::Task(Fault::Forbidden)));
+        assert!(tokio::time::timeout(PROBE,&mut start).await.is_err());
+        server.reply(request,false).await?;
+        assert_eq!(start.await,Err(Error::Task(Fault::Rejected)));
+        assert_eq!(server.reply(request,true).await,Err(Error::Task(Fault::Missing)));
+        drop(server);
+        let mut replacement=m.serve_raw(&pump,vec![FILL]).await?;
+        assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
+        Ok(())
+    }).await
 }

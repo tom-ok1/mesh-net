@@ -41,58 +41,36 @@ so an application given only the first cannot read the node's links, routes, lin
 state, peers, counts or log; `GetNode` still tells it which nodes are adjacent and
 which the node reaches.
 
-The entity owner stores tasks indefinitely in `<seed-file>.<mesh-id>.tasks.redb`.
-Keep the directory private and writable, with enough space for specifications
-and results. Use a distinct seed file per running daemon. Moving the seed
-without its database starts an empty task history.
+### Task calls
 
-Rust callers pass a `TaskStore` to `coordination_node::start` or `start_on`.
-Use `RedbTaskStore::open(path)?` for persistence, as meshd and the DDIL
-process harness do. Tests can pass `MemoryTaskStore::default()`. To simulate
-a restart, keep a clone and pass it to the replacement node.
-Use one writer per owner. Both stores run the same protocol and state transitions.
+Use `Call` for a single result or `RunTask` to also receive acceptance
+(`PENDING`) and optional progress (`RUNNING`). Both finish with `DONE`.
+Feedback can be skipped. An application failure is a result with outcome
+`FAILED`. Rejection and communication failures are RPC errors.
 
-Use `serve_raw` or the typed `serve` builder to publish an entity that accepts tasks.
-Only the current Serve session can publish its capabilities or update its work.
-Closing it withdraws those capabilities. A replacement receives pending offers
-and separate recovery events for running work.
+On the serving side, open `Serve` and publish the entity periodically.
+Answer each `Start` or `CancelRequested` with a `Reply` echoing its
+`request` and setting `accepted`. After accepting a start, send zero or
+more progress reports and one completion. Each `Report` carries the
+task ID, author node, state (including the final outcome) and detail.
+Use distinct `request_id` values to correlate replies, reports and publishes
+with their acknowledgements or refusals. A completion acknowledgement
+means the author's daemon received the result. A feedback acknowledgement
+only confirms local submission.
 
-The owner awaits one store operation at a time while the node keeps processing
-entity and mesh events. The runner loads active tasks before servicing requests.
-On restart it checkpoints a new feedback generation for each running task
-so a delayed notification cannot restore stale progress. A load or checkpoint
-failure ends the runner. Once started, the node reports store failures to
-the affected caller. Automatic expiration has no caller. If its write fails,
-the owner retries after one second. Until the write succeeds the task cannot
-start and requests for it return a storage error. Other work can continue.
-redb transactions run on supervised blocking threads.
-A custom `TaskStore` must return nonblocking, Send futures and commit a record and its entity index atomically in
-`put`, return records in ascending task ID order after the exclusive cursor in
-`list`, and reject another owner's data in `load_active`.
-Use `view.key()` or `TaskKey { owner, id }` with `get_task`, `cancel_task`
-and `follow_task_raw`. Rust and gRPC followers query the original owner on
-lag and every five seconds without progress. Use `list_owned` for a page
-of records from the owner. The local `tasks()` snapshot includes
-active work and recent observations, with at most 1,024 finished records.
-Register `ServeBuilder::on_recover` alongside `on` to reconcile running tasks
-in a typed Rust server. If a replacement cannot decode a running task, it
-logs the problem and leaves the task running for a compatible session.
-A recovery handler can return `task.recovery_failed()` when reconciliation
-is impossible. A restart never invokes the normal handler again for
-a task already running. While the session is live, typed servers retry
-start and completion on a full owner queue or a storage error. Raw servers
-receive `UpdateError::Busy` or `UpdateError::Storage` and can retry the update.
+`wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
+one hour), and `timeout_ms` bounds the whole call after discovery
+(default one hour). Keep the owner and task ID for `CancelTask` on the
+author node while the call is live. Closing a stream or timing out does
+not stop application work. Only a final `CANCELLED` confirms cancellation.
 
-The first `RunTask` snapshot confirms the owner committed the task. To retry
-an ambiguous call, supply the same 16-byte task ID and creation parameters.
-Save the returned owner and ID for `GetTask`, `WatchTask` and `CancelTask`.
-`ListTasks` takes the owner and entity ID. Pass the last page's `next` as
-`after` until a page is empty. An author sees its own tasks; the owner sees all.
-
-Wait for `Updated(RUNNING)` before acting on an offer. On reconnect, reconcile
-each `Recover` with the application before acting. A disconnect leaves the
-task running. Feedback is volatile. Report `FAILED / RECOVERY_FAILED` when
-the application determines it cannot recover the outcome.
+The application owns execution, deduplication across calls, and any
+recovery. Omit the optional 16-byte ID to generate a fresh one. Never
+reuse an ID. Messaging suppresses retransmissions within a bounded
+in-memory window. Restarting a daemon loses that window and its live calls.
+Reconnect, open a new session and republish. A new session cannot complete
+old calls. There is no task database, history or automatic retry of
+application work. Reconcile ambiguous results before starting new work.
 
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full

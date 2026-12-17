@@ -8,16 +8,14 @@ mod members;
 mod timing;
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::Poll;
 use std::time::Duration;
 
 use coordination_node::{
-    Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error, Event,
-    Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind, TaskState,
-    TaskStep, TaskType, TypedTask, accepts, encode_body,
+    AgentEvent, Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error,
+    Event, Fault, Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
+    TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
 use messaging_node::{MeshConfig, start_with_static};
@@ -107,10 +105,7 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(
-        start_with_static(config, dial, transport)?.node,
-        coordination_node::MemoryTaskStore::default(),
-    )?;
+    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
     Ok((node, station))
 }
 
@@ -239,11 +234,10 @@ async fn feedback_then_a_result_arrive_typed_through_a_relay_and_a_cancel_ends_a
                 until(&mut held, done).await?,
                 Step::Done(Outcome::Cancelled, Filled::default())
             );
-            held.cancel().await?;
+            assert_eq!(held.cancel().await, Err(Error::Task(Fault::Missing)));
             assert_eq!(held.view.owner, mc.node_id());
-            let after = ma.get_task(held.view.key()).await?;
-            assert_eq!(after, held.view);
-
+            assert!(ma.tasks().await?.is_empty());
+            assert!(mc.tasks().await?.is_empty());
             assert!(keep_b.tasks().await?.is_empty(), "the relay held a task");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             Ok::<_, Box<dyn std::error::Error>>(())
@@ -278,26 +272,20 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
         assert_eq!(again, Err(Error::AlreadyServed));
 
         let seen = pump.publish(LIFETIME, &Pump { on: true }).await?;
-        let mut task = m
-            .create_task(
-                &seen,
-                LIFETIME,
-                &Fill {
-                    litres: 1,
-                    hold: true,
-                },
-            )
-            .await?;
-        tokio::select! {
-            () = tasks => return Err("the server stopped".into()),
-            r = until(&mut task, reported_level) => { r?; }
-        }
+        let mut task = tokio::select! {
+            ()=tasks=>return Err("the server stopped".into()),
+            task=async{
+                let mut task=m.create_task(&seen,LIFETIME,&Fill{litres:1,hold:true}).await?;
+                until(&mut task,reported_level).await?;
+                Ok::<_,Box<dyn std::error::Error>>(task)
+            }=>task?
+        };
         assert_eq!(task.view.state, TaskState::Running);
         assert_eq!(
             m.tasks().await?.first().ok_or("task missing")?.state,
             TaskState::Running
         );
-        m.cancel_task(task.view.key()).await?;
+        assert!(m.cancel_task(task.view.key()).await.is_err());
         let record = m.entities_raw().await?;
         assert!(
             record.iter().all(|r| r.entity.accepts.is_empty()),
@@ -306,18 +294,20 @@ async fn dropping_a_server_fails_the_task_its_handler_held_and_frees_the_entity(
         let (_, tasks) = m
             .serve::<Pump>(&id)
             .on::<Fill, _>(filler(gate, Arc::clone(&calls)))
-            .on_recover::<Fill, _>(|running: Running<Fill>| async move {
-                assert!(running.cancel_requested());
-                running.fail(None)
-            })
             .start()
             .await?;
         tokio::select! {
             () = tasks => return Err("the replacement server stopped".into()),
-            result = until(&mut task, done) => {
-                assert_eq!(result?, Step::Done(Outcome::Failed(Cause::Application), Filled::default()));
-            }
+            result = tokio::time::timeout(PROBE,task.next()) =>assert!(result.is_err())
         }
+        assert_eq!(
+            m.tasks()
+                .await?
+                .first()
+                .ok_or("missing active author")?
+                .state,
+            TaskState::Running
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         Ok(())
     })
@@ -336,22 +326,22 @@ async fn a_spec_that_does_not_decode_fails_without_calling_the_handler() -> Test
             .await?;
         pump.publish(LIFETIME, &Pump { on: true }).await?;
         let (_, mut watch) = m.watch_tasks().await?;
-        let raw = m
-            .create_task_raw(NewTask {
-                assignee: id.clone(),
-                kind: TaskKind::of::<Fill>(),
-                lifetime: LIFETIME,
-                spec: vec![0xff],
-            })
-            .await?;
         let ended = async {
+            let raw = m
+                .create_task_raw(NewTask {
+                    assignee: id.clone(),
+                    kind: TaskKind::of::<Fill>(),
+                    lifetime: LIFETIME,
+                    spec: vec![0xff],
+                })
+                .await?;
             loop {
                 match watch.next().await {
                     Some(Event::TaskChanged(v)) if v.id == raw.id && v.state.is_done() => {
-                        return Ok(v.state);
+                        return Ok::<_, Box<dyn std::error::Error>>(v.state);
                     }
                     Some(_) => {}
-                    None => return Err("stopped"),
+                    None => return Err("stopped".into()),
                 }
             }
         };
@@ -450,13 +440,11 @@ async fn a_result_whose_fields_are_all_default_is_seen_as_the_default_result() -
     .await
 }
 
-/// A DONE the engine wrote has no detail, which the author reads as
-/// the default result.
 #[tokio::test(start_paused = true)]
 async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult {
     on_one_node(86, |m| async move {
         let id = EntityId::new("pump")?;
-        let server = m.serve_raw(&id, vec![TaskKind::of::<Fill>()]).await?;
+        let mut server = m.serve_raw(&id, vec![TaskKind::of::<Fill>()]).await?;
         server
             .publish(
                 EntityKind::of::<Pump>(),
@@ -474,7 +462,25 @@ async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult
             litres: 3,
             hold: false,
         };
-        let mut task = m.create_task(&seen, Duration::from_secs(2), &fill).await?;
+        let (task, reply) =
+            tokio::join!(m.create_task(&seen, Duration::from_secs(2), &fill), async {
+                let Some(AgentEvent::Start { task, request }) = server.next().await else {
+                    return Err("no offer".into());
+                };
+                server.reply(request, true).await?;
+                server
+                    .report(
+                        task.author,
+                        task.id,
+                        TaskState::Done(Outcome::Failed(Cause::Expired)),
+                        vec![],
+                    )
+                    .await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            });
+        reply?;
+        let mut task = task?;
+
         assert_eq!(
             until(&mut task, done).await?,
             Step::Done(Outcome::Failed(Cause::Expired), Filled::default())
@@ -497,23 +503,17 @@ async fn hang(task: Running<Fill>) -> Finished<Fill> {
 async fn a_server_dropped_with_its_running_update_queued_leaves_no_task_running() -> TestResult {
     on_one_node(84, |m| async move {
         let id = EntityId::new("pump")?;
-        let (pump, mut tasks) = m.serve::<Pump>(&id).on::<Fill, _>(hang).start().await?;
-        let short = Duration::from_secs(2);
-        let seen = pump.publish(short, &Pump { on: true }).await?;
-        let fill = Fill {
-            litres: 1,
-            hold: false,
+        let (pump,tasks)=m.serve::<Pump>(&id).on::<Fill,_>(hang).start().await?;
+        let short=Duration::from_secs(2);
+        pump.publish(short,&Pump{on:true}).await?;
+        let mut task=tokio::select!{
+            ()=tasks=>return Err("server stopped".into()),
+            result=m.run_with_timeout(m.node_id(),None,NewTask{assignee:id,kind:TaskKind::of::<Fill>(),spec:Vec::new(),lifetime:short},short)=>result?,
         };
-        let mut task = m.create_task(&seen, short, &fill).await?;
-        let first = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut tasks).poll(cx))).await;
-        assert!(first.is_pending(), "the server stopped");
-        drop(tasks);
-        let ended = tokio::time::timeout(Duration::from_secs(10), until(&mut task, done)).await;
-        assert!(
-            ended.is_ok(),
-            "the task of the dropped server never ended: {:?}",
-            m.tasks().await?
-        );
+        assert_eq!(task.try_next().await?.ok_or("missing acceptance")?.state,TaskState::Pending);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10),task.try_next()).await?,Err(Fault::Timeout));
+        assert_eq!(task.try_next().await?,None);
+        assert!(m.tasks().await?.is_empty());
         Ok(())
     })
     .await
@@ -586,10 +586,7 @@ async fn a_typed_task_whose_owner_goes_out_of_range_steps_to_lost_and_on_to_done
                     .await
                     .is_err()
             );
-            assert_eq!(
-                mc.tasks().await?.first().ok_or("task missing")?.state,
-                TaskState::Done(Outcome::Ok)
-            );
+            assert!(mc.tasks().await?.is_empty());
             assert_eq!(
                 ma.tasks().await?.first().ok_or("task missing")?.state,
                 TaskState::Running

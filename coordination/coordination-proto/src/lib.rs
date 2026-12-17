@@ -1,7 +1,7 @@
 mod diagnostic;
 mod engine;
 
-pub use engine::lifecycle;
+pub use engine::protocol;
 mod typed;
 mod types;
 pub mod wire;
@@ -9,8 +9,8 @@ pub mod wire;
 pub use diagnostic::{Delivery, Diagnostic, EntityDrop};
 pub use engine::{
     AgentEvent, AgentSessionId, CallId, CancelError, Counters, CreateError, Engine, EntityRecord,
-    Event, NewEntity, NewTask, Output, PublishError, RequestTag, RequestTrace, StoreOp,
-    StoreResult, SubscribeError, TaskKey, TaskObservation, TaskView, UpdateError,
+    Event, Fault, NewEntity, NewTask, Output, PublishError, Report, RequestTag, RequestTrace,
+    SubscribeError, TaskKey, TaskView,
 };
 pub use model::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};

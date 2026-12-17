@@ -131,14 +131,13 @@ async fn task_event(
 }
 
 async fn offered(server: &mut coordination_node::RawServer, within: Duration) -> Option<TaskView> {
-    tokio::time::timeout(within, server.next())
-        .await
-        .ok()
-        .flatten()
-        .and_then(|e| match e {
-            coordination_node::AgentEvent::Offered(t) => Some(t),
-            _ => None,
-        })
+    match tokio::time::timeout(within, server.next()).await.ok()?? {
+        coordination_node::AgentEvent::Start { task, request } => {
+            server.reply(request, true).await.ok()?;
+            Some(task)
+        }
+        _ => None,
+    }
 }
 
 /// Runs `body` beside the runners, failing if a runner stops or `DEADLINE` passes.
@@ -179,8 +178,8 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
     };
     tokio::time::timeout(Duration::from_secs(30), linked).await??;
 
-    let c = coordination_node::start_on(mesh_c, coordination_node::MemoryTaskStore::default())?;
-    let a = coordination_node::start_on(mesh_a, coordination_node::MemoryTaskStore::default())?;
+    let c = coordination_node::start_on(mesh_c)?;
+    let a = coordination_node::start_on(mesh_a)?;
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
@@ -188,15 +187,14 @@ async fn a_route_known_before_coordination_starts_never_makes_a_running_task_los
         let (pump, _subscription, mut server) = until_seen(&ma, &mc, &id).await?;
 
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma
-            .create_task(&pump, LONG, &Start { litres: 3 })
-            .await?
-            .view;
-        offered(&mut server, Duration::from_secs(10))
-            .await
-            .ok_or("the owner was never offered the task")?;
+        let (task, offer) = tokio::join!(
+            ma.create_task(&pump, LONG, &Start { litres: 3 }),
+            offered(&mut server, Duration::from_secs(10))
+        );
+        let task = task?.view;
+        assert_eq!(task.id, offer.ok_or("no offer")?.id);
         server
-            .update(task.id, TaskState::Running, Vec::new())
+            .report(task.author, task.id, TaskState::Running, vec![])
             .await?;
         let running = task_event(
             &mut watch,
@@ -227,21 +225,26 @@ async fn a_task_beyond_the_open_channel_limit_is_lost_at_once() -> TestResult {
             model::ChannelId::from_bytes(u128::try_from(n)?.to_le_bytes()),
         )?;
     }
-    let a = coordination_node::start_on(author, coordination_node::MemoryTaskStore::default())?;
-    let c = coordination_node::start_on(owner, coordination_node::MemoryTaskStore::default())?;
+    let a = coordination_node::start_on(author)?;
+    let c = coordination_node::start_on(owner)?;
     let (ma, mc) = (a.handle.clone(), c.handle.clone());
     let runners = async { tokio::join!(a.runner.run(), c.runner.run()) };
     beside(runners, async {
         let id = EntityId::new("pump-c")?;
-        let (pump, _subscription, _server) = until_seen(&ma, &mc, &id).await?;
+        let (pump, _subscription, mut server) = until_seen(&ma, &mc, &id).await?;
         assert_eq!(
             ma.messaging_status().await?.open_channels,
             MAX_OPEN_CHANNELS
         );
-        let task = ma.create_task(&pump, LONG, &Start { litres: 1 }).await?;
+        let (task, offer) = tokio::join!(
+            ma.create_task(&pump, LONG, &Start { litres: 1 }),
+            offered(&mut server, Duration::from_secs(10))
+        );
+        let task = task?;
+        assert_eq!(offer.ok_or("no offer")?.id, task.id());
         assert_eq!(task.view.state, TaskState::Pending);
         assert_eq!(ma.tasks().await?, vec![task.view.clone()]);
-        assert_eq!(mc.tasks().await?, vec![task.view]);
+        assert!(mc.tasks().await?.is_empty());
         assert_eq!(
             ma.messaging_status().await?.open_channels,
             MAX_OPEN_CHANNELS

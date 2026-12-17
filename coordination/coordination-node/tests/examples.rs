@@ -16,11 +16,7 @@ async fn start_a_node_on_the_member_records_of_a_file_and_publish_an_entity()
         .map(str::parse)
         .collect::<Result<_, _>>()?;
     let config = MeshConfig::new([7; 32], mesh, issuer, records);
-    let node = coordination_node::start(
-        &config,
-        QuicConfig::new("[::]:7300".parse()?),
-        coordination_node::MemoryTaskStore::default(),
-    )?;
+    let node = coordination_node::start(&config, QuicConfig::new("[::]:7300".parse()?))?;
     let coordination = node.handle.clone();
     let running = node.runner.run();
     coordination
@@ -92,12 +88,18 @@ async fn serve_an_entity_raw_and_end_each_offered_task_ok(
         )
         .await?;
     while let Some(event) = server.next().await {
-        if let AgentEvent::Offered(task) = event {
+        if let AgentEvent::Start { task, request } = event {
+            server.reply(request, true).await?;
             server
-                .update(task.id, TaskState::Running, Vec::new())
+                .report(task.author, task.id, TaskState::Running, Vec::new())
                 .await?;
             server
-                .update(task.id, TaskState::Done(Outcome::Ok), Vec::new())
+                .report(
+                    task.author,
+                    task.id,
+                    TaskState::Done(Outcome::Ok),
+                    Vec::new(),
+                )
                 .await?;
         }
     }

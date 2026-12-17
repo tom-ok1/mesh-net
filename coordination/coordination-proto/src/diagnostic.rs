@@ -51,9 +51,9 @@ impl Tally {
 
     pub(crate) fn task_drop(&mut self, op: u32) {
         let count = match op {
-            crate::lifecycle::RUN => &mut self.0.creates_dropped,
-            crate::lifecycle::CANCEL => &mut self.0.cancels_dropped,
-            crate::lifecycle::GET => &mut self.0.statuses_dropped,
+            crate::protocol::RUN => &mut self.0.creates_dropped,
+            crate::protocol::CANCEL => &mut self.0.cancels_dropped,
+            crate::protocol::FEEDBACK => &mut self.0.statuses_dropped,
             _ => &mut self.0.answers_dropped,
         };
         *count = count.saturating_add(1);

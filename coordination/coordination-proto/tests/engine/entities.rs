@@ -180,11 +180,13 @@ fn a_deletion_keeps_its_owner_and_its_accepted_kinds() {
     assert!(!record.entity.live);
     assert_eq!(record.owner, node(2));
     assert_eq!(record.entity.accepts, [KIND]);
-    let (task, created) = request()
-        .run(e.admission(at(3)), 3, node(1), ms(10_000), None)
+    let session = e
+        .agent_connected(at(3), eid("e").unwrap(), vec![KIND])
         .unwrap();
-    assert!(created);
-    assert_eq!(task.view().unwrap().state, TaskState::Pending);
+    deliver(&mut e, 3, 1, &request(), 10_000).unwrap();
+    assert!(
+        matches!(e.poll_output(),Some(Output::Agent{session:agent,event:coordination_proto::AgentEvent::Start{task,..}}) if agent==session && task.state==TaskState::Pending)
+    );
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

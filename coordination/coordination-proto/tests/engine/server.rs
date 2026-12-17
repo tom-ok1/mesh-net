@@ -1,9 +1,10 @@
 use crate::common::*;
+use coordination_proto::{CallId, Fault, Output};
 
 #[test]
 fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestResult {
     let mut e = owner()?;
-    let mut task = pending()?;
+    let mut task = active().unwrap();
     let id = eid("e")?;
     let first = e
         .agent_connected(at(0), id.clone(), vec![KIND])
@@ -28,13 +29,28 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         e.agent_for(&id, coordination_proto::TaskKind::named("other"))
             .is_none()
     );
+
+    assert_eq!(e.poll_output(), None);
+    e.agent_report(at(5), CallId(1), &first, report(RUNNING));
     assert_eq!(
-        task.view().unwrap().state,
-        coordination_proto::TaskState::Pending
+        e.poll_output(),
+        Some(Output::Delivered {
+            call: CallId(1),
+            result: Err(Fault::Forbidden)
+        })
     );
-    task.update(RUNNING, vec![])?;
-    e.agent_disconnected(at(5), &second);
+    e.agent_report(at(5), CallId(2), &second, report(RUNNING));
+    assert!(matches!(e.poll_output(), Some(Output::Notify { .. })));
+    assert_eq!(
+        e.poll_output(),
+        Some(Output::Delivered {
+            call: CallId(2),
+            result: Ok(())
+        })
+    );
+    notify(&mut task, 2, &update(1, 1)).unwrap();
+    e.agent_disconnected(at(6), &second);
     assert!(e.agent_for(&id, KIND).is_none());
-    assert_eq!(read(&task)?.view().unwrap().state, RUNNING);
+    assert_eq!(task.task(key()).unwrap().state, RUNNING);
     Ok(())
 }

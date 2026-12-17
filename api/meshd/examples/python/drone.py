@@ -56,9 +56,9 @@ def serve(socket, entity_id):
             requests.put(pb.ServeRequest(publish=pb.Publish(request_id=next(request_ids), lifetime_ms=5000, body=body)))
             time.sleep(1)
 
-    def update(task_id, state, outcome, detail):
-        requests.put(pb.ServeRequest(update=pb.Update(
-            request_id=next(request_ids), task_id=task_id, state=state, outcome=outcome,
+    def report(task, state, outcome, detail):
+        requests.put(pb.ServeRequest(report=pb.Report(
+            request_id=next(request_ids), author=task.author, task_id=task.id, state=state, outcome=outcome,
             detail=detail.SerializeToString())))
 
     threading.Thread(target=publish_every_second, daemon=True).start()
@@ -67,23 +67,19 @@ def serve(socket, entity_id):
         if kind == "opened":
             accepts = [t.type_name for t in event.opened.accepts]
             print(f"serve: opened {event.opened.entity_id} as {DRONE}, accepting {accepts}", flush=True)
-        elif kind == "offered":
-            task = event.offered
+        elif kind == "start":
+            task = event.start.task
             goto = GoTo.FromString(task.spec)
+            requests.put(pb.ServeRequest(reply=pb.Reply(
+                request_id=next(request_ids), request=event.start.request, accepted=True)))
             print(f"serve: offered {task.type_name} {task.id.hex()} {show(goto)}", flush=True)
-            update(task.id, pb.TASK_STATE_RUNNING, pb.OUTCOME_UNSPECIFIED, Progress(percent=50))
-        elif kind == "recover":
-            print(f"reconcile {event.recover.id.hex()} before retrying", flush=True)
-        elif kind == "updated":
-            task = event.updated.task
-            if task.state == pb.TASK_STATE_RUNNING:
-                goto = GoTo.FromString(task.spec)
-                update(task.id, pb.TASK_STATE_DONE, pb.OUTCOME_OK, Arrived(x=goto.x, y=goto.y))
-            print(f"serve: updated {task.id.hex()} to {pb.TaskState.Name(task.state)} "
-                  f"{pb.Outcome.Name(task.outcome)}", flush=True)
+            report(task, pb.TASK_STATE_RUNNING, pb.OUTCOME_UNSPECIFIED, Progress(percent=50))
+            report(task, pb.TASK_STATE_DONE, pb.OUTCOME_OK, Arrived(x=goto.x, y=goto.y))
         elif kind == "refused":
             print(f"serve: refused {text_format.MessageToString(event.refused, as_one_line=True)}", flush=True)
         elif kind == "cancel_requested":
+            requests.put(pb.ServeRequest(reply=pb.Reply(
+                request_id=next(request_ids), request=event.cancel_requested.request, accepted=False)))
             print(f"serve: cancel requested for {event.cancel_requested.task_id.hex()}", flush=True)
 
 

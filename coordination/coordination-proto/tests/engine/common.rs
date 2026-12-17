@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use coordination_proto::{
-    Diagnostic, Engine, EntityId, EntityKind, NewEntity, Outcome, Output, TaskKind, TaskState,
-    Time,
-    lifecycle::{CANCEL, GET, RUN, Record, Request, Response},
+    AgentEvent, AgentSessionId, CallId, Diagnostic, Engine, EntityId, EntityKind, Fault, NewEntity,
+    NewTask, Outcome, Output, Report, TaskId, TaskKey, TaskKind, TaskState, Time,
+    protocol::{DONE, FEEDBACK, RUN, Request, Response},
 };
 use model::{NodeId, Pattern, Topic};
 use prost::Message as _;
@@ -98,21 +98,7 @@ pub(crate) fn request() -> Request {
         entity: "e".into(),
         kind: KIND.as_raw(),
         spec: b"go".to_vec(),
-        lifetime: 10_000,
-        limit: 0,
-    }
-}
-pub(crate) fn get() -> Request {
-    Request {
-        op: GET,
-        id: request().id,
         ..Request::default()
-    }
-}
-pub(crate) fn cancel() -> Request {
-    Request {
-        op: CANCEL,
-        ..get()
     }
 }
 pub(crate) fn owner() -> TestResult<Engine> {
@@ -121,66 +107,165 @@ pub(crate) fn owner() -> TestResult<Engine> {
     outputs(&mut e);
     Ok(e)
 }
-pub(crate) fn pending() -> TestResult<Record> {
-    let (r, created) = request().run(owner()?.admission(at(1)), 1, node(1), ms(9999), None)?;
-    assert!(created);
-    Ok(r)
-}
-pub(crate) fn running() -> TestResult<Record> {
-    let mut r = pending()?;
-    r.update(RUNNING, vec![1])?;
-    Ok(r)
-}
-pub(crate) fn done() -> TestResult<Record> {
-    let mut r = running()?;
-    r.update(SUCCESS, vec![2])?;
-    Ok(r)
-}
-pub(crate) fn read(record: &Record) -> TestResult<Record> {
-    let (r, changed) = get().inspect(node(1), u64::MAX, Some(record.clone()))?;
-    assert!(!changed);
-    let reply = Response::from(Ok(vec![r])).encode_to_vec();
-    let mut records = Response::decode(reply.as_slice())?.result()?;
-    assert_eq!(records.len(), 1);
-    Ok(records.pop().ok_or("empty query response")?)
-}
-pub(crate) fn restore(record: &Record) -> TestResult<Record> {
-    Ok(Record::decode(record.encode_to_vec().as_slice())?)
-}
+use model::{Event, RequestId, ResponseToken};
 
-pub(crate) fn rejected_request(
-    e: &mut Engine,
-    author: NodeId,
-    q: &Request,
-    held: Option<Record>,
-    fault: coordination_proto::lifecycle::Fault,
-) -> TestResult {
-    let token = model::ResponseToken::new(author, model::RequestId::from_raw(9), None);
-    let mut payload = coordination_proto::lifecycle::PREFIX.to_vec();
-    payload.extend(q.encode_to_vec());
+pub(crate) fn key() -> TaskKey {
+    TaskKey {
+        owner: node(2),
+        id: TaskId::from_bytes([9; 16]),
+    }
+}
+pub(crate) fn task() -> TestResult<NewTask> {
+    Ok(NewTask {
+        assignee: eid("e")?,
+        kind: KIND,
+        spec: b"go".to_vec(),
+        lifetime: ms(10_000),
+    })
+}
+pub(crate) fn id(n: u64) -> RequestId {
+    RequestId::from_raw(n)
+}
+pub(crate) fn take(e: &mut Engine, n: u64) -> TestResult<(Request, Duration)> {
+    let Some(Output::Request {
+        tag,
+        payload,
+        timeout,
+    }) = e.poll_output()
+    else {
+        return Err("no request".into());
+    };
+    e.request_sent(tag, &Ok(id(n)));
+    Ok((
+        Request::decode_packet(&payload).ok_or("bad packet")?,
+        timeout,
+    ))
+}
+pub(crate) fn deliver(e: &mut Engine, now: u64, from: u8, q: &Request, budget: u64) -> TestResult {
+    let claimed = node(from);
     e.handle_event(
-        at(1),
-        model::Event::Request {
-            claimed: author,
+        at(now),
+        Event::Request {
+            claimed,
             channel: None,
-            remaining: ms(10),
-            token,
-            payload,
+            token: ResponseToken::new(claimed, id(now), None),
+            remaining: ms(budget),
+            payload: q.encode_packet()?,
         },
     );
-    if let Ok(id) = q.task_id() {
-        assert_eq!(
-            outputs(e),
-            [Output::Store(coordination_proto::StoreOp::Get(id))]
-        );
-        e.store_completed(at(2), coordination_proto::StoreResult::Loaded(held))?;
-    }
-    assert_eq!(
-        outputs(e),
-        [Output::Respond {
-            token,
-            payload: Response::from(Err(fault)).encode_to_vec()
-        }]
+    Ok(())
+}
+pub(crate) fn replied(out: &[Output]) -> Result<u64, Fault> {
+    let mut replies = out.iter().filter_map(|o| {
+        if let Output::Respond { payload, .. } = o {
+            Some(
+                Response::decode(payload.as_slice())
+                    .map_err(|_| Fault::Invalid)
+                    .and_then(|r| r.result()),
+            )
+        } else {
+            None
+        }
+    });
+    let result = replies.next();
+    assert!(result.is_some());
+    let result = result.ok_or(Fault::Invalid)?;
+    assert_eq!(replies.next(), None);
+    result
+}
+pub(crate) fn answer(e: &mut Engine, n: u64, result: Result<u64, Fault>) {
+    e.handle_event(
+        at(2),
+        Event::Answered {
+            request: id(n),
+            payload: Some(Response::from(result).encode_to_vec()),
+        },
+    );
+}
+pub(crate) fn notify(e: &mut Engine, src: u8, q: &Request) -> TestResult {
+    e.handle_event(
+        at(3),
+        Event::Notification {
+            claimed: node(src),
+            channel: None,
+            payload: q.encode_packet()?,
+        },
     );
     Ok(())
+}
+pub(crate) fn update(seq: u64, code: u32) -> Request {
+    Request {
+        op: if code == 1 { FEEDBACK } else { DONE },
+        state: code,
+        session: 7,
+        sequence: seq,
+        spec: seq.to_le_bytes().to_vec(),
+        ..request()
+    }
+}
+pub(crate) fn starting() -> TestResult<Engine> {
+    let mut e = engine(1);
+    e.start(at(0), CallId(1), node(2), key().id, task()?);
+    assert_eq!(take(&mut e, 1)?, (request(), ms(10_000)));
+    assert!(e.tasks().is_empty());
+    assert_eq!(e.poll_output(), None);
+    Ok(e)
+}
+pub(crate) fn active() -> TestResult<Engine> {
+    let mut e = starting()?;
+    answer(&mut e, 1, Ok(7));
+    let view = e.task(key()).ok_or("missing call")?;
+    assert_eq!(view.state, TaskState::Pending);
+    assert_eq!(
+        outputs(&mut e),
+        [
+            Output::Answer {
+                call: CallId(1),
+                result: Ok(view.clone())
+            },
+            Output::Event(coordination_proto::Event::TaskChanged(view))
+        ]
+    );
+    Ok(e)
+}
+pub(crate) fn served() -> TestResult<(Engine, AgentSessionId)> {
+    let mut e = owner()?;
+    let session = e
+        .agent_connected(at(0), eid("e")?, vec![KIND])
+        .ok_or("busy")?;
+    Ok((e, session))
+}
+pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<u64> {
+    deliver(e, 1, 1, &request(), budget)?;
+    let Some(Output::Agent {
+        event: AgentEvent::Start { task, request },
+        ..
+    }) = e.poll_output()
+    else {
+        return Err("no offer".into());
+    };
+    assert_eq!(task.key(), key());
+    assert_eq!(task.author, node(1));
+    assert_eq!(task.state, TaskState::Pending);
+    assert_eq!(task.spec, b"go");
+    assert_eq!(e.poll_output(), None);
+    Ok(request)
+}
+pub(crate) fn report(state: TaskState) -> Report {
+    Report {
+        author: node(1),
+        id: key().id,
+        state,
+        detail: vec![42],
+    }
+}
+pub(crate) fn cancellation(e: &mut Engine) -> TestResult<Request> {
+    e.cancel(at(3), CallId(2), key());
+    let (q, timeout) = take(e, 2)?;
+    assert_eq!(timeout, ms(10_000));
+    assert_eq!(q.op, coordination_proto::protocol::CANCEL);
+    assert_eq!(q.task_id(), Ok(key().id));
+    assert_eq!(q.session, 7);
+    assert!(!e.task(key()).ok_or("missing call")?.cancel_requested);
+    Ok(q)
 }

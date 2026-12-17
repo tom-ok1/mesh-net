@@ -1,16 +1,15 @@
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::fmt;
 use std::time::Duration;
 
 use coordination_proto::{
-    EntityId, EntityKind, EntityRecord, Event, NewEntity, NewTask, Pattern, TaskId, TaskKind,
-    TaskObservation, TaskState, TaskView,
+    EntityId, EntityKind, EntityRecord, Event, NewEntity, NewTask, Pattern, Report, TaskId,
+    TaskKind, TaskState, TaskView,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{mpsc, watch};
 
 use crate::{
-    AgentSessionId, Closed, Command, CoordinationHandle, Error, Fault, Heard, OpenedAgent, Record,
-    Subscription, TaskKey, Watch,
+    AgentSessionId, Closed, Command, CoordinationHandle, Error, Fault, Heard, NodeId, OpenedAgent,
+    Subscription, Watch, sys, tasks::Answer,
 };
 
 pub use coordination_proto::AgentEvent;
@@ -57,23 +56,37 @@ impl Link {
         })
     }
 
-    pub(crate) async fn update(
-        &self,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-    ) -> Result<TaskView, Error> {
-        let session = self.session.clone();
+    pub(crate) async fn reply(&self, request: u64, accepted: bool) -> Result<(), Error> {
         self.handle()?
-            .ask(|reply| Command::AgentUpdate {
-                session,
-                id,
-                state,
-                detail,
+            .ask(|reply| Command::AgentReply {
+                session: self.session.clone(),
+                request,
+                accepted,
                 reply,
             })
             .await?
-            .map_err(Error::Update)
+            .map_err(Error::Task)
+    }
+    pub(crate) async fn report(
+        &self,
+        author: NodeId,
+        id: TaskId,
+        state: TaskState,
+        detail: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.handle()?
+            .ask(|reply| Command::AgentReport {
+                session: self.session.clone(),
+                report: Report {
+                    author,
+                    id,
+                    state,
+                    detail,
+                },
+                reply,
+            })
+            .await?
+            .map_err(Error::Task)
     }
 
     pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
@@ -92,7 +105,7 @@ pub struct RawServer {
     id: EntityId,
     kinds: Vec<TaskKind>,
     link: Link,
-    offers: mpsc::UnboundedReceiver<AgentEvent>,
+    offers: mpsc::Receiver<AgentEvent>,
     _release: Release,
 }
 
@@ -120,13 +133,23 @@ impl RawServer {
         self.offers.recv().await
     }
 
-    pub async fn update(
+    pub fn reply(
         &self,
+        request: u64,
+        accepted: bool,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        let link = self.link.clone();
+        async move { link.reply(request, accepted).await }
+    }
+    pub fn report(
+        &self,
+        author: NodeId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
-    ) -> Result<TaskView, Error> {
-        self.link.update(id, state, detail).await
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        let link = self.link.clone();
+        async move { link.report(author, id, state, detail).await }
     }
 
     pub async fn publish(
@@ -185,52 +208,26 @@ impl RawTaskClient {
         lifetime: Duration,
         spec: Vec<u8>,
     ) -> Result<RawTask, Error> {
-        create_raw(
-            &self.handle,
-            NewTask {
+        self.handle
+            .create_raw(NewTask {
                 assignee: self.id.clone(),
                 kind,
                 lifetime,
                 spec,
-            },
-        )
-        .await
+            })
+            .await
     }
 }
-
-type Refresh = std::pin::Pin<Box<dyn Future<Output = Result<Record, Fault>> + Send + Sync>>;
 
 #[derive(Debug)]
 pub struct RawTask {
     view: TaskView,
-    observation: TaskObservation,
     handle: CoordinationHandle,
-    changes: broadcast::Receiver<Record>,
+    changes: Option<watch::Receiver<Option<Answer>>>,
     reported: bool,
-    tick: tokio::time::Interval,
-    refresh: FuturesUnordered<Refresh>,
 }
 
 impl RawTask {
-    fn new(
-        handle: &CoordinationHandle,
-        record: Record,
-        changes: broadcast::Receiver<Record>,
-    ) -> Result<Self, Fault> {
-        let view = record.view().ok_or(Fault::Invalid)?;
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.reset();
-        Ok(Self {
-            tick,
-            refresh: FuturesUnordered::new(),
-            view,
-            observation: TaskObservation::new(record),
-            handle: handle.clone(),
-            changes,
-            reported: false,
-        })
-    }
     #[must_use]
     pub fn id(&self) -> TaskId {
         self.view.id
@@ -245,45 +242,24 @@ impl RawTask {
     pub async fn try_next(&mut self) -> Result<Option<TaskView>, Fault> {
         if !self.reported {
             self.reported = true;
-        } else if self.view.state.is_done() {
-            return Ok(None);
+        } else if let Some(changes) = &mut self.changes {
+            let result = match changes.changed().await {
+                Ok(()) => changes
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or(Err(Fault::Unavailable)),
+                Err(_) => Err(Fault::Unavailable),
+            };
+            if result.as_ref().map_or(true, |view| view.state.is_done()) {
+                self.changes = None;
+            }
+            self.view = result?;
         } else {
-            self.follow().await?;
-            self.tick.reset();
-            self.refresh.clear();
-            self.view = self.observation.view().ok_or(Fault::Invalid)?;
+            return Ok(None);
         }
         Ok(Some(self.view.clone()))
     }
-    async fn follow(&mut self) -> Result<(), Fault> {
-        let key = self.view.key();
-        let refresh = &mut self.refresh;
-        let tick = &mut self.tick;
-        loop {
-            tokio::select! {
-                biased;
-                Some(result) = refresh.next(), if !refresh.is_empty() => match result {
-                    Ok(r) if self.observation.advance(&r) => return Ok(()),
-                    Ok(_) | Err(Fault::Timeout | Fault::Unavailable) => {}
-                    Err(err) => return Err(err),
-                },
-                _ = tick.tick(), if refresh.is_empty() => {
-                    let handle = self.handle.clone();
-                    refresh.push(Box::pin(async move {handle.inspect(key, false).await}));
-                }
-                event = self.changes.recv() => match event {
-                    Ok(r) if self.observation.advance(&r) => return Ok(()),
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if refresh.is_empty() {
-                            tick.reset_immediately();
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Err(Fault::Unavailable),
-                },
-            }
-        }
-    }
+
     pub async fn cancel(&self) -> Result<(), Error> {
         self.handle.cancel_task(self.view.key()).await.map(drop)
     }
@@ -317,20 +293,56 @@ impl CoordinationHandle {
         })
     }
 
-    pub async fn follow_task_raw(&self, key: TaskKey) -> Result<RawTask, Fault> {
-        let changes = self.task_changes().await?;
-        let first = self.inspect(key, false).await?;
-        RawTask::new(self, first, changes)
-    }
     pub async fn run_and_follow(
         &self,
-        owner: crate::NodeId,
+        owner: NodeId,
         id: Option<TaskId>,
         task: NewTask,
     ) -> Result<RawTask, Fault> {
-        let changes = self.task_changes().await?;
-        let first = self.run_owned(owner, id, task).await?;
-        RawTask::new(self, first, changes)
+        self.start_stream(owner, id, task, None).await
+    }
+
+    pub async fn run_with_timeout(
+        &self,
+        owner: NodeId,
+        id: Option<TaskId>,
+        task: NewTask,
+        timeout: Duration,
+    ) -> Result<RawTask, Fault> {
+        self.start_stream(owner, id, task, Some(timeout)).await
+    }
+
+    pub(super) async fn start_stream(
+        &self,
+        owner: NodeId,
+        id: Option<TaskId>,
+        task: NewTask,
+        timeout: Option<Duration>,
+    ) -> Result<RawTask, Fault> {
+        let id = if let Some(id) = id {
+            id
+        } else {
+            let seed = sys::os_seed().map_err(|_| Fault::Unavailable)?;
+            TaskId::from_bytes(*seed.first_chunk().ok_or(Fault::Unavailable)?)
+        };
+        let (progress, changes) = watch::channel(None);
+        let view = self
+            .ask(|reply| Command::Start {
+                owner,
+                id,
+                task,
+                timeout,
+                reply,
+                progress,
+            })
+            .await
+            .map_err(|_| Fault::Unavailable)??;
+        Ok(RawTask {
+            handle: self.clone(),
+            view,
+            changes: Some(changes),
+            reported: false,
+        })
     }
 
     pub async fn task_client_raw(&self, id: &EntityId) -> Result<RawTaskClient, Error> {
@@ -364,13 +376,4 @@ pub(crate) async fn wait_for_record(
             None => return Err(Error::Stopped),
         }
     }
-}
-
-pub(crate) async fn create_raw(
-    handle: &CoordinationHandle,
-    task: NewTask,
-) -> Result<RawTask, Error> {
-    let changes = handle.task_changes().await.map_err(Error::Task)?;
-    let record = handle.create_record(task).await?;
-    RawTask::new(handle, record, changes).map_err(Error::Task)
 }

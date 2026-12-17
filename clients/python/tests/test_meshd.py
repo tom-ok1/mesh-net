@@ -137,14 +137,16 @@ class Counter:
                 kind = event.WhichOneof("event")
                 if kind == "opened":
                     self.opened.set()
-                elif kind == "offered":
-                    self.requests.put(pb.ServeRequest(update=pb.Update(
-                        request_id=next(self.request_ids), task_id=event.offered.id,
+                elif kind == "start":
+                    task = event.start.task
+                    asked = Int32Value.FromString(task.spec).value
+                    self.requests.put(pb.ServeRequest(reply=pb.Reply(
+                        request_id=next(self.request_ids), request=event.start.request, accepted=True)))
+                    self.requests.put(pb.ServeRequest(report=pb.Report(
+                        request_id=next(self.request_ids), author=task.author, task_id=task.id,
                         state=pb.TASK_STATE_RUNNING)))
-                elif kind == "updated" and event.updated.task.state == pb.TASK_STATE_RUNNING:
-                    asked = Int32Value.FromString(event.updated.task.spec).value
-                    self.requests.put(pb.ServeRequest(update=pb.Update(
-                        request_id=next(self.request_ids), task_id=event.updated.task.id,
+                    self.requests.put(pb.ServeRequest(report=pb.Report(
+                        request_id=next(self.request_ids), author=task.author, task_id=task.id,
                         state=pb.TASK_STATE_DONE, outcome=pb.OUTCOME_OK,
                         detail=Int32Value(value=asked + 1).SerializeToString())))
                 elif kind == "refused":
@@ -174,53 +176,26 @@ def test_a_task_runs_from_one_node_on_an_entity_served_at_another(daemons):
 
 
 
-def test_owner_crash_recovers_running_and_committed_result(daemons):
-    owner = daemons("recover").start()
-    task_id = bytes(range(16))
-    query = pb.WatchTaskRequest(owner=owner.node_id, task_id=task_id)
+def test_unary_call_after_restart_has_no_previous_session(daemons):
+    owner = daemons("restart").start()
 
-    def crash_and_restart(name):
-        owner.process.kill()
-        owner.process.wait(timeout=10)
-        owner.socket = owner.socket.with_name(name + ".sock")
-        owner.admin_socket = owner.admin_socket.with_name(name + "-admin.sock")
-        owner.start()
+    def call():
+        with connect(owner.socket) as client, Counter(client, "counter/1"):
+            done = client.Call(pb.RunTaskRequest(
+                assignee="counter/1", task_type=COUNT_TO, entity_type=NOTE, lifetime_ms=30_000,
+                spec=Int32Value(value=41).SerializeToString(), wait_ms=WITHIN_S * 1000),
+                timeout=2 * WITHIN_S)
+            assert (done.state, done.outcome) == (pb.TASK_STATE_DONE, pb.OUTCOME_OK)
+            assert Int32Value.FromString(done.detail).value == 42
+            return done.id
 
-    def serve(client):
-        requests = queue.Queue()
-        requests.put(pb.ServeRequest(open=pb.Open(
-            entity_id="counter/1", entity_type=NOTE, task_types=[COUNT_TO])))
-        events = client.Serve(iter(requests.get, None), timeout=WITHIN_S)
-        assert next(events).HasField("opened")
-        return requests, events
-
-    with connect(owner.socket) as client:
-        requests, events = serve(client)
-        requests.put(pb.ServeRequest(publish=pb.Publish(request_id=1, lifetime_ms=60_000)))
-        assert next(events).HasField("published")
-        steps = client.RunTask(pb.RunTaskRequest(
-            task_id=task_id, assignee="counter/1", task_type=COUNT_TO, lifetime_ms=30_000,
-            wait_ms=10_000), timeout=WITHIN_S)
-        assert next(steps).state == pb.TASK_STATE_PENDING
-        assert next(events).offered.id == task_id
-        requests.put(pb.ServeRequest(update=pb.Update(
-            request_id=2, task_id=task_id, state=pb.TASK_STATE_RUNNING)))
-        assert next(events).updated.task.state == pb.TASK_STATE_RUNNING
-        crash_and_restart("running")
-        requests.put(None)
-
-    with connect(owner.socket) as client:
-        requests, events = serve(client)
-        recovered = next(events).recover
-        assert (recovered.id, recovered.state) == (task_id, pb.TASK_STATE_RUNNING)
-        requests.put(pb.ServeRequest(update=pb.Update(
-            request_id=3, task_id=task_id, state=pb.TASK_STATE_DONE, outcome=pb.OUTCOME_OK,
-            detail=Int32Value(value=42).SerializeToString())))
-        result = next(events).updated.task
-        assert result.outcome == pb.OUTCOME_OK
-        crash_and_restart("done")
-        requests.put(None)
-
-    with connect(owner.socket) as client:
-        query.known_types.append(COUNT_TO)
-        assert client.GetTask(query, timeout=WITHIN_S) == result
+    first = call()
+    owner.process.kill()
+    owner.process.wait(timeout=10)
+    owner.socket = owner.socket.with_name("second.sock")
+    owner.admin_socket = owner.admin_socket.with_name("second-admin.sock")
+    owner.start()
+    with connect(owner.socket) as client, pytest.raises(grpc.RpcError) as failure:
+        client.CancelTask(pb.CancelTaskRequest(owner=owner.node_id, task_id=first), timeout=WITHIN_S)
+    assert failure.value.code() == grpc.StatusCode.NOT_FOUND
+    assert call() != first

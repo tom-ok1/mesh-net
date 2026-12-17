@@ -13,7 +13,6 @@ struct Traced {
     span: Span,
     state: Option<TaskState>,
     cancel_requested: bool,
-    offered: bool,
 }
 
 pub(crate) struct Traces {
@@ -41,9 +40,34 @@ impl Traces {
                 self.request_span(key.id, *kind, self.node, key.owner, entity),
                 "create",
             ),
-            RequestTrace::Existing { key, purpose } => (self.open_span(key), purpose),
-            RequestTrace::List => (Span::current(), "list"),
+            RequestTrace::Existing { key, purpose } => {
+                let span = self.tasks.get(key).map_or_else(
+                    || info_span!(target: TARGET, parent: &self.coordination, "delivery", task = %key.id),
+                    |traced| traced.span.clone(),
+                );
+                (span, purpose)
+            }
         }
+    }
+
+    fn task_span(
+        &self,
+        id: TaskId,
+        kind: TaskKind,
+        author: NodeId,
+        owner: NodeId,
+        assignee: &EntityId,
+    ) -> Span {
+        info_span!(
+            target: TARGET,
+            parent: &self.coordination,
+            "task",
+            task = %id,
+            kind = kind.as_raw(),
+            author = %author,
+            owner = %owner,
+            assignee = %assignee,
+        )
     }
 
     fn request_span(
@@ -54,29 +78,16 @@ impl Traces {
         owner: NodeId,
         assignee: &EntityId,
     ) -> Span {
-        self.tasks
-            .entry(TaskKey { owner, id })
-            .or_insert_with(|| Traced {
-                span: info_span!(
-                    target: TARGET,
-                    parent: &self.coordination,
-                    "task",
-                    task = %id,
-                    kind = kind.as_raw(),
-                    author = %author,
-                    owner = %owner,
-                    assignee = %assignee,
-                ),
+        let span = self.task_span(id, kind, author, owner, assignee);
+        self.tasks.insert(
+            TaskKey { owner, id },
+            Traced {
+                span: span.clone(),
                 state: None,
                 cancel_requested: false,
-                offered: false,
-            })
-            .span
-            .clone()
-    }
-
-    fn span_for(&mut self, view: &TaskView) -> Span {
-        self.request_span(view.id, view.kind, view.author, view.owner, &view.assignee)
+            },
+        );
+        span
     }
 
     pub(crate) fn request_made(&self, span: &Span, purpose: &'static str, request: RequestId) {
@@ -91,11 +102,8 @@ impl Traces {
     }
 
     pub(crate) fn failed(&mut self, id: TaskKey) {
-        if let Some(task) = self.tasks.get(&id) {
+        if let Some(task) = self.tasks.remove(&id) {
             warn!(target: TARGET, parent: &task.span, "task request failed");
-            if task.state.is_none() {
-                self.tasks.remove(&id);
-            }
         }
     }
 
@@ -172,14 +180,13 @@ impl Traces {
         }
     }
 
-    pub(crate) fn offered(&mut self, view: &TaskView) {
-        let span = self.span_for(view);
-        if let Some(traced) = self.tasks.get_mut(&view.key())
-            && !traced.offered
-        {
-            traced.offered = true;
-            info!(target: TARGET, parent: &span, len = view.spec.len(), "task offered");
-        }
+    pub(crate) fn offered(&self, view: &TaskView) {
+        let span = if view.author == self.node {
+            self.open_span(&view.key())
+        } else {
+            self.task_span(view.id, view.kind, view.author, view.owner, &view.assignee)
+        };
+        info!(target: TARGET, parent: &span, len = view.spec.len(), "task offered");
     }
 
     pub(crate) fn event(&mut self, event: &Event) {
@@ -188,8 +195,7 @@ impl Traces {
             Event::EntityExpired { id, owner } => {
                 debug!(target: TARGET, entity = %id, origin = %owner, "entity expired");
             }
-            Event::TaskChanged(view) => self.changed(view),
-            Event::TaskCancelRequested(_) => {}
+            Event::TaskChanged(view) | Event::TaskCancelRequested(view) => self.changed(view),
         }
     }
 
@@ -219,7 +225,7 @@ impl Traces {
     }
 
     fn changed(&mut self, view: &TaskView) {
-        let span = self.span_for(view);
+        let span = self.open_span(&view.key());
         let Some(traced) = self.tasks.get_mut(&view.key()) else {
             return;
         };
@@ -272,7 +278,6 @@ fn names(state: TaskState) -> (&'static str, Option<&'static str>, Option<&'stat
                 Cause::Application => "application",
                 Cause::Expired => "expired",
                 Cause::KindNotAccepted => "kind-not-accepted",
-                Cause::RecoveryFailed => "recovery-failed",
                 Cause::SpecUndecodable => "spec-undecodable",
             }),
         ),

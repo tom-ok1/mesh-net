@@ -1,4 +1,4 @@
-use coordination_proto::lifecycle::{CANCEL, GET, LIST, RUN, Record, Request, Response};
+use coordination_proto::protocol::{CANCEL, DONE, FEEDBACK, RUN, Request, Response};
 use coordination_proto::wire::{Create, DecodeError, Entity, FORMAT_VERSION, Message, TooLarge};
 use coordination_proto::{
     Cause, EntityId, EntityKind, InvalidEntityId, Outcome, TaskId, TaskKind, TaskState,
@@ -70,7 +70,7 @@ fn golden_of(kind: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 fn golden_vectors_encode_and_decode() {
     let vectors = golden().unwrap();
     assert_eq!(vectors.len(), 2);
-    for op in [GET, RUN, CANCEL, LIST] {
+    for op in [FEEDBACK, RUN, CANCEL, DONE] {
         let q = Request {
             op,
             id: vec![9; 16],
@@ -98,24 +98,30 @@ fn every_state_round_trips() {
         TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
         TaskState::Done(Outcome::Cancelled),
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-        TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
     ];
-    let mut record = Record {
-        create: golden_of(2).unwrap(),
-        version: 1,
-        revision: 1,
-        ..Record::default()
+    let mut record = Request {
+        op: DONE,
+        sequence: 1,
+        session: 1,
+        ..Request::default()
     };
     for (code, state) in (0u32..).zip(states) {
         record.state = code;
-        let decoded = Record::decode(record.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded.view().unwrap().state, state);
+        let decoded = Request::decode(record.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.task_state().unwrap(), state);
         assert_eq!(decoded, record);
     }
     for code in (u32::try_from(states.len()).unwrap()..=256).chain([u32::MAX]) {
         record.state = code;
-        assert!(record.view().is_none());
-        assert!(Response::from(Ok(vec![record.clone()])).result().is_err());
+        assert!(record.task_state().is_err());
+        assert!(
+            Response {
+                error: code,
+                session: 0
+            }
+            .result()
+            .is_err()
+        );
     }
 }
 
@@ -321,7 +327,7 @@ mod prop {
     use super::*;
 
     fn state(code: u8) -> TaskState {
-        match code % 9 {
+        match code % 8 {
             0 => TaskState::Pending,
             1 => TaskState::Running,
             2 => TaskState::Done(Outcome::Ok),
@@ -329,70 +335,65 @@ mod prop {
             4 => TaskState::Done(Outcome::Failed(Cause::Expired)),
             5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
             6 => TaskState::Done(Outcome::Cancelled),
-            7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-            _ => TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
+            _ => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
         }
     }
 
     proptest! {
-        #[test]
-        fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
-            let _ = Message::decode(&bytes);
-        }
+            #[test]
+            fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+                let _ = Message::decode(&bytes);
+            }
 
-        #[test]
-        fn entities_round_trip(
-            kind in any::<u64>(),
-            version in any::<u64>(),
-            live in any::<bool>(),
-            lifetime_ms in any::<u64>(),
-            accepts in proptest::collection::vec(any::<u64>(), 0..20),
-            body in proptest::collection::vec(any::<u8>(), 0..300),
-        ) {
-            let message = Message::Entity(Entity {
-                kind: EntityKind::from_raw(kind),
-                version,
-                live,
-                lifetime_ms,
-                accepts: accepts.into_iter().map(TaskKind::from_raw).collect(),
-                body,
-            });
-            prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
-        }
+            #[test]
+            fn entities_round_trip(
+                kind in any::<u64>(),
+                version in any::<u64>(),
+                live in any::<bool>(),
+                lifetime_ms in any::<u64>(),
+                accepts in proptest::collection::vec(any::<u64>(), 0..20),
+                body in proptest::collection::vec(any::<u8>(), 0..300),
+            ) {
+                let message = Message::Entity(Entity {
+                    kind: EntityKind::from_raw(kind),
+                    version,
+                    live,
+                    lifetime_ms,
+                    accepts: accepts.into_iter().map(TaskKind::from_raw).collect(),
+                    body,
+                });
+                prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
+            }
 
-        #[test]
-        fn task_messages_round_trip(
-            task in any::<[u8; 16]>(),
-            author in any::<u16>(),
-            owner in any::<u16>(),
-            assignee in "[a-z0-9/-]{1,64}",
-            kind in any::<u64>(),
-            remaining_ms in any::<u64>(),
-            before_status in any::<bool>(),
-            code in any::<u8>(),
-            bytes in proptest::collection::vec(any::<u8>(), 0..300),
-        ) {
-            let task = TaskId::from_bytes(task);
-            let author = NodeId::from_raw(author);
-            let owner = NodeId::from_raw(owner);
-            let assignee = id(&assignee).unwrap();
-            let kind = TaskKind::from_raw(kind);
-            let create=Create {task,author,owner,assignee,kind,spec:bytes.clone()};
-            let message=Message::Create(create.clone());
-            prop_assert_eq!(message.task(),Some(task));
-            prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(),message);
-            let mut record=Record::pending(create.clone(),remaining_ms,remaining_ms).unwrap();
-            record.state=u32::from(code%9);
-            record.detail=bytes.clone();
-            record.cancelled=before_status;
-            prop_assert_eq!(record.view().unwrap().state,state(code));
-            let response=Response::from(Ok(vec![record.clone()]));
-            prop_assert_eq!(Response::decode(response.encode_to_vec().as_slice()).unwrap().result().unwrap(),vec![record]);
-            for op in [RUN,CANCEL,GET,LIST] {
-                let request=Request{op,id:task.as_bytes().to_vec(),entity:create.assignee.to_string(),kind:kind.as_raw(),lifetime:remaining_ms,spec:bytes.clone(),limit:u32::from(code)};
-                let decoded=Request::decode(request.encode_to_vec().as_slice()).unwrap();
-                prop_assert_eq!(decoded,request);
+            #[test]
+            fn task_messages_round_trip(
+                task in any::<[u8; 16]>(),
+                author in any::<u16>(),
+                owner in any::<u16>(),
+                assignee in "[a-z0-9/-]{1,64}",
+                kind in any::<u64>(),
+                remaining_ms in any::<u64>(),
+                before_status in any::<bool>(),
+                code in any::<u8>(),
+                bytes in proptest::collection::vec(any::<u8>(), 0..300),
+            ) {
+                let task = TaskId::from_bytes(task);
+                let author = NodeId::from_raw(author);
+                let owner = NodeId::from_raw(owner);
+                let assignee = id(&assignee).unwrap();
+                let kind = TaskKind::from_raw(kind);
+                let create=Create {task,author,owner,assignee,kind,spec:bytes.clone()};
+                let message=Message::Create(create.clone());
+                prop_assert_eq!(message.task(),Some(task));
+                prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(),message);
+                let response=Response::from(Ok(remaining_ms));
+    prop_assert_eq!(Response::decode(response.encode_to_vec().as_slice()).unwrap().result().unwrap(),remaining_ms);
+    for op in [RUN,CANCEL,FEEDBACK,DONE] {
+     let request=Request{op,id:task.as_bytes().to_vec(),entity:create.assignee.to_string(),kind:kind.as_raw(),sequence:remaining_ms,spec:bytes.clone(),state:u32::from(code%8),session:u64::from(before_status)};
+    prop_assert_eq!(request.task_state().unwrap(),state(code));
+    let decoded=Request::decode(request.encode_to_vec().as_slice()).unwrap();
+                    prop_assert_eq!(decoded,request);
+                }
             }
         }
-    }
 }

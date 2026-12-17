@@ -172,7 +172,6 @@ pub(crate) fn state_code(state: TaskState) -> u8 {
         TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)) => 5,
         TaskState::Done(Outcome::Cancelled) => 6,
         TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)) => 7,
-        TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)) => 8,
     }
 }
 
@@ -186,7 +185,6 @@ pub(crate) fn state_from_code(code: u8) -> Result<TaskState, DecodeError> {
         5 => TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
         6 => TaskState::Done(Outcome::Cancelled),
         7 => TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-        8 => TaskState::Done(Outcome::Failed(Cause::RecoveryFailed)),
         _ => return Err(DecodeError::Invalid("task state")),
     })
 }

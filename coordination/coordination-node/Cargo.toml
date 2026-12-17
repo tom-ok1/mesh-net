@@ -14,10 +14,9 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 getrandom.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
-redb.workspace = true
-prost.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
 messaging-link-memory.workspace = true
 messaging-testkit.workspace = true
 model-testkit.workspace = true

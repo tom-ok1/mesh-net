@@ -83,6 +83,11 @@ pub fn named(name: &str, profile: &Profile, seed: u64) -> Option<(Scenario, &'st
                 cancel_after: None,
             };
             scenario.creations.push(running.clone());
+            scenario.creations.push(Creation {
+                at: o + 85_750,
+                work: None,
+                ..running.clone()
+            });
             if let Contact::Periodic { up, period } = profile.contact
                 && period + up / 2 < 40_000
             {

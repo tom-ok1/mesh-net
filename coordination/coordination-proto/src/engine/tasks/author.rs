@@ -1,335 +1,349 @@
-use super::{Effects, EntityId, Event, Output, TaskKey, TaskKind, TaskView};
-use crate::lifecycle::{CANCEL, Fault, GET, LIST, PREFIX, RUN, Record, Request, Response};
-use model::{NodeId, RequestError, RequestId};
-use prost::Message;
-use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use super::{
+    CallId, Effects, Event, Fault, HOUR, LIMIT, Operation, Output, Request, RequestTag,
+    RequestTrace, TaskKey, TaskState, TaskView, Time, millis,
+    protocol::{CANCEL, DONE, FEEDBACK, RUN},
+};
+use crate::Outcome;
+use model::{NodeId, ResponseToken};
+use std::{collections::BTreeMap, time::Duration};
 
-const HISTORY: usize = 1024;
-
-#[derive(Debug)]
-pub struct TaskObservation {
-    current: Record,
-    last_feedback: Option<Vec<u8>>,
+struct Update {
+    session: u64,
+    sequence: u64,
+    state: TaskState,
+    detail: Vec<u8>,
+    token: Option<ResponseToken>,
 }
-
-impl TaskObservation {
-    #[must_use]
-    pub fn new(current: Record) -> Self {
-        Self {
-            current,
-            last_feedback: None,
+impl Update {
+    fn reply(self, effects: &mut Effects, result: Result<u64, Fault>) {
+        if let Some(token) = self.token {
+            effects.reply(token, result);
         }
-    }
-
-    #[must_use]
-    pub fn view(&self) -> Option<TaskView> {
-        let mut view = self.current.view()?;
-        if let Some(detail) = &self.last_feedback {
-            view.detail.clone_from(detail);
-        }
-        Some(view)
-    }
-
-    pub fn advance(&mut self, next: &Record) -> bool {
-        if !self.current.precedes(next) {
-            return false;
-        }
-        let committed = next.revision > self.current.revision;
-        let awaiting_feedback = self.current.state == next.state
-            && (next.feedback_epoch > self.current.feedback_epoch || self.last_feedback.is_some())
-            && next.feedback_seq == 0
-            && next.detail.is_empty();
-        if awaiting_feedback {
-            self.last_feedback
-                .get_or_insert_with(|| std::mem::take(&mut self.current.detail));
-        } else {
-            self.last_feedback = None;
-        }
-        self.current.clone_from(next);
-        committed || !awaiting_feedback
     }
 }
-
-#[derive(Debug)]
-pub(super) struct TaskAuthor {
-    me: NodeId,
-    observed: BTreeMap<TaskKey, TaskObservation>,
-    completed: VecDeque<TaskKey>,
-    waiting: BTreeMap<RequestId, RequestTag>,
+struct Call {
+    id: CallId,
+    view: TaskView,
+    deadline: Time,
+    total: Time,
+    session: Option<u64>,
+    cancelling: bool,
+    early: Option<Update>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CallId(pub u64);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequestTrace {
-    Create {
-        key: TaskKey,
-        kind: TaskKind,
-        entity: EntityId,
-    },
-    Existing {
-        key: TaskKey,
-        purpose: &'static str,
-    },
-    List,
+#[derive(Default)]
+pub(in crate::engine) struct Author {
+    calls: BTreeMap<TaskKey, Call>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestTag {
-    call: CallId,
-    request: Request,
-    pub owner: NodeId,
-    pub trace: RequestTrace,
-}
-impl TaskAuthor {
-    pub(super) fn views(&self) -> impl Iterator<Item = TaskView> + '_ {
-        self.observed.values().filter_map(TaskObservation::view)
+impl Author {
+    pub(in crate::engine) fn views(&self) -> Vec<TaskView> {
+        self.calls
+            .values()
+            .filter(|c| c.session.is_some())
+            .map(|c| c.view.clone())
+            .collect()
     }
-    pub(super) fn view(&self, key: TaskKey) -> Option<TaskView> {
-        self.observed.get(&key).and_then(TaskObservation::view)
+    pub(in crate::engine) fn view(&self, key: TaskKey) -> Option<TaskView> {
+        self.calls
+            .get(&key)
+            .filter(|c| c.session.is_some())
+            .map(|c| c.view.clone())
     }
-
-    pub(super) fn new(me: NodeId) -> Self {
-        Self {
-            me,
-            observed: BTreeMap::new(),
-            completed: VecDeque::new(),
-            waiting: BTreeMap::new(),
-        }
+    pub(super) fn timeout(&self) -> Option<Time> {
+        self.calls.values().map(|c| c.deadline).min()
     }
-    fn trace_request(&self, owner: NodeId, q: &Request) -> Result<RequestTrace, Fault> {
-        if q.op == LIST {
-            return Ok(RequestTrace::List);
-        }
-        let key = TaskKey {
-            owner,
-            id: q.task_id()?,
-        };
-        let purpose = match q.op {
-            RUN if self
-                .observed
-                .get(&key)
-                .and_then(TaskObservation::view)
-                .is_some_and(|v| v.state.is_done()) =>
-            {
-                "create"
+    pub(super) fn expire(&mut self, effects: &mut Effects, now: Time) {
+        self.calls.retain(|key, c| {
+            if now < c.deadline {
+                return true;
             }
-            RUN => {
-                return Ok(RequestTrace::Create {
-                    key,
-                    kind: TaskKind::from_raw(q.kind),
-                    entity: EntityId::new(q.entity.clone()).map_err(|_| Fault::Invalid)?,
-                });
+            if let Some(u) = c.early.take() {
+                u.reply(effects, Err(Fault::Timeout));
             }
-            CANCEL => "cancel",
-            GET => "get",
-            _ => return Err(Fault::Invalid),
-        };
-        Ok(RequestTrace::Existing { key, purpose })
-    }
-
-    pub(super) fn exchange(
-        &mut self,
-        effects: &mut Effects,
-        call: CallId,
-        owner: NodeId,
-        request: Request,
-    ) {
-        let timeout = request.timeout();
-        let mut payload = PREFIX.to_vec();
-        payload.extend(request.encode_to_vec());
-        let trace = if payload.len() > model::MAX_PAYLOAD_LEN {
-            Err(Fault::TooLarge)
-        } else {
-            self.trace_request(owner, &request)
-        };
-        match trace {
-            Ok(trace) => effects.outputs.push_back(Output::Request {
-                tag: RequestTag {
-                    call,
-                    request,
-                    owner,
-                    trace,
-                },
-                payload,
-                timeout,
-            }),
-            Err(error) => effects.outputs.push_back(Output::Answer {
-                call,
-                result: Err(error),
-            }),
-        }
-    }
-
-    pub(super) fn request_sent(
-        &mut self,
-        effects: &mut Effects,
-        tag: RequestTag,
-        result: &Result<RequestId, RequestError>,
-    ) {
-        if let Ok(id) = result {
-            self.waiting.insert(*id, tag);
-        } else {
-            Self::finish_request(effects, &tag, Err(Fault::Unavailable));
-        }
-    }
-    fn finish_request(effects: &mut Effects, tag: &RequestTag, result: Result<Vec<Record>, Fault>) {
-        if result.is_err()
-            && let RequestTrace::Create { key, .. } | RequestTrace::Existing { key, .. } = tag.trace
-        {
-            effects.outputs.push_back(Output::RequestFailed(key));
-        }
-        effects.outputs.push_back(Output::Answer {
-            call: tag.call,
-            result,
+            if c.session.is_some() {
+                effects.progress(c.id, Err(Fault::Timeout));
+            } else {
+                effects.answer(c.id, Err(Fault::Timeout));
+            }
+            effects.outputs.push_back(Output::RequestFailed(*key));
+            false
         });
     }
-    pub(super) fn answered(
+    pub(in crate::engine) fn start(
         &mut self,
         effects: &mut Effects,
-        request: RequestId,
-        payload: Option<&[u8]>,
+        now: Time,
+        call: CallId,
+        view: TaskView,
+        budget: Duration,
+        total: Duration,
     ) {
-        if let Some(tag) = self.waiting.remove(&request) {
-            let result = self.task_answer(effects, tag.owner, &tag.request, payload);
-            if matches!(result, Err(Fault::Invalid | Fault::Unavailable)) {
-                effects.tally.task_drop(0);
+        self.expire(effects, now);
+        let key = view.key();
+        let timeout = millis(budget).min(HOUR).min(millis(total));
+        let result = if timeout == 0 {
+            Err(Fault::Timeout)
+        } else if self.calls.contains_key(&key) {
+            Err(Fault::Conflict)
+        } else if self.calls.len() >= LIMIT {
+            Err(Fault::Busy)
+        } else {
+            Request {
+                op: RUN,
+                id: view.id.as_bytes().to_vec(),
+                entity: view.assignee.to_string(),
+                kind: view.kind.as_raw(),
+                spec: view.spec.clone(),
+                ..Request::default()
             }
-            Self::finish_request(effects, &tag, result);
+            .encode_packet()
+        };
+        match result {
+            Err(err) => effects.answer(call, Err(err)),
+            Ok(payload) => {
+                let trace = RequestTrace::Create {
+                    key,
+                    kind: view.kind,
+                    entity: view.assignee.clone(),
+                };
+                effects.outputs.push_back(Output::Request {
+                    tag: RequestTag {
+                        owner: key.owner,
+                        trace,
+                        operation: Operation::Start(key, call),
+                    },
+                    payload,
+                    timeout: Duration::from_millis(timeout),
+                });
+                self.calls.insert(
+                    key,
+                    Call {
+                        id: call,
+                        view,
+                        deadline: now.plus_millis(timeout),
+                        total: now.plus_millis(millis(total)),
+                        session: None,
+                        cancelling: false,
+                        early: None,
+                    },
+                );
+            }
         }
     }
-    pub(super) fn timed_out(&mut self, effects: &mut Effects, request: RequestId) {
-        if let Some(tag) = self.waiting.remove(&request) {
-            Self::finish_request(effects, &tag, Err(Fault::Timeout));
-        }
-    }
-    pub(super) fn observe(&mut self, effects: &mut Effects, record: &Record, view: &TaskView) {
-        let mut last_feedback = None;
-        if let Some(old) = self.observed.get_mut(&view.key()) {
-            if !old.advance(record) {
-                return;
-            }
-            last_feedback.clone_from(&old.last_feedback);
-        } else if view.owner != self.me || view.state.is_done() {
-            self.observed
-                .insert(view.key(), TaskObservation::new(record.clone()));
-        }
-        if view.state.is_done() {
-            self.completed.push_back(view.key());
-            if self.completed.len() > HISTORY
-                && let Some(id) = self.completed.pop_front()
-            {
-                self.observed.remove(&id);
-            }
-        }
-        effects.outputs.push_back(Output::Snapshot(record.clone()));
-        let mut visible = view.clone();
-        if let Some(detail) = last_feedback {
-            visible.detail = detail;
-        }
-        effects.event(Event::TaskChanged(visible));
-    }
-    fn task_answer(
+    pub(super) fn accept(
         &mut self,
         effects: &mut Effects,
-        owner: NodeId,
-        request: &Request,
-        payload: Option<&[u8]>,
-    ) -> Result<Vec<Record>, Fault> {
-        let mut records = payload
-            .and_then(|p| Response::decode(p).ok())
-            .ok_or(Fault::Unavailable)?
-            .result()?;
-        let me = self.me;
-        if request.op != LIST && records.len() != 1 {
-            return Err(Fault::Invalid);
+        key: TaskKey,
+        call: CallId,
+        result: Result<u64, Fault>,
+    ) {
+        let Some(c) = self.calls.get_mut(&key).filter(|c| c.id == call) else {
+            return;
+        };
+        let early = c.early.take();
+        match result {
+            Ok(session) => {
+                c.session = Some(session);
+                c.deadline = c.total;
+                effects.answer(call, Ok(c.view.clone()));
+                effects.event(Event::TaskChanged(c.view.clone()));
+                if let Some(u) = early {
+                    self.apply(effects, key, u);
+                }
+            }
+            Err(err) => {
+                self.calls.remove(&key);
+                effects.answer(call, Err(err));
+                effects.outputs.push_back(Output::RequestFailed(key));
+                if let Some(u) = early {
+                    u.reply(effects, Err(err));
+                }
+            }
         }
-        for record in &records {
-            let v = record.view().ok_or(Fault::Invalid)?;
-            if !record.sent_to(owner, me) {
+    }
+    pub(in crate::engine) fn cancel(
+        &mut self,
+        effects: &mut Effects,
+        now: Time,
+        call: CallId,
+        key: TaskKey,
+    ) {
+        self.expire(effects, now);
+        let Some(c) = self.calls.get_mut(&key) else {
+            effects.answer(call, Err(Fault::Missing));
+            return;
+        };
+        let Some(session) = c.session else {
+            effects.answer(call, Err(Fault::Unavailable));
+            return;
+        };
+        if c.cancelling || c.view.cancel_requested {
+            effects.answer(call, Err(Fault::Conflict));
+            return;
+        }
+        let packet = Request {
+            op: CANCEL,
+            id: key.id.as_bytes().to_vec(),
+            entity: c.view.assignee.to_string(),
+            kind: c.view.kind.as_raw(),
+            session,
+            ..Request::default()
+        };
+        match packet.encode_packet() {
+            Err(err) => effects.answer(call, Err(err)),
+            Ok(payload) => {
+                c.cancelling = true;
+                let trace = RequestTrace::Existing {
+                    key,
+                    purpose: "cancel",
+                };
+                effects.outputs.push_back(Output::Request {
+                    tag: RequestTag {
+                        owner: key.owner,
+                        trace,
+                        operation: Operation::Cancel(key, c.id, call),
+                    },
+                    payload,
+                    timeout: Duration::from_millis(now.millis_until(c.deadline).min(10_000)),
+                });
+            }
+        }
+    }
+    pub(super) fn cancelled(
+        &mut self,
+        effects: &mut Effects,
+        key: TaskKey,
+        origin: CallId,
+        call: CallId,
+        result: Result<u64, Fault>,
+    ) {
+        let Some(c) = self.calls.get_mut(&key).filter(|c| c.id == origin) else {
+            effects.answer(call, Err(Fault::Missing));
+            return;
+        };
+        c.cancelling = false;
+        let result = result.and_then(|session| {
+            if c.session != Some(session) {
+                return Err(Fault::Forbidden);
+            }
+            c.view.cancel_requested = true;
+            effects.event(Event::TaskCancelRequested(c.view.clone()));
+            Ok(c.view.clone())
+        });
+        effects.answer(call, result);
+        if let Some(u) = c.early.take() {
+            self.apply(effects, key, u);
+        }
+    }
+    pub(in crate::engine) fn report(
+        &mut self,
+        effects: &mut Effects,
+        now: Time,
+        claimed: NodeId,
+        q: Request,
+        token: Option<ResponseToken>,
+    ) {
+        self.expire(effects, now);
+        let task_id = q.task_id();
+        let result = (|| {
+            let key = TaskKey {
+                owner: claimed,
+                id: q.task_id()?,
+            };
+            let state = q.task_state()?;
+            if q.op != if token.is_some() { DONE } else { FEEDBACK }
+                || state == TaskState::Pending
+                || state.is_done() != token.is_some()
+            {
                 return Err(Fault::Invalid);
             }
-            match request.op {
-                RUN => record.matches_run(&request.create(me, owner)?, request.lifetime)?,
-                LIST if v.assignee.as_str() == request.entity => {}
-                GET | CANCEL if v.id == request.task_id()? => {}
-                _ => return Err(Fault::Invalid),
+            let c = self.calls.get(&key).ok_or(Fault::Missing)?;
+            if c.view.assignee.as_str() != q.entity {
+                return Err(Fault::Forbidden);
+            }
+            Ok((
+                key,
+                Update {
+                    session: q.session,
+                    sequence: q.sequence,
+                    state,
+                    detail: q.spec,
+                    token,
+                },
+            ))
+        })();
+        match result {
+            Ok((key, u)) => self.apply(effects, key, u),
+            Err(err) => {
+                effects.tally.task_drop(FEEDBACK);
+                if let Ok(id) = task_id {
+                    let mut candidates = self.calls.keys().filter(|k| k.id == id);
+                    let (key, reason) = match (candidates.next(), candidates.next()) {
+                        (Some(key), None) if key.owner != claimed => (*key, "not-owner"),
+                        (None, _) => (TaskKey { owner: claimed, id }, "unknown-task"),
+                        _ => (TaskKey { owner: claimed, id }, "invalid-report"),
+                    };
+                    effects.outputs.push_back(Output::StatusDropped {
+                        key,
+                        src: claimed,
+                        reason,
+                    });
+                }
+                if let Some(token) = token {
+                    effects.reply(token, Err(err));
+                }
             }
         }
-        for r in &mut records {
-            let v = r.view().ok_or(Fault::Invalid)?;
-            if let Some(held) = self.observed.get(&v.key())
-                && r.precedes(&held.current)
-            {
-                r.clone_from(&held.current);
-            } else {
-                self.observe(effects, r, &v);
-            }
-        }
-        Ok(records)
     }
-    pub(super) fn task_notification(
-        &mut self,
-        effects: &mut Effects,
-        claimed: NodeId,
-        payload: &[u8],
-    ) -> bool {
-        let Some(record) = payload
-            .strip_prefix(PREFIX)
-            .and_then(|bytes| Record::decode(bytes).ok())
-        else {
-            return false;
+    fn apply(&mut self, effects: &mut Effects, key: TaskKey, mut u: Update) {
+        let Some(c) = self.calls.get_mut(&key) else {
+            u.reply(effects, Err(Fault::Missing));
+            return;
         };
-        let Some(v) = record.view() else {
-            return false;
-        };
-
-        let expected = self.observed.contains_key(&v.key())
-            || self.waiting.values().any(|tag| {
-                let q = &tag.request;
-                tag.owner == v.owner
-                    && q.op != LIST
-                    && q.id == v.id.as_bytes()
-                    && (q.op != RUN
-                        || q.create(self.me, v.owner)
-                            .and_then(|c| record.matches_run(&c, q.lifetime))
-                            .is_ok())
-            });
-        if expected && record.sent_to(claimed, self.me) {
-            if self
-                .observed
-                .get(&v.key())
-                .is_some_and(|old| !old.current.precedes(&record))
-            {
-                effects.tally.task_drop(GET);
-            } else {
-                self.observe(effects, &record, &v);
-            }
-        } else {
-            effects.tally.task_drop(GET);
-            let known = expected
-                || self.observed.keys().any(|key| key.id == v.id)
-                || self
-                    .waiting
-                    .values()
-                    .any(|tag| tag.request.id == v.id.as_bytes());
+        let cancelled = u.state == TaskState::Done(Outcome::Cancelled);
+        if c.session.is_some_and(|s| s != u.session)
+            || u.sequence <= c.view.revision
+            || (cancelled && !c.view.cancel_requested && !c.cancelling)
+        {
+            effects.tally.task_drop(FEEDBACK);
             effects.outputs.push_back(Output::StatusDropped {
-                key: v.key(),
-                src: claimed,
-                reason: if known { "not-owner" } else { "unknown-task" },
+                key,
+                src: key.owner,
+                reason: "stale session, sequence or unsolicited cancellation",
             });
+            let fault = if cancelled
+                && !c.view.cancel_requested
+                && !c.cancelling
+                && c.session == Some(u.session)
+            {
+                Fault::Invalid
+            } else {
+                Fault::Forbidden
+            };
+            u.reply(effects, Err(fault));
+            return;
         }
-        true
-    }
-}
-impl Request {
-    #[must_use]
-    pub fn timeout(&self) -> Duration {
-        if self.op == RUN {
-            Duration::from_millis(self.lifetime.max(1))
-        } else {
-            Duration::from_secs(10)
+        if c.session.is_none() || (cancelled && c.cancelling) {
+            if c.early.as_ref().is_some_and(|e| {
+                e.state.is_done() || (!u.state.is_done() && e.sequence >= u.sequence)
+            }) {
+                u.reply(effects, Err(Fault::Conflict));
+                return;
+            }
+            c.early = Some(u);
+            return;
         }
+        c.view.state = u.state;
+        c.view.revision = u.sequence;
+        c.view.detail = std::mem::take(&mut u.detail);
+        effects.progress(c.id, Ok(c.view.clone()));
+        effects.event(Event::TaskChanged(c.view.clone()));
+        if u.state.is_done() {
+            if let Some(early) = c.early.take() {
+                early.reply(effects, Err(Fault::Conflict));
+            }
+            self.calls.remove(&key);
+        }
+        let session = u.session;
+        u.reply(effects, Ok(session));
     }
 }

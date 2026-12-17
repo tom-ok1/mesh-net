@@ -110,12 +110,8 @@ fn start(args: &NodeArgs) -> Result<Started, String> {
     if !args.discover {
         quic.discovery = Discovery::Off;
     }
-    let path =
-        std::env::var_os("MESH_DDIL_STORE").ok_or("missing MESH_DDIL_STORE for DDIL node")?;
-    let store = coordination_node::RedbTaskStore::open(std::path::Path::new(&path))
-        .map_err(|e| e.to_string())?;
-    let started = coordination_node::start(&config, quic, store)
-        .map_err(|e| format!("did not start: {e}"))?;
+    let started =
+        coordination_node::start(&config, quic).map_err(|e| format!("did not start: {e}"))?;
     if me != Some(started.node_id) {
         return Err(format!(
             "the seed is the key of {}, and `--members` says n{} is {me:?}",

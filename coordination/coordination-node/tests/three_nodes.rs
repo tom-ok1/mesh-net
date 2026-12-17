@@ -84,10 +84,7 @@ fn config(seed: [u8; 32], trust: &[[u8; 32]]) -> MeshConfig {
 fn start(air: &Air, config: &MeshConfig, dial: Vec<usize>) -> TestResult<(StartedOn, usize)> {
     let station = usize::from(config.seed[0]);
     let (transport, _) = air.radio(station);
-    let node = coordination_node::start_on(
-        start_with_static(config, dial, transport)?.node,
-        coordination_node::MemoryTaskStore::default(),
-    )?;
+    let node = coordination_node::start_on(start_with_static(config, dial, transport)?.node)?;
     Ok((node, station))
 }
 
@@ -154,19 +151,28 @@ async fn a_task_through_a_relay_is_followed_to_done() -> TestResult {
         assert_eq!(pump.accepts, vec![TaskKind::of::<Start>()]);
 
         let (_, mut watch) = ma.watch_tasks().await?;
-        let task = ma
-            .create_task(&pump, Duration::from_secs(30), &Start { litres: 5 })
-            .await?;
-        let Some(coordination_node::AgentEvent::Offered(offered)) = server.next().await else {
-            return Err("missing offer".into());
-        };
+        let (task, offered) = tokio::join!(
+            ma.create_task(&pump, Duration::from_secs(30), &Start { litres: 5 }),
+            accept(&mut server)
+        );
+        let (task, offered) = (task?, offered?);
         assert_eq!(offered.id, task.view.id);
         assert_eq!(decode_body::<Start>(&offered.spec)?, Start { litres: 5 });
         server
-            .update(offered.id, TaskState::Running, b"filling".to_vec())
+            .report(
+                offered.author,
+                offered.id,
+                TaskState::Running,
+                b"filling".to_vec(),
+            )
             .await?;
         server
-            .update(offered.id, TaskState::Done(Outcome::Ok), b"5 l".to_vec())
+            .report(
+                offered.author,
+                offered.id,
+                TaskState::Done(Outcome::Ok),
+                b"5 l".to_vec(),
+            )
             .await?;
         loop {
             match watch.next().await.ok_or("watch closed")? {
@@ -318,10 +324,14 @@ async fn two_starts_of_the_same_node_give_different_first_task_ids() -> TestResu
         let runner = node.runner.run();
         let first = async {
             let id = EntityId::new("self")?;
-            let (pump, _server) = publish_pump(&coordination, &id, Duration::from_mins(1)).await?;
-            let task = coordination
-                .create_task(&pump, Duration::from_secs(1), &Start { litres: 1 })
-                .await?;
+            let (pump, mut server) =
+                publish_pump(&coordination, &id, Duration::from_mins(1)).await?;
+            let (task, offer) = tokio::join!(
+                coordination.create_task(&pump, Duration::from_secs(1), &Start { litres: 1 }),
+                accept(&mut server)
+            );
+            let task = task?;
+            assert_eq!(task.id(), offer?.id);
             Ok::<_, Box<dyn std::error::Error>>(task.view.id)
         };
         let id = tokio::select! {
@@ -344,30 +354,37 @@ async fn an_agent_that_falls_behind_is_still_handed_every_pending_task() -> Test
         let id = EntityId::new("pump")?;
         let (pump, mut server) = publish_pump(&m, &id, Duration::from_mins(10)).await?;
 
-        let task = m
-            .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
-            .await?;
-        let mut want = vec![task.view.id];
-        for _ in 0..1_100 {
-            server
-                .publish(
-                    EntityKind::of::<Pump>(),
-                    Duration::from_mins(10),
-                    encode_body(&Pump { on: true }),
-                )
-                .await?;
-            let next = m
-                .create_task(&pump, Duration::from_mins(10), &Start { litres: 1 })
-                .await?;
-            want.push(next.view.id);
-        }
+        let mut want = Vec::new();
         let mut got = Vec::new();
-        for _ in &want {
-            let event = tokio::time::timeout(DEADLINE, server.next()).await?;
-            let Some(coordination_node::AgentEvent::Offered(t)) = event else {
-                return Err("missing offer".into());
-            };
-            got.push(t.id);
+        let mut pending = Vec::new();
+        for i in 0..1_101 {
+            let mut request =
+                Box::pin(m.create_task(&pump, Duration::from_mins(10), &Start { litres: 1 }));
+            tokio::select! {
+                result = &mut request => return Err(format!("answered before acceptance {result:?}").into()),
+                _ = tokio::time::timeout(Duration::from_millis(1),std::future::pending::<()>()) => {}
+            }
+            for _ in 0..if i == 0 { 1_100 } else { 1 } {
+                server
+                    .publish(
+                        EntityKind::of::<Pump>(),
+                        Duration::from_mins(10),
+                        encode_body(&Pump { on: true }),
+                    )
+                    .await?;
+            }
+            pending.push(request);
+            if pending.len() == 64 || i == 1_100 {
+                for mut request in pending.drain(..) {
+                    let (task, offer) = tokio::join!(&mut request, accept(&mut server));
+                    let offer = offer?;
+                    want.push(task?.id());
+                    got.push(offer.id);
+                    server
+                        .report(offer.author, offer.id, TaskState::Done(Outcome::Ok), vec![])
+                        .await?;
+                }
+            }
         }
         Ok::<_, Box<dyn std::error::Error>>((want, got))
     };
@@ -413,8 +430,7 @@ async fn the_runner_stops_with_the_last_handle() -> TestResult {
     let air = Air::new();
     let (transport, _) = air.radio(63);
     let mesh = start_with_static(&config([63; 32], &[]), Vec::new(), transport)?;
-    let node =
-        coordination_node::start_on(mesh.node, coordination_node::MemoryTaskStore::default())?;
+    let node = coordination_node::start_on(mesh.node)?;
     drop(node.handle);
     tokio::time::timeout(Duration::from_secs(5), node.runner.run()).await??;
     Ok(())
@@ -429,13 +445,11 @@ async fn two_nodes_started_from_config_alone_exchange_an_entity() -> TestResult 
     let b = coordination_node::start(
         &MeshConfig::new(sb, members::MESH, members::issuer(), records.clone()),
         quic.clone(),
-        coordination_node::MemoryTaskStore::default(),
     )?;
     quic.dial = vec![b.local_addr];
     let a = coordination_node::start(
         &MeshConfig::new(sa, members::MESH, members::issuer(), records),
         quic,
-        coordination_node::MemoryTaskStore::default(),
     )?;
     assert_eq!((a.node_id, b.node_id), (node_id(sa), node_id(sb)));
 
@@ -480,13 +494,9 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
         config.protocol.validate().map_err(|e| e.to_string()),
         Err(reason.to_owned())
     );
-    let refused = coordination_node::start(
-        &config,
-        quic.clone(),
-        coordination_node::MemoryTaskStore::default(),
-    )
-    .err()
-    .ok_or("started")?;
+    let refused = coordination_node::start(&config, quic.clone())
+        .err()
+        .ok_or("started")?;
     assert!(refused.to_string().ends_with(reason), "{refused}");
 
     config.protocol = ProtocolConfig::default();
@@ -519,8 +529,19 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
     config.neighbours.probe_max_ms = 500;
     config.protocol.validate()?;
     config.neighbours.validate()?;
-    let started =
-        coordination_node::start(&config, quic, coordination_node::MemoryTaskStore::default())?;
+    let started = coordination_node::start(&config, quic)?;
     assert_eq!(started.node_id, node_id([67; 32]));
     Ok(())
+}
+
+async fn accept(
+    server: &mut coordination_node::RawServer,
+) -> TestResult<coordination_node::TaskView> {
+    let Some(coordination_node::AgentEvent::Start { task, request }) =
+        tokio::time::timeout(DEADLINE, server.next()).await?
+    else {
+        return Err("missing offer".into());
+    };
+    server.reply(request, true).await?;
+    Ok(task)
 }

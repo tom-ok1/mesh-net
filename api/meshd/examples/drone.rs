@@ -130,39 +130,30 @@ async fn serve(socket: &str, id: &str) -> Result {
                         opened.entity_id,
                         opened.accepts.iter().map(|t| t.type_name.as_str()).collect::<Vec<_>>()
                     ))?,
-                    ServeEvent::Offered(task) => {
+                    ServeEvent::Start(start) => {
+                        let task=start.task.ok_or("missing task")?;
                         let goto = GoTo::decode(task.spec.as_slice())?;
-                        say(&format!(
-                            "serve: offered {} {} {goto:?}",
-                            task.type_name,
-                            hex(&task.id)
-                        ))?;
+                        say(&format!("serve: offered {} {} {goto:?}",task.type_name,hex(&task.id)))?;
                         request_id=request_id.saturating_add(1);
-                        requests.send(request(ServeRequest::Update(pb::Update {
-                            request_id, task_id:task.id,state:pb::TaskState::Running.into(),
-                            detail:Progress{percent:50}.encode_to_vec(),..Default::default()
-                        }))).await?;
-                    }
-                    ServeEvent::Recover(task)=>say(&format!("reconcile {} before retrying",hex(&task.id)))?,
-                    ServeEvent::Updated(updated) => {
-                        if let Some(task) = updated.task {
-                            if task.state()==pb::TaskState::Running {
-                                let goto=GoTo::decode(task.spec.as_slice())?;
-                                request_id=request_id.saturating_add(1);
-                                requests.send(request(ServeRequest::Update(pb::Update{
-                                    request_id,task_id:task.id.clone(),state:pb::TaskState::Done.into(),
-                                    outcome:pb::Outcome::Ok.into(),detail:Arrived{x:goto.x,y:goto.y}.encode_to_vec(),
-                                    ..Default::default()
-                                }))).await?;
-                            }
-                            say(&format!("serve: updated {} to {:?} {:?}", hex(&task.id), task.state(), task.outcome()))?;
+                        requests.send(request(ServeRequest::Reply(pb::Reply{request_id,request:start.request,accepted:true}))).await?;
+                        for (state,outcome,detail) in [
+                            (pb::TaskState::Running,pb::Outcome::Unspecified,Progress{percent:50}.encode_to_vec()),
+                            (pb::TaskState::Done,pb::Outcome::Ok,Arrived{x:goto.x,y:goto.y}.encode_to_vec())
+                        ] {
+                            request_id=request_id.saturating_add(1);
+                            requests.send(request(ServeRequest::Report(pb::Report{
+                                request_id,author:task.author,task_id:task.id.clone(),state:state.into(),
+                                outcome:outcome.into(),detail,..Default::default()
+                            }))).await?;
                         }
                     }
                     ServeEvent::Refused(refused) => say(&format!("serve: refused {refused:?}"))?,
                     ServeEvent::CancelRequested(asked) => {
+                        request_id=request_id.saturating_add(1);
+                        requests.send(request(ServeRequest::Reply(pb::Reply{request_id,request:asked.request,accepted:false}))).await?;
                         say(&format!("serve: cancel requested for {}", hex(&asked.task_id)))?;
                     }
-                    ServeEvent::Published(_) => {}
+                    ServeEvent::Published(_) | ServeEvent::Ack(_) => {}
                 }
             }
         }
@@ -209,6 +200,7 @@ async fn run(socket: &str, id: &str, x: i32, y: i32) -> Result {
             lifetime_ms: 30_000,
             spec: GoTo { x, y }.encode_to_vec(),
             wait_ms: 10_000,
+            timeout_ms: 30_000,
         })
         .await?
         .into_inner();

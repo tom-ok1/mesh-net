@@ -1,7 +1,7 @@
 //! Examples keep historical scenario names. Task IDs travel in the request,
-//! responses replace receipts and record revisions order all committed updates.
+//! responses replace receipts and sequences order feedback.
 
-use coordination_proto::lifecycle::{CANCEL, Fault, RUN, Request, Response};
+use coordination_proto::protocol::{CANCEL, Fault, RUN, Request, Response};
 use prost::Message as _;
 use std::error::Error;
 use std::time::Duration;
@@ -33,22 +33,40 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
         id: vec![9; 16],
         entity: "pump".into(),
         kind: 2,
-        lifetime: 1000,
         spec: b"start".to_vec(),
-        limit: 0,
+        ..Request::default()
     };
-    let (mut task, created) = q.run(
-        engine.admission(Time::ZERO),
-        0,
-        engine.node_id(),
-        Duration::from_secs(1),
-        None,
-    )?;
-    assert!(created);
-    task.update(TaskState::Running, Vec::new())?;
-    assert_eq!(task.view().unwrap().state, TaskState::Running);
+    let session = engine
+        .agent_connected(
+            Time::ZERO,
+            EntityId::new("pump")?,
+            vec![TaskKind::from_raw(2)],
+        )
+        .ok_or("no session")?;
+    let me = engine.node_id();
+    let token = ResponseToken::new(me, RequestId::from_raw(1), None);
+    engine.handle_event(
+        Time::ZERO,
+        MessagingEvent::Request {
+            claimed: me,
+            token,
+            channel: None,
+            remaining: Duration::from_secs(1),
+            payload: q.encode_packet()?,
+        },
+    );
     assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
     assert!(matches!(engine.poll_output(), Some(Output::Event(_))));
+    let Some(Output::Agent {
+        event: coordination_proto::AgentEvent::Start { task, request },
+        ..
+    }) = engine.poll_output()
+    else {
+        return Err("no start".into());
+    };
+    assert_eq!(task.spec, b"start");
+    engine.agent_reply(Time::ZERO, &session, request, true)?;
+    assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t));
     assert!(engine.poll_output().is_none());
     Ok(())
 }
@@ -265,13 +283,15 @@ fn a_create_request_tag_orders_before_the_done_tag_of_the_same_task() {
         entity: "e".into(),
         ..Request::default()
     };
-    let c = q.create(NodeId::from_raw(1), NodeId::from_raw(2)).unwrap();
-    let first = coordination_proto::lifecycle::Record::pending(c, 10, 10).unwrap();
-    let mut done = first.clone();
-    done.update(TaskState::Running, vec![]).unwrap();
-    done.update(TaskState::Done(Outcome::Ok), vec![]).unwrap();
-    assert!(first.precedes(&done));
-    assert!(!done.precedes(&first));
+    let done = Request {
+        op: coordination_proto::protocol::DONE,
+        state: 2,
+        sequence: 1,
+        ..q.clone()
+    };
+    assert_eq!(done.task_id(), q.task_id());
+    assert!(q.sequence < done.sequence);
+    assert_eq!(done.task_state(), Ok(TaskState::Done(Outcome::Ok)));
 }
 
 #[test]

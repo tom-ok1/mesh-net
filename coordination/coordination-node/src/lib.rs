@@ -1,27 +1,23 @@
-mod backend;
 mod raw;
-mod store;
 mod sys;
 mod tasks;
 mod traces;
 mod typed;
 
-pub use backend::{MemoryTaskStore, StoreError, TaskStore};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
-pub use store::RedbTaskStore;
 
 pub use coordination_proto::{
     Accepts, BodyError, CancelError, Cause, Counters, CreateError, EntityId, EntityKind,
-    EntityRecord, EntityType, Event, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern,
+    EntityRecord, EntityType, Event, Fault, InvalidEntityId, NewEntity, NewTask, Outcome, Pattern,
     PublishError, SubscribeError, TaskId, TaskKey, TaskKind, TaskState, TaskType, TaskView,
-    UpdateError, accepts, decode_body, encode_body,
+    accepts, decode_body, encode_body,
 };
-use coordination_proto::{AgentSessionId, Engine, Output, StoreOp, StoreResult};
+use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
@@ -44,7 +40,6 @@ pub use crate::typed::{
     Finished, Handler, Running, ServeBuilder, Served, Step, TaskClient, TaskStep, Tasks, TypedTask,
 };
 use tasks::TaskRuntime;
-pub use tasks::{Fault, Record};
 
 const TARGET: &str = "coordination_node";
 const COMMAND_QUEUE: usize = 64;
@@ -55,10 +50,10 @@ const EVENT_QUEUE: usize = 1_024;
 pub enum Error {
     Publish(PublishError),
     Create(CreateError),
-    Update(UpdateError),
     Subscribe(SubscribeError),
     Cancel(CancelError),
     Task(Fault),
+    Body(BodyError),
     AlreadyServed,
     Stopped,
 }
@@ -68,9 +63,9 @@ impl fmt::Display for Error {
         match self {
             Error::Publish(e) => e.fmt(f),
             Error::Create(e) => e.fmt(f),
-            Error::Update(e) => e.fmt(f),
             Error::Subscribe(e) => e.fmt(f),
             Error::Cancel(e) => e.fmt(f),
+            Error::Body(e) => e.fmt(f),
             Error::Task(e) => write!(f, "task request failed: {e:?}"),
             Error::AlreadyServed => f.write_str("this node already serves the entity"),
             Error::Stopped => f.write_str("the coordination node has stopped"),
@@ -156,17 +151,13 @@ impl Runner {
     }
 }
 
-pub fn start(
-    mesh: &MeshConfig,
-    quic: QuicConfig,
-    store: impl TaskStore,
-) -> Result<Started, StartError> {
+pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError> {
     let (started, local_addr) = messaging_node::start(mesh, quic).map_err(StartError::Messaging)?;
     let StartedOn {
         node_id,
         handle,
         runner,
-    } = start_on(started.node, store)?;
+    } = start_on(started.node)?;
     Ok(Started {
         node_id,
         local_addr,
@@ -176,30 +167,21 @@ pub fn start(
     })
 }
 
-pub fn start_on(
-    messaging: Box<dyn Messaging>,
-    store: impl TaskStore,
-) -> Result<StartedOn, StartError> {
+pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
     let node_id = messaging.node_id();
-    let tasks = TaskRuntime::new();
+    let tasks = TaskRuntime::default();
     let seed = sys::os_seed().map_err(StartError::Random)?;
     let (clock, epoch) = Clock::start();
-    let mut engine = Engine::new(node_id, epoch, seed);
+    let engine = Engine::new(node_id, epoch, seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (closed, dropped) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
     let traces = Traces::new(node_id);
     let coordination = traces.coordination();
     let runner = async move {
-        let mut store = store;
-        tasks::restore(&mut engine, &mut store)
-            .await
-            .map_err(|e| RuntimeError::new(e.to_string()))?;
-        let (storage, requests) = mpsc::unbounded_channel();
         let driver = Driver {
             tasks,
             engine,
-            storage,
             clock,
             messaging,
             events,
@@ -207,9 +189,7 @@ pub fn start_on(
             agents: BTreeMap::new(),
             traces,
         };
-        driver
-            .run(inbox, dropped, tasks::completions(store, requests))
-            .await
+        driver.run(inbox, dropped).await
     };
     Ok(StartedOn {
         node_id,
@@ -385,13 +365,30 @@ impl CoordinationHandle {
     }
 
     pub async fn create_task_raw(&self, task: NewTask) -> Result<TaskView, Error> {
-        self.create_record(task)
-            .await?
-            .view()
-            .ok_or(Error::Task(Fault::Invalid))
+        self.create_raw(task)
+            .await
+            .map(|stream| stream.view().clone())
     }
 
-    async fn create_record(&self, task: NewTask) -> Result<Record, Error> {
+    pub async fn create_task_raw_with_timeout(
+        &self,
+        task: NewTask,
+        timeout: Duration,
+    ) -> Result<TaskView, Error> {
+        self.resolve_and_start(task, Some(timeout))
+            .await
+            .map(|stream| stream.view().clone())
+    }
+
+    async fn create_raw(&self, task: NewTask) -> Result<RawTask, Error> {
+        self.resolve_and_start(task, None).await
+    }
+
+    async fn resolve_and_start(
+        &self,
+        task: NewTask,
+        timeout: Option<Duration>,
+    ) -> Result<RawTask, Error> {
         let owner = self
             .ask(|reply| Command::Resolve {
                 assignee: task.assignee.clone(),
@@ -400,7 +397,7 @@ impl CoordinationHandle {
             })
             .await?
             .map_err(Error::Create)?;
-        self.run_owned(owner, None, task)
+        self.start_stream(owner, None, task, timeout)
             .await
             .map_err(|e| match e {
                 Fault::TooLarge => Error::Create(CreateError::TooLarge),
@@ -425,19 +422,9 @@ impl CoordinationHandle {
     }
 
     pub async fn cancel_task(&self, key: TaskKey) -> Result<TaskView, Error> {
-        self.task_view(key, true).await
-    }
-
-    pub async fn get_task(&self, key: TaskKey) -> Result<TaskView, Error> {
-        self.task_view(key, false).await
-    }
-
-    async fn task_view(&self, key: TaskKey, cancel: bool) -> Result<TaskView, Error> {
-        self.inspect(key, cancel)
-            .await
-            .map_err(Error::Task)?
-            .view()
-            .ok_or(Error::Task(Fault::Invalid))
+        self.ask(|reply| Command::Cancel { key, reply })
+            .await?
+            .map_err(Error::Task)
     }
 
     pub async fn counters(&self) -> Result<Counters, Error> {
@@ -563,13 +550,17 @@ enum Command {
         kind: TaskKind,
         reply: Reply<Result<NodeId, CreateError>>,
     },
-    Exchange {
+    Start {
         owner: NodeId,
-        request: tasks::Request,
+        id: TaskId,
+        task: NewTask,
+        timeout: Option<Duration>,
         reply: Reply<tasks::Answer>,
+        progress: tasks::Progress,
     },
-    Changes {
-        reply: Reply<Result<broadcast::Receiver<Record>, Fault>>,
+    Cancel {
+        key: TaskKey,
+        reply: Reply<tasks::Answer>,
     },
     Publish {
         entity: NewEntity,
@@ -620,18 +611,22 @@ enum Command {
         entity: NewEntity,
         reply: Reply<Result<EntityRecord, PublishError>>,
     },
-    AgentUpdate {
+    AgentReply {
         session: AgentSessionId,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-        reply: Reply<Result<TaskView, UpdateError>>,
+        request: u64,
+        accepted: bool,
+        reply: Reply<Result<(), Fault>>,
+    },
+    AgentReport {
+        session: AgentSessionId,
+        report: Report,
+        reply: Reply<Result<(), Fault>>,
     },
 }
 
 struct OpenedAgent {
     session: AgentSessionId,
-    offers: mpsc::UnboundedReceiver<AgentEvent>,
+    offers: mpsc::Receiver<AgentEvent>,
     release: Release,
 }
 
@@ -639,8 +634,8 @@ impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Command::Resolve { .. } => "Resolve",
-            Command::Exchange { .. } => "Exchange",
-            Command::Changes { .. } => "Changes",
+            Command::Start { .. } => "Start",
+            Command::Cancel { .. } => "Cancel",
             Command::Publish { .. } => "Publish",
             Command::Records { .. } => "Records",
             Command::Subscribe { .. } => "Subscribe",
@@ -655,13 +650,13 @@ impl fmt::Debug for Command {
             Command::Peering { .. } => "Peering",
             Command::Serve { .. } => "Serve",
             Command::PublishServed { .. } => "PublishServed",
-            Command::AgentUpdate { .. } => "AgentUpdate",
+            Command::AgentReply { .. } => "AgentReply",
+            Command::AgentReport { .. } => "AgentReport",
         })
     }
 }
 
 enum Input {
-    Storage(Option<StoreResult>),
     Dropped(Closed),
     Timer,
     Command(Option<Command>),
@@ -671,12 +666,11 @@ enum Input {
 struct Driver {
     tasks: TaskRuntime,
     engine: Engine,
-    storage: mpsc::UnboundedSender<StoreOp>,
     clock: Clock,
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
     closed: mpsc::UnboundedSender<Closed>,
-    agents: BTreeMap<AgentSessionId, mpsc::UnboundedSender<AgentEvent>>,
+    agents: BTreeMap<AgentSessionId, mpsc::Sender<AgentEvent>>,
     traces: Traces,
 }
 
@@ -685,10 +679,7 @@ impl Driver {
         mut self,
         mut inbox: mpsc::Receiver<Command>,
         mut dropped: mpsc::UnboundedReceiver<Closed>,
-        events: impl futures_util::Stream<Item = StoreResult>,
     ) -> Result<(), RuntimeError> {
-        use futures_util::StreamExt;
-        tokio::pin!(events);
         let mut commands_first = true;
         loop {
             let deadline = self.engine.poll_timeout();
@@ -696,7 +687,6 @@ impl Driver {
                 tokio::select! {
                     biased;
                     Some(closed) = dropped.recv() => Input::Dropped(closed),
-                    done = events.next() => Input::Storage(done),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     command = inbox.recv() => Input::Command(command),
                     event = self.messaging.next() => Input::Mesh(event),
@@ -705,20 +695,12 @@ impl Driver {
                 tokio::select! {
                     biased;
                     Some(closed) = dropped.recv() => Input::Dropped(closed),
-                    done = events.next() => Input::Storage(done),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     event = self.messaging.next() => Input::Mesh(event),
                     command = inbox.recv() => Input::Command(command),
                 }
             };
             match input {
-                Input::Storage(done) => {
-                    let result = done.ok_or_else(|| RuntimeError::new("store stopped"))?;
-                    self.engine
-                        .store_completed(self.clock.now(), result)
-                        .map_err(|e| RuntimeError::new(e.to_string()))?;
-                    self.flush();
-                }
                 Input::Command(Some(command)) => {
                     commands_first = false;
                     trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
@@ -778,7 +760,7 @@ impl Driver {
             .engine
             .agent_connected(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
-        let (offers, received) = mpsc::unbounded_channel();
+        let (offers, received) = mpsc::channel(COMMAND_QUEUE);
         self.agents.insert(session.clone(), offers);
 
         Ok(OpenedAgent {
@@ -796,16 +778,29 @@ impl Driver {
                 kind,
                 reply,
             } => drop(reply.send(self.engine.resolve_task(now, &assignee, kind))),
-            Command::Exchange {
+            Command::Start {
                 owner,
-                request,
+                id,
+                task,
+                timeout,
                 reply,
+                progress,
             } => {
                 let call = self.tasks.call();
                 self.tasks.requests.insert(call, reply);
-                self.engine.exchange(now, call, owner, request);
+                self.tasks.streams.insert(call, progress);
+                if let Some(timeout) = timeout {
+                    self.engine
+                        .start_with_timeout(now, call, owner, id, task, timeout);
+                } else {
+                    self.engine.start(now, call, owner, id, task);
+                }
             }
-            Command::Changes { reply } => drop(reply.send(Ok(self.tasks.changes.subscribe()))),
+            Command::Cancel { key, reply } => {
+                let call = self.tasks.call();
+                self.tasks.requests.insert(call, reply);
+                self.engine.cancel(now, call, key);
+            }
             Command::Publish { entity, reply } => {
                 drop(reply.send(self.engine.publish_unserved(now, entity)));
             }
@@ -857,17 +852,22 @@ impl Driver {
             } => {
                 drop(reply.send(self.engine.publish_served(now, &session, entity)));
             }
-            Command::AgentUpdate {
+            Command::AgentReply {
                 session,
-                id,
-                state,
-                detail,
+                request,
+                accepted,
+                reply,
+            } => {
+                let _ = reply.send(self.engine.agent_reply(now, &session, request, accepted));
+            }
+            Command::AgentReport {
+                session,
+                report,
                 reply,
             } => {
                 let call = self.tasks.call();
                 self.tasks.updates.insert(call, reply);
-                self.engine
-                    .agent_update(now, call, session, id, state, detail);
+                self.engine.agent_report(now, call, &session, report);
             }
         }
     }
@@ -882,19 +882,28 @@ impl Driver {
                     self.traces.event(&event);
                     drop(self.events.send(event));
                 }
-                Output::Snapshot(record) => drop(self.tasks.changes.send(record)),
                 Output::Notify { author, payload } => {
                     drop(self.messaging.notify(author, None, payload));
                 }
                 Output::Agent { session, event } => {
-                    if let AgentEvent::Offered(view) = &event {
-                        self.traces.offered(view);
-                    }
-                    if let Some(tx) = self.agents.get(&session) {
-                        drop(tx.send(event));
+                    let request = match &event {
+                        AgentEvent::Start { task, request } => {
+                            self.traces.offered(task);
+                            *request
+                        }
+                        AgentEvent::Cancel { request, .. } => *request,
+                        _ => continue,
+                    };
+                    if self
+                        .agents
+                        .get(&session)
+                        .is_none_or(|tx| tx.try_send(event).is_err())
+                    {
+                        let _ = self
+                            .engine
+                            .agent_reply(self.clock.now(), &session, request, false);
                     }
                 }
-                Output::Store(op) => drop(self.storage.send(op)),
                 Output::Request {
                     tag,
                     payload,
@@ -909,14 +918,11 @@ impl Driver {
                     self.engine.request_sent(tag, &result);
                 }
                 Output::Respond { token, payload } => drop(self.messaging.respond(token, payload)),
-                Output::Answer { call, result } => {
-                    if let Some(reply) = self.tasks.requests.remove(&call) {
-                        drop(reply.send(result));
-                    }
-                }
-                Output::Updated { call, result } => {
+                Output::Answer { call, result } => self.tasks.answer(call, result),
+                Output::Progress { call, result } => self.tasks.progress(call, result),
+                Output::Delivered { call, result } => {
                     if let Some(reply) = self.tasks.updates.remove(&call) {
-                        drop(reply.send(result));
+                        let _ = reply.send(result);
                     }
                 }
                 Output::RequestFailed(key) => self.traces.failed(key),

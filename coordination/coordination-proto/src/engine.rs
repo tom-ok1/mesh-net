@@ -2,25 +2,21 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::diagnostic::{Delivery, Diagnostic};
-use crate::lifecycle::{Admission, Record};
-use crate::lifecycle::{Fault, PREFIX, Request};
 use crate::types::{EntityId, EntityKind, TaskId, TaskKind, TaskState, Time};
 use crate::wire::{Create, Entity};
 use model::Event as MessagingEvent;
 use model::{MAX_SUBSCRIPTIONS, NodeId, Pattern, Topic};
-use prost::Message;
+mod agents;
+use agents::Agents;
+pub use agents::{AgentEvent, AgentSessionId};
 mod effects;
 use effects::Effects;
 pub use effects::{Counters, Event, Output};
 mod entities;
 mod tasks;
 use entities::Entities;
-pub use tasks::lifecycle;
-pub use tasks::{
-    AgentEvent, AgentSessionId, CallId, RequestTag, RequestTrace, StoreOp, StoreResult,
-    TaskObservation,
-};
-use tasks::{Destination, Tasks, Turn};
+use tasks::Tasks;
+pub use tasks::{CallId, Fault, Report, RequestTag, RequestTrace, protocol};
 pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
@@ -161,36 +157,11 @@ impl fmt::Display for CancelError {
 
 impl std::error::Error for CancelError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UpdateError {
-    Busy,
-    Storage,
-    UnknownTask,
-    InvalidTransition { from: TaskState, to: TaskState },
-    TooLarge,
-}
-
-impl fmt::Display for UpdateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            UpdateError::Busy => f.write_str("task owner busy"),
-            UpdateError::Storage => f.write_str("task storage unavailable"),
-            UpdateError::UnknownTask => f.write_str("this node does not own the task"),
-            UpdateError::InvalidTransition { from, to } => {
-                write!(f, "a task cannot move from {from:?} to {to:?}")
-            }
-            UpdateError::TooLarge => f.write_str("the detail is too large"),
-        }
-    }
-}
-
-impl std::error::Error for UpdateError {}
-
 pub struct Engine {
     me: NodeId,
     entities: Entities,
     tasks: Tasks,
+    agents: Agents,
     effects: Effects,
 }
 impl fmt::Debug for Engine {
@@ -206,7 +177,8 @@ impl Engine {
         Self {
             me,
             entities: Entities::new(me, wall_clock_ms),
-            tasks: Tasks::new(me, wall_clock_ms, seed),
+            tasks: Tasks::new(me),
+            agents: Agents::new(seed),
             effects: Effects::default(),
         }
     }
@@ -240,20 +212,42 @@ impl Engine {
                 payload,
             } => {
                 if channel.is_none()
-                    && let Some(q) = payload
-                        .strip_prefix(PREFIX)
-                        .and_then(|bytes| Request::decode(bytes).ok())
+                    && claimed == token.claimed()
+                    && let Some(q) = protocol::Request::decode_packet(&payload)
                 {
-                    self.with_tasks(now, |mut turn| {
-                        turn.request(claimed, q, remaining, Destination::Remote(token));
-                    });
+                    if q.op == protocol::DONE {
+                        self.tasks
+                            .author
+                            .report(&mut self.effects, now, claimed, q, Some(token));
+                    } else {
+                        let route = q.task_id().and_then(|_| {
+                            let entity =
+                                EntityId::new(q.entity.clone()).map_err(|_| Fault::Invalid)?;
+                            let kind = TaskKind::from_raw(q.kind);
+                            if q.op == protocol::RUN {
+                                self.entities
+                                    .validate_create(now, &q.create(claimed, self.me)?)?;
+                            }
+                            self.agents
+                                .agent_for(&entity, kind)
+                                .cloned()
+                                .ok_or(Fault::Unavailable)
+                        });
+                        self.tasks.owner.receive(
+                            &mut self.effects,
+                            now,
+                            token,
+                            remaining,
+                            q,
+                            route,
+                        );
+                    }
                 } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Request,
                         src: claimed,
                     });
-                    self.effects
-                        .reply(Destination::Remote(token), Err(Fault::Invalid));
+                    self.effects.reply(token, Err(Fault::Invalid));
                 }
             }
             MessagingEvent::Notification {
@@ -261,11 +255,13 @@ impl Engine {
                 channel,
                 payload,
             } => {
-                if channel.is_some()
-                    || !self
-                        .tasks
-                        .task_notification(&mut self.effects, claimed, &payload)
+                if channel.is_none()
+                    && let Some(q) = protocol::Request::decode_packet(&payload)
                 {
+                    self.tasks
+                        .author
+                        .report(&mut self.effects, now, claimed, q, None);
+                } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
                         delivery: Delivery::Notification,
                         src: claimed,
@@ -274,10 +270,10 @@ impl Engine {
             }
             MessagingEvent::Answered { request, payload } => {
                 self.tasks
-                    .answered(&mut self.effects, request, payload.as_deref());
+                    .answered(&mut self.effects, now, request, payload.as_deref());
             }
             MessagingEvent::TimedOut { request } => {
-                self.tasks.timed_out(&mut self.effects, request);
+                self.tasks.timed_out(&mut self.effects, now, request);
             }
             _ => {}
         }
@@ -309,22 +305,6 @@ impl Engine {
         self.entities.validate_create(now, create)
     }
     #[must_use]
-    pub fn admission(
-        &self,
-        now: Time,
-    ) -> Admission<impl FnOnce(&Create) -> Result<(), Fault> + '_> {
-        Admission {
-            owner: self.me,
-            validate: move |c: &Create| self.entities.validate_create(now, c),
-        }
-    }
-    fn with_tasks<R>(&mut self, now: Time, run: impl FnOnce(Turn<'_>) -> R) -> R {
-        let entities = &self.entities;
-        run(self.tasks.turn(now, &mut self.effects, &|create| {
-            entities.validate_create(now, create)
-        }))
-    }
-    #[must_use]
     pub fn poll_timeout(&self) -> Option<Time> {
         self.entity_timeout()
             .into_iter()
@@ -333,7 +313,7 @@ impl Engine {
     }
     pub fn handle_timeout(&mut self, now: Time) {
         self.entities.expire_entities(&mut self.effects, now);
-        self.with_tasks(now, |mut turn| turn.drive());
+        self.tasks.expire(&mut self.effects, now);
     }
 }
 impl Engine {
@@ -372,7 +352,7 @@ impl Engine {
 impl Engine {
     #[must_use]
     pub fn agent_for(&self, entity: &EntityId, kind: TaskKind) -> Option<&AgentSessionId> {
-        self.tasks.agent_for(entity, kind)
+        self.agents.agent_for(entity, kind)
     }
     pub fn agent_connected(
         &mut self,
@@ -380,7 +360,8 @@ impl Engine {
         entity: EntityId,
         kinds: Vec<TaskKind>,
     ) -> Option<AgentSessionId> {
-        self.tasks.connect(&mut self.effects, now, entity, kinds)
+        self.tasks.expire(&mut self.effects, now);
+        self.agents.open(entity, kinds)
     }
     pub fn publish_served(
         &mut self,
@@ -388,12 +369,13 @@ impl Engine {
         session: &AgentSessionId,
         mut entity: NewEntity,
     ) -> Result<EntityRecord, PublishError> {
-        entity.accepts = self.tasks.capabilities(session, &entity.id)?;
+        entity.accepts = self.agents.capabilities(session, &entity.id)?;
         self.publish_entity(now, entity)
     }
 
     pub fn agent_disconnected(&mut self, now: Time, session: &AgentSessionId) {
-        if let Some(id) = self.tasks.disconnect(session) {
+        if let Some(id) = self.agents.close(session) {
+            self.tasks.owner.close(&mut self.effects, session);
             self.entities
                 .clear_capabilities(&mut self.effects, now, &id);
         }
@@ -403,14 +385,76 @@ impl Engine {
 impl Engine {
     #[must_use]
     pub fn tasks(&self) -> Vec<TaskView> {
-        self.tasks.views()
+        self.tasks.author.views()
     }
     #[must_use]
     pub fn task(&self, key: TaskKey) -> Option<TaskView> {
-        self.tasks.view(key)
+        self.tasks.author.view(key)
     }
-    pub fn exchange(&mut self, now: Time, call: CallId, owner: NodeId, request: Request) {
-        self.with_tasks(now, |mut turn| turn.exchange(call, owner, request));
+
+    pub fn start(&mut self, now: Time, call: CallId, owner: NodeId, id: TaskId, task: NewTask) {
+        self.start_with_timeout(now, call, owner, id, task, Duration::from_hours(1));
+    }
+    pub fn start_with_timeout(
+        &mut self,
+        now: Time,
+        call: CallId,
+        owner: NodeId,
+        id: TaskId,
+        task: NewTask,
+        timeout: Duration,
+    ) {
+        self.tasks.author.start(
+            &mut self.effects,
+            now,
+            call,
+            TaskView {
+                id,
+                owner,
+                author: self.me,
+                assignee: task.assignee,
+                kind: task.kind,
+                spec: task.spec,
+                state: TaskState::Pending,
+                detail: vec![],
+                cancel_requested: false,
+                revision: 0,
+            },
+            task.lifetime,
+            timeout,
+        );
+    }
+    pub fn cancel(&mut self, now: Time, call: CallId, key: TaskKey) {
+        self.tasks.author.cancel(&mut self.effects, now, call, key);
+    }
+    pub fn agent_reply(
+        &mut self,
+        now: Time,
+        session: &AgentSessionId,
+        request: u64,
+        accepted: bool,
+    ) -> Result<(), Fault> {
+        self.tasks
+            .owner
+            .reply(&mut self.effects, now, session, request, accepted)
+    }
+    pub fn agent_report(
+        &mut self,
+        now: Time,
+        call: CallId,
+        session: &AgentSessionId,
+        report: Report,
+    ) {
+        self.tasks.expire(&mut self.effects, now);
+        if report.state.is_done() && self.tasks.full() {
+            self.effects.delivered(call, Err(Fault::Busy));
+        } else if self.agents.current(session) {
+            self.tasks
+                .owner
+                .report(&mut self.effects, call, session, report);
+        } else {
+            self.effects.delivered(call, Err(Fault::Forbidden));
+        }
     }
     pub fn request_sent(
         &mut self,
@@ -422,28 +466,5 @@ impl Engine {
     #[must_use]
     pub fn task_timeout(&self) -> Option<Time> {
         self.tasks.timeout()
-    }
-    pub fn restore_task(&mut self, record: Record) -> Result<Option<Record>, Fault> {
-        self.tasks.restore(record)
-    }
-    #[must_use]
-    pub fn active_task(&self, id: TaskId) -> Option<&Record> {
-        self.tasks.active_task(id)
-    }
-    pub fn store_completed(&mut self, now: Time, result: StoreResult) -> Result<(), Fault> {
-        self.with_tasks(now, |mut turn| turn.store_completed(result))
-    }
-    pub fn agent_update(
-        &mut self,
-        now: Time,
-        call: CallId,
-        session: AgentSessionId,
-        id: TaskId,
-        state: TaskState,
-        detail: Vec<u8>,
-    ) {
-        self.with_tasks(now, |mut turn| {
-            turn.update(call, session, id, state, detail);
-        });
     }
 }

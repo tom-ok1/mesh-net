@@ -6,16 +6,22 @@ use crate::types::{EntityId, TaskId, TaskKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
-    entity: EntityId,
-    generation: u64,
+    pub(super) entity: EntityId,
+    pub(super) generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AgentEvent {
-    Offered(TaskView),
-    Recover(TaskView),
-    CancelRequested(TaskId),
+    Start {
+        task: TaskView,
+        request: u64,
+    },
+    Cancel {
+        author: model::NodeId,
+        id: TaskId,
+        request: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +50,7 @@ impl Agents {
         self.active.contains_key(entity)
     }
 
-    fn current(&self, session: &AgentSessionId) -> bool {
+    pub(super) fn current(&self, session: &AgentSessionId) -> bool {
         self.active
             .get(&session.entity)
             .is_some_and(|r| r.id == *session)
@@ -67,7 +73,7 @@ impl Agents {
         if self.contains(&entity) {
             return None;
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1).max(1);
         let id = AgentSessionId {
             entity: entity.clone(),
             generation: self.generation,
