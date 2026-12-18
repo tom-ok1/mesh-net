@@ -15,8 +15,9 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
-use crate::raw::{AgentEvent, Link, RawServer, RawTask, wait_for_record};
-use crate::{CoordinationHandle, Error, Fault, NodeId, Seen, TARGET, seen_published};
+use crate::AgentEvent;
+use crate::raw::{Link, RawServer, RawTask, wait_for_record};
+use crate::{CoordinationHandle, Error, NodeId, Seen, TARGET, seen_published};
 
 pub struct Running<T: TaskType> {
     author: NodeId,
@@ -121,6 +122,9 @@ impl<T> fmt::Debug for Finished<T> {
 pub trait Handler<T: TaskType>: Send + Sync + 'static {
     type Future: Future<Output = Finished<T>> + Send + 'static;
 
+    fn accepts(&self, _spec: &T) -> bool {
+        true
+    }
     fn call(&self, task: Running<T>) -> Self::Future;
 }
 
@@ -139,7 +143,11 @@ where
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Job = (NodeId, TaskId);
-type Erased = Box<dyn Fn(Link, TaskView, watch::Receiver<bool>) -> BoxFuture<Job> + Send + Sync>;
+type Erased = Box<
+    dyn Fn(Link, TaskView, watch::Receiver<bool>) -> Result<BoxFuture<Job>, crate::AgentDecision>
+        + Send
+        + Sync,
+>;
 
 fn erase<T, H>(handler: H) -> Erased
 where
@@ -149,38 +157,37 @@ where
     let handler = Arc::new(handler);
     Box::new(move |link, view, cancel| {
         let handler = Arc::clone(&handler);
-        Box::pin(async move {
+        let spec = decode_body::<T>(&view.spec).map_err(|_| crate::AgentDecision::InvalidSpec)?;
+        if !handler.accepts(&spec) {
+            return Err(crate::AgentDecision::Reject);
+        }
+        Ok(Box::pin(async move {
             let (author, id) = (view.author, view.id);
-            let failed = TaskState::Done(Outcome::Failed(Cause::Application));
-            let (state, detail) = if let Ok(spec) = decode_body::<T>(&view.spec) {
-                let running = Running {
+            let running = Running {
+                author,
+                id,
+                spec,
+                link: link.clone(),
+                cancel,
+            };
+            let finished = handler.call(running).await;
+            if (finished.author, finished.id) != (author, id) {
+                tracing::warn!(target:TARGET,task=%id,"handler returned a result for another task");
+                return (author, id);
+            }
+            let result = link
+                .report(
                     author,
                     id,
-                    spec,
-                    link: link.clone(),
-                    cancel,
-                };
-                let finished = handler.call(running).await;
-                if (finished.author, finished.id) == (author, id) {
-                    (TaskState::Done(finished.outcome), finished.detail)
-                } else {
-                    (failed, Vec::new())
-                }
-            } else {
-                (
-                    TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
-                    Vec::new(),
+                    TaskState::Done(finished.outcome),
+                    finished.detail,
                 )
-            };
-            let mut result = link.report(author, id, state, detail).await;
-            if matches!(result, Err(Error::Task(Fault::TooLarge | Fault::Invalid))) {
-                result = link.report(author, id, failed, Vec::new()).await;
-            }
+                .await;
             if let Err(error) = result {
                 tracing::warn!(target:TARGET,task=%id,%error,"task result not acknowledged");
             }
             (author, id)
-        })
+        }))
     })
 }
 
@@ -230,35 +237,53 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
     let mut running = FuturesUnordered::new();
     let mut cancels: BTreeMap<Job, watch::Sender<bool>> = BTreeMap::new();
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
             Some(id) = running.next(), if !running.is_empty() => {
                 cancels.remove(&id);
+                continue;
             }
-            event = server.next() => {
-                match event {
-                    Some(AgentEvent::Start{task,request})=>{
-                        let job=(task.author,task.id);
-                        let Some(handler)=handlers.get(&task.kind).filter(|_|!cancels.contains_key(&job)) else {
-                            let _=server.reply(request,false).await;
-                            continue;
-                        };
-                        if server.reply(request,true).await.is_ok(){
-                            let (cancel,asked)=watch::channel(false);
-                            cancels.insert(job,cancel);
-                            running.push(handler(server.link().clone(),task,asked));
-                        }
+            event = server.next() => event,
+        };
+        match event {
+            Some(AgentEvent::Start {
+                task,
+                reply: request,
+            }) => {
+                let job = (task.author, task.id);
+                let Some(handler) = handlers
+                    .get(&task.kind)
+                    .filter(|_| !cancels.contains_key(&job))
+                else {
+                    let _ = request.respond(false.into()).await;
+                    continue;
+                };
+                let (cancel, asked) = watch::channel(false);
+                let run = match handler(server.link().clone(), task, asked) {
+                    Ok(run) => run,
+                    Err(reason) => {
+                        let _ = request.respond(reason).await;
+                        continue;
                     }
-                    Some(AgentEvent::Cancel{author,id,request})=>{
-                        let cancel=cancels.get(&(author,id));
-                        if server.reply(request,cancel.is_some()).await.is_ok() && let Some(cancel)=cancel{
-                            cancel.send_replace(true);
-                        }
-                    }
-                    Some(_)=>{}
-                    None=>break,
+                };
+                if request.respond(true.into()).await.is_ok() {
+                    cancels.insert(job, cancel);
+                    running.push(run);
                 }
             }
+            Some(AgentEvent::Cancel {
+                author,
+                id,
+                reply: request,
+            }) => {
+                let cancel = cancels.get(&(author, id));
+                if request.respond(cancel.is_some().into()).await.is_ok()
+                    && let Some(cancel) = cancel
+                {
+                    cancel.send_replace(true);
+                }
+            }
+            None => break,
         }
     }
     drop(server);

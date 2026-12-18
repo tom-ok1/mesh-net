@@ -236,10 +236,9 @@ fn a_kind_is_the_hash_of_its_name() {
     assert_ne!(TaskKind::of::<GoTo>(), TaskKind::of::<Arm>());
 }
 
-fn mesh_subscriptions(out: &[Output]) -> Vec<Output> {
-    out.iter()
+fn mesh_subscriptions(out: Vec<Output>) -> Vec<Output> {
+    out.into_iter()
         .filter(|o| matches!(o, Output::Subscribe(_) | Output::Unsubscribe(_)))
-        .cloned()
         .collect()
 }
 
@@ -273,7 +272,7 @@ fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
     e.subscribe(pattern("drone**")?)?;
     e.subscribe(pattern("car-a")?)?;
     assert_eq!(
-        mesh_subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(outputs(&mut e)),
         vec![
             Output::Subscribe(pattern("drone**")?),
             Output::Subscribe(pattern("car-a")?)
@@ -281,10 +280,10 @@ fn subscriptions_are_counted_per_pattern_and_drive_the_mesh() -> TestResult {
     );
     e.unsubscribe(&pattern("drone**")?);
     e.unsubscribe(&pattern("not-subscribed")?);
-    assert!(mesh_subscriptions(&outputs(&mut e)).is_empty());
+    assert!(mesh_subscriptions(outputs(&mut e)).is_empty());
     e.unsubscribe(&pattern("drone**")?);
     assert_eq!(
-        mesh_subscriptions(&outputs(&mut e)),
+        mesh_subscriptions(outputs(&mut e)),
         vec![Output::Unsubscribe(pattern("drone**")?)]
     );
     let held: Vec<(Pattern, usize)> = e.subscriptions().map(|(p, n)| (p.clone(), n)).collect();

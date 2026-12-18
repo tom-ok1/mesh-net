@@ -5,7 +5,6 @@ pub const FEEDBACK: u32 = 1;
 pub const RUN: u32 = 2;
 pub const CANCEL: u32 = 3;
 pub const DONE: u32 = 4;
-
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Request {
     #[prost(uint32, tag = "1")]
@@ -25,7 +24,42 @@ pub struct Request {
     #[prost(uint64, tag = "8")]
     pub sequence: u64,
 }
+pub(in crate::engine) enum Incoming {
+    Start(Create),
+    Cancel {
+        entity: EntityId,
+        kind: TaskKind,
+        id: TaskId,
+        session: u64,
+    },
+    Done(Request),
+}
 impl Request {
+    pub(in crate::engine) fn incoming(
+        self,
+        author: NodeId,
+        owner: NodeId,
+    ) -> Result<Incoming, Fault> {
+        match self.op {
+            RUN => Ok(Incoming::Start(Create {
+                task: self.task_id()?,
+                author,
+                owner,
+                assignee: EntityId::new(self.entity).map_err(|_| Fault::Invalid)?,
+                kind: TaskKind::from_raw(self.kind),
+                spec: self.spec,
+            })),
+            CANCEL => Ok(Incoming::Cancel {
+                id: self.task_id()?,
+                entity: EntityId::new(self.entity).map_err(|_| Fault::Invalid)?,
+                kind: TaskKind::from_raw(self.kind),
+                session: self.session,
+            }),
+            DONE => Ok(Incoming::Done(self)),
+            _ => Err(Fault::Invalid),
+        }
+    }
+
     pub fn task_state(&self) -> Result<TaskState, Fault> {
         u8::try_from(self.state)
             .ok()
@@ -40,17 +74,10 @@ impl Request {
             .map_err(|_| Fault::Invalid)
     }
     pub fn create(&self, author: NodeId, owner: NodeId) -> Result<Create, Fault> {
-        if self.op != RUN {
-            return Err(Fault::Invalid);
+        match self.clone().incoming(author, owner)? {
+            Incoming::Start(create) => Ok(create),
+            _ => Err(Fault::Invalid),
         }
-        Ok(Create {
-            author,
-            owner,
-            task: self.task_id()?,
-            assignee: EntityId::new(self.entity.clone()).map_err(|_| Fault::Invalid)?,
-            kind: TaskKind::from_raw(self.kind),
-            spec: self.spec.clone(),
-        })
     }
     pub fn encode_packet(&self) -> Result<Vec<u8>, Fault> {
         if self.encoded_len() + PREFIX.len() > model::MAX_PAYLOAD_LEN {
@@ -107,6 +134,8 @@ pub enum Fault {
     Busy = 7,
     Rejected = 9,
     TooLarge = 8,
+    InvalidSpec = 10,
+    KindNotAccepted = 11,
 }
 
 impl std::fmt::Display for Fault {

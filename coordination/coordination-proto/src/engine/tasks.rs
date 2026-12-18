@@ -1,6 +1,6 @@
 use super::{
-    AgentEvent, AgentSessionId, Create, Effects, EntityId, Event, Output, TaskId, TaskKey,
-    TaskKind, TaskState, TaskView, Time, millis,
+    AgentSessionId, Create, Effects, EntityId, Event, Output, TaskId, TaskKey, TaskKind, TaskState,
+    TaskView, Time, millis,
 };
 use model::{NodeId, RequestError, RequestId, ResponseToken};
 use prost::Message;
@@ -11,8 +11,8 @@ pub mod protocol;
 pub use protocol::Fault;
 use protocol::{Request, Response};
 
-const HOUR: u64 = 3_600_000;
-const LIMIT: usize = 1024;
+pub(super) const HOUR: u64 = 3_600_000;
+pub(super) const LIMIT: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -38,7 +38,7 @@ pub enum RequestTrace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Operation {
     Start(TaskKey, CallId),
-    Cancel(TaskKey, CallId, CallId),
+    Cancel(Box<author::Cancel>),
     Done(CallId, u64),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,14 +65,9 @@ impl Tasks {
         self.waiting.len() >= LIMIT
     }
     pub(super) fn timeout(&self) -> Option<Time> {
-        self.owner
-            .timeout()
-            .into_iter()
-            .chain(self.author.timeout())
-            .min()
+        self.author.timeout()
     }
     pub(super) fn expire(&mut self, effects: &mut Effects, now: Time) {
-        self.owner.expire(effects, now);
         self.author.expire(effects, now);
     }
     pub(super) fn request_sent(
@@ -134,8 +129,8 @@ impl Tasks {
                 }),
             ),
             Operation::Start(key, call) => self.author.accept(effects, key, call, result),
-            Operation::Cancel(key, origin, call) => {
-                self.author.cancelled(effects, key, origin, call, result);
+            Operation::Cancel(ref request) => {
+                self.author.cancelled(effects, request, result);
             }
         }
     }
@@ -154,6 +149,10 @@ impl Effects {
         self.outputs.push_back(Output::Answer { call, result });
     }
     fn progress(&mut self, call: CallId, result: Result<TaskView, Fault>) {
-        self.outputs.push_back(Output::Progress { call, result });
+        self.outputs.push_back(Output::Progress {
+            call,
+            terminal: result.as_ref().map_or(true, |v| v.state.is_done()),
+            result,
+        });
     }
 }

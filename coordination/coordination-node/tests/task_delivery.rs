@@ -116,10 +116,14 @@ impl TaskType for Job {
 accepts!(Object: Job);
 
 async fn accept(server: &mut RawServer) -> Result<TaskView, Error> {
-    let Some(AgentEvent::Start { request, task }) = server.next().await else {
+    let Some(AgentEvent::Start {
+        reply: request,
+        task,
+    }) = server.next().await
+    else {
         return Err(Error::Stopped);
     };
-    server.reply(request, true).await?;
+    request.respond(true.into()).await?;
     Ok(task)
 }
 
@@ -258,17 +262,17 @@ async fn with_pending_starts(count: usize) -> Result<(), Box<dyn std::error::Err
             if count == 64 {
                 assert_eq!(
                     m.create_task_raw(new_task(blocked, TTL)).await,
-                    Err(Error::Task(Fault::Rejected))
+                    Err(Error::Task(Fault::Busy))
                 );
             }
             go.notify_one();
             assert_eq!(job.next().await, Some(Ok(Step::Pending)));
             assert_eq!(job.next().await, Some(Ok(Step::Done(Outcome::Ok, ()))));
             for pending in pending {
-                let Some(AgentEvent::Start { request, .. }) = other.next().await else {
+                let Some(AgentEvent::Start { reply: request, .. }) = other.next().await else {
                     return Err("missing offer".into());
                 };
-                other.reply(request, false).await?;
+                request.respond(false.into()).await?;
                 assert_eq!(pending.await, Err(Error::Task(Fault::Rejected)));
             }
             assert!(m.tasks().await?.is_empty());
@@ -297,12 +301,12 @@ async fn expired_start_rejects_late_acceptance_and_keeps_other_entities_availabl
                 .await,
             Err(Error::Task(Fault::Timeout))
         );
-        let Some(AgentEvent::Start { request, .. }) = s.next().await else {
+        let Some(AgentEvent::Start { reply: request, .. }) = s.next().await else {
             panic!("missing offer")
         };
         assert_eq!(
-            s.reply(request, true).await,
-            Err(Error::Task(Fault::Missing))
+            request.respond(true.into()).await,
+            Err(Error::Task(Fault::Timeout))
         );
         m.publish_entity(&EntityId::new("independent").unwrap(), TTL, &Object {})
             .await
@@ -447,5 +451,42 @@ async fn follower_receives_done_after_cancelled_waits() {
     tokio::select! {
         r = started.runner.run() => panic!("runner stopped {r:?}"),
         r = tokio::time::timeout(TTL, drive) => r.unwrap(),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Large {}
+impl TaskType for Large {
+    const NAME: &'static str = "test.Large";
+    type Feedback = ();
+    type Result = Vec<u8>;
+}
+accepts!(Object: Large);
+
+#[tokio::test(start_paused = true)]
+async fn oversized_success_is_not_an_application_failure() {
+    let (_air, started) = new_node().unwrap();
+    let m = started.handle;
+    let drive = async {
+        let e = EntityId::new("large").unwrap();
+        let (s, tasks) = m
+            .serve::<Object>(&e)
+            .on(|job: Running<Large>| async move { job.succeed(&vec![1; 70000]) })
+            .start()
+            .await
+            .unwrap();
+        let client = async {
+            s.publish(TTL, &Object {}).await.unwrap();
+            let c = m.task_client::<Object, Large>(&e).await.unwrap();
+            assert_eq!(
+                c.call(TTL, &Large {}).await,
+                Err(Error::Task(Fault::Timeout))
+            );
+        };
+        tokio::select! { () = tasks => panic!("tasks stopped"), () = client => () }
+    };
+    tokio::select! {
+        r = started.runner.run() => panic!("stopped {r:?}"),
+        () = drive => ()
     }
 }

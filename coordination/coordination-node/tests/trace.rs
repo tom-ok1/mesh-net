@@ -1073,7 +1073,12 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
         ]
     );
     assert_eq!(seen.events_saying("task offered").count(), 1);
-    assert_eq!(seen.events_saying("task request made").count(), 2);
+    assert_eq!(
+        seen.events_saying("task request made")
+            .map(|event| event.field("purpose"))
+            .collect::<Vec<_>>(),
+        [Some("create"), Some("done")]
+    );
     assert_delivery(seen, &owner, &followed.task)?;
 
     let hex: String = mark
@@ -1091,19 +1096,20 @@ async fn no_spec_detail_result_or_body_reaches_a_field_or_a_message() -> TestRes
             .trim_end_matches(']')
             .to_owned(),
     ];
-    let seen = &dropped.seen;
-    let texts = seen
-        .spans
-        .iter()
-        .flat_map(|span| span.fields.iter())
-        .chain(seen.events.iter().flat_map(|event| event.fields.iter()))
-        .flat_map(|(name, value)| [name, value]);
-    for text in texts {
-        for rendering in &renderings {
-            assert!(
-                !text.contains(rendering.as_str()),
-                "{text:?} holds a payload as {rendering:?}"
-            );
+    for seen in [seen, &dropped.seen] {
+        let texts = seen
+            .spans
+            .iter()
+            .flat_map(|span| span.fields.iter())
+            .chain(seen.events.iter().flat_map(|event| event.fields.iter()))
+            .flat_map(|(name, value)| [name, value]);
+        for text in texts {
+            for rendering in &renderings {
+                assert!(
+                    !text.contains(rendering.as_str()),
+                    "{text:?} holds a payload as {rendering:?}"
+                );
+            }
         }
     }
     Ok(())
@@ -1318,8 +1324,11 @@ async fn next_offer(
     server: &mut coordination_node::RawServer,
 ) -> Option<coordination_node::TaskView> {
     match server.next().await? {
-        coordination_node::AgentEvent::Start { task, request } => {
-            server.reply(request, true).await.ok()?;
+        coordination_node::AgentEvent::Start {
+            task,
+            reply: request,
+        } => {
+            request.respond(true.into()).await.ok()?;
             Some(task)
         }
         _ => None,
@@ -1364,7 +1373,7 @@ async fn cancel(
 ) -> TestResult {
     let (result, reply) = tokio::join!(author.cancel_task(task.key()), async {
         let Some(coordination_node::AgentEvent::Cancel {
-            request,
+            reply: request,
             author,
             id,
         }) = server.next().await
@@ -1372,7 +1381,7 @@ async fn cancel(
             return Err("no cancel".into());
         };
         assert_eq!((author, id), (task.author, task.id));
-        server.reply(request, true).await?;
+        request.respond(true.into()).await?;
         Ok::<_, Box<dyn std::error::Error>>(())
     });
     reply?;

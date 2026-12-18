@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use super::{PublishError, TaskView};
+use super::{PublishError, TaskView, Time};
 use crate::types::{EntityId, TaskId, TaskKind};
+use model::ResponseToken;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
@@ -10,17 +11,17 @@ pub struct AgentSessionId {
     pub(super) generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AgentEvent {
     Start {
         task: TaskView,
-        request: u64,
+        request: AgentRequest,
     },
     Cancel {
         author: model::NodeId,
         id: TaskId,
-        request: u64,
+        request: AgentRequest,
     },
 }
 
@@ -35,7 +36,28 @@ pub(super) struct Agents {
     active: BTreeMap<EntityId, Registration>,
     generation: u64,
 }
-
+#[derive(Debug, PartialEq, Eq)]
+pub struct AgentRequest {
+    pub(super) session: AgentSessionId,
+    pub(super) token: Option<ResponseToken>,
+    pub(super) deadline: Time,
+}
+impl AgentRequest {
+    #[must_use]
+    pub fn deadline(&self) -> Time {
+        self.deadline
+    }
+    #[must_use]
+    pub fn into_token(self) -> Option<ResponseToken> {
+        self.token
+    }
+}
+impl AgentSessionId {
+    #[must_use]
+    pub fn reply_scope(&self) -> u64 {
+        self.generation
+    }
+}
 impl Agents {
     pub(super) fn new(seed: [u8; 32]) -> Self {
         let mut generation = DefaultHasher::new();

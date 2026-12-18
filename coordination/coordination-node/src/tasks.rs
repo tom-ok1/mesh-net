@@ -9,12 +9,25 @@ pub(crate) type Progress = watch::Sender<Option<Answer>>;
 #[derive(Default)]
 pub(super) struct TaskRuntime {
     next: u64,
-    pub requests: BTreeMap<CallId, Reply<Answer>>,
+    requests: BTreeMap<CallId, Reply<Answer>>,
     pub updates: BTreeMap<CallId, Reply<Result<(), Fault>>>,
-    pub streams: BTreeMap<CallId, Progress>,
+    streams: BTreeMap<CallId, Progress>,
 }
 impl TaskRuntime {
-    pub(super) fn call(&mut self) -> CallId {
+    pub(super) fn request(&mut self, reply: Reply<Answer>, progress: Option<Progress>) -> CallId {
+        let call = self.call();
+        self.requests.insert(call, reply);
+        if let Some(stream) = progress {
+            self.streams.insert(call, stream);
+        }
+        call
+    }
+    pub(super) fn update(&mut self, reply: Reply<Result<(), Fault>>) -> CallId {
+        let call = self.call();
+        self.updates.insert(call, reply);
+        call
+    }
+    fn call(&mut self) -> CallId {
         self.next = self.next.wrapping_add(1);
         CallId(self.next)
     }
@@ -28,12 +41,11 @@ impl TaskRuntime {
         }
     }
 
-    pub(super) fn progress(&mut self, call: CallId, result: Answer) {
-        if let Some(tx) = self.streams.get(&call) {
-            let terminal = result.as_ref().map_or(true, |v| v.state.is_done());
-            if tx.send(Some(result)).is_err() || terminal {
-                self.streams.remove(&call);
-            }
+    pub(super) fn progress(&mut self, call: CallId, result: Answer, terminal: bool) {
+        if let Some(tx) = self.streams.get(&call)
+            && (tx.send(Some(result)).is_err() || terminal)
+        {
+            self.streams.remove(&call);
         }
     }
 }

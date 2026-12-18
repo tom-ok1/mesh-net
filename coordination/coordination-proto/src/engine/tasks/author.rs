@@ -23,13 +23,42 @@ impl Update {
 }
 const MAX_EARLY_SESSIONS: usize = 2;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Cancel {
+    origin: CallId,
+    call: CallId,
+    session: u64,
+    snapshot: TaskView,
+}
+
+#[derive(Clone, Copy)]
+enum Cancellation {
+    None,
+    Unknown,
+    Waiting { prior_timeout: bool },
+}
+
+#[derive(Clone, Copy)]
+enum CallPhase {
+    Starting { total: Time },
+    Active(u64, Cancellation),
+}
+impl CallPhase {
+    fn session(self) -> Option<u64> {
+        match self {
+            Self::Starting { .. } => None,
+            Self::Active(s, _) => Some(s),
+        }
+    }
+    fn cancelling(self) -> bool {
+        matches!(self, Self::Active(_, Cancellation::Waiting { .. }))
+    }
+}
 struct Call {
     id: CallId,
     view: TaskView,
     deadline: Time,
-    total: Time,
-    session: Option<u64>,
-    cancelling: bool,
+    phase: CallPhase,
     early: BTreeMap<u64, Update>,
 }
 #[derive(Default)]
@@ -40,14 +69,14 @@ impl Author {
     pub(in crate::engine) fn views(&self) -> Vec<TaskView> {
         self.calls
             .values()
-            .filter(|c| c.session.is_some())
+            .filter(|c| c.phase.session().is_some())
             .map(|c| c.view.clone())
             .collect()
     }
     pub(in crate::engine) fn view(&self, key: TaskKey) -> Option<TaskView> {
         self.calls
             .get(&key)
-            .filter(|c| c.session.is_some())
+            .filter(|c| c.phase.session().is_some())
             .map(|c| c.view.clone())
     }
     pub(super) fn timeout(&self) -> Option<Time> {
@@ -61,7 +90,7 @@ impl Author {
             for u in std::mem::take(&mut c.early).into_values() {
                 u.reply(effects, Err(Fault::Timeout));
             }
-            if c.session.is_some() {
+            if c.phase.session().is_some() {
                 effects.progress(c.id, Err(Fault::Timeout));
             } else {
                 effects.answer(c.id, Err(Fault::Timeout));
@@ -122,9 +151,9 @@ impl Author {
                         id: call,
                         view,
                         deadline: now.plus_millis(timeout),
-                        total: now.plus_millis(millis(total)),
-                        session: None,
-                        cancelling: false,
+                        phase: CallPhase::Starting {
+                            total: now.plus_millis(millis(total)),
+                        },
                         early: BTreeMap::new(),
                     },
                 );
@@ -144,8 +173,11 @@ impl Author {
         let mut early = std::mem::take(&mut c.early);
         match result {
             Ok(session) => {
-                c.session = Some(session);
-                c.deadline = c.total;
+                let CallPhase::Starting { total } = c.phase else {
+                    return;
+                };
+                c.phase = CallPhase::Active(session, Cancellation::None);
+                c.deadline = total;
                 effects.answer(call, Ok(c.view.clone()));
                 effects.event(Event::TaskChanged(c.view.clone()));
                 let accepted = early.remove(&session);
@@ -178,11 +210,11 @@ impl Author {
             effects.answer(call, Err(Fault::Missing));
             return;
         };
-        let Some(session) = c.session else {
+        let Some(session) = c.phase.session() else {
             effects.answer(call, Err(Fault::Unavailable));
             return;
         };
-        if c.cancelling || c.view.cancel_requested {
+        if c.phase.cancelling() || c.view.cancel_requested {
             effects.answer(call, Err(Fault::Conflict));
             return;
         }
@@ -197,7 +229,15 @@ impl Author {
         match packet.encode_packet() {
             Err(err) => effects.answer(call, Err(err)),
             Ok(payload) => {
-                c.cancelling = true;
+                c.phase = CallPhase::Active(
+                    session,
+                    Cancellation::Waiting {
+                        prior_timeout: matches!(
+                            c.phase,
+                            CallPhase::Active(_, Cancellation::Unknown)
+                        ),
+                    },
+                );
                 let trace = RequestTrace::Existing {
                     key,
                     purpose: "cancel",
@@ -206,7 +246,12 @@ impl Author {
                     tag: RequestTag {
                         owner: key.owner,
                         trace,
-                        operation: Operation::Cancel(key, c.id, call),
+                        operation: Operation::Cancel(Box::new(Cancel {
+                            origin: c.id,
+                            call,
+                            session,
+                            snapshot: c.view.clone(),
+                        })),
                     },
                     payload,
                     timeout: Duration::from_millis(now.millis_until(c.deadline).min(10_000)),
@@ -217,25 +262,37 @@ impl Author {
     pub(super) fn cancelled(
         &mut self,
         effects: &mut Effects,
-        key: TaskKey,
-        origin: CallId,
-        call: CallId,
+        request: &Cancel,
         result: Result<u64, Fault>,
     ) {
-        let Some(c) = self.calls.get_mut(&key).filter(|c| c.id == origin) else {
-            effects.answer(call, Err(Fault::Missing));
-            return;
-        };
-        c.cancelling = false;
-        let result = result.and_then(|session| {
-            if c.session != Some(session) {
+        let key = request.snapshot.key();
+        let decision = result.and_then(|session| {
+            if request.session != session {
                 return Err(Fault::Forbidden);
             }
+            let mut accepted = request.snapshot.clone();
+            accepted.cancel_requested = true;
+            Ok(accepted)
+        });
+        let Some(c) = self.calls.get_mut(&key).filter(|c| c.id == request.origin) else {
+            effects.answer(request.call, decision);
+            return;
+        };
+        let CallPhase::Active(session, Cancellation::Waiting { prior_timeout }) = c.phase else {
+            effects.answer(request.call, Err(Fault::Missing));
+            return;
+        };
+        let cancellation = if prior_timeout || result == Err(Fault::Timeout) {
+            Cancellation::Unknown
+        } else {
+            Cancellation::None
+        };
+        c.phase = CallPhase::Active(session, cancellation);
+        if decision.is_ok() {
             c.view.cancel_requested = true;
             effects.event(Event::TaskCancelRequested(c.view.clone()));
-            Ok(c.view.clone())
-        });
-        effects.answer(call, result);
+        }
+        effects.answer(request.call, decision);
         for u in std::mem::take(&mut c.early).into_values() {
             self.apply(effects, key, u);
         }
@@ -306,9 +363,15 @@ impl Author {
             return;
         };
         let cancelled = u.state == TaskState::Done(Outcome::Cancelled);
-        if c.session.is_some_and(|s| s != u.session)
+        let unsolicited = cancelled
+            && !c.view.cancel_requested
+            && !matches!(
+                c.phase,
+                CallPhase::Active(_, Cancellation::Waiting { .. } | Cancellation::Unknown)
+            );
+        if c.phase.session().is_some_and(|s| s != u.session)
             || u.sequence <= c.view.revision
-            || (cancelled && !c.view.cancel_requested && !c.cancelling)
+            || unsolicited
         {
             effects.tally.task_drop(FEEDBACK);
             effects.outputs.push_back(Output::StatusDropped {
@@ -316,11 +379,7 @@ impl Author {
                 src: key.owner,
                 reason: "stale session, sequence or unsolicited cancellation",
             });
-            let fault = if cancelled
-                && !c.view.cancel_requested
-                && !c.cancelling
-                && c.session == Some(u.session)
-            {
+            let fault = if unsolicited && c.phase.session() == Some(u.session) {
                 Fault::Invalid
             } else {
                 Fault::Forbidden
@@ -328,7 +387,7 @@ impl Author {
             u.reply(effects, Err(fault));
             return;
         }
-        if c.session.is_none() || (cancelled && c.cancelling) {
+        if c.phase.session().is_none() || (cancelled && c.phase.cancelling()) {
             if c.early.get(&u.session).is_some_and(|e| {
                 e.state.is_done() || (!u.state.is_done() && e.sequence >= u.sequence)
             }) {
@@ -342,6 +401,7 @@ impl Author {
             c.early.insert(u.session, u);
             return;
         }
+        c.view.cancel_requested |= cancelled;
         c.view.state = u.state;
         c.view.revision = u.sequence;
         c.view.detail = std::mem::take(&mut u.detail);

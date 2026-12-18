@@ -537,11 +537,13 @@ async fn start_passes_its_tuning_on_and_refuses_what_the_protocol_refuses() -> T
 async fn accept(
     server: &mut coordination_node::RawServer,
 ) -> TestResult<coordination_node::TaskView> {
-    let Some(coordination_node::AgentEvent::Start { task, request }) =
-        tokio::time::timeout(DEADLINE, server.next()).await?
+    let Some(coordination_node::AgentEvent::Start {
+        task,
+        reply: request,
+    }) = tokio::time::timeout(DEADLINE, server.next()).await?
     else {
         return Err("missing offer".into());
     };
-    server.reply(request, true).await?;
+    request.respond(true.into()).await?;
     Ok(task)
 }

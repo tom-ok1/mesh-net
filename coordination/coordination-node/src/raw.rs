@@ -8,27 +8,27 @@ use coordination_proto::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    AgentSessionId, Closed, Command, CoordinationHandle, Error, Fault, Heard, NodeId, OpenedAgent,
+    AgentSessionId, Command, CoordinationHandle, Error, Fault, Heard, NodeId, OpenedAgent, Signal,
     Subscription, Watch, sys, tasks::Answer,
 };
 
-pub use coordination_proto::AgentEvent;
+use crate::AgentEvent;
 
 #[derive(Debug)]
 pub(crate) struct Release {
     id: AgentSessionId,
-    closed: mpsc::UnboundedSender<Closed>,
+    signal: mpsc::UnboundedSender<Signal>,
 }
 
 impl Release {
-    pub(crate) fn new(id: AgentSessionId, closed: mpsc::UnboundedSender<Closed>) -> Self {
-        Self { id, closed }
+    pub(crate) fn new(id: AgentSessionId, signal: mpsc::UnboundedSender<Signal>) -> Self {
+        Self { id, signal }
     }
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
-        drop(self.closed.send(Closed::Agent(self.id.clone())));
+        drop(self.signal.send(Signal::Agent(self.id.clone())));
     }
 }
 
@@ -56,17 +56,6 @@ impl Link {
         })
     }
 
-    pub(crate) async fn reply(&self, request: u64, accepted: bool) -> Result<(), Error> {
-        self.handle()?
-            .ask(|reply| Command::AgentReply {
-                session: self.session.clone(),
-                request,
-                accepted,
-                reply,
-            })
-            .await?
-            .map_err(Error::Task)
-    }
     pub(crate) async fn report(
         &self,
         author: NodeId,
@@ -133,14 +122,6 @@ impl RawServer {
         self.offers.recv().await
     }
 
-    pub fn reply(
-        &self,
-        request: u64,
-        accepted: bool,
-    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
-        let link = self.link.clone();
-        async move { link.reply(request, accepted).await }
-    }
     pub fn report(
         &self,
         author: NodeId,

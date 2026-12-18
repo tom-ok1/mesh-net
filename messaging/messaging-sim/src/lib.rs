@@ -1146,6 +1146,45 @@ impl Sim {
         Ok(())
     }
 
+    pub fn claim_reply(
+        &mut self,
+        at: usize,
+        token: ResponseToken,
+        scope: u64,
+    ) -> Result<messaging_proto::ReplyHandle, Box<dyn std::error::Error>> {
+        let now = self.now;
+        let result = self.node_mut(at)?.claim_reply(now, token, scope);
+        self.drain(at);
+        Ok(result?)
+    }
+
+    pub fn respond_once(
+        &mut self,
+        at: usize,
+        handle: messaging_proto::ReplyHandle,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        let result = self
+            .node_mut(at)?
+            .respond_once(now, handle, Payload::new(payload.to_vec())?);
+        self.drain(at);
+        Ok(result?)
+    }
+
+    pub fn close_reply_scope(
+        &mut self,
+        at: usize,
+        scope: u64,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now = self.now;
+        self.node_mut(at)?
+            .close_reply_scope(now, scope, &Payload::new(payload.to_vec())?);
+        self.drain(at);
+        Ok(())
+    }
+
     pub fn respond(
         &mut self,
         at: usize,

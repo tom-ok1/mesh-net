@@ -321,9 +321,13 @@ message ServeRequest {
   }
 }
 
+// The application decision completes the original Start or Cancel request.
+// Accept Start once execution can begin. No separate acceptance RPC follows.
 message Reply {
   uint64 request_id = 1;
-  // Copy from Start or CancelRequested on this stream.
+  // Copy once from Start or CancelRequested on this stream, before expiry.
+  // Unknown, foreign and consumed handles return Refused with NOT_FOUND.
+  // The stream stays open. Closing it releases all undecided offers.
   uint64 request = 2;
   bool accepted = 3;
 }
@@ -411,7 +415,9 @@ message Published {
   EntityRecord record = 2;
 }
 
-// For DONE this confirms receipt by the author. For feedback it is local only.
+// For DONE this confirms receipt by the author. For feedback it confirms
+// local submission. For Reply it confirms that this node committed the
+// decision. Delivery to the author can still be pending.
 message Ack {
   uint64 request_id = 1;
 }

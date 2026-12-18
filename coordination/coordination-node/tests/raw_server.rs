@@ -49,8 +49,11 @@ where
 
 async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
     match server.next().await {
-        Some(AgentEvent::Start { task, request }) => {
-            server.reply(request, true).await?;
+        Some(AgentEvent::Start {
+            task,
+            reply: request,
+        }) => {
+            request.respond(true.into()).await?;
             Ok(task)
         }
         other => Err(format!("expected an offer, got {other:?}").into()),
@@ -144,7 +147,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
             .await?;
         let (cancel, reply) = tokio::join!(created.cancel(), async {
             let Some(AgentEvent::Cancel {
-                request,
+                reply: request,
                 author,
                 id,
             }) = server.next().await
@@ -152,7 +155,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
                 return Err("cancel missing".into());
             };
             assert_eq!((author, id), (task.author, task.id));
-            server.reply(request, true).await?;
+            request.respond(true.into()).await?;
             Ok::<_, Box<dyn std::error::Error>>(())
         });
         reply?;
@@ -339,19 +342,90 @@ async fn pending_start_allows_publish_and_only_the_current_agent_can_reply() -> 
         let mut start=Box::pin(m.create_task_raw(fill(&pump)));
         let request=tokio::select!{
             result=&mut start=>return Err(format!("premature grant {result:?}").into()),
-            offer=server.next()=>match offer{Some(AgentEvent::Start{request,..})=>request,_=>return Err("missing request".into())}
+            offer=server.next()=>match offer{Some(AgentEvent::Start{reply: request,..})=>request,_=>return Err("missing request".into())}
         };
-        let peer=m.serve_raw(&other,vec![FILL]).await?;
+        let mut peer=m.serve_raw(&other,vec![FILL]).await?;
         let record=peer.publish(PUMP,LIFETIME,b"online".to_vec()).await?;
         assert!(m.entities_raw().await?.contains(&record));
-        assert_eq!(peer.reply(request,true).await,Err(Error::Task(Fault::Forbidden)));
+        let (other_call,other_offer)=tokio::join!(m.create_task_raw(fill(&other)),offered(&mut peer));
+        let other_task=other_call?;
+        assert_eq!(other_task.id,other_offer?.id);
+        peer.report(other_task.author,other_task.id,TaskState::Done(Outcome::Ok),vec![]).await?;
         assert!(tokio::time::timeout(PROBE,&mut start).await.is_err());
-        server.reply(request,false).await?;
+        request.respond(false.into()).await?;
         assert_eq!(start.await,Err(Error::Task(Fault::Rejected)));
-        assert_eq!(server.reply(request,true).await,Err(Error::Task(Fault::Missing)));
+        assert!(m.tasks().await?.is_empty());
         drop(server);
         let mut replacement=m.serve_raw(&pump,vec![FILL]).await?;
         assert!(tokio::time::timeout(PROBE,replacement.next()).await.is_err());
         Ok(())
     }).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_an_unanswered_offer_releases_the_caller_without_closing_serve() -> TestResult {
+    on_one_node(97, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        assert!(matches!(offer, AgentEvent::Start { .. }));
+        drop(offer);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let (next, accepted) = tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut server));
+        assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_serve_revokes_even_an_offer_held_by_another_future() -> TestResult {
+    on_one_node(98, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        let AgentEvent::Start { reply, .. } = offer else {
+            return Err("missing start".into());
+        };
+        drop(server);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        assert_eq!(
+            reply.respond(true.into()).await,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let (next, accepted) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        assert_eq!(next?.id, accepted?.id);
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn an_agent_cannot_copy_a_responder() {
+    trait Unique<Marker> {
+        fn check() {}
+    }
+    impl<T> Unique<()> for T {}
+    struct Duplicable;
+    impl<T: Clone> Unique<Duplicable> for T {}
+    <coordination_node::Responder<coordination_node::AgentDecision> as Unique<_>>::check();
 }

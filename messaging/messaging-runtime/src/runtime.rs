@@ -236,6 +236,34 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         result
     }
 
+    fn claim_reply(
+        &mut self,
+        token: ResponseToken,
+        scope: u64,
+    ) -> Result<model::ReplyHandle, model::ReplyError> {
+        let result = self.core.claim_reply(self.clock.now(), token, scope);
+        self.flush();
+        result
+    }
+
+    fn respond_once(
+        &mut self,
+        handle: model::ReplyHandle,
+        payload: Vec<u8>,
+    ) -> Result<(), model::ReplyError> {
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
+        let result = self.core.respond_once(self.clock.now(), handle, payload);
+        self.flush();
+        result
+    }
+
+    fn close_reply_scope(&mut self, scope: u64, payload: Vec<u8>) {
+        let payload = Payload::new(payload).unwrap_or_default();
+        self.core
+            .close_reply_scope(self.clock.now(), scope, &payload);
+        self.flush();
+    }
+
     fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError> {
         let _node = self.span.clone().entered();
         let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;

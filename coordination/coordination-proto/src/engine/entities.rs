@@ -40,11 +40,11 @@ impl Entities {
     }
     pub(crate) fn validate_create(&self, now: Time, create: &Create) -> Result<(), Fault> {
         let entity = self.entity(now, &create.assignee).ok_or(Fault::Missing)?;
-        if create.owner != self.me
-            || entity.owner != self.me
-            || !entity.entity.accepts.contains(&create.kind)
-        {
+        if create.owner != self.me || entity.owner != self.me {
             return Err(Fault::Invalid);
+        }
+        if !entity.entity.accepts.contains(&create.kind) {
+            return Err(Fault::KindNotAccepted);
         }
         Ok(())
     }

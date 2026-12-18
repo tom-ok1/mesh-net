@@ -14,7 +14,7 @@ pub enum Event {
     TaskCancelRequested(TaskView),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     Request {
         tag: RequestTag,
@@ -30,6 +30,7 @@ pub enum Output {
         result: Result<TaskView, Fault>,
     },
     Progress {
+        terminal: bool,
         call: CallId,
         result: Result<TaskView, Fault>,
     },

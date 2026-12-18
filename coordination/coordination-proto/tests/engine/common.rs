@@ -174,8 +174,11 @@ pub(crate) fn replied(out: &[Output]) -> Result<u64, Fault> {
     result
 }
 pub(crate) fn answer(e: &mut Engine, n: u64, result: Result<u64, Fault>) {
+    answer_at(e, 2, n, result);
+}
+pub(crate) fn answer_at(e: &mut Engine, now: u64, n: u64, result: Result<u64, Fault>) {
     e.handle_event(
-        at(2),
+        at(now),
         Event::Answered {
             request: id(n),
             payload: Some(Response::from(result).encode_to_vec()),
@@ -235,7 +238,7 @@ pub(crate) fn served() -> TestResult<(Engine, AgentSessionId)> {
         .ok_or("busy")?;
     Ok((e, session))
 }
-pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<u64> {
+pub(crate) fn offer(e: &mut Engine, budget: u64) -> TestResult<coordination_proto::AgentRequest> {
     deliver(e, 1, 1, &request(), budget)?;
     let Some(Output::Agent {
         event: AgentEvent::Start { task, request },

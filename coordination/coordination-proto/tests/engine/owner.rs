@@ -18,8 +18,10 @@ fn malformed(claimed: u8, channel: Option<model::ChannelId>, payload: Vec<u8>) -
 fn a_task_reaches_its_owner_and_its_end_reaches_the_author() {
     let mut author = starting().unwrap();
     let (mut owner, session) = served().unwrap();
-    let number = offer(&mut owner, 100).unwrap();
-    owner.agent_reply(at(2), &session, number, true).unwrap();
+    let mut number = offer(&mut owner, 100).unwrap();
+    owner
+        .agent_reply(at(2), &session, &mut number, true)
+        .unwrap();
     let admission = replied(&outputs(&mut owner));
     answer(&mut author, 1, admission);
     assert_eq!(author.tasks()[0].state, TaskState::Pending);
@@ -34,7 +36,7 @@ fn a_task_reaches_its_owner_and_its_end_reaches_the_author() {
     deliver(&mut author, 4, 2, &packet, 100).unwrap();
     let out = outputs(&mut author);
     assert!(
-        matches!(out.first(),Some(Output::Progress{call:CallId(1),result:Ok(v)})if v.state==SUCCESS && v.detail==[42])
+        matches!(out.first(),Some(Output::Progress{call:CallId(1),result:Ok(v),terminal:true})if v.state==SUCCESS && v.detail==[42])
     );
     answer(&mut owner, 4, replied(&out));
     assert_eq!(
@@ -60,9 +62,9 @@ fn a_create_that_arrives_with_no_time_left_is_stored_done_expired_and_never_offe
 #[test]
 fn every_copy_of_a_create_is_answered_with_the_current_status_and_offered_once() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, n, true).unwrap();
-    assert_eq!(o.agent_reply(at(3), &s, n, true), Err(Fault::Missing));
+    let mut n = offer(&mut o, 10).unwrap();
+    o.agent_reply(at(2), &s, &mut n, true).unwrap();
+    assert_eq!(o.agent_reply(at(3), &s, &mut n, true), Err(Fault::Missing));
     let out = outputs(&mut o);
     assert_eq!(out.len(), 1);
     assert!(replied(&out).is_ok());
@@ -100,12 +102,12 @@ fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed(
 #[test]
 fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 20).unwrap();
+    let mut n = offer(&mut o, 20).unwrap();
     deliver(&mut o, 2, 3, &request(), 20).unwrap();
     let Some(Output::Agent {
         event: AgentEvent::Start {
             task,
-            request: other,
+            request: mut other,
         },
         ..
     }) = o.poll_output()
@@ -114,9 +116,9 @@ fn a_create_for_a_held_task_from_another_author_is_answered_unknown_and_counted(
     };
     assert_eq!(task.author, node(3));
     assert_ne!(n, other);
-    o.agent_reply(at(3), &s, other, false).unwrap();
+    o.agent_reply(at(3), &s, &mut other, false).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
-    o.agent_reply(at(4), &s, n, true).unwrap();
+    o.agent_reply(at(4), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
 }
 
@@ -175,13 +177,15 @@ fn an_undecodable_request_is_answered_and_counted() {
 #[test]
 fn a_pending_task_fails_at_the_owners_deadline_and_requests_done_once() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 10).unwrap();
-    assert_eq!(o.task_timeout(), Some(at(11)));
+    let mut n = offer(&mut o, 10).unwrap();
+    assert_eq!(n.deadline(), at(11));
+    assert_eq!(o.task_timeout(), None);
     o.handle_timeout(at(10));
     assert_eq!(o.poll_output(), None);
     o.handle_timeout(at(11));
+    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Timeout));
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
-    assert_eq!(o.agent_reply(at(11), &s, n, true), Err(Fault::Missing));
+    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Missing));
     o.handle_timeout(at(12));
     assert_eq!(o.poll_output(), None);
 }
@@ -247,13 +251,14 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
 #[test]
 fn what_messaging_reports_about_an_author_changes_nothing_at_the_owner() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 100).unwrap();
+    let mut n = offer(&mut o, 100).unwrap();
     for notice in [Event::Unreachable(node(1)), Event::Reachable(node(1))] {
         o.handle_event(at(2), notice);
         assert_eq!(o.poll_output(), None);
-        assert_eq!(o.task_timeout(), Some(at(101)));
+        assert_eq!(n.deadline(), at(101));
+        assert_eq!(o.task_timeout(), None);
     }
-    o.agent_reply(at(3), &s, n, true).unwrap();
+    o.agent_reply(at(3), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
 }
 
@@ -277,7 +282,7 @@ fn a_kind_the_owner_no_longer_accepts_is_stored_failed() {
     let mut q = request();
     q.kind += 1;
     deliver(&mut o, 1, 1, &q, 100).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Invalid));
+    assert_eq!(replied(&outputs(&mut o)), Err(Fault::KindNotAccepted));
     assert_eq!(o.counters().creates_dropped, 1);
 }
 
@@ -294,8 +299,8 @@ fn a_lifetime_under_a_millisecond_is_not_zero() {
 #[test]
 fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 10).unwrap();
-    assert_eq!(o.agent_reply(at(11), &s, n, true), Err(Fault::Timeout));
+    let mut n = offer(&mut o, 10).unwrap();
+    assert_eq!(o.agent_reply(at(11), &s, &mut n, true), Err(Fault::Timeout));
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
     assert!(o.tasks().is_empty());
 }
@@ -303,8 +308,8 @@ fn a_pending_task_past_its_deadline_is_neither_listed_nor_started() {
 #[test]
 fn a_repeated_create_for_a_held_task_is_answered_after_the_entity_expired() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, n, true).unwrap();
+    let mut n = offer(&mut o, 10).unwrap();
+    o.agent_reply(at(2), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
     deliver(&mut o, 60_000, 1, &request(), 10).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Missing));
@@ -329,23 +334,31 @@ fn early_done_is_refused_when_start_is_rejected() {
 #[test]
 fn disconnect_fails_pending_admission_and_revokes_the_reply() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 20).unwrap();
-    o.agent_disconnected(at(5), &s);
-    assert_eq!(replied(&outputs(&mut o)), Err(Fault::Unavailable));
+    let mut n = offer(&mut o, 20).unwrap();
+    let refusal = o.agent_disconnected(at(5), &s).unwrap();
+    assert_eq!(
+        refusal,
+        prost::Message::encode_to_vec(&coordination_proto::protocol::Response::from(Err(
+            Fault::Unavailable
+        )))
+    );
     let next = o
         .agent_connected(at(6), eid("e").unwrap(), vec![KIND])
         .unwrap();
-    assert_eq!(o.agent_reply(at(6), &next, n, true), Err(Fault::Missing));
+    assert_eq!(
+        o.agent_reply(at(6), &next, &mut n, true),
+        Err(Fault::Missing)
+    );
     assert_eq!(o.task_timeout(), None);
 }
 
 #[test]
 fn reconnecting_an_agent_never_replays_accepted_work() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 20).unwrap();
-    o.agent_reply(at(2), &s, n, true).unwrap();
+    let mut n = offer(&mut o, 20).unwrap();
+    o.agent_reply(at(2), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
-    o.agent_disconnected(at(3), &s);
+    assert!(o.agent_disconnected(at(3), &s).is_some());
     outputs(&mut o);
     let next = o
         .agent_connected(at(4), eid("e").unwrap(), vec![KIND])
@@ -370,29 +383,29 @@ fn negative_done_receipts_fail_only_the_corresponding_report() {
             }]
         );
     }
-    let n = offer(&mut o, 20).unwrap();
-    o.agent_reply(at(2), &s, n, true).unwrap();
+    let mut n = offer(&mut o, 20).unwrap();
+    o.agent_reply(at(2), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
 }
 
 #[test]
 fn delayed_failures_do_not_starve_requests() {
     let (mut o, s) = served().unwrap();
-    let first = offer(&mut o, 100).unwrap();
-    let next = offer(&mut o, 100).unwrap();
-    o.agent_reply(at(2), &s, next, true).unwrap();
+    let mut first = offer(&mut o, 100).unwrap();
+    let mut next = offer(&mut o, 100).unwrap();
+    o.agent_reply(at(2), &s, &mut next, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
-    o.agent_reply(at(3), &s, first, false).unwrap();
+    o.agent_reply(at(3), &s, &mut first, false).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
 }
 
 #[test]
 fn entity_expiry_blocks_new_starts_without_revoking_in_flight_admission() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 90_000).unwrap();
+    let mut n = offer(&mut o, 90_000).unwrap();
     o.handle_timeout(at(60_000));
     outputs(&mut o);
-    o.agent_reply(at(60_001), &s, n, true).unwrap();
+    o.agent_reply(at(60_001), &s, &mut n, true).unwrap();
     assert!(replied(&outputs(&mut o)).is_ok());
     deliver(&mut o, 60_002, 1, &request(), 100).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Missing));
@@ -401,10 +414,10 @@ fn entity_expiry_blocks_new_starts_without_revoking_in_flight_admission() {
 #[test]
 fn rejected_starts_are_never_handed_to_a_new_session() {
     let (mut o, s) = served().unwrap();
-    let n = offer(&mut o, 10).unwrap();
-    o.agent_reply(at(2), &s, n, false).unwrap();
+    let mut n = offer(&mut o, 10).unwrap();
+    o.agent_reply(at(2), &s, &mut n, false).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
-    o.agent_disconnected(at(3), &s);
+    assert!(o.agent_disconnected(at(3), &s).is_some());
     outputs(&mut o);
     o.agent_connected(at(4), eid("e").unwrap(), vec![KIND])
         .unwrap();

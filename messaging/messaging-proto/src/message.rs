@@ -19,6 +19,7 @@ pub enum MessageError {
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
     ResponseCacheFull,
+    ReplyClaimed,
 }
 
 impl fmt::Display for MessageError {
@@ -29,6 +30,7 @@ impl fmt::Display for MessageError {
             MessageError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
             }
+            MessageError::ReplyClaimed => f.write_str("response reserved for a one-shot reply"),
             MessageError::ResponseCacheFull => {
                 f.write_str("replacement response exceeds the reply cache budget")
             }
@@ -50,6 +52,7 @@ impl From<MessageError> for RequestError {
                 RequestError::ChannelNotOpen { peer, channel }
             }
             MessageError::TooManyChannels => RequestError::TooManyChannels,
+            MessageError::ReplyClaimed => RequestError::ReplyClaimed,
             MessageError::ResponseCacheFull => RequestError::ResponseCacheFull,
         }
     }

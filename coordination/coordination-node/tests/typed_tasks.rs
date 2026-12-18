@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use coordination_node::{
     AgentEvent, Cause, CoordinationHandle, CreateError, EntityId, EntityKind, EntityType, Error,
-    Event, Fault, Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
+    Fault, Finished, Handler, NewTask, Outcome, Pattern, Running, StartedOn, Step, TaskKind,
     TaskState, TaskStep, TaskType, TypedTask, accepts, encode_body,
 };
 use messaging_link_memory::Air;
@@ -325,34 +325,18 @@ async fn a_spec_that_does_not_decode_fails_without_calling_the_handler() -> Test
             .start()
             .await?;
         pump.publish(LIFETIME, &Pump { on: true }).await?;
-        let (_, mut watch) = m.watch_tasks().await?;
-        let ended = async {
-            let raw = m
-                .create_task_raw(NewTask {
-                    assignee: id.clone(),
-                    kind: TaskKind::of::<Fill>(),
-                    lifetime: LIFETIME,
-                    spec: vec![0xff],
-                })
-                .await?;
-            loop {
-                match watch.next().await {
-                    Some(Event::TaskChanged(v)) if v.id == raw.id && v.state.is_done() => {
-                        return Ok::<_, Box<dyn std::error::Error>>(v.state);
-                    }
-                    Some(_) => {}
-                    None => return Err("stopped".into()),
-                }
-            }
-        };
-        let state = tokio::select! {
+        let start = m.create_task_raw(NewTask {
+            assignee: id.clone(),
+            kind: TaskKind::of::<Fill>(),
+            lifetime: LIFETIME,
+            spec: vec![0xff],
+        });
+        let result = tokio::select! {
             () = tasks => return Err("the server stopped".into()),
-            r = ended => r?,
+            r = start => r,
         };
-        assert_eq!(
-            state,
-            TaskState::Done(Outcome::Failed(Cause::SpecUndecodable))
-        );
+        assert_eq!(result, Err(Error::Task(Fault::InvalidSpec)));
+        assert!(m.tasks().await?.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         Ok(())
     })
@@ -464,10 +448,14 @@ async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult
         };
         let (task, reply) =
             tokio::join!(m.create_task(&seen, Duration::from_secs(2), &fill), async {
-                let Some(AgentEvent::Start { task, request }) = server.next().await else {
+                let Some(AgentEvent::Start {
+                    task,
+                    reply: request,
+                }) = server.next().await
+                else {
                     return Err("no offer".into());
                 };
-                server.reply(request, true).await?;
+                request.respond(true.into()).await?;
                 server
                     .report(
                         task.author,
@@ -625,6 +613,58 @@ async fn old_publisher_cannot_publish_as_a_replacement() -> TestResult {
         new.publish(LIFETIME, &Pump { on: true }).await?;
         assert!(old.publish(LIFETIME, &Pump { on: false }).await.is_err());
         Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_handler_can_refuse_before_start_then_finish_without_feedback() -> TestResult {
+    struct SmallFill;
+    impl Handler<Fill> for SmallFill {
+        type Future = std::future::Ready<Finished<Fill>>;
+        fn accepts(&self, spec: &Fill) -> bool {
+            spec.litres <= 10
+        }
+        fn call(&self, job: Running<Fill>) -> Self::Future {
+            let litres = job.spec().litres;
+            assert!(litres <= 10);
+            std::future::ready(job.succeed(&Filled { litres }))
+        }
+    }
+    on_one_node(97, |m| async move {
+        let id = EntityId::new("pump")?;
+        let (pump, tasks) = m.serve::<Pump>(&id).on(SmallFill).start().await?;
+        pump.publish(LIFETIME, &Pump { on: true }).await?;
+        let client = m.task_client::<Pump, Fill>(&id).await?;
+        let drive = async {
+            assert_eq!(
+                client
+                    .call(
+                        LIFETIME,
+                        &Fill {
+                            litres: 11,
+                            hold: false
+                        }
+                    )
+                    .await,
+                Err(Error::Task(Fault::Rejected))
+            );
+            assert!(m.tasks().await?.is_empty());
+            assert_eq!(
+                client
+                    .call(
+                        LIFETIME,
+                        &Fill {
+                            litres: 10,
+                            hold: false
+                        }
+                    )
+                    .await?,
+                (Outcome::Ok, Filled { litres: 10 })
+            );
+            Ok(())
+        };
+        tokio::select! {()=tasks=>Err("server stopped".into()),result=drive=>result}
     })
     .await
 }

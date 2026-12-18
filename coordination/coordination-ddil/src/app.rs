@@ -151,11 +151,14 @@ impl<R: Recorder> App<R> {
                 }
                 Heard::Offer(Some((entity, event))) => {
                     match event {
-                        AgentEvent::Start { task, request } => self.offered(task, request).await,
+                        AgentEvent::Start {
+                            task,
+                            reply: request,
+                        } => self.offered(task, request).await,
                         AgentEvent::Cancel {
                             author,
                             id,
-                            request,
+                            reply: request,
                         } => {
                             self.cancel(&entity, (author, id), request).await;
                         }
@@ -407,15 +410,20 @@ impl<R: Recorder> App<R> {
         ));
     }
 
-    async fn cancel(&mut self, entity: &EntityId, key: (NodeId, TaskId), request: u64) {
-        let Some(server) = self.servers.get(entity) else {
+    async fn cancel(
+        &mut self,
+        entity: &EntityId,
+        key: (NodeId, TaskId),
+        request: coordination_node::Responder<coordination_node::AgentDecision>,
+    ) {
+        if !self.servers.contains_key(entity) {
             return;
-        };
+        }
         let accepted = self
             .work
             .get(&key)
             .is_some_and(|(view, _)| view.assignee == *entity);
-        if server.reply(request, accepted).await.is_ok()
+        if request.respond(accepted.into()).await.is_ok()
             && accepted
             && let Some((mut view, _)) = self.work.remove(&key)
         {
@@ -443,16 +451,20 @@ impl<R: Recorder> App<R> {
         }));
     }
 
-    async fn offered(&mut self, task: TaskView, request: u64) {
+    async fn offered(
+        &mut self,
+        task: TaskView,
+        request: coordination_node::Responder<coordination_node::AgentDecision>,
+    ) {
         self.record(What::Task(TaskEvent::Offered, self.task(&task)));
-        let Some(server) = self.servers.get(&task.assignee) else {
+        if !self.servers.contains_key(&task.assignee) {
             return;
-        };
+        }
         let Policy::Take(default) = self.policy else {
-            drop(server.reply(request, false).await);
+            drop(request.respond(false.into()).await);
             return;
         };
-        if server.reply(request, true).await.is_err() {
+        if request.respond(true.into()).await.is_err() {
             return;
         }
         self.record(What::Task(TaskEvent::Reported, self.task(&task)));

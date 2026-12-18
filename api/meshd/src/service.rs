@@ -1,4 +1,7 @@
+mod replies;
+use replies::Replies;
 use std::pin::Pin;
+use std::sync::{Arc, atomic::AtomicU64};
 
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
@@ -24,12 +27,16 @@ pub(crate) type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send
 #[derive(Debug, Clone)]
 pub struct MeshService {
     node: CoordinationHandle,
+    reply_ids: Arc<AtomicU64>,
 }
 
 impl MeshService {
     #[must_use]
     pub fn new(node: CoordinationHandle) -> Self {
-        Self { node }
+        Self {
+            node,
+            reply_ids: Arc::default(),
+        }
     }
 }
 
@@ -230,7 +237,13 @@ impl Mesh for MeshService {
         };
         let open = OpenStream::new("Serve", id.as_str());
         Ok(Response::new(Box::pin(served(
-            server, kind, names, opened, inbound, open,
+            server,
+            kind,
+            names,
+            opened,
+            inbound,
+            open,
+            Replies::new(Arc::clone(&self.reply_ids)),
         ))))
     }
 }
@@ -302,6 +315,7 @@ fn served(
     opened: pb::Opened,
     mut inbound: Streaming<pb::ServeRequest>,
     open: OpenStream,
+    mut replies: Replies,
 ) -> impl Stream<Item = Result<pb::ServeEvent, Status>> + Send {
     async_stream::stream! {
         let _open = open;
@@ -314,21 +328,27 @@ fn served(
                     if last { break; }
                     continue;
                 }
+                () = replies.next_expiry() => {
+                    replies.expire();
+                    continue;
+                }
                 message = inbound.message() => Heard::Client(message),
                 event = server.next() => Heard::Server(event),
             };
             let (answer, last) = match heard {
                 Heard::Client(Ok(Some(message))) => {
-                    let Some(answer) = answer(&server, kind, &names, &mut reports, message.request).await
+                    let Some(answer) = answer(&server, kind, &names, &mut reports, &mut replies, message.request).await
                     else { continue };
                     answer
                 }
                 Heard::Client(Ok(None) | Err(_)) => break,
-                Heard::Server(Some(AgentEvent::Start { task, request })) => {
+                Heard::Server(Some(AgentEvent::Start { task, reply })) => {
+                    let Some(request) = replies.offer(reply).await else {continue};
                     let start = pb::Start { task: Some(names.task(task)), request };
                     (Ok(serve_event(ServeEvent::Start(start))), false)
                 }
-                Heard::Server(Some(AgentEvent::Cancel { author, id, request })) => {
+                Heard::Server(Some(AgentEvent::Cancel { author, id, reply })) => {
+                    let Some(request) = replies.offer(reply).await else {continue};
                     let asked = pb::CancelRequested {
                         task_id: id.as_bytes().to_vec(),
                         author: node(author),
@@ -382,6 +402,7 @@ async fn answer(
     kind: EntityKind,
     names: &Names,
     reports: &mut Reports,
+    replies: &mut Replies,
     request: Option<ServeRequest>,
 ) -> Option<Answer> {
     Some(match request {
@@ -400,10 +421,7 @@ async fn answer(
                 Err(e) => refusal(publish.request_id, &e),
             }
         }
-        Some(ServeRequest::Reply(reply)) => ack(
-            reply.request_id,
-            server.reply(reply.request, reply.accepted).await,
-        ),
+        Some(ServeRequest::Reply(reply)) => ack(reply.request_id, replies.decide(reply).await),
         Some(ServeRequest::Report(report)) => {
             let id = report.request_id;
             return submit(server, reports, report)
@@ -434,6 +452,10 @@ pub(crate) fn fault(error: Fault) -> Status {
     match error {
         Fault::Missing => Status::not_found("unknown task or entity"),
         Fault::Forbidden => Status::permission_denied("foreign task"),
+        Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
+        Fault::KindNotAccepted => {
+            Status::failed_precondition("entity does not accept this task kind")
+        }
         Fault::Invalid => Status::failed_precondition("invalid task request"),
         Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
         Fault::Timeout => Status::deadline_exceeded("task deadline exceeded"),

@@ -37,7 +37,7 @@ const UNNAMED: LinkId = LinkId::from_raw(u64::MAX);
 /// A `Core` driven through its node side, with the links the test numbered.
 #[derive(Debug)]
 pub struct NodeSide {
-    core: Core,
+    pub core: Core,
     given: BTreeMap<LinkId, LinkId>,
     named: BTreeMap<LinkId, LinkId>,
 }

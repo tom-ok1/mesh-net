@@ -52,6 +52,7 @@ struct Model {
     revision: u64,
     accepted: bool,
     cancelled: bool,
+    cancel_answers: usize,
     ended: bool,
     receipts: usize,
 }
@@ -88,6 +89,7 @@ impl Model {
             revision: 0,
             accepted: false,
             cancelled: false,
+            cancel_answers: 0,
             ended: false,
             receipts: 0,
         };
@@ -96,7 +98,7 @@ impl Model {
     }
     fn agent(&mut self, event: AgentEvent, session: &AgentSessionId) -> Check {
         prop_assert_eq!(session, &self.session);
-        let request = match event {
+        let mut request = match event {
             AgentEvent::Start { task, request } => {
                 self.offers += 1;
                 prop_assert_eq!(self.offers, 1);
@@ -117,7 +119,7 @@ impl Model {
             }
             _ => return Err(TestCaseError::fail("unknown event")),
         };
-        ok(self.o.agent_reply(at(1), session, request, true))?;
+        ok(self.o.agent_reply(at(1), session, &mut request, true))?;
         if self.cancelled {
             self.report(TaskState::Done(Outcome::Cancelled), vec![17]);
         }
@@ -212,7 +214,10 @@ impl Model {
                         self.accepted = true;
                     } else {
                         prop_assert_eq!(call, CallId(2));
+                        prop_assert!(self.cancelled);
                         prop_assert!(v.cancel_requested);
+                        self.cancel_answers += 1;
+                        prop_assert_eq!(self.cancel_answers, 1);
                     }
                 }
                 Output::Progress { result, .. } => self.progress(&ok(result)?)?,
@@ -306,6 +311,7 @@ impl Model {
         }
         prop_assert_eq!(self.offers, 1);
         prop_assert!(self.accepted && self.cancelled && self.ended && self.receipts == 1);
+        prop_assert_eq!(self.cancel_answers, 1, "Cancel caller received no decision");
         prop_assert!(self.requests.is_empty() && self.answers.is_empty());
         prop_assert_eq!(self.a.task_timeout(), None);
         prop_assert_eq!(self.o.task_timeout(), None);

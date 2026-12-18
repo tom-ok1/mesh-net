@@ -132,8 +132,11 @@ async fn task_event(
 
 async fn offered(server: &mut coordination_node::RawServer, within: Duration) -> Option<TaskView> {
     match tokio::time::timeout(within, server.next()).await.ok()?? {
-        coordination_node::AgentEvent::Start { task, request } => {
-            server.reply(request, true).await.ok()?;
+        coordination_node::AgentEvent::Start {
+            task,
+            reply: request,
+        } => {
+            request.respond(true.into()).await.ok()?;
             Some(task)
         }
         _ => None,

@@ -1,4 +1,5 @@
 mod incoming;
+mod reply;
 pub(super) use incoming::{IncomingRequests, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,8 +15,9 @@ use crate::message::{
 };
 use crate::time::Time;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Pending {
+    grant: Option<model::ReplyGrant>,
     dst: NodeId,
     stamp: Option<ChannelStamp>,
     payload: Payload,
@@ -99,7 +101,7 @@ impl Attempt {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct OutgoingRequests {
     pending: BTreeMap<RequestId, Pending>,
     bytes: usize,
@@ -179,6 +181,7 @@ impl Node {
             self.requests.insert(
                 id,
                 Pending {
+                    grant: None,
                     dst,
                     stamp,
                     payload,
@@ -201,6 +204,20 @@ impl Node {
         token: ResponseToken,
         payload: Payload,
     ) -> Result<(), MessageError> {
+        if self.incoming.protected(token)
+            || (token.claimed() == self.node_id()
+                && self
+                    .requests
+                    .pending
+                    .get(&token.request())
+                    .is_some_and(|p| p.grant.is_some()))
+        {
+            return Err(MessageError::ReplyClaimed);
+        }
+        self.send_reply(token, payload)
+    }
+
+    fn send_reply(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
         let stamp = token

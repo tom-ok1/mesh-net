@@ -1,3 +1,6 @@
+pub use coordination_proto::AgentDecision;
+mod replies;
+pub use replies::{AgentEvent, Responder};
 mod raw;
 mod sys;
 mod tasks;
@@ -33,7 +36,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, trace_span};
 
 use crate::raw::Release;
-pub use crate::raw::{AgentEvent, RawServer, RawTask, RawTaskClient};
+pub use crate::raw::{RawServer, RawTask, RawTaskClient};
 use crate::sys::Clock;
 use crate::traces::Traces;
 pub use crate::typed::{
@@ -174,7 +177,7 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
     let (clock, epoch) = Clock::start();
     let engine = Engine::new(node_id, epoch, seed);
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
-    let (closed, dropped) = mpsc::unbounded_channel();
+    let (signal, signals) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENT_QUEUE);
     let traces = Traces::new(node_id);
     let coordination = traces.coordination();
@@ -185,11 +188,11 @@ pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> 
             clock,
             messaging,
             events,
-            closed,
+            signal,
             agents: BTreeMap::new(),
             traces,
         };
-        driver.run(inbox, dropped).await
+        driver.run(inbox, signals).await
     };
     Ok(StartedOn {
         node_id,
@@ -248,19 +251,25 @@ impl Filter {
 #[derive(Debug)]
 struct Open {
     pattern: Pattern,
-    closed: mpsc::UnboundedSender<Closed>,
+    signal: mpsc::UnboundedSender<Signal>,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        drop(self.closed.send(Closed::Subscription(self.pattern.clone())));
+        drop(self.signal.send(Signal::Subscription(self.pattern.clone())));
     }
 }
 
 #[derive(Debug)]
-enum Closed {
+enum Signal {
     Subscription(Pattern),
     Agent(AgentSessionId),
+    Decision {
+        session: AgentSessionId,
+        handle: model::ReplyHandle,
+        decision: AgentDecision,
+        ack: Option<Reply<Result<(), Fault>>>,
+    },
 }
 
 impl Subscription {
@@ -611,12 +620,6 @@ enum Command {
         entity: NewEntity,
         reply: Reply<Result<EntityRecord, PublishError>>,
     },
-    AgentReply {
-        session: AgentSessionId,
-        request: u64,
-        accepted: bool,
-        reply: Reply<Result<(), Fault>>,
-    },
     AgentReport {
         session: AgentSessionId,
         report: Report,
@@ -650,14 +653,13 @@ impl fmt::Debug for Command {
             Command::Peering { .. } => "Peering",
             Command::Serve { .. } => "Serve",
             Command::PublishServed { .. } => "PublishServed",
-            Command::AgentReply { .. } => "AgentReply",
             Command::AgentReport { .. } => "AgentReport",
         })
     }
 }
 
 enum Input {
-    Dropped(Closed),
+    Signal(Signal),
     Timer,
     Command(Option<Command>),
     Mesh(Result<MessagingEvent, RuntimeError>),
@@ -669,7 +671,7 @@ struct Driver {
     clock: Clock,
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
-    closed: mpsc::UnboundedSender<Closed>,
+    signal: mpsc::UnboundedSender<Signal>,
     agents: BTreeMap<AgentSessionId, mpsc::Sender<AgentEvent>>,
     traces: Traces,
 }
@@ -678,7 +680,7 @@ impl Driver {
     async fn run(
         mut self,
         mut inbox: mpsc::Receiver<Command>,
-        mut dropped: mpsc::UnboundedReceiver<Closed>,
+        mut signals: mpsc::UnboundedReceiver<Signal>,
     ) -> Result<(), RuntimeError> {
         let mut commands_first = true;
         loop {
@@ -686,7 +688,7 @@ impl Driver {
             let input = if commands_first {
                 tokio::select! {
                     biased;
-                    Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    Some(signal) = signals.recv() => Input::Signal(signal),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     command = inbox.recv() => Input::Command(command),
                     event = self.messaging.next() => Input::Mesh(event),
@@ -694,7 +696,7 @@ impl Driver {
             } else {
                 tokio::select! {
                     biased;
-                    Some(closed) = dropped.recv() => Input::Dropped(closed),
+                    Some(signal) = signals.recv() => Input::Signal(signal),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     event = self.messaging.next() => Input::Mesh(event),
                     command = inbox.recv() => Input::Command(command),
@@ -704,18 +706,24 @@ impl Driver {
                 Input::Command(Some(command)) => {
                     commands_first = false;
                     trace_span!(target: TARGET, "turn", input = "command").in_scope(|| {
-                        self.close_dropped(&mut dropped);
+                        self.drain_signals(&mut signals);
                         self.flush();
                         self.command(command);
                         self.flush();
                     });
                 }
                 Input::Command(None) => return Ok(()),
-                Input::Dropped(closed) => trace_span!(target: TARGET, "turn", input = "dropped")
-                    .in_scope(|| {
-                        self.close(closed);
+                Input::Signal(signal) => {
+                    let input = if matches!(signal, Signal::Decision { ack: Some(_), .. }) {
+                        "command"
+                    } else {
+                        "dropped"
+                    };
+                    trace_span!(target: TARGET, "turn", input = input).in_scope(|| {
+                        self.handle_signal(signal);
                         self.flush();
-                    }),
+                    });
+                }
                 Input::Mesh(event) => {
                     commands_first = true;
                     let event = event?;
@@ -734,18 +742,43 @@ impl Driver {
         }
     }
 
-    fn close_dropped(&mut self, closes: &mut mpsc::UnboundedReceiver<Closed>) {
-        while let Ok(closed) = closes.try_recv() {
-            self.close(closed);
+    fn drain_signals(&mut self, signals: &mut mpsc::UnboundedReceiver<Signal>) {
+        while let Ok(signal) = signals.try_recv() {
+            self.handle_signal(signal);
         }
     }
 
-    fn close(&mut self, closed: Closed) {
-        match closed {
-            Closed::Subscription(pattern) => self.engine.unsubscribe(&pattern),
-            Closed::Agent(session) => {
+    fn handle_signal(&mut self, signal: Signal) {
+        match signal {
+            Signal::Subscription(pattern) => self.engine.unsubscribe(&pattern),
+            Signal::Agent(session) => {
                 self.agents.remove(&session);
-                self.engine.agent_disconnected(self.clock.now(), &session);
+                if let Some(payload) = self.engine.agent_disconnected(self.clock.now(), &session) {
+                    self.messaging
+                        .close_reply_scope(session.reply_scope(), payload);
+                }
+            }
+            Signal::Decision {
+                session,
+                handle,
+                decision,
+                ack,
+            } => {
+                let result = self
+                    .engine
+                    .agent_response(&session, decision)
+                    .and_then(|payload| {
+                        self.messaging
+                            .respond_once(handle, payload)
+                            .map_err(|error| match error {
+                                model::ReplyError::Expired => Fault::Timeout,
+                                model::ReplyError::PayloadTooLarge => Fault::TooLarge,
+                                model::ReplyError::Unavailable => Fault::Unavailable,
+                            })
+                    });
+                if let Some(ack) = ack {
+                    let _ = ack.send(result);
+                }
             }
         }
     }
@@ -764,7 +797,7 @@ impl Driver {
         self.agents.insert(session.clone(), offers);
 
         Ok(OpenedAgent {
-            release: Release::new(session.clone(), self.closed.clone()),
+            release: Release::new(session.clone(), self.signal.clone()),
             session,
             offers: received,
         })
@@ -786,9 +819,7 @@ impl Driver {
                 reply,
                 progress,
             } => {
-                let call = self.tasks.call();
-                self.tasks.requests.insert(call, reply);
-                self.tasks.streams.insert(call, progress);
+                let call = self.tasks.request(reply, Some(progress));
                 if let Some(timeout) = timeout {
                     self.engine
                         .start_with_timeout(now, call, owner, id, task, timeout);
@@ -797,8 +828,7 @@ impl Driver {
                 }
             }
             Command::Cancel { key, reply } => {
-                let call = self.tasks.call();
-                self.tasks.requests.insert(call, reply);
+                let call = self.tasks.request(reply, None);
                 self.engine.cancel(now, call, key);
             }
             Command::Publish { entity, reply } => {
@@ -820,7 +850,7 @@ impl Driver {
                         events: self.events.subscribe(),
                         open: Open {
                             pattern,
-                            closed: self.closed.clone(),
+                            signal: self.signal.clone(),
                         },
                     }
                 });
@@ -852,21 +882,12 @@ impl Driver {
             } => {
                 drop(reply.send(self.engine.publish_served(now, &session, entity)));
             }
-            Command::AgentReply {
-                session,
-                request,
-                accepted,
-                reply,
-            } => {
-                let _ = reply.send(self.engine.agent_reply(now, &session, request, accepted));
-            }
             Command::AgentReport {
                 session,
                 report,
                 reply,
             } => {
-                let call = self.tasks.call();
-                self.tasks.updates.insert(call, reply);
+                let call = self.tasks.update(reply);
                 self.engine.agent_report(now, call, &session, report);
             }
         }
@@ -885,25 +906,7 @@ impl Driver {
                 Output::Notify { author, payload } => {
                     drop(self.messaging.notify(author, None, payload));
                 }
-                Output::Agent { session, event } => {
-                    let request = match &event {
-                        AgentEvent::Start { task, request } => {
-                            self.traces.offered(task);
-                            *request
-                        }
-                        AgentEvent::Cancel { request, .. } => *request,
-                        _ => continue,
-                    };
-                    if self
-                        .agents
-                        .get(&session)
-                        .is_none_or(|tx| tx.try_send(event).is_err())
-                    {
-                        let _ = self
-                            .engine
-                            .agent_reply(self.clock.now(), &session, request, false);
-                    }
-                }
+                Output::Agent { session, event } => self.offer(session, event),
                 Output::Request {
                     tag,
                     payload,
@@ -919,7 +922,11 @@ impl Driver {
                 }
                 Output::Respond { token, payload } => drop(self.messaging.respond(token, payload)),
                 Output::Answer { call, result } => self.tasks.answer(call, result),
-                Output::Progress { call, result } => self.tasks.progress(call, result),
+                Output::Progress {
+                    call,
+                    result,
+                    terminal,
+                } => self.tasks.progress(call, result, terminal),
                 Output::Delivered { call, result } => {
                     if let Some(reply) = self.tasks.updates.remove(&call) {
                         let _ = reply.send(result);

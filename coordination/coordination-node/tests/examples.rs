@@ -88,8 +88,12 @@ async fn serve_an_entity_raw_and_end_each_offered_task_ok(
         )
         .await?;
     while let Some(event) = server.next().await {
-        if let AgentEvent::Start { task, request } = event {
-            server.reply(request, true).await?;
+        if let AgentEvent::Start {
+            task,
+            reply: request,
+        } = event
+        {
+            request.respond(true.into()).await?;
             server
                 .report(task.author, task.id, TaskState::Running, Vec::new())
                 .await?;

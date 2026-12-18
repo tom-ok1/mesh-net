@@ -291,7 +291,8 @@ fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
         e.poll_output(),
         Some(Output::Progress {
             call: CallId(1),
-            result: Err(Fault::Timeout)
+            result: Err(Fault::Timeout),
+            terminal: true
         })
     ));
 }
@@ -515,4 +516,66 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
         assert!(e.tasks().is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn queue_delivery_is_not_acceptance_and_only_the_delivered_session_can_decide() {
+    let (mut owner, session) = served().unwrap();
+    let mut request = offer(&mut owner, 100).unwrap();
+    let other = owner
+        .agent_connected(at(1), eid("other").unwrap(), vec![KIND])
+        .unwrap();
+    assert_eq!(
+        owner.agent_reply(at(2), &other, &mut request, true),
+        Err(Fault::Forbidden)
+    );
+    assert!(outputs(&mut owner).is_empty());
+    owner
+        .agent_reply(at(3), &session, &mut request, false)
+        .unwrap();
+    let out = outputs(&mut owner);
+    assert_eq!(out.len(), 1);
+    assert_eq!(replied(&out), Err(Fault::Rejected));
+    assert_eq!(
+        owner.agent_reply(at(4), &session, &mut request, true),
+        Err(Fault::Missing)
+    );
+    assert!(outputs(&mut owner).is_empty());
+}
+
+#[test]
+fn delivered_cancel_still_times_out_and_a_late_decision_cannot_cancel_a_retry() {
+    let mut author = active().unwrap();
+    cancellation(&mut author).unwrap();
+    author.handle_event(at(10_003), Event::TimedOut { request: id(2) });
+    assert_eq!(
+        outputs(&mut author),
+        [Output::Answer {
+            call: CallId(2),
+            result: Err(Fault::Timeout)
+        }]
+    );
+    author.cancel(at(10_004), CallId(3), key());
+    take(&mut author, 3).unwrap();
+    answer(&mut author, 2, Ok(7));
+    assert!(outputs(&mut author).is_empty());
+    assert!(!author.tasks()[0].cancel_requested);
+    answer(&mut author, 3, Ok(7));
+    assert!(author.tasks()[0].cancel_requested);
+}
+
+#[test]
+fn start_response_alone_opens_the_stream() {
+    let mut engine = starting().unwrap();
+    engine.handle_event(
+        at(2),
+        Event::Answered {
+            request: id(1),
+            payload: Some(Response::from(Ok(7)).encode_to_vec()),
+        },
+    );
+    assert!(
+        matches!(engine.poll_output(),Some(Output::Answer{call:CallId(1),result:Ok(view)}) if view.state==TaskState::Pending)
+    );
+    assert_eq!(engine.tasks().len(), 1);
 }

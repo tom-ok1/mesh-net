@@ -319,19 +319,40 @@ impl Served {
         self.acknowledged(id).await
     }
 
-    async fn admit(&mut self, accepted: bool) -> TestResult {
+    async fn start_offer(&mut self) -> TestResult<pb::Start> {
         loop {
             self.publish(&drone()).await?;
             if let Ok(event) = tokio::time::timeout(PROBE, self.next_but_published()).await {
                 let ServeEvent::Start(start) = event? else {
                     return Err("expected Start".into());
                 };
-                let task = start.task.ok_or("empty Start")?;
-                assert_eq!((task.author, task.owner), (2, 1));
-                assert!(self.offer.replace(task).is_none());
-                return self.reply(start.request, accepted).await;
+                return Ok(start);
             }
         }
+    }
+
+    async fn refused_reply(&mut self, request: u64) -> TestResult {
+        let id = self
+            .send(ServeRequest::Reply(pb::Reply {
+                request_id: self.next_id.saturating_add(1),
+                request,
+                accepted: true,
+            }))
+            .await?;
+        let result = self.next_but_published().await?;
+        assert!(
+            matches!(&result, ServeEvent::Refused(reason) if reason.request_id == id && Code::from_i32(reason.code) == Code::NotFound),
+            "expected NOT_FOUND for request {id}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    async fn admit(&mut self, accepted: bool) -> TestResult {
+        let start = self.start_offer().await?;
+        let task = start.task.ok_or("empty Start")?;
+        assert_eq!((task.author, task.owner), (2, 1));
+        assert!(self.offer.replace(task).is_none());
+        self.reply(start.request, accepted).await
     }
 
     fn offered(&mut self) -> TestResult<pb::Task> {
@@ -1331,6 +1352,112 @@ async fn rejected_start_does_not_block_a_fresh_unary_call() -> TestResult {
         let done = result?.into_inner();
         assert_eq!(done.outcome(), pb::Outcome::Ok);
         assert_eq!(done.detail, [42]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn serve_matches_reversed_decisions_and_refuses_duplicate_and_foreign_handles() -> TestResult
+{
+    with_two_nodes("reversed", |mesh| async move {
+        let (mut a, mut b, mut c, mut d) = (
+            mesh.a().await?,
+            mesh.b().await?,
+            mesh.b().await?,
+            mesh.b().await?,
+        );
+        let mut served = Served::open(&mut a).await?;
+        let mut other = Served::start(&mut a, open("drone/b", DRONE, &[GOTO])).await?;
+        assert!(matches!(other.next().await?, ServeEvent::Opened(_)));
+        let mut first = goto_request(GOTO, 0);
+        first.task_id = vec![1; 16];
+        let mut second = goto_request(GOTO, 0);
+        second.task_id = vec![2; 16];
+        let mut third = goto_request(GOTO, 0);
+        third.assignee = "drone/b".into();
+        let (one, two, three, decisions) = tokio::join!(
+            b.run_task(first),
+            c.run_task(second),
+            Box::pin(d.run_task(third)),
+            async {
+                let earlier = served.start_offer().await?;
+                let later = served.start_offer().await?;
+                let accepted = later.task.ok_or("empty second offer")?.id;
+                assert_ne!(earlier.request, later.request);
+                let foreign = other.start_offer().await?;
+                other.refused_reply(earlier.request).await?;
+                other.reply(foreign.request, false).await?;
+                served.reply(later.request, true).await?;
+                served.refused_reply(later.request).await?;
+                served.reply(earlier.request, false).await?;
+                Ok::<_, Box<dyn std::error::Error>>(accepted)
+            }
+        );
+        let accepted = decisions?;
+        assert_eq!(
+            three.err().map(|e| e.code()),
+            Some(Code::FailedPrecondition)
+        );
+        let (ok, no) = if accepted == vec![1; 16] {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_eq!(no.err().map(|e| e.code()), Some(Code::FailedPrecondition));
+        let mut stream = ok?.into_inner();
+        assert_eq!(next_task(&mut stream).await?.id, accepted);
+        let report = served
+            .report(&accepted, pb::TaskState::Done, pb::Outcome::Ok, vec![7])
+            .await?;
+        served.acknowledged(report).await?;
+        assert_eq!(last_task(&mut stream).await?.detail, [7]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn closing_serve_before_a_decision_refuses_the_pending_start() -> TestResult {
+    with_two_nodes("undecided", |mesh| async move {
+        let (mut a, mut b) = (mesh.a().await?, mesh.b().await?);
+        let mut served = Served::open(&mut a).await?;
+        let (response, drop_stream) = tokio::join!(b.run_task(goto_request(GOTO, 0)), async move {
+            let offer = served.start_offer().await?;
+            drop(served);
+            Ok::<_, Box<dyn std::error::Error>>(offer)
+        });
+        assert!(drop_stream?.task.is_some());
+        assert_eq!(response.err().map(|e| e.code()), Some(Code::Unavailable));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn expired_serve_offer_cannot_decide_a_fresh_start() -> TestResult {
+    with_two_nodes("expired", |mesh| async move {
+        let (mut a, mut client) = (mesh.a().await?, mesh.a().await?);
+        let mut served = Served::open(&mut a).await?;
+        let mut short = goto_request(GOTO, 0);
+        short.lifetime_ms = 250;
+        let (expired, old) = tokio::join!(client.run_task(short), served.start_offer());
+        let old = old?;
+        assert_eq!(
+            expired.err().map(|e| e.code()),
+            Some(Code::DeadlineExceeded)
+        );
+        let (response, decision) = tokio::join!(client.run_task(goto_request(GOTO, 0)), async {
+            let fresh = served.start_offer().await?;
+            assert_ne!(old.request, fresh.request);
+            served.refused_reply(old.request).await?;
+            served.reply(fresh.request, false).await
+        });
+        decision?;
+        assert_eq!(
+            response.err().map(|e| e.code()),
+            Some(Code::FailedPrecondition)
+        );
         Ok(())
     })
     .await

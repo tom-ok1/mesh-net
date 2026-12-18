@@ -58,14 +58,14 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
     assert!(matches!(engine.poll_output(), Some(Output::Publish { .. })));
     assert!(matches!(engine.poll_output(), Some(Output::Event(_))));
     let Some(Output::Agent {
-        event: coordination_proto::AgentEvent::Start { task, request },
+        event: coordination_proto::AgentEvent::Start { task, mut request },
         ..
     }) = engine.poll_output()
     else {
         return Err("no start".into());
     };
     assert_eq!(task.spec, b"start");
-    engine.agent_reply(Time::ZERO, &session, request, true)?;
+    engine.agent_reply(Time::ZERO, &session, &mut request, true)?;
     assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t));
     assert!(engine.poll_output().is_none());
     Ok(())
