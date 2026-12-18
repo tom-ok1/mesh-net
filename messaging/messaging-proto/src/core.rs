@@ -271,6 +271,33 @@ impl Core {
         result
     }
 
+    pub fn claim_reply(
+        &mut self,
+        now: Time,
+        token: ResponseToken,
+        scope: u64,
+    ) -> Result<model::ReplyHandle, model::ReplyError> {
+        let result = self.node.claim_reply(now, token, scope);
+        self.settle(now);
+        result
+    }
+
+    pub fn respond_once(
+        &mut self,
+        now: Time,
+        handle: model::ReplyHandle,
+        payload: Payload,
+    ) -> Result<(), model::ReplyError> {
+        let result = self.node.respond_once(now, handle, payload);
+        self.settle(now);
+        result
+    }
+
+    pub fn close_reply_scope(&mut self, now: Time, scope: u64, payload: &Payload) {
+        self.node.close_reply_scope(now, scope, payload);
+        self.settle(now);
+    }
+
     pub fn notify(
         &mut self,
         now: Time,

@@ -7,7 +7,7 @@ use coordination_node::{
     CancelError, CandidateSource, CandidateState, Cause, Counters, CreateError, DialFailure,
     EntityId, EntityKind, EntityRecord, Error, LinkInfo, LinkOrigin, LinkSample, LinkStateRecord,
     MessagingStatus, NodeId, Outcome, Pattern, PeerCandidate, PublishError, Route, SubscribeError,
-    TaskId, TaskKind, TaskState, TaskView, UpdateError,
+    TaskId, TaskKind, TaskState, TaskView,
 };
 use tonic::{Code, Status};
 
@@ -227,7 +227,7 @@ impl Names {
             spec: view.spec,
             detail: view.detail,
             cancel_requested: view.cancel_requested,
-            lost: view.lost,
+            revision: view.revision,
         }
     }
 }
@@ -293,35 +293,33 @@ fn state(state: TaskState) -> (pb::TaskState, pb::Outcome, pb::Cause) {
 
 fn failure(cause: Cause) -> pb::Cause {
     match cause {
-        Cause::Agent => pb::Cause::Agent,
+        Cause::Application => pb::Cause::Application,
         Cause::Expired => pb::Cause::Expired,
         Cause::KindNotAccepted => pb::Cause::KindNotAccepted,
         Cause::SpecUndecodable => pb::Cause::SpecUndecodable,
     }
 }
 
-pub(crate) fn requested_state(update: &pb::Update) -> Result<TaskState, Status> {
-    let invalid = |what: &str| Status::invalid_argument(what.to_owned());
-    match update.state() {
-        pb::TaskState::Running => Ok(TaskState::Running),
-        pb::TaskState::Done => {
-            let outcome = match update.outcome() {
-                pb::Outcome::Ok => Outcome::Ok,
-                pb::Outcome::Cancelled => Outcome::Cancelled,
-                pb::Outcome::Failed => Outcome::Failed(match update.cause() {
-                    pb::Cause::Unspecified | pb::Cause::Agent => Cause::Agent,
-                    pb::Cause::Expired => Cause::Expired,
-                    pb::Cause::KindNotAccepted => Cause::KindNotAccepted,
-                    pb::Cause::SpecUndecodable => Cause::SpecUndecodable,
-                }),
-                pb::Outcome::Unspecified => return Err(invalid("a DONE update names no outcome")),
-            };
-            Ok(TaskState::Done(outcome))
+pub(crate) fn requested_state(report: &pb::Report) -> Result<TaskState, Status> {
+    use pb::{Cause as Reason, Outcome as ResultCode, TaskState as State};
+    let invalid = || Status::invalid_argument("invalid report state, outcome or cause");
+    let outcome = ResultCode::try_from(report.outcome).map_err(|_| invalid())?;
+    let cause = Reason::try_from(report.cause).map_err(|_| invalid())?;
+    let result = match (report.state(), outcome, cause) {
+        (State::Running, ResultCode::Unspecified, Reason::Unspecified) => {
+            return Ok(TaskState::Running);
         }
-        pb::TaskState::Pending | pb::TaskState::Unspecified => {
-            Err(invalid("an update moves a task to RUNNING or DONE"))
-        }
-    }
+        (State::Done, ResultCode::Ok, Reason::Unspecified) => Outcome::Ok,
+        (State::Done, ResultCode::Cancelled, Reason::Unspecified) => Outcome::Cancelled,
+        (State::Done, ResultCode::Failed, reason) => Outcome::Failed(match reason {
+            Reason::Unspecified | Reason::Application => Cause::Application,
+            Reason::Expired => Cause::Expired,
+            Reason::KindNotAccepted => Cause::KindNotAccepted,
+            Reason::SpecUndecodable => Cause::SpecUndecodable,
+        }),
+        _ => return Err(invalid()),
+    };
+    Ok(TaskState::Done(result))
 }
 
 pub(crate) fn status(error: &Error) -> Status {
@@ -330,18 +328,18 @@ pub(crate) fn status(error: &Error) -> Status {
 
 fn code(error: &Error) -> Code {
     match error {
-        Error::Publish(PublishError::OwnedElsewhere(_))
+        Error::Publish(PublishError::InvalidSession | PublishError::OwnedElsewhere(_))
         | Error::Create(CreateError::KindNotAccepted)
-        | Error::Update(UpdateError::InvalidTransition { .. })
         | Error::Cancel(CancelError::Ended) => Code::FailedPrecondition,
-        Error::Publish(PublishError::TooLarge)
-        | Error::Create(CreateError::TooLarge)
-        | Error::Update(UpdateError::TooLarge) => Code::InvalidArgument,
-        Error::Create(CreateError::UnknownAssignee)
-        | Error::Update(UpdateError::UnknownTask)
-        | Error::Cancel(CancelError::UnknownTask) => Code::NotFound,
+        Error::Publish(PublishError::TooLarge) | Error::Create(CreateError::TooLarge) => {
+            Code::InvalidArgument
+        }
+        Error::Create(CreateError::UnknownAssignee) | Error::Cancel(CancelError::UnknownTask) => {
+            Code::NotFound
+        }
         Error::Subscribe(SubscribeError::TooManyPatterns) => Code::ResourceExhausted,
         Error::AlreadyServed => Code::AlreadyExists,
+        Error::Task(f) => crate::service::fault(*f).code(),
         Error::Stopped => Code::Unavailable,
         _ => Code::Unknown,
     }
@@ -366,6 +364,7 @@ pub(crate) fn entity_event(event: pb::entity_event::Event) -> pb::EntityEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coordination_node::Fault;
 
     fn messaging_status() -> MessagingStatus {
         let ids = |raw: &[u16]| {
@@ -730,18 +729,18 @@ mod tests {
             TaskState::Running,
             TaskState::Done(Outcome::Ok),
             TaskState::Done(Outcome::Cancelled),
-            TaskState::Done(Outcome::Failed(Cause::Agent)),
+            TaskState::Done(Outcome::Failed(Cause::Application)),
             TaskState::Done(Outcome::Failed(Cause::Expired)),
             TaskState::Done(Outcome::Failed(Cause::KindNotAccepted)),
             TaskState::Done(Outcome::Failed(Cause::SpecUndecodable)),
         ];
         for wanted in states {
             let (state, outcome, cause) = state(wanted);
-            let update = pb::Update {
+            let update = pb::Report {
                 state: state.into(),
                 outcome: outcome.into(),
                 cause: cause.into(),
-                ..pb::Update::default()
+                ..pb::Report::default()
             };
             assert_eq!(requested_state(&update).ok(), Some(wanted));
         }
@@ -756,27 +755,47 @@ mod tests {
     }
 
     #[test]
+    fn a_report_cannot_hide_an_outcome_or_an_unknown_failure_code() {
+        for (state, outcome, cause) in [
+            (pb::TaskState::Running, pb::Outcome::Ok, 0),
+            (pb::TaskState::Done, pb::Outcome::Ok, 1),
+            (pb::TaskState::Done, pb::Outcome::Failed, 999),
+        ] {
+            let report = pb::Report {
+                state: state.into(),
+                outcome: outcome.into(),
+                cause,
+                ..Default::default()
+            };
+            assert_eq!(
+                requested_state(&report).err().map(|e| e.code()),
+                Some(Code::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
     fn an_update_without_an_outcome_or_to_pending_is_invalid() {
-        let done = pb::Update {
+        let done = pb::Report {
             state: pb::TaskState::Done.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        let pending = pb::Update {
+        let pending = pb::Report {
             state: pb::TaskState::Pending.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        let failed = pb::Update {
+        let failed = pb::Report {
             state: pb::TaskState::Done.into(),
             outcome: pb::Outcome::Failed.into(),
-            ..pb::Update::default()
+            ..pb::Report::default()
         };
-        for update in [done, pending, pb::Update::default()] {
+        for update in [done, pending, pb::Report::default()] {
             let refused = requested_state(&update).map_err(|s| s.code());
             assert_eq!(refused, Err(Code::InvalidArgument), "{update:?}");
         }
         assert_eq!(
             requested_state(&failed).ok(),
-            Some(TaskState::Done(Outcome::Failed(Cause::Agent)))
+            Some(TaskState::Done(Outcome::Failed(Cause::Application)))
         );
     }
 
@@ -784,15 +803,9 @@ mod tests {
     fn each_error_of_the_node_has_the_code_the_contract_names() {
         let cases = [
             (Error::Create(CreateError::UnknownAssignee), Code::NotFound),
-            (Error::Update(UpdateError::UnknownTask), Code::NotFound),
+            (Error::Task(Fault::Missing), Code::NotFound),
             (Error::Cancel(CancelError::UnknownTask), Code::NotFound),
-            (
-                Error::Update(UpdateError::InvalidTransition {
-                    from: TaskState::Pending,
-                    to: TaskState::Done(Outcome::Cancelled),
-                }),
-                Code::FailedPrecondition,
-            ),
+            (Error::Task(Fault::Invalid), Code::FailedPrecondition),
             (
                 Error::Create(CreateError::KindNotAccepted),
                 Code::FailedPrecondition,
@@ -807,7 +820,7 @@ mod tests {
                 Code::InvalidArgument,
             ),
             (Error::Create(CreateError::TooLarge), Code::InvalidArgument),
-            (Error::Update(UpdateError::TooLarge), Code::InvalidArgument),
+            (Error::Task(Fault::TooLarge), Code::InvalidArgument),
             (
                 Error::Subscribe(SubscribeError::TooManyPatterns),
                 Code::ResourceExhausted,

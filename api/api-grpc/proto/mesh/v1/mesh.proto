@@ -65,17 +65,12 @@
 //                          outcome, a body, spec or detail too large for one
 //                          message of the mesh, or a Serve stream used out of
 //                          order
-//     NOT_FOUND            a task this node did not author (CancelTask), one it
-//                          does not hold (WatchTask), or one of another entity
-//                          than the Serve stream's (Update)
-//     FAILED_PRECONDITION  the assignee does not accept the task's type, a task
-//                          cannot move to the state asked for, the task has ended,
-//                          or another node owns the entity
-//     ALREADY_EXISTS       this node serves the entity already
-//     RESOURCE_EXHAUSTED   a subscription to a 65th pattern
-//     DEADLINE_EXCEEDED    RunTask waited `wait_ms` without a record of the
-//                          assignee that accepts the task's type
-//     UNAVAILABLE          the node has stopped
+//     NOT_FOUND            no such live call
+//     FAILED_PRECONDITION  invalid transition or rejection by the agent
+//     ALREADY_EXISTS       duplicate registration or active task ID
+//     RESOURCE_EXHAUSTED   subscription or request capacity reached
+//     DEADLINE_EXCEEDED    discovery, acceptance or completion timed out
+//     UNAVAILABLE          the node or agent is unavailable
 
 syntax = "proto3";
 
@@ -98,31 +93,13 @@ service Mesh {
   // as the stream is open. The subscription is released when the stream ends.
   rpc Subscribe(SubscribeRequest) returns (stream EntityEvent);
 
-  // Runs a task as one call. meshd subscribes to the assignee, waits until it
-  // holds a record of it that accepts the task's type (and has the entity type, if
-  // the request names one), creates the task, and sends the task at once and at
-  // each change until DONE; then the stream ends. The response, and with it the
-  // first message, arrives only once the task is created: the wait is bounded by
-  // the call's deadline, or by `wait_ms`. Ending the stream does not cancel the
-  // task; CancelTask asks.
+  // Wait for DONE. Closing either call does not cancel application work.
+  rpc Call(RunTaskRequest) returns (Task);
+  // Accepted call, optional best-effort feedback, then DONE.
   rpc RunTask(RunTaskRequest) returns (stream Task);
-
-  // Asks the node that runs a task this node authored to stop it. Asking again
-  // sends nothing. The outcome the RunTask stream ends with tells what came of it.
+  // Ask the agent to stop an active call. Only DONE confirms the outcome.
   rpc CancelTask(CancelTaskRequest) returns (Task);
-
-  // Follows a task this node holds, as its author or as the owner of its assignee:
-  // the task as it is now, then each change until DONE; then the stream ends. It
-  // takes up a task whose RunTask stream ended, after the client restarted for
-  // instance, by the id the first message of RunTask carried. A DONE task is sent
-  // once and the stream ends. NOT_FOUND if this node does not hold the task: it
-  // never did, or it has forgotten it, a retention period after DONE or after it
-  // was reported lost, or because the node restarted.
-  rpc WatchTask(WatchTaskRequest) returns (stream Task);
-
-  // Serves an entity as one stream: see ServeRequest. When the stream ends, for
-  // any reason, the entity is no longer served: the RUNNING tasks the client was
-  // offered end failed, and the entity is published once more accepting nothing.
+  // A new stream starts a fresh session. There is no replay on reconnect.
   rpc Serve(stream ServeRequest) returns (stream ServeEvent);
 }
 
@@ -232,6 +209,8 @@ message Skipped {
 }
 
 message RunTaskRequest {
+  // Optional fresh 16-byte ID. Never reuse across calls or restarts.
+  bytes task_id = 7;
   // The entity the task is for.
   string assignee = 1;
   // The full name of the task's protobuf message, such as "acme.GoTo". The record
@@ -240,7 +219,7 @@ message RunTaskRequest {
   // If not empty, the full name of the assignee's type: meshd waits for a record of
   // the assignee of that type.
   string entity_type = 3;
-  // How long the task may wait for its owner's agent to take it, and how long its
+  // How long the task may wait for its owner's application to take it, and how long its
   // creation is retried, in milliseconds.
   uint64 lifetime_ms = 4;
   // The parameters: one encoded message of `task_type`.
@@ -248,14 +227,16 @@ message RunTaskRequest {
   // How long to wait for a record of the assignee that accepts the task's type,
   // in milliseconds; 0 waits until the call's deadline, or without end.
   uint64 wait_ms = 6;
+  // Call timeout including acceptance in milliseconds. Zero selects one hour.
+  uint64 timeout_ms = 8;
 }
 
 // Where a task is. It only moves forward.
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
-  // Created; no agent has taken it.
+  // Start proposal on Serve, acceptance on RunTask.
   TASK_STATE_PENDING = 1;
-  // The owner's agent runs it.
+  // The owner's application runs it.
   TASK_STATE_RUNNING = 2;
   // Ended; `outcome` says how.
   TASK_STATE_DONE = 3;
@@ -265,12 +246,12 @@ enum TaskState {
 enum Outcome {
   // The task has not ended.
   OUTCOME_UNSPECIFIED = 0;
-  // The agent finished it.
+  // The application finished it.
   OUTCOME_OK = 1;
   // It failed; `cause` says why.
   OUTCOME_FAILED = 2;
-  // It stopped because its author asked: before an agent took it, or by the
-  // agent after the request.
+  // It stopped because its author asked: before an application took it, or by the
+  // application after the request.
   OUTCOME_CANCELLED = 3;
 }
 
@@ -278,8 +259,8 @@ enum Outcome {
 enum Cause {
   // The task has not failed.
   CAUSE_UNSPECIFIED = 0;
-  // The agent said so, or the server that held it went away.
-  CAUSE_AGENT = 1;
+  // The serving application reported failure.
+  CAUSE_APPLICATION = 1;
   // It was still PENDING at its deadline, or reached its owner with no lifetime
   // left.
   CAUSE_EXPIRED = 2;
@@ -287,6 +268,7 @@ enum Cause {
   CAUSE_KIND_NOT_ACCEPTED = 3;
   // The server could not decode its spec; nothing ran.
   CAUSE_SPEC_UNDECODABLE = 4;
+  reserved 5;
 }
 
 // A task as this node holds it, as its author or as the owner of its assignee.
@@ -312,45 +294,42 @@ message Task {
   Cause cause = 9;
   // The parameters, fixed at creation.
   bytes spec = 10;
-  // The agent's latest detail: while RUNNING a feedback, in a DONE the agent wrote
-  // a result. Empty reads as the default value of its type, and a DONE the node
-  // wrote (expired, cancelled before it ran) is empty.
+  // Latest feedback or final result.
   bytes detail = 11;
-  // At the author: it asked to cancel the task. At the owner: the author asked
-  // while the task was RUNNING. Not a state.
   bool cancel_requested = 12;
-  // At the author only: it has reason to think the owner does not hold the task
-  // (unreachable, restarted, or forgot it). A later change clears it.
-  bool lost = 13;
-}
-
-message WatchTaskRequest {
-  // The task, 16 bytes.
-  bytes task_id = 1;
-  // Names that fill `type_name` in the tasks sent.
-  repeated string known_types = 2;
+  // Sequence within this live call.
+  uint64 revision = 13;
 }
 
 message CancelTaskRequest {
+  uint32 owner = 3;
   // The task, 16 bytes.
   bytes task_id = 1;
   // Names that fill `type_name` in the task returned.
   repeated string known_types = 2;
 }
 
-// What a Serve client sends. The first message is `open`; after it, any number of
-// `publish` and `update` in any order. A second `open`, or a `publish` or `update`
-// before the first `open`, ends the stream with INVALID_ARGUMENT.
-//
-// meshd answers every `publish` with `published` or `refused`, and every `update`
-// with `updated` or `refused`, in the order they were sent, each with the
-// request's `request_id`. A refusal does not end the stream.
+// Open once, then publish, reply and report. Match answers by request_id.
+// A refusal affects only the corresponding request. Answers may arrive out of order.
 message ServeRequest {
+  reserved 3;
   oneof request {
     Open open = 1;
     Publish publish = 2;
-    Update update = 3;
+    Reply reply = 4;
+    Report report = 5;
   }
+}
+
+// The application decision completes the original Start or Cancel request.
+// Accept Start once execution can begin. No separate acceptance RPC follows.
+message Reply {
+  uint64 request_id = 1;
+  // Copy once from Start or CancelRequested on this stream, before expiry.
+  // Unknown, foreign and consumed handles return Refused with NOT_FOUND.
+  // The stream stays open. Closing it releases all undecided offers.
+  uint64 request = 2;
+  bool accepted = 3;
 }
 
 // Serve this entity. Its tasks are offered to this stream and to nothing else
@@ -376,10 +355,10 @@ message Publish {
   bytes body = 3;
 }
 
-// Move a task this stream was offered forward, or change its detail while it is
-// RUNNING. An offered task is moved to RUNNING, then ended with DONE and an
-// outcome. It ends as cancelled only after its author asked (`cancel_requested`).
-message Update {
+// After accepting Start, send zero or more RUNNING reports and one DONE.
+// Use the author and id from Start. The application owns execution and recovery.
+message Report {
+  uint32 author = 7;
   // Chosen by the client and returned in the answer.
   uint64 request_id = 1;
   // The task, 16 bytes.
@@ -388,7 +367,7 @@ message Update {
   TaskState state = 3;
   // With DONE: how it ended. Required.
   Outcome outcome = 4;
-  // With DONE and OUTCOME_FAILED: why. CAUSE_UNSPECIFIED is read as CAUSE_AGENT.
+  // With DONE and OUTCOME_FAILED: why. CAUSE_UNSPECIFIED is read as CAUSE_APPLICATION.
   Cause cause = 5;
   // While RUNNING a feedback, with DONE a result: one encoded message of the task
   // type's feedback or result, or empty for the default.
@@ -397,22 +376,20 @@ message Update {
 
 // What meshd sends a Serve client.
 message ServeEvent {
+  reserved 2, 5, 7;
   oneof event {
-    // The first message: the entity is served.
     Opened opened = 1;
-    // A PENDING task for the entity: first those this node held when the stream
-    // opened, then each one that arrives. `type_name` is one of `task_types`.
-    Task offered = 2;
-    // The author of a RUNNING task asked to cancel it. The client decides how the
-    // task ends: OUTCOME_CANCELLED is now allowed.
     CancelRequested cancel_requested = 3;
-    // A publish was applied.
     Published published = 4;
-    // An update was applied.
-    Updated updated = 5;
-    // A publish or update was refused; the stream goes on.
     Refused refused = 6;
+    Start start = 8;
+    Ack ack = 9;
   }
+}
+
+message Start {
+  uint64 request = 1;
+  Task task = 2;
 }
 
 message Opened {
@@ -425,6 +402,8 @@ message Opened {
 }
 
 message CancelRequested {
+  uint64 request = 3;
+  uint32 author = 2;
   // The task, 16 bytes.
   bytes task_id = 1;
 }
@@ -436,15 +415,15 @@ message Published {
   EntityRecord record = 2;
 }
 
-message Updated {
-  // The update's `request_id`.
+// For DONE this confirms receipt by the author. For feedback it confirms
+// local submission. For Reply it confirms that this node committed the
+// decision. Delivery to the author can still be pending.
+message Ack {
   uint64 request_id = 1;
-  // The task as this node now holds it.
-  Task task = 2;
 }
 
 message Refused {
-  // The `request_id` of the publish or update refused.
+  // The `request_id` of the refused operation.
   uint64 request_id = 1;
   // The gRPC status code the error would have as a call (see Errors above).
   int32 code = 2;

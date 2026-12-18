@@ -169,6 +169,8 @@ pub enum RequestError {
     NotFound(NodeId),
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
+    ResponseCacheFull,
+    ReplyClaimed,
     PayloadTooLarge,
     TooManySubscriptions,
 }
@@ -180,6 +182,10 @@ impl fmt::Display for RequestError {
             RequestError::NotFound(node) => write!(f, "{node} is not trusted"),
             RequestError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
+            }
+            RequestError::ReplyClaimed => f.write_str("response reserved for a one-shot reply"),
+            RequestError::ResponseCacheFull => {
+                f.write_str("replacement response exceeds the reply cache budget")
             }
             RequestError::TooManyChannels => {
                 f.write_str("the node holds as many open channels as it may")
@@ -239,6 +245,20 @@ pub trait Messaging: Send {
     ) -> Result<(), RequestError>;
 
     fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError>;
+
+    fn claim_reply(
+        &mut self,
+        token: ResponseToken,
+        scope: u64,
+    ) -> Result<crate::ReplyHandle, crate::ReplyError>;
+
+    fn respond_once(
+        &mut self,
+        handle: crate::ReplyHandle,
+        payload: Vec<u8>,
+    ) -> Result<(), crate::ReplyError>;
+
+    fn close_reply_scope(&mut self, scope: u64, payload: Vec<u8>);
 
     fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), RequestError>;
 

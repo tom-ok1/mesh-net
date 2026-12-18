@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use coordination_node::{
-    Agent, CoordinationHandle, EntityId, EntityKind, Error, Event, NewEntity, NewTask, NodeId,
-    Outcome, Pattern, Subscription, TaskId, TaskKind, TaskState, TaskView, Watch,
+    AgentEvent, CoordinationHandle, EntityId, EntityKind, Error, Event, NewTask, NodeId, Outcome,
+    Pattern, RawServer, Subscription, TaskId, TaskKey, TaskKind, TaskState, TaskView, Watch,
 };
-use futures_util::future::{Either, select_all};
+use futures_util::future::{Either, LocalBoxFuture, select_all};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -35,8 +36,20 @@ pub enum Ended {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Due {
-    Work { task: TaskId, report: u32 },
-    Cancel(TaskId),
+    Work { task: (NodeId, TaskId), report: u32 },
+    Cancel(TaskKey),
+}
+
+enum Response {
+    Create {
+        started: Millis,
+        assignee: String,
+        lifetime: Millis,
+        cancel_after: Option<Millis>,
+        result: Result<TaskView, String>,
+    },
+    Cancel(TaskId, Result<TaskView, Error>),
+    Reported(TaskId, Result<(), Error>),
 }
 
 #[derive(Debug)]
@@ -47,11 +60,12 @@ pub struct App<R> {
     recorder: R,
     subscriptions: Vec<Subscription>,
     watch: Option<Watch>,
-    agent: Option<Agent>,
+    servers: BTreeMap<EntityId, RawServer>,
     policy: Policy,
-    work: BTreeMap<TaskId, Work>,
+    work: BTreeMap<(NodeId, TaskId), (TaskView, Work)>,
     due: BTreeMap<(Millis, u64), Due>,
     next_due: u64,
+    pending: FuturesUnordered<LocalBoxFuture<'static, Response>>,
 }
 
 impl<R: Recorder> App<R> {
@@ -63,11 +77,12 @@ impl<R: Recorder> App<R> {
             recorder,
             subscriptions: Vec::new(),
             watch: None,
-            agent: None,
+            servers: BTreeMap::new(),
             policy: Policy::Never,
             work: BTreeMap::new(),
             due: BTreeMap::new(),
             next_due: 0,
+            pending: FuturesUnordered::new(),
         }
     }
 
@@ -99,7 +114,7 @@ impl<R: Recorder> App<R> {
                         None => std::future::pending().await,
                     }
                 };
-                let (watch, agent) = (&mut self.watch, &mut self.agent);
+                let watch = &mut self.watch;
                 let entity = next_entity(&mut self.subscriptions);
                 let task = async {
                     match watch.as_mut() {
@@ -107,15 +122,11 @@ impl<R: Recorder> App<R> {
                         None => std::future::pending().await,
                     }
                 };
-                let offer = async {
-                    match agent.as_mut() {
-                        Some(agent) => agent.next().await,
-                        None => std::future::pending().await,
-                    }
-                };
+                let offer = next_server(&mut self.servers);
                 tokio::select! {
                     biased;
                     command = commands.recv() => Heard::Command(command),
+                    Some(response) = self.pending.next(), if !self.pending.is_empty() => Heard::Response(response),
                     () = timer => Heard::Due,
                     event = task => Heard::Event(event),
                     event = entity => Heard::Event(event),
@@ -125,17 +136,34 @@ impl<R: Recorder> App<R> {
             let ended = match heard {
                 Heard::Command(None | Some(Command::Stop)) => Some(Ended::Stopped),
                 Heard::Command(Some(command)) => self.carry_out(command).await,
+                Heard::Response(response) => {
+                    self.respond(response);
+                    None
+                }
                 Heard::Due => {
-                    self.fire().await;
+                    self.fire();
                     None
                 }
                 Heard::Event(None) | Heard::Offer(None) => Some(Ended::Closed),
                 Heard::Event(Some(event)) => {
-                    self.heard(event).await;
+                    self.heard(event);
                     None
                 }
-                Heard::Offer(Some(task)) => {
-                    self.offered(task).await;
+                Heard::Offer(Some((entity, event))) => {
+                    match event {
+                        AgentEvent::Start {
+                            task,
+                            reply: request,
+                        } => self.offered(task, request).await,
+                        AgentEvent::Cancel {
+                            author,
+                            id,
+                            reply: request,
+                        } => {
+                            self.cancel(&entity, (author, id), request).await;
+                        }
+                        _ => {}
+                    }
                     None
                 }
             };
@@ -160,21 +188,14 @@ impl<R: Recorder> App<R> {
                 work,
                 cancel_after,
             } => {
-                self.create(assignee, size, lifetime, work, cancel_after)
-                    .await;
+                self.create(assignee, size, lifetime, work, cancel_after);
             }
-            Command::Agent { policy } => {
+            Command::Policy { policy } => {
                 self.policy = policy;
-                let result = self.handle.agent().await;
-                let result = match result {
-                    Ok(agent) => {
-                        self.agent = Some(agent);
-                        Ok(Answer::default())
-                    }
-                    Err(e) => Err(error_token(&e)),
-                };
+                let result = Ok(Answer::default());
                 self.record(What::Call(Call {
-                    op: Op::Agent,
+                    started: None,
+                    op: Op::Policy,
                     target: match policy {
                         Policy::Never => "never".to_owned(),
                         Policy::Take(work) => format!("take:{work}"),
@@ -211,6 +232,7 @@ impl<R: Recorder> App<R> {
             },
         };
         self.record(What::Call(Call {
+            started: None,
             op: Op::Subscribe,
             target: pattern,
             lifetime: None,
@@ -218,19 +240,29 @@ impl<R: Recorder> App<R> {
         }));
     }
 
+    async fn publish_served(
+        &mut self,
+        id: EntityId,
+        size: usize,
+        lifetime: Millis,
+    ) -> Result<coordination_node::EntityRecord, Error> {
+        let server = match self.servers.entry(id) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let server = self.handle.serve_raw(e.key(), vec![TASK_KIND]).await?;
+                e.insert(server)
+            }
+        };
+        server
+            .publish(ENTITY_KIND, Duration::from_millis(lifetime), vec![0; size])
+            .await
+    }
+
     async fn publish(&mut self, entity: String, size: usize, lifetime: Millis) {
         let result = match EntityId::new(entity.clone()) {
             Err(_) => Err("bad-id".to_owned()),
             Ok(id) => self
-                .handle
-                .publish_entity_raw(NewEntity {
-                    id,
-                    kind: ENTITY_KIND,
-                    lifetime: Duration::from_millis(lifetime),
-                    accepts: vec![TASK_KIND],
-                    live: true,
-                    body: vec![0; size],
-                })
+                .publish_served(id, size, lifetime)
                 .await
                 .map(|record| Answer {
                     version: Some(record.entity.version),
@@ -239,6 +271,7 @@ impl<R: Recorder> App<R> {
                 .map_err(|e| error_token(&e)),
         };
         self.record(What::Call(Call {
+            started: None,
             op: Op::Publish,
             target: entity,
             lifetime: Some(lifetime),
@@ -246,7 +279,7 @@ impl<R: Recorder> App<R> {
         }));
     }
 
-    async fn create(
+    fn create(
         &mut self,
         assignee: String,
         size: usize,
@@ -254,32 +287,69 @@ impl<R: Recorder> App<R> {
         work: Option<Work>,
         cancel_after: Option<Millis>,
     ) {
-        let result = match EntityId::new(assignee.clone()) {
-            Err(_) => Err("bad-id".to_owned()),
-            Ok(id) => self
-                .handle
-                .create_task_raw(NewTask {
-                    assignee: id,
-                    kind: TASK_KIND,
-                    lifetime: Duration::from_millis(lifetime),
-                    spec: spec(size, work),
-                })
-                .await
-                .map_err(|e| error_token(&e)),
-        };
-        if let (Ok(view), Some(after)) = (&result, cancel_after) {
-            self.schedule(self.recorder.now() + after, Due::Cancel(view.id));
-        }
-        let result = result.map(|view| Answer {
-            version: None,
-            task: Some(self.task(&view)),
-        });
-        self.record(What::Call(Call {
-            op: Op::Create,
-            target: assignee,
-            lifetime: Some(lifetime),
-            result,
+        let started = self.recorder.now();
+        let handle = self.handle.clone();
+        self.pending.push(Box::pin(async move {
+            let result = match EntityId::new(assignee.clone()) {
+                Err(_) => Err("bad-id".to_owned()),
+                Ok(id) => handle
+                    .create_task_raw_with_timeout(
+                        NewTask {
+                            assignee: id,
+                            kind: TASK_KIND,
+                            lifetime: Duration::from_millis(lifetime),
+                            spec: spec(size, work),
+                        },
+                        Duration::from_millis(lifetime),
+                    )
+                    .await
+                    .map_err(|e| error_token(&e)),
+            };
+            Response::Create {
+                started,
+                assignee,
+                lifetime,
+                cancel_after,
+                result,
+            }
         }));
+    }
+
+    fn respond(&mut self, response: Response) {
+        match response {
+            Response::Create {
+                started,
+                assignee,
+                lifetime,
+                cancel_after,
+                result,
+            } => {
+                if let (Ok(view), Some(after)) = (&result, cancel_after) {
+                    self.schedule(self.recorder.now() + after, Due::Cancel(view.key()));
+                }
+                let result = result.map(|view| Answer {
+                    version: None,
+                    task: Some(self.task(&view)),
+                });
+                self.record(What::Call(Call {
+                    started: Some(started),
+                    op: Op::Create,
+                    target: assignee,
+                    lifetime: Some(lifetime),
+                    result,
+                }));
+            }
+            Response::Cancel(task, result) => self.update_call(Op::Cancel, task, result),
+            Response::Reported(id, result) => self.record(What::Call(Call {
+                started: None,
+                op: Op::Update,
+                target: id.to_string(),
+                lifetime: None,
+                result: result
+                    .map(|()| Answer::default())
+                    .map_err(|e| error_token(&e)),
+            })),
+        }
     }
 
     fn schedule(&mut self, at: Millis, due: Due) {
@@ -287,7 +357,7 @@ impl<R: Recorder> App<R> {
         self.next_due += 1;
     }
 
-    async fn fire(&mut self) {
+    fn fire(&mut self) {
         let now = self.recorder.now();
         while let Some(entry) = self.due.first_entry() {
             if entry.key().0 > now {
@@ -295,27 +365,29 @@ impl<R: Recorder> App<R> {
             }
             match entry.remove() {
                 Due::Cancel(task) => {
-                    let result = self.handle.cancel_task(task).await;
-                    self.update_call(Op::Cancel, task, result);
+                    let handle = self.handle.clone();
+                    self.pending.push(Box::pin(async move {
+                        Response::Cancel(task.id, handle.cancel_task(task).await)
+                    }));
                 }
-                Due::Work { task, report } => self.work_on(task, report).await,
+                Due::Work { task, report } => self.work_on(task, report),
             }
         }
     }
 
-    async fn work_on(&mut self, task: TaskId, report: u32) {
-        let Some(work) = self.work.get(&task).copied() else {
+    fn work_on(&mut self, task: (NodeId, TaskId), report: u32) {
+        let Some((mut view, work)) = self.work.remove(&task) else {
             return;
         };
-        let (state, detail) = if report > work.reports {
-            (TaskState::Done(Outcome::Ok), Vec::new())
+        if report > work.reports {
+            view.state = TaskState::Done(Outcome::Ok);
+            view.detail.clear();
+            self.report(&view);
         } else {
-            (TaskState::Running, report.to_be_bytes().to_vec())
-        };
-        let result = self.handle.update_task(task, state, detail).await;
-        let carry_on = result.as_ref().is_ok_and(|view| !view.state.is_done());
-        self.update_call(Op::Update, task, result);
-        if carry_on {
+            view.state = TaskState::Running;
+            view.detail = report.to_be_bytes().to_vec();
+            self.report(&view);
+            self.work.insert(task, (view, work));
             self.schedule(
                 self.recorder.now() + work.every,
                 Due::Work {
@@ -323,8 +395,43 @@ impl<R: Recorder> App<R> {
                     report: report + 1,
                 },
             );
-        } else {
-            self.work.remove(&task);
+        }
+    }
+
+    fn report(&self, view: &TaskView) {
+        let Some(server) = self.servers.get(&view.assignee) else {
+            return;
+        };
+        self.record(What::Task(TaskEvent::Reported, self.task(view)));
+        let id = view.id;
+        let report = server.report(view.author, id, view.state, view.detail.clone());
+        self.pending.push(Box::pin(
+            async move { Response::Reported(id, report.await) },
+        ));
+    }
+
+    async fn cancel(
+        &mut self,
+        entity: &EntityId,
+        key: (NodeId, TaskId),
+        request: coordination_node::Responder<coordination_node::AgentDecision>,
+    ) {
+        if !self.servers.contains_key(entity) {
+            return;
+        }
+        let accepted = self
+            .work
+            .get(&key)
+            .is_some_and(|(view, _)| view.assignee == *entity);
+        if request.respond(accepted.into()).await.is_ok()
+            && accepted
+            && let Some((mut view, _)) = self.work.remove(&key)
+        {
+            view.cancel_requested = true;
+            self.record(What::Task(TaskEvent::Reported, self.task(&view)));
+            view.state = TaskState::Done(Outcome::Cancelled);
+            view.detail.clear();
+            self.report(&view);
         }
     }
 
@@ -336,6 +443,7 @@ impl<R: Recorder> App<R> {
             })
             .map_err(|e| error_token(&e));
         self.record(What::Call(Call {
+            started: None,
             op,
             target: task.to_string(),
             lifetime: None,
@@ -343,17 +451,30 @@ impl<R: Recorder> App<R> {
         }));
     }
 
-    async fn offered(&mut self, task: TaskView) {
+    async fn offered(
+        &mut self,
+        task: TaskView,
+        request: coordination_node::Responder<coordination_node::AgentDecision>,
+    ) {
         self.record(What::Task(TaskEvent::Offered, self.task(&task)));
+        if !self.servers.contains_key(&task.assignee) {
+            return;
+        }
         let Policy::Take(default) = self.policy else {
+            drop(request.respond(false.into()).await);
             return;
         };
+        if request.respond(true.into()).await.is_err() {
+            return;
+        }
+        self.record(What::Task(TaskEvent::Reported, self.task(&task)));
         let work = work_of(&task.spec).unwrap_or(default);
-        self.work.insert(task.id, work);
-        self.work_on(task.id, 1).await;
+        let key = (task.author, task.id);
+        self.work.insert(key, (task, work));
+        self.work_on(key, u32::from(work.reports > 0));
     }
 
-    async fn heard(&mut self, event: Event) {
+    fn heard(&mut self, event: Event) {
         let what = match event {
             Event::EntityChanged(record) => What::EntityChanged(Held {
                 id: record.id.as_str().to_owned(),
@@ -366,19 +487,8 @@ impl<R: Recorder> App<R> {
                 owner: self.index(owner),
             },
             Event::TaskChanged(view) => What::Task(TaskEvent::Changed, self.task(&view)),
-            Event::TaskLost(view) => What::Task(TaskEvent::Lost, self.task(&view)),
-            Event::TaskOffered(view) => What::Task(TaskEvent::Offered, self.task(&view)),
             Event::TaskCancelRequested(view) => {
-                let rec = self.task(&view);
-                self.record(What::Task(TaskEvent::CancelRequested, rec));
-                if self.work.remove(&view.id).is_some() {
-                    let result = self
-                        .handle
-                        .update_task(view.id, TaskState::Done(Outcome::Cancelled), Vec::new())
-                        .await;
-                    self.update_call(Op::Update, view.id, result);
-                }
-                return;
+                What::Task(TaskEvent::CancelRequested, self.task(&view))
             }
         };
         self.record(what);
@@ -428,6 +538,9 @@ impl<R: Recorder> App<R> {
             self.record(What::Memory { peak_kib });
         }
         let mut tasks: Vec<TaskRec> = tasks.iter().map(|t| self.task(t)).collect();
+        for (view, _) in self.work.values() {
+            self.record(What::Task(TaskEvent::AgentSample, self.task(view)));
+        }
         tasks.sort_by(|a, b| a.task.cmp(&b.task));
         for task in tasks {
             self.record(What::SampledTask(task));
@@ -455,7 +568,6 @@ impl<R: Recorder> App<R> {
             owner: self.index(view.owner),
             assignee: view.assignee.as_str().to_owned(),
             state: state(view.state),
-            lost: view.lost,
             cancel: view.cancel_requested,
             detail: view.detail.clone(),
         }
@@ -465,8 +577,24 @@ impl<R: Recorder> App<R> {
 enum Heard {
     Command(Option<Command>),
     Due,
+    Response(Response),
     Event(Option<Event>),
-    Offer(Option<TaskView>),
+    Offer(Option<(EntityId, AgentEvent)>),
+}
+
+async fn next_server(
+    servers: &mut BTreeMap<EntityId, RawServer>,
+) -> Option<(EntityId, AgentEvent)> {
+    if servers.is_empty() {
+        return std::future::pending().await;
+    }
+    select_all(
+        servers.iter_mut().map(|(id, s)| {
+            Box::pin(async move { s.next().await.map(|event| (id.clone(), event)) })
+        }),
+    )
+    .await
+    .0
 }
 
 async fn next_entity(subscriptions: &mut [Subscription]) -> Option<Event> {
@@ -524,7 +652,7 @@ fn state(state: TaskState) -> State {
         TaskState::Done(Outcome::Ok) => State::Ok,
         TaskState::Done(Outcome::Cancelled) => State::Cancelled,
         TaskState::Done(Outcome::Failed(cause)) => State::Failed(match cause {
-            coordination_node::Cause::Agent => Failure::Agent,
+            coordination_node::Cause::Application => Failure::Application,
             coordination_node::Cause::Expired => Failure::Expired,
             coordination_node::Cause::KindNotAccepted => Failure::KindNotAccepted,
             coordination_node::Cause::SpecUndecodable => Failure::SpecUndecodable,
@@ -535,8 +663,8 @@ fn state(state: TaskState) -> State {
 fn error_token(error: &Error) -> String {
     let token = match error {
         Error::Publish(e) => format!("{e:?}"),
+        Error::Task(e) => format!("{e:?}"),
         Error::Create(e) => format!("{e:?}"),
-        Error::Update(e) => format!("{e:?}"),
         Error::Subscribe(e) => format!("{e:?}"),
         Error::Cancel(e) => format!("{e:?}"),
         other => format!("{other:?}"),

@@ -2,33 +2,33 @@ use std::fmt;
 use std::time::Duration;
 
 use coordination_proto::{
-    EntityId, EntityKind, EntityRecord, Event, NewEntity, NewTask, Pattern, TaskId, TaskKind,
-    TaskState, TaskView,
+    EntityId, EntityKind, EntityRecord, Event, NewEntity, NewTask, Pattern, Report, TaskId,
+    TaskKind, TaskState, TaskView,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Closed, Command, CoordinationHandle, Error, Filter, Heard, OpenedServer, ServerId,
-    Subscription, Watch,
+    AgentSessionId, Command, CoordinationHandle, Error, Fault, Heard, NodeId, OpenedAgent, Signal,
+    Subscription, Watch, sys, tasks::Answer,
 };
 
-pub use coordination_proto::ServerEvent;
+use crate::AgentEvent;
 
 #[derive(Debug)]
 pub(crate) struct Release {
-    id: ServerId,
-    closed: mpsc::UnboundedSender<Closed>,
+    id: AgentSessionId,
+    signal: mpsc::UnboundedSender<Signal>,
 }
 
 impl Release {
-    pub(crate) fn new(id: ServerId, closed: mpsc::UnboundedSender<Closed>) -> Self {
-        Self { id, closed }
+    pub(crate) fn new(id: AgentSessionId, signal: mpsc::UnboundedSender<Signal>) -> Self {
+        Self { id, signal }
     }
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
-        drop(self.closed.send(Closed::Server(self.id.clone())));
+        drop(self.signal.send(Signal::Agent(self.id.clone())));
     }
 }
 
@@ -36,15 +36,15 @@ impl Drop for Release {
 pub(crate) struct Link {
     commands: mpsc::WeakSender<Command>,
     node_id: crate::NodeId,
-    server: ServerId,
+    session: AgentSessionId,
 }
 
 impl Link {
-    fn new(handle: &CoordinationHandle, server: ServerId) -> Self {
+    fn new(handle: &CoordinationHandle, session: AgentSessionId) -> Self {
         Self {
             commands: handle.commands.downgrade(),
             node_id: handle.node_id,
-            server,
+            session,
         }
     }
 
@@ -56,28 +56,35 @@ impl Link {
         })
     }
 
-    pub(crate) async fn update(
+    pub(crate) async fn report(
         &self,
+        author: NodeId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
-    ) -> Result<TaskView, Error> {
-        let server = self.server.clone();
+    ) -> Result<(), Error> {
         self.handle()?
-            .ask(|reply| Command::ServerUpdate {
-                server,
-                id,
-                state,
-                detail,
+            .ask(|reply| Command::AgentReport {
+                session: self.session.clone(),
+                report: Report {
+                    author,
+                    id,
+                    state,
+                    detail,
+                },
                 reply,
             })
             .await?
-            .map_err(Error::Update)
+            .map_err(Error::Task)
     }
 
-    async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
+    pub(crate) async fn publish(&self, entity: NewEntity) -> Result<EntityRecord, Error> {
         self.handle()?
-            .ask(|reply| Command::PublishServed { entity, reply })
+            .ask(|reply| Command::PublishServed {
+                session: self.session.clone(),
+                entity,
+                reply,
+            })
             .await?
             .map_err(Error::Publish)
     }
@@ -87,7 +94,7 @@ pub struct RawServer {
     id: EntityId,
     kinds: Vec<TaskKind>,
     link: Link,
-    offers: mpsc::UnboundedReceiver<ServerEvent>,
+    offers: mpsc::Receiver<AgentEvent>,
     _release: Release,
 }
 
@@ -111,17 +118,19 @@ impl RawServer {
         &self.kinds
     }
 
-    pub async fn next(&mut self) -> Option<ServerEvent> {
+    pub async fn next(&mut self) -> Option<AgentEvent> {
         self.offers.recv().await
     }
 
-    pub async fn update(
+    pub fn report(
         &self,
+        author: NodeId,
         id: TaskId,
         state: TaskState,
         detail: Vec<u8>,
-    ) -> Result<TaskView, Error> {
-        self.link.update(id, state, detail).await
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        let link = self.link.clone();
+        async move { link.report(author, id, state, detail).await }
     }
 
     pub async fn publish(
@@ -180,22 +189,14 @@ impl RawTaskClient {
         lifetime: Duration,
         spec: Vec<u8>,
     ) -> Result<RawTask, Error> {
-        let (view, changes) = create_raw(
-            &self.handle,
-            NewTask {
+        self.handle
+            .create_raw(NewTask {
                 assignee: self.id.clone(),
                 kind,
                 lifetime,
                 spec,
-            },
-        )
-        .await?;
-        Ok(RawTask {
-            view,
-            handle: self.handle.clone(),
-            changes,
-            reported: None,
-        })
+            })
+            .await
     }
 }
 
@@ -203,8 +204,8 @@ impl RawTaskClient {
 pub struct RawTask {
     view: TaskView,
     handle: CoordinationHandle,
-    changes: Watch,
-    reported: Option<TaskView>,
+    changes: Option<watch::Receiver<Option<Answer>>>,
+    reported: bool,
 }
 
 impl RawTask {
@@ -212,26 +213,38 @@ impl RawTask {
     pub fn id(&self) -> TaskId {
         self.view.id
     }
-
     #[must_use]
     pub fn view(&self) -> &TaskView {
         &self.view
     }
-
     pub async fn next(&mut self) -> Option<TaskView> {
-        loop {
-            if self.reported.as_ref().is_some_and(|r| r.state.is_done()) {
-                return None;
+        self.try_next().await.ok().flatten()
+    }
+    pub async fn try_next(&mut self) -> Result<Option<TaskView>, Fault> {
+        if !self.reported {
+            self.reported = true;
+        } else if let Some(changes) = &mut self.changes {
+            let result = match changes.changed().await {
+                Ok(()) => changes
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or(Err(Fault::Unavailable)),
+                Err(_) => Err(Fault::Unavailable),
+            };
+            if result.as_ref().map_or(true, |view| view.state.is_done()) {
+                self.changes = None;
             }
-            if self.reported.as_ref() != Some(&self.view) {
-                self.reported = Some(self.view.clone());
-                return Some(self.view.clone());
-            }
-            follow(&self.handle, &mut self.changes, &mut self.view).await?;
+            self.view = result?;
+        } else {
+            return Ok(None);
         }
+        Ok(Some(self.view.clone()))
+    }
+
+    pub async fn cancel(&self) -> Result<(), Error> {
+        self.handle.cancel_task(self.view.key()).await.map(drop)
     }
 }
-
 impl CoordinationHandle {
     pub async fn serve_raw(
         &self,
@@ -241,8 +254,8 @@ impl CoordinationHandle {
         kinds.sort_unstable();
         kinds.dedup();
         let (entity, accepts) = (id.clone(), kinds.clone());
-        let OpenedServer {
-            server,
+        let OpenedAgent {
+            session,
             offers,
             release,
         } = self
@@ -255,27 +268,62 @@ impl CoordinationHandle {
         Ok(RawServer {
             id: id.clone(),
             kinds,
-            link: Link::new(self, server),
+            link: Link::new(self, session),
             offers,
             _release: release,
         })
     }
 
-    pub async fn follow_task_raw(&self, id: TaskId) -> Result<Option<RawTask>, Error> {
-        let events = self.ask(|reply| Command::Events { reply }).await?;
-        let Some(view) = self.ask(|reply| Command::Task { id, reply }).await? else {
-            return Ok(None);
+    pub async fn run_and_follow(
+        &self,
+        owner: NodeId,
+        id: Option<TaskId>,
+        task: NewTask,
+    ) -> Result<RawTask, Fault> {
+        self.start_stream(owner, id, task, None).await
+    }
+
+    pub async fn run_with_timeout(
+        &self,
+        owner: NodeId,
+        id: Option<TaskId>,
+        task: NewTask,
+        timeout: Duration,
+    ) -> Result<RawTask, Fault> {
+        self.start_stream(owner, id, task, Some(timeout)).await
+    }
+
+    pub(super) async fn start_stream(
+        &self,
+        owner: NodeId,
+        id: Option<TaskId>,
+        task: NewTask,
+        timeout: Option<Duration>,
+    ) -> Result<RawTask, Fault> {
+        let id = if let Some(id) = id {
+            id
+        } else {
+            let seed = sys::os_seed().map_err(|_| Fault::Unavailable)?;
+            TaskId::from_bytes(*seed.first_chunk().ok_or(Fault::Unavailable)?)
         };
-        Ok(Some(RawTask {
-            view,
+        let (progress, changes) = watch::channel(None);
+        let view = self
+            .ask(|reply| Command::Start {
+                owner,
+                id,
+                task,
+                timeout,
+                reply,
+                progress,
+            })
+            .await
+            .map_err(|_| Fault::Unavailable)??;
+        Ok(RawTask {
             handle: self.clone(),
-            changes: Watch {
-                events,
-                filter: Filter::Tasks,
-                skipped: 0,
-            },
-            reported: None,
-        }))
+            view,
+            changes: Some(changes),
+            reported: false,
+        })
     }
 
     pub async fn task_client_raw(&self, id: &EntityId) -> Result<RawTaskClient, Error> {
@@ -309,39 +357,4 @@ pub(crate) async fn wait_for_record(
             None => return Err(Error::Stopped),
         }
     }
-}
-
-pub(crate) async fn create_raw(
-    handle: &CoordinationHandle,
-    task: NewTask,
-) -> Result<(TaskView, Watch), Error> {
-    let events = handle.ask(|reply| Command::Events { reply }).await?;
-    let view = handle.create_task_raw(task).await?;
-    Ok((
-        view,
-        Watch {
-            events,
-            filter: Filter::Tasks,
-            skipped: 0,
-        },
-    ))
-}
-
-pub(crate) async fn follow(
-    handle: &CoordinationHandle,
-    changes: &mut Watch,
-    view: &mut TaskView,
-) -> Option<()> {
-    match changes.next_or_lag().await? {
-        Heard::Event(
-            Event::TaskChanged(now) | Event::TaskLost(now) | Event::TaskCancelRequested(now),
-        ) if now.id == view.id => *view = now,
-        Heard::Event(_) => {}
-        Heard::Lagged => {
-            let id = view.id;
-            let held = handle.ask(|reply| Command::Task { id, reply }).await;
-            *view = held.ok().flatten()?;
-        }
-    }
-    Some(())
 }

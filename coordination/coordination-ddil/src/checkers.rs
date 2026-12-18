@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use coordination_node::TASK_LOST_GRACE_MS;
-
 use super::scenario::matches;
 use super::transcript::{
     Answer, Call, Held, Mark, Millis, Op, Record, State, Status, TaskEvent, TaskRec, Transcript,
@@ -19,7 +17,7 @@ pub const SETTLE: Millis = 45_000;
 
 pub const SLACK: Millis = 10_000;
 
-pub const GRACE: Millis = TASK_LOST_GRACE_MS;
+pub const OBSERVATION: Millis = 60_000;
 
 pub(crate) type Checker = fn(&Transcript) -> Verdict;
 
@@ -285,8 +283,11 @@ impl<'a> View<'a> {
             .find(|&(at, _, s)| {
                 at >= from
                     && at <= to
-                    && s.reachable.contains(&peer)
-                    && self.connected(node, at).contains(&peer)
+                    && if node == peer {
+                        self.running(node, at)
+                    } else {
+                        s.reachable.contains(&peer) && self.connected(node, at).contains(&peer)
+                    }
             })
             .map(|(at, _, _)| at)
     }
@@ -411,13 +412,20 @@ impl<'a> View<'a> {
             .filter_map(|(i, r)| match &r.what {
                 What::Call(Call {
                     op: Op::Create,
+                    started,
                     lifetime,
                     result:
                         Ok(Answer {
                             task: Some(rec), ..
                         }),
                     ..
-                }) => Some((r.node, r.at, i, lifetime.unwrap_or(0), rec)),
+                }) => Some((
+                    r.node,
+                    started.unwrap_or(r.at),
+                    i,
+                    lifetime.unwrap_or(0),
+                    rec,
+                )),
                 _ => None,
             })
             .collect()
@@ -719,6 +727,16 @@ enum Seen<'a> {
 }
 
 impl<'a> Seen<'a> {
+    fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Seen::Event(
+                TaskEvent::Offered | TaskEvent::Reported | TaskEvent::AgentSample,
+                _
+            )
+        )
+    }
+
     fn rec(self) -> &'a TaskRec {
         match self {
             Seen::Event(_, rec) | Seen::Sample(rec) | Seen::Answer(rec) => rec,
@@ -1077,10 +1095,10 @@ pub fn n9_to_n11(transcript: &Transcript) -> Verdict {
             .task_seen(author, &rec.task)
             .into_iter()
             .filter(|&(at, _)| at <= by)
-            .any(|(_, seen)| seen.rec().lost || seen.rec().state.rank() >= 1);
+            .any(|(_, seen)| seen.rec().state.rank() >= 1);
         if !answered {
             instances.push(Err(format!(
-                "n{author} created task {} for n{} at {created} ms; at {by} ms it was still PENDING and not lost",
+                "n{author} created task {} for n{} at {created} ms; at {by} ms it was still PENDING",
                 rec.task, rec.owner
             )));
         } else if exercised {
@@ -1323,11 +1341,19 @@ pub fn t1(transcript: &Transcript) -> Verdict {
     let mut instances = Vec::new();
     for (author, _, _, _, rec) in view.creations() {
         let seen = view.task_seen(author, &rec.task);
-        let mut before: Option<(Millis, &TaskRec)> = None;
+        let mut agent: Option<(Millis, &TaskRec)> = None;
+        let mut observer: Option<(Millis, &TaskRec)> = None;
+        let mut observations = 0;
         let mut broken = None;
         for &(at, now) in &seen {
+            let before = if now.is_agent() {
+                &mut agent
+            } else {
+                observations += 1;
+                &mut observer
+            };
             let now_rec = now.rec();
-            if let Some((then_at, then)) = before {
+            if let Some((then_at, then)) = *before {
                 let back = now_rec.state.rank() < then.state.rank()
                     || (now_rec.state == State::Running
                         && then.state == State::Running
@@ -1335,7 +1361,7 @@ pub fn t1(transcript: &Transcript) -> Verdict {
                 let after_done = then.state.is_done()
                     && (now_rec.state != then.state
                         || now_rec.detail != then.detail
-                        || matches!(now, Seen::Event(TaskEvent::Lost, _)));
+                        || now_rec.cancel != then.cancel);
                 if back || after_done {
                     broken = Some(format!(
                         "at {at} ms n{author} saw task {} {} with report {:?} after {} with report {:?} at {then_at} ms",
@@ -1349,12 +1375,12 @@ pub fn t1(transcript: &Transcript) -> Verdict {
                 }
             }
             if before.is_none_or(|(_, then)| !then.state.is_done()) {
-                before = Some((at, now_rec));
+                *before = Some((at, now_rec));
             }
         }
         match broken {
             Some(why) => instances.push(Err(why)),
-            None if seen.len() > 1 => instances.push(Ok(None)),
+            None if observations > 1 => instances.push(Ok(None)),
             None => {}
         }
     }
@@ -1395,6 +1421,7 @@ pub fn t4(transcript: &Transcript) -> Verdict {
     for (i, r) in view.records.iter().enumerate() {
         let What::Call(Call {
             op: Op::Create,
+            started,
             target,
             result,
             ..
@@ -1402,6 +1429,12 @@ pub fn t4(transcript: &Transcript) -> Verdict {
         else {
             continue;
         };
+        let submitted = started.unwrap_or(r.at);
+        let i = view
+            .records
+            .get(..i)
+            .unwrap_or_default()
+            .partition_point(|r| r.at <= submitted);
         let Some(sample) = view.sample_before(r.node, i) else {
             continue;
         };
@@ -1425,8 +1458,22 @@ pub fn t4(transcript: &Transcript) -> Verdict {
             continue;
         }
         match result {
-            Ok(Answer { task: Some(rec), .. }) if rec.state == State::Pending && !rec.lost => {
-                instances.push(Ok(None));
+            Ok(Answer { task: Some(rec), .. }) => {
+                let owner_records = view.task_seen(owner, &rec.task);
+                let mut accepted = false;
+                let mut confirmed = false;
+                for (at, seen) in owner_records {
+                    if at < submitted || at > r.at || seen.rec().author != r.node {
+                        continue;
+                    }
+                    accepted |= seen.rec().state == State::Pending;
+                    confirmed |= accepted && seen.rec() == rec;
+                }
+                instances.push(if confirmed {
+                    Ok(None)
+                } else {
+                    Err(format!("at {} ms n{} received {rec} without matching acceptance and state at n{owner}",r.at,r.node))
+                });
             }
             Ok(Answer { task, .. }) => instances.push(Err(format!(
                 "at {} ms n{} created a task for {target} of unreachable n{owner} and got {}",
@@ -1435,6 +1482,7 @@ pub fn t4(transcript: &Transcript) -> Verdict {
                 task.as_ref().map_or("no task".to_owned(), ToString::to_string)
             ))),
             Err(error) if error == "unknown-assignee" => {}
+            Err(error) if error == "timeout" => instances.push(Ok(None)),
             Err(error) => instances.push(Err(format!(
                 "at {} ms n{} could not create a task for {target} of unreachable n{owner}: {error}",
                 r.at, r.node
@@ -1466,7 +1514,10 @@ pub fn t6(transcript: &Transcript) -> Verdict {
         let Some(contact) = view.in_contact(author, owner, created, deadline) else {
             continue;
         };
-        let at_owner = view.task_seen(owner, &rec.task);
+        let mut at_owner = view.task_seen(owner, &rec.task);
+        if author == owner {
+            at_owner.retain(|(_, s)| s.is_agent());
+        }
         if at_owner.is_empty() {
             if view.end - contact >= SETTLE {
                 instances.push(Err(format!(
@@ -1488,13 +1539,14 @@ pub fn t6(transcript: &Transcript) -> Verdict {
             }
             continue;
         };
-        let Some(back) = view.in_contact(author, owner, done, done + GRACE) else {
+        let Some(back) = view.in_contact(author, owner, done, done + OBSERVATION) else {
             continue;
         };
         if view.end - back < SLACK {
             continue;
         }
-        let at_author = view.task_seen(author, &rec.task);
+        let mut at_author = view.task_seen(author, &rec.task);
+        at_author.retain(|(_, s)| !s.is_agent());
         instances.push(match first_done(&at_author) {
             Some(_) => Ok(None),
             None => Err(format!(
@@ -1506,132 +1558,140 @@ pub fn t6(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
-fn still_lost(at_author: &[(Millis, Seen<'_>)], at: Millis) -> bool {
-    at_author
-        .iter()
-        .rev()
-        .find(|&&(t, _)| t < at)
-        .is_some_and(|(_, s)| s.rec().lost)
-}
-
-fn t7_unreachable(
+fn after_outage(
     view: &View<'_>,
-    created: Millis,
     rec: &TaskRec,
-    at_author: &[(Millis, Seen<'_>)],
-    done_at: Millis,
-) -> Vec<Instance> {
+    since: Millis,
+    back: Millis,
+    deadline: Millis,
+) -> Instance {
     let (author, owner) = (rec.author, rec.owner);
-    let mut instances = Vec::new();
-    let mut away: Option<(Millis, bool)> = None;
-    for (at, _, status) in view
-        .samples(author)
-        .into_iter()
-        .filter(|&(at, ..)| at >= created)
+    let at_author = view.task_seen(author, &rec.task);
+    if back < deadline
+        && first_done(&at_author).is_none_or(|done| done > back)
+        && !view.holds_task(author, &rec.task, back + 1)
     {
-        if status.reachable.contains(&owner) {
-            away = None;
-            continue;
-        }
-        let (since, judged) = away.get_or_insert((at, false));
-        let since = *since;
-        if *judged || at - since < GRACE + SLACK || since >= done_at {
-            continue;
-        }
-        *judged = true;
-        if still_lost(at_author, since) || view.stopped_between(owner, since, at) {
-            continue;
-        }
-        let lost = at_author
-            .iter()
-            .any(|&(t, s)| t >= since && t <= at && s.rec().lost);
-        instances.push(if lost {
-            Ok(None)
-        } else {
-            Err(format!(
-                "n{author} listed n{owner} unreachable from {since} ms to {at} ms and did not report task {} lost",
-                rec.task
-            ))
-        });
+        return Err(format!(
+            "n{author} forgot task {} while n{owner} was unavailable from {since} ms",
+            rec.task
+        ));
     }
-    instances
+    let at_owner = view.task_seen(owner, &rec.task);
+    for (at, seen) in at_author
+        .iter()
+        .filter(|(at, s)| *at >= since && s.rec().state.is_done())
+    {
+        if !at_owner
+            .iter()
+            .any(|(when, s)| when <= at && s.rec().state == seen.rec().state)
+        {
+            return Err(format!(
+                "n{author} ended task {} at {at} ms without a matching owner result",
+                rec.task
+            ));
+        }
+    }
+    let changed = at_owner.iter().find(|(at, s)| {
+        *at >= back && matches!(s, Seen::Event(TaskEvent::Changed | TaskEvent::Reported, _))
+    });
+    if let Some((at, change)) = changed
+        && view.end.min(deadline).saturating_sub(*at) >= SLACK
+        && !at_author
+            .iter()
+            .any(|(t, s)| t >= at && s.rec().state.rank() >= change.rec().state.rank())
+    {
+        return Err(format!(
+            "n{author} never observed task {} after n{owner} changed it at {at} ms",
+            rec.task
+        ));
+    }
+    Ok(None)
 }
 
 #[must_use]
 pub fn t7(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
-    let lost_between = |author: usize, task: &str, from: Millis, to: Millis| {
-        view.task_seen(author, task)
-            .iter()
-            .any(|&(at, s)| at > from && at <= to && s.rec().lost)
-    };
-    for (author, created, _, _, rec) in view.creations().into_iter().filter(|c| c.4.owner != c.0) {
+    for (author, created, i, lifetime, rec) in
+        view.creations().into_iter().filter(|c| c.4.owner != c.0)
+    {
+        let deadline = created + lifetime;
         let owner = rec.owner;
-        let at_author = view.task_seen(author, &rec.task);
-        let done_at = first_done(&at_author).unwrap_or(Millis::MAX);
+        let Some(accepted) = view.records.get(i).map(|r| r.at) else {
+            continue;
+        };
+        let seen = view.task_seen(author, &rec.task);
+        let done = first_done(&seen).unwrap_or(Millis::MAX);
         for stop in view
             .stops(owner)
             .into_iter()
-            .filter(|&s| s > created && s < done_at)
+            .filter(|&s| s > accepted && s < done)
         {
-            let start = view
-                .starts(owner)
-                .into_iter()
-                .map(|(at, _)| at)
-                .find(|&at| at > stop);
-            let by = start.map_or(stop + GRACE + SLACK, |start| {
-                (start + SETTLE).min(stop + GRACE + SLACK)
-            });
-            if by > view.end
-                || view.stopped_between(author, created, by)
-                || still_lost(&at_author, stop)
+            let Some((restart, _)) = view.starts(owner).into_iter().find(|&(at, _)| at > stop)
+            else {
+                continue;
+            };
+            if view.end - restart < SETTLE
+                || view.stopped_between(author, accepted, restart + SETTLE)
             {
                 continue;
             }
-            instances.push(if lost_between(author, &rec.task, stop, by) {
-                Ok(None)
-            } else {
-                Err(format!(
-                    "n{owner} of task {} stopped at {stop} ms and n{author} had not reported it lost by {by} ms",
+            let at_owner = view.task_seen(owner, &rec.task);
+            if at_owner.iter().any(|(at, _)| *at >= restart) {
+                instances.push(Err(format!(
+                    "n{owner} restored task {} after restart at {restart} ms",
                     rec.task
-                ))
-            });
+                )));
+            } else if seen.iter().any(|(at, s)| {
+                *at >= stop
+                    && s.rec().state.is_done()
+                    && !at_owner.iter().any(|(when, result)| {
+                        *when < stop
+                            && result.rec().state == s.rec().state
+                            && result.rec().detail == s.rec().detail
+                    })
+            }) {
+                instances.push(Err(format!(
+                    "n{author} observed a spurious result for task {} after n{owner} stopped",
+                    rec.task
+                )));
+            } else if done == Millis::MAX
+                && !view.stopped_between(author, restart, view.end)
+                && view.end.abs_diff(deadline) >= SLACK
+                && view.holds_task(author, &rec.task, view.end + 1) != (view.end < deadline)
+            {
+                instances.push(Err(format!(
+                    "n{author} has the wrong active state for task {} at {} ms after n{owner} restarted (deadline {deadline} ms)",
+                    rec.task,view.end
+                )));
+            } else {
+                instances.push(Ok(None));
+            }
         }
-        instances.extend(t7_unreachable(&view, created, rec, &at_author, done_at));
-        for &(lost_at, seen) in at_author
-            .iter()
-            .filter(|(_, s)| matches!(s, Seen::Event(TaskEvent::Lost, _)))
+        let mut away = None;
+        for (at, _, status) in view
+            .samples(author)
+            .into_iter()
+            .filter(|&(at, ..)| at >= accepted)
         {
-            let in_contact = view
-                .task_seen(owner, &rec.task)
-                .into_iter()
-                .find(|&(at, s)| {
-                    at > lost_at
-                        && matches!(s, Seen::Event(TaskEvent::Changed, _))
-                        && view
-                            .in_contact(author, owner, at.saturating_sub(1_000), at)
-                            .is_some()
-                        && view.holds_task(author, &rec.task, at)
-                });
-            let Some((changed, _)) = in_contact else {
-                continue;
-            };
-            if view.end - changed < SLACK || view.stopped_between(author, lost_at, view.end) {
+            if !status.reachable.contains(&owner) {
+                if at < done.min(deadline) {
+                    away.get_or_insert(at);
+                }
                 continue;
             }
-            let again = at_author.iter().any(|&(at, s)| {
-                at > lost_at && matches!(s, Seen::Event(TaskEvent::Changed, _)) && !s.rec().lost
-            });
-            instances.push(if again {
-                Ok(None)
-            } else {
-                Err(format!(
-                    "n{author} reported task {} lost at {lost_at} ms ({}); n{owner} changed it at {changed} ms in contact and n{author} never reported it again",
-                    rec.task,
-                    seen.rec().state
-                ))
-            });
+            if let Some(since) = away.take()
+                && at - since >= OBSERVATION
+                && !view.stopped_between(author, since, at)
+            {
+                instances.push(after_outage(&view, rec, since, at, deadline));
+            }
+        }
+        if let Some(since) = away
+            && view.end - since >= OBSERVATION
+            && !view.stopped_between(author, since, view.end)
+        {
+            instances.push(after_outage(&view, rec, since, view.end, deadline));
         }
     }
     verdict(&instances)

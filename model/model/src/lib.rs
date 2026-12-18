@@ -3,7 +3,9 @@ use std::fmt;
 mod error;
 mod message;
 mod messaging;
+mod reply;
 mod topic;
+pub use reply::{ReplyError, ReplyGrant, ReplyHandle};
 
 pub use error::CapacityError;
 pub use message::{ChannelId, Event, RequestId, ResponseToken};

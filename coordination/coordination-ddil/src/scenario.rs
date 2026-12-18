@@ -18,7 +18,7 @@ pub struct Scenario {
 pub struct Plan {
     pub(crate) subscribe: Vec<String>,
     pub publish: Vec<Publish>,
-    pub(crate) agent: Policy,
+    pub(crate) execution: Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +212,7 @@ impl Scenario {
                     from: PHASE * u64::try_from(node).unwrap_or(0),
                     every: Some(1_000 * slower),
                 }],
-                agent: Policy::Take(Work {
+                execution: Policy::Take(Work {
                     reports: 3,
                     every: 1_000,
                 }),
@@ -384,7 +384,9 @@ impl Scenario {
             at,
             Action::Command {
                 node,
-                command: Command::Agent { policy: plan.agent },
+                command: Command::Policy {
+                    policy: plan.execution,
+                },
             },
         );
     }

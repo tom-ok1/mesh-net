@@ -1,6 +1,6 @@
 use std::fmt;
 
-use model::{ChannelId, Topic};
+use model::Topic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Time(u64);
@@ -174,16 +174,6 @@ impl TaskId {
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
-
-    #[must_use]
-    pub const fn from_channel(channel: ChannelId) -> Self {
-        Self(*channel.as_bytes())
-    }
-
-    #[must_use]
-    pub const fn channel(&self) -> ChannelId {
-        ChannelId::from_bytes(self.0)
-    }
 }
 
 impl fmt::Display for TaskId {
@@ -207,14 +197,6 @@ impl TaskState {
     pub const fn is_done(self) -> bool {
         matches!(self, TaskState::Done(_))
     }
-
-    pub(crate) fn rank(self) -> u8 {
-        match self {
-            TaskState::Pending => 0,
-            TaskState::Running => 1,
-            TaskState::Done(_) => 2,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -226,7 +208,7 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cause {
-    Agent,
+    Application,
     Expired,
     KindNotAccepted,
     SpecUndecodable,

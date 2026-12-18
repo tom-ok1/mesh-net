@@ -40,6 +40,59 @@ commands call. A call of one service on the other's socket fails with UNIMPLEMEN
 so an application given only the first cannot read the node's links, routes, link
 state, peers, counts or log; `GetNode` still tells it which nodes are adjacent and
 which the node reaches.
+
+### Task calls
+
+Use `Call` for a single result or `RunTask` to also receive acceptance
+(`PENDING`) and optional progress (`RUNNING`). Both finish with `DONE`.
+Feedback can be skipped. An application failure is a result with outcome
+`FAILED`. Rejection and communication failures are RPC errors.
+
+On the serving side, open `Serve` and publish the entity periodically.
+Start succeeds when the application decides to begin execution. Cancel
+succeeds when the application accepts the cancellation request. Each
+decision is the response to the original request. Queueing an offer
+alone leaves the caller waiting. A full queue returns resource exhaustion,
+a disconnected agent returns unavailable, and explicit refusal returns
+failed precondition. The typed Rust server decodes the spec
+and checks `Handler::accepts` before acceptance. Handlers accept valid specs
+by default. A malformed spec returns `InvalidSpec`, an unsupported task
+kind returns `KindNotAccepted`, and a handler refusal returns `Rejected`.
+
+In Rust, each raw `AgentEvent::Start` or `AgentEvent::Cancel` carries a
+one-use `reply`. Call `reply.respond(AgentDecision::Accept).await` or
+return a refusal with `AgentDecision::Reject`. Dropping the responder or
+closing the server releases undecided offers as unavailable. Success
+confirms the local node committed the response. The caller can still
+time out before receiving it.
+
+Answer each `Start` or `CancelRequested` with a `Reply` echoing its
+`request` and setting `accepted`. After accepting a start, send zero or
+more progress reports and one completion. Each `Report` carries the
+task ID, author node, state (including the final outcome) and detail.
+Use distinct `request_id` values to correlate replies, reports and publishes
+with their acknowledgements or refusals. A completion acknowledgement
+means the author's daemon received the result. A feedback acknowledgement
+only confirms local submission.
+
+`wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
+one hour), and `timeout_ms` bounds the whole call after discovery
+(default one hour). Keep the owner and task ID for `CancelTask` on the
+author node while the call is live. Closing a stream or timing out does
+not stop application work. Only a final `CANCELLED` confirms cancellation.
+If completion arrives first, an outstanding `CancelTask` still returns the
+agent's decision. Its success response contains the task as it was when
+cancellation was requested, with `cancel_requested` set. A timeout leaves
+the decision unknown. The original call can still receive `CANCELLED`.
+
+The application owns execution, deduplication across calls, and any
+recovery. Omit the optional 16-byte ID to generate a fresh one. Never
+reuse an ID. Messaging suppresses retransmissions within a bounded
+in-memory window. Restarting a daemon loses that window and its live calls.
+Reconnect, open a new session and republish. A new session cannot complete
+old calls. There is no task database, history or automatic retry of
+application work. Reconcile ambiguous results before starting new work.
+
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full
 names of your own messages (`acme.Drone`), and bodies are those messages, encoded by

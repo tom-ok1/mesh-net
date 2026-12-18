@@ -1,10 +1,15 @@
+mod replies;
+use replies::Replies;
 use std::pin::Pin;
+use std::sync::{Arc, atomic::AtomicU64};
 
 use api_grpc::mesh::v1 as pb;
 use api_grpc::mesh::v1::mesh_server::Mesh;
 use coordination_node::{
-    CoordinationHandle, EntityKind, Error, Event, NewEntity, RawServer, ServerEvent, TaskKind,
+    AgentEvent, CoordinationHandle, EntityKind, Error, Event, Fault, NewEntity, NewTask, NodeId,
+    RawServer, RawTask, TaskId, TaskKey, TaskKind,
 };
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use pb::entity_event::Event as EntityEvent;
 use pb::serve_event::Event as ServeEvent;
 use pb::serve_request::Request as ServeRequest;
@@ -22,12 +27,16 @@ pub(crate) type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send
 #[derive(Debug, Clone)]
 pub struct MeshService {
     node: CoordinationHandle,
+    reply_ids: Arc<AtomicU64>,
 }
 
 impl MeshService {
     #[must_use]
     pub fn new(node: CoordinationHandle) -> Self {
-        Self { node }
+        Self {
+            node,
+            reply_ids: Arc::default(),
+        }
     }
 }
 
@@ -162,86 +171,36 @@ impl Mesh for MeshService {
         request: Request<pb::RunTaskRequest>,
     ) -> Result<Response<Self::RunTaskStream>, Status> {
         let request = request.into_inner();
-        let kind = TaskKind::named(type_name(&request.task_type, "task_type")?);
-        let entity =
-            (!request.entity_type.is_empty()).then(|| EntityKind::named(&request.entity_type));
-        let mut client = self
-            .node
-            .task_client_raw(&entity_id(request.assignee)?)
-            .await
-            .map_err(|e| status(&e))?;
-        let ready = client.ready(entity, kind);
-        let held = if request.wait_ms == 0 {
-            ready.await
-        } else {
-            tokio::time::timeout(millis(request.wait_ms), ready)
-                .await
-                .map_err(|_| {
-                    Status::deadline_exceeded(format!(
-                        "no record of {} that accepts {} arrived within {} ms",
-                        client.assignee(),
-                        request.task_type,
-                        request.wait_ms
-                    ))
-                })?
-        };
-        held.map_err(|e| status(&e))?;
-        let mut task = client
-            .create(kind, millis(request.lifetime_ms), request.spec)
-            .await
-            .map_err(|e| status(&e))?;
-        let names = Names::new([&request.task_type]);
-        let open = OpenStream::new("RunTask", client.assignee().to_string());
-        let views = async_stream::stream! {
-            let _open = open;
-            let _subscribed = client;
-            while let Some(view) = task.next().await {
-                yield Ok(names.task(view));
+        let (first, names) = self.begin(request).await?;
+        Ok(stream_task(first, names))
+    }
+    async fn call(
+        &self,
+        request: Request<pb::RunTaskRequest>,
+    ) -> Result<Response<pb::Task>, Status> {
+        let (mut stream, names) = self.begin(request.into_inner()).await?;
+        while let Some(view) = stream.try_next().await.map_err(fault)? {
+            if matches!(view.state, coordination_node::TaskState::Done(_)) {
+                return Ok(Response::new(names.task(view)));
             }
-            if !task.view().state.is_done() {
-                yield Err(stopped());
-            }
-        };
-        Ok(Response::new(Box::pin(views)))
+        }
+        Err(Status::unavailable("task stream closed before completion"))
     }
 
     async fn cancel_task(
         &self,
         request: Request<pb::CancelTaskRequest>,
     ) -> Result<Response<pb::Task>, Status> {
-        let request = request.into_inner();
+        let req = request.into_inner();
         let view = self
             .node
-            .cancel_task(task_id(&request.task_id)?)
+            .cancel_task(TaskKey {
+                owner: owner_id(req.owner)?,
+                id: task_id(&req.task_id)?,
+            })
             .await
-            .map_err(|e| status(&e))?;
-        Ok(Response::new(Names::new(&request.known_types).task(view)))
-    }
-
-    type WatchTaskStream = Answers<pb::Task>;
-
-    async fn watch_task(
-        &self,
-        request: Request<pb::WatchTaskRequest>,
-    ) -> Result<Response<Self::WatchTaskStream>, Status> {
-        let request = request.into_inner();
-        let id = task_id(&request.task_id)?;
-        let mut task = self
-            .node
-            .follow_task_raw(id)
-            .await
-            .map_err(|e| status(&e))?
-            .ok_or_else(|| Status::not_found(format!("this node holds no task {id}")))?;
-        let names = Names::new(&request.known_types);
-        let views = async_stream::stream! {
-            while let Some(view) = task.next().await {
-                yield Ok(names.task(view));
-            }
-            if !task.view().state.is_done() {
-                yield Err(stopped());
-            }
-        };
-        Ok(Response::new(Box::pin(views)))
+            .map_err(task_error)?;
+        Ok(Response::new(Names::new(&req.known_types).task(view)))
     }
 
     type ServeStream = Answers<pb::ServeEvent>;
@@ -278,8 +237,63 @@ impl Mesh for MeshService {
         };
         let open = OpenStream::new("Serve", id.as_str());
         Ok(Response::new(Box::pin(served(
-            server, kind, names, opened, inbound, open,
+            server,
+            kind,
+            names,
+            opened,
+            inbound,
+            open,
+            Replies::new(Arc::clone(&self.reply_ids)),
         ))))
+    }
+}
+
+impl MeshService {
+    async fn begin(&self, request: pb::RunTaskRequest) -> Result<(RawTask, Names), Status> {
+        let kind = TaskKind::named(type_name(&request.task_type, "task_type")?);
+        let entity =
+            (!request.entity_type.is_empty()).then(|| EntityKind::named(&request.entity_type));
+        let mut client = self
+            .node
+            .task_client_raw(&entity_id(request.assignee)?)
+            .await
+            .map_err(|e| status(&e))?;
+        let ready = client.ready(entity, kind);
+        let held = if request.wait_ms == 0 {
+            ready.await
+        } else {
+            tokio::time::timeout(millis(request.wait_ms), ready)
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(format!(
+                        "no record of {} that accepts {} arrived within {} ms",
+                        client.assignee(),
+                        request.task_type,
+                        request.wait_ms
+                    ))
+                })?
+        };
+        let owner = held.map_err(|e| status(&e))?.owner;
+        let first = self
+            .node
+            .run_with_timeout(
+                owner,
+                optional_id(&request.task_id)?,
+                NewTask {
+                    assignee: client.assignee().clone(),
+                    kind,
+                    lifetime: millis(request.lifetime_ms),
+                    spec: request.spec,
+                },
+                millis(if request.timeout_ms == 0 {
+                    3_600_000
+                } else {
+                    request.timeout_ms
+                }),
+            )
+            .await
+            .map_err(fault)?;
+        Ok((first, Names::new([&request.task_type])))
     }
 }
 
@@ -289,7 +303,7 @@ fn out_of_order(what: &str) -> Status {
 
 enum Heard {
     Client(Result<Option<pb::ServeRequest>, Status>),
-    Server(Option<ServerEvent>),
+    Server(Option<AgentEvent>),
 }
 
 type Answer = (Result<pb::ServeEvent, Status>, bool);
@@ -301,23 +315,45 @@ fn served(
     opened: pb::Opened,
     mut inbound: Streaming<pb::ServeRequest>,
     open: OpenStream,
+    mut replies: Replies,
 ) -> impl Stream<Item = Result<pb::ServeEvent, Status>> + Send {
     async_stream::stream! {
         let _open = open;
         yield Ok(serve_event(ServeEvent::Opened(opened)));
+        let mut reports = Reports::new();
         loop {
             let heard = tokio::select! {
+                Some((answer, last)) = reports.next(), if !reports.is_empty() => {
+                    yield answer;
+                    if last { break; }
+                    continue;
+                }
+                () = replies.next_expiry() => {
+                    replies.expire();
+                    continue;
+                }
                 message = inbound.message() => Heard::Client(message),
                 event = server.next() => Heard::Server(event),
             };
             let (answer, last) = match heard {
-                Heard::Client(Ok(Some(message))) => answer(&server, kind, &names, message).await,
-                Heard::Client(Ok(None) | Err(_)) => break,
-                Heard::Server(Some(ServerEvent::Offered(view))) => {
-                    (Ok(serve_event(ServeEvent::Offered(names.task(view)))), false)
+                Heard::Client(Ok(Some(message))) => {
+                    let Some(answer) = answer(&server, kind, &names, &mut reports, &mut replies, message.request).await
+                    else { continue };
+                    answer
                 }
-                Heard::Server(Some(ServerEvent::CancelRequested(id))) => {
-                    let asked = pb::CancelRequested { task_id: id.as_bytes().to_vec() };
+                Heard::Client(Ok(None) | Err(_)) => break,
+                Heard::Server(Some(AgentEvent::Start { task, reply })) => {
+                    let Some(request) = replies.offer(reply).await else {continue};
+                    let start = pb::Start { task: Some(names.task(task)), request };
+                    (Ok(serve_event(ServeEvent::Start(start))), false)
+                }
+                Heard::Server(Some(AgentEvent::Cancel { author, id, reply })) => {
+                    let Some(request) = replies.offer(reply).await else {continue};
+                    let asked = pb::CancelRequested {
+                        task_id: id.as_bytes().to_vec(),
+                        author: node(author),
+                        request,
+                    };
                     (Ok(serve_event(ServeEvent::CancelRequested(asked))), false)
                 }
                 Heard::Server(Some(_)) => continue,
@@ -332,13 +368,44 @@ fn served(
     }
 }
 
+type Reports = FuturesUnordered<BoxFuture<'static, Answer>>;
+fn submit(server: &RawServer, reports: &mut Reports, report: pb::Report) -> Result<(), Status> {
+    if reports.len() >= 64 {
+        return Err(Status::resource_exhausted(
+            "too many unacknowledged reports",
+        ));
+    }
+    let request_id = report.request_id;
+    let author = u16::try_from(report.author)
+        .map(NodeId::from_raw)
+        .map_err(|_| Status::invalid_argument("invalid author"))?;
+    let result = server.report(
+        author,
+        task_id(&report.task_id)?,
+        requested_state(&report)?,
+        report.detail,
+    );
+    reports.push(Box::pin(async move { ack(request_id, result.await) }));
+    Ok(())
+}
+fn ack(request_id: u64, result: Result<(), Error>) -> Answer {
+    match result {
+        Ok(()) => (
+            Ok(serve_event(ServeEvent::Ack(pb::Ack { request_id }))),
+            false,
+        ),
+        Err(e) => refusal(request_id, &e),
+    }
+}
 async fn answer(
     server: &RawServer,
     kind: EntityKind,
     names: &Names,
-    message: pb::ServeRequest,
-) -> Answer {
-    match message.request {
+    reports: &mut Reports,
+    replies: &mut Replies,
+    request: Option<ServeRequest>,
+) -> Option<Answer> {
+    Some(match request {
         Some(ServeRequest::Publish(publish)) => {
             let published = server
                 .publish(kind, millis(publish.lifetime_ms), publish.body)
@@ -354,28 +421,16 @@ async fn answer(
                 Err(e) => refusal(publish.request_id, &e),
             }
         }
-        Some(ServeRequest::Update(update)) => {
-            let request_id = update.request_id;
-            let asked = task_id(&update.task_id)
-                .and_then(|id| requested_state(&update).map(|state| (id, state)));
-            let (id, state) = match asked {
-                Ok(asked) => asked,
-                Err(invalid) => return (Ok(refused(request_id, &invalid)), false),
-            };
-            match server.update(id, state, update.detail).await {
-                Ok(view) => {
-                    let updated = pb::Updated {
-                        request_id,
-                        task: Some(names.task(view)),
-                    };
-                    (Ok(serve_event(ServeEvent::Updated(updated))), false)
-                }
-                Err(e) => refusal(request_id, &e),
-            }
+        Some(ServeRequest::Reply(reply)) => ack(reply.request_id, replies.decide(reply).await),
+        Some(ServeRequest::Report(report)) => {
+            let id = report.request_id;
+            return submit(server, reports, report)
+                .err()
+                .map(|status| (Ok(refused(id, &status)), false));
         }
         Some(ServeRequest::Open(_)) => (Err(out_of_order("a Serve stream opens once")), true),
         None => (Err(out_of_order("a Serve message holds no request")), true),
-    }
+    })
 }
 
 fn refusal(request_id: u64, error: &Error) -> Answer {
@@ -384,4 +439,43 @@ fn refusal(request_id: u64, error: &Error) -> Answer {
     } else {
         (Ok(refused(request_id, &status(error))), false)
     }
+}
+fn owner_id(id: u32) -> Result<NodeId, Status> {
+    Ok(NodeId::from_raw(
+        u16::try_from(id).map_err(|_| Status::invalid_argument("invalid owner"))?,
+    ))
+}
+fn optional_id(bytes: &[u8]) -> Result<Option<TaskId>, Status> {
+    (!bytes.is_empty()).then(|| task_id(bytes)).transpose()
+}
+pub(crate) fn fault(error: Fault) -> Status {
+    match error {
+        Fault::Missing => Status::not_found("unknown task or entity"),
+        Fault::Forbidden => Status::permission_denied("foreign task"),
+        Fault::InvalidSpec => Status::invalid_argument("task spec cannot be decoded"),
+        Fault::KindNotAccepted => {
+            Status::failed_precondition("entity does not accept this task kind")
+        }
+        Fault::Invalid => Status::failed_precondition("invalid task request"),
+        Fault::TooLarge => Status::invalid_argument("task exceeds mesh payload"),
+        Fault::Timeout => Status::deadline_exceeded("task deadline exceeded"),
+        Fault::Unavailable => Status::unavailable("owner unavailable"),
+        Fault::Busy => Status::resource_exhausted("request capacity reached"),
+        Fault::Rejected => Status::failed_precondition("agent rejected request"),
+        Fault::Conflict => Status::already_exists("task ID conflict"),
+    }
+}
+fn task_error(error: Error) -> Status {
+    match error {
+        Error::Task(reason) => fault(reason),
+        other => status(&other),
+    }
+}
+fn stream_task(mut follow: RawTask, names: Names) -> Response<Answers<pb::Task>> {
+    let stream = async_stream::try_stream! {
+        while let Some(view) = follow.try_next().await.map_err(fault)? {
+            yield names.task(view);
+        }
+    };
+    Response::new(Box::pin(stream))
 }

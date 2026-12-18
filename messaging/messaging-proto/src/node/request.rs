@@ -1,3 +1,6 @@
+mod incoming;
+mod reply;
+pub(super) use incoming::{IncomingRequests, Receipt};
 use std::collections::{BTreeMap, BTreeSet};
 
 use messaging_wire::{
@@ -12,8 +15,9 @@ use crate::message::{
 };
 use crate::time::Time;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Pending {
+    grant: Option<model::ReplyGrant>,
     dst: NodeId,
     stamp: Option<ChannelStamp>,
     payload: Payload,
@@ -97,14 +101,14 @@ impl Attempt {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Requests {
+#[derive(Debug)]
+pub(super) struct OutgoingRequests {
     pending: BTreeMap<RequestId, Pending>,
     bytes: usize,
     next: u64,
 }
 
-impl Requests {
+impl OutgoingRequests {
     pub(super) fn starting_at(run: u64) -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -177,6 +181,7 @@ impl Node {
             self.requests.insert(
                 id,
                 Pending {
+                    grant: None,
                     dst,
                     stamp,
                     payload,
@@ -199,13 +204,22 @@ impl Node {
         token: ResponseToken,
         payload: Payload,
     ) -> Result<(), MessageError> {
+        if self.incoming.protected(token)
+            || (token.claimed() == self.node_id()
+                && self
+                    .requests
+                    .pending
+                    .get(&token.request())
+                    .is_some_and(|p| p.grant.is_some()))
+        {
+            return Err(MessageError::ReplyClaimed);
+        }
+        self.send_reply(token, payload)
+    }
+
+    fn send_reply(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;
-        let peer = if dst == self.node_id() {
-            None
-        } else {
-            Some(self.next_peer(dst)?)
-        };
         let stamp = token
             .channel()
             .filter(|c| self.is_open(dst, *c))
@@ -218,8 +232,20 @@ impl Node {
             channel: stamp,
             payload,
         };
-        self.dispatch(peer, data);
+        self.incoming.record(token, &data)?;
+        self.send_response(data)?;
         self.settle();
+        Ok(())
+    }
+
+    pub(super) fn send_response(&mut self, data: Data) -> Result<(), MessageError> {
+        let dst = data.dst;
+        let peer = if dst == self.node_id() {
+            None
+        } else {
+            Some(self.next_peer(dst)?)
+        };
+        self.dispatch(peer, data);
         Ok(())
     }
 
@@ -351,6 +377,7 @@ impl Node {
     }
 
     pub(super) fn expire(&mut self, now: Time) {
+        self.incoming.expire(now);
         let mut due: Vec<(Time, RequestId, NodeId)> = self
             .requests
             .pending

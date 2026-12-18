@@ -85,7 +85,58 @@ fn a_partition_longer_than_the_grace_period_loses_tasks_and_finds_them_again() -
 
 #[test]
 fn a_node_started_again_rejoins_and_its_tasks_are_lost_at_their_authors() -> TestResult {
-    let (report, _) = play_named("restart", 4)?;
+    use coordination_ddil::transcript::{Mark, State, TaskEvent, What};
+
+    let (report, transcript) = play_named("restart", 4)?;
+    let restart = transcript
+        .records
+        .iter()
+        .find(|r| r.node == 3 && matches!(r.what, What::Mark(Mark::Start { run: 1, .. })))
+        .ok_or("no restart")?
+        .at;
+    let records = &transcript.records;
+    let still_active = |id: &str| {
+        records.iter().any(|r| {
+            r.node == 1
+                && r.at >= restart
+                && matches!(&r.what, What::SampledTask(held) if held.task == id)
+        })
+    };
+    let task = records
+        .iter()
+        .rev()
+        .find_map(|r| {
+            let What::Task(TaskEvent::Reported, t) = &r.what else {
+                return None;
+            };
+            (r.node == 3 && r.at < restart && t.state == State::Running && still_active(&t.task))
+                .then_some(&t.task)
+        })
+        .ok_or("no running task surviving the outage at the author")?;
+    let offers: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.what {
+            What::Task(TaskEvent::Offered, t) if r.node == 3 => Some((r.at, &t.task)),
+            _ => None,
+        })
+        .collect();
+    let offered: Vec<_> = offers
+        .iter()
+        .filter_map(|&(at, id)| (id == task).then_some(at))
+        .collect();
+    assert!(
+        matches!(offered.as_slice(), [at] if *at < restart),
+        "{offered:?}"
+    );
+    assert!(!records.iter().any(|r| r.node == 3
+        && r.at >= restart
+        && matches!(&r.what, What::SampledTask(t) | What::Task(_, t) if t.task == *task)));
+    assert!(offers.iter().any(|&(at,id)| {
+        at >= restart && id != task && records.iter().any(|r| {
+            r.node == 1 && r.at >= at &&
+                matches!(&r.what, What::Task(TaskEvent::Changed, done) if done.task == *id && done.state == State::Ok)
+        })
+    }), "a fresh call must complete after restart");
     expect(&report, &["N4", "T7", "N1"])
 }
 
