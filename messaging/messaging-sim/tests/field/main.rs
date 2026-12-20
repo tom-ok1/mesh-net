@@ -105,7 +105,7 @@ fn settle(s: &mut Sim, g: &Graph, traffic: &mut Workload) -> Result<u64> {
     .into())
 }
 
-fn run(c: Case) -> Result {
+fn network(c: Case) -> Result<(Sim, usize)> {
     let n = usize::from(c.count) + 1;
     let mut s = Sim::with_peering(
         c.seed,
@@ -117,6 +117,15 @@ fn run(c: Case) -> Result {
         },
     )?;
     let air = s.add_radio(c.seed ^ 0x641a, NonZeroU64::new(c.rate).ok_or("rate")?, 2);
+    for i in 0..n {
+        s.attach(i, air);
+    }
+    Ok((s, air))
+}
+
+fn run(c: Case) -> Result {
+    let (mut s, air) = network(c)?;
+    let n = s.len();
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
     let mut rng = SplitMix64::new(c.seed ^ 0x9fa1);
@@ -128,9 +137,6 @@ fn run(c: Case) -> Result {
     let [arrival, crash, departure, restart, return_at] = schedule;
     let join = (failed + 1) % (n - 1);
     let leave = (failed + 2) % (n - 1);
-    for i in 0..n {
-        s.attach(i, air);
-    }
     if c.pattern == Pattern::Failure {
         s.crash(join);
     }
@@ -197,6 +203,9 @@ fn run(c: Case) -> Result {
     let settled = settle(&mut s, &graph, &mut traffic)?;
     metrics.report(&key, start, end, settled, graph.groups)?;
     traffic.report(&key)?;
+    if c.count == 100 && c.steps == 1200 {
+        traffic.check_moving(&key, c.pattern == Pattern::Groups, usize::from(c.count))?;
+    }
     traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100
         && c.steps == 1200

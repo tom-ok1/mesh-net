@@ -42,6 +42,7 @@ struct Probe {
     start: Time,
     flow: Flow,
     connected: bool,
+    isolated_share: bool,
     received: bool,
 }
 
@@ -54,6 +55,8 @@ pub(super) struct Workload {
     answered: BTreeSet<RequestId>,
     rtt: Vec<u64>,
     timeouts: u64,
+    isolated: BTreeMap<usize, Time>,
+    rejoined: BTreeSet<usize>,
 }
 
 impl Workload {
@@ -67,6 +70,8 @@ impl Workload {
             answered: BTreeSet::new(),
             rtt: Vec::new(),
             timeouts: 0,
+            isolated: BTreeMap::new(),
+            rejoined: BTreeSet::new(),
         }
     }
 
@@ -110,6 +115,7 @@ impl Workload {
             start: s.now(),
             flow,
             connected,
+            isolated_share: flow == Flow::Share && connected && !g.connected(from, s.len() - 1),
             received: false,
         });
         let counter = self.flows.entry(flow).or_default();
@@ -152,6 +158,14 @@ impl Workload {
                     let count = self.flows.entry(p.flow).or_default();
                     count.received += 1;
                     if s.now().millis_since(p.start) <= 500 {
+                        if p.isolated_share {
+                            self.isolated.entry(p.from).or_insert(s.now());
+                        } else if p.flow == Flow::Sample
+                            && p.connected
+                            && self.isolated.get(&p.from).is_some_and(|at| *at <= p.start)
+                        {
+                            self.rejoined.insert(p.from);
+                        }
                         count.on_time += 1;
                         count.on_time_connected += u64::from(p.connected);
                     }
@@ -213,6 +227,40 @@ impl Workload {
                 }
                 Event::Answered { payload: None, .. } => return Err("missing response body".into()),
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_moving(&self, key: &str, groups: bool, mobiles: usize) -> Result {
+        if groups {
+            writeln!(
+                std::io::stderr(),
+                "{key} isolated_senders={} rejoined_senders={}",
+                self.isolated.len(),
+                self.rejoined.len()
+            )?;
+            for node in 0..mobiles {
+                if !self.isolated.contains_key(&node) {
+                    return Err(
+                        format!("{key} no local delivery during separation from {node}").into(),
+                    );
+                }
+                if !self.rejoined.contains(&node) {
+                    return Err(format!("{key} no telemetry after reunion from {node}").into());
+                }
+            }
+        }
+        // The same two-thirds floor as the independent walks. Commands
+        // must complete the round trip, not just arrive at the receiver.
+        for flow in [Flow::Sample, Flow::Share, Flow::Command] {
+            let count = self.flows.get(&flow).ok_or("missing traffic class")?;
+            if count.connected == 0 || count.on_time_connected * 3 < count.connected * 2 {
+                return Err(format!(
+                    "{key} {flow:?} only {} of {} connected attempts on time",
+                    count.on_time_connected, count.connected
+                )
+                .into());
             }
         }
         Ok(())
