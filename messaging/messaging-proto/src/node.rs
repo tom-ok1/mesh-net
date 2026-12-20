@@ -3,6 +3,7 @@ mod lane;
 mod links;
 mod pull;
 mod queue;
+mod refresh;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -23,6 +24,7 @@ use self::lane::Rank;
 use self::links::{Ended, Peers};
 pub(crate) use self::links::{Link, Links};
 use self::queue::Queue;
+use self::refresh::Refresh;
 use self::request::Requests;
 use crate::config::{Config, ConfigError};
 use crate::diagnostic::{Diagnostic, MessageClass, Tally, Unroutable};
@@ -97,6 +99,7 @@ pub(crate) struct Node {
     seq: OwnSeq,
     routes: BTreeMap<NodeId, NodeId>,
     next_hello: Time,
+    refresh: Refresh,
     next_refresh: Time,
     last_originated: Time,
     origination_pending: bool,
@@ -167,6 +170,7 @@ impl Node {
         now: Time,
     ) -> Self {
         let mut node = Self {
+            refresh: Refresh::new(config, key.node_id(), now, started_ms),
             key,
             members,
             config,
@@ -805,8 +809,13 @@ impl Node {
             lsa,
         };
         self.flood(now, &entry, None);
+        self.next_refresh =
+            if self.adaptive && now >= self.next_refresh && !self.statement_changed() {
+                self.refresh.next(now)
+            } else {
+                now.plus_millis(self.config.lsa_refresh_ms)
+            };
         self.lsdb.insert(self.node_id(), entry);
-        self.next_refresh = now.plus_millis(self.config.lsa_refresh_ms);
         self.last_originated = now;
         self.origination_pending = false;
         self.recompute_routes();

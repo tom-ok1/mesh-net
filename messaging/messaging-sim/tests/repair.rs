@@ -396,3 +396,68 @@ fn a_tied_path_can_keep_its_first_hop_even_after_paths_merge() -> Result {
     assert_eq!(s.next_hop(0, &dst), Some(old));
     Ok(())
 }
+
+#[test]
+fn stable_advertisements_converge_after_changes_spread_across_a_refresh_period() -> Result {
+    let mut s = Sim::with_peering(
+        87,
+        10,
+        Config::default(),
+        PeeringConfig {
+            adaptive: true,
+            ..PeeringConfig::default()
+        },
+    )?;
+    for i in 1..10 {
+        s.connect(i - 1, i);
+    }
+    s.run_for(9000)?;
+    for i in 0..10 {
+        s.subscribe(i, "sample".parse()?)?;
+        s.run_for(100)?;
+        s.check_converged()?;
+        s.check_routes()?;
+        s.run_for(2900)?;
+    }
+    // All links and subscriptions are stable. Each old renewal timer
+    // still expires three seconds after its predecessor.
+    s.run_for(90000)?;
+    let mut since = None;
+    let mut longest = 0;
+    for ms in (0..=60000).step_by(100) {
+        s.check_routes()?;
+        if s.check_converged().is_ok() {
+            longest = longest.max(ms - *since.get_or_insert(ms));
+        } else {
+            since = None;
+        }
+        s.run_for(100)?;
+    }
+    assert!(longest >= 5000, "longest stable window: {longest} ms");
+    Ok(())
+}
+
+#[test]
+fn the_first_renewal_after_a_change_waits_one_period_and_fixed_mode_keeps_its_phase() -> Result {
+    let period = Config::default().lsa_refresh_ms;
+    for adaptive in [false, true] {
+        let mut s = triangle(adaptive)?;
+        s.subscribe(0, "sample".parse()?)?;
+        let origin = s.id(0).ok_or("missing origin")?;
+        let sequence = |s: &Sim| {
+            s.node(0)?
+                .lsdb()
+                .find(|b| b.origin == origin)
+                .map(|b| b.seq)
+        };
+        let periods = if adaptive { 1 } else { 5 };
+        for _ in 0..periods {
+            let last = sequence(&s).ok_or("missing statement")?;
+            s.run_for(period - 1)?;
+            assert_eq!(sequence(&s), Some(last));
+            s.run_for(1)?;
+            assert_eq!(sequence(&s), Some(last + 1));
+        }
+    }
+    Ok(())
+}

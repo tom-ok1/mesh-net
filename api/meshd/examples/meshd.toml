@@ -116,6 +116,10 @@ dead_interval_ms = 4000
 # How often the node states its links again when nothing changed, and how long
 # another node keeps that statement. The refresh must be shorter than the
 # lifetime, with room for default_ttl hops of hop_decrement_ms each.
+# In adaptive mode the first refresh after a change waits this full interval.
+# While the statement stays unchanged, nodes use a per-node offset in the
+# second half of the period. A transition can shorten a refresh gap
+# to half the interval, subject to the hold-down below.
 lsa_refresh_ms = 30000
 lsa_lifetime_ms = 120000
 hop_decrement_ms = 100

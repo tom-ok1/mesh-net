@@ -233,6 +233,19 @@ flight!(hundred_nodes_correlated, Correlated);
 flight!(hundred_nodes_failure, Failure);
 
 #[test]
+fn two_hundred_nodes_stabilize_after_sparse_roaming() -> Result {
+    run(Case {
+        count: 200,
+        side: 3000.,
+        speed: 18.,
+        range: 240.,
+        rate: 1_000_000,
+        steps: 150,
+        ..Case::field(Pattern::Correlated, 9)
+    })
+}
+
+#[test]
 fn reception_curve_has_half_open_bands() {
     assert_eq!(
         [0., 99., 100., 150., 180., 200., 220.].map(medium::curve),
