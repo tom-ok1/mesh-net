@@ -99,3 +99,64 @@ fn airtime_accounts_for_rate_retries_and_failed_frames() -> Result {
     assert_eq!(received(&mut s, 1), 1);
     Ok(())
 }
+
+fn pending_reception() -> Result<(Sim, usize)> {
+    let mut s = Sim::new(77, 4, Config::default())?;
+    let air = s.add_radio(19, NonZeroU64::new(1_000_000).ok_or("rate")?, 0);
+    for i in 0..4 {
+        s.attach(i, air);
+        for j in 0..i {
+            s.set_in_range(air, i, j, true);
+        }
+    }
+    s.run_for(6000)?;
+    s.check_routes()?;
+    assert_eq!(s.up_links().len(), 6);
+    s.set_reception(air, 0, 1, Reception::new(1000, 2, 1)?)?;
+    s.notify(0, 1, None, &[0; 700])?;
+    s.notify(0, 2, None, b"after the long transmission")?;
+    s.run_for(1)?;
+    Ok((s, air))
+}
+
+#[test]
+fn a_future_reception_leaves_time_for_a_shorter_transmission_before_it() -> Result {
+    let (mut s, _) = pending_reception()?;
+    s.notify(2, 3, None, b"both radios are free now")?;
+    s.run_for(10)?;
+    assert_eq!(received(&mut s, 1), 0);
+    assert_eq!(received(&mut s, 2), 0);
+    assert_eq!(received(&mut s, 3), 1);
+    s.run_for(100)?;
+    assert_eq!(received(&mut s, 1), 1);
+    assert_eq!(received(&mut s, 2), 1);
+    assert_eq!(received(&mut s, 3), 0);
+    Ok(())
+}
+
+#[test]
+fn another_sender_can_use_the_idle_receiver_before_its_reservation() -> Result {
+    let (mut s, _) = pending_reception()?;
+    s.notify(3, 2, None, b"early")?;
+    s.run_for(10)?;
+    assert_eq!(received(&mut s, 2), 1);
+    s.run_for(100)?;
+    assert_eq!(received(&mut s, 2), 1);
+    Ok(())
+}
+
+#[test]
+fn transmissions_that_would_overlap_a_reservation_wait_for_it() -> Result {
+    for (from, to) in [(2, 3), (3, 2)] {
+        let (mut s, air) = pending_reception()?;
+        s.set_reception(air, from, to, Reception::new(1000, 2, 1)?)?;
+        s.notify(from, to, None, &[2; 800])?;
+        s.run_for(100)?;
+        assert_eq!(received(&mut s, 1), 1);
+        assert_eq!(received(&mut s, 2), 1);
+        assert_eq!(received(&mut s, 3), 0);
+        s.run_for(100)?;
+        assert_eq!(received(&mut s, to), 1);
+    }
+    Ok(())
+}
