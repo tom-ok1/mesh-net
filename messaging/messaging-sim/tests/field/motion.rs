@@ -192,3 +192,40 @@ impl Mover {
         self.pos.z += self.climb * DT;
     }
 }
+
+#[test]
+fn scanning_advances_across_lanes_and_round_trips_return_to_base() {
+    for seed in [0, 1, 2, 87] {
+        let scan = Case::field(Pattern::Scan, seed);
+        let mut survey = scan.movers();
+        for tick in 0..scan.steps {
+            for node in &mut survey {
+                node.step(scan, tick);
+            }
+        }
+        for node in &survey {
+            assert!(node.lane >= 10, "scan seed={seed} stalled {node:?}");
+        }
+        for pattern in [Pattern::Deploy, Pattern::Groups] {
+            let case = Case::field(pattern, seed);
+            let mut movers = case.movers();
+            let mean = |movers: &[Mover]| {
+                movers
+                    .iter()
+                    .map(|m| m.pos.distance(case.station()))
+                    .sum::<f64>()
+                    / f64::from(case.count)
+            };
+            assert!(mean(&movers) < 100.);
+            for tick in 0..case.steps {
+                if tick == case.steps / 2 {
+                    assert!(mean(&movers) > 200., "did not spread out {case:?}");
+                }
+                for m in &mut movers {
+                    m.step(case, tick);
+                }
+            }
+            assert!(mean(&movers) < 100., "did not regroup {case:?}");
+        }
+    }
+}

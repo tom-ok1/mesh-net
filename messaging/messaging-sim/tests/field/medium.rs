@@ -99,27 +99,16 @@ impl Graph {
                         let profile = if quiet {
                             Reception::default()
                         } else {
-                            let mut quality = curve(dist);
-                            // Temporarily shadow links crossing a ridge, and
-                            // attenuate paths behind a moving transmitter.
-                            if (src.x - c.side * 0.5) * (target.x - c.side * 0.5) < 0.
+                            let shadow = (src.x - c.side * 0.5) * (target.x - c.side * 0.5) < 0.
                                 && src.z.min(target.z) < 45.
-                                && tick % 300 < 45
-                            {
-                                quality = quality * 2 / 3;
-                            }
-                            if from < nodes.len()
+                                && tick % 300 < 45;
+                            let behind = from < nodes.len()
                                 && ((target.y - src.y).atan2(target.x - src.x) - angle).cos()
-                                    < -0.85
-                            {
-                                quality = quality * 95 / 100;
-                            }
-                            if (u64::from(tick) + u64::try_from(from)? * 137 + c.seed % 251) % 251
-                                < 3
-                            {
-                                quality /= 4;
-                            }
-                            quality = quality.saturating_sub(c.loss);
+                                    < -0.85;
+                            let burst =
+                                (u64::from(tick) + u64::try_from(from)? * 137 + c.seed % 251) % 251
+                                    < 3;
+                            let quality = signal(dist, shadow, behind, burst, c.loss);
                             let (latency, percent) = if dist < 100. {
                                 (2, 100)
                             } else if dist < 180. {
@@ -154,5 +143,56 @@ pub(super) fn curve(dist: f64) -> u16 {
         300
     } else {
         0
+    }
+}
+
+fn signal(distance: f64, shadow: bool, behind: bool, burst: bool, loss: u16) -> u16 {
+    let mut quality = curve(distance);
+    if shadow {
+        quality = quality * 2 / 3;
+    }
+    if behind {
+        quality = quality * 19 / 20;
+    }
+    if burst {
+        quality /= 4;
+    }
+    quality.saturating_sub(loss)
+}
+
+#[test]
+fn attenuation_reduces_reception_in_every_distance_band() {
+    for (distance, normal, behind) in [
+        (25., 999, 949),
+        (100., 980, 931),
+        (150., 900, 855),
+        (180., 700, 665),
+        (200., 300, 285),
+        (220., 0, 0),
+    ] {
+        assert_eq!(signal(distance, false, false, false, 0), normal);
+        assert_eq!(signal(distance, false, true, false, 0), behind);
+        for (shadow, burst) in [(false, true), (true, false), (true, true)] {
+            // Round after each stage, in transmission order.
+            let base = if shadow {
+                u32::from(normal) * 2 / 3
+            } else {
+                u32::from(normal)
+            };
+            let spread = if burst { 4 } else { 1 };
+            assert_eq!(
+                u32::from(signal(distance, shadow, false, burst, 0)),
+                base / spread
+            );
+            let expected = base * 95 / 100 / spread;
+            assert_eq!(
+                u32::from(signal(distance, shadow, true, burst, 0)),
+                expected
+            );
+            assert_eq!(
+                u32::from(signal(distance, shadow, true, burst, 80)),
+                expected.saturating_sub(80)
+            );
+        }
     }
 }
