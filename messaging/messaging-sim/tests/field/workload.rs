@@ -218,6 +218,30 @@ impl Workload {
         Ok(())
     }
 
+    pub(super) fn check_delivery(&mut self, s: &mut Sim, g: &Graph) -> Result {
+        let first = self.log.len();
+        for (a, row) in g.distance.iter().enumerate() {
+            let Some((b, _)) = row
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| **d > 0 && **d < usize::MAX)
+                .max_by_key(|(_, d)| **d)
+            else {
+                continue;
+            };
+            self.send(s, g, Flow::Share, a, b)?;
+            self.send(s, g, Flow::Share, b, a)?;
+            self.advance(s, 10)?;
+        }
+        self.advance(s, 1000)?;
+        for p in self.log.iter().skip(first) {
+            if !p.received {
+                return Err(format!("lost settled probe {} -> {}", p.from, p.to).into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn report(&mut self, key: &str) -> Result {
         if self.answered.len() != self.commands.len() {
             return Err("unterminated command".into());

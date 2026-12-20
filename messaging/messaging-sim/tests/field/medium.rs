@@ -25,6 +25,18 @@ impl Graph {
             .and_then(|row| row.get(b))
             .is_some_and(|d| *d < usize::MAX)
     }
+    // A relay candidate sits on a physical two-hop path between nodes
+    // which cannot hear each other. The choice is independent of routing.
+    pub(super) fn can_relay(&self, node: usize) -> bool {
+        self.edges.get(node).is_some_and(|edges| {
+            edges.iter().any(|&a| {
+                edges
+                    .iter()
+                    .any(|&b| self.distance.get(a).and_then(|row| row.get(b)) == Some(&2))
+            })
+        })
+    }
+
     fn rebuild(&mut self) {
         self.groups = 0;
         let n = self.edges.len();

@@ -2,7 +2,8 @@
 //! Time is simulated. One fixed station at the centre and one radio per
 //! mobile node. Each mobility pattern uses separate movement, radio, traffic
 //! and failure streams. The final 180 s budget has fixed geometry and no
-//! fading. Metrics exclude both that tail and the initial 45 s warm-up.
+//! fading. Final in-flight messages first drain under loss for 1 s.
+//! Metrics exclude these intervals and the initial 45 s warm-up.
 mod medium;
 mod metrics;
 mod motion;
@@ -14,6 +15,7 @@ use medium::Graph;
 use messaging_sim::{Config, PeeringConfig, Sim, SplitMix64};
 use motion::{Mover, Point};
 use proptest::prelude::*;
+use std::io::Write;
 use std::num::NonZeroU64;
 use workload::Workload;
 
@@ -118,7 +120,12 @@ fn run(c: Case) -> Result {
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
     let mut rng = SplitMix64::new(c.seed ^ 0x9fa1);
-    let failed = usize::try_from(rng.below(u64::from(c.count)))?;
+    let mut failed = usize::try_from(rng.below(u64::from(c.count)))?;
+    let mut schedule = [0; 5];
+    for (i, mark) in (1..=5).zip(&mut schedule) {
+        *mark = c.steps * i / 6 + u32::try_from(rng.below(u64::from(c.steps / 16)))?;
+    }
+    let [arrival, crash, departure, restart, return_at] = schedule;
     let join = (failed + 1) % (n - 1);
     let leave = (failed + 2) % (n - 1);
     for i in 0..n {
@@ -134,19 +141,27 @@ fn run(c: Case) -> Result {
     let start = s.traffic(air).ok_or("radio")?;
     for tick in 0..c.steps {
         if c.pattern == Pattern::Failure {
-            if tick == c.steps / 6 {
+            if tick == arrival {
                 s.revive(join)?;
             }
-            if tick == c.steps / 3 {
+            if tick == crash {
+                if let Some(relay) = (0..n - 1)
+                    .map(|i| (i + failed) % (n - 1))
+                    .find(|&i| i != join && i != leave && graph.can_relay(i))
+                {
+                    failed = relay;
+                } else if c.count == 100 && c.steps == 1200 {
+                    return Err("no physical relay to interrupt".into());
+                }
                 s.crash(failed);
             }
-            if tick == c.steps / 2 {
+            if tick == departure {
                 s.crash(leave);
             }
-            if tick == c.steps * 2 / 3 {
+            if tick == restart {
                 s.revive(failed)?;
             }
-            if tick == c.steps * 5 / 6 {
+            if tick == return_at {
                 s.revive(leave)?;
             }
         }
@@ -163,10 +178,26 @@ fn run(c: Case) -> Result {
     }
     let end = s.traffic(air).ok_or("radio")?;
     let key = format!("field {:?} seed={}", c.pattern, c.seed);
+    writeln!(
+        std::io::stderr(),
+        "{key} count={} side={} speed={} range={} loss_permille={} rate_Bps={} steps={}",
+        c.count,
+        c.side,
+        c.speed,
+        c.range,
+        c.loss,
+        c.rate,
+        c.steps
+    )?;
+    for tick in c.steps..c.steps + 10 {
+        graph.update(&mut s, air, c, &nodes, tick, false)?;
+        traffic.advance(&mut s, 100)?;
+    }
     graph.update(&mut s, air, c, &nodes, c.steps, true)?;
     let settled = settle(&mut s, &graph, &mut traffic)?;
     metrics.report(&key, start, end, settled, graph.groups)?;
     traffic.report(&key)?;
+    traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100
         && c.steps == 1200
         && c.pattern == Pattern::Groups

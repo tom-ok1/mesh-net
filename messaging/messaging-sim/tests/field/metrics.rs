@@ -122,6 +122,15 @@ impl Metrics {
             self.station.usable,
             self.max_groups
         )?;
+        writeln!(
+            std::io::stderr(),
+            "{key} control_us={} data_us={} data_hops={} data_loss={} data_congestion={}",
+            end.control_micros - start.control_micros,
+            end.application_micros - start.application_micros,
+            end.application_frames - start.application_frames,
+            end.application_lost - start.application_lost,
+            end.application_congested - start.application_congested,
+        )?;
         self.repairs.sort_unstable();
         writeln!(
             std::io::stderr(),

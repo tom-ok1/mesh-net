@@ -37,6 +37,11 @@ impl Default for Reception {
 pub struct Traffic {
     pub application_bytes: u64,
     pub control_bytes: u64,
+    pub application_micros: u64,
+    pub control_micros: u64,
+    pub application_frames: u64,
+    pub application_lost: u64,
+    pub application_congested: u64,
     pub lost: u64,
     pub congested: u64,
 }
@@ -139,6 +144,7 @@ impl Radio {
             .fold(now_us, u64::max);
         if start.saturating_sub(now_us) > QUEUE_US {
             self.traffic.congested += 1;
+            self.traffic.application_congested += u64::from(application);
             return None;
         }
         let len = u64::try_from(size).ok()?;
@@ -153,8 +159,10 @@ impl Radio {
         }
         if application {
             self.traffic.application_bytes += len;
+            self.traffic.application_micros += cost;
         } else {
             self.traffic.control_bytes += len;
+            self.traffic.control_micros += cost;
         }
         Some(Time::from_millis(finish.div_ceil(1000)))
     }
@@ -176,12 +184,14 @@ impl Radio {
         size: usize,
         application: bool,
     ) -> Option<Time> {
+        self.traffic.application_frames += u64::from(application);
         for _ in 0..=self.retries {
             let end = self.reserve(now, from, Some(to), size, application)?;
             if self.heard(from, to, application) {
                 return Some(end.plus_millis(self.profile(from, to).latency_ms));
             }
         }
+        self.traffic.application_lost += u64::from(application);
         None
     }
 }

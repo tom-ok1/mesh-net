@@ -72,3 +72,30 @@ fn a_receiver_and_sender_share_airtime_and_queue_delay_is_bounded() -> Result {
     assert_eq!(received(&mut s, 0), 1);
     Ok(())
 }
+
+#[test]
+fn airtime_accounts_for_rate_retries_and_failed_frames() -> Result {
+    let mut s = Sim::with_peering(12, 2, Config::default(), PeeringConfig::default())?;
+    let air = s.add_radio(71, NonZeroU64::new(1_000_000).ok_or("rate")?, 2);
+    s.set_in_range(air, 0, 1, true);
+    s.attach(0, air);
+    s.attach(1, air);
+    s.run_for(6000)?;
+    let initial = s.traffic(air).ok_or("radio")?;
+    assert!(initial.control_micros > 0);
+    s.notify(0, 1, None, b"sample")?;
+    s.run_for(10)?;
+    let once = s.traffic(air).ok_or("radio")?;
+    assert_eq!(once.application_micros, once.application_bytes);
+    assert_eq!(once.application_frames, 1);
+    s.set_reception(air, 0, 1, Reception::new(0, 2, 25)?)?;
+    s.notify(0, 1, None, b"sample")?;
+    s.run_for(10)?;
+    let failed = s.traffic(air).ok_or("radio")?;
+    assert_eq!(failed.application_frames, 2);
+    assert_eq!(failed.application_lost, 1);
+    assert_eq!(failed.application_bytes, once.application_bytes * 4);
+    assert_eq!(failed.application_micros, once.application_bytes * 13);
+    assert_eq!(received(&mut s, 1), 1);
+    Ok(())
+}
