@@ -141,6 +141,20 @@ impl Model {
         }
         Ok(())
     }
+    fn answer(&mut self, call: CallId, v: &coordination_proto::TaskView) -> Check {
+        if call == CallId(1) {
+            prop_assert!(!self.accepted);
+            prop_assert_eq!(v.state, TaskState::Pending);
+            self.accepted = true;
+        } else {
+            prop_assert_eq!(call, CallId(2));
+            prop_assert!(self.cancelled);
+            prop_assert!(v.cancel_requested);
+            self.cancel_answers += 1;
+            prop_assert_eq!(self.cancel_answers, 1);
+        }
+        Ok(())
+    }
     fn drain(&mut self) -> Check {
         while let Some((is_author, out)) = self
             .a
@@ -221,20 +235,7 @@ impl Model {
                         prop_assert_eq!(self.receipts, 1);
                     }
                 }
-                Output::Answer { call, result } => {
-                    let v = ok(result)?;
-                    if call == CallId(1) {
-                        prop_assert!(!self.accepted);
-                        prop_assert_eq!(v.state, TaskState::Pending);
-                        self.accepted = true;
-                    } else {
-                        prop_assert_eq!(call, CallId(2));
-                        prop_assert!(self.cancelled);
-                        prop_assert!(v.cancel_requested);
-                        self.cancel_answers += 1;
-                        prop_assert_eq!(self.cancel_answers, 1);
-                    }
-                }
+                Output::Answer { call, result } => self.answer(call, &ok(result)?)?,
                 Output::Progress { result, .. } => self.progress(&ok(result)?)?,
                 Output::StatusDropped { .. } | Output::Event(_) => {}
                 other => return Err(TestCaseError::fail(format!("{other:?}"))),
