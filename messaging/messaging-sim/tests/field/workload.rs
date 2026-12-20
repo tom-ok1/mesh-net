@@ -232,6 +232,13 @@ impl Workload {
         Ok(())
     }
 
+    pub(super) fn offered(&self) -> Vec<(u64, u64)> {
+        self.flows
+            .values()
+            .map(|flow| (flow.offered, flow.connected))
+            .collect()
+    }
+
     pub(super) fn check_moving(&self, key: &str, groups: bool, mobiles: usize) -> Result {
         if groups {
             writeln!(

@@ -16,7 +16,12 @@ fn triangle(adaptive: bool) -> Result<Sim> {
         3,
         Config::default(),
         PeeringConfig {
-            adaptive,
+            topology: if adaptive {
+                messaging_proto::Topology::Adaptive
+            } else {
+                messaging_proto::Topology::Fixed
+            },
+            fast_contacts: adaptive,
             ..PeeringConfig::default()
         },
     )?;
@@ -72,7 +77,8 @@ fn a_broken_middle_hop_is_withdrawn_upstream() -> Result {
         5,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -103,7 +109,8 @@ fn radio_triangle() -> Result<(Sim, usize)> {
         3,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -179,7 +186,8 @@ fn a_silent_preferred_transport_does_not_withdraw_its_parallel_peer() -> Result 
         2,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -209,7 +217,8 @@ fn a_remote_one_way_loss_changes_the_source_route_without_breaking_the_link() ->
         5,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -266,38 +275,42 @@ fn a_remote_one_way_loss_changes_the_source_route_without_breaking_the_link() ->
 
 #[test]
 fn an_equal_cost_newcomer_only_replaces_the_first_hop_in_fixed_mode() -> Result {
-    for adaptive in [false, true] {
-        let mut s = Sim::with_peering(
-            11,
-            4,
-            Config::default(),
-            PeeringConfig {
-                adaptive,
-                ..PeeringConfig::default()
-            },
-        )?;
-        let (late, initial) = if s.id(1) < s.id(2) { (1, 2) } else { (2, 1) };
-        let existing = s.connect(0, initial);
-        s.connect(initial, 3);
-        s.run_for(4000)?;
-        let dst = s.id(3).ok_or("dst")?;
-        assert_eq!(s.next_hop(0, &dst), Some(existing));
-        let alternative = s.connect(0, late);
-        s.connect(late, 3);
-        s.run_for(5000)?;
-        s.check_routes()?;
-        assert_eq!(
-            s.next_hop(0, &dst),
-            Some(if adaptive { existing } else { alternative })
-        );
-        let direct = s.connect(0, 3);
-        s.run_for(3000)?;
-        s.check_routes()?;
-        assert_eq!(s.next_hop(0, &dst), Some(direct));
-        s.silence(direct);
-        s.silence(existing);
-        s.run_for(6000)?;
-        assert_eq!(s.next_hop(0, &dst), Some(alternative));
+    use messaging_sim::Topology;
+    for topology in [Topology::Fixed, Topology::FullMesh, Topology::Adaptive] {
+        for fast_contacts in [false, true] {
+            let mut s = Sim::with_peering(
+                11,
+                4,
+                Config::default(),
+                PeeringConfig {
+                    topology,
+                    fast_contacts,
+                    ..PeeringConfig::default()
+                },
+            )?;
+            let (late, initial) = if s.id(1) < s.id(2) { (1, 2) } else { (2, 1) };
+            let existing = s.connect(0, initial);
+            s.connect(initial, 3);
+            s.run_for(4000)?;
+            let dst = s.id(3).ok_or("dst")?;
+            assert_eq!(s.next_hop(0, &dst), Some(existing));
+            let alternative = s.connect(0, late);
+            s.connect(late, 3);
+            s.run_for(5000)?;
+            s.check_routes()?;
+            assert_eq!(
+                s.next_hop(0, &dst),
+                Some(if fast_contacts { existing } else { alternative })
+            );
+            let direct = s.connect(0, 3);
+            s.run_for(3000)?;
+            s.check_routes()?;
+            assert_eq!(s.next_hop(0, &dst), Some(direct));
+            s.silence(direct);
+            s.silence(existing);
+            s.run_for(6000)?;
+            assert_eq!(s.next_hop(0, &dst), Some(alternative));
+        }
     }
     Ok(())
 }
@@ -309,7 +322,8 @@ fn recontact_reports_one_recovery_and_retries_the_pending_request() -> Result {
         2,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -369,7 +383,8 @@ fn a_tied_path_can_keep_its_first_hop_even_after_paths_merge() -> Result {
         6,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;
@@ -404,7 +419,8 @@ fn stable_advertisements_converge_after_changes_spread_across_a_refresh_period()
         10,
         Config::default(),
         PeeringConfig {
-            adaptive: true,
+            topology: messaging_proto::Topology::Adaptive,
+            fast_contacts: true,
             ..PeeringConfig::default()
         },
     )?;

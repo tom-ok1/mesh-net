@@ -22,7 +22,8 @@ const CONFIG: PeeringConfig = PeeringConfig {
     backoff_max_ms: 4_000,
     probe_max_ms: 2_000,
     select_hold_ms: 0,
-    adaptive: false,
+    topology: crate::Topology::Fixed,
+    fast_contacts: false,
     max_neighbors: 10,
     stable_link_ms: 10_000,
 };

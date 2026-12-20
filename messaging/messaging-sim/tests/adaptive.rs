@@ -4,7 +4,8 @@ type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 fn adaptive() -> PeeringConfig {
     PeeringConfig {
-        adaptive: true,
+        topology: messaging_proto::Topology::Adaptive,
+        fast_contacts: true,
         ..PeeringConfig::default()
     }
 }
@@ -212,5 +213,23 @@ fn hundred_nodes_repeatedly_split_and_merge_on_a_moving_radio_network() -> Resul
     let links = s.up_links();
     s.run_for(20000)?;
     assert_eq!(links, s.up_links());
+    delivery(&mut s)
+}
+
+#[test]
+fn full_mesh_discovers_every_peer_above_the_fixed_limit() -> Result {
+    let mut s = Sim::on_segment(
+        87,
+        16,
+        Config::default(),
+        PeeringConfig {
+            topology: messaging_proto::Topology::FullMesh,
+            ..PeeringConfig::default()
+        },
+    )?;
+    s.run_for(60_000)?;
+    for i in 0..s.len() {
+        assert_eq!(s.linked_peers(i).len(), 15);
+    }
     delivery(&mut s)
 }

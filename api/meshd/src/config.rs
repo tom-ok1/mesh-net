@@ -53,8 +53,9 @@ struct AdminSection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Topology {
+    FullMesh,
     Fixed,
     Adaptive,
 }
@@ -63,6 +64,7 @@ enum Topology {
 #[serde(deny_unknown_fields, default)]
 struct DiscoverySection {
     topology: Option<Topology>,
+    fast_contacts: Option<bool>,
     enabled: Option<bool>,
     max_neighbors: Option<usize>,
     announce_interval_ms: Option<u64>,
@@ -246,11 +248,19 @@ impl File {
             backoff_max_ms,
             probe_max_ms,
             select_hold_ms,
-            adaptive,
+            topology,
+            fast_contacts,
             max_neighbors,
             stable_link_ms,
         } = &mut neighbours;
-        *adaptive = discovery.topology == Some(Topology::Adaptive);
+        *topology = match discovery.topology.unwrap_or(Topology::Fixed) {
+            Topology::Fixed => coordination_node::Topology::Fixed,
+            Topology::FullMesh => coordination_node::Topology::FullMesh,
+            Topology::Adaptive => coordination_node::Topology::Adaptive,
+        };
+        *fast_contacts = discovery
+            .fast_contacts
+            .unwrap_or(*topology == coordination_node::Topology::Adaptive);
         set(max_neighbors, discovery.max_neighbors);
         set(announce_interval_ms, discovery.announce_interval_ms);
         set(startup_announces, discovery.startup_announces);
@@ -477,7 +487,31 @@ mod tests {
             &format!("{NODE}[discovery]\ntopology = 'adaptive'\n"),
         )
         .unwrap();
-        assert!(run.neighbours.adaptive);
+        assert_eq!(
+            run.neighbours.topology,
+            coordination_node::Topology::Adaptive
+        );
+        assert!(run.neighbours.fast_contacts);
+    }
+
+    #[test]
+    fn topology_and_contact_profile_are_independent() {
+        use coordination_node::Topology;
+        for (name, topology) in [
+            ("fixed", Topology::Fixed),
+            ("full_mesh", Topology::FullMesh),
+            ("adaptive", Topology::Adaptive),
+        ] {
+            for fast in [false, true] {
+                let run = resolved(
+                    Layer::default(),
+                    &format!("{NODE}[discovery]\ntopology = '{name}'\nfast_contacts = {fast}\n"),
+                )
+                .unwrap();
+                assert_eq!(run.neighbours.topology, topology);
+                assert_eq!(run.neighbours.fast_contacts, fast);
+            }
+        }
     }
 
     #[test]

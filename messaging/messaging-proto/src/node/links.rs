@@ -328,15 +328,15 @@ impl Links {
     }
 
     #[must_use]
-    pub(super) fn hear(&mut self, id: LinkId, two_way: bool, adaptive: bool) -> Option<Heard> {
+    pub(super) fn hear(&mut self, id: LinkId, two_way: bool, fast_contacts: bool) -> Option<Heard> {
         let peer = self.peer(id)?;
         let before = self.quality(peer);
         let link = self.by_id.get_mut(&id)?;
-        if adaptive && !two_way {
+        if fast_contacts && !two_way {
             link.forget_consent();
         }
         let hello = link.hello.as_mut()?;
-        if adaptive {
+        if fast_contacts {
             hello.window.observe();
         }
         if hello.state == HelloState::Unheard {

@@ -979,7 +979,8 @@ fn reaching_the_limit_is_announced_soon_even_after_an_early_announcement_at_star
 #[test]
 fn adaptive_first_contact_does_not_schedule_a_review_in_the_past() -> TestResult {
     let mut config = CONFIG;
-    config.adaptive = true;
+    config.topology = messaging_proto::Topology::Adaptive;
+    config.fast_contacts = true;
     let mut d = started(
         key(1)?,
         trusted(&[1, 2])?,

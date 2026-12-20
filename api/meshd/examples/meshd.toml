@@ -60,11 +60,15 @@ socket = "/run/meshd/admin.sock"
 # Find neighbours on every interface but loopback, by IPv6 link-local multicast.
 # With false the node links only to `dial` and to whoever dials it.
 enabled = true
+# "full_mesh" seeks all directly discoverable peers up to the wire limit of 1024.
 # Use "adaptive" on all nodes to keep sparse neighbourhoods fully linked and
 # prune redundant links in dense ones. Adaptive mode ignores max_neighbors.
 # Upgrade all participants first. Adaptive mode uses signed link quality
 # information and exchanges consent before releasing a redundant link.
 topology = "fixed"
+# Fast failure detection, quality-aware routing and staggered renewals.
+# Defaults to true for adaptive and false otherwise. Upgrade all nodes before enabling.
+# fast_contacts = true
 # In fixed mode only. The most nodes this one keeps a link to, whether or not discovery is enabled.
 # Links beyond it are refused, first come first served; the addresses of `dial`
 # are counted and never refused.

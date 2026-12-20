@@ -463,7 +463,8 @@ pub const FAST_PEERING: PeeringConfig = PeeringConfig {
     backoff_max_ms: 1_000,
     probe_max_ms: 400,
     select_hold_ms: 200,
-    adaptive: false,
+    topology: messaging_proto::Topology::Fixed,
+    fast_contacts: false,
     max_neighbors: 10,
     stable_link_ms: 1_000,
 };

@@ -5,6 +5,8 @@
 //! Recovery measures consecutive missing paths within physical components.
 //! Censor at physical separation or trial end. A switch requires valid paths
 //! at both samples with different first peers.
+#[path = "support/comparison.rs"]
+mod comparison;
 #[path = "support/trace.rs"]
 mod trace;
 use messaging_proto::MessageError;
@@ -234,16 +236,17 @@ fn percentile(histogram: &BTreeMap<usize, usize>, count: usize, percent: usize) 
     None
 }
 
-fn run(seed: u64) -> Result {
-    let mut s = Sim::with_peering(
-        seed,
-        N,
-        Config::default(),
-        PeeringConfig {
-            adaptive: true,
-            ..PeeringConfig::default()
-        },
-    )?;
+struct Measurement {
+    sent: usize,
+    reachable: usize,
+    delivered: usize,
+    p95: Option<usize>,
+    connected: f64,
+}
+
+fn measure(seed: u64, peering: PeeringConfig) -> Result<Measurement> {
+    let topology = peering.topology;
+    let mut s = Sim::with_peering(seed, N, Config::default(), peering)?;
     let air = s.add_medium(MediumKind::Radio);
     let mut rng = SplitMix64::new(seed);
     let mut walkers = Vec::new();
@@ -270,7 +273,7 @@ fn run(seed: u64) -> Result {
         .count();
     writeln!(
         std::io::stderr(),
-        "paths seed={seed} physically_connected={} {:?}",
+        "paths topology={topology:?} seed={seed} physically_connected={} {:?}",
         stats.paths.total(),
         stats.paths
     )?;
@@ -290,7 +293,7 @@ fn run(seed: u64) -> Result {
         / f64::from(u32::try_from(STEP * TICKS * N * (N - 1))?);
     writeln!(
         std::io::stderr(),
-        "mobility seed={seed} delivery={delivery:.2}% connected={connected:.2}% switches_per_pair_min={switches_per_min:.3} sent={} reachable={} delivered={} no_route={} switches={} losses={} gains={} interrupted={} pending={pending} components={components} stable_ms={stable} recovered={samples} p50={median:?} p95={p95:?} recovery_ms={histogram:?}",
+        "mobility topology={topology:?} seed={seed} delivery={delivery:.2}% connected={connected:.2}% switches_per_pair_min={switches_per_min:.3} sent={} reachable={} delivered={} no_route={} switches={} losses={} gains={} interrupted={} pending={pending} components={components} stable_ms={stable} recovered={samples} p50={median:?} p95={p95:?} recovery_ms={histogram:?}",
         stats.attempted,
         stats.reachable,
         stats.delivered,
@@ -308,6 +311,26 @@ fn run(seed: u64) -> Result {
     {
         return Err("invalid probe counts".into());
     }
+    Ok(Measurement {
+        sent: stats.attempted,
+        reachable: stats.reachable,
+        delivered: stats.delivered,
+        p95,
+        connected,
+    })
+}
+
+#[test]
+fn hundred_nodes_compare_walk() -> Result {
+    comparison::compare(0, |seed, peering| {
+        let stats = measure(seed, peering)?;
+        Ok((stats.sent, stats.reachable))
+    })
+}
+
+fn run(seed: u64) -> Result {
+    let stats = measure(seed, comparison::profile(messaging_sim::Topology::Adaptive))?;
+    let Measurement { p95, connected, .. } = stats;
     // Regression limits apply to these traces, not to arbitrary partitions.
     // The original walks delivered 34% to connected peers and needed 18 s
     // at P95. Require two of three probes and repair inside one dead interval.

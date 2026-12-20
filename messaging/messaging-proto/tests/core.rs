@@ -29,7 +29,8 @@ const PEERING: PeeringConfig = PeeringConfig {
     backoff_max_ms: 4_000,
     probe_max_ms: 2_000,
     select_hold_ms: 200,
-    adaptive: false,
+    topology: messaging_proto::Topology::Fixed,
+    fast_contacts: false,
     max_neighbors: 2,
     stable_link_ms: 3_000,
 };

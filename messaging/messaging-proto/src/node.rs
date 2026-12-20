@@ -92,7 +92,7 @@ pub(crate) struct Node {
     key: Arc<NodeKey>,
     members: Membership,
     config: Config,
-    adaptive: bool,
+    fast_contacts: bool,
     run: Run,
     links: Links,
     lsdb: BTreeMap<NodeId, Entry>,
@@ -119,9 +119,9 @@ pub(crate) struct Node {
     overfull: BTreeSet<NodeId>,
 }
 
-fn heartbeat(config: Config, adaptive: bool) -> u64 {
+fn heartbeat(config: Config, fast_contacts: bool) -> u64 {
     let base = config.hello_interval_ms;
-    if adaptive {
+    if fast_contacts {
         base.div_ceil(10).max(50).min(base)
     } else {
         base
@@ -133,14 +133,20 @@ impl Node {
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
-        adaptive: bool,
+        fast_contacts: bool,
         started_ms: u64,
         run: Run,
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         Ok(Self::fresh(
-            key, members, config, adaptive, started_ms, run, now,
+            key,
+            members,
+            config,
+            fast_contacts,
+            started_ms,
+            run,
+            now,
         ))
     }
 
@@ -150,7 +156,7 @@ impl Node {
             Arc::clone(&self.key),
             self.members.clone(),
             self.config,
-            self.adaptive,
+            self.fast_contacts,
             started_ms,
             run,
             now,
@@ -164,7 +170,7 @@ impl Node {
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
-        adaptive: bool,
+        fast_contacts: bool,
         started_ms: u64,
         run: Run,
         now: Time,
@@ -174,13 +180,13 @@ impl Node {
             key,
             members,
             config,
-            adaptive,
+            fast_contacts,
             run,
             links: Links::default(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
-            next_hello: now.plus_millis(heartbeat(config, adaptive)),
+            next_hello: now.plus_millis(heartbeat(config, fast_contacts)),
             next_refresh: now,
             last_originated: now,
             origination_pending: false,
@@ -358,8 +364,8 @@ impl Node {
             });
         }
         if now >= self.next_hello {
-            let period = heartbeat(self.config, self.adaptive);
-            if self.adaptive {
+            let period = heartbeat(self.config, self.fast_contacts);
+            if self.fast_contacts {
                 peers = peers.max(self.links.review_contacts(now, period.saturating_mul(4)));
             }
             self.links.owe_hellos();
@@ -371,7 +377,7 @@ impl Node {
         }
 
         let due = self.origination_pending && now >= self.holddown_ends();
-        if due && self.adaptive && !self.statement_changed() {
+        if due && self.fast_contacts && !self.statement_changed() {
             self.origination_pending = false;
         }
         if now >= self.next_refresh || (due && self.origination_pending) {
@@ -568,7 +574,7 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.links.hear(link, hello.heard, self.adaptive) else {
+        let Some(heard) = self.links.hear(link, hello.heard, self.fast_contacts) else {
             return;
         };
         if heard.came_up
@@ -782,7 +788,7 @@ impl Node {
 
     fn neighbors(&self) -> NeighborList {
         let mut neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
-        if self.adaptive {
+        if self.fast_contacts {
             for peer in self
                 .links
                 .up_peers()
@@ -810,7 +816,7 @@ impl Node {
         };
         self.flood(now, &entry, None);
         self.next_refresh =
-            if self.adaptive && now >= self.next_refresh && !self.statement_changed() {
+            if self.fast_contacts && now >= self.next_refresh && !self.statement_changed() {
                 self.refresh.next(now)
             } else {
                 now.plus_millis(self.config.lsa_refresh_ms)
@@ -865,7 +871,7 @@ impl Node {
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
             |peer| self.links.is_up(*peer),
-            self.adaptive.then_some(&self.routes),
+            self.fast_contacts.then_some(&self.routes),
         );
     }
 

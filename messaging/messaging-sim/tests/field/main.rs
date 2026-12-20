@@ -4,6 +4,8 @@
 //! and failure streams. The final 180 s budget has fixed geometry and no
 //! fading. Final in-flight messages first drain under loss for 1 s.
 //! Metrics exclude these intervals and the initial 45 s warm-up.
+#[path = "../support/comparison.rs"]
+mod comparison;
 mod medium;
 mod metrics;
 mod motion;
@@ -105,17 +107,9 @@ fn settle(s: &mut Sim, g: &Graph, traffic: &mut Workload) -> Result<u64> {
     .into())
 }
 
-fn network(c: Case) -> Result<(Sim, usize)> {
+fn network(c: Case, peering: PeeringConfig) -> Result<(Sim, usize)> {
     let n = usize::from(c.count) + 1;
-    let mut s = Sim::with_peering(
-        c.seed,
-        n,
-        Config::default(),
-        PeeringConfig {
-            adaptive: true,
-            ..PeeringConfig::default()
-        },
-    )?;
+    let mut s = Sim::with_peering(c.seed, n, Config::default(), peering)?;
     let air = s.add_radio(c.seed ^ 0x641a, NonZeroU64::new(c.rate).ok_or("rate")?, 2);
     for i in 0..n {
         s.attach(i, air);
@@ -124,7 +118,34 @@ fn network(c: Case) -> Result<(Sim, usize)> {
 }
 
 fn run(c: Case) -> Result {
-    let (mut s, air) = network(c)?;
+    measure(
+        c,
+        comparison::profile(messaging_sim::Topology::Adaptive),
+        |key, traffic| {
+            if c.count == 100 && c.steps == 1200 {
+                traffic.check_moving(key, c.pattern == Pattern::Groups, usize::from(c.count))?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn hundred_nodes_compare_field() -> Result {
+    comparison::compare(87, |seed, peering| {
+        measure(Case::field(Pattern::Correlated, seed), peering, |_, _| {
+            Ok(())
+        })
+    })
+}
+
+fn measure(
+    c: Case,
+    peering: PeeringConfig,
+    validate: impl FnOnce(&str, &Workload) -> Result,
+) -> Result<Vec<(u64, u64)>> {
+    let (mut s, air) = network(c, peering)?;
     let n = s.len();
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
@@ -183,7 +204,10 @@ fn run(c: Case) -> Result {
         traffic.advance(&mut s, 50)?;
     }
     let end = s.traffic(air).ok_or("radio")?;
-    let key = format!("field {:?} seed={}", c.pattern, c.seed);
+    let key = format!(
+        "field {:?} topology={:?} seed={}",
+        c.pattern, peering.topology, c.seed
+    );
     writeln!(
         std::io::stderr(),
         "{key} count={} side={} speed={} range={} loss_permille={} rate_Bps={} steps={}",
@@ -203,9 +227,8 @@ fn run(c: Case) -> Result {
     let settled = settle(&mut s, &graph, &mut traffic)?;
     metrics.report(&key, start, end, settled, graph.groups)?;
     traffic.report(&key)?;
-    if c.count == 100 && c.steps == 1200 {
-        traffic.check_moving(&key, c.pattern == Pattern::Groups, usize::from(c.count))?;
-    }
+    let offered = traffic.offered();
+    validate(&key, &traffic)?;
     traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100
         && c.steps == 1200
@@ -214,7 +237,7 @@ fn run(c: Case) -> Result {
     {
         return Err("group separation and reunion were not exercised".into());
     }
-    Ok(())
+    Ok(offered)
 }
 
 macro_rules! flight {

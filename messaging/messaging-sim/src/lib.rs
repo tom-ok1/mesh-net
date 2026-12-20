@@ -13,7 +13,7 @@ use messaging_proto::{
 pub use messaging_proto::{
     ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
     MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestError, RequestId,
-    ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
+    ResponseToken, Run, SplitMix64, Time, Timeout, Topology, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 

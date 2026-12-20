@@ -3,6 +3,7 @@ mod connections;
 #[cfg(test)]
 mod tests;
 mod topology;
+pub use topology::Topology;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -33,7 +34,8 @@ pub struct PeeringConfig {
     pub probe_max_ms: u64,
     pub select_hold_ms: u64,
     pub max_neighbors: usize,
-    pub adaptive: bool,
+    pub topology: Topology,
+    pub fast_contacts: bool,
     pub stable_link_ms: u64,
 }
 
@@ -48,7 +50,8 @@ impl Default for PeeringConfig {
             backoff_max_ms: 30_000,
             probe_max_ms: 2_000,
             select_hold_ms: 1_000,
-            adaptive: false,
+            topology: Topology::Fixed,
+            fast_contacts: false,
             max_neighbors: 10,
             stable_link_ms: 10_000,
         }

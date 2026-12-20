@@ -6,7 +6,7 @@ use messaging_wire::{AddrList, NodeId};
 use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
 
 use super::announcements::{Accepted, Known};
-use super::topology::{FULL_MESH_DEGREE, Graph, rank};
+
 use super::{Dial, DialFailure, DialTarget, LinkKind, PeeringConfig, PeeringOutput, StaticId};
 use crate::node::{Link, LinkId, Links};
 use crate::rng::SplitMix64;
@@ -83,11 +83,7 @@ impl Connections {
     }
 
     fn limit(&self) -> usize {
-        if self.config.adaptive {
-            messaging_wire::MAX_NEIGHBORS
-        } else {
-            self.config.max_neighbors
-        }
+        self.config.topology.limit(self.config.max_neighbors)
     }
 
     pub(super) fn review(
@@ -97,17 +93,17 @@ impl Connections {
         known: &Known,
         outputs: &mut VecDeque<PeeringOutput>,
     ) {
-        if !self.config.adaptive || now < self.review_at {
+        if !self.config.topology.periodic() || now < self.review_at {
             return;
         }
         self.review_at = now.plus_millis(self.rng.jittered(1000));
-        let graph = Graph::new(node);
-        let sparse = known.peers().count() <= FULL_MESH_DEGREE;
+        let Some(review) = self.config.topology.review(node, known.peers().count()) else {
+            return;
+        };
         let mut votes = Vec::new();
         for (id, link) in self.linked(node.links()) {
             let peer = link.peer;
-            let release = !sparse
-                && link.is_two_way()
+            let release = link.is_two_way()
                 && link
                     .adjacent_at
                     .is_some_and(|at| now.millis_since(at) >= self.config.stable_link_ms)
@@ -117,7 +113,7 @@ impl Connections {
                     .filter(|(_, l)| l.peer == peer)
                     .count()
                     == 1
-                && graph.protected(peer);
+                && review.redundant(peer);
             let consent = link
                 .release_received
                 .is_some_and(|at| now.millis_since(at) < node.vote_lifetime());
@@ -135,16 +131,16 @@ impl Connections {
                         .get(&target)
                         .is_some_and(|s| s.next_attempt <= now)
                     && self.dialable(*peer, known, node.links()).next().is_some()
-                    && (sparse || !graph.protected(*peer))
+                    && !review.redundant(*peer)
             })
             .min_by_key(|peer| {
-                (
+                review.priority(
+                    *peer,
                     self.targets
                         .get(&DialTarget::Peer(*peer))
                         .is_some_and(|s| s.failed.is_some()),
                     node.next_hop(*peer).is_some(),
-                    self.tried.get(peer),
-                    rank(self.me, *peer),
+                    self.tried.get(peer).copied(),
                 )
             });
         for (id, release, consent) in votes {
@@ -375,7 +371,7 @@ impl Connections {
                 attachment,
                 addr,
             }));
-            if self.config.adaptive && self.selected == Some(peer) {
+            if self.config.topology.periodic() && self.selected == Some(peer) {
                 self.selected = None;
                 self.tried.insert(peer, now);
             }
@@ -393,12 +389,13 @@ impl Connections {
         self.targets
             .iter()
             .take_while(|(target, _)| {
-                !self.config.adaptive || matches!(target, DialTarget::Static(_))
+                !self.config.topology.periodic() || matches!(target, DialTarget::Static(_))
             })
             .filter(|(target, _)| self.can_dial(**target, known, links))
             .map(|(_, schedule)| schedule.next_attempt)
             .chain(
-                (self.config.adaptive && known.peers().next().is_some()).then_some(self.review_at),
+                (self.config.topology.periodic() && known.peers().next().is_some())
+                    .then_some(self.review_at),
             )
             .min()
     }
@@ -530,7 +527,8 @@ impl Connections {
                 .then_some(CandidateState::Linked);
         };
         let linked = self.is_linked(links, peer);
-        if !linked && !continuing && self.config.adaptive && self.selected != Some(peer) {
+        if !linked && !continuing && self.config.topology.periodic() && self.selected != Some(peer)
+        {
             return Some(CandidateState::NotSelected);
         }
         if self.dialable(peer, known, links).next().is_none() {
@@ -573,7 +571,7 @@ impl Connections {
         };
         let floor = to_peer().map(|(_, link)| link.preference).max();
         let first = floor.is_none()
-            && (self.config.adaptive || self.me < peer)
+            && self.config.topology.initiates(self.me, peer)
             && !self.last_reached.values().any(|reached| *reached == peer);
         known
             .addresses(peer)
