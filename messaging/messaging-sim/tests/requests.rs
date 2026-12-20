@@ -24,9 +24,12 @@ fn run_answering(sim: &mut Sim, ms: u64) -> TestResult {
         {
             let mut reply = b"re:".to_vec();
             reply.extend_from_slice(payload);
-            match sim.respond(arrival.node, *token, &reply) {
+            match sim
+                .claim_reply(arrival.node, *token)
+                .and_then(|h| sim.respond(arrival.node, h, &reply))
+            {
                 Ok(()) => {}
-                Err(e) if e.downcast_ref::<MessageError>().is_some() => {}
+                Err(e) if e.downcast_ref::<messaging_proto::ReplyError>().is_some() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -999,10 +1002,10 @@ fn a_response_to_an_untrusted_node_fails_at_once() -> TestResult {
     let (mut sim, _) = line(61, 2)?;
     let stranger = NodeId::from_raw(0xab);
     let token = ResponseToken::new(stranger, RequestId::from_raw(1), None);
-    let err = sim.respond(0, token, b"x").err().ok_or("accepted")?;
+    let err = sim.claim_reply(0, token).err().ok_or("accepted")?;
     assert_eq!(
-        err.downcast_ref::<MessageError>(),
-        Some(&MessageError::NotFound(stranger))
+        err.downcast_ref::<messaging_proto::ReplyError>(),
+        Some(&messaging_proto::ReplyError::Unavailable)
     );
     Ok(())
 }
@@ -1088,7 +1091,8 @@ fn next_delivery_returns_every_event_once_in_order_whatever_caused_it() -> TestR
             })
         })
         .ok_or("no request reached 2")?;
-    sim.respond(2, token, b"answer")?;
+    let handle = sim.claim_reply(2, token)?;
+    sim.respond(2, handle, b"answer")?;
     sim.notify(1, 1, None, b"to itself")?;
     sim.request(2, 2, None, b"to itself", 1_000)?;
     sim.restart(1)?;

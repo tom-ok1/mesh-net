@@ -768,7 +768,8 @@ fn messages_across_parallel_links_are_handed_over_once() -> Result<(), String> {
             })
             .collect();
         assert_eq!(tokens.len(), 1, "seed {seed}");
-        at(seed, sim.respond(2, tokens[0], b"r"))?;
+        let handle = at(seed, sim.claim_reply(2, tokens[0]))?;
+        at(seed, sim.respond(2, handle, b"r"))?;
         at(seed, sim.run_for(200))?;
         let answered = sim
             .events(0)
@@ -1079,7 +1080,9 @@ fn requests_over_the_selected_link_are_answered_while_a_second_link_to_the_peer_
         let answer = |sim: &mut Sim, until| -> TestResult {
             while let Some(arrival) = sim.next_delivery(until)? {
                 if let Event::Request { token, .. } = &arrival.event {
-                    let _ = sim.respond(arrival.node, *token, b"done");
+                    let _ = sim
+                        .claim_reply(arrival.node, *token)
+                        .and_then(|h| sim.respond(arrival.node, h, b"done"));
                 }
             }
             Ok(())

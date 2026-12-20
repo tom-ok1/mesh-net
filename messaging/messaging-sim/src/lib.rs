@@ -1150,24 +1150,9 @@ impl Sim {
         &mut self,
         at: usize,
         token: ResponseToken,
-        scope: u64,
     ) -> Result<messaging_proto::ReplyHandle, Box<dyn std::error::Error>> {
         let now = self.now;
-        let result = self.node_mut(at)?.claim_reply(now, token, scope);
-        self.drain(at);
-        Ok(result?)
-    }
-
-    pub fn respond_once(
-        &mut self,
-        at: usize,
-        handle: messaging_proto::ReplyHandle,
-        payload: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = self.now;
-        let result = self
-            .node_mut(at)?
-            .respond_once(now, handle, Payload::new(payload.to_vec())?);
+        let result = self.node_mut(at)?.claim_reply(now, token);
         self.drain(at);
         Ok(result?)
     }
@@ -1175,7 +1160,7 @@ impl Sim {
     pub fn close_reply_scope(
         &mut self,
         at: usize,
-        scope: u64,
+        scope: &messaging_proto::ResponseScope,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = self.now;
@@ -1188,14 +1173,14 @@ impl Sim {
     pub fn respond(
         &mut self,
         at: usize,
-        token: ResponseToken,
+        handle: messaging_proto::ReplyHandle,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = Payload::new(payload.to_vec())?;
         let now = self.now;
-        self.node_mut(at)?.respond(now, token, payload)?;
+        let result = self.node_mut(at)?.respond(now, handle, payload);
         self.drain(at);
-        Ok(())
+        Ok(result?)
     }
 
     pub fn open_channel(

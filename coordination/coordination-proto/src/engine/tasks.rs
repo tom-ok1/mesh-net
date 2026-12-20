@@ -2,7 +2,7 @@ use super::{
     AgentSessionId, Create, Effects, EntityId, Event, Output, TaskId, TaskKey, TaskKind, TaskState,
     TaskView, Time, millis,
 };
-use model::{NodeId, RequestError, RequestId, ResponseToken};
+use model::{NodeId, ReplyHandle, RequestError, RequestId};
 use prost::Message;
 use std::collections::BTreeMap;
 mod author;
@@ -139,7 +139,7 @@ impl Effects {
     pub(super) fn delivered(&mut self, call: CallId, result: Result<(), Fault>) {
         self.outputs.push_back(Output::Delivered { call, result });
     }
-    pub(super) fn reply(&mut self, token: ResponseToken, result: Result<u64, Fault>) {
+    pub(super) fn reply(&mut self, token: ReplyHandle, result: Result<u64, Fault>) {
         self.outputs.push_back(Output::Respond {
             token,
             payload: Response::from(result).encode_to_vec(),

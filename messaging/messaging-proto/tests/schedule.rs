@@ -303,7 +303,7 @@ fn a_relayed_copy_replaces_the_waiting_copy_of_its_request() -> TestResult {
     Ok(())
 }
 
-/// S4, S9: a response replaces a waiting response to the same request.
+/// S4, S9: a replay replaces a waiting copy of the same response to the same request.
 #[test]
 fn a_response_replaces_the_waiting_response() -> TestResult {
     let mut h = Harness::star(2, config(), &[])?;
@@ -320,7 +320,7 @@ fn a_response_replaces_the_waiting_response() -> TestResult {
         payload: payload(b"ask"),
     };
     h.node
-        .receive(h.now, link(1), &Frame::Data(request).encode());
+        .receive(h.now, link(1), &Frame::Data(request.clone()).encode());
     let token = h
         .outputs()
         .into_iter()
@@ -330,14 +330,19 @@ fn a_response_replaces_the_waiting_response() -> TestResult {
         })
         .ok_or("the request was not handed over")?;
     h.node.respond(h.now, token, payload(b"old"))?;
-    h.node.respond(h.now, token, payload(b"new"))?;
+    assert_eq!(
+        h.node.respond(h.now, token, payload(b"new")),
+        Err(model::ReplyError::Unavailable)
+    );
+    h.node
+        .receive(h.now, link(1), &Frame::Data(request).encode());
     assert_eq!(h.node.counters().responses_replaced, 1);
     let sent = datas(&h.take_all(1)?);
     assert_eq!(
         sent.iter()
             .map(|d| (d.class, d.payload.as_bytes().to_vec()))
             .collect::<Vec<_>>(),
-        [(Class::Response(id), b"new".to_vec())]
+        [(Class::Response(id), b"old".to_vec())]
     );
     Ok(())
 }
@@ -761,7 +766,7 @@ fn a_replaced_response_names_its_request_and_its_peer() -> TestResult {
         payload: payload(b"ask"),
     };
     h.node
-        .receive(h.now, link(1), &Frame::Data(request).encode());
+        .receive(h.now, link(1), &Frame::Data(request.clone()).encode());
     let token = h
         .outputs()
         .into_iter()
@@ -771,7 +776,12 @@ fn a_replaced_response_names_its_request_and_its_peer() -> TestResult {
         })
         .ok_or("the request was not handed over")?;
     h.node.respond(h.now, token, payload(b"old"))?;
-    h.node.respond(h.now, token, payload(b"new"))?;
+    assert_eq!(
+        h.node.respond(h.now, token, payload(b"new")),
+        Err(model::ReplyError::Unavailable)
+    );
+    h.node
+        .receive(h.now, link(1), &Frame::Data(request).encode());
     assert_eq!(
         diagnostics(&h.outputs()),
         [Diagnostic::ResponseReplaced {

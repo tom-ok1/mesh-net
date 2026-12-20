@@ -82,7 +82,7 @@ impl ResponseToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Event {
+pub enum Event<R = ResponseToken> {
     Published {
         origin: NodeId,
         topic: Topic,
@@ -91,7 +91,7 @@ pub enum Event {
     Request {
         claimed: NodeId,
         channel: Option<ChannelId>,
-        token: ResponseToken,
+        token: R,
         remaining: Duration,
         payload: Vec<u8>,
     },
@@ -114,4 +114,53 @@ pub enum Event {
         peer: NodeId,
         channel: ChannelId,
     },
+}
+
+impl Event {
+    pub fn bind<R, E>(
+        self,
+        bind: impl FnOnce(ResponseToken) -> Result<R, E>,
+    ) -> Result<Event<R>, E> {
+        Ok(match self {
+            Self::Request {
+                claimed,
+                channel,
+                token,
+                remaining,
+                payload,
+            } => Event::Request {
+                claimed,
+                channel,
+                token: bind(token)?,
+                remaining,
+                payload,
+            },
+            Self::Published {
+                origin,
+                topic,
+                payload,
+            } => Event::Published {
+                origin,
+                topic,
+                payload,
+            },
+            Self::Notification {
+                claimed,
+                channel,
+                payload,
+            } => Event::Notification {
+                claimed,
+                channel,
+                payload,
+            },
+            Self::Answered { request, payload } => Event::Answered { request, payload },
+            Self::TimedOut { request } => Event::TimedOut { request },
+            Self::Unreachable(n) => Event::Unreachable(n),
+            Self::Reachable(n) => Event::Reachable(n),
+            Self::Restarted(n) => Event::Restarted(n),
+            Self::ChannelPeerRestarted { peer, channel } => {
+                Event::ChannelPeerRestarted { peer, channel }
+            }
+        })
+    }
 }

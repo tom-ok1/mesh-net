@@ -455,7 +455,7 @@ async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult
                 else {
                     return Err("no offer".into());
                 };
-                request.respond(true.into()).await?;
+                request.send(true.into()).await?;
                 server
                     .report(
                         task.author,

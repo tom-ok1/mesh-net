@@ -3,9 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::{
-    ChannelId, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, ResponseToken, Topic,
-};
+use crate::{ChannelId, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, Topic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -170,7 +168,6 @@ pub enum RequestError {
     ChannelNotOpen { peer: NodeId, channel: ChannelId },
     TooManyChannels,
     ResponseCacheFull,
-    ReplyClaimed,
     PayloadTooLarge,
     TooManySubscriptions,
 }
@@ -183,9 +180,8 @@ impl fmt::Display for RequestError {
             RequestError::ChannelNotOpen { peer, channel } => {
                 write!(f, "channel {channel} toward {peer} is not open")
             }
-            RequestError::ReplyClaimed => f.write_str("response reserved for a one-shot reply"),
             RequestError::ResponseCacheFull => {
-                f.write_str("replacement response exceeds the reply cache budget")
+                f.write_str("response exceeds the reply cache budget")
             }
             RequestError::TooManyChannels => {
                 f.write_str("the node holds as many open channels as it may")
@@ -222,7 +218,9 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-pub type NextEvent<'a> = Pin<Box<dyn Future<Output = Result<Event, RuntimeError>> + Send + 'a>>;
+pub type IncomingEvent = Event<crate::ReplyHandle>;
+pub type NextEvent<'a> =
+    Pin<Box<dyn Future<Output = Result<IncomingEvent, RuntimeError>> + Send + 'a>>;
 
 pub trait Messaging: Send {
     fn node_id(&self) -> NodeId;
@@ -244,21 +242,19 @@ pub trait Messaging: Send {
         payload: Vec<u8>,
     ) -> Result<(), RequestError>;
 
-    fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError>;
+    fn response_remaining(&self, handle: &crate::ReplyHandle) -> Duration;
 
-    fn claim_reply(
-        &mut self,
-        token: ResponseToken,
-        scope: u64,
-    ) -> Result<crate::ReplyHandle, crate::ReplyError>;
-
-    fn respond_once(
+    fn respond(
         &mut self,
         handle: crate::ReplyHandle,
         payload: Vec<u8>,
     ) -> Result<(), crate::ReplyError>;
 
-    fn close_reply_scope(&mut self, scope: u64, payload: Vec<u8>);
+    fn close_reply_scope(
+        &mut self,
+        scope: &crate::ResponseScope,
+        payload: Vec<u8>,
+    ) -> Result<(), crate::ReplyError>;
 
     fn open_channel(&mut self, peer: NodeId, channel: ChannelId) -> Result<(), RequestError>;
 

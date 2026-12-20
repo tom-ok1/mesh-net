@@ -15,6 +15,7 @@ struct Key {
 
 #[derive(Debug)]
 struct Entry {
+    deadline: Time,
     grant: Option<model::ReplyGrant>,
     channel: Option<ChannelStamp>,
     request: Vec<u8>,
@@ -97,6 +98,7 @@ impl IncomingRequests {
         self.entries.insert(
             key,
             Entry {
+                deadline,
                 channel: data.channel,
                 request: bytes.to_vec(),
                 response: None,
@@ -109,7 +111,7 @@ impl IncomingRequests {
     pub(super) fn grant(
         &mut self,
         token: ResponseToken,
-    ) -> Result<&mut Option<model::ReplyGrant>, model::ReplyError> {
+    ) -> Result<(&mut Option<model::ReplyGrant>, Time), model::ReplyError> {
         let key = Key {
             source: token.claimed(),
             id: token.request(),
@@ -121,22 +123,17 @@ impl IncomingRequests {
         if entry.channel.map(|stamp| stamp.id) != token.channel() || entry.response.is_some() {
             return Err(model::ReplyError::Unavailable);
         }
-        Ok(&mut entry.grant)
+        Ok((&mut entry.grant, entry.deadline))
     }
 
-    pub(super) fn protected(&self, token: ResponseToken) -> bool {
-        let key = Key {
-            source: token.claimed(),
-            id: token.request(),
-        };
-        self.entries.get(&key).is_some_and(|e| e.grant.is_some())
-    }
-
-    pub(super) fn outstanding(&self, scope: u64) -> impl Iterator<Item = ResponseToken> + '_ {
+    pub(super) fn outstanding<'a>(
+        &'a self,
+        scope: &'a model::ResponseScope,
+    ) -> impl Iterator<Item = ResponseToken> + 'a {
         self.entries
             .iter()
             .filter(move |(_, e)| {
-                e.response.is_none() && e.grant.as_ref().is_some_and(|g| g.scope() == scope)
+                e.response.is_none() && e.grant.as_ref().is_some_and(|g| g.belongs_to(scope))
             })
             .map(|(k, e)| ResponseToken::new(k.source, k.id, e.channel.map(|stamp| stamp.id)))
     }

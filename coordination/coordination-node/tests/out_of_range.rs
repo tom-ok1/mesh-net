@@ -136,7 +136,7 @@ async fn offered(server: &mut coordination_node::RawServer, within: Duration) ->
             task,
             reply: request,
         } => {
-            request.respond(true.into()).await.ok()?;
+            request.send(true.into()).await.ok()?;
             Some(task)
         }
         _ => None,

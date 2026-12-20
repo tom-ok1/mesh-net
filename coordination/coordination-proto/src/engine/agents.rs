@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::{PublishError, TaskView, Time};
 use crate::types::{EntityId, TaskId, TaskKind};
-use model::ResponseToken;
+use model::ReplyHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
@@ -39,7 +39,7 @@ pub(super) struct Agents {
 #[derive(Debug, PartialEq, Eq)]
 pub struct AgentRequest {
     pub(super) session: AgentSessionId,
-    pub(super) token: Option<ResponseToken>,
+    pub(super) token: Option<ReplyHandle>,
     pub(super) deadline: Time,
 }
 impl AgentRequest {
@@ -47,15 +47,11 @@ impl AgentRequest {
     pub fn deadline(&self) -> Time {
         self.deadline
     }
-    #[must_use]
-    pub fn into_token(self) -> Option<ResponseToken> {
+    pub fn attach(&mut self, scope: &model::ResponseScope) -> Result<(), model::ReplyError> {
         self.token
-    }
-}
-impl AgentSessionId {
-    #[must_use]
-    pub fn reply_scope(&self) -> u64 {
-        self.generation
+            .as_mut()
+            .ok_or(model::ReplyError::Unavailable)?
+            .attach(scope)
     }
 }
 impl Agents {

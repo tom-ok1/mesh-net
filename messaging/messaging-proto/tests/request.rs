@@ -557,11 +557,13 @@ fn every_copy_of_a_request_is_handed_over() -> TestResult {
     let out = h.deliver(1, retry);
     assert!(events(&out).is_empty());
     assert_eq!(sent(&out), first);
-    h.node.respond(h.now, token, payload(b"new answer"))?;
-    let replacement = sent(&h.drain());
-    assert_eq!(replacement[0].1.payload, payload(b"new answer"));
+    assert_eq!(
+        h.node.respond(h.now, token, payload(b"new answer")),
+        Err(model::ReplyError::Unavailable)
+    );
+    assert!(sent(&h.drain()).is_empty());
     let retry = incoming(&h, 1, 7, 2_000, b"again");
-    assert_eq!(sent(&h.deliver(1, retry)), replacement);
+    assert_eq!(sent(&h.deliver(1, retry)), first);
     Ok(())
 }
 
@@ -707,12 +709,12 @@ fn respond_without_a_route_fails_no_route() -> TestResult {
     let token = ResponseToken::new(h.id(2), RequestId::from_raw(4), None);
     assert_eq!(
         h.node.respond(h.now, token, payload(b"x")),
-        Err(MessageError::NoRoute(h.id(2)))
+        Err(model::ReplyError::Expired)
     );
     let untrusted = ResponseToken::new(stranger(), RequestId::from_raw(4), None);
     assert_eq!(
         h.node.respond(h.now, untrusted, payload(b"x")),
-        Err(MessageError::NotFound(stranger()))
+        Err(model::ReplyError::Unavailable)
     );
     Ok(())
 }
@@ -1004,10 +1006,7 @@ fn an_answer_cached_while_unrouted_survives_healing_and_expires_at_the_first_dea
     let first = incoming(&h, 1, 9, 500, b"q");
     assert_eq!(events(&h.deliver(1, first)).len(), 1);
     h.link_down(1);
-    assert_eq!(
-        h.node.respond(h.now, token, payload(b"reply")),
-        Err(MessageError::NoRoute(h.id(1)))
-    );
+    assert_eq!(h.node.respond(h.now, token, payload(b"reply")), Ok(()));
     h.advance(200);
     h.connect(3, 1);
     let foreign = incoming(&h, 2, 9, 500, b"q");
@@ -1050,7 +1049,7 @@ fn a_full_incoming_reply_budget_blocks_new_work_but_never_forgets_live_requests(
     assert_eq!(
         h.node
             .respond(h.now, token, payload(&vec![0; MAX_PAYLOAD_LEN])),
-        Err(MessageError::ResponseCacheFull)
+        Err(model::ReplyError::Unavailable)
     );
     let replay = sent(&h.deliver(1, first));
     assert_eq!(replay.len(), 1);
@@ -1102,29 +1101,33 @@ fn one_shot_reply_survives_partition_and_cannot_be_replaced() -> TestResult {
     let mut h = Harness::new(2)?;
     h.connect(1, 1);
     let token = offer(&mut h, 9)?;
-    let handle = h.node.core.claim_reply(h.now, token, 7)?;
+    let scope = model::ResponseScope::default();
+    let mut handle = h.node.core.claim_reply(h.now, token)?;
+    handle.attach(&scope)?;
     assert!(matches!(
-        h.node.core.claim_reply(h.now, token, 8),
+        h.node.core.claim_reply(h.now, token),
         Err(model::ReplyError::Unavailable)
     ));
     assert_eq!(
         h.node.respond(h.now, token, payload(b"early")),
-        Err(MessageError::ReplyClaimed)
+        Err(model::ReplyError::Unavailable)
     );
     let duplicate = incoming(&h, 1, 9, 500, b"q");
     let out = h.deliver(1, duplicate);
     assert!(events(&out).is_empty());
     assert!(sent(&out).is_empty());
     h.link_down(1);
-    h.node.core.respond_once(h.now, handle, payload(b"yes"))?;
-    h.node.core.close_reply_scope(h.now, 7, &payload(b"closed"));
+    h.node.core.respond(h.now, handle, payload(b"yes"))?;
+    h.node
+        .core
+        .close_reply_scope(h.now, &scope, &payload(b"closed"));
     h.connect(2, 1);
     assert_eq!(
         h.node.respond(h.now, token, payload(b"late")),
-        Err(MessageError::ReplyClaimed)
+        Err(model::ReplyError::Unavailable)
     );
     assert!(matches!(
-        h.node.core.claim_reply(h.now, token, 7),
+        h.node.core.claim_reply(h.now, token),
         Err(model::ReplyError::Unavailable)
     ));
     let retry = incoming(&h, 1, 9, 500, b"q");
@@ -1143,29 +1146,29 @@ fn one_shot_reply_rejects_expiry_id_reuse_and_foreign_cores() -> TestResult {
         peer.connect(1, 1);
     }
     let token = offer(&mut h, 1)?;
-    let expired = h.node.core.claim_reply(h.now, token, 4)?;
+    let expired = h.node.core.claim_reply(h.now, token)?;
     let token = offer(&mut h, 2)?;
-    let old = h.node.core.claim_reply(h.now, token, 4)?;
+    let old = h.node.core.claim_reply(h.now, token)?;
     assert_eq!(
         h.node
             .core
-            .respond_once(h.now.plus_millis(500), expired, payload(b"late")),
+            .respond(h.now.plus_millis(500), expired, payload(b"late")),
         Err(model::ReplyError::Expired)
     );
     h.now = h.now.plus_millis(500);
     let token = offer(&mut h, 2)?;
-    let new = h.node.core.claim_reply(h.now, token, 4)?;
+    let new = h.node.core.claim_reply(h.now, token)?;
     let foreign = offer(&mut other, 2)?;
-    let wrong = other.node.core.claim_reply(other.now, foreign, 4)?;
-    let (_, forged) = model::ReplyGrant::issue(token, 4);
+    let wrong = other.node.core.claim_reply(other.now, foreign)?;
+    let (_, forged) = model::ReplyGrant::issue(token, u64::MAX);
     for handle in [old, wrong, forged] {
         assert_eq!(
-            h.node.core.respond_once(h.now, handle, payload(b"wrong")),
+            h.node.core.respond(h.now, handle, payload(b"wrong")),
             Err(model::ReplyError::Unavailable)
         );
         assert!(sent(&h.drain()).is_empty());
     }
-    h.node.core.respond_once(h.now, new, payload(b"new"))?;
+    h.node.core.respond(h.now, new, payload(b"new"))?;
     assert_eq!(sent(&h.drain())[0].1.payload, payload(b"new"));
     Ok(())
 }
@@ -1177,17 +1180,23 @@ fn one_shot_reply_scope_closes_only_outstanding_requests_including_self() -> Tes
     let me = h.me();
     let id = h.node.request(h.now, me, None, payload(b"self"), 500)?;
     let local = ResponseToken::new(me, id, None);
-    let local_reply = h.node.core.claim_reply(h.now, local, 1)?;
+    let scope = model::ResponseScope::default();
+    let mut local_reply = h.node.core.claim_reply(h.now, local)?;
+    local_reply.attach(&scope)?;
     assert_eq!(
         h.node.respond(h.now, local, payload(b"skip")),
-        Err(MessageError::ReplyClaimed)
+        Err(model::ReplyError::Unavailable)
     );
     h.drain();
     let token = offer(&mut h, 2)?;
-    let remote = h.node.core.claim_reply(h.now, token, 1)?;
+    let mut remote = h.node.core.claim_reply(h.now, token)?;
+    remote.attach(&scope)?;
     let token = offer(&mut h, 3)?;
-    let live = h.node.core.claim_reply(h.now, token, 2)?;
-    h.node.core.close_reply_scope(h.now, 1, &payload(b"closed"));
+    let mut live = h.node.core.claim_reply(h.now, token)?;
+    live.attach(&model::ResponseScope::default())?;
+    h.node
+        .core
+        .close_reply_scope(h.now, &scope, &payload(b"closed"));
     let out = h.drain();
     assert_eq!(
         events(&out),
@@ -1206,12 +1215,12 @@ fn one_shot_reply_scope_closes_only_outstanding_requests_including_self() -> Tes
         assert!(
             h.node
                 .core
-                .respond_once(h.now, handle, payload(b"late"))
+                .respond(h.now, handle, payload(b"late"))
                 .is_err()
         );
     }
     assert!(sent(&h.drain()).is_empty());
-    h.node.core.respond_once(h.now, live, payload(b"live"))?;
+    h.node.core.respond(h.now, live, payload(b"live"))?;
     assert_eq!(sent(&h.drain())[0].1.payload, payload(b"live"));
     Ok(())
 }

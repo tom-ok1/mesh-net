@@ -148,7 +148,7 @@ pub(crate) fn deliver(e: &mut Engine, now: u64, from: u8, q: &Request, budget: u
         Event::Request {
             claimed,
             channel: None,
-            token: ResponseToken::new(claimed, id(now), None),
+            token: model::ReplyGrant::issue(ResponseToken::new(claimed, id(now), None), u64::MAX).1,
             remaining: ms(budget),
             payload: q.encode_packet()?,
         },

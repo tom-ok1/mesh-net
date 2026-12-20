@@ -53,7 +53,7 @@ async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
             task,
             reply: request,
         }) => {
-            request.respond(true.into()).await?;
+            request.send(true.into()).await?;
             Ok(task)
         }
         other => Err(format!("expected an offer, got {other:?}").into()),
@@ -155,7 +155,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
                 return Err("cancel missing".into());
             };
             assert_eq!((author, id), (task.author, task.id));
-            request.respond(true.into()).await?;
+            request.send(true.into()).await?;
             Ok::<_, Box<dyn std::error::Error>>(())
         });
         reply?;
@@ -352,7 +352,7 @@ async fn pending_start_allows_publish_and_only_the_current_agent_can_reply() -> 
         assert_eq!(other_task.id,other_offer?.id);
         peer.report(other_task.author,other_task.id,TaskState::Done(Outcome::Ok),vec![]).await?;
         assert!(tokio::time::timeout(PROBE,&mut start).await.is_err());
-        request.respond(false.into()).await?;
+        request.send(false.into()).await?;
         assert_eq!(start.await,Err(Error::Task(Fault::Rejected)));
         assert!(m.tasks().await?.is_empty());
         drop(server);
@@ -408,7 +408,7 @@ async fn closing_serve_revokes_even_an_offer_held_by_another_future() -> TestRes
         let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
         replacement.publish(PUMP, LIFETIME, vec![]).await?;
         assert_eq!(
-            reply.respond(true.into()).await,
+            reply.send(true.into()).await,
             Err(Error::Task(Fault::Unavailable))
         );
         let (next, accepted) =

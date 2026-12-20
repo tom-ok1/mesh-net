@@ -45,8 +45,8 @@ struct Model {
     a: Engine,
     o: Engine,
     session: AgentSessionId,
-    requests: BTreeMap<u64, MessagingEvent>,
-    answers: BTreeMap<u64, MessagingEvent>,
+    requests: BTreeMap<u64, MessagingEvent<model::ReplyHandle>>,
+    answers: BTreeMap<u64, MessagingEvent<model::ReplyHandle>>,
     notes: Vec<MessagingEvent>,
     offers: usize,
     revision: u64,
@@ -168,7 +168,11 @@ impl Model {
                         MessagingEvent::Request {
                             claimed,
                             channel: None,
-                            token: ResponseToken::new(claimed, id, None),
+                            token: model::ReplyGrant::issue(
+                                ResponseToken::new(claimed, id, None),
+                                u64::MAX,
+                            )
+                            .1,
                             remaining: timeout,
                             payload,
                         },
@@ -176,7 +180,7 @@ impl Model {
                     prop_assert!(prev.is_none());
                 }
                 Output::Respond { token, payload } => {
-                    let request = token.request();
+                    let request = token.token().request();
                     let prev = self.answers.insert(
                         request.as_raw(),
                         MessagingEvent::Answered {
@@ -294,7 +298,8 @@ impl Model {
                 self.notes
                     .get(usize::from(b) % self.notes.len())
                     .ok_or_else(|| TestCaseError::fail("no note"))?
-                    .clone(),
+                    .clone()
+                    .bind(|_| Err(TestCaseError::fail("expected notification")))?,
             ),
             10 => self
                 .a

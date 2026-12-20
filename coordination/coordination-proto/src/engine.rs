@@ -222,7 +222,7 @@ impl Engine {
         self.effects.tally.bodies_undecodable(n);
     }
 
-    pub fn handle_event(&mut self, now: Time, event: MessagingEvent) {
+    pub fn handle_event(&mut self, now: Time, event: MessagingEvent<model::ReplyHandle>) {
         match event {
             MessagingEvent::Published {
                 origin,
@@ -237,16 +237,19 @@ impl Engine {
                 payload,
             } => {
                 if channel.is_none()
-                    && claimed == token.claimed()
+                    && claimed == token.token().claimed()
                     && let Some(q) = protocol::Request::decode_packet(&payload)
                 {
                     let op = q.op;
+                    let mut response = Some(token);
                     if let Err(err) = q
                         .incoming(claimed, self.me)
-                        .and_then(|input| self.route(now, remaining, token, input))
+                        .and_then(|input| self.route(now, remaining, &mut response, input))
                     {
                         self.effects.tally.task_drop(op);
-                        self.effects.reply(token, Err(err));
+                        if let Some(token) = response {
+                            self.effects.reply(token, Err(err));
+                        }
                     }
                 } else {
                     self.effects.diagnose(Diagnostic::Undecodable {
@@ -289,11 +292,11 @@ impl Engine {
         &mut self,
         now: Time,
         remaining: Duration,
-        token: model::ResponseToken,
+        response: &mut Option<model::ReplyHandle>,
         input: protocol::Incoming,
     ) -> Result<(), Fault> {
         use protocol::Incoming;
-        let author = token.claimed();
+        let author = response.as_ref().ok_or(Fault::Missing)?.token().claimed();
         if remaining.is_zero() {
             return Err(Fault::Timeout);
         }
@@ -302,7 +305,7 @@ impl Engine {
             Incoming::Done(q) => {
                 self.tasks
                     .author
-                    .report(&mut self.effects, now, author, q, Some(token));
+                    .report(&mut self.effects, now, author, q, response.take());
                 return Ok(());
             }
             Incoming::Start(create) => {
@@ -314,7 +317,7 @@ impl Engine {
                 let session = session.clone();
                 let request = AgentRequest {
                     session: session.clone(),
-                    token: Some(token),
+                    token: response.take(),
                     deadline,
                 };
                 (
@@ -352,7 +355,7 @@ impl Engine {
                 let session = session.clone();
                 let request = AgentRequest {
                     session: session.clone(),
-                    token: Some(token),
+                    token: response.take(),
                     deadline,
                 };
                 (
@@ -518,16 +521,6 @@ impl Engine {
     pub fn cancel(&mut self, now: Time, call: CallId, key: TaskKey) {
         self.tasks.author.cancel(&mut self.effects, now, call, key);
     }
-    pub fn agent_response(
-        &self,
-        session: &AgentSessionId,
-        decision: AgentDecision,
-    ) -> Result<Vec<u8>, Fault> {
-        if !self.agents.current(session) {
-            return Err(Fault::Unavailable);
-        }
-        Ok(protocol::Response::from(decision.result(session)).encode_to_vec())
-    }
     pub fn agent_reply(
         &mut self,
         now: Time,
@@ -535,6 +528,19 @@ impl Engine {
         request: &mut AgentRequest,
         decision: impl Into<AgentDecision>,
     ) -> Result<(), Fault> {
+        let (token, payload) = self.decide(now, session, request, decision.into())?;
+        self.effects
+            .outputs
+            .push_back(Output::Respond { token, payload });
+        Ok(())
+    }
+    pub fn decide(
+        &mut self,
+        now: Time,
+        session: &AgentSessionId,
+        request: &mut AgentRequest,
+        decision: AgentDecision,
+    ) -> Result<(model::ReplyHandle, Vec<u8>), Fault> {
         if !self.agents.current(&request.session) {
             return Err(Fault::Missing);
         }
@@ -546,8 +552,10 @@ impl Engine {
             self.effects.reply(token, Err(Fault::Timeout));
             return Err(Fault::Timeout);
         }
-        self.effects.reply(token, decision.into().result(session));
-        Ok(())
+        Ok((
+            token,
+            protocol::Response::from(decision.result(session)).encode_to_vec(),
+        ))
     }
     pub fn agent_report(
         &mut self,

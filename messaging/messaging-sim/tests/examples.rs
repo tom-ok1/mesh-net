@@ -131,7 +131,8 @@ fn a_request_answered_by_its_peer_ends_with_the_response_and_leaves_nothing_pend
             _ => None,
         })
         .unwrap();
-    sim.respond(1, token, b"pong")?;
+    let handle = sim.claim_reply(1, token)?;
+    sim.respond(1, handle, b"pong")?;
     sim.run_for(100)?;
     assert!(sim.events(0).iter().any(|(_, e)| *e
         == Event::Answered {

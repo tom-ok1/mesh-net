@@ -4,10 +4,14 @@ use coordination_proto::{
     protocol::{DONE, Request},
 };
 use model::{Event, ResponseToken};
-fn malformed(claimed: u8, channel: Option<model::ChannelId>, payload: Vec<u8>) -> Event {
+fn malformed(
+    claimed: u8,
+    channel: Option<model::ChannelId>,
+    payload: Vec<u8>,
+) -> Event<model::ReplyHandle> {
     Event::Request {
         claimed: node(claimed),
-        token: ResponseToken::new(node(1), id(1), channel),
+        token: model::ReplyGrant::issue(ResponseToken::new(node(1), id(1), channel), u64::MAX).1,
         channel,
         remaining: ms(10),
         payload,
@@ -94,7 +98,7 @@ fn the_owner_names_a_create_it_drops_its_claimed_sender_and_the_check_it_failed(
     let out = outputs(&mut o);
     assert_eq!(replied(&out), Err(Fault::Unavailable));
     assert!(
-        matches!(out.first(),Some(Output::Respond{token,..})if token.claimed()==node(1)&&token.request()==id(3))
+        matches!(out.first(),Some(Output::Respond{token,..})if token.token().claimed()==node(1)&&token.token().request()==id(3))
     );
     assert_eq!(o.counters().creates_dropped, 1);
 }

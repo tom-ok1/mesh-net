@@ -49,7 +49,7 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
         Time::ZERO,
         MessagingEvent::Request {
             claimed: me,
-            token,
+            token: model::ReplyGrant::issue(token, u64::MAX).1,
             channel: None,
             remaining: Duration::from_secs(1),
             payload: q.encode_packet()?,
@@ -66,7 +66,7 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
     };
     assert_eq!(task.spec, b"start");
     engine.agent_reply(Time::ZERO, &session, &mut request, true)?;
-    assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t));
+    assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t.token()));
     assert!(engine.poll_output().is_none());
     Ok(())
 }
@@ -205,7 +205,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
         MessagingEvent::Request {
             claimed: sender,
             channel: None,
-            token,
+            token: model::ReplyGrant::issue(token, u64::MAX).1,
             remaining: Duration::from_secs(1),
             payload: b"not a message".to_vec(),
         },
@@ -217,12 +217,8 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
             src: sender
         }))
     );
-    assert_eq!(
-        engine.poll_output(),
-        Some(Output::Respond {
-            token,
-            payload: Response::from(Err(Fault::Invalid)).encode_to_vec(),
-        })
+    assert!(
+        matches!(engine.poll_output(),Some(Output::Respond{token:t,payload}) if token==t.token() && payload==Response::from(Err(Fault::Invalid)).encode_to_vec())
     );
     assert!(engine.poll_output().is_none());
 }

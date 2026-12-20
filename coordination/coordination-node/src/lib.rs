@@ -26,7 +26,7 @@ pub use messaging_node::{
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
     RecordTextError, RuntimeConfig, StartError as MessagingStartError, public_key,
 };
-use model::Event as MessagingEvent;
+use model::IncomingEvent as MessagingEvent;
 pub use model::{
     CandidateSource, CandidateState, Counters as MessagingCounters, DialFailure, LinkInfo,
     LinkOrigin, LinkSample, LinkStateRecord, Messaging, NodeId, PeerCandidate, Route, RuntimeError,
@@ -266,9 +266,9 @@ enum Signal {
     Agent(AgentSessionId),
     Decision {
         session: AgentSessionId,
-        handle: model::ReplyHandle,
+        request: coordination_proto::AgentRequest,
         decision: AgentDecision,
-        ack: Option<Reply<Result<(), Fault>>>,
+        ack: Option<Reply<Result<(), Error>>>,
     },
 }
 
@@ -672,7 +672,7 @@ struct Driver {
     messaging: Box<dyn Messaging>,
     events: broadcast::Sender<Event>,
     signal: mpsc::UnboundedSender<Signal>,
-    agents: BTreeMap<AgentSessionId, mpsc::Sender<AgentEvent>>,
+    agents: BTreeMap<AgentSessionId, (mpsc::Sender<AgentEvent>, model::ResponseScope)>,
     traces: Traces,
 }
 
@@ -752,24 +752,25 @@ impl Driver {
         match signal {
             Signal::Subscription(pattern) => self.engine.unsubscribe(&pattern),
             Signal::Agent(session) => {
-                self.agents.remove(&session);
-                if let Some(payload) = self.engine.agent_disconnected(self.clock.now(), &session) {
-                    self.messaging
-                        .close_reply_scope(session.reply_scope(), payload);
+                if let Some((_, scope)) = self.agents.remove(&session)
+                    && let Some(payload) =
+                        self.engine.agent_disconnected(self.clock.now(), &session)
+                {
+                    let _ = self.messaging.close_reply_scope(&scope, payload);
                 }
             }
             Signal::Decision {
                 session,
-                handle,
+                mut request,
                 decision,
                 ack,
             } => {
                 let result = self
                     .engine
-                    .agent_response(&session, decision)
-                    .and_then(|payload| {
+                    .decide(self.clock.now(), &session, &mut request, decision)
+                    .and_then(|(handle, payload)| {
                         self.messaging
-                            .respond_once(handle, payload)
+                            .respond(handle, payload)
                             .map_err(|error| match error {
                                 model::ReplyError::Expired => Fault::Timeout,
                                 model::ReplyError::PayloadTooLarge => Fault::TooLarge,
@@ -777,7 +778,13 @@ impl Driver {
                             })
                     });
                 if let Some(ack) = ack {
-                    let _ = ack.send(result);
+                    let _ = ack.send(result.map_err(|e| {
+                        Error::Task(if e == Fault::Missing {
+                            Fault::Unavailable
+                        } else {
+                            e
+                        })
+                    }));
                 }
             }
         }
@@ -794,7 +801,8 @@ impl Driver {
             .agent_connected(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::channel(COMMAND_QUEUE);
-        self.agents.insert(session.clone(), offers);
+        self.agents
+            .insert(session.clone(), (offers, model::ResponseScope::default()));
 
         Ok(OpenedAgent {
             release: Release::new(session.clone(), self.signal.clone()),

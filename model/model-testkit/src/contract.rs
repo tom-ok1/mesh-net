@@ -3,8 +3,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use model::{
-    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, Messaging, NodeId, Pattern, RequestError,
-    RequestId, RuntimeError, Status, Topic,
+    ChannelId, IncomingEvent as Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, Messaging, NodeId,
+    Pattern, RequestError, RequestId, RuntimeError, Status, Topic,
 };
 
 use crate::running::{Delivery, Running, Source};

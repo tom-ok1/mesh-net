@@ -1,11 +1,8 @@
-use crate::{
-    AgentDecision, AgentSessionId, Clock, Driver, Error, Fault, NodeId, Reply, Signal, TaskId,
-    TaskView,
-};
-use coordination_proto::{AgentEvent as Offer, Time};
-use std::fmt;
+use crate::{AgentDecision, AgentSessionId, Driver, Error, NodeId, Signal, TaskId, TaskView};
+use coordination_proto::AgentEvent as Offer;
+
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -21,84 +18,42 @@ pub enum AgentEvent {
     },
 }
 
-type Ack = Reply<Result<(), Fault>>;
-type Respond<T> = Box<dyn FnOnce(Option<T>, Option<Ack>) + Send + Sync>;
-
-pub struct Responder<T> {
-    send: Option<Respond<T>>,
-    deadline: Time,
-    clock: Clock,
-}
-
-impl<T> fmt::Debug for Responder<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Responder")
-            .field("deadline", &self.deadline)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T> Responder<T> {
-    #[must_use]
-    pub fn remaining(&self) -> Duration {
-        Duration::from_millis(self.clock.now().millis_until(self.deadline))
-    }
-
-    pub async fn respond(mut self, decision: T) -> Result<(), Error> {
-        let (tx, rx) = oneshot::channel();
-        self.finish(Some(decision), Some(tx));
-        rx.await.map_err(|_| Error::Stopped)?.map_err(Error::Task)
-    }
-
-    fn finish(&mut self, decision: Option<T>, ack: Option<Ack>) {
-        if let Some(send) = self.send.take() {
-            send(decision, ack);
-        }
-    }
-}
-
-impl<T> Drop for Responder<T> {
-    fn drop(&mut self) {
-        self.finish(None, None);
-    }
-}
+pub type Responder<T> = messaging_node::Responder<T, Error>;
 
 impl Driver {
     fn responder(
-        &mut self,
+        &self,
         session: AgentSessionId,
         request: coordination_proto::AgentRequest,
-    ) -> Option<Responder<AgentDecision>> {
+    ) -> Responder<AgentDecision> {
         let deadline = request.deadline();
-        let handle = self
-            .messaging
-            .claim_reply(request.into_token()?, session.reply_scope())
-            .ok()?;
+        let clock = self.clock;
         let sink = self.signal.clone();
-        Some(Responder {
-            deadline,
-            clock: self.clock,
-            send: Some(Box::new(move |decision, ack| {
+        Responder::new(
+            move || Duration::from_millis(clock.now().millis_until(deadline)),
+            || Error::Stopped,
+            move |decision, ack| {
                 drop(sink.send(Signal::Decision {
                     session,
-                    handle,
+                    request,
                     decision: decision.unwrap_or(AgentDecision::Unavailable),
                     ack,
                 }));
-            })),
-        })
+            },
+        )
     }
 
     pub(super) fn offer(&mut self, session: AgentSessionId, offer: Offer) {
-        let Some(sender) = self.agents.get(&session).cloned() else {
+        let Some((sender, scope)) = self.agents.get(&session).cloned() else {
             return;
         };
-        let deliver = |request| {
-            let mut reply = self.responder(session, request)?;
+        let deliver = |mut request: coordination_proto::AgentRequest| {
+            request.attach(&scope).ok()?;
+            let reply = self.responder(session, request);
             match sender.try_reserve() {
                 Ok(permit) => Some((permit, reply)),
                 Err(mpsc::error::TrySendError::Full(())) => {
-                    reply.finish(Some(AgentDecision::Busy), None);
+                    reply.submit(AgentDecision::Busy);
                     None
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => None,

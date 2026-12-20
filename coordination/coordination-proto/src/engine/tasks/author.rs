@@ -4,7 +4,7 @@ use super::{
     protocol::{CANCEL, DONE, FEEDBACK, RUN},
 };
 use crate::Outcome;
-use model::{NodeId, ResponseToken};
+use model::{NodeId, ReplyHandle};
 use std::{collections::BTreeMap, time::Duration};
 
 struct Update {
@@ -12,7 +12,7 @@ struct Update {
     sequence: u64,
     state: TaskState,
     detail: Vec<u8>,
-    token: Option<ResponseToken>,
+    token: Option<ReplyHandle>,
 }
 impl Update {
     fn reply(self, effects: &mut Effects, result: Result<u64, Fault>) {
@@ -303,7 +303,7 @@ impl Author {
         now: Time,
         claimed: NodeId,
         q: Request,
-        token: Option<ResponseToken>,
+        mut token: Option<ReplyHandle>,
     ) {
         self.expire(effects, now);
         let task_id = q.task_id();
@@ -330,7 +330,7 @@ impl Author {
                     sequence: q.sequence,
                     state,
                     detail: q.spec,
-                    token,
+                    token: token.take(),
                 },
             ))
         })();

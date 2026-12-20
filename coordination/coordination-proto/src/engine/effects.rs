@@ -22,7 +22,7 @@ pub enum Output {
         timeout: Duration,
     },
     Respond {
-        token: model::ResponseToken,
+        token: model::ReplyHandle,
         payload: Vec<u8>,
     },
     Answer {

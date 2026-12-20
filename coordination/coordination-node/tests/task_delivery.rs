@@ -123,7 +123,7 @@ async fn accept(server: &mut RawServer) -> Result<TaskView, Error> {
     else {
         return Err(Error::Stopped);
     };
-    request.respond(true.into()).await?;
+    request.send(true.into()).await?;
     Ok(task)
 }
 
@@ -272,7 +272,7 @@ async fn with_pending_starts(count: usize) -> Result<(), Box<dyn std::error::Err
                 let Some(AgentEvent::Start { reply: request, .. }) = other.next().await else {
                     return Err("missing offer".into());
                 };
-                request.respond(false.into()).await?;
+                request.send(false.into()).await?;
                 assert_eq!(pending.await, Err(Error::Task(Fault::Rejected)));
             }
             assert!(m.tasks().await?.is_empty());
@@ -305,7 +305,7 @@ async fn expired_start_rejects_late_acceptance_and_keeps_other_entities_availabl
             panic!("missing offer")
         };
         assert_eq!(
-            request.respond(true.into()).await,
+            request.send(true.into()).await,
             Err(Error::Task(Fault::Timeout))
         );
         m.publish_entity(&EntityId::new("independent").unwrap(), TTL, &Object {})

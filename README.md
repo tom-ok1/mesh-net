@@ -60,7 +60,7 @@ by default. A malformed spec returns `InvalidSpec`, an unsupported task
 kind returns `KindNotAccepted`, and a handler refusal returns `Rejected`.
 
 In Rust, each raw `AgentEvent::Start` or `AgentEvent::Cancel` carries a
-one-use `reply`. Call `reply.respond(AgentDecision::Accept).await` or
+one-use `reply`. Call `reply.send(AgentDecision::Accept).await` or
 return a refusal with `AgentDecision::Reject`. Dropping the responder or
 closing the server releases undecided offers as unavailable. Success
 confirms the local node committed the response. The caller can still

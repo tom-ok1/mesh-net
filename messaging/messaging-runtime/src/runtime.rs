@@ -14,9 +14,7 @@ use messaging_proto::{
     Core, CoreOutput, Dial, DialFailure, DialTarget, LANES, LaneIndex, LinkId, LinkKind, Refused,
     Sending, StaticId, Timeout,
 };
-use messaging_wire::{
-    AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
-};
+use messaging_wire::{AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, Topic};
 use model::{
     LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
     RuntimeError, Status,
@@ -236,42 +234,36 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         result
     }
 
-    fn claim_reply(
+    fn close_reply_scope(
         &mut self,
-        token: ResponseToken,
-        scope: u64,
-    ) -> Result<model::ReplyHandle, model::ReplyError> {
-        let result = self.core.claim_reply(self.clock.now(), token, scope);
+        scope: &model::ResponseScope,
+        payload: Vec<u8>,
+    ) -> Result<(), model::ReplyError> {
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
+        self.core
+            .close_reply_scope(self.clock.now(), scope, &payload);
         self.flush();
-        result
+        Ok(())
     }
 
-    fn respond_once(
+    fn response_remaining(&self, handle: &model::ReplyHandle) -> Duration {
+        Duration::from_millis(
+            handle
+                .deadline_ms()
+                .saturating_sub(self.clock.now().as_millis()),
+        )
+    }
+
+    fn respond(
         &mut self,
         handle: model::ReplyHandle,
         payload: Vec<u8>,
     ) -> Result<(), model::ReplyError> {
-        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
-        let result = self.core.respond_once(self.clock.now(), handle, payload);
-        self.flush();
-        result
-    }
-
-    fn close_reply_scope(&mut self, scope: u64, payload: Vec<u8>) {
-        let payload = Payload::new(payload).unwrap_or_default();
-        self.core
-            .close_reply_scope(self.clock.now(), scope, &payload);
-        self.flush();
-    }
-
-    fn respond(&mut self, token: ResponseToken, payload: Vec<u8>) -> Result<(), RequestError> {
+        let token = handle.token();
         let _node = self.span.clone().entered();
-        let payload = Payload::new(payload).map_err(|_| RequestError::PayloadTooLarge)?;
+        let payload = Payload::new(payload).map_err(|_| model::ReplyError::PayloadTooLarge)?;
         let len = payload.as_bytes().len();
-        let result = self
-            .core
-            .respond(self.clock.now(), token, payload)
-            .map_err(RequestError::from);
+        let result = self.core.respond(self.clock.now(), handle, payload);
         if result.is_ok() {
             debug!(
                 target: TARGET,
@@ -458,14 +450,25 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         (runtime, Notices { inner: notices_rx })
     }
 
-    async fn drive(&mut self) -> Result<Event, RuntimeError> {
+    async fn drive(&mut self) -> Result<model::IncomingEvent, RuntimeError> {
         if matches!(self.phase, Phase::Idle) {
             self.start();
         }
         loop {
             if let Some(event) = self.core.poll_event() {
                 self.returning(&event);
-                return Ok(event);
+                let bound = event.bind(|token| self.core.claim_reply(self.clock.now(), token));
+                self.flush();
+                if let Ok(mut incoming) = bound {
+                    if let Event::Request {
+                        token, remaining, ..
+                    } = &mut incoming
+                    {
+                        *remaining = self.response_remaining(token);
+                    }
+                    return Ok(incoming);
+                }
+                continue;
             }
             let (clock, wake) = (self.clock, self.poll_timeout());
             tokio::select! {

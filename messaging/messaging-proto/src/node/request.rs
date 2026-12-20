@@ -199,24 +199,6 @@ impl Node {
         Ok(id)
     }
 
-    pub(crate) fn respond(
-        &mut self,
-        token: ResponseToken,
-        payload: Payload,
-    ) -> Result<(), MessageError> {
-        if self.incoming.protected(token)
-            || (token.claimed() == self.node_id()
-                && self
-                    .requests
-                    .pending
-                    .get(&token.request())
-                    .is_some_and(|p| p.grant.is_some()))
-        {
-            return Err(MessageError::ReplyClaimed);
-        }
-        self.send_reply(token, payload)
-    }
-
     fn send_reply(&mut self, token: ResponseToken, payload: Payload) -> Result<(), MessageError> {
         let dst = token.claimed();
         self.check_trusted(dst)?;

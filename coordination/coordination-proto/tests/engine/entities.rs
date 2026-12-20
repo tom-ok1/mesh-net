@@ -21,7 +21,11 @@ fn an_entity_is_applied_only_from_a_publish_and_a_task_only_from_a_request() -> 
             claimed: node(2),
             channel,
             remaining: ms(1),
-            token: model::ResponseToken::new(node(2), model::RequestId::from_raw(1), channel),
+            token: model::ReplyGrant::issue(
+                model::ResponseToken::new(node(2), model::RequestId::from_raw(1), channel),
+                u64::MAX,
+            )
+            .1,
             payload: entity.clone(),
         },
     );

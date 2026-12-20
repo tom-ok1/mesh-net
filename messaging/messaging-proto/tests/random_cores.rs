@@ -1227,7 +1227,10 @@ impl World {
         let (node, token) = self.tokens.swap_remove(k);
         let payload = self.payload();
         let now = self.now;
-        let result = self.core(node)?.respond(now, token, payload);
+        let core = self.core(node)?;
+        let result = core
+            .claim_reply(now, token)
+            .and_then(|handle| core.respond(now, handle, payload));
         self.record(node, &format!("respond -> {result:?}"));
         self.drain(node)
     }

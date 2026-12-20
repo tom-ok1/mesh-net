@@ -501,7 +501,7 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
         for (n, expected) in [(1, first), (2, last)] {
             let reply = events
                 .iter()
-                .find(|o| matches!(o,Output::Respond{token,..} if token.request()==id(n)))
+                .find(|o| matches!(o,Output::Respond{token,..} if token.token().request()==id(n)))
                 .ok_or("no reply")?;
             assert_eq!(
                 replied(std::slice::from_ref(reply)),

@@ -1,46 +1,65 @@
 use crate::ResponseToken;
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct ResponseScope(Arc<()>);
 
 #[derive(Debug)]
 pub struct ReplyHandle {
     token: ResponseToken,
-    identity: Arc<()>,
+    deadline_ms: u64,
+    identity: Arc<OnceLock<ResponseScope>>,
 }
+
+impl PartialEq for ReplyHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+impl Eq for ReplyHandle {}
 
 impl ReplyHandle {
     #[must_use]
     pub fn token(&self) -> ResponseToken {
         self.token
     }
+    #[must_use]
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+    pub fn attach(&mut self, scope: &ResponseScope) -> Result<(), ReplyError> {
+        self.identity
+            .set(scope.clone())
+            .map_err(|_| ReplyError::Unavailable)
+    }
 }
 
 #[derive(Debug)]
-pub struct ReplyGrant {
-    scope: u64,
-    identity: Arc<()>,
-}
+pub struct ReplyGrant(Arc<OnceLock<ResponseScope>>);
 
 impl ReplyGrant {
     #[must_use]
-    pub fn issue(token: ResponseToken, scope: u64) -> (Self, ReplyHandle) {
-        let identity = Arc::new(());
+    pub fn issue(token: ResponseToken, deadline_ms: u64) -> (Self, ReplyHandle) {
+        let identity = Arc::new(OnceLock::new());
         (
-            Self {
-                scope,
-                identity: Arc::clone(&identity),
+            Self(identity.clone()),
+            ReplyHandle {
+                token,
+                deadline_ms,
+                identity,
             },
-            ReplyHandle { token, identity },
         )
     }
-
     #[must_use]
     pub fn permits(&self, handle: &ReplyHandle) -> bool {
-        Arc::ptr_eq(&self.identity, &handle.identity)
+        Arc::ptr_eq(&self.0, &handle.identity)
     }
-
     #[must_use]
-    pub fn scope(&self) -> u64 {
-        self.scope
+    pub fn belongs_to(&self, scope: &ResponseScope) -> bool {
+        self.0.get().is_some_and(|s| Arc::ptr_eq(&s.0, &scope.0))
     }
 }
 

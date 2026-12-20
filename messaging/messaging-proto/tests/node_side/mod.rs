@@ -223,8 +223,9 @@ impl NodeSide {
         now: Time,
         token: ResponseToken,
         payload: Payload,
-    ) -> Result<(), MessageError> {
-        self.core.respond(now, token, payload)
+    ) -> Result<(), model::ReplyError> {
+        let handle = self.core.claim_reply(now, token)?;
+        self.core.respond(now, handle, payload)
     }
 
     pub fn notify(
