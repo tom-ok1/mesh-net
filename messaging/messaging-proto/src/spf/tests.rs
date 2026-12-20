@@ -51,8 +51,7 @@ fn ids() -> impl Iterator<Item = NodeId> {
     (0..SIZE).map(NodeId::from_raw)
 }
 
-// Floyd-Warshall gives the cost of every suffix independently of SPF.
-fn distances(edges: &Costs) -> Costs {
+fn floyd_warshall(edges: &Costs) -> Costs {
     let mut d = edges.clone();
     for id in ids() {
         d.insert((id, id), 0);
@@ -105,7 +104,7 @@ fn compare(values: Vec<u8>, old: Vec<u16>, unavailable: u16) -> Result<(), TestC
         }
         db.insert(a, statement(a, neighbors));
     }
-    let d = distances(&edges);
+    let d = floyd_warshall(&edges);
     for preference in [None, Some(&previous)] {
         let actual = first_hops(me, |id| db.get(id), |id| *id != down, preference);
         prop_assert!(!actual.contains_key(&me));

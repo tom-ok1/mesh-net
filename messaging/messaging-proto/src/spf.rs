@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 mod tests;
 
 const DEGRADED_COST: u32 = 5;
-const WORD: usize = 64;
+const HOPS_PER_WORD: usize = 64;
 
 pub(crate) fn first_hops<'a>(
     me: NodeId,
@@ -18,17 +18,16 @@ pub(crate) fn first_hops<'a>(
         return BTreeMap::new();
     };
     let peers = local.neighbors.as_slice();
-    if peers.len() <= WORD {
-        shortest::<1>(me, peers, lsdb, is_up, previous)
+    if peers.len() <= HOPS_PER_WORD {
+        minimum_cost_first_hops::<1>(me, peers, lsdb, is_up, previous)
     } else {
-        shortest::<{ MAX_NEIGHBORS.div_ceil(WORD) }>(me, peers, lsdb, is_up, previous)
+        minimum_cost_first_hops::<{ MAX_NEIGHBORS.div_ceil(HOPS_PER_WORD) }>(
+            me, peers, lsdb, is_up, previous,
+        )
     }
 }
 
-// Each bit denotes a first hop in the local statement's canonical order.
-// Positive costs mean all shortest predecessors contribute before a node is
-// popped. Pick a winner only at the end, independently for each destination.
-fn shortest<'a, const WORDS: usize>(
+fn minimum_cost_first_hops<'a, const WORDS: usize>(
     me: NodeId,
     peers: &[NodeId],
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
@@ -63,9 +62,9 @@ fn shortest<'a, const WORDS: usize>(
             let candidate = dist + cost;
             let mut via = hops;
             if u == me
-                && let Some(word) = via.get_mut(index / WORD)
+                && let Some(word) = via.get_mut(index / HOPS_PER_WORD)
             {
-                *word = 1 << (index % WORD);
+                *word = 1 << (index % HOPS_PER_WORD);
             }
             if known.is_none_or(|d| candidate < d) {
                 best.insert(v, (candidate, via));
@@ -83,23 +82,23 @@ fn shortest<'a, const WORDS: usize>(
     best.into_iter()
         .filter_map(|(dst, (_, hops))| {
             let old = previous.and_then(|routes| routes.get(&dst));
-            choose(peers, &hops, old).map(|hop| (dst, hop))
+            choose_first_hop(peers, &hops, old).map(|hop| (dst, hop))
         })
         .collect()
 }
 
-fn choose(peers: &[NodeId], hops: &[u64], old: Option<&NodeId>) -> Option<NodeId> {
+fn choose_first_hop(peers: &[NodeId], hops: &[u64], old: Option<&NodeId>) -> Option<NodeId> {
     if let Some(&peer) = old
         && let Ok(i) = peers.binary_search(&peer)
         && hops
-            .get(i / WORD)
-            .is_some_and(|bits| bits & (1 << (i % WORD)) != 0)
+            .get(i / HOPS_PER_WORD)
+            .is_some_and(|bits| bits & (1 << (i % HOPS_PER_WORD)) != 0)
     {
         return Some(peer);
     }
     let (i, bits) = hops.iter().enumerate().find(|(_, bits)| **bits != 0)?;
     peers
-        .get(i * WORD + usize::try_from(bits.trailing_zeros()).ok()?)
+        .get(i * HOPS_PER_WORD + usize::try_from(bits.trailing_zeros()).ok()?)
         .copied()
 }
 
