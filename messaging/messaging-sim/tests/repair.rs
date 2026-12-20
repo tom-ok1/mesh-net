@@ -361,3 +361,38 @@ fn recontact_reports_one_recovery_and_retries_the_pending_request() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn a_tied_path_can_keep_its_first_hop_even_after_paths_merge() -> Result {
+    let mut s = Sim::with_peering(
+        16,
+        6,
+        Config::default(),
+        PeeringConfig {
+            adaptive: true,
+            ..PeeringConfig::default()
+        },
+    )?;
+    let (a, b) = if s.id(1) < s.id(2) { (2, 1) } else { (1, 2) };
+    let old = s.connect(0, a);
+    let other = s.connect(0, b);
+    s.connect(b, 3);
+    s.connect(a, 4);
+    let last = s.connect(4, 5);
+    s.run_for(5000)?;
+    let middle = s.id(3).ok_or("middle")?;
+    let dst = s.id(5).ok_or("destination")?;
+    assert_eq!(s.next_hop(0, &middle), Some(other));
+    assert_eq!(s.next_hop(0, &dst), Some(old));
+    s.connect(a, 3);
+    s.connect(3, 5);
+    s.run_for(4000)?;
+    assert_eq!(s.next_hop(0, &middle), Some(other));
+    assert_eq!(s.next_hop(0, &dst), Some(old));
+    s.silence(last);
+    s.run_for(3000)?;
+    s.check_routes()?;
+    assert_eq!(s.next_hop(0, &middle), Some(other));
+    assert_eq!(s.next_hop(0, &dst), Some(old));
+    Ok(())
+}
