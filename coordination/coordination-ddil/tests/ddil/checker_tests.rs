@@ -425,6 +425,16 @@ fn t4_wants_a_creation_with_the_owner_unreachable_to_succeed_pending() -> Checke
         false,
         "-",
     ));
+    assert!(unmet(&t4(&transcript(accepted.clone())?)));
+    accepted.push(task(
+        1000,
+        1,
+        "task-accepted",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
     assert_eq!(t4(&transcript(accepted.clone())?), Verdict::Met);
     accepted.retain(|line| !line.contains("op=create"));
     accepted.push(
@@ -436,7 +446,7 @@ fn t4_wants_a_creation_with_the_owner_unreachable_to_succeed_pending() -> Checke
     accepted.push(task(
         1_500,
         1,
-        "task-changed",
+        "task-reported",
         (0, 1),
         "running",
         false,
@@ -1182,5 +1192,33 @@ fn local_calls_track_agent_reports_and_author_observations_independently() -> Ch
     assert!(unmet(&t6(&transcript(lines.clone())?)));
     lines.push(task(2001, 0, "task-changed", (0, 0), "ok", false, "-"));
     assert_eq!(t6(&transcript(lines)?), Verdict::Met);
+    Ok(())
+}
+
+#[test]
+fn t4_requires_explicit_acceptance_despite_clock_skew() -> Checked {
+    let mut lines = created_unreachable(None);
+    lines.push(task(999, 1, "task-offered", (0, 1), "pending", false, "-"));
+    for invalid in [
+        task(1000, 1, "task-reported", (0, 1), "pending", false, "-"),
+        task(1000, 1, "task-accepted", (1, 1), "pending", false, "-"),
+        task(1000, 1, "task-accepted", (0, 1), "pending", false, "-").replace("task=aa", "task=bb"),
+        task(998, 1, "task-accepted", (0, 1), "pending", false, "-"),
+    ] {
+        let mut broken = lines.clone();
+        broken.push(invalid);
+        assert!(unmet(&t4(&transcript(broken)?)));
+    }
+    assert!(unmet(&t4(&transcript(lines.clone())?)));
+    lines.push(task(
+        1002,
+        1,
+        "task-accepted",
+        (0, 1),
+        "pending",
+        false,
+        "-",
+    ));
+    assert_eq!(t4(&transcript(lines)?), Verdict::Met);
     Ok(())
 }

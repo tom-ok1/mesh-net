@@ -6,6 +6,7 @@ mod author;
 mod cancel;
 mod common;
 mod entities;
+mod lifecycle;
 mod owner;
 mod prop;
 mod server;

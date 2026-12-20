@@ -73,7 +73,8 @@ task ID, author node, state (including the final outcome) and detail.
 Use distinct `request_id` values to correlate replies, reports and publishes
 with their acknowledgements or refusals. A completion acknowledgement
 means the author's daemon received the result. A feedback acknowledgement
-only confirms local submission.
+only confirms local submission. If the local node has no route, feedback
+submission fails with unavailable. A completion still uses a retried request.
 
 `wait_ms` bounds discovery, `lifetime_ms` bounds start acceptance (up to
 one hour), and `timeout_ms` bounds the whole call after discovery
@@ -84,11 +85,17 @@ If completion arrives first, an outstanding `CancelTask` still returns the
 agent's decision. Its success response contains the task as it was when
 cancellation was requested, with `cancel_requested` set. A timeout leaves
 the decision unknown. The original call can still receive `CANCELLED`.
+If both deadlines coincide, a valid cancellation report received before
+the call deadline completes the call even if the Cancel decision was lost.
+A new report at the deadline is too late.
 
 The application owns execution, deduplication across calls, and any
 recovery. Omit the optional 16-byte ID to generate a fresh one. Never
 reuse an ID. Messaging suppresses retransmissions within a bounded
-in-memory window. Restarting a daemon loses that window and its live calls.
+in-memory window. Coordination reserves the maximum encoded decision size
+per incoming request. Request bytes, response bytes and entry counts remain
+bounded across the node. Saturation can delay other agents until a retry.
+Restarting a daemon loses that window and its live calls.
 Reconnect, open a new session and republish. A new session cannot complete
 old calls. There is no task database, history or automatic retry of
 application work. Reconcile ambiguous results before starting new work.

@@ -1,6 +1,7 @@
 use crate::common::*;
 use coordination_proto::{CallId, Fault, Output};
 
+/// Replacing an agent revokes the old session and permits only the new session to submit.
 #[test]
 fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestResult {
     let mut e = owner()?;
@@ -40,7 +41,15 @@ fn a_replacement_server_gets_pending_work_and_only_its_updates_count() -> TestRe
         })
     );
     e.agent_report(at(5), CallId(2), &second, report(RUNNING));
-    assert!(matches!(e.poll_output(), Some(Output::Notify { .. })));
+    assert!(matches!(
+        e.poll_output(),
+        Some(Output::Notify {
+            call: CallId(2),
+            ..
+        })
+    ));
+    assert_eq!(e.poll_output(), None);
+    e.feedback_sent(CallId(2), Ok(()));
     assert_eq!(
         e.poll_output(),
         Some(Output::Delivered {

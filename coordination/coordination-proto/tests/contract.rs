@@ -119,7 +119,9 @@ impl Model {
             }
             _ => return Err(TestCaseError::fail("unknown event")),
         };
-        ok(self.o.agent_reply(at(1), session, &mut request, true))?;
+        ok(self
+            .o
+            .agent_reply(at(1), session, &mut request, true, Some(CallId(10))))?;
         if self.cancelled {
             self.report(TaskState::Done(Outcome::Cancelled), vec![17]);
         }
@@ -179,7 +181,14 @@ impl Model {
                     );
                     prop_assert!(prev.is_none());
                 }
-                Output::Respond { token, payload } => {
+                Output::Respond {
+                    token,
+                    payload,
+                    ack,
+                } => {
+                    if let Some(call) = ack {
+                        self.o.reply_committed(call, Ok(()));
+                    }
                     let request = token.token().request();
                     let prev = self.answers.insert(
                         request.as_raw(),
@@ -192,9 +201,11 @@ impl Model {
                 }
                 Output::Agent { event, session } => self.agent(event, &session)?,
                 Output::Notify {
+                    call,
                     author: src,
                     payload,
                 } => {
+                    self.o.feedback_sent(call, Ok(()));
                     prop_assert_eq!(src, author());
                     self.notes.push(MessagingEvent::Notification {
                         claimed: owner(),

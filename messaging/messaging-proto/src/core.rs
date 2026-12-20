@@ -260,6 +260,9 @@ impl Core {
         result
     }
 
+    pub fn set_reply_reservation(&mut self, bytes: usize) {
+        self.node.set_reply_reservation(bytes);
+    }
     pub fn claim_reply(
         &mut self,
         now: Time,

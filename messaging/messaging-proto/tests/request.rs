@@ -1237,3 +1237,31 @@ fn one_shot_reply_cannot_be_copied() {
     impl<T: Clone> Unique<Duplicable> for T {}
     <model::ReplyHandle as Unique<_>>::check();
 }
+
+#[test]
+fn protocol_reservations_preserve_prior_grants_and_expire_at_original_cost() -> TestResult {
+    let mut h = Harness::new(2)?;
+    h.connect(1, 1);
+    let first = offer(&mut h, 0)?;
+    let grant = h.node.core.claim_reply(h.now, first)?;
+    h.node.core.set_reply_reservation(16);
+    let mut held = Vec::new();
+    for n in 1..=100 {
+        let token = offer(&mut h, n)?;
+        held.push(h.node.core.claim_reply(h.now, token)?);
+    }
+    h.node
+        .core
+        .respond(h.now, grant, payload(&vec![7; MAX_PAYLOAD_LEN]))?;
+    h.drain();
+    for handle in held {
+        h.node.core.respond(h.now, handle, payload(&[8; 16]))?;
+        h.drain();
+    }
+    h.advance(500);
+    h.node.core.set_reply_reservation(MAX_PAYLOAD_LEN);
+    for i in 0..u64::try_from(MAX_PENDING_BYTES / MAX_PAYLOAD_LEN)? {
+        offer(&mut h, i)?;
+    }
+    Ok(())
+}

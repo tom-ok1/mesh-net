@@ -4,14 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use api_grpc::mesh::v1::Reply;
-use coordination_node::{AgentDecision, Error, Fault, Responder};
+use coordination_node::{AgentDecision, AgentResponder, Error, Fault};
 
-type Decision = Responder<AgentDecision>;
 const MAX_OFFERS: usize = 1024;
 
 pub(super) struct Replies {
     ids: Arc<AtomicU64>,
-    open: BTreeMap<u64, Decision>,
+    open: BTreeMap<u64, AgentResponder>,
 }
 
 impl Replies {
@@ -27,7 +26,7 @@ impl Replies {
     }
 
     pub(super) async fn next_expiry(&self) {
-        match self.open.values().map(Responder::remaining).min() {
+        match self.open.values().map(AgentResponder::remaining).min() {
             Some(wait) => {
                 let _ = tokio::time::timeout(wait, pending::<()>()).await;
             }
@@ -35,7 +34,7 @@ impl Replies {
         }
     }
 
-    pub(super) async fn offer(&mut self, handle: Decision) -> Option<u64> {
+    pub(super) async fn offer(&mut self, handle: AgentResponder) -> Option<u64> {
         self.expire();
         if handle.remaining().is_zero() {
             return None;

@@ -490,3 +490,76 @@ async fn oversized_success_is_not_an_application_failure() {
         () = drive => ()
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
+-> Result<(), Box<dyn std::error::Error>> {
+    let air = Air::new();
+    let (a, _) = air.radio(1);
+    let (b, _) = air.radio(2);
+    let a = start_on(
+        messaging_node::start_with_static(&members::mesh_config([1; 32], &[[2; 32]]), vec![2], a)?
+            .node,
+    )?;
+    let b = start_on(
+        messaging_node::start_with_static(&members::mesh_config([2; 32], &[[1; 32]]), vec![], b)?
+            .node,
+    )?;
+    let drive = async {
+        let a = a.handle;
+        let b = b.handle;
+        let blocked = EntityId::new("blocked")?;
+        let other = EntityId::new("other")?;
+        let reverse = EntityId::new("reverse")?;
+        let mut busy = b.serve_raw(&blocked, vec![K]).await?;
+        let mut ready = b.serve_raw(&other, vec![K]).await?;
+        let mut peer = a.serve_raw(&reverse, vec![K]).await?;
+        for server in [&busy, &ready, &peer] {
+            server
+                .publish(EntityKind::of::<Object>(), TTL, vec![])
+                .await?;
+        }
+        let (job, task) = tokio::join!(
+            b.run_and_follow(a.node_id(), None, new_task(reverse, TTL)),
+            accept(&mut peer)
+        );
+        let mut job = job?;
+        let task = task?;
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let mut start =
+                Box::pin(a.run_and_follow(b.node_id(), None, new_task(blocked.clone(), TTL)));
+            tokio::select! {
+                result=&mut start=>return Err(format!("unexpected {result:?}").into()),
+                offer=busy.next()=>held.push((start,offer.ok_or("missing offer")?)),
+            }
+        }
+        let (next, accepted, receipt) = tokio::join!(
+            a.run_and_follow(b.node_id(), None, new_task(other, TTL)),
+            accept(&mut ready),
+            peer.report(task.author, task.id, TaskState::Done(Outcome::Ok), vec![]),
+        );
+        assert_eq!(next?.id(), accepted?.id);
+        receipt?;
+        assert_eq!(job.try_next().await?.unwrap().state, TaskState::Pending);
+        assert_eq!(
+            job.try_next().await?.unwrap().state,
+            TaskState::Done(Outcome::Ok)
+        );
+        for (start, offer) in held {
+            drop(offer);
+            assert!(matches!(start.await, Err(Fault::Unavailable)));
+        }
+        let (again, accepted) = tokio::join!(
+            a.run_and_follow(b.node_id(), None, new_task(blocked, TTL)),
+            accept(&mut busy)
+        );
+        assert_eq!(again?.id(), accepted?.id);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=tokio::time::timeout(Duration::from_secs(30),drive)=>r?,
+    }
+}

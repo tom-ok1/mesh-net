@@ -65,7 +65,7 @@ fn a_task_this_node_owns_itself_runs_without_sending_anything() -> Result<(), Bo
         return Err("no start".into());
     };
     assert_eq!(task.spec, b"start");
-    engine.agent_reply(Time::ZERO, &session, &mut request, true)?;
+    engine.agent_reply(Time::ZERO, &session, &mut request, true, None)?;
     assert!(matches!(engine.poll_output(),Some(Output::Respond{token:t,..})if token==t.token()));
     assert!(engine.poll_output().is_none());
     Ok(())
@@ -218,7 +218,7 @@ fn a_request_from_messaging_leaves_as_a_reply_carrying_its_token() {
         }))
     );
     assert!(
-        matches!(engine.poll_output(),Some(Output::Respond{token:t,payload}) if token==t.token() && payload==Response::from(Err(Fault::Invalid)).encode_to_vec())
+        matches!(engine.poll_output(),Some(Output::Respond{token:t,payload,ack:None}) if token==t.token() && payload==Response::from(Err(Fault::Invalid)).encode_to_vec())
     );
     assert!(engine.poll_output().is_none());
 }

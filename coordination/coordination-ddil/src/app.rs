@@ -414,7 +414,7 @@ impl<R: Recorder> App<R> {
         &mut self,
         entity: &EntityId,
         key: (NodeId, TaskId),
-        request: coordination_node::Responder<coordination_node::AgentDecision>,
+        request: coordination_node::AgentResponder,
     ) {
         if !self.servers.contains_key(entity) {
             return;
@@ -451,11 +451,7 @@ impl<R: Recorder> App<R> {
         }));
     }
 
-    async fn offered(
-        &mut self,
-        task: TaskView,
-        request: coordination_node::Responder<coordination_node::AgentDecision>,
-    ) {
+    async fn offered(&mut self, task: TaskView, request: coordination_node::AgentResponder) {
         self.record(What::Task(TaskEvent::Offered, self.task(&task)));
         if !self.servers.contains_key(&task.assignee) {
             return;
@@ -467,7 +463,7 @@ impl<R: Recorder> App<R> {
         if request.send(true.into()).await.is_err() {
             return;
         }
-        self.record(What::Task(TaskEvent::Reported, self.task(&task)));
+        self.record(What::Task(TaskEvent::Accepted, self.task(&task)));
         let work = work_of(&task.spec).unwrap_or(default);
         let key = (task.author, task.id);
         self.work.insert(key, (task, work));

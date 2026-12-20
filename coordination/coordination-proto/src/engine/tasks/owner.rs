@@ -59,10 +59,10 @@ impl Owner {
             }
             Ok(payload) => {
                 effects.outputs.push_back(Output::Notify {
+                    call,
                     author: report.author,
                     payload,
                 });
-                effects.delivered(call, Ok(()));
             }
         }
     }

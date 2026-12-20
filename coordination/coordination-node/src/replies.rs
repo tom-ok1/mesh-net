@@ -9,51 +9,81 @@ use tokio::sync::mpsc;
 pub enum AgentEvent {
     Start {
         task: TaskView,
-        reply: Responder<AgentDecision>,
+        reply: AgentResponder,
     },
     Cancel {
         author: NodeId,
         id: TaskId,
-        reply: Responder<AgentDecision>,
+        reply: AgentResponder,
     },
 }
 
-pub type Responder<T> = messaging_node::Responder<T, Error>;
+#[derive(Debug)]
+struct PendingDecision {
+    request: coordination_proto::AgentRequest,
+    session: AgentSessionId,
+}
 
-impl Driver {
-    fn responder(
-        &self,
-        session: AgentSessionId,
-        request: coordination_proto::AgentRequest,
-    ) -> Responder<AgentDecision> {
-        let deadline = request.deadline();
-        let clock = self.clock;
-        let sink = self.signal.clone();
-        Responder::new(
-            move || Duration::from_millis(clock.now().millis_until(deadline)),
-            || Error::Stopped,
-            move |decision, ack| {
-                drop(sink.send(Signal::Decision {
-                    session,
-                    request,
-                    decision: decision.unwrap_or(AgentDecision::Unavailable),
-                    ack,
-                }));
-            },
-        )
+#[derive(Debug)]
+pub struct AgentResponder {
+    pending: Option<Box<PendingDecision>>,
+    clock: crate::sys::Clock,
+    sink: mpsc::UnboundedSender<Signal>,
+}
+
+impl AgentResponder {
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        self.pending.as_ref().map_or(Duration::ZERO, |pending| {
+            Duration::from_millis(self.clock.now().millis_until(pending.request.deadline()))
+        })
     }
-
+    pub async fn send(mut self, decision: AgentDecision) -> Result<(), Error> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.dispatch(decision, Some(tx));
+        rx.await.map_err(|_| Error::Stopped)?.map_err(|e| {
+            Error::Task(match e {
+                crate::Fault::Missing => crate::Fault::Unavailable,
+                other => other,
+            })
+        })
+    }
+    fn dispatch(
+        &mut self,
+        decision: AgentDecision,
+        ack: Option<crate::Reply<Result<(), crate::Fault>>>,
+    ) {
+        if let Some(pending) = self.pending.take() {
+            drop(self.sink.send(Signal::Decision {
+                session: pending.session,
+                request: pending.request,
+                decision,
+                ack,
+            }));
+        }
+    }
+}
+impl Drop for AgentResponder {
+    fn drop(&mut self) {
+        self.dispatch(AgentDecision::Unavailable, None);
+    }
+}
+impl Driver {
     pub(super) fn offer(&mut self, session: AgentSessionId, offer: Offer) {
         let Some((sender, scope)) = self.agents.get(&session).cloned() else {
             return;
         };
         let deliver = |mut request: coordination_proto::AgentRequest| {
             request.attach(&scope).ok()?;
-            let reply = self.responder(session, request);
+            let mut reply = AgentResponder {
+                pending: Some(Box::new(PendingDecision { request, session })),
+                clock: self.clock,
+                sink: self.signal.clone(),
+            };
             match sender.try_reserve() {
                 Ok(permit) => Some((permit, reply)),
                 Err(mpsc::error::TrySendError::Full(())) => {
-                    reply.submit(AgentDecision::Busy);
+                    reply.dispatch(AgentDecision::Busy, None);
                     None
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => None,

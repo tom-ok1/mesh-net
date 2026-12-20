@@ -9,7 +9,7 @@ fn cancel_request(
     s: &coordination_proto::AgentSessionId,
 ) -> TestResult<Request> {
     let mut n = offer(o, 100)?;
-    o.agent_reply(at(2), s, &mut n, true)?;
+    o.agent_reply(at(2), s, &mut n, true, None)?;
     Ok(Request {
         op: CANCEL,
         session: replied(&outputs(o))?,
@@ -43,6 +43,7 @@ fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
     );
 }
 
+/// Only an admitted call can be cancelled.
 #[test]
 fn a_cancel_waits_as_long_as_the_create_can_still_arrive() {
     let mut e = starting().unwrap();
@@ -116,6 +117,7 @@ fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_can
     );
 }
 
+/// An expired Cancel offer consumes the reply and returns Timeout.
 #[test]
 fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_create_after_it_was_forgotten_is_offered()
  {
@@ -132,7 +134,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     assert_eq!(request.deadline(), at(13));
     o.handle_timeout(at(13));
     assert_eq!(
-        o.agent_reply(at(13), &s, &mut request, true),
+        o.agent_reply(at(13), &s, &mut request, true, None),
         Err(Fault::Timeout)
     );
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
@@ -191,6 +193,7 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
     assert_eq!(o.counters().cancels_dropped, 1);
 }
 
+/// After restart a missing agent is unavailable and a new session is forbidden.
 #[test]
 fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task()
  {
@@ -207,6 +210,7 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
     assert_eq!(fresh.counters().cancels_dropped, 2);
 }
 
+/// The accepted session can decide Cancel even after publication expires.
 #[test]
 fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_stops_the_task() {
     let (mut o, s) = served().unwrap();
@@ -220,7 +224,8 @@ fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_sto
         panic!()
     };
     assert_eq!(session, s);
-    o.agent_reply(at(60_002), &s, &mut request, true).unwrap();
+    o.agent_reply(at(60_002), &s, &mut request, true, None)
+        .unwrap();
     assert_eq!(replied(&outputs(&mut o)), Ok(q.session));
 }
 
@@ -243,9 +248,9 @@ fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arri
         panic!()
     };
     assert_eq!((author, id), (node(1), key().id));
-    o.agent_reply(at(4), &s, &mut request, true).unwrap();
+    o.agent_reply(at(4), &s, &mut request, true, None).unwrap();
     assert_eq!(
-        o.agent_reply(at(5), &s, &mut request, true),
+        o.agent_reply(at(5), &s, &mut request, true, None),
         Err(Fault::Missing)
     );
     assert_eq!(outputs(&mut o).len(), 1);
@@ -286,7 +291,7 @@ fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
         panic!()
     };
     assert_eq!(author, node(3));
-    o.agent_reply(at(4), &s, &mut request, false).unwrap();
+    o.agent_reply(at(4), &s, &mut request, false, None).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
 }
 
@@ -320,6 +325,7 @@ fn a_cancel_fails_at_the_caller_for_a_task_it_did_not_author_or_that_ended() {
     );
 }
 
+/// An unreachable owner may still acknowledge a Cancel.
 #[test]
 fn a_lost_task_can_be_cancelled() {
     let mut e = active().unwrap();
@@ -343,7 +349,7 @@ fn a_task_this_node_authored_and_owns_is_cancelled_here() {
     else {
         panic!()
     };
-    e.agent_reply(at(2), &s, &mut request, true).unwrap();
+    e.agent_reply(at(2), &s, &mut request, true, None).unwrap();
     let reply = replied(&outputs(&mut e));
     answer(&mut e, 1, reply);
     outputs(&mut e);

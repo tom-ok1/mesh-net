@@ -1146,6 +1146,10 @@ impl Sim {
         Ok(())
     }
 
+    pub fn set_reply_reservation(&mut self, at: usize, bytes: usize) -> Result<(), Violation> {
+        self.node_mut(at)?.set_reply_reservation(bytes);
+        Ok(())
+    }
     pub fn claim_reply(
         &mut self,
         at: usize,

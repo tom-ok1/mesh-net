@@ -1,6 +1,6 @@
 pub use coordination_proto::AgentDecision;
 mod replies;
-pub use replies::{AgentEvent, Responder};
+pub use replies::{AgentEvent, AgentResponder};
 mod raw;
 mod sys;
 mod tasks;
@@ -170,7 +170,8 @@ pub fn start(mesh: &MeshConfig, quic: QuicConfig) -> Result<Started, StartError>
     })
 }
 
-pub fn start_on(messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
+pub fn start_on(mut messaging: Box<dyn Messaging>) -> Result<StartedOn, StartError> {
+    messaging.set_reply_reservation(coordination_proto::protocol::Response::max_encoded_len());
     let node_id = messaging.node_id();
     let tasks = TaskRuntime::default();
     let seed = sys::os_seed().map_err(StartError::Random)?;
@@ -268,7 +269,7 @@ enum Signal {
         session: AgentSessionId,
         request: coordination_proto::AgentRequest,
         decision: AgentDecision,
-        ack: Option<Reply<Result<(), Error>>>,
+        ack: Option<Reply<Result<(), Fault>>>,
     },
 }
 
@@ -765,26 +766,16 @@ impl Driver {
                 decision,
                 ack,
             } => {
-                let result = self
-                    .engine
-                    .decide(self.clock.now(), &session, &mut request, decision)
-                    .and_then(|(handle, payload)| {
-                        self.messaging
-                            .respond(handle, payload)
-                            .map_err(|error| match error {
-                                model::ReplyError::Expired => Fault::Timeout,
-                                model::ReplyError::PayloadTooLarge => Fault::TooLarge,
-                                model::ReplyError::Unavailable => Fault::Unavailable,
-                            })
-                    });
-                if let Some(ack) = ack {
-                    let _ = ack.send(result.map_err(|e| {
-                        Error::Task(if e == Fault::Missing {
-                            Fault::Unavailable
-                        } else {
-                            e
-                        })
-                    }));
+                let call = ack.map(|tx| self.tasks.update(tx));
+                if let Err(error) = self.engine.agent_reply(
+                    self.clock.now(),
+                    &session,
+                    &mut request,
+                    decision,
+                    call,
+                ) && let Some(call) = call
+                {
+                    self.tasks.delivered(call, Err(error));
                 }
             }
         }
@@ -911,8 +902,13 @@ impl Driver {
                     self.traces.event(&event);
                     drop(self.events.send(event));
                 }
-                Output::Notify { author, payload } => {
-                    drop(self.messaging.notify(author, None, payload));
+                Output::Notify {
+                    call,
+                    author,
+                    payload,
+                } => {
+                    self.engine
+                        .feedback_sent(call, self.messaging.notify(author, None, payload));
                 }
                 Output::Agent { session, event } => self.offer(session, event),
                 Output::Request {
@@ -928,7 +924,16 @@ impl Driver {
                     }
                     self.engine.request_sent(tag, &result);
                 }
-                Output::Respond { token, payload } => drop(self.messaging.respond(token, payload)),
+                Output::Respond {
+                    token,
+                    payload,
+                    ack,
+                } => {
+                    let result = self.messaging.respond(token, payload);
+                    if let Some(call) = ack {
+                        self.engine.reply_committed(call, result);
+                    }
+                }
                 Output::Answer { call, result } => self.tasks.answer(call, result),
                 Output::Progress {
                     call,
@@ -936,9 +941,7 @@ impl Driver {
                     terminal,
                 } => self.tasks.progress(call, result, terminal),
                 Output::Delivered { call, result } => {
-                    if let Some(reply) = self.tasks.updates.remove(&call) {
-                        let _ = reply.send(result);
-                    }
+                    self.tasks.delivered(call, result);
                 }
                 Output::RequestFailed(key) => self.traces.failed(key),
                 Output::StatusDropped { key, src, reason } => {

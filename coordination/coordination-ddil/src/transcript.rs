@@ -103,6 +103,7 @@ pub struct Held {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEvent {
     Offered,
+    Accepted,
     Reported,
     AgentSample,
     Changed,
@@ -585,6 +586,7 @@ impl Counters {
 impl TaskEvent {
     fn tag(self) -> &'static str {
         match self {
+            TaskEvent::Accepted => "task-accepted",
             TaskEvent::Reported => "task-reported",
             TaskEvent::AgentSample => "agent-task",
             TaskEvent::Offered => "task-offered",
@@ -701,6 +703,7 @@ impl FromStr for Record {
                 id: fields.string("id")?,
                 owner: fields.node("owner")?,
             },
+            "task-accepted" => task_event(TaskEvent::Accepted)?,
             "task-reported" => task_event(TaskEvent::Reported)?,
             "agent-task" => task_event(TaskEvent::AgentSample)?,
             "task-offered" => task_event(TaskEvent::Offered)?,

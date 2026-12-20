@@ -20,13 +20,14 @@ struct Entry {
     channel: Option<ChannelStamp>,
     request: Vec<u8>,
     response: Option<Data>,
+    reservation: usize,
 }
 
 impl Entry {
     fn reserved(&self) -> usize {
         self.response
             .as_ref()
-            .map_or(MAX_PAYLOAD_LEN, |data| data.payload.as_bytes().len())
+            .map_or(self.reservation, |data| data.payload.as_bytes().len())
     }
 }
 
@@ -36,6 +37,7 @@ pub(in crate::node) struct IncomingRequests {
     expiry: BTreeSet<(Time, Key)>,
     request_bytes: usize,
     response_bytes: usize,
+    reservation: Option<usize>,
 }
 
 pub(in crate::node) enum Receipt {
@@ -45,6 +47,9 @@ pub(in crate::node) enum Receipt {
 }
 
 impl IncomingRequests {
+    pub(in crate::node) fn set_reply_reservation(&mut self, bytes: usize) {
+        self.reservation = Some(bytes.min(MAX_PAYLOAD_LEN));
+    }
     pub(in crate::node) fn next_timer(&self) -> Option<Time> {
         self.expiry.first().map(|(deadline, _)| *deadline)
     }
@@ -85,16 +90,17 @@ impl IncomingRequests {
                 .clone()
                 .map_or(Receipt::Suppress, Receipt::Replay);
         }
+        let reservation = self.reservation.unwrap_or(MAX_PAYLOAD_LEN);
         if self.entries.len() >= MAX_PENDING_REQUESTS
             || self.request_bytes + bytes.len() > MAX_PENDING_BYTES
-            || self.response_bytes + MAX_PAYLOAD_LEN > MAX_PENDING_BYTES
+            || self.response_bytes + reservation > MAX_PENDING_BYTES
         {
             return Receipt::Suppress;
         }
         let deadline = now.plus_millis(remaining_ms.min(MAX_WINDOW_MS));
         self.expiry.insert((deadline, key));
         self.request_bytes += bytes.len();
-        self.response_bytes += MAX_PAYLOAD_LEN;
+        self.response_bytes += reservation;
         self.entries.insert(
             key,
             Entry {
@@ -102,6 +108,7 @@ impl IncomingRequests {
                 channel: data.channel,
                 request: bytes.to_vec(),
                 response: None,
+                reservation,
                 grant: None,
             },
         );

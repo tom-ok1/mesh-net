@@ -10,7 +10,7 @@ pub(crate) type Progress = watch::Sender<Option<Answer>>;
 pub(super) struct TaskRuntime {
     next: u64,
     requests: BTreeMap<CallId, Reply<Answer>>,
-    pub updates: BTreeMap<CallId, Reply<Result<(), Fault>>>,
+    updates: BTreeMap<CallId, Reply<Result<(), Fault>>>,
     streams: BTreeMap<CallId, Progress>,
 }
 impl TaskRuntime {
@@ -26,6 +26,11 @@ impl TaskRuntime {
         let call = self.call();
         self.updates.insert(call, reply);
         call
+    }
+    pub(super) fn delivered(&mut self, call: CallId, result: Result<(), Fault>) {
+        if let Some(reply) = self.updates.remove(&call) {
+            let _ = reply.send(result);
+        }
     }
     fn call(&mut self) -> CallId {
         self.next = self.next.wrapping_add(1);

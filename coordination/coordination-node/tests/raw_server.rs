@@ -427,5 +427,24 @@ fn an_agent_cannot_copy_a_responder() {
     impl<T> Unique<()> for T {}
     struct Duplicable;
     impl<T: Clone> Unique<Duplicable> for T {}
-    <coordination_node::Responder<coordination_node::AgentDecision> as Unique<_>>::check();
+    <coordination_node::AgentResponder as Unique<_>>::check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_requires_local_submission() -> TestResult {
+    on_one_node(11, |m| async move {
+        let s = m.serve_raw(&EntityId::new("pump")?, vec![FILL]).await?;
+        assert_eq!(
+            s.report(
+                members::id([12; 32]),
+                coordination_node::TaskId::from_bytes([9; 16]),
+                TaskState::Running,
+                vec![]
+            )
+            .await,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        Ok(())
+    })
+    .await
 }

@@ -111,6 +111,14 @@ impl From<Result<u64, Fault>> for Response {
     }
 }
 impl Response {
+    #[must_use]
+    pub fn max_encoded_len() -> usize {
+        Self {
+            session: u64::MAX,
+            error: u32::MAX,
+        }
+        .encoded_len()
+    }
     pub fn result(&self) -> Result<u64, Fault> {
         if self.error == 0 {
             Ok(self.session)

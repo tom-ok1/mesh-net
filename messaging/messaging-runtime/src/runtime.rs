@@ -246,6 +246,9 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> Messaging for LinkRuntime<T, B> {
         Ok(())
     }
 
+    fn set_reply_reservation(&mut self, bytes: usize) {
+        self.core.set_reply_reservation(bytes);
+    }
     fn response_remaining(&self, handle: &model::ReplyHandle) -> Duration {
         Duration::from_millis(
             handle

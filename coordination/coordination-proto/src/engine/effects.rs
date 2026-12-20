@@ -22,6 +22,7 @@ pub enum Output {
         timeout: Duration,
     },
     Respond {
+        ack: Option<CallId>,
         token: model::ReplyHandle,
         payload: Vec<u8>,
     },
@@ -48,6 +49,7 @@ pub enum Output {
         event: AgentEvent,
     },
     Notify {
+        call: CallId,
         author: NodeId,
         payload: Vec<u8>,
     },

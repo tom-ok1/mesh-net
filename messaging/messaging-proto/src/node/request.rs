@@ -157,6 +157,9 @@ impl OutgoingRequests {
 }
 
 impl Node {
+    pub(crate) fn set_reply_reservation(&mut self, bytes: usize) {
+        self.incoming.set_reply_reservation(bytes);
+    }
     pub(crate) fn request(
         &mut self,
         now: Time,

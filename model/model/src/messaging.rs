@@ -242,6 +242,8 @@ pub trait Messaging: Send {
         payload: Vec<u8>,
     ) -> Result<(), RequestError>;
 
+    fn set_reply_reservation(&mut self, bytes: usize);
+
     fn response_remaining(&self, handle: &crate::ReplyHandle) -> Duration;
 
     fn respond(

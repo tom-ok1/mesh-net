@@ -731,7 +731,10 @@ impl<'a> Seen<'a> {
         matches!(
             self,
             Seen::Event(
-                TaskEvent::Offered | TaskEvent::Reported | TaskEvent::AgentSample,
+                TaskEvent::Offered
+                    | TaskEvent::Accepted
+                    | TaskEvent::Reported
+                    | TaskEvent::AgentSample,
                 _
             )
         )
@@ -1415,6 +1418,37 @@ pub fn t2(transcript: &Transcript) -> Verdict {
     verdict(&instances)
 }
 
+fn owner_confirmed(view: &View<'_>, answer: &TaskRec) -> bool {
+    let mut offered = None;
+    let mut accepted = false;
+    for (_, seen) in view.task_seen(answer.owner, &answer.task) {
+        let Seen::Event(event, state) = seen else {
+            continue;
+        };
+        if state.author != answer.author
+            || state.owner != answer.owner
+            || state.assignee != answer.assignee
+        {
+            continue;
+        }
+        match event {
+            TaskEvent::Offered if state.state == State::Pending => {
+                offered = Some(state);
+                accepted = false;
+            }
+            TaskEvent::Accepted if offered == Some(state) => {
+                if state == answer {
+                    return true;
+                }
+                accepted = true;
+            }
+            TaskEvent::Reported if accepted && state == answer => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn t4(transcript: &Transcript) -> Verdict {
     let view = View::of(transcript);
     let mut instances = Vec::new();
@@ -1459,16 +1493,8 @@ pub fn t4(transcript: &Transcript) -> Verdict {
         }
         match result {
             Ok(Answer { task: Some(rec), .. }) => {
-                let owner_records = view.task_seen(owner, &rec.task);
-                let mut accepted = false;
-                let mut confirmed = false;
-                for (at, seen) in owner_records {
-                    if at < submitted || at > r.at || seen.rec().author != r.node {
-                        continue;
-                    }
-                    accepted |= seen.rec().state == State::Pending;
-                    confirmed |= accepted && seen.rec() == rec;
-                }
+                let confirmed = rec.author == r.node && rec.assignee == *target
+                    && owner_confirmed(&view, rec);
                 instances.push(if confirmed {
                     Ok(None)
                 } else {

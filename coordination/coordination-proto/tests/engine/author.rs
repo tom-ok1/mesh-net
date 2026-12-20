@@ -19,6 +19,7 @@ fn answer_error(e: &mut coordination_proto::Engine, err: Fault) {
     assert!(e.tasks().is_empty());
 }
 
+/// A Start has a single admission deadline and emits nothing before it.
 #[test]
 fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lifetime_as_deadline()
 {
@@ -28,6 +29,7 @@ fn a_remote_creation_opens_its_channel_and_requests_the_create_once_with_the_lif
     assert_eq!(outputs(&mut e), []);
 }
 
+/// A route loss alone leaves Start pending. The owner can still refuse it.
 #[test]
 fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() {
     let mut e = starting().unwrap();
@@ -37,6 +39,7 @@ fn a_creation_never_fails_for_an_unreachable_owner_and_stays_pending() {
     answer_error(&mut e, Fault::Unavailable);
 }
 
+/// Missing ends admission. Later feedback cannot recreate the call.
 #[test]
 fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
     let mut e = starting().unwrap();
@@ -47,6 +50,7 @@ fn an_unknown_answer_makes_the_task_lost_and_a_later_status_reports_it_again() {
     assert_eq!(e.counters().statuses_dropped, 1);
 }
 
+/// Ignore unrelated replies and reject an empty reply to the live request.
 #[test]
 fn an_answer_with_no_payload_changes_nothing() {
     let mut e = starting().unwrap();
@@ -70,6 +74,7 @@ fn an_answer_with_no_payload_changes_nothing() {
     assert!(Response::decode(&[255][..]).is_err());
 }
 
+/// A running call survives route loss until its overall deadline.
 #[test]
 fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() {
     let mut e = active().unwrap();
@@ -88,6 +93,7 @@ fn an_owner_unreachable_for_longer_than_the_grace_period_makes_the_task_lost() {
     assert!(e.tasks().is_empty());
 }
 
+/// Reachability cannot extend the admission deadline.
 #[test]
 fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
     let mut e = starting().unwrap();
@@ -97,6 +103,7 @@ fn a_reachable_owner_that_never_answers_never_makes_the_task_lost() {
     assert_eq!(e.poll_timeout(), None);
 }
 
+/// Route changes preserve the deadline and allow completion after healing.
 #[test]
 fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost() {
     let mut e = active().unwrap();
@@ -112,6 +119,7 @@ fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost(
     assert_eq!(replied(&outputs(&mut e)), Ok(7));
 }
 
+/// Admission time starts at submission even without a route.
 #[test]
 fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
     let mut e = engine(1);
@@ -121,6 +129,7 @@ fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
     assert_eq!(e.task_timeout(), Some(at(10_005)));
 }
 
+/// A different session cannot complete the original call.
 #[test]
 fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
     let mut e = active().unwrap();
@@ -131,6 +140,7 @@ fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
     assert_eq!(e.task(key()).unwrap().state, TaskState::Pending);
 }
 
+/// A timed out Start produces one Timeout answer.
 #[test]
 fn a_create_that_times_out_without_any_status_makes_the_task_lost() {
     let mut e = starting().unwrap();
@@ -189,6 +199,7 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() {
     assert!(e.tasks().is_empty());
 }
 
+/// Multiple timer firings emit only one Timeout.
 #[test]
 fn lost_is_reported_once_per_transition() {
     let mut e = starting().unwrap();
@@ -198,6 +209,7 @@ fn lost_is_reported_once_per_transition() {
     answer_error(&mut e, Fault::Timeout);
 }
 
+/// A completed call emits no later timeout.
 #[test]
 fn a_done_task_is_never_made_lost() {
     let mut e = active().unwrap();
@@ -253,6 +265,7 @@ fn a_dropped_answer_names_its_request() {
     answer_error(&mut e, Fault::Invalid);
 }
 
+/// Completion removes both the live call and its timer immediately.
 #[test]
 fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended() {
     let mut e = active().unwrap();
@@ -262,6 +275,7 @@ fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_reque
     assert_eq!(e.task_timeout(), None);
 }
 
+/// An outstanding Start blocks another call with the same key.
 #[test]
 fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
     let mut e = starting().unwrap();
@@ -278,6 +292,7 @@ fn a_lost_task_whose_create_still_waits_is_kept_until_the_create_ends() {
     answer_error(&mut e, Fault::Timeout);
 }
 
+/// The overall deadline closes an accepted call without a retention period.
 #[test]
 fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
     let mut e = engine(1);
@@ -390,6 +405,7 @@ fn a_task_needs_a_record_of_its_assignee_from_a_subscription() {
     assert_eq!(e.resolve_task(at(1), &entity, KIND), Ok(node(2)));
 }
 
+/// Self calls use the same request and agent admission path.
 #[test]
 fn a_local_task_opens_no_channel_and_sends_nothing() {
     let (mut e, s) = served().unwrap();
@@ -526,18 +542,18 @@ fn queue_delivery_is_not_acceptance_and_only_the_delivered_session_can_decide() 
         .agent_connected(at(1), eid("other").unwrap(), vec![KIND])
         .unwrap();
     assert_eq!(
-        owner.agent_reply(at(2), &other, &mut request, true),
+        owner.agent_reply(at(2), &other, &mut request, true, None),
         Err(Fault::Forbidden)
     );
     assert!(outputs(&mut owner).is_empty());
     owner
-        .agent_reply(at(3), &session, &mut request, false)
+        .agent_reply(at(3), &session, &mut request, false, None)
         .unwrap();
     let out = outputs(&mut owner);
     assert_eq!(out.len(), 1);
     assert_eq!(replied(&out), Err(Fault::Rejected));
     assert_eq!(
-        owner.agent_reply(at(4), &session, &mut request, true),
+        owner.agent_reply(at(4), &session, &mut request, true, None),
         Err(Fault::Missing)
     );
     assert!(outputs(&mut owner).is_empty());
