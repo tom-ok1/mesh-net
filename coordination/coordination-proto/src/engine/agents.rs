@@ -8,7 +8,7 @@ use model::ReplyHandle;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AgentSessionId {
     pub(super) entity: EntityId,
-    pub(super) generation: u64,
+    generation: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]

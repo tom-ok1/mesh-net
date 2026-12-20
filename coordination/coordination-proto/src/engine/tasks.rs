@@ -1,6 +1,6 @@
 use super::{
-    AgentSessionId, Create, Effects, EntityId, Event, Output, TaskId, TaskKey, TaskKind, TaskState,
-    TaskView, Time, millis,
+    Create, Effects, EntityId, Event, Output, TaskId, TaskKey, TaskKind, TaskState, TaskView, Time,
+    millis,
 };
 use model::{NodeId, ReplyHandle, RequestError, RequestId};
 use prost::Message;
@@ -39,7 +39,7 @@ pub enum RequestTrace {
 enum Operation {
     Start(TaskKey, CallId),
     Cancel(Box<author::Cancel>),
-    Done(CallId, u64),
+    Done(CallId),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestTag {
@@ -116,18 +116,9 @@ impl Tasks {
             self.finish(effects, &op, Err(Fault::Timeout));
         }
     }
-    fn finish(&mut self, effects: &mut Effects, op: &Operation, result: Result<u64, Fault>) {
+    fn finish(&mut self, effects: &mut Effects, op: &Operation, result: Result<(), Fault>) {
         match *op {
-            Operation::Done(call, session) => effects.delivered(
-                call,
-                result.and_then(|s| {
-                    if s == session {
-                        Ok(())
-                    } else {
-                        Err(Fault::Forbidden)
-                    }
-                }),
-            ),
+            Operation::Done(call) => effects.delivered(call, result),
             Operation::Start(key, call) => self.author.accept(effects, key, call, result),
             Operation::Cancel(ref request) => {
                 self.author.cancelled(effects, request, result);
@@ -139,7 +130,7 @@ impl Effects {
     pub(super) fn delivered(&mut self, call: CallId, result: Result<(), Fault>) {
         self.outputs.push_back(Output::Delivered { call, result });
     }
-    pub(super) fn reply(&mut self, token: ReplyHandle, result: Result<u64, Fault>) {
+    pub(super) fn reply(&mut self, token: ReplyHandle, result: Result<(), Fault>) {
         self.outputs.push_back(Output::Respond {
             token,
             payload: Response::from(result).encode_to_vec(),

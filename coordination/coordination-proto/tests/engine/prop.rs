@@ -65,7 +65,7 @@ proptest! {
 let mut e=active().unwrap();let mut rev=0;let mut latest=TaskState::Pending;
 for(code,from_owner,detail,path)in statuses{
 let seq=u64::from(detail)+1;let src=if from_owner{2}else{3};
-let mut q=update(seq,u32::from(code%8));if path==2{q.session=8;}
+let mut q=update(seq,u32::from(code%8));if path==2{q.entity="other".into();}
 if path==0{notify(&mut e,src,&q).unwrap();}else{deliver(&mut e,3,src,&q,100).unwrap();}
 let expected=state(code);
 let valid=from_owner&&!latest.is_done()&&seq>rev&&((path==0&&expected==RUNNING)||(path==1&&expected.is_done()&&expected!=CANCELLED));

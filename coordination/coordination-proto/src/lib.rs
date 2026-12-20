@@ -9,8 +9,8 @@ pub mod wire;
 pub use diagnostic::{Delivery, Diagnostic, EntityDrop};
 pub use engine::{
     AgentDecision, AgentEvent, AgentRequest, AgentSessionId, CallId, CancelError, Counters,
-    CreateError, DecisionEncoder, Engine, EntityRecord, Event, Fault, NewEntity, NewTask, Output,
-    PublishError, Report, RequestTag, RequestTrace, SubscribeError, TaskKey, TaskView,
+    CreateError, Engine, EntityRecord, Event, Fault, NewEntity, NewTask, Output, PublishError,
+    Report, RequestTag, RequestTrace, SubscribeError, TaskKey, TaskView,
 };
 pub use model::{MAX_SUBSCRIPTIONS, Pattern, Topic};
 pub use typed::{Accepts, BodyError, EntityType, TaskType, decode_body, encode_body};

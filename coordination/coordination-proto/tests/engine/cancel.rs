@@ -10,9 +10,9 @@ fn cancel_request(
 ) -> TestResult<Request> {
     let mut n = offer(o, 100)?;
     o.agent_reply(at(2), s, &mut n, true)?;
+    replied(&outputs(o))?;
     Ok(Request {
         op: CANCEL,
-        session: replied(&outputs(o))?,
         spec: vec![],
         ..request()
     })
@@ -30,7 +30,7 @@ fn a_cancel_is_one_request_marked_before_a_status_and_never_repeated() {
             result: Err(Fault::Conflict)
         }]
     );
-    answer_at(&mut e, 4, 2, Ok(7));
+    answer_at(&mut e, 4, 2, Ok(()));
     assert!(e.tasks()[0].cancel_requested);
     assert_eq!(outputs(&mut e).len(), 2);
     e.cancel(at(5), CallId(4), key());
@@ -55,7 +55,7 @@ fn a_cancel_waits_as_long_as_the_create_can_still_arrive() {
             result: Err(Fault::Unavailable)
         }]
     );
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     outputs(&mut e);
     cancellation(&mut e).unwrap();
 }
@@ -85,9 +85,9 @@ fn a_cancelled_pending_task_ends_cancelled_by_the_engine_and_is_never_offered() 
     cancellation(&mut e).unwrap();
     deliver(&mut e, 4, 2, &update(1, 6), 100).unwrap();
     assert_eq!(e.poll_output(), None);
-    answer_at(&mut e, 4, 2, Ok(7));
+    answer_at(&mut e, 4, 2, Ok(()));
     let out = outputs(&mut e);
-    assert_eq!(replied(&out), Ok(7));
+    assert_eq!(replied(&out), Ok(()));
     assert!(out.iter().any(
         |o| matches!(o,Output::Progress{result:Ok(v),..}if v.state==CANCELLED&&v.cancel_requested)
     ));
@@ -111,7 +111,7 @@ fn a_cancel_before_any_status_that_arrives_before_its_create_stores_the_task_can
     assert!(!e.tasks()[0].cancel_requested);
     deliver(&mut e, 5, 2, &update(2, 2), 100).unwrap();
     let done = outputs(&mut e);
-    assert_eq!(replied(&done), Ok(7));
+    assert_eq!(replied(&done), Ok(()));
     assert!(
         matches!(done.first(), Some(Output::Progress{result:Ok(v),terminal:true,..}) if v.state==SUCCESS && !v.cancel_requested)
     );
@@ -150,11 +150,11 @@ fn a_cancel_for_a_task_the_owner_holds_done_changes_nothing_and_is_answered_with
     cancellation(&mut e).unwrap();
     deliver(&mut e, 4, 2, &update(1, 2), 100).unwrap();
     let done = outputs(&mut e);
-    assert_eq!(replied(&done), Ok(7));
+    assert_eq!(replied(&done), Ok(()));
     assert!(
         matches!(done.first(), Some(Output::Progress {result: Ok(v), terminal:true,..}) if v.state==SUCCESS)
     );
-    answer_at(&mut e, 4, 2, Ok(7));
+    answer_at(&mut e, 4, 2, Ok(()));
     snapshot.cancel_requested = true;
     assert_eq!(
         outputs(&mut e),
@@ -193,7 +193,7 @@ fn a_cancel_whose_owner_is_another_node_is_answered_unknown_and_counted() {
     assert_eq!(o.counters().cancels_dropped, 1);
 }
 
-/// After restart a missing agent is unavailable and a new session is forbidden.
+/// After restart only the currently connected agent decides Cancel.
 #[test]
 fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes_again_stops_the_task()
  {
@@ -202,12 +202,29 @@ fn a_cancel_before_any_status_that_reaches_a_restarted_owner_before_it_publishes
     let mut fresh = coordination_proto::Engine::new(node(2), 200, [12; 32]);
     deliver(&mut fresh, 3, 1, &q, 20).unwrap();
     assert_eq!(replied(&outputs(&mut fresh)), Err(Fault::Unavailable));
-    fresh
+    let current = fresh
         .agent_connected(at(4), eid("e").unwrap(), vec![KIND])
         .unwrap();
     deliver(&mut fresh, 5, 1, &q, 20).unwrap();
-    assert_eq!(replied(&outputs(&mut fresh)), Err(Fault::Forbidden));
-    assert_eq!(fresh.counters().cancels_dropped, 2);
+    let Some(Output::Agent {
+        session,
+        event:
+            AgentEvent::Cancel {
+                author,
+                id,
+                mut request,
+            },
+    }) = fresh.poll_output()
+    else {
+        panic!()
+    };
+    assert_eq!(session, current);
+    assert_eq!((author, id), (node(1), key().id));
+    fresh
+        .agent_reply(at(6), &current, &mut request, false)
+        .unwrap();
+    assert_eq!(replied(&outputs(&mut fresh)), Err(Fault::Rejected));
+    assert_eq!(fresh.counters().cancels_dropped, 1);
 }
 
 /// The accepted session can decide Cancel even after publication expires.
@@ -225,7 +242,7 @@ fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_sto
     };
     assert_eq!(session, s);
     o.agent_reply(at(60_002), &s, &mut request, true).unwrap();
-    assert_eq!(replied(&outputs(&mut o)), Ok(q.session));
+    assert_eq!(replied(&outputs(&mut o)), Ok(()));
 }
 
 /// A delivered request can be answered only once. Messaging suppresses copies.
@@ -261,11 +278,11 @@ fn ending_as_cancelled_needs_a_request_and_a_requested_task_may_still_end_ok() {
     deliver(&mut e, 3, 2, &update(1, 6), 100).unwrap();
     assert_eq!(replied(&outputs(&mut e)), Err(Fault::Invalid));
     cancellation(&mut e).unwrap();
-    answer_at(&mut e, 4, 2, Ok(7));
+    answer_at(&mut e, 4, 2, Ok(()));
     outputs(&mut e);
     deliver(&mut e, 5, 2, &update(2, 2), 100).unwrap();
     let out = outputs(&mut e);
-    assert_eq!(replied(&out), Ok(7));
+    assert_eq!(replied(&out), Ok(()));
     assert!(
         matches!(out.first(),Some(Output::Progress{result:Ok(v),..}) if v.state==SUCCESS&&v.cancel_requested)
     );
@@ -330,7 +347,7 @@ fn a_lost_task_can_be_cancelled() {
     let mut e = active().unwrap();
     e.handle_event(at(2), Event::Unreachable(node(2)));
     cancellation(&mut e).unwrap();
-    answer_at(&mut e, 4, 2, Ok(7));
+    answer_at(&mut e, 4, 2, Ok(()));
     assert!(e.task(key()).unwrap().cancel_requested);
     assert_eq!(outputs(&mut e).len(), 2);
 }
@@ -381,7 +398,7 @@ fn lost_cancel_response_preserves_cancelled_before_and_after_timeout() -> TestRe
             deliver(&mut e, 10_004, 2, &update(1, 6), 90_000)?;
         }
         let out = outputs(&mut e);
-        assert_eq!(replied(&out), Ok(7));
+        assert_eq!(replied(&out), Ok(()));
         assert!(
             matches!(out.first(), Some(Output::Progress{call:CallId(1),terminal:true,result:Ok(v)}) if v.state==CANCELLED && v.cancel_requested && v.detail==update(1,6).spec)
         );
@@ -394,12 +411,12 @@ fn lost_cancel_response_preserves_cancelled_before_and_after_timeout() -> TestRe
 fn done_does_not_hide_a_rejected_or_wrong_session_cancel() -> TestResult {
     for (decision, expected) in [
         (Err(Fault::Rejected), Fault::Rejected),
-        (Ok(8), Fault::Forbidden),
+        (Err(Fault::Unavailable), Fault::Unavailable),
     ] {
         let mut e = active()?;
         cancellation(&mut e)?;
         deliver(&mut e, 4, 2, &update(1, 2), 100)?;
-        assert_eq!(replied(&outputs(&mut e)), Ok(7));
+        assert_eq!(replied(&outputs(&mut e)), Ok(()));
         answer_at(&mut e, 4, 2, decision);
         assert_eq!(
             outputs(&mut e),
@@ -437,7 +454,7 @@ fn rejecting_a_retry_does_not_disprove_a_prior_cancellation() -> TestResult {
     );
     deliver(&mut e, 10_006, 2, &update(1, 6), 90_000)?;
     let done = outputs(&mut e);
-    assert_eq!(replied(&done), Ok(7));
+    assert_eq!(replied(&done), Ok(()));
     assert!(
         matches!(done.first(), Some(Output::Progress{result:Ok(v),terminal:true,..}) if v.state==CANCELLED && v.cancel_requested)
     );

@@ -1,6 +1,6 @@
 use super::{Create, EntityId, Message, NodeId, TaskId, TaskKind, TaskState};
 
-pub const PREFIX: &[u8] = b"rpc1";
+pub const PREFIX: &[u8] = b"rpc2";
 pub const FEEDBACK: u32 = 1;
 pub const RUN: u32 = 2;
 pub const CANCEL: u32 = 3;
@@ -17,8 +17,6 @@ pub struct Request {
     pub kind: u64,
     #[prost(bytes, tag = "5")]
     pub spec: Vec<u8>,
-    #[prost(uint64, tag = "6")]
-    pub session: u64,
     #[prost(uint32, tag = "7")]
     pub state: u32,
     #[prost(uint64, tag = "8")]
@@ -30,7 +28,6 @@ pub(in crate::engine) enum Incoming {
         entity: EntityId,
         kind: TaskKind,
         id: TaskId,
-        session: u64,
     },
     Done(Request),
 }
@@ -53,7 +50,6 @@ impl Request {
                 id: self.task_id()?,
                 entity: EntityId::new(self.entity).map_err(|_| Fault::Invalid)?,
                 kind: TaskKind::from_raw(self.kind),
-                session: self.session,
             }),
             DONE => Ok(Incoming::Done(self)),
             _ => Err(Fault::Invalid),
@@ -94,17 +90,20 @@ impl Request {
 }
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Response {
-    #[prost(uint64, tag = "1")]
-    pub session: u64,
+    #[prost(bool, tag = "3")]
+    pub success: bool,
     #[prost(uint32, tag = "2")]
     pub error: u32,
 }
-impl From<Result<u64, Fault>> for Response {
-    fn from(r: Result<u64, Fault>) -> Self {
+impl From<Result<(), Fault>> for Response {
+    fn from(r: Result<(), Fault>) -> Self {
         match r {
-            Ok(session) => Self { session, error: 0 },
+            Ok(()) => Self {
+                success: true,
+                error: 0,
+            },
             Err(e) => Self {
-                session: 0,
+                success: false,
                 error: i32::from(e).unsigned_abs(),
             },
         }
@@ -114,14 +113,16 @@ impl Response {
     #[must_use]
     pub fn max_encoded_len() -> usize {
         Self {
-            session: u64::MAX,
+            success: true,
             error: u32::MAX,
         }
         .encoded_len()
     }
-    pub fn result(&self) -> Result<u64, Fault> {
-        if self.error == 0 {
-            Ok(self.session)
+    pub fn result(&self) -> Result<(), Fault> {
+        if self.success && self.error == 0 {
+            Ok(())
+        } else if self.success || self.error == 0 {
+            Err(Fault::Invalid)
         } else {
             Err(i32::try_from(self.error)
                 .ok()

@@ -436,7 +436,6 @@ async fn drops(capture: &Capture, mark: &[u8]) -> TestResult<Dropped> {
                 entity: id.to_string(),
                 kind: 0,
                 spec: mark.to_vec(),
-                session: 1,
                 state: 1,
                 sequence: 4,
             }

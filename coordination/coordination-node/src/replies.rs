@@ -20,7 +20,6 @@ pub enum AgentEvent {
 
 #[derive(Debug)]
 pub struct AgentResponder {
-    encoder: coordination_proto::DecisionEncoder,
     res: messaging_node::Responder,
 }
 
@@ -37,16 +36,13 @@ impl AgentResponder {
         self.respond(AgentDecision::Reject).await
     }
     pub async fn respond(self, decision: AgentDecision) -> Result<(), Error> {
-        self.res
-            .send(self.encoder.encode(decision))
-            .await
-            .map_err(|error| {
-                Error::Task(match error {
-                    model::ReplyError::Expired => crate::Fault::Timeout,
-                    model::ReplyError::PayloadTooLarge => crate::Fault::TooLarge,
-                    model::ReplyError::Unavailable => crate::Fault::Unavailable,
-                })
+        self.res.send(decision.encode()).await.map_err(|error| {
+            Error::Task(match error {
+                model::ReplyError::Expired => crate::Fault::Timeout,
+                model::ReplyError::PayloadTooLarge => crate::Fault::TooLarge,
+                model::ReplyError::Unavailable => crate::Fault::Unavailable,
             })
+        })
     }
 }
 
@@ -56,7 +52,7 @@ impl Driver {
             return;
         };
         let mut deliver = |mut request: coordination_proto::AgentRequest| {
-            let (handle, encoder) = self
+            let handle = self
                 .engine
                 .delegate(self.clock.now(), session, &mut request)
                 .ok()?;
@@ -65,15 +61,15 @@ impl Driver {
                 .scoped(
                     self.messaging.as_ref(),
                     handle,
-                    encoder.encode(AgentDecision::Unavailable),
+                    AgentDecision::Unavailable.encode(),
                     scope,
                 )
                 .ok()?;
-            let reply = AgentResponder { encoder, res };
+            let reply = AgentResponder { res };
             match sender.try_reserve() {
                 Ok(permit) => Some((permit, reply)),
                 Err(mpsc::error::TrySendError::Full(())) => {
-                    reply.res.submit(reply.encoder.encode(AgentDecision::Busy));
+                    reply.res.submit(AgentDecision::Busy.encode());
                     None
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => None,

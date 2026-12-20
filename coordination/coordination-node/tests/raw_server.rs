@@ -227,15 +227,16 @@ async fn dropping_a_raw_server_fails_its_running_task_republishes_accepting_noth
         let mut later = m.serve_raw(&pump, vec![FILL]).await?;
         assert!(tokio::time::timeout(PROBE, later.next()).await.is_err());
         let failed = TaskState::Done(Outcome::Failed(Cause::Application));
-        assert_eq!(
-            later.report(offer.author, offer.id, failed, vec![]).await,
-            Err(Error::Task(Fault::Forbidden))
-        );
         assert!(tokio::time::timeout(PROBE, task.try_next()).await.is_err());
         assert_eq!(
             m.tasks().await?.first().ok_or("missing call")?.state,
             TaskState::Running
         );
+        later.report(offer.author, offer.id, failed, vec![]).await?;
+        let ended = task.try_next().await?.ok_or("missing completion")?;
+        assert_eq!((ended.id, ended.state), (offer.id, failed));
+        assert!(task.try_next().await?.is_none());
+        assert!(m.tasks().await?.is_empty());
         Ok(())
     })
     .await

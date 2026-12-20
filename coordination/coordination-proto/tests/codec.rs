@@ -102,7 +102,6 @@ fn every_state_round_trips() {
     let mut record = Request {
         op: DONE,
         sequence: 1,
-        session: 1,
         ..Request::default()
     };
     for (code, state) in (0u32..).zip(states) {
@@ -117,7 +116,7 @@ fn every_state_round_trips() {
         assert!(
             Response {
                 error: code,
-                session: 0
+                success: false
             }
             .result()
             .is_err()
@@ -386,14 +385,39 @@ mod prop {
                 let message=Message::Create(create.clone());
                 prop_assert_eq!(message.task(),Some(task));
                 prop_assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(),message);
-                let response=Response::from(Ok(remaining_ms));
-    prop_assert_eq!(Response::decode(response.encode_to_vec().as_slice()).unwrap().result().unwrap(),remaining_ms);
+                let result = if before_status { Ok(()) } else { Err(coordination_proto::Fault::Rejected) };
+    let response=Response::from(result);
+    prop_assert_eq!(Response::decode(response.encode_to_vec().as_slice()).unwrap().result(),result);
     for op in [RUN,CANCEL,FEEDBACK,DONE] {
-     let request=Request{op,id:task.as_bytes().to_vec(),entity:create.assignee.to_string(),kind:kind.as_raw(),sequence:remaining_ms,spec:bytes.clone(),state:u32::from(code%8),session:u64::from(before_status)};
+     let request=Request{op,id:task.as_bytes().to_vec(),entity:create.assignee.to_string(),kind:kind.as_raw(),sequence:remaining_ms,spec:bytes.clone(),state:u32::from(code%8)};
     prop_assert_eq!(request.task_state().unwrap(),state(code));
     let decoded=Request::decode(request.encode_to_vec().as_slice()).unwrap();
                     prop_assert_eq!(decoded,request);
                 }
             }
         }
+}
+
+#[test]
+fn task_rpc_v2_has_no_agent_generation_and_requires_an_explicit_decision() {
+    use coordination_proto::Fault;
+    let request = Request {
+        op: DONE,
+        state: 2,
+        sequence: 1,
+        ..Request::default()
+    };
+    assert_eq!(
+        request.encode_packet().unwrap(),
+        b"rpc2\x08\x04\x38\x02\x40\x01"
+    );
+    assert!(Request::decode_packet(b"rpc1\x08\x04\x30\x07\x38\x02\x40\x01").is_none());
+    let success = Response::from(Ok(())).encode_to_vec();
+    assert_eq!(success, [24, 1]);
+    for invalid in [&[][..], &[8, 7], &[24, 1, 16, 3]] {
+        assert_eq!(
+            Response::decode(invalid).unwrap().result(),
+            Err(Fault::Invalid)
+        );
+    }
 }

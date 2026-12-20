@@ -116,7 +116,7 @@ fn an_owner_that_comes_back_within_the_grace_period_does_not_make_the_task_lost(
         assert_eq!(e.task_timeout(), Some(at(3_600_000)));
     }
     deliver(&mut e, 40_001, 2, &update(2, 2), 100).unwrap();
-    assert_eq!(replied(&outputs(&mut e)), Ok(7));
+    assert_eq!(replied(&outputs(&mut e)), Ok(()));
 }
 
 /// Admission time starts at submission even without a route.
@@ -129,12 +129,12 @@ fn an_owner_unreachable_at_creation_starts_the_grace_period_at_creation() {
     assert_eq!(e.task_timeout(), Some(at(10_005)));
 }
 
-/// A different session cannot complete the original call.
+/// A different entity cannot complete the original call.
 #[test]
 fn a_restart_of_the_owner_makes_the_task_lost_by_either_notice() {
     let mut e = active().unwrap();
     let mut q = update(1, 2);
-    q.session = 9;
+    q.entity = "other".into();
     deliver(&mut e, 3, 2, &q, 100).unwrap();
     assert_eq!(replied(&outputs(&mut e)), Err(Fault::Forbidden));
     assert_eq!(e.task(key()).unwrap().state, TaskState::Pending);
@@ -185,7 +185,7 @@ fn a_create_given_up_before_its_request_was_named_is_abandoned_once_named() {
     e.handle_timeout(at(10_000));
     answer_error(&mut e, Fault::Timeout);
     e.request_sent(tag, &Ok(id(1)));
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     assert_eq!(e.poll_output(), None);
 }
 
@@ -194,7 +194,7 @@ fn an_abandoned_create_is_ended_and_a_late_result_of_it_changes_nothing() {
     let mut e = starting().unwrap();
     e.handle_timeout(at(10_000));
     answer_error(&mut e, Fault::Timeout);
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     assert!(outputs(&mut e).is_empty());
     assert!(e.tasks().is_empty());
 }
@@ -214,7 +214,7 @@ fn lost_is_reported_once_per_transition() {
 fn a_done_task_is_never_made_lost() {
     let mut e = active().unwrap();
     deliver(&mut e, 4, 2, &update(1, 2), 100).unwrap();
-    assert_eq!(replied(&outputs(&mut e)), Ok(7));
+    assert_eq!(replied(&outputs(&mut e)), Ok(()));
     e.handle_timeout(at(u64::MAX));
     assert_eq!(e.poll_output(), None);
 }
@@ -222,7 +222,7 @@ fn a_done_task_is_never_made_lost() {
 #[test]
 fn the_author_answers_a_done_request_with_a_receipt_and_unknown_when_not_held() {
     let mut e = active().unwrap();
-    for (t, r) in [(3, Ok(7)), (4, Err(Fault::Missing))] {
+    for (t, r) in [(3, Ok(())), (4, Err(Fault::Missing))] {
         deliver(&mut e, t, 2, &update(1, 2), 100).unwrap();
         assert_eq!(replied(&outputs(&mut e)), r);
     }
@@ -245,7 +245,7 @@ fn a_status_in_the_same_state_replaces_the_detail() {
 #[test]
 fn an_answer_naming_another_task_is_counted_and_one_for_an_unknown_request_is_ignored() {
     let mut e = starting().unwrap();
-    answer(&mut e, 2, Ok(55));
+    answer(&mut e, 2, Ok(()));
     assert_eq!(e.poll_output(), None);
     e.handle_event(
         at(2),
@@ -270,7 +270,7 @@ fn a_dropped_answer_names_its_request() {
 fn the_author_forgets_and_closes_the_channel_once_retention_passed_and_its_requests_ended() {
     let mut e = active().unwrap();
     deliver(&mut e, 4, 2, &update(5, 3), 10).unwrap();
-    assert_eq!(replied(&outputs(&mut e)), Ok(7));
+    assert_eq!(replied(&outputs(&mut e)), Ok(()));
     assert_eq!(e.task(key()), None);
     assert_eq!(e.task_timeout(), None);
 }
@@ -298,7 +298,7 @@ fn a_lost_task_is_forgotten_60_s_after_it_was_lost_once_its_requests_ended() {
     let mut e = engine(1);
     e.start_with_timeout(at(0), CallId(1), node(2), key().id, task().unwrap(), ms(55));
     assert_eq!(take(&mut e, 1).unwrap().1, ms(55));
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     outputs(&mut e);
     e.handle_timeout(at(55));
     assert_eq!(e.tasks().len(), 0);
@@ -424,7 +424,7 @@ fn delayed_run_reply_cannot_overwrite_an_authenticated_newer_notification() {
     notify(&mut e, 2, &update(5, 1)).unwrap();
     notify(&mut e, 2, &update(4, 1)).unwrap();
     assert!(e.tasks().is_empty());
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     assert_eq!(e.task(key()).unwrap().revision, 5);
     assert!(
         matches!(e.poll_output(),Some(Output::Answer{result:Ok(v),..})if v.state==TaskState::Pending)
@@ -440,7 +440,7 @@ fn distinct_owners_same_id_should_both_be_observable() {
     };
     e.start(at(1), CallId(2), other.owner, other.id, task().unwrap());
     take(&mut e, 2).unwrap();
-    answer(&mut e, 2, Ok(7));
+    answer(&mut e, 2, Ok(()));
     assert_eq!(e.tasks().len(), 2);
     notify(&mut e, 3, &update(1, 1)).unwrap();
     assert_eq!(e.task(other).unwrap().state, RUNNING);
@@ -463,7 +463,7 @@ fn a_restarted_owner_cannot_impersonate_the_accepted_agent() {
     notify(&mut e, 2, &update(2, 1)).unwrap();
     let old = e.tasks();
     let mut q = update(3, 1);
-    q.session = 8;
+    q.entity = "other".into();
     notify(&mut e, 2, &q).unwrap();
     assert_eq!(e.tasks(), old);
     assert_eq!(e.counters().statuses_dropped, 1);
@@ -476,7 +476,7 @@ fn cancellation_after_restart_preserves_progress_for_existing_observers() {
     outputs(&mut e);
     let old = e.tasks();
     cancellation(&mut e).unwrap();
-    answer(&mut e, 2, Ok(9));
+    answer(&mut e, 2, Err(Fault::Forbidden));
     assert_eq!(e.tasks(), old);
     assert_eq!(
         e.poll_output(),
@@ -502,7 +502,7 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
     for reversed in [false, true] {
         let mut e = starting()?;
         let mut stray = update(99, 2);
-        stray.session = 9;
+        stray.entity = "other".into();
         let valid = update(1, 2);
         let (first, last) = if reversed {
             (&valid, &stray)
@@ -511,9 +511,11 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
         };
         deliver(&mut e, 1, 2, first, 90_000)?;
         deliver(&mut e, 2, 2, last, 90_000)?;
-        assert!(outputs(&mut e).is_empty());
-        answer(&mut e, 1, Ok(7));
-        let events = outputs(&mut e);
+        let mut events = outputs(&mut e);
+        assert_eq!(replied(&events), Err(Fault::Forbidden));
+        assert!(!events.iter().any(|o| matches!(o, Output::Progress { .. })));
+        answer(&mut e, 1, Ok(()));
+        events.extend(outputs(&mut e));
         for (n, expected) in [(1, first), (2, last)] {
             let reply = events
                 .iter()
@@ -521,8 +523,8 @@ fn a_stray_terminal_cannot_displace_the_accepted_sessions_result_before_start_ac
                 .ok_or("no reply")?;
             assert_eq!(
                 replied(std::slice::from_ref(reply)),
-                if expected.session == 7 {
-                    Ok(7)
+                if expected.entity == "e" {
+                    Ok(())
                 } else {
                     Err(Fault::Forbidden)
                 }
@@ -573,10 +575,10 @@ fn delivered_cancel_still_times_out_and_a_late_decision_cannot_cancel_a_retry() 
     );
     author.cancel(at(10_004), CallId(3), key());
     take(&mut author, 3).unwrap();
-    answer(&mut author, 2, Ok(7));
+    answer(&mut author, 2, Ok(()));
     assert!(outputs(&mut author).is_empty());
     assert!(!author.tasks()[0].cancel_requested);
-    answer(&mut author, 3, Ok(7));
+    answer(&mut author, 3, Ok(()));
     assert!(author.tasks()[0].cancel_requested);
 }
 
@@ -587,7 +589,7 @@ fn start_response_alone_opens_the_stream() {
         at(2),
         Event::Answered {
             request: id(1),
-            payload: Some(Response::from(Ok(7)).encode_to_vec()),
+            payload: Some(Response::from(Ok(())).encode_to_vec()),
         },
     );
     assert!(

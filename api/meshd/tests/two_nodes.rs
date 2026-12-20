@@ -994,6 +994,18 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
             .await?;
         served.acknowledged(asked).await?;
         assert_eq!(next_task(&mut steps).await?.state(), pb::TaskState::Running);
+        let mut abandoned = run_task_while_publishing(
+            &mut b,
+            &mut served,
+            pb::RunTaskRequest {
+                timeout_ms: 2500,
+                ..goto_request(GOTO, 0)
+            },
+        )
+        .await?;
+        let second = served.offered()?;
+        assert_ne!(second.id, offer.id);
+        assert_eq!(next_task(&mut abandoned).await?.id, second.id);
         let mut records = b
             .subscribe(pb::SubscribeRequest {
                 pattern: "drone/a".into(),
@@ -1025,13 +1037,14 @@ async fn a_serve_stream_dropped_while_running_fails_the_task_and_frees_the_entit
         let late = again
             .report(&offer.id, pb::TaskState::Done, pb::Outcome::Ok, vec![])
             .await?;
-        let ServeEvent::Refused(r) = again.next_but_published().await? else {
-            return Err("replacement inherited work".into());
-        };
-        assert_eq!(r.request_id, late);
-        assert_eq!(Code::from_i32(r.code), Code::PermissionDenied);
+        again.acknowledged(late).await?;
+        let ended = next_task(&mut steps).await?;
+        assert_eq!(ended.id, offer.id);
+        assert_eq!(ended.state(), pb::TaskState::Done);
+        assert_eq!(ended.outcome(), pb::Outcome::Ok);
+        assert!(steps.message().await?.is_none());
         assert_eq!(
-            steps.message().await.err().map(|e| e.code()),
+            abandoned.message().await.err().map(|e| e.code()),
             Some(Code::DeadlineExceeded)
         );
         Ok(())

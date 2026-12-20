@@ -9,14 +9,13 @@ use model::{NodeId, ReplyHandle};
 use std::{collections::BTreeMap, time::Duration};
 
 struct Update {
-    session: u64,
     sequence: u64,
     state: TaskState,
     detail: Vec<u8>,
     token: Option<ReplyHandle>,
 }
 impl Update {
-    fn reply(self, effects: &mut Effects, result: Result<u64, Fault>) {
+    fn reply(self, effects: &mut Effects, result: Result<(), Fault>) {
         if let Some(token) = self.token {
             effects.reply(token, result);
         }
@@ -26,7 +25,6 @@ impl Update {
 pub(super) struct Cancel {
     origin: CallId,
     call: CallId,
-    session: u64,
     snapshot: TaskView,
 }
 
@@ -38,14 +36,14 @@ impl Author {
     pub(in crate::engine) fn views(&self) -> Vec<TaskView> {
         self.calls
             .values()
-            .filter(|c| c.session().is_some())
+            .filter(|c| c.is_active())
             .map(|c| c.view.clone())
             .collect()
     }
     pub(in crate::engine) fn view(&self, key: TaskKey) -> Option<TaskView> {
         self.calls
             .get(&key)
-            .filter(|c| c.session().is_some())
+            .filter(|c| c.is_active())
             .map(|c| c.view.clone())
     }
     pub(super) fn timeout(&self) -> Option<Time> {
@@ -128,7 +126,7 @@ impl Author {
         effects: &mut Effects,
         key: TaskKey,
         call: CallId,
-        result: Result<u64, Fault>,
+        result: Result<(), Fault>,
     ) {
         self.transition(key, |c| {
             if c.id == call {
@@ -150,16 +148,11 @@ impl Author {
             effects.answer(call, Err(Fault::Missing));
             return;
         };
-        let Some(session) = c.session() else {
-            effects.answer(call, Err(Fault::Unavailable));
-            return;
-        };
         let packet = Request {
             op: CANCEL,
             id: key.id.as_bytes().to_vec(),
             entity: c.view.assignee.to_string(),
             kind: c.view.kind.as_raw(),
-            session,
             ..Request::default()
         };
         match packet.encode_packet() {
@@ -180,7 +173,6 @@ impl Author {
                         operation: Operation::Cancel(Box::new(Cancel {
                             origin: c.id,
                             call,
-                            session,
                             snapshot: c.view.clone(),
                         })),
                     },
@@ -194,16 +186,13 @@ impl Author {
         &mut self,
         effects: &mut Effects,
         request: &Cancel,
-        result: Result<u64, Fault>,
+        result: Result<(), Fault>,
     ) {
         let key = request.snapshot.key();
-        let decision = result.and_then(|session| {
-            if request.session != session {
-                return Err(Fault::Forbidden);
-            }
+        let decision = result.map(|()| {
             let mut accepted = request.snapshot.clone();
             accepted.cancel_requested = true;
-            Ok(accepted)
+            accepted
         });
         if self.calls.get(&key).is_some_and(|c| c.id == request.origin) {
             self.transition(key, |c| c.cancelled(effects, request.call, decision));
@@ -240,7 +229,6 @@ impl Author {
             Ok((
                 key,
                 Update {
-                    session: q.session,
                     sequence: q.sequence,
                     state,
                     detail: q.spec,

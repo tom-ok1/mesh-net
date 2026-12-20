@@ -167,7 +167,7 @@ fn an_undecodable_message_names_how_it_arrived_and_from_whom() {
 #[test]
 fn an_undecodable_request_is_answered_and_counted() {
     let (mut o, _) = served().unwrap();
-    o.handle_event(at(1), malformed(1, None, b"rpc1\xff".to_vec()));
+    o.handle_event(at(1), malformed(1, None, b"rpc2\xff".to_vec()));
     let out = outputs(&mut o);
     assert_eq!(replied(&out), Err(Fault::Invalid));
     assert_eq!(
@@ -258,7 +258,7 @@ fn the_owner_forgets_after_retention_its_deadline_and_its_done_request() {
             result: Err(Fault::Timeout)
         }]
     );
-    answer(&mut o, 1, Ok(7));
+    answer(&mut o, 1, Ok(()));
     assert_eq!(o.poll_output(), None);
     assert!(o.tasks().is_empty());
 }
@@ -286,7 +286,7 @@ fn the_agent_moves_only_forward() {
     assert_eq!(replied(&outputs(&mut a)), Err(Fault::Forbidden));
     assert_eq!(a.tasks()[0].state, RUNNING);
     deliver(&mut a, 5, 2, &update(4, 2), 50).unwrap();
-    assert_eq!(replied(&outputs(&mut a)), Ok(7));
+    assert_eq!(replied(&outputs(&mut a)), Ok(()));
     notify(&mut a, 2, &update(5, 1)).unwrap();
     assert!(a.tasks().is_empty());
 }
@@ -440,4 +440,58 @@ fn rejected_starts_are_never_handed_to_a_new_session() {
         .unwrap();
     assert_eq!(o.poll_output(), None);
     assert!(o.tasks().is_empty());
+}
+
+#[test]
+fn a_replacement_can_finish_a_live_call_but_the_old_link_cannot_report() -> TestResult {
+    let mut author = starting()?;
+    let (mut owner, old) = served()?;
+    let mut request = offer(&mut owner, 100)?;
+    owner.agent_reply(at(2), &old, &mut request, true)?;
+    answer(&mut author, 1, replied(&outputs(&mut owner)));
+    outputs(&mut author);
+    owner.agent_report(at(3), CallId(2), &old, report(RUNNING));
+    let Some(Output::Notify { payload, .. }) = owner.poll_output() else {
+        panic!()
+    };
+    author.handle_event(
+        at(3),
+        Event::Notification {
+            claimed: node(2),
+            channel: None,
+            payload,
+        },
+    );
+    assert_eq!(author.task(key()).unwrap().revision, 1);
+    outputs(&mut author);
+    assert!(owner.agent_disconnected(at(4), &old).is_some());
+    outputs(&mut owner);
+    let new = owner.agent_connected(at(5), eid("e")?, vec![KIND]).unwrap();
+    assert_ne!(new, old);
+    assert!(owner.agent_disconnected(at(6), &old).is_none());
+    owner.agent_report(at(7), CallId(3), &old, report(SUCCESS));
+    assert_eq!(
+        outputs(&mut owner),
+        [Output::Delivered {
+            call: CallId(3),
+            result: Err(Fault::Forbidden)
+        }]
+    );
+    owner.agent_report(at(8), CallId(4), &new, report(SUCCESS));
+    let (done, _) = take(&mut owner, 4)?;
+    deliver(&mut author, 9, 2, &done, 90_000)?;
+    let out = outputs(&mut author);
+    assert!(
+        matches!(out.first(),Some(Output::Progress{result:Ok(view),terminal:true,..}) if view.state==SUCCESS && view.revision==2),
+        "{out:?}"
+    );
+    answer_at(&mut owner, 10, 4, replied(&out));
+    assert_eq!(
+        outputs(&mut owner),
+        [Output::Delivered {
+            call: CallId(4),
+            result: Ok(())
+        }]
+    );
+    Ok(())
 }

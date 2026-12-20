@@ -1,6 +1,6 @@
 use super::{
-    AgentSessionId, CallId, Effects, Fault, Operation, Output, Report, Request, RequestTag,
-    RequestTrace, TaskKey, TaskState,
+    CallId, Effects, EntityId, Fault, Operation, Output, Report, Request, RequestTag, RequestTrace,
+    TaskKey, TaskState,
     protocol::{DONE, FEEDBACK},
 };
 use model::NodeId;
@@ -19,7 +19,7 @@ impl Owner {
         &mut self,
         effects: &mut Effects,
         call: CallId,
-        session: &AgentSessionId,
+        entity: &EntityId,
         report: Report,
     ) {
         if report.state == TaskState::Pending {
@@ -31,9 +31,8 @@ impl Owner {
         let packet = Request {
             op: if done { DONE } else { FEEDBACK },
             id: report.id.as_bytes().to_vec(),
-            entity: session.entity.to_string(),
+            entity: entity.to_string(),
             kind: 0,
-            session: session.generation,
             state: u32::from(crate::wire::state_code(report.state)),
             spec: report.detail,
             sequence: self.sequence,
@@ -51,7 +50,7 @@ impl Owner {
                             },
                             purpose: "done",
                         },
-                        operation: Operation::Done(call, session.generation),
+                        operation: Operation::Done(call),
                     },
                     payload,
                     timeout: Duration::from_secs(90),

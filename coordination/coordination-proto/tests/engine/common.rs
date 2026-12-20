@@ -155,7 +155,7 @@ pub(crate) fn deliver(e: &mut Engine, now: u64, from: u8, q: &Request, budget: u
     );
     Ok(())
 }
-pub(crate) fn replied(out: &[Output]) -> Result<u64, Fault> {
+pub(crate) fn replied(out: &[Output]) -> Result<(), Fault> {
     let mut replies = out.iter().filter_map(|o| {
         if let Output::Respond { payload, .. } = o {
             Some(
@@ -173,10 +173,10 @@ pub(crate) fn replied(out: &[Output]) -> Result<u64, Fault> {
     assert_eq!(replies.next(), None);
     result
 }
-pub(crate) fn answer(e: &mut Engine, n: u64, result: Result<u64, Fault>) {
+pub(crate) fn answer(e: &mut Engine, n: u64, result: Result<(), Fault>) {
     answer_at(e, 2, n, result);
 }
-pub(crate) fn answer_at(e: &mut Engine, now: u64, n: u64, result: Result<u64, Fault>) {
+pub(crate) fn answer_at(e: &mut Engine, now: u64, n: u64, result: Result<(), Fault>) {
     e.handle_event(
         at(now),
         Event::Answered {
@@ -200,7 +200,6 @@ pub(crate) fn update(seq: u64, code: u32) -> Request {
     Request {
         op: if code == 1 { FEEDBACK } else { DONE },
         state: code,
-        session: 7,
         sequence: seq,
         spec: seq.to_le_bytes().to_vec(),
         ..request()
@@ -216,7 +215,7 @@ pub(crate) fn starting() -> TestResult<Engine> {
 }
 pub(crate) fn active() -> TestResult<Engine> {
     let mut e = starting()?;
-    answer(&mut e, 1, Ok(7));
+    answer(&mut e, 1, Ok(()));
     let view = e.task(key()).ok_or("missing call")?;
     assert_eq!(view.state, TaskState::Pending);
     assert_eq!(
@@ -268,7 +267,8 @@ pub(crate) fn cancellation(e: &mut Engine) -> TestResult<Request> {
     assert_eq!(timeout, ms(10_000));
     assert_eq!(q.op, coordination_proto::protocol::CANCEL);
     assert_eq!(q.task_id(), Ok(key().id));
-    assert_eq!(q.session, 7);
+    assert_eq!(q.entity, "e");
+    assert_eq!(q.kind, KIND.as_raw());
     assert!(!e.task(key()).ok_or("missing call")?.cancel_requested);
     Ok(q)
 }

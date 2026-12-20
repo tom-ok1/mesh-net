@@ -99,7 +99,9 @@ service Mesh {
   rpc RunTask(RunTaskRequest) returns (stream Task);
   // Ask the agent to stop an active call. Only DONE confirms the outcome.
   rpc CancelTask(CancelTaskRequest) returns (Task);
-  // A new stream starts a fresh session. There is no replay on reconnect.
+  // Each stream has a local session. Reconnecting does not replay work.
+  // For recovered work on this entity, report with the original author and task ID.
+  // Reject cancellation requests for unknown work.
   rpc Serve(stream ServeRequest) returns (stream ServeEvent);
 }
 

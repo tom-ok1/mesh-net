@@ -95,10 +95,19 @@ reuse an ID. Messaging suppresses retransmissions within a bounded
 in-memory window. Coordination reserves the maximum encoded decision size
 per incoming request. Request bytes, response bytes and entry counts remain
 bounded across the node. Saturation can delay other agents until a retry.
-Restarting a daemon loses that window and its live calls.
-Reconnect, open a new session and republish. A new session cannot complete
-old calls. There is no task database, history or automatic retry of
-application work. Reconcile ambiguous results before starting new work.
+
+Serve sessions are local. Reopening Serve for the same entity on the same
+owner lets the application report on a live call using the original author
+and task ID. Cancel goes to the current agent for that entity and task kind.
+The application must recover its own work, reject unknown cancellations
+and prevent conflicting reports. Closing Serve revokes outstanding offers
+and local handles. Reports already sent may still arrive. No work is replayed.
+
+Upgrade peers together for Task RPC v2. Report revisions increase across
+Serve replacements while the owner daemon runs. A daemon restart resets
+its revision counter and deduplication window and loses its live calls.
+Recovery across daemon restarts is not guaranteed. Reopen Serve, republish
+and reconcile ambiguous results before starting new work.
 
 Generate a client from mesh.proto with your language's gRPC tools and connect to
 `unix:<socket path>`. Types are the protobuf full

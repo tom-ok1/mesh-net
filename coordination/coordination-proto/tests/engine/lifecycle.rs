@@ -1,4 +1,4 @@
-//! Bounded model, one fresh task with an accepted session, at most one retry,
+//! Bounded model, one accepted task with a fresh ID, at most one retry,
 //! one completion and a finite deadline. No fairness or network liveness assumed.
 //! Compare the transition model with the trace predicate and the public Engine.
 use crate::common::*;
@@ -124,15 +124,15 @@ fn bounded_cancel_orderings() {
 fn bounded_admission_revisions() {
     for first in 1..=3 {
         for second in 1..=3 {
-            for same_session in [true, false] {
-                let buffered = if same_session && second > first {
+            for same_entity in [true, false] {
+                let buffered = if same_entity && second > first {
                     second
                 } else {
                     first
                 };
                 assert_eq!(
                     buffered,
-                    if same_session {
+                    if same_entity {
                         first.max(second)
                     } else {
                         first
@@ -149,7 +149,7 @@ fn engine_matches_cancel_model() -> TestResult {
         let mut e = engine(1);
         e.start_with_timeout(at(0), CallId(1), node(2), key().id, task()?, ms(DEADLINE));
         take(&mut e, 1)?;
-        answer(&mut e, 1, Ok(7));
+        answer(&mut e, 1, Ok(()));
         outputs(&mut e);
         if t.prior_loss {
             e.cancel(at(3), CallId(2), key());
@@ -185,7 +185,7 @@ fn engine_matches_cancel_model() -> TestResult {
                 e.handle_timeout(at(now));
             } else {
                 match t.decision {
-                    Decision::Accept => answer_at(&mut e, now, 3, Ok(7)),
+                    Decision::Accept => answer_at(&mut e, now, 3, Ok(())),
                     Decision::Refuse => answer_at(&mut e, now, 3, Err(Fault::Rejected)),
                     _ => e.handle_event(at(now), Event::TimedOut { request: id(3) }),
                 }
@@ -242,23 +242,23 @@ fn engine_matches_cancel_model() -> TestResult {
 fn engine_matches_admission_model() -> TestResult {
     for first in 1..=3 {
         for second in 1..=3 {
-            for same_session in [true, false] {
+            for same_entity in [true, false] {
                 let mut e = starting()?;
                 notify(&mut e, 2, &update(first, 1))?;
                 let mut done = update(second, 2);
-                if !same_session {
-                    done.session = 8;
+                if !same_entity {
+                    done.entity = "other".into();
                 }
                 deliver(&mut e, 4, 2, &done, 90_000)?;
                 let mut out = outputs(&mut e);
                 assert!(!out.iter().any(|o| matches!(o, Output::Progress { .. })));
-                answer_at(&mut e, 5, 1, Ok(7));
+                answer_at(&mut e, 5, 1, Ok(()));
                 out.extend(outputs(&mut e));
-                let terminal = same_session && second > first;
+                let terminal = same_entity && second > first;
                 assert_eq!(
                     replied(&out).is_ok(),
                     terminal,
-                    "{first} {second} {same_session}"
+                    "{first} {second} {same_entity}"
                 );
                 assert_eq!(
                     e.task(key()).map(|v| v.revision),

@@ -1,8 +1,5 @@
 use super::{CallId, Effects, Event, FEEDBACK, Fault, Output, TaskState, TaskView, Time, Update};
 use crate::Outcome;
-use std::collections::BTreeMap;
-
-const MAX_EARLY_SESSIONS: usize = 2;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Transition {
@@ -21,14 +18,8 @@ enum Cancellation {
     Accepted,
 }
 enum Phase {
-    Starting {
-        total: Time,
-        early: BTreeMap<u64, Update>,
-    },
-    Active {
-        session: u64,
-        cancel: Cancellation,
-    },
+    Starting { total: Time, early: Option<Update> },
+    Active { cancel: Cancellation },
 }
 pub(super) struct Call {
     pub(super) id: CallId,
@@ -42,27 +33,21 @@ impl Call {
             id,
             view,
             deadline,
-            phase: Phase::Starting {
-                total,
-                early: BTreeMap::new(),
-            },
+            phase: Phase::Starting { total, early: None },
         }
     }
-    pub(super) fn session(&self) -> Option<u64> {
-        match self.phase {
-            Phase::Active { session, .. } => Some(session),
-            Phase::Starting { .. } => None,
-        }
+    pub(super) fn is_active(&self) -> bool {
+        matches!(self.phase, Phase::Active { .. })
     }
     pub(super) fn expire(&mut self, effects: &mut Effects) {
         match &mut self.phase {
             Phase::Starting { early, .. } => {
-                for u in std::mem::take(early).into_values() {
+                if let Some(u) = early.take() {
                     u.reply(effects, Err(Fault::Timeout));
                 }
                 effects.answer(self.id, Err(Fault::Timeout));
             }
-            Phase::Active { cancel, .. } => {
+            Phase::Active { cancel } => {
                 if let Cancellation::Waiting { completion, .. } = cancel
                     && let Some(done) = completion.take()
                 {
@@ -79,40 +64,32 @@ impl Call {
     pub(super) fn accept(
         &mut self,
         effects: &mut Effects,
-        result: Result<u64, Fault>,
+        result: Result<(), Fault>,
     ) -> Transition {
         let Phase::Starting { total, early } = &mut self.phase else {
             return Live;
         };
-        let mut early = std::mem::take(early);
-        let session = match result {
-            Ok(s) => s,
-            Err(err) => {
-                effects.answer(self.id, Err(err));
-                effects
-                    .outputs
-                    .push_back(Output::RequestFailed(self.view.key()));
-                for u in early.into_values() {
-                    u.reply(effects, Err(err));
-                }
-                return Closed;
+        let early = early.take();
+        if let Err(err) = result {
+            effects.answer(self.id, Err(err));
+            effects
+                .outputs
+                .push_back(Output::RequestFailed(self.view.key()));
+            if let Some(u) = early {
+                u.reply(effects, Err(err));
             }
-        };
+            return Closed;
+        }
         self.deadline = *total;
         self.phase = Phase::Active {
-            session,
             cancel: Cancellation::Idle,
         };
         effects.answer(self.id, Ok(self.view.clone()));
         effects.event(Event::TaskChanged(self.view.clone()));
-        let accepted = early.remove(&session);
-        for stale in early.into_values() {
-            self.apply(effects, stale);
-        }
-        accepted.map_or(Live, |u| self.apply(effects, u))
+        early.map_or(Live, |u| self.apply(effects, u))
     }
     pub(super) fn begin_cancel(&mut self) -> Result<(), Fault> {
-        let Phase::Active { cancel, .. } = &mut self.phase else {
+        let Phase::Active { cancel } = &mut self.phase else {
             return Err(Fault::Unavailable);
         };
         let prior_timeout = match cancel {
@@ -132,7 +109,7 @@ impl Call {
         call: CallId,
         decision: Result<TaskView, Fault>,
     ) -> Transition {
-        let Phase::Active { cancel, .. } = &mut self.phase else {
+        let Phase::Active { cancel } = &mut self.phase else {
             return Live;
         };
         let Cancellation::Waiting {
@@ -163,21 +140,17 @@ impl Call {
                 Phase::Starting { .. }
                     | Phase::Active {
                         cancel: Cancellation::Idle,
-                        ..
                     }
             );
-        if self.session().is_some_and(|s| s != u.session)
-            || u.sequence <= self.view.revision
-            || unsolicited
-        {
+        if u.sequence <= self.view.revision || unsolicited {
             effects.tally.task_drop(FEEDBACK);
             let key = self.view.key();
             effects.outputs.push_back(Output::StatusDropped {
                 key,
                 src: key.owner,
-                reason: "stale session, sequence or unsolicited cancellation",
+                reason: "stale sequence or unsolicited cancellation",
             });
-            let fault = if unsolicited && self.session() == Some(u.session) {
+            let fault = if unsolicited && self.is_active() {
                 Fault::Invalid
             } else {
                 Fault::Forbidden
@@ -188,20 +161,17 @@ impl Call {
         match &mut self.phase {
             Phase::Starting { early, .. } => {
                 if early
-                    .get(&u.session)
+                    .as_ref()
                     .is_some_and(|e| e.state.is_done() || e.sequence >= u.sequence)
                 {
                     u.reply(effects, Err(Fault::Conflict));
-                } else if early.len() >= MAX_EARLY_SESSIONS && !early.contains_key(&u.session) {
-                    u.reply(effects, Err(Fault::Busy));
                 } else {
-                    early.insert(u.session, u);
+                    *early = Some(u);
                 }
                 Live
             }
             Phase::Active {
                 cancel: Cancellation::Waiting { completion, .. },
-                ..
             } => {
                 if completion.is_some() {
                     u.reply(effects, Err(Fault::Conflict));
@@ -223,8 +193,7 @@ impl Call {
         self.view.detail = std::mem::take(&mut u.detail);
         effects.progress(self.id, Ok(self.view.clone()));
         effects.event(Event::TaskChanged(self.view.clone()));
-        let session = u.session;
-        u.reply(effects, Ok(session));
+        u.reply(effects, Ok(()));
         if self.view.state.is_done() {
             Closed
         } else {
