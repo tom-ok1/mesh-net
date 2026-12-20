@@ -5,6 +5,8 @@
 //! Recovery measures consecutive missing paths within physical components.
 //! Censor at physical separation or trial end. A switch requires valid paths
 //! at both samples with different first peers.
+#[path = "support/trace.rs"]
+mod trace;
 use messaging_proto::MessageError;
 use messaging_sim::{Config, Event, MediumKind, PeeringConfig, Sim, SplitMix64};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +86,7 @@ fn geometry(s: &mut Sim, air: usize, nodes: &[Walker]) -> Result<[usize; N]> {
 
 #[derive(Default)]
 struct Stats {
+    paths: trace::Counts,
     switches: usize,
     losses: usize,
     gains: usize,
@@ -131,36 +134,20 @@ fn observe(
     tick: usize,
     stats: &mut Stats,
 ) -> Result {
-    let mut peers = BTreeMap::new();
-    for (link, a, b) in s.up_links() {
-        peers.insert((a, link), b);
-        peers.insert((b, link), a);
-    }
-    for (dst, row) in routes.iter_mut().enumerate() {
-        let id = s.id(dst).ok_or("missing id")?;
-        let hops: [Option<usize>; N] =
-            std::array::from_fn(|a| peers.get(&(a, s.next_hop(a, &id)?)).copied());
-        for (src, route) in row.iter_mut().enumerate() {
-            if src == dst {
-                continue;
-            }
-            let mut at = src;
-            for _ in 1..N {
-                let Some(&Some(next)) = hops.get(at) else {
-                    break;
-                };
-                at = next;
-                if at == dst {
-                    break;
-                }
-            }
-            let first = if at == dst {
-                hops.get(src).copied().flatten()
-            } else {
-                None
-            };
-            route.observe(tick, labels.get(src) == labels.get(dst), first, stats);
+    assert_eq!(s.len(), N);
+    let mut observed = 0;
+    trace::paths(s, |src, dst, path| {
+        let physical = labels.get(src) == labels.get(dst);
+        if physical {
+            stats.paths.record(path);
         }
+        if let Some(route) = routes.get_mut(dst).and_then(|row| row.get_mut(src)) {
+            route.observe(tick, physical, path.first(), stats);
+            observed += 1;
+        }
+    });
+    if observed != N * (N - 1) {
+        return Err("incomplete observation".into());
     }
     Ok(())
 }
@@ -281,6 +268,12 @@ fn run(seed: u64) -> Result {
         .flatten()
         .filter(|r| r.missing.is_some())
         .count();
+    writeln!(
+        std::io::stderr(),
+        "paths seed={seed} physically_connected={} {:?}",
+        stats.paths.total(),
+        stats.paths
+    )?;
     let stable = settle(&mut s, &labels)?;
     let mut histogram = BTreeMap::new();
     for ms in &stats.recovered {
