@@ -542,18 +542,18 @@ fn queue_delivery_is_not_acceptance_and_only_the_delivered_session_can_decide() 
         .agent_connected(at(1), eid("other").unwrap(), vec![KIND])
         .unwrap();
     assert_eq!(
-        owner.agent_reply(at(2), &other, &mut request, true, None),
+        owner.agent_reply(at(2), &other, &mut request, true),
         Err(Fault::Forbidden)
     );
     assert!(outputs(&mut owner).is_empty());
     owner
-        .agent_reply(at(3), &session, &mut request, false, None)
+        .agent_reply(at(3), &session, &mut request, false)
         .unwrap();
     let out = outputs(&mut owner);
     assert_eq!(out.len(), 1);
     assert_eq!(replied(&out), Err(Fault::Rejected));
     assert_eq!(
-        owner.agent_reply(at(4), &session, &mut request, true, None),
+        owner.agent_reply(at(4), &session, &mut request, true),
         Err(Fault::Missing)
     );
     assert!(outputs(&mut owner).is_empty());

@@ -53,7 +53,7 @@ async fn offered(server: &mut RawServer) -> TestResult<TaskView> {
             task,
             reply: request,
         }) => {
-            request.send(true.into()).await?;
+            request.accept().await?;
             Ok(task)
         }
         other => Err(format!("expected an offer, got {other:?}").into()),
@@ -155,7 +155,7 @@ async fn a_raw_server_hears_a_cancel_request_and_ends_the_task_cancelled() -> Te
                 return Err("cancel missing".into());
             };
             assert_eq!((author, id), (task.author, task.id));
-            request.send(true.into()).await?;
+            request.accept().await?;
             Ok::<_, Box<dyn std::error::Error>>(())
         });
         reply?;
@@ -352,7 +352,7 @@ async fn pending_start_allows_publish_and_only_the_current_agent_can_reply() -> 
         assert_eq!(other_task.id,other_offer?.id);
         peer.report(other_task.author,other_task.id,TaskState::Done(Outcome::Ok),vec![]).await?;
         assert!(tokio::time::timeout(PROBE,&mut start).await.is_err());
-        request.send(false.into()).await?;
+        request.reject().await?;
         assert_eq!(start.await,Err(Error::Task(Fault::Rejected)));
         assert!(m.tasks().await?.is_empty());
         drop(server);
@@ -407,10 +407,7 @@ async fn closing_serve_revokes_even_an_offer_held_by_another_future() -> TestRes
         );
         let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
         replacement.publish(PUMP, LIFETIME, vec![]).await?;
-        assert_eq!(
-            reply.send(true.into()).await,
-            Err(Error::Task(Fault::Unavailable))
-        );
+        assert_eq!(reply.accept().await, Err(Error::Task(Fault::Unavailable)));
         let (next, accepted) =
             tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
         assert_eq!(next?.id, accepted?.id);
@@ -444,6 +441,41 @@ async fn feedback_requires_local_submission() -> TestResult {
             .await,
             Err(Error::Task(Fault::Unavailable))
         );
+        Ok(())
+    })
+    .await
+}
+#[tokio::test(start_paused = true)]
+async fn closing_serve_before_commit_revokes_a_queued_decision() -> TestResult {
+    on_one_node(98, |m| async move {
+        let pump = EntityId::new("pump")?;
+        let mut server = m.serve_raw(&pump, vec![FILL]).await?;
+        server.publish(PUMP, LIFETIME, vec![]).await?;
+        let mut start = Box::pin(m.create_task_raw(fill(&pump)));
+        let offer = tokio::select! {
+            r = &mut start => return Err(format!("premature result {r:?}").into()),
+            event = server.next() => event.ok_or("missing start")?,
+        };
+        let AgentEvent::Start { reply, .. } = offer else {
+            return Err("missing start".into());
+        };
+        let mut decision = Box::pin(reply.accept());
+        tokio::select! {
+            biased;
+            result = &mut decision => return Err(format!("premature Ack {result:?}").into()),
+            () = std::future::ready(()) => {}
+        }
+        drop(server);
+        assert_eq!(
+            tokio::time::timeout(PROBE, start).await?,
+            Err(Error::Task(Fault::Unavailable))
+        );
+        let mut replacement = m.serve_raw(&pump, vec![FILL]).await?;
+        replacement.publish(PUMP, LIFETIME, vec![]).await?;
+        assert_eq!(decision.await, Err(Error::Task(Fault::Unavailable)));
+        let (next, accepted) =
+            tokio::join!(m.create_task_raw(fill(&pump)), offered(&mut replacement));
+        assert_eq!(next?.id, accepted?.id);
         Ok(())
     })
     .await

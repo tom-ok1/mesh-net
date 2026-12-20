@@ -40,14 +40,14 @@ impl Replies {
             return None;
         }
         if self.open.len() >= MAX_OFFERS {
-            let _ = handle.send(AgentDecision::Busy).await;
+            let _ = handle.respond(AgentDecision::Busy).await;
             return None;
         }
         let Ok(request) = self
             .ids
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
-            let _ = handle.send(AgentDecision::Busy).await;
+            let _ = handle.respond(AgentDecision::Busy).await;
             return None;
         };
         self.open.insert(request, handle);
@@ -60,6 +60,6 @@ impl Replies {
             .remove(&reply.request)
             .filter(|h| !h.remaining().is_zero())
             .ok_or(Error::Task(Fault::Missing))?;
-        handle.send(AgentDecision::from(reply.accepted)).await
+        handle.respond(AgentDecision::from(reply.accepted)).await
     }
 }

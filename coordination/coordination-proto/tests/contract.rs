@@ -119,9 +119,7 @@ impl Model {
             }
             _ => return Err(TestCaseError::fail("unknown event")),
         };
-        ok(self
-            .o
-            .agent_reply(at(1), session, &mut request, true, Some(CallId(10))))?;
+        ok(self.o.agent_reply(at(1), session, &mut request, true))?;
         if self.cancelled {
             self.report(TaskState::Done(Outcome::Cancelled), vec![17]);
         }
@@ -195,14 +193,7 @@ impl Model {
                     );
                     prop_assert!(prev.is_none());
                 }
-                Output::Respond {
-                    token,
-                    payload,
-                    ack,
-                } => {
-                    if let Some(call) = ack {
-                        self.o.reply_committed(call, Ok(()));
-                    }
+                Output::Respond { token, payload } => {
                     let request = token.token().request();
                     let prev = self.answers.insert(
                         request.as_raw(),

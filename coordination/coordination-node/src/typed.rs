@@ -255,18 +255,18 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                     .get(&task.kind)
                     .filter(|_| !cancels.contains_key(&job))
                 else {
-                    let _ = request.send(false.into()).await;
+                    let _ = request.reject().await;
                     continue;
                 };
                 let (cancel, asked) = watch::channel(false);
                 let run = match handler(server.link().clone(), task, asked) {
                     Ok(run) => run,
                     Err(reason) => {
-                        let _ = request.send(reason).await;
+                        let _ = request.respond(reason).await;
                         continue;
                     }
                 };
-                if request.send(true.into()).await.is_ok() {
+                if request.accept().await.is_ok() {
                     cancels.insert(job, cancel);
                     running.push(run);
                 }
@@ -277,7 +277,7 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
                 reply: request,
             }) => {
                 let cancel = cancels.get(&(author, id));
-                if request.send(cancel.is_some().into()).await.is_ok()
+                if request.respond(cancel.is_some().into()).await.is_ok()
                     && let Some(cancel) = cancel
                 {
                     cancel.send_replace(true);
@@ -287,6 +287,9 @@ async fn run_server(mut server: RawServer, handlers: BTreeMap<TaskKind, Erased>)
         }
     }
     drop(server);
+    while let Some(job) = running.next().await {
+        cancels.remove(&job);
+    }
 }
 
 pub struct Tasks(Pin<Box<dyn Future<Output = ()> + Send>>);

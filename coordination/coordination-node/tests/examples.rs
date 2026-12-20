@@ -93,7 +93,7 @@ async fn serve_an_entity_raw_and_end_each_offered_task_ok(
             reply: request,
         } = event
         {
-            request.send(true.into()).await?;
+            request.accept().await?;
             server
                 .report(task.author, task.id, TaskState::Running, Vec::new())
                 .await?;

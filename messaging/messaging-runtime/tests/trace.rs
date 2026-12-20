@@ -191,22 +191,20 @@ async fn an_answered_request_is_a_span_from_the_call_until_next_returns_answered
         .event(1, 1, |e| matches!(e, Event::Request { .. }))
         .await?
         .unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut responses = messaging_runtime::Responses::default();
     running.advance_only(1, 100).await?;
-    let request = messaging_runtime::Request::from_event(
-        running.nodes[1].as_ref(),
-        incoming,
-        b"unavailable".to_vec(),
-        move |response| {
-            let _ = tx.send(response);
-        },
-    )
-    .unwrap();
+    let request = responses
+        .request(running.nodes[1].as_ref(), incoming, b"unavailable".to_vec())
+        .unwrap();
     assert!(request.res.remaining() <= Duration::from_millis(4900));
     assert_eq!(request.source, ids[0]);
     assert_eq!(request.payload, b"ask");
     let (sent, committed) = tokio::join!(request.res.send(b"answer".to_vec()), async {
-        rx.await.unwrap().commit(running.nodes[1].as_mut())
+        responses
+            .recv()
+            .await
+            .unwrap()
+            .commit(running.nodes[1].as_mut())
     });
     committed?;
     sent?;

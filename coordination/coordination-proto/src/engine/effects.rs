@@ -22,7 +22,6 @@ pub enum Output {
         timeout: Duration,
     },
     Respond {
-        ack: Option<CallId>,
         token: model::ReplyHandle,
         payload: Vec<u8>,
     },

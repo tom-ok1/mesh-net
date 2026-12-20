@@ -423,7 +423,7 @@ impl<R: Recorder> App<R> {
             .work
             .get(&key)
             .is_some_and(|(view, _)| view.assignee == *entity);
-        if request.send(accepted.into()).await.is_ok()
+        if request.respond(accepted.into()).await.is_ok()
             && accepted
             && let Some((mut view, _)) = self.work.remove(&key)
         {
@@ -457,10 +457,10 @@ impl<R: Recorder> App<R> {
             return;
         }
         let Policy::Take(default) = self.policy else {
-            drop(request.send(false.into()).await);
+            drop(request.reject().await);
             return;
         };
-        if request.send(true.into()).await.is_err() {
+        if request.accept().await.is_err() {
             return;
         }
         self.record(What::Task(TaskEvent::Accepted, self.task(&task)));

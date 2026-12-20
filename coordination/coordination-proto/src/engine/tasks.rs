@@ -141,7 +141,6 @@ impl Effects {
     }
     pub(super) fn reply(&mut self, token: ReplyHandle, result: Result<u64, Fault>) {
         self.outputs.push_back(Output::Respond {
-            ack: None,
             token,
             payload: Response::from(result).encode_to_vec(),
         });

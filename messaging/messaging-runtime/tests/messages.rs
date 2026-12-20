@@ -205,3 +205,6 @@ async fn status_reports_pending_requests_open_channels_and_counters() -> TestRes
     node.open_channel(b, CHANNEL).unwrap();
     Ok(())
 }
+
+#[path = "messages/responses.rs"]
+mod responses;

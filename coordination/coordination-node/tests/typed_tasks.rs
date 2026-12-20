@@ -455,7 +455,7 @@ async fn a_done_the_engine_wrote_is_seen_with_the_default_result() -> TestResult
                 else {
                     return Err("no offer".into());
                 };
-                request.send(true.into()).await?;
+                request.accept().await?;
                 server
                     .report(
                         task.author,
@@ -667,4 +667,55 @@ async fn typed_handler_can_refuse_before_start_then_finish_without_feedback() ->
         tokio::select! {()=tasks=>Err("server stopped".into()),result=drive=>result}
     })
     .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_driver_does_not_abort_an_accepted_handler() -> TestResult {
+    let air = Air::new();
+    let (node, _) = start(&air, &config([99; 32], &[]), Vec::new())?;
+    let m = node.handle;
+    let mut driver = Box::pin(node.runner.run());
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+    let finished = Arc::new(AtomicUsize::new(0));
+    let id = EntityId::new("pump")?;
+    let run = {
+        let started = Arc::clone(&started);
+        let gate = Arc::clone(&gate);
+        let finished = Arc::clone(&finished);
+        move |task: Running<Fill>| {
+            let started = Arc::clone(&started);
+            let gate = Arc::clone(&gate);
+            let finished = Arc::clone(&finished);
+            async move {
+                started.notify_one();
+                gate.notified().await;
+                assert!(!task.cancel_requested());
+                finished.fetch_add(1, Ordering::SeqCst);
+                task.succeed(&Filled::default())
+            }
+        }
+    };
+    let mut tasks = tokio::select! {
+        result = &mut driver => return Err(format!("stopped: {result:?}").into()),
+        result = async {
+            let (pump, mut tasks) = m.serve::<Pump>(&id).on::<Fill,_>(run).start().await?;
+            let seen = pump.publish(LIFETIME,&Pump {on:true}).await?;
+            tokio::select! {
+                () = &mut tasks => return Err("early exit".into()),
+                result = async {
+                    let _task = m.create_task(&seen,LIFETIME,&Fill::default()).await?;
+                    started.notified().await;
+                    Ok::<_,Box<dyn std::error::Error>>(())
+                } => result?,
+            };
+            Ok::<_,Box<dyn std::error::Error>>(tasks)
+        } => result?,
+    };
+    drop(driver);
+    assert!(tokio::time::timeout(PROBE, &mut tasks).await.is_err());
+    gate.notify_one();
+    tokio::time::timeout(PROBE, tasks).await?;
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    Ok(())
 }

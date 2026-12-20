@@ -47,12 +47,6 @@ impl AgentRequest {
     pub fn deadline(&self) -> Time {
         self.deadline
     }
-    pub fn attach(&mut self, scope: &model::ResponseScope) -> Result<(), model::ReplyError> {
-        self.token
-            .as_mut()
-            .ok_or(model::ReplyError::Unavailable)?
-            .attach(scope)
-    }
 }
 impl Agents {
     pub(super) fn new(seed: [u8; 32]) -> Self {

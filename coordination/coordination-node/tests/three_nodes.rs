@@ -544,6 +544,6 @@ async fn accept(
     else {
         return Err("missing offer".into());
     };
-    request.send(true.into()).await?;
+    request.accept().await?;
     Ok(task)
 }

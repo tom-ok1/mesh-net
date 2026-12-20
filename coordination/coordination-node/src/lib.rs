@@ -188,6 +188,7 @@ pub fn start_on(mut messaging: Box<dyn Messaging>) -> Result<StartedOn, StartErr
             engine,
             clock,
             messaging,
+            responses: messaging_node::Responses::default(),
             events,
             signal,
             agents: BTreeMap::new(),
@@ -265,12 +266,6 @@ impl Drop for Open {
 enum Signal {
     Subscription(Pattern),
     Agent(AgentSessionId),
-    Decision {
-        session: AgentSessionId,
-        request: coordination_proto::AgentRequest,
-        decision: AgentDecision,
-        ack: Option<Reply<Result<(), Fault>>>,
-    },
 }
 
 impl Subscription {
@@ -661,6 +656,7 @@ impl fmt::Debug for Command {
 
 enum Input {
     Signal(Signal),
+    Response(messaging_node::Response),
     Timer,
     Command(Option<Command>),
     Mesh(Result<MessagingEvent, RuntimeError>),
@@ -671,9 +667,10 @@ struct Driver {
     engine: Engine,
     clock: Clock,
     messaging: Box<dyn Messaging>,
+    responses: messaging_node::Responses,
     events: broadcast::Sender<Event>,
     signal: mpsc::UnboundedSender<Signal>,
-    agents: BTreeMap<AgentSessionId, (mpsc::Sender<AgentEvent>, model::ResponseScope)>,
+    agents: BTreeMap<AgentSessionId, (mpsc::Sender<AgentEvent>, messaging_node::ReplyScope)>,
     traces: Traces,
 }
 
@@ -690,6 +687,7 @@ impl Driver {
                 tokio::select! {
                     biased;
                     Some(signal) = signals.recv() => Input::Signal(signal),
+                    Some(response) = self.responses.recv() => Input::Response(response),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     command = inbox.recv() => Input::Command(command),
                     event = self.messaging.next() => Input::Mesh(event),
@@ -698,6 +696,7 @@ impl Driver {
                 tokio::select! {
                     biased;
                     Some(signal) = signals.recv() => Input::Signal(signal),
+                    Some(response) = self.responses.recv() => Input::Response(response),
                     () = self.clock.sleep_until(deadline) => Input::Timer,
                     event = self.messaging.next() => Input::Mesh(event),
                     command = inbox.recv() => Input::Command(command),
@@ -715,15 +714,13 @@ impl Driver {
                 }
                 Input::Command(None) => return Ok(()),
                 Input::Signal(signal) => {
-                    let input = if matches!(signal, Signal::Decision { ack: Some(_), .. }) {
-                        "command"
-                    } else {
-                        "dropped"
-                    };
-                    trace_span!(target: TARGET, "turn", input = input).in_scope(|| {
+                    trace_span!(target: TARGET, "turn", input = "dropped").in_scope(|| {
                         self.handle_signal(signal);
                         self.flush();
                     });
+                }
+                Input::Response(response) => {
+                    let _ = response.commit(self.messaging.as_mut());
                 }
                 Input::Mesh(event) => {
                     commands_first = true;
@@ -757,25 +754,7 @@ impl Driver {
                     && let Some(payload) =
                         self.engine.agent_disconnected(self.clock.now(), &session)
                 {
-                    let _ = self.messaging.close_reply_scope(&scope, payload);
-                }
-            }
-            Signal::Decision {
-                session,
-                mut request,
-                decision,
-                ack,
-            } => {
-                let call = ack.map(|tx| self.tasks.update(tx));
-                if let Err(error) = self.engine.agent_reply(
-                    self.clock.now(),
-                    &session,
-                    &mut request,
-                    decision,
-                    call,
-                ) && let Some(call) = call
-                {
-                    self.tasks.delivered(call, Err(error));
+                    let _ = scope.close(self.messaging.as_mut(), payload);
                 }
             }
         }
@@ -792,11 +771,11 @@ impl Driver {
             .agent_connected(now, id.clone(), kinds)
             .ok_or(Error::AlreadyServed)?;
         let (offers, received) = mpsc::channel(COMMAND_QUEUE);
-        self.agents
-            .insert(session.clone(), (offers, model::ResponseScope::default()));
+        let (scope, lease) = messaging_node::ReplyScope::open();
+        self.agents.insert(session.clone(), (offers, scope));
 
         Ok(OpenedAgent {
-            release: Release::new(session.clone(), self.signal.clone()),
+            release: Release::new(session.clone(), self.signal.clone(), lease),
             session,
             offers: received,
         })
@@ -910,7 +889,7 @@ impl Driver {
                     self.engine
                         .feedback_sent(call, self.messaging.notify(author, None, payload));
                 }
-                Output::Agent { session, event } => self.offer(session, event),
+                Output::Agent { session, event } => self.offer(&session, event),
                 Output::Request {
                     tag,
                     payload,
@@ -924,15 +903,8 @@ impl Driver {
                     }
                     self.engine.request_sent(tag, &result);
                 }
-                Output::Respond {
-                    token,
-                    payload,
-                    ack,
-                } => {
-                    let result = self.messaging.respond(token, payload);
-                    if let Some(call) = ack {
-                        self.engine.reply_committed(call, result);
-                    }
+                Output::Respond { token, payload } => {
+                    let _ = self.messaging.respond(token, payload);
                 }
                 Output::Answer { call, result } => self.tasks.answer(call, result),
                 Output::Progress {

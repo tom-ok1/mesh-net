@@ -171,17 +171,23 @@ impl From<bool> for AgentDecision {
     }
 }
 use prost::Message as _;
-impl AgentDecision {
-    fn result(self, session: &AgentSessionId) -> Result<u64, Fault> {
-        match self {
-            Self::Accept => Ok(session.generation),
-            Self::Reject => Err(Fault::Rejected),
-            Self::InvalidSpec => Err(Fault::InvalidSpec),
-            Self::Busy => Err(Fault::Busy),
-            Self::Unavailable => Err(Fault::Unavailable),
-        }
+#[derive(Debug)]
+pub struct DecisionEncoder(u64);
+
+impl DecisionEncoder {
+    #[must_use]
+    pub fn encode(&self, decision: AgentDecision) -> Vec<u8> {
+        let result = match decision {
+            AgentDecision::Accept => Ok(self.0),
+            AgentDecision::Reject => Err(Fault::Rejected),
+            AgentDecision::InvalidSpec => Err(Fault::InvalidSpec),
+            AgentDecision::Busy => Err(Fault::Busy),
+            AgentDecision::Unavailable => Err(Fault::Unavailable),
+        };
+        protocol::Response::from(result).encode_to_vec()
     }
 }
+
 pub struct Engine {
     me: NodeId,
     entities: Entities,
@@ -472,7 +478,7 @@ impl Engine {
         let id = self.agents.close(session)?;
         self.entities
             .clear_capabilities(&mut self.effects, now, &id);
-        Some(protocol::Response::from(Err(Fault::Unavailable)).encode_to_vec())
+        Some(DecisionEncoder(session.generation).encode(AgentDecision::Unavailable))
     }
 }
 
@@ -527,8 +533,21 @@ impl Engine {
         session: &AgentSessionId,
         request: &mut AgentRequest,
         decision: impl Into<AgentDecision>,
-        ack: Option<CallId>,
     ) -> Result<(), Fault> {
+        let (token, encoder) = self.delegate(now, session, request)?;
+        let payload = encoder.encode(decision.into());
+        self.effects
+            .outputs
+            .push_back(Output::Respond { token, payload });
+        Ok(())
+    }
+
+    pub fn delegate(
+        &mut self,
+        now: Time,
+        session: &AgentSessionId,
+        request: &mut AgentRequest,
+    ) -> Result<(model::ReplyHandle, DecisionEncoder), Fault> {
         if !self.agents.current(&request.session) {
             return Err(Fault::Missing);
         }
@@ -540,13 +559,7 @@ impl Engine {
             self.effects.reply(token, Err(Fault::Timeout));
             return Err(Fault::Timeout);
         }
-        let payload = protocol::Response::from(decision.into().result(session)).encode_to_vec();
-        self.effects.outputs.push_back(Output::Respond {
-            token,
-            payload,
-            ack,
-        });
-        Ok(())
+        Ok((token, DecisionEncoder(session.generation)))
     }
     pub fn feedback_sent(&mut self, call: CallId, result: Result<(), model::RequestError>) {
         self.effects.delivered(
@@ -554,16 +567,6 @@ impl Engine {
             result.map_err(|e| match e {
                 model::RequestError::PayloadTooLarge => Fault::TooLarge,
                 _ => Fault::Unavailable,
-            }),
-        );
-    }
-    pub fn reply_committed(&mut self, call: CallId, result: Result<(), model::ReplyError>) {
-        self.effects.delivered(
-            call,
-            result.map_err(|e| match e {
-                model::ReplyError::Expired => Fault::Timeout,
-                model::ReplyError::PayloadTooLarge => Fault::TooLarge,
-                model::ReplyError::Unavailable => Fault::Unavailable,
             }),
         );
     }

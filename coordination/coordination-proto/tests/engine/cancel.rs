@@ -9,7 +9,7 @@ fn cancel_request(
     s: &coordination_proto::AgentSessionId,
 ) -> TestResult<Request> {
     let mut n = offer(o, 100)?;
-    o.agent_reply(at(2), s, &mut n, true, None)?;
+    o.agent_reply(at(2), s, &mut n, true)?;
     Ok(Request {
         op: CANCEL,
         session: replied(&outputs(o))?,
@@ -134,7 +134,7 @@ fn a_task_stored_from_a_cancel_is_kept_for_the_cancels_remaining_time_and_a_crea
     assert_eq!(request.deadline(), at(13));
     o.handle_timeout(at(13));
     assert_eq!(
-        o.agent_reply(at(13), &s, &mut request, true, None),
+        o.agent_reply(at(13), &s, &mut request, true),
         Err(Fault::Timeout)
     );
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Timeout));
@@ -224,8 +224,7 @@ fn a_cancel_that_arrives_after_the_owners_record_of_its_entity_expired_still_sto
         panic!()
     };
     assert_eq!(session, s);
-    o.agent_reply(at(60_002), &s, &mut request, true, None)
-        .unwrap();
+    o.agent_reply(at(60_002), &s, &mut request, true).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Ok(q.session));
 }
 
@@ -248,9 +247,9 @@ fn the_agent_is_told_once_of_a_cancel_on_a_running_task_however_many_copies_arri
         panic!()
     };
     assert_eq!((author, id), (node(1), key().id));
-    o.agent_reply(at(4), &s, &mut request, true, None).unwrap();
+    o.agent_reply(at(4), &s, &mut request, true).unwrap();
     assert_eq!(
-        o.agent_reply(at(5), &s, &mut request, true, None),
+        o.agent_reply(at(5), &s, &mut request, true),
         Err(Fault::Missing)
     );
     assert_eq!(outputs(&mut o).len(), 1);
@@ -291,7 +290,7 @@ fn a_cancel_whose_source_is_not_the_author_is_dropped_and_counted() {
         panic!()
     };
     assert_eq!(author, node(3));
-    o.agent_reply(at(4), &s, &mut request, false, None).unwrap();
+    o.agent_reply(at(4), &s, &mut request, false).unwrap();
     assert_eq!(replied(&outputs(&mut o)), Err(Fault::Rejected));
 }
 
@@ -349,7 +348,7 @@ fn a_task_this_node_authored_and_owns_is_cancelled_here() {
     else {
         panic!()
     };
-    e.agent_reply(at(2), &s, &mut request, true, None).unwrap();
+    e.agent_reply(at(2), &s, &mut request, true).unwrap();
     let reply = replied(&outputs(&mut e));
     answer(&mut e, 1, reply);
     outputs(&mut e);

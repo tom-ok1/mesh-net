@@ -1328,7 +1328,7 @@ async fn next_offer(
             task,
             reply: request,
         } => {
-            request.send(true.into()).await.ok()?;
+            request.accept().await.ok()?;
             Some(task)
         }
         _ => None,
@@ -1381,7 +1381,7 @@ async fn cancel(
             return Err("no cancel".into());
         };
         assert_eq!((author, id), (task.author, task.id));
-        request.send(true.into()).await?;
+        request.accept().await?;
         Ok::<_, Box<dyn std::error::Error>>(())
     });
     reply?;
