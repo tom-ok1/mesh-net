@@ -308,6 +308,15 @@ fn run(seed: u64) -> Result {
     {
         return Err("invalid probe counts".into());
     }
+    // Regression limits apply to these traces, not to arbitrary partitions.
+    // The original walks delivered 34% to connected peers and needed 18 s
+    // at P95. Require two of three probes and repair inside one dead interval.
+    if stats.delivered * 3 < stats.reachable * 2 || p95.is_none_or(|ms| ms >= 4000) {
+        return Err(format!(
+            "seed {seed} connected delivery {connected:.2}% repair p95 {p95:?} ms"
+        )
+        .into());
+    }
     Ok(())
 }
 

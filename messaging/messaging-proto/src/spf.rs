@@ -1,31 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
 use messaging_wire::{LsaBody, NodeId};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+
+const DEGRADED_COST: u32 = 5;
 
 pub(crate) fn first_hops<'a>(
     me: NodeId,
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
     is_up: impl Fn(&NodeId) -> bool,
 ) -> BTreeMap<NodeId, NodeId> {
-    let mut routes = BTreeMap::new();
-    let mut visited = BTreeSet::from([me]);
-    let mut queue = VecDeque::new();
-    for v in two_way_neighbors(&lsdb, me) {
-        if is_up(&v) {
-            visited.insert(v);
-            routes.insert(v, v);
-            queue.push_back((v, v));
+    let mut best = BTreeMap::from([(me, (0_u32, me))]);
+    let mut queue = BinaryHeap::from([Reverse((0_u32, me, me))]);
+    while let Some(Reverse((dist, hop, u))) = queue.pop() {
+        if best.get(&u) != Some(&(dist, hop)) {
+            continue;
         }
-    }
-    while let Some((u, hop)) = queue.pop_front() {
-        for v in two_way_neighbors(&lsdb, u) {
-            if visited.insert(v) {
-                routes.insert(v, hop);
-                queue.push_back((v, hop));
+        let Some(body) = lsdb(&u) else {
+            continue;
+        };
+        for &v in body.neighbors.as_slice() {
+            if v == me || (u == me && !is_up(&v)) {
+                continue;
+            }
+            let next = if u == me { v } else { hop };
+            if best.get(&v).is_some_and(|&old| old <= (dist + 1, next)) {
+                continue;
+            }
+            let Some(other) = lsdb(&v).filter(|r| r.neighbors.contains(&u)) else {
+                continue;
+            };
+            let cost = if body.neighbors.degraded(v) || other.neighbors.degraded(u) {
+                DEGRADED_COST
+            } else {
+                1
+            };
+            let cand = (dist + cost, next);
+            if best.get(&v).is_none_or(|old| cand < *old) {
+                best.insert(v, cand);
+                queue.push(Reverse((cand.0, cand.1, v)));
             }
         }
     }
-    routes
+    best.remove(&me);
+    best.into_iter().map(|(id, (_, hop))| (id, hop)).collect()
 }
 
 pub(crate) fn two_way_neighbors<'a>(

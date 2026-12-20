@@ -104,6 +104,7 @@ impl Core {
             Arc::clone(&key),
             members.clone(),
             protocol,
+            peering.adaptive,
             started_ms,
             run,
             now,

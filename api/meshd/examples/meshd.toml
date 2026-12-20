@@ -62,6 +62,8 @@ socket = "/run/meshd/admin.sock"
 enabled = true
 # Use "adaptive" on all nodes to keep sparse neighbourhoods fully linked and
 # prune redundant links in dense ones. Adaptive mode ignores max_neighbors.
+# Upgrade all participants first. Adaptive mode uses signed link quality
+# information and exchanges consent before releasing a redundant link.
 topology = "fixed"
 # In fixed mode only. The most nodes this one keeps a link to, whether or not discovery is enabled.
 # Links beyond it are refused, first come first served; the addresses of `dial`
@@ -106,6 +108,9 @@ interface_poll_ms = 2000
 # neighbour later. dead_interval_ms must exceed hello_interval_ms. The two have
 # to be the same on every node of a mesh: a link to a node that says Hello less
 # often than this node's dead interval is closed every time it comes up.
+# In adaptive mode Hellos run at one tenth of this interval, down to 50 ms
+# or the configured interval if shorter. After four such periods of silence
+# the node routes around the link, but keeps probing it until dead_interval_ms.
 hello_interval_ms = 1000
 dead_interval_ms = 4000
 # How often the node states its links again when nothing changed, and how long

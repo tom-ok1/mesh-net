@@ -932,3 +932,13 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn neighbor_quality_is_part_of_the_signed_statement() {
+    let (_, trusted, mut lsa) = signed(1, 1, &[id(2)]).unwrap();
+    lsa.body.neighbors.mark_degraded(id(2));
+    assert_eq!(
+        trusted.verify(lsa).unwrap_err().kind(),
+        VerifyErrorKind::BadSignature
+    );
+}

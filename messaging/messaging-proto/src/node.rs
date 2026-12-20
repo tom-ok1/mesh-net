@@ -90,6 +90,7 @@ pub(crate) struct Node {
     key: Arc<NodeKey>,
     members: Membership,
     config: Config,
+    adaptive: bool,
     run: Run,
     links: Links,
     lsdb: BTreeMap<NodeId, Entry>,
@@ -114,17 +115,29 @@ pub(crate) struct Node {
     overfull: BTreeSet<NodeId>,
 }
 
+fn heartbeat(config: Config, adaptive: bool) -> u64 {
+    let base = config.hello_interval_ms;
+    if adaptive {
+        base.div_ceil(10).max(50).min(base)
+    } else {
+        base
+    }
+}
+
 impl Node {
     pub(crate) fn new(
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
+        adaptive: bool,
         started_ms: u64,
         run: Run,
         now: Time,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
-        Ok(Self::fresh(key, members, config, started_ms, run, now))
+        Ok(Self::fresh(
+            key, members, config, adaptive, started_ms, run, now,
+        ))
     }
 
     pub(crate) fn restart(&mut self, now: Time, started_ms: u64, run: Run) {
@@ -133,6 +146,7 @@ impl Node {
             Arc::clone(&self.key),
             self.members.clone(),
             self.config,
+            self.adaptive,
             started_ms,
             run,
             now,
@@ -146,6 +160,7 @@ impl Node {
         key: Arc<NodeKey>,
         members: Membership,
         config: Config,
+        adaptive: bool,
         started_ms: u64,
         run: Run,
         now: Time,
@@ -154,12 +169,13 @@ impl Node {
             key,
             members,
             config,
+            adaptive,
             run,
             links: Links::default(),
             lsdb: BTreeMap::new(),
             seq: OwnSeq::starting_at(0),
             routes: BTreeMap::new(),
-            next_hello: now.plus_millis(config.hello_interval_ms),
+            next_hello: now.plus_millis(heartbeat(config, adaptive)),
             next_refresh: now,
             last_originated: now,
             origination_pending: false,
@@ -335,17 +351,24 @@ impl Node {
                 reason: CloseReason::Dead,
             });
         }
+        if now >= self.next_hello {
+            let period = heartbeat(self.config, self.adaptive);
+            if self.adaptive {
+                peers = peers.max(self.links.review_contacts(now, period.saturating_mul(4)));
+            }
+            self.links.owe_hellos();
+            self.next_hello = now.plus_millis(period);
+        }
         self.after_adjacency_change(now, peers);
         for peer in ended_peers {
             self.send_lsdb(now, peer);
         }
 
-        if now >= self.next_hello {
-            self.links.owe_hellos();
-            self.next_hello = now.plus_millis(self.config.hello_interval_ms);
+        let due = self.origination_pending && now >= self.holddown_ends();
+        if due && self.adaptive && !self.statement_changed() {
+            self.origination_pending = false;
         }
-
-        if now >= self.next_refresh || (self.origination_pending && now >= self.holddown_ends()) {
+        if now >= self.next_refresh || (due && self.origination_pending) {
             self.originate(now);
         }
 
@@ -539,7 +562,7 @@ impl Node {
     }
 
     fn on_hello(&mut self, now: Time, link: LinkId, hello: Hello) {
-        let Some(heard) = self.links.hear(link, hello.heard) else {
+        let Some(heard) = self.links.hear(link, hello.heard, self.adaptive) else {
             return;
         };
         if heard.came_up
@@ -744,9 +767,30 @@ impl Node {
             .plus_millis(self.config.lsa_holddown_ms)
     }
 
+    fn statement_changed(&self) -> bool {
+        self.lsdb.get(&self.node_id()).is_none_or(|entry| {
+            let body = entry.lsa.body();
+            body.neighbors != self.neighbors() || body.subscriptions != self.advertised()
+        })
+    }
+
+    fn neighbors(&self) -> NeighborList {
+        let mut neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
+        if self.adaptive {
+            for peer in self
+                .links
+                .up_peers()
+                .filter(|peer| self.links.quality(*peer) == Some(links::Quality::Degraded))
+            {
+                neighbors.mark_degraded(peer);
+            }
+        }
+        neighbors
+    }
+
     fn originate(&mut self, now: Time) {
         let seq = self.seq.advance();
-        let neighbors = NeighborList::new(self.adjacent_peers()).unwrap_or_default();
+        let neighbors = self.neighbors();
         let lsa = self.key.sign_lsa(
             seq,
             self.run.as_raw(),

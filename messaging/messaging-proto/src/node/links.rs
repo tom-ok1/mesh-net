@@ -65,6 +65,17 @@ impl Link {
             .is_some_and(|hello| hello.state == HelloState::TwoWay)
     }
 
+    fn forget_consent(&mut self) {
+        self.release_received = None;
+        self.adjacent_at = None;
+        if let Some(hello) = &mut self.hello
+            && hello.release
+        {
+            hello.release = false;
+            hello.vote = Some(false);
+        }
+    }
+
     fn handed(&self) -> u64 {
         u64::try_from(self.in_flight.len()).unwrap_or(u64::MAX)
     }
@@ -85,6 +96,49 @@ enum HelloState {
     TwoWay,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Quality {
+    Normal,
+    Degraded,
+}
+
+#[derive(Debug)]
+struct HelloWindow {
+    samples: [u8; 12],
+    arrivals: u8,
+    quality: Quality,
+}
+
+impl HelloWindow {
+    fn new() -> Self {
+        Self {
+            samples: [1; 12],
+            arrivals: 0,
+            quality: Quality::Normal,
+        }
+    }
+
+    fn observe(&mut self) {
+        self.arrivals = (self.arrivals + 1).min(2);
+    }
+
+    fn advance(&mut self) {
+        self.samples.rotate_left(1);
+        if let Some(latest) = self.samples.last_mut() {
+            *latest = std::mem::take(&mut self.arrivals);
+        }
+        let needed = match self.quality {
+            Quality::Normal => 10,
+            Quality::Degraded => 11,
+        };
+        self.quality = if self.samples.iter().sum::<u8>() < needed {
+            Quality::Degraded
+        } else {
+            Quality::Normal
+        };
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Hello {
     state: HelloState,
@@ -92,6 +146,7 @@ pub(super) struct Hello {
     last_heard: Time,
     release: bool,
     vote: Option<bool>,
+    window: HelloWindow,
 }
 
 impl Hello {
@@ -102,6 +157,7 @@ impl Hello {
             last_heard: now,
             release: false,
             vote: None,
+            window: HelloWindow::new(),
         }
     }
 
@@ -140,8 +196,8 @@ pub(super) enum Peers {
 }
 
 impl Peers {
-    fn between(was_up: bool, is_up: bool) -> Self {
-        if was_up == is_up {
+    fn between(before: Option<Quality>, after: Option<Quality>) -> Self {
+        if before == after {
             Self::Same
         } else {
             Self::Changed
@@ -245,14 +301,14 @@ impl Links {
     #[must_use]
     pub(super) fn end(&mut self, id: LinkId) -> Option<(Ended, Peers)> {
         let peer = self.peer(id)?;
-        let was_up = self.is_up(peer);
+        let before = self.quality(peer);
         let link = self.by_id.get_mut(&id)?;
         let hello = link.hello.take()?;
         let carried_lsa = link.carried_lsa;
         let handed = link.handed();
         link.in_flight.clear();
         self.reselect(peer);
-        let peers = Peers::between(was_up, self.is_up(peer));
+        let peers = Peers::between(before, self.quality(peer));
         let queue = if self.links_to(peer).is_empty() {
             self.adjacencies
                 .remove(&peer)
@@ -272,10 +328,17 @@ impl Links {
     }
 
     #[must_use]
-    pub(super) fn hear(&mut self, id: LinkId, two_way: bool) -> Option<Heard> {
+    pub(super) fn hear(&mut self, id: LinkId, two_way: bool, adaptive: bool) -> Option<Heard> {
         let peer = self.peer(id)?;
-        let was_up = self.is_up(peer);
-        let hello = self.hello_mut(id)?;
+        let before = self.quality(peer);
+        let link = self.by_id.get_mut(&id)?;
+        if adaptive && !two_way {
+            link.forget_consent();
+        }
+        let hello = link.hello.as_mut()?;
+        if adaptive {
+            hello.window.observe();
+        }
         if hello.state == HelloState::Unheard {
             hello.owed = true;
         }
@@ -285,10 +348,10 @@ impl Links {
             HelloState::OneWay
         };
         self.reselect(peer);
-        let is_up = self.is_up(peer);
+        let after = self.quality(peer);
         Some(Heard {
-            came_up: !was_up && is_up,
-            peers: Peers::between(was_up, is_up),
+            came_up: before.is_none() && after.is_some(),
+            peers: Peers::between(before, after),
         })
     }
 
@@ -346,7 +409,7 @@ impl Links {
 
     pub(super) fn receive_vote(&mut self, id: LinkId, vote: Option<Time>) {
         if let Some(link) = self.by_id.get_mut(&id) {
-            link.release_received = vote;
+            link.release_received = vote.filter(|_| link.is_two_way());
         }
     }
 
@@ -357,6 +420,45 @@ impl Links {
             hello.release = release;
             hello.vote = Some(release);
         }
+    }
+
+    pub(super) fn quality(&self, peer: NodeId) -> Option<Quality> {
+        let link = self.link(peer)?;
+        Some(self.by_id.get(&link)?.hello.as_ref()?.window.quality)
+    }
+
+    pub(super) fn review_contacts(&mut self, now: Time, silence_ms: u64) -> Peers {
+        let mut changed = Peers::Same;
+        let mut stale = Vec::new();
+        for (id, link) in &mut self.by_id {
+            let Some(hello) = &mut link.hello else {
+                continue;
+            };
+            let before = hello.window.quality;
+            hello.window.advance();
+            let after = hello.window.quality;
+            if hello.state != HelloState::Unheard
+                && now.millis_since(hello.last_heard) >= silence_ms
+            {
+                hello.state = HelloState::Unheard;
+                link.forget_consent();
+                stale.push(link.peer);
+            }
+            if before != after
+                && self
+                    .adjacencies
+                    .get(&link.peer)
+                    .is_some_and(|a| a.current == Some(*id))
+            {
+                changed = Peers::Changed;
+            }
+        }
+        for peer in stale {
+            let before = self.quality(peer);
+            self.reselect(peer);
+            changed = changed.max(Peers::between(before, self.quality(peer)));
+        }
+        changed
     }
 
     pub(super) fn owe_hellos(&mut self) {
@@ -416,5 +518,75 @@ impl Links {
                 .max_by_key(|(id, link)| (link.preference, Some(**id) == current, Reverse(**id)))
                 .map(|(id, _)| *id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HelloWindow, Link, LinkId, LinkKind, Links, NodeId, Quality, Time};
+
+    #[test]
+    fn paired_arrivals_across_tick_boundaries_do_not_look_like_loss() {
+        let mut window = HelloWindow::new();
+        for i in 0..40 {
+            if i % 2 == 1 {
+                window.observe();
+                window.observe();
+            }
+            window.advance();
+            assert_eq!(window.quality, Quality::Normal);
+        }
+    }
+
+    #[test]
+    fn loss_and_recovery_have_different_thresholds() {
+        let mut window = HelloWindow::new();
+        for _ in 0..2 {
+            window.advance();
+        }
+        assert_eq!(window.quality, Quality::Normal);
+        window.advance();
+        for _ in 0..10 {
+            window.observe();
+            window.advance();
+            assert_eq!(window.quality, Quality::Degraded);
+        }
+        window.observe();
+        window.advance();
+        assert_eq!(window.quality, Quality::Normal);
+    }
+
+    #[test]
+    fn one_way_contact_cancels_consent_and_restarts_the_stability_clock() -> Result<(), &'static str>
+    {
+        let mut links = Links::default();
+        let peer = NodeId::from_raw(8);
+        let link = LinkId::from_raw(1);
+        let at = Time::ZERO;
+        links.insert(
+            link,
+            Link::new(peer, None, LinkKind::Accepted, at),
+            Some(at),
+        );
+        let _ = links.hear(link, true, true).ok_or("hello")?;
+        links.adjacent_since(at, link);
+        links.vote(link, true);
+        links.receive_vote(link, Some(at));
+        assert!(
+            links
+                .by_id
+                .get(&link)
+                .is_some_and(|l| l.release_received == Some(at))
+        );
+        let _ = links.hear(link, false, true).ok_or("one-way")?;
+        let now = at.plus_millis(250);
+        links.receive_vote(link, Some(now));
+        let _ = links.hear(link, true, true).ok_or("two-way")?;
+        links.adjacent_since(now, link);
+        let current = links.by_id.get(&link).ok_or("link")?;
+        assert_eq!(current.adjacent_at, Some(now));
+        assert_eq!(current.release_received, None);
+        assert!(current.hello.as_ref().is_some_and(|h| !h.release));
+        Ok(())
     }
 }
