@@ -8,6 +8,7 @@ pub(crate) fn first_hops<'a>(
     me: NodeId,
     lsdb: impl Fn(&NodeId) -> Option<&'a LsaBody>,
     is_up: impl Fn(&NodeId) -> bool,
+    previous: Option<&BTreeMap<NodeId, NodeId>>,
 ) -> BTreeMap<NodeId, NodeId> {
     let mut best = BTreeMap::from([(me, (0_u32, me))]);
     let mut queue = BinaryHeap::from([Reverse((0_u32, me, me))]);
@@ -23,7 +24,8 @@ pub(crate) fn first_hops<'a>(
                 continue;
             }
             let next = if u == me { v } else { hop };
-            if best.get(&v).is_some_and(|&old| old <= (dist + 1, next)) {
+            let old = best.get(&v).copied();
+            if old.is_some_and(|(d, _)| d <= dist) {
                 continue;
             }
             let Some(other) = lsdb(&v).filter(|r| r.neighbors.contains(&u)) else {
@@ -35,7 +37,13 @@ pub(crate) fn first_hops<'a>(
                 1
             };
             let cand = (dist + cost, next);
-            if best.get(&v).is_none_or(|old| cand < *old) {
+            if old.is_none_or(|(was, first)| {
+                if cand.0 != was || first == next {
+                    return cand.0 < was;
+                }
+                let incumbent = previous.and_then(|routes| routes.get(&v)).copied();
+                (Some(next) != incumbent, next) < (Some(first) != incumbent, first)
+            }) {
                 best.insert(v, cand);
                 queue.push(Reverse((cand.0, cand.1, v)));
             }

@@ -397,7 +397,10 @@ impl Node {
         }
     }
 
-    pub(super) fn report_reachability(&mut self, now: Time) {
+    fn report_changes(&mut self) -> BTreeSet<NodeId> {
+        if !std::mem::take(&mut self.routes_dirty) {
+            return BTreeSet::new();
+        }
         let me = self.node_id();
         let reachable: BTreeSet<NodeId> = self
             .routes
@@ -413,6 +416,12 @@ impl Node {
         for node in &joined {
             self.emit(Event::Reachable(*node));
         }
+        self.reported = reachable;
+        joined
+    }
+
+    pub(super) fn report_reachability(&mut self, now: Time) {
+        let joined = self.report_changes();
         let again: Vec<RequestId> = self
             .requests
             .pending
@@ -422,13 +431,12 @@ impl Node {
                 Delivery::Remote(attempt) => {
                     joined.contains(&p.dst)
                         || (matches!(attempt, Attempt::Unrouted { .. })
-                            && reachable.contains(&p.dst))
+                            && self.reported.contains(&p.dst))
                         || attempt.via().is_some_and(|peer| !self.links.is_up(peer))
                 }
             })
             .map(|(id, _)| *id)
             .collect();
-        self.reported = reachable;
         for id in again {
             if let Some(Pending {
                 delivery: Delivery::Remote(attempt),

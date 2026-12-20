@@ -109,6 +109,7 @@ pub(crate) struct Node {
     next_number: u64,
     runs: BTreeMap<NodeId, u64>,
     reported: BTreeSet<NodeId>,
+    routes_dirty: bool,
     tally: Tally,
     burst: usize,
     latest: Time,
@@ -188,6 +189,7 @@ impl Node {
             next_number: 1,
             runs: BTreeMap::new(),
             reported: BTreeSet::new(),
+            routes_dirty: false,
             tally: Tally::default(),
             burst: 0,
             latest: now,
@@ -849,10 +851,12 @@ impl Node {
     }
 
     fn recompute_routes(&mut self) {
+        self.routes_dirty = true;
         self.routes = spf::first_hops(
             self.node_id(),
             |id| self.lsdb.get(id).map(|entry| entry.lsa.body()),
             |peer| self.links.is_up(*peer),
+            self.adaptive.then_some(&self.routes),
         );
     }
 

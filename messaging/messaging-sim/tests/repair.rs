@@ -3,6 +3,13 @@ use std::num::NonZeroU64;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+fn notifications(s: &Sim, node: usize, expected: &[u8]) -> usize {
+    s.events(node)
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Notification { payload, .. } if payload == expected))
+        .count()
+}
+
 fn triangle(adaptive: bool) -> Result<Sim> {
     let mut s = Sim::on_segment(
         19,
@@ -32,11 +39,7 @@ fn silent_direct_link_is_bypassed_without_closing_and_is_reused_after_contact() 
     assert_eq!(s.next_hop(0, &dst), Some(via));
     s.notify(0, 1, None, b"detour")?;
     s.run_for(100)?;
-    assert!(
-        s.events(1)
-            .iter()
-            .any(|(_, e)| matches!(e,Event::Notification{payload,..} if payload==b"detour"))
-    );
+    assert_eq!(notifications(&s, 1, b"detour"), 1);
     s.unsilence(direct);
     s.run_for(1700)?;
     assert_eq!(s.next_hop(0, &dst), Some(direct));
@@ -158,15 +161,7 @@ fn one_way_blackout_invalidates_both_directions_then_restores_the_same_link() ->
     }
     s.run_for(100)?;
     for i in 0..2 {
-        assert_eq!(
-            s.events(i)
-                .iter()
-                .filter(
-                    |(_, e)| matches!(e,Event::Notification{payload,..} if payload==b"rerouted")
-                )
-                .count(),
-            1
-        );
+        assert_eq!(notifications(&s, i, b"rerouted"), 1);
     }
     s.set_reception(air, 0, 1, Reception::default())?;
     s.run_for(3000)?;
@@ -198,11 +193,7 @@ fn a_silent_preferred_transport_does_not_withdraw_its_parallel_peer() -> Result 
     assert_eq!(s.next_hop(0, &dst), Some(backup));
     s.notify(0, 1, None, b"backup")?;
     s.run_for(100)?;
-    assert!(
-        s.events(1)
-            .iter()
-            .any(|(_, e)| matches!(e,Event::Notification{payload,..} if payload==b"backup"))
-    );
+    assert_eq!(notifications(&s, 1, b"backup"), 1);
     s.unsilence(preferred);
     s.run_for(1500)?;
     assert_eq!(s.next_hop(0, &dst), Some(preferred));
@@ -265,10 +256,108 @@ fn a_remote_one_way_loss_changes_the_source_route_without_breaking_the_link() ->
     s.set_reception(air, 1, 4, lost)?;
     s.notify(0, 4, None, b"through three healthy links")?;
     s.run_for(80)?;
-    assert!(s.events(4).iter().any(|(_,e)|matches!(e,Event::Notification{payload,..} if payload==b"through three healthy links")));
+    assert_eq!(notifications(&s, 4, b"through three healthy links"), 1);
     s.set_reception(air, 1, 4, Reception::default())?;
     s.run_for(3000)?;
     assert_eq!(s.next_hop(0, &dst), Some(primary));
     s.check_routes()?;
+    Ok(())
+}
+
+#[test]
+fn an_equal_cost_newcomer_only_replaces_the_first_hop_in_fixed_mode() -> Result {
+    for adaptive in [false, true] {
+        let mut s = Sim::with_peering(
+            11,
+            4,
+            Config::default(),
+            PeeringConfig {
+                adaptive,
+                ..PeeringConfig::default()
+            },
+        )?;
+        let (late, initial) = if s.id(1) < s.id(2) { (1, 2) } else { (2, 1) };
+        let existing = s.connect(0, initial);
+        s.connect(initial, 3);
+        s.run_for(4000)?;
+        let dst = s.id(3).ok_or("dst")?;
+        assert_eq!(s.next_hop(0, &dst), Some(existing));
+        let alternative = s.connect(0, late);
+        s.connect(late, 3);
+        s.run_for(5000)?;
+        s.check_routes()?;
+        assert_eq!(
+            s.next_hop(0, &dst),
+            Some(if adaptive { existing } else { alternative })
+        );
+        let direct = s.connect(0, 3);
+        s.run_for(3000)?;
+        s.check_routes()?;
+        assert_eq!(s.next_hop(0, &dst), Some(direct));
+        s.silence(direct);
+        s.silence(existing);
+        s.run_for(6000)?;
+        assert_eq!(s.next_hop(0, &dst), Some(alternative));
+    }
+    Ok(())
+}
+
+#[test]
+fn recontact_reports_one_recovery_and_retries_the_pending_request() -> Result {
+    let mut s = Sim::with_peering(
+        12,
+        2,
+        Config::default(),
+        PeeringConfig {
+            adaptive: true,
+            ..PeeringConfig::default()
+        },
+    )?;
+    let wire = s.connect(0, 1);
+    let dst = s.id(1).ok_or("destination")?;
+    s.run_for(5000)?;
+    let cut = s.events(0).len();
+    s.silence(wire);
+    s.run_for(1250)?;
+    assert_eq!(s.next_hop(0, &dst), None);
+    let request = s.request(0, 1, None, b"query", 3000)?;
+    s.run_for(100)?;
+    s.unsilence(wire);
+    let until = s.now().plus_millis(1500);
+    while let Some(arrival) = s.next_delivery(until)? {
+        if let Event::Request { token, payload, .. } = arrival.event {
+            assert_eq!(arrival.node, 1);
+            assert_eq!(payload, b"query");
+            s.respond(1, token, b"answer")?;
+        }
+    }
+    assert_eq!(s.next_hop(0, &dst), Some(wire));
+    assert_eq!(s.links_created(), 1);
+    s.run_for(3000)?;
+    let observed: Vec<_> = s
+        .events(0)
+        .iter()
+        .skip(cut)
+        .filter_map(|(_, event)| match event {
+            Event::Unreachable(id) if *id == dst => Some(false),
+            Event::Reachable(id) if *id == dst => Some(true),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed, [false, true]);
+    let answers: Vec<_> = s
+        .events(0)
+        .iter()
+        .filter_map(|(at, event)| match event {
+            Event::Answered {
+                request: id,
+                payload,
+            } if *id == request => Some((*at, payload.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(answers.as_slice(), [(at, Some(bytes))] if *at <= until && *bytes == b"answer")
+    );
     Ok(())
 }
