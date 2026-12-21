@@ -103,7 +103,7 @@ impl Metrics {
         end: Traffic,
         settled: u64,
         groups: usize,
-    ) -> Result {
+    ) -> Result<Option<u64>> {
         let count = self.connected.total();
         let stretch = self.stretch / f64::from(u32::try_from(self.connected.usable.max(1))?);
         let paths = &self.connected;
@@ -148,6 +148,6 @@ impl Metrics {
             end.congested - start.congested,
             end.lost - start.lost
         )?;
-        Ok(())
+        Ok(super::percentile(&self.repairs, 95))
     }
 }

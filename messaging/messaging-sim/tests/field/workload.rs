@@ -232,10 +232,19 @@ impl Workload {
         Ok(())
     }
 
-    pub(super) fn offered(&self) -> Vec<(u64, u64)> {
+    pub(super) fn counts(&self) -> BTreeMap<String, super::comparison::Counts> {
         self.flows
-            .values()
-            .map(|flow| (flow.offered, flow.connected))
+            .iter()
+            .map(|(name, flow)| {
+                (
+                    format!("{name:?}"),
+                    super::comparison::Counts {
+                        offered: flow.offered,
+                        connected: flow.connected,
+                        timely: flow.on_time_connected,
+                    },
+                )
+            })
             .collect()
     }
 

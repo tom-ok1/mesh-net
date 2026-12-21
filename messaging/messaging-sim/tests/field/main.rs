@@ -131,20 +131,19 @@ fn run(c: Case) -> Result {
     Ok(())
 }
 
-#[test]
-fn hundred_nodes_compare_field() -> Result {
-    comparison::compare(87, |seed, peering| {
-        measure(Case::field(Pattern::Correlated, seed), peering, |_, _| {
-            Ok(())
-        })
-    })
+fn compare_case(label: &str, case: Case) -> Result {
+    comparison::compare(
+        label,
+        &[case.seed, u64::from(case.seed == 0)],
+        |seed, peering| measure(Case { seed, ..case }, peering, |_, _| Ok(())),
+    )
 }
 
 fn measure(
     c: Case,
     peering: PeeringConfig,
     validate: impl FnOnce(&str, &Workload) -> Result,
-) -> Result<Vec<(u64, u64)>> {
+) -> Result<comparison::Sample> {
     let (mut s, air) = network(c, peering)?;
     let n = s.len();
     let mut nodes = c.movers();
@@ -225,9 +224,9 @@ fn measure(
     }
     graph.update(&mut s, air, c, &nodes, c.steps, true)?;
     let settled = settle(&mut s, &graph, &mut traffic)?;
-    metrics.report(&key, start, end, settled, graph.groups)?;
+    let repair_p95 = metrics.report(&key, start, end, settled, graph.groups)?;
     traffic.report(&key)?;
-    let offered = traffic.offered();
+    let flows = traffic.counts();
     validate(&key, &traffic)?;
     traffic.check_delivery(&mut s, &graph)?;
     if c.count == 100
@@ -237,27 +236,58 @@ fn measure(
     {
         return Err("group separation and reunion were not exercised".into());
     }
-    Ok(offered)
+    Ok(comparison::Sample {
+        flows,
+        repair_p95,
+        settled,
+        control: Some(end.control_bytes - start.control_bytes),
+    })
 }
 
 macro_rules! flight {
-    ($name:ident,$pattern:ident) => {
+    ($name:ident,$pattern:ident $(,$compare:ident)?) => {
         #[test]
         fn $name() -> Result {
             run(Case::field(Pattern::$pattern, 87))
         }
+        $(#[test]
+        fn $compare() -> Result {
+            compare_case(stringify!($pattern), Case::field(Pattern::$pattern, 87))
+        })?
     };
 }
-flight!(hundred_nodes_waypoint, Waypoint);
-flight!(hundred_nodes_scan, Scan);
-flight!(hundred_nodes_deploy, Deploy);
-flight!(hundred_nodes_groups, Groups);
+flight!(
+    hundred_nodes_waypoint,
+    Waypoint,
+    hundred_nodes_compare_waypoint
+);
+flight!(hundred_nodes_scan, Scan, hundred_nodes_compare_scan);
+flight!(hundred_nodes_deploy, Deploy, hundred_nodes_compare_deploy);
+flight!(hundred_nodes_groups, Groups, hundred_nodes_compare_groups);
 flight!(hundred_nodes_correlated, Correlated);
-flight!(hundred_nodes_failure, Failure);
+
+#[test]
+fn hundred_nodes_compare_field() -> Result {
+    compare_case("Correlated", Case::field(Pattern::Correlated, 87))
+}
+flight!(
+    hundred_nodes_failure,
+    Failure,
+    hundred_nodes_compare_failure
+);
 
 #[test]
 fn two_hundred_nodes_stabilize_after_sparse_roaming() -> Result {
-    run(Case {
+    run(sparse())
+}
+
+#[test]
+fn hundred_nodes_compare_sparse() -> Result {
+    compare_case("Sparse200", sparse())
+}
+
+fn sparse() -> Case {
+    Case {
         count: 200,
         side: 3000.,
         speed: 18.,
@@ -265,7 +295,7 @@ fn two_hundred_nodes_stabilize_after_sparse_roaming() -> Result {
         rate: 1_000_000,
         steps: 150,
         ..Case::field(Pattern::Correlated, 9)
-    })
+    }
 }
 
 #[test]
@@ -327,6 +357,11 @@ fn scenario() -> impl Strategy<Value = Case> {
 
 proptest! {
     #![proptest_config(ProptestConfig{cases:6,rng_seed:proptest::test_runner::RngSeed::Fixed(8719),max_shrink_iters:24,..ProptestConfig::default()})]
+    #[test]
+    fn hundred_nodes_compare_generated(c in scenario()){
+        let result=compare_case(&format!("Generated-{c:?}"), c);
+        prop_assert!(result.is_ok(),"{c:?} {result:?}");
+    }
     #[test]
     fn hundred_nodes_and_smaller_or_larger_generated_fields(c in scenario()){
         let result=run(c);

@@ -237,6 +237,7 @@ fn percentile(histogram: &BTreeMap<usize, usize>, count: usize, percent: usize) 
 }
 
 struct Measurement {
+    stable: usize,
     sent: usize,
     reachable: usize,
     delivered: usize,
@@ -312,6 +313,7 @@ fn measure(seed: u64, peering: PeeringConfig) -> Result<Measurement> {
         return Err("invalid probe counts".into());
     }
     Ok(Measurement {
+        stable,
         sent: stats.attempted,
         reachable: stats.reachable,
         delivered: stats.delivered,
@@ -322,9 +324,22 @@ fn measure(seed: u64, peering: PeeringConfig) -> Result<Measurement> {
 
 #[test]
 fn hundred_nodes_compare_walk() -> Result {
-    comparison::compare(0, |seed, peering| {
+    comparison::compare("walk", &[0, 1], |seed, peering| {
         let stats = measure(seed, peering)?;
-        Ok((stats.sent, stats.reachable))
+        Ok(comparison::Sample {
+            flows: [(
+                "probe".to_owned(),
+                comparison::Counts {
+                    offered: u64::try_from(stats.sent)?,
+                    connected: u64::try_from(stats.reachable)?,
+                    timely: u64::try_from(stats.delivered)?,
+                },
+            )]
+            .into(),
+            repair_p95: stats.p95.map(u64::try_from).transpose()?,
+            settled: u64::try_from(stats.stable)?,
+            control: None,
+        })
     })
 }
 

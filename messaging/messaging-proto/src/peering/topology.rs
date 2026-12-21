@@ -1,59 +1,155 @@
-use crate::node::Node;
+use crate::node::{LinkId, Node};
 use crate::rng::SplitMix64;
+use crate::time::Time;
 use messaging_wire::{LsaBody, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Topology {
-    Fixed,
-    FullMesh,
-    Adaptive,
+macro_rules! policies {
+    ($($kind:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Topology { $($kind),+ }
+
+        impl Topology {
+            pub const ALL: &'static [Self] = &[$(Self::$kind),+];
+
+            #[must_use]
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$kind => $name),+ }
+            }
+
+            pub(super) fn policy(self) -> Box<dyn Policy> {
+                match self { $(Self::$kind => Box::<$kind>::default()),+ }
+            }
+        }
+    };
 }
 
-impl Topology {
-    pub(super) fn limit(self, fixed_limit: usize) -> usize {
-        match self {
-            Self::Fixed => fixed_limit,
-            Self::FullMesh | Self::Adaptive => messaging_wire::MAX_NEIGHBORS,
-        }
-    }
+policies! {
+    FullMesh => "full_mesh",
+    Fixed => "fixed",
+    Adaptive => "adaptive",
+}
 
-    pub(super) fn periodic(self) -> bool {
-        match self {
-            Self::Fixed | Self::FullMesh => false,
-            Self::Adaptive => true,
-        }
-    }
+pub(super) struct View<'a> {
+    pub node: &'a Node,
+    pub count: usize,
+    pub candidates: Vec<(NodeId, bool)>,
+    pub releasable: Vec<(LinkId, NodeId)>,
+}
 
-    pub(super) fn initiates(self, me: NodeId, peer: NodeId) -> bool {
-        match self {
-            Self::Fixed | Self::FullMesh => me < peer,
-            Self::Adaptive => true,
-        }
+pub(super) trait Policy: std::fmt::Debug + Send + Sync {
+    fn limit(&self, _fixed: usize) -> usize {
+        messaging_wire::MAX_NEIGHBORS
     }
+    fn initiates(&self, me: NodeId, peer: NodeId) -> bool {
+        me < peer
+    }
+    fn selected(&self, _peer: NodeId) -> bool {
+        true
+    }
+    fn next_review(&self) -> Option<Time> {
+        None
+    }
+    fn review(&mut self, _now: Time, _rng: &mut SplitMix64, _view: View<'_>) -> BTreeSet<LinkId> {
+        BTreeSet::new()
+    }
+    fn dialed(&mut self, _peer: NodeId, _now: Time) {}
+    fn disconnected(&mut self, _id: LinkId) {}
+    fn reselect(&mut self, _now: Time, _known: &super::announcements::Known) {}
+}
 
-    pub(super) fn review(self, node: &Node, count: usize) -> Option<Review<'_>> {
-        match self {
-            Self::Fixed | Self::FullMesh => None,
-            Self::Adaptive => Some(Review {
-                graph: Graph::new(node),
-                sparse: count <= FULL_MESH_DEGREE,
-            }),
-        }
+#[derive(Default, Debug)]
+struct FullMesh;
+impl Policy for FullMesh {}
+
+#[derive(Default, Debug)]
+struct Fixed;
+impl Policy for Fixed {
+    fn limit(&self, fixed: usize) -> usize {
+        fixed
     }
 }
 
-pub(super) struct Review<'a> {
+#[derive(Debug, Default)]
+struct Adaptive {
+    due: Time,
+    selected: Option<NodeId>,
+    redundant: BTreeMap<LinkId, u8>,
+    tried: BTreeMap<NodeId, Time>,
+}
+
+impl Policy for Adaptive {
+    fn initiates(&self, _: NodeId, _: NodeId) -> bool {
+        true
+    }
+    fn selected(&self, peer: NodeId) -> bool {
+        self.selected == Some(peer)
+    }
+    fn next_review(&self) -> Option<Time> {
+        Some(self.due)
+    }
+    fn dialed(&mut self, peer: NodeId, now: Time) {
+        if self.selected(peer) {
+            self.selected = None;
+            self.tried.insert(peer, now);
+        }
+    }
+    fn disconnected(&mut self, id: LinkId) {
+        self.redundant.remove(&id);
+    }
+    fn reselect(&mut self, now: Time, known: &super::announcements::Known) {
+        self.due = self.due.max(now);
+        self.tried.retain(|peer, _| known.contains(*peer));
+    }
+    fn review(&mut self, now: Time, rng: &mut SplitMix64, view: View<'_>) -> BTreeSet<LinkId> {
+        self.due = now.plus_millis(rng.jittered(1000));
+        let review = Review {
+            graph: Graph::new(view.node),
+            sparse: view.count <= FULL_MESH_DEGREE,
+        };
+        self.selected = view
+            .candidates
+            .into_iter()
+            .filter(|(peer, _)| !review.redundant(*peer))
+            .min_by_key(|(peer, failed)| {
+                review.priority(
+                    *peer,
+                    *failed,
+                    view.node.next_hop(*peer).is_some(),
+                    self.tried.get(peer).copied(),
+                )
+            })
+            .map(|(peer, _)| peer);
+        let previous = std::mem::take(&mut self.redundant);
+        let mut release = BTreeSet::new();
+        for (id, peer) in view.releasable {
+            if review.redundant(peer) {
+                let n = previous
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                self.redundant.insert(id, n);
+                if n >= 3 {
+                    release.insert(id);
+                }
+            }
+        }
+        release
+    }
+}
+
+struct Review<'a> {
     graph: Graph<'a>,
     sparse: bool,
 }
 
 impl Review<'_> {
-    pub(super) fn redundant(&self, peer: NodeId) -> bool {
+    fn redundant(&self, peer: NodeId) -> bool {
         !self.sparse && self.graph.protected(peer)
     }
 
-    pub(super) fn priority(
+    fn priority(
         &self,
         peer: NodeId,
         failed: bool,

@@ -52,18 +52,23 @@ struct AdminSection {
     group: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Topology {
-    FullMesh,
-    Fixed,
-    Adaptive,
+fn topology<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<coordination_node::Topology>, D::Error> {
+    let name = String::deserialize(d)?;
+    coordination_node::Topology::ALL
+        .iter()
+        .copied()
+        .find(|t| t.name() == name)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(format!("unknown topology {name}")))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct DiscoverySection {
-    topology: Option<Topology>,
+    #[serde(deserialize_with = "topology")]
+    topology: Option<coordination_node::Topology>,
     fast_contacts: Option<bool>,
     enabled: Option<bool>,
     max_neighbors: Option<usize>,
@@ -253,11 +258,9 @@ impl File {
             max_neighbors,
             stable_link_ms,
         } = &mut neighbours;
-        *topology = match discovery.topology.unwrap_or(Topology::Fixed) {
-            Topology::Fixed => coordination_node::Topology::Fixed,
-            Topology::FullMesh => coordination_node::Topology::FullMesh,
-            Topology::Adaptive => coordination_node::Topology::Adaptive,
-        };
+        *topology = discovery
+            .topology
+            .unwrap_or(coordination_node::Topology::Fixed);
         *fast_contacts = discovery
             .fast_contacts
             .unwrap_or(*topology == coordination_node::Topology::Adaptive);
@@ -492,6 +495,20 @@ mod tests {
             coordination_node::Topology::Adaptive
         );
         assert!(run.neighbours.fast_contacts);
+    }
+
+    #[test]
+    fn every_registered_topology_has_a_unique_config_name() {
+        for &policy in coordination_node::Topology::ALL {
+            let name = policy.name();
+            let run = resolved(
+                Layer::default(),
+                &format!("{NODE}[discovery]\ntopology = '{name}'\n"),
+            )
+            .unwrap();
+            assert_eq!(run.neighbours.topology, policy);
+        }
+        assert!(File::parse("[discovery]\ntopology = 'unknown-policy'").is_err());
     }
 
     #[test]

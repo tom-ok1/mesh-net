@@ -276,7 +276,7 @@ fn a_remote_one_way_loss_changes_the_source_route_without_breaking_the_link() ->
 #[test]
 fn an_equal_cost_newcomer_only_replaces_the_first_hop_in_fixed_mode() -> Result {
     use messaging_sim::Topology;
-    for topology in [Topology::Fixed, Topology::FullMesh, Topology::Adaptive] {
+    for &topology in Topology::ALL {
         for fast_contacts in [false, true] {
             let mut s = Sim::with_peering(
                 11,
