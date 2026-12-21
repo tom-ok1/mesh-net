@@ -9,21 +9,6 @@ use crate::run::Partition;
 /// in the share with the fewest seconds; name it here once a run shows how long it
 /// takes.
 const SECONDS: &[(&str, &str, u32)] = &[
-    ("messaging-sim::field", "hundred_nodes_compare_deploy", 1200),
-    (
-        "messaging-sim::field",
-        "hundred_nodes_compare_failure",
-        1200,
-    ),
-    ("messaging-sim::field", "hundred_nodes_compare_field", 1200),
-    ("messaging-sim::field", "hundred_nodes_compare_groups", 1200),
-    ("messaging-sim::field", "hundred_nodes_compare_scan", 1200),
-    ("messaging-sim::field", "hundred_nodes_compare_sparse", 1200),
-    (
-        "messaging-sim::field",
-        "hundred_nodes_compare_waypoint",
-        1200,
-    ),
     (
         "messaging-sim::neighbours",
         "hundred_nodes_on_one_segment_link_up_to_the_limit_refill_after_a_crash_and_rejoin_1",

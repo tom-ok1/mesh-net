@@ -6,7 +6,7 @@
 //! Censor at physical separation or trial end. A switch requires valid paths
 //! at both samples with different first peers.
 #[path = "support/comparison.rs"]
-mod comparison;
+pub(crate) mod comparison;
 #[path = "support/trace.rs"]
 mod trace;
 use messaging_proto::MessageError;
@@ -324,7 +324,11 @@ fn measure(seed: u64, peering: PeeringConfig) -> Result<Measurement> {
 
 #[test]
 fn hundred_nodes_compare_walk() -> Result {
-    comparison::compare("walk", &[0, 1], |seed, peering| {
+    compare_walk(comparison::Purpose::Regression, &[0])
+}
+
+pub(crate) fn compare_walk(purpose: comparison::Purpose, seeds: &[u64]) -> Result {
+    comparison::compare(purpose, "walk", seeds, |seed, peering| {
         let stats = measure(seed, peering)?;
         Ok(comparison::Sample {
             flows: [(

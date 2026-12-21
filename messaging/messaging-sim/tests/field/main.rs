@@ -5,7 +5,7 @@
 //! fading. Final in-flight messages first drain under loss for 1 s.
 //! Metrics exclude these intervals and the initial 45 s warm-up.
 #[path = "../support/comparison.rs"]
-mod comparison;
+pub(crate) mod comparison;
 mod medium;
 mod metrics;
 mod motion;
@@ -24,7 +24,7 @@ use workload::Workload;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pattern {
+pub(crate) enum Pattern {
     Waypoint,
     Scan,
     Deploy,
@@ -34,9 +34,9 @@ enum Pattern {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Case {
+pub(crate) struct Case {
     pattern: Pattern,
-    seed: u64,
+    pub(crate) seed: u64,
     count: u16,
     side: f64,
     speed: f64,
@@ -54,7 +54,7 @@ impl Case {
             z: 2.,
         }
     }
-    fn field(pattern: Pattern, seed: u64) -> Self {
+    pub(crate) fn field(pattern: Pattern, seed: u64) -> Self {
         Self {
             pattern,
             seed,
@@ -107,9 +107,9 @@ fn settle(s: &mut Sim, g: &Graph, traffic: &mut Workload) -> Result<u64> {
     .into())
 }
 
-fn network(c: Case, config: Config, peering: PeeringConfig) -> Result<(Sim, usize)> {
+fn network(c: Case, peering: PeeringConfig) -> Result<(Sim, usize)> {
     let n = usize::from(c.count) + 1;
-    let mut s = Sim::with_peering(c.seed, n, config, peering)?;
+    let mut s = Sim::with_peering(c.seed, n, Config::default(), peering)?;
     let air = s.add_radio(c.seed ^ 0x641a, NonZeroU64::new(c.rate).ok_or("rate")?, 2);
     for i in 0..n {
         s.attach(i, air);
@@ -120,7 +120,6 @@ fn network(c: Case, config: Config, peering: PeeringConfig) -> Result<(Sim, usiz
 fn run(c: Case) -> Result {
     measure(
         c,
-        Config::default(),
         comparison::profile(messaging_sim::Topology::Adaptive),
         |key, traffic| {
             if c.count == 100 && c.steps == 1200 {
@@ -132,30 +131,23 @@ fn run(c: Case) -> Result {
     Ok(())
 }
 
-fn compare_case(label: &str, case: Case) -> Result {
-    let mut config = Config::default();
-    if matches!(
-        case.pattern,
-        Pattern::Deploy | Pattern::Groups | Pattern::Failure
-    ) && case.count == 100
-        && case.steps == 1200
-    {
-        config.hello_interval_ms = 2500;
-    }
-    let label = format!("{label} hello_ms={}", config.hello_interval_ms.div_ceil(10));
-    let second = u64::from(case.seed == 0);
-    comparison::compare(&label, &[case.seed, second], |seed, peering| {
-        measure(Case { seed, ..case }, config, peering, |_, _| Ok(()))
+pub(crate) fn compare_case(
+    purpose: comparison::Purpose,
+    label: &str,
+    case: Case,
+    seeds: &[u64],
+) -> Result {
+    comparison::compare(purpose, label, seeds, |seed, peering| {
+        measure(Case { seed, ..case }, peering, |_, _| Ok(()))
     })
 }
 
 fn measure(
     c: Case,
-    config: Config,
     peering: PeeringConfig,
     validate: impl FnOnce(&str, &Workload) -> Result,
 ) -> Result<comparison::Sample> {
-    let (mut s, air) = network(c, config, peering)?;
+    let (mut s, air) = network(c, peering)?;
     let n = s.len();
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
@@ -256,48 +248,36 @@ fn measure(
 }
 
 macro_rules! flight {
-    ($name:ident,$pattern:ident $(,$compare:ident)?) => {
+    ($name:ident,$pattern:ident) => {
         #[test]
         fn $name() -> Result {
             run(Case::field(Pattern::$pattern, 87))
         }
-        $(#[test]
-        fn $compare() -> Result {
-            compare_case(stringify!($pattern), Case::field(Pattern::$pattern, 87))
-        })?
     };
 }
-flight!(
-    hundred_nodes_waypoint,
-    Waypoint,
-    hundred_nodes_compare_waypoint
-);
-flight!(hundred_nodes_scan, Scan, hundred_nodes_compare_scan);
-flight!(hundred_nodes_deploy, Deploy, hundred_nodes_compare_deploy);
-flight!(hundred_nodes_groups, Groups, hundred_nodes_compare_groups);
+flight!(hundred_nodes_waypoint, Waypoint);
+flight!(hundred_nodes_scan, Scan);
+flight!(hundred_nodes_deploy, Deploy);
+flight!(hundred_nodes_groups, Groups);
 flight!(hundred_nodes_correlated, Correlated);
+flight!(hundred_nodes_failure, Failure);
 
 #[test]
 fn hundred_nodes_compare_field() -> Result {
-    compare_case("Correlated", Case::field(Pattern::Correlated, 87))
+    compare_case(
+        comparison::Purpose::Regression,
+        "Correlated",
+        Case::field(Pattern::Correlated, 87),
+        &[87],
+    )
 }
-flight!(
-    hundred_nodes_failure,
-    Failure,
-    hundred_nodes_compare_failure
-);
 
 #[test]
 fn two_hundred_nodes_stabilize_after_sparse_roaming() -> Result {
     run(sparse())
 }
 
-#[test]
-fn hundred_nodes_compare_sparse() -> Result {
-    compare_case("Sparse200", sparse())
-}
-
-fn sparse() -> Case {
+pub(crate) fn sparse() -> Case {
     Case {
         count: 200,
         side: 3000.,
@@ -330,7 +310,7 @@ fn pattern() -> impl Strategy<Value = Pattern> {
 
 // Exercise dense starts on smaller fields and sparse networks up to 200
 // radios. Pin the generator as well as the trace, and print the shrunk case.
-fn scenario() -> impl Strategy<Value = Case> {
+pub(crate) fn scenario() -> impl Strategy<Value = Case> {
     let layouts = prop_oneof![
         (10_u16..=36, 500_u16..=1200, pattern()),
         (
@@ -368,11 +348,6 @@ fn scenario() -> impl Strategy<Value = Case> {
 
 proptest! {
     #![proptest_config(ProptestConfig{cases:6,rng_seed:proptest::test_runner::RngSeed::Fixed(8719),max_shrink_iters:24,..ProptestConfig::default()})]
-    #[test]
-    fn hundred_nodes_compare_generated(c in scenario()){
-        let result=compare_case(&format!("Generated-{c:?}"), c);
-        prop_assert!(result.is_ok(),"{c:?} {result:?}");
-    }
     #[test]
     fn hundred_nodes_and_smaller_or_larger_generated_fields(c in scenario()){
         let result=run(c);

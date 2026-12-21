@@ -1,4 +1,4 @@
-//! Run with `cargo test --release -p messaging-sim --test mobility --test field hundred_nodes_compare -- --nocapture`.
+//! Run with `cargo test --release -p messaging-sim --benches benchmark:: -- --nocapture`.
 use super::Result;
 use messaging_sim::{PeeringConfig, Topology};
 use std::collections::BTreeMap;
@@ -52,18 +52,31 @@ impl Totals {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose {
+    Regression,
+    Benchmark,
+}
+
 fn matrix(
+    purpose: Purpose,
     scenario: &str,
     seeds: &[u64],
     mut trial: impl FnMut(u64, PeeringConfig) -> Result<Sample>,
 ) -> Result<BTreeMap<Topology, Totals>> {
     let mut summaries = BTreeMap::<Topology, Totals>::new();
     let mut failures = Vec::new();
+    let mut incomplete = 0;
+    let mut mismatches = 0;
+    let policies = match purpose {
+        Purpose::Regression => &[Topology::FullMesh, Topology::Fixed, Topology::Adaptive][..],
+        Purpose::Benchmark => Topology::ALL,
+    };
     for &seed in seeds {
         let mut reference = None;
         let mut completed = Vec::new();
         let mut matched = true;
-        for &topology in Topology::ALL {
+        for &topology in policies {
             let sample = match trial(seed, profile(topology)) {
                 Ok(sample) => sample,
                 Err(error) => {
@@ -71,8 +84,11 @@ fn matrix(
                         "scenario={scenario} seed={seed} topology={} error={error}",
                         topology.name()
                     );
-                    writeln!(std::io::stderr(), "incomplete {failure}")?;
-                    failures.push(failure);
+                    writeln!(std::io::stderr().lock(), "incomplete {failure}")?;
+                    incomplete += 1;
+                    if matches!(purpose, Purpose::Regression) {
+                        failures.push(failure);
+                    }
                     continue;
                 }
             };
@@ -83,6 +99,7 @@ fn matrix(
                 .collect();
             let expected = reference.get_or_insert_with(|| inputs.clone());
             if *expected != inputs {
+                mismatches += 1;
                 matched = false;
                 failures.push(format!(
                     "seed {seed} {topology:?}: mismatched workload {inputs:?} vs {expected:?}"
@@ -97,6 +114,11 @@ fn matrix(
         }
     }
     report(scenario, &summaries)?;
+    writeln!(
+        std::io::stderr().lock(),
+        "trials scenario={scenario} attempted={} incomplete={incomplete} mismatches={mismatches}",
+        seeds.len() * policies.len()
+    )?;
     if !failures.is_empty() {
         return Err(format!("{failures:?}").into());
     }
@@ -104,11 +126,12 @@ fn matrix(
 }
 
 pub(super) fn compare(
+    purpose: Purpose,
     scenario: &str,
     seeds: &[u64],
     trial: impl FnMut(u64, PeeringConfig) -> Result<Sample>,
 ) -> Result {
-    matrix(scenario, seeds, trial).map_err(|error| format!("{scenario}: {error}"))?;
+    matrix(purpose, scenario, seeds, trial).map_err(|error| format!("{scenario}: {error}"))?;
     Ok(())
 }
 
@@ -126,7 +149,7 @@ fn report(scenario: &str, summaries: &BTreeMap<Topology, Totals>) -> Result {
             .sum::<u64>()
             .checked_div(u64::try_from(totals.repairs.len())?);
         writeln!(
-            std::io::stderr(),
+            std::io::stderr().lock(),
             "{key} mean_repair_p95_ms={repair:?} repaired_runs={} mean_settled_ms={} mean_control_bytes={:?}",
             totals.repairs.len(),
             totals.settled / n,
@@ -135,7 +158,7 @@ fn report(scenario: &str, summaries: &BTreeMap<Topology, Totals>) -> Result {
         for (flow, c) in &totals.flows {
             let rate = (c.timely * 10000).checked_div(c.connected);
             writeln!(
-                std::io::stderr(),
+                std::io::stderr().lock(),
                 "{key} flow={flow} offered={} connected={} timely={} timely_basis_points={rate:?}",
                 c.offered,
                 c.connected,
@@ -149,7 +172,7 @@ fn report(scenario: &str, summaries: &BTreeMap<Topology, Totals>) -> Result {
 #[test]
 fn one_failed_policy_does_not_prevent_other_trials_or_pass_the_matrix() {
     let mut attempts = 0;
-    let result = matrix("probe", &[3, 7], |seed, config| {
+    let result = matrix(Purpose::Regression, "probe", &[3, 7], |seed, config| {
         attempts += 1;
         if seed == 3 && config.topology == Topology::Fixed {
             return Err("failed trial".into());
@@ -161,13 +184,13 @@ fn one_failed_policy_does_not_prevent_other_trials_or_pass_the_matrix() {
             control: None,
         })
     });
-    assert_eq!(attempts, 2 * Topology::ALL.len());
+    assert_eq!(attempts, 6);
     assert!(result.is_err());
 }
 
 #[test]
 fn unmatched_workloads_fail_even_when_the_pooled_counts_match() {
-    let result = matrix("probe", &[3, 7], |seed, config| {
+    let result = matrix(Purpose::Benchmark, "probe", &[3, 7], |seed, config| {
         let connected = if config.topology == Topology::Fixed {
             10 - seed
         } else {
@@ -194,7 +217,7 @@ fn unmatched_workloads_fail_even_when_the_pooled_counts_match() {
 #[test]
 fn every_registered_policy_runs_every_seed_and_pools_counts() -> Result {
     let mut visits = Vec::new();
-    let summaries = matrix("probe", &[3, 7], |seed, config| {
+    let summaries = matrix(Purpose::Benchmark, "probe", &[3, 7], |seed, config| {
         assert!(config.fast_contacts);
         visits.push((seed, config.topology));
         Ok(Sample {
@@ -231,5 +254,32 @@ fn every_registered_policy_runs_every_seed_and_pools_counts() -> Result {
         assert_eq!(totals.settled, 10);
         assert_eq!(totals.control, Some(20));
     }
+    Ok(())
+}
+
+#[test]
+fn incomplete_benchmark_excludes_only_the_failed_trial() -> Result {
+    let totals = matrix(Purpose::Benchmark, "probe", &[3, 7], |seed, config| {
+        if seed == 3 && config.topology == Topology::Fixed {
+            return Err("event budget exhausted".into());
+        }
+        Ok(Sample {
+            flows: BTreeMap::new(),
+            repair_p95: None,
+            settled: seed,
+            control: None,
+        })
+    })?;
+    assert_eq!(
+        totals.get(&Topology::Fixed).ok_or("fixed missing")?.seeds,
+        [7]
+    );
+    assert_eq!(
+        totals
+            .get(&Topology::FullMesh)
+            .ok_or("full mesh missing")?
+            .seeds,
+        [3, 7]
+    );
     Ok(())
 }
