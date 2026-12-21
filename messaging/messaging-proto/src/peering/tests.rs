@@ -203,3 +203,25 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
     );
     Ok(())
 }
+
+#[test]
+fn repeated_deadline_polls_follow_attachment_changes_and_timer_fires() -> TestResult {
+    let mut p = discovery(1, &[1, 2])?;
+    let links = Links::default();
+    let first = wakes_at(&p);
+    assert_eq!(wakes_at(&p), first);
+    p.handle_timeout(first, &links);
+    let next = wakes_at(&p);
+    assert!(next > first);
+    p.attachment_down(first, ATTACHMENT, &links);
+    assert_eq!(p.poll_timeout(&links), None);
+    p.attachment_up(
+        first,
+        ATTACHMENT,
+        Preference::default(),
+        addrs("a")?,
+        &links,
+    );
+    assert!(p.poll_timeout(&links).is_some());
+    Ok(())
+}

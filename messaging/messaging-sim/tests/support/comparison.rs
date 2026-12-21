@@ -28,6 +28,7 @@ pub(super) struct Sample {
 
 #[derive(Default)]
 struct Totals {
+    seeds: Vec<u64>,
     flows: BTreeMap<String, Counts>,
     repairs: Vec<u64>,
     settled: u64,
@@ -35,7 +36,8 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, sample: Sample) {
+    fn add(&mut self, seed: u64, sample: Sample) {
+        self.seeds.push(seed);
         self.repairs.extend(sample.repair_p95);
         self.settled += sample.settled;
         if let Some(bytes) = sample.control {
@@ -51,6 +53,7 @@ impl Totals {
 }
 
 fn matrix(
+    scenario: &str,
     seeds: &[u64],
     mut trial: impl FnMut(u64, PeeringConfig) -> Result<Sample>,
 ) -> Result<BTreeMap<Topology, Totals>> {
@@ -58,11 +61,18 @@ fn matrix(
     let mut failures = Vec::new();
     for &seed in seeds {
         let mut reference = None;
+        let mut completed = Vec::new();
+        let mut matched = true;
         for &topology in Topology::ALL {
             let sample = match trial(seed, profile(topology)) {
                 Ok(sample) => sample,
                 Err(error) => {
-                    failures.push(format!("seed {seed} {topology:?}: {error}"));
+                    let failure = format!(
+                        "scenario={scenario} seed={seed} topology={} error={error}",
+                        topology.name()
+                    );
+                    writeln!(std::io::stderr(), "incomplete {failure}")?;
+                    failures.push(failure);
                     continue;
                 }
             };
@@ -73,13 +83,20 @@ fn matrix(
                 .collect();
             let expected = reference.get_or_insert_with(|| inputs.clone());
             if *expected != inputs {
+                matched = false;
                 failures.push(format!(
                     "seed {seed} {topology:?}: mismatched workload {inputs:?} vs {expected:?}"
                 ));
             }
-            summaries.entry(topology).or_default().add(sample);
+            completed.push((topology, sample));
+        }
+        if matched {
+            for (topology, sample) in completed {
+                summaries.entry(topology).or_default().add(seed, sample);
+            }
         }
     }
+    report(scenario, &summaries)?;
     if !failures.is_empty() {
         return Err(format!("{failures:?}").into());
     }
@@ -91,9 +108,14 @@ pub(super) fn compare(
     seeds: &[u64],
     trial: impl FnMut(u64, PeeringConfig) -> Result<Sample>,
 ) -> Result {
-    let summaries = matrix(seeds, trial).map_err(|error| format!("{scenario}: {error}"))?;
-    let n = u64::try_from(seeds.len())?;
+    matrix(scenario, seeds, trial).map_err(|error| format!("{scenario}: {error}"))?;
+    Ok(())
+}
+
+fn report(scenario: &str, summaries: &BTreeMap<Topology, Totals>) -> Result {
     for (policy, totals) in summaries {
+        let seeds = &totals.seeds;
+        let n = u64::try_from(seeds.len())?;
         let key = format!(
             "summary scenario={scenario} topology={} seeds={seeds:?}",
             policy.name()
@@ -110,7 +132,7 @@ pub(super) fn compare(
             totals.settled / n,
             totals.control.map(|bytes| bytes / n)
         )?;
-        for (flow, c) in totals.flows {
+        for (flow, c) in &totals.flows {
             let rate = (c.timely * 10000).checked_div(c.connected);
             writeln!(
                 std::io::stderr(),
@@ -125,8 +147,27 @@ pub(super) fn compare(
 }
 
 #[test]
+fn one_failed_policy_does_not_prevent_other_trials_or_pass_the_matrix() {
+    let mut attempts = 0;
+    let result = matrix("probe", &[3, 7], |seed, config| {
+        attempts += 1;
+        if seed == 3 && config.topology == Topology::Fixed {
+            return Err("failed trial".into());
+        }
+        Ok(Sample {
+            flows: BTreeMap::new(),
+            repair_p95: None,
+            settled: 0,
+            control: None,
+        })
+    });
+    assert_eq!(attempts, 2 * Topology::ALL.len());
+    assert!(result.is_err());
+}
+
+#[test]
 fn unmatched_workloads_fail_even_when_the_pooled_counts_match() {
-    let result = matrix(&[3, 7], |seed, config| {
+    let result = matrix("probe", &[3, 7], |seed, config| {
         let connected = if config.topology == Topology::Fixed {
             10 - seed
         } else {
@@ -153,7 +194,7 @@ fn unmatched_workloads_fail_even_when_the_pooled_counts_match() {
 #[test]
 fn every_registered_policy_runs_every_seed_and_pools_counts() -> Result {
     let mut visits = Vec::new();
-    let summaries = matrix(&[3, 7], |seed, config| {
+    let summaries = matrix("probe", &[3, 7], |seed, config| {
         assert!(config.fast_contacts);
         visits.push((seed, config.topology));
         Ok(Sample {

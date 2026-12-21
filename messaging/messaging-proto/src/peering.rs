@@ -7,7 +7,7 @@ pub use topology::Topology;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
@@ -164,6 +164,7 @@ pub(crate) enum PeeringOutput {
 
 #[derive(Debug)]
 pub(crate) struct Peering {
+    deadline: OnceLock<Option<Time>>,
     announcements: Announcements,
     connections: Connections,
     outputs: VecDeque<PeeringOutput>,
@@ -185,6 +186,7 @@ impl Peering {
             });
         }
         Ok(Self {
+            deadline: OnceLock::new(),
             connections: Connections::new(
                 key.node_id(),
                 config,
@@ -203,6 +205,7 @@ impl Peering {
     }
 
     pub(crate) fn add_static(&mut self, now: Time, links: &Links) -> StaticId {
+        self.deadline.take();
         let id = self.connections.add_static(now);
         self.dial_due(now, links);
         id
@@ -216,6 +219,7 @@ impl Peering {
         addrs: AddrList,
         links: &Links,
     ) {
+        self.deadline.take();
         self.connections.attachment_up(attachment, preference);
         if self.announcements.attachment_up(now, attachment, addrs) {
             self.connections.attachment_changed(now);
@@ -224,6 +228,7 @@ impl Peering {
     }
 
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
+        self.deadline.take();
         self.connections.attachment_down(attachment);
         let connections = &self.connections;
         if self
@@ -242,6 +247,7 @@ impl Peering {
         bytes: &[u8],
         links: &Links,
     ) {
+        self.deadline.take();
         let connections = &self.connections;
         let Some(accepted) = self.announcements.receive(now, attachment, bytes, |peer| {
             connections.could_link(links, peer)
@@ -263,6 +269,7 @@ impl Peering {
         kind: LinkKind,
         links: &Links,
     ) -> Option<Link> {
+        self.deadline.take();
         let Some((link, replaced)) = self
             .connections
             .link_up(now, id, peer, attachment, kind, links)
@@ -285,6 +292,7 @@ impl Peering {
     }
 
     pub(crate) fn link_down(&mut self, now: Time, id: LinkId, link: &Link, links: &Links) {
+        self.deadline.take();
         if let Some(peer) = self.connections.link_down(now, id, link, links) {
             if self.announcements.expire_unlinked(now, peer) {
                 self.connections.reselect(now, self.announcements.known());
@@ -302,6 +310,7 @@ impl Peering {
         why: DialFailure,
         links: &Links,
     ) {
+        self.deadline.take();
         self.connections.dial_failed(
             now,
             target,
@@ -314,11 +323,13 @@ impl Peering {
     }
 
     pub(crate) fn review(&mut self, now: Time, node: &mut crate::node::Node) {
+        self.deadline.take();
         self.connections
             .review(now, node, self.announcements.known(), &mut self.outputs);
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Time, links: &Links) {
+        self.deadline.take();
         let connections = &self.connections;
         self.announcements
             .handle_timeout(now, connections.is_full(links), &mut self.outputs);
@@ -333,13 +344,15 @@ impl Peering {
 
     #[must_use]
     pub(crate) fn poll_timeout(&self, links: &Links) -> Option<Time> {
-        let announcements = self
-            .announcements
-            .poll_timeout(|peer| self.connections.is_linked(links, peer));
-        let dials = self
-            .connections
-            .next_dial(self.announcements.known(), links);
-        announcements.into_iter().chain(dials).min()
+        *self.deadline.get_or_init(|| {
+            let announcements = self
+                .announcements
+                .poll_timeout(|peer| self.connections.is_linked(links, peer));
+            let dials = self
+                .connections
+                .next_dial(self.announcements.known(), links);
+            announcements.into_iter().chain(dials).min()
+        })
     }
 
     pub(crate) fn poll_output(&mut self) -> Option<PeeringOutput> {

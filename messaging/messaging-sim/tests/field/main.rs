@@ -107,9 +107,9 @@ fn settle(s: &mut Sim, g: &Graph, traffic: &mut Workload) -> Result<u64> {
     .into())
 }
 
-fn network(c: Case, peering: PeeringConfig) -> Result<(Sim, usize)> {
+fn network(c: Case, config: Config, peering: PeeringConfig) -> Result<(Sim, usize)> {
     let n = usize::from(c.count) + 1;
-    let mut s = Sim::with_peering(c.seed, n, Config::default(), peering)?;
+    let mut s = Sim::with_peering(c.seed, n, config, peering)?;
     let air = s.add_radio(c.seed ^ 0x641a, NonZeroU64::new(c.rate).ok_or("rate")?, 2);
     for i in 0..n {
         s.attach(i, air);
@@ -120,6 +120,7 @@ fn network(c: Case, peering: PeeringConfig) -> Result<(Sim, usize)> {
 fn run(c: Case) -> Result {
     measure(
         c,
+        Config::default(),
         comparison::profile(messaging_sim::Topology::Adaptive),
         |key, traffic| {
             if c.count == 100 && c.steps == 1200 {
@@ -132,19 +133,29 @@ fn run(c: Case) -> Result {
 }
 
 fn compare_case(label: &str, case: Case) -> Result {
-    comparison::compare(
-        label,
-        &[case.seed, u64::from(case.seed == 0)],
-        |seed, peering| measure(Case { seed, ..case }, peering, |_, _| Ok(())),
-    )
+    let mut config = Config::default();
+    if matches!(
+        case.pattern,
+        Pattern::Deploy | Pattern::Groups | Pattern::Failure
+    ) && case.count == 100
+        && case.steps == 1200
+    {
+        config.hello_interval_ms = 2500;
+    }
+    let label = format!("{label} hello_ms={}", config.hello_interval_ms.div_ceil(10));
+    let second = u64::from(case.seed == 0);
+    comparison::compare(&label, &[case.seed, second], |seed, peering| {
+        measure(Case { seed, ..case }, config, peering, |_, _| Ok(()))
+    })
 }
 
 fn measure(
     c: Case,
+    config: Config,
     peering: PeeringConfig,
     validate: impl FnOnce(&str, &Workload) -> Result,
 ) -> Result<comparison::Sample> {
-    let (mut s, air) = network(c, peering)?;
+    let (mut s, air) = network(c, config, peering)?;
     let n = s.len();
     let mut nodes = c.movers();
     let mut graph = Graph::new(n);
