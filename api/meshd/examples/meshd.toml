@@ -68,7 +68,8 @@ enabled = true
 topology = "fixed"
 # Fast failure detection, quality-aware routing and staggered renewals.
 # Defaults to true for adaptive and false otherwise. Upgrade all nodes before enabling.
-# fast_contacts = true
+# Set this to true as well when switching this example to the adaptive profile.
+fast_contacts = false
 # In fixed mode only. The most nodes this one keeps a link to, whether or not discovery is enabled.
 # Links beyond it are refused, first come first served; the addresses of `dial`
 # are counted and never refused.
