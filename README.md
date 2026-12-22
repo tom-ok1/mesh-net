@@ -58,10 +58,14 @@ failed precondition. The typed Rust server decodes the spec
 and checks `Handler::accepts` before acceptance. Handlers accept valid specs
 by default. A malformed spec returns `InvalidSpec`, an unsupported task
 kind returns `KindNotAccepted`, and a handler refusal returns `Rejected`.
+The typed server accepts cancellation only while a handler is running.
+After the handler returns, its result can still be waiting for acknowledgement.
+`TaskClient::call` decodes only the final result. Use `TypedTask::next` to
+decode feedback as well.
 
 In Rust, each raw `AgentEvent::Start` or `AgentEvent::Cancel` carries a
-one-use `reply`. Call `reply.send(AgentDecision::Accept).await` or
-return a refusal with `AgentDecision::Reject`. Dropping the responder or
+one-use `reply`. Call `reply.accept().await` to accept the request or
+`reply.reject().await` to refuse it. Dropping the responder or
 closing the server releases undecided offers as unavailable. Success
 confirms the local node committed the response. The caller can still
 time out before receiving it.

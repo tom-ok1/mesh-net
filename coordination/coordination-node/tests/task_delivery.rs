@@ -567,6 +567,69 @@ async fn held_remote_offers_leave_room_for_another_agent_and_reverse_done()
 }
 
 #[tokio::test(start_paused = true)]
+async fn unary_call_ignores_malformed_optional_feedback() {
+    let (_air, started) = new_node().unwrap();
+    let m = started.handle;
+    let drive = async {
+        let e = EntityId::new("e").unwrap();
+        let mut server = m.serve_raw(&e, vec![K]).await.unwrap();
+        server
+            .publish(EntityKind::of::<Object>(), TTL, vec![])
+            .await
+            .unwrap();
+        let client = m.task_client::<Object, Job>(&e).await.unwrap();
+        let responder = async {
+            let task = accept(&mut server).await.unwrap();
+            server
+                .report(task.author, task.id, TaskState::Running, vec![255])
+                .await
+                .unwrap();
+            wait(Duration::from_millis(50)).await;
+            server
+                .report(task.author, task.id, TaskState::Done(Outcome::Ok), vec![])
+                .await
+                .unwrap();
+        };
+        let (actual, ()) = tokio::join!(client.call(TTL, &Job {}), responder);
+        assert_eq!(actual, Ok((Outcome::Ok, ())));
+
+        let bad_result = async {
+            let task = accept(&mut server).await.unwrap();
+            server
+                .report(
+                    task.author,
+                    task.id,
+                    TaskState::Done(Outcome::Ok),
+                    vec![255],
+                )
+                .await
+                .unwrap();
+        };
+        let (actual, ()) = tokio::join!(client.call(TTL, &Job {}), bad_result);
+        assert!(matches!(actual, Err(Error::Body(_))));
+
+        let (stream, offer) = tokio::join!(client.create(TTL, &Job {}), accept(&mut server));
+        let mut stream = stream.unwrap();
+        let task = offer.unwrap();
+        assert_eq!(stream.next().await, Some(Ok(Step::Pending)));
+        server
+            .report(task.author, task.id, TaskState::Running, vec![255])
+            .await
+            .unwrap();
+        assert!(matches!(stream.next().await, Some(Err(Error::Body(_)))));
+        server
+            .report(task.author, task.id, TaskState::Done(Outcome::Ok), vec![])
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await, Some(Ok(Step::Done(Outcome::Ok, ()))));
+    };
+    tokio::select! {
+        r = started.runner.run() => panic!("runner {r:?}"),
+        r = tokio::time::timeout(TTL, drive) => r.unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn large_sequential_results_release_the_incoming_request_budget()
 -> Result<(), Box<dyn std::error::Error>> {
     let (air, a, b) = connected_pair()?;
@@ -616,5 +679,53 @@ async fn large_sequential_results_release_the_incoming_request_budget()
         r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
         r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
         r=tokio::time::timeout(Duration::from_secs(250),drive)=>r?,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_is_rejected_while_the_finished_handlers_result_is_in_transit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (air, a, b) = connected_pair()?;
+    let drive = async {
+        let e = EntityId::new("e")?;
+        let go = Arc::new(Notify::new());
+        let signal = go.clone();
+        let (s, tasks) = b
+            .handle
+            .serve::<Object>(&e)
+            .on(move |job: Running<Job>| {
+                let go = signal.clone();
+                async move {
+                    go.notified().await;
+                    job.succeed(&())
+                }
+            })
+            .start()
+            .await?;
+        let client = async {
+            s.publish(TTL, &Object {}).await?;
+            let mut job = a
+                .handle
+                .run_and_follow(b.node_id, None, new_task(e.clone(), TTL))
+                .await?;
+            assert_eq!(job.try_next().await?.unwrap().state, TaskState::Pending);
+            air.stall(2, 1, Duration::from_millis(500));
+            go.notify_one();
+            wait(Duration::from_millis(50)).await;
+            assert_eq!(b.handle.messaging_status().await?.pending_requests, 1);
+            let decision = job.cancel().await;
+            assert_eq!(
+                job.try_next().await?.unwrap().state,
+                TaskState::Done(Outcome::Ok)
+            );
+            assert_eq!(decision, Err(Error::Task(Fault::Rejected)));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! { ()=tasks=>panic!("server stopped"), result=client=>result }
+    };
+    tokio::select! {
+        r=a.runner.run()=>Err(format!("A stopped {r:?}").into()),
+        r=b.runner.run()=>Err(format!("B stopped {r:?}").into()),
+        r=tokio::time::timeout(TTL,drive)=>r?,
     }
 }
