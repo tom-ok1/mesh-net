@@ -1,3 +1,5 @@
+mod radio;
+pub use radio::{Reception, Traffic};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -53,6 +55,7 @@ pub enum MediumKind {
 
 #[derive(Debug, Clone)]
 struct Medium {
+    radio: Option<radio::Radio>,
     kind: MediumKind,
     attached: BTreeSet<usize>,
     preferences: BTreeMap<usize, Preference>,
@@ -291,6 +294,7 @@ impl Arrival {
 
 #[derive(Debug)]
 struct SimNode {
+    open_wires: BTreeSet<WireId>,
     seed: [u8; 32],
     id: NodeId,
     core: Core,
@@ -374,6 +378,7 @@ impl Sim {
                     Time::ZERO,
                 )?;
                 Ok(SimNode {
+                    open_wires: BTreeSet::new(),
                     seed,
                     id,
                     timer: core.poll_timeout(),
@@ -460,6 +465,7 @@ impl Sim {
 
     pub fn add_medium(&mut self, kind: MediumKind) -> usize {
         self.media.push(Medium {
+            radio: None,
             kind,
             attached: BTreeSet::new(),
             preferences: BTreeMap::new(),
@@ -947,6 +953,11 @@ impl Sim {
         }
         l.up = false;
         let (a, b) = (l.a, l.b);
+        for end in [a, b] {
+            if let Some(node) = self.nodes.get_mut(end) {
+                node.open_wires.remove(&link);
+            }
+        }
         let ends = std::mem::take(&mut l.ends);
         self.in_flight.retain(|_, f| f.link != link);
         self.senders.retain(|(id, _), _| *id != link);
@@ -1557,6 +1568,11 @@ impl Sim {
             return;
         };
         l.up = true;
+        for end in [a, b] {
+            if let Some(node) = self.nodes.get_mut(end) {
+                node.open_wires.insert(link);
+            }
+        }
         l.epoch += 1;
         l.ends = ends;
         l.last_arrival_at_a = now;
@@ -1658,11 +1674,11 @@ impl Sim {
         loop {
             let mut scheduled = Vec::new();
             let mut progressed = self.take_outputs(i, &mut scheduled);
-            let links: Vec<WireId> = self
-                .links
-                .iter()
-                .filter(|(_, l)| l.up && l.other(i).is_some())
-                .map(|(id, _)| *id)
+            let links: Vec<_> = self
+                .nodes
+                .get(i)
+                .into_iter()
+                .flat_map(|node| node.open_wires.iter().copied())
                 .collect();
             for link in links {
                 progressed |= self.feed(i, link);
@@ -1851,7 +1867,7 @@ impl Sim {
                 let Some(medium) = medium_of(attachment) else {
                     return;
                 };
-                let arrival = self.now.plus_millis(SEGMENT_LATENCY_MS);
+
                 let hearers: Vec<usize> = self
                     .media
                     .get(medium)
@@ -1863,7 +1879,25 @@ impl Sim {
                             .collect()
                     })
                     .unwrap_or_default();
+                let radio = self.media.get_mut(medium).and_then(|m| m.radio.as_mut());
+                let mut broadcast = match radio {
+                    Some(radio) => {
+                        let Some(sent) = radio.broadcast(self.now, from, bytes.len()) else {
+                            return;
+                        };
+                        Some((radio, sent))
+                    }
+                    None => None,
+                };
                 for to in hearers {
+                    let arrival = if let Some((radio, sent)) = broadcast.as_mut() {
+                        let Some(at) = radio.receive_broadcast(*sent, from, to) else {
+                            continue;
+                        };
+                        at
+                    } else {
+                        self.now.plus_millis(SEGMENT_LATENCY_MS)
+                    };
                     let bytes = bytes.clone();
                     self.datagrams.insert(
                         (arrival, self.next_event),
@@ -1945,7 +1979,18 @@ impl Sim {
             Some((to, _)) if self.distrusted.contains(&pair(from, to)) => {
                 self.dial_failed(from, target, DialFailure::Untrusted);
             }
-            Some((to, medium)) => self.admit(from, to, peer, medium),
+            Some((to, medium)) => {
+                if self
+                    .media
+                    .get_mut(medium)
+                    .and_then(|m| m.radio.as_mut())
+                    .is_some_and(|radio| !radio.handshake(from, to))
+                {
+                    self.dial_failed(from, target, DialFailure::Unreachable);
+                } else {
+                    self.admit(from, to, peer, medium);
+                }
+            }
         }
     }
 
@@ -2197,7 +2242,20 @@ impl Sim {
         let Some(l) = self.links.get_mut(&frame.link) else {
             return;
         };
-        let earliest = sent.plus_millis(l.latency_ms);
+        let earliest = if let Some(radio) =
+            l.medium.and_then(|m| self.media.get_mut(m)?.radio.as_mut())
+        {
+            let Some(from) = l.other(frame.to) else {
+                return;
+            };
+            let Some(at) = radio.frame(sent, from, frame.to, frame.bytes.len(), frame.application)
+            else {
+                return;
+            };
+            at
+        } else {
+            sent.plus_millis(l.latency_ms)
+        };
         let last = if frame.to == l.a {
             &mut l.last_arrival_at_a
         } else {

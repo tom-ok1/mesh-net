@@ -43,6 +43,7 @@ impl fmt::Debug for Signature {
 pub struct NeighborList {
     ids: Vec<NodeId>,
     count: u16,
+    degraded: Vec<u8>,
 }
 
 impl NeighborList {
@@ -54,15 +55,52 @@ impl NeighborList {
             .ok()
             .filter(|count| usize::from(*count) <= MAX_NEIGHBORS)
             .ok_or_else(|| CapacityError::new("neighbor list", ids.len(), MAX_NEIGHBORS))?;
-        Ok(Self { ids, count })
+        Ok(Self {
+            ids,
+            count,
+            degraded: Vec::new(),
+        })
     }
 
-    pub(crate) fn from_canonical(ids: Vec<NodeId>, count: u16) -> Self {
-        Self { ids, count }
+    pub(crate) const DEGRADATION_FLAG: u16 = 1 << 15;
+
+    pub(crate) fn from_canonical(ids: Vec<NodeId>, count: u16, degraded: Vec<u8>) -> Self {
+        Self {
+            ids,
+            count,
+            degraded,
+        }
     }
 
     pub(crate) fn wire_count(&self) -> u16 {
-        self.count
+        if self.degraded.is_empty() {
+            self.count
+        } else {
+            self.count | Self::DEGRADATION_FLAG
+        }
+    }
+
+    pub(crate) fn mask(&self) -> &[u8] {
+        &self.degraded
+    }
+
+    pub fn mark_degraded(&mut self, id: NodeId) {
+        if let Ok(i) = self.ids.binary_search(&id) {
+            self.degraded.resize(self.ids.len().div_ceil(8), 0);
+            if let Some(byte) = self.degraded.get_mut(i / 8) {
+                *byte |= 1 << (i % 8);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn degraded(&self, id: NodeId) -> bool {
+        !self.degraded.is_empty()
+            && self.ids.binary_search(&id).is_ok_and(|i| {
+                self.degraded
+                    .get(i / 8)
+                    .is_some_and(|byte| byte & (1 << (i % 8)) != 0)
+            })
     }
 
     #[must_use]

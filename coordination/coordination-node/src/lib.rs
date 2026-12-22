@@ -23,7 +23,7 @@ use coordination_proto::{AgentSessionId, Engine, Output, Report};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
     MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
-    RecordTextError, RuntimeConfig, StartError, public_key,
+    RecordTextError, RuntimeConfig, StartError, Topology, public_key,
 };
 use model::IncomingEvent as MessagingEvent;
 pub use model::{

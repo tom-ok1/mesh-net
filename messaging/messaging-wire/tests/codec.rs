@@ -61,7 +61,12 @@ fn lsa_frame(neighbors: Vec<NodeId>) -> Result<Frame, CapacityError> {
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
-    let hello = any::<bool>().prop_map(|heard| Frame::Hello(Hello { heard }));
+    let hello = any::<bool>().prop_map(|heard| {
+        Frame::Hello(Hello {
+            heard,
+            release: false,
+        })
+    });
     let lsa = (
         any::<u32>(),
         node_id(),
@@ -257,7 +262,11 @@ proptest! {
 
 #[test]
 fn unsupported_version_is_rejected() {
-    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
+    let mut bytes = Frame::Hello(Hello {
+        heard: false,
+        release: false,
+    })
+    .encode();
     bytes[0] = 7;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
@@ -283,7 +292,10 @@ fn a_version_5_frame_is_rejected_the_lsa_that_wrote_its_nodes_in_32_bytes_includ
         DecodeErrorKind::UnsupportedVersion(5)
     );
     for f in [
-        Frame::Hello(Hello { heard: true }),
+        Frame::Hello(Hello {
+            heard: true,
+            release: false,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -316,7 +328,10 @@ fn a_version_4_frame_is_rejected_the_hello_that_named_its_nodes_included() {
 #[test]
 fn a_version_3_frame_is_rejected_every_kind_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            release: false,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -335,7 +350,10 @@ fn a_version_3_frame_is_rejected_every_kind_included() {
 #[test]
 fn a_version_2_frame_is_rejected_hello_and_data_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            release: false,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
         golden_notification().unwrap(),
@@ -357,7 +375,10 @@ fn a_version_2_frame_is_rejected_hello_and_data_included() {
 #[test]
 fn a_version_1_frame_is_rejected_hello_included() {
     for f in [
-        Frame::Hello(Hello { heard: false }),
+        Frame::Hello(Hello {
+            heard: false,
+            release: false,
+        }),
         golden_lsa().unwrap(),
         golden_publish().unwrap(),
     ] {
@@ -393,7 +414,11 @@ fn unknown_kind_is_rejected() {
 
 #[test]
 fn invalid_heard_flag_is_rejected() {
-    let mut bytes = Frame::Hello(Hello { heard: false }).encode();
+    let mut bytes = Frame::Hello(Hello {
+        heard: false,
+        release: false,
+    })
+    .encode();
     bytes[2] = 2;
     assert_eq!(
         Frame::decode(&bytes).unwrap_err().kind(),
@@ -645,13 +670,27 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn hello_matches_the_adr_layout() {
-    let f = Frame::Hello(Hello { heard: true });
+    let f = Frame::Hello(Hello {
+        heard: true,
+        release: false,
+    });
     let golden = [6, 1, 1];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 
-    let f = Frame::Hello(Hello { heard: false });
+    let f = Frame::Hello(Hello {
+        heard: false,
+        release: false,
+    });
     let golden = [6, 1, 0];
+    assert_eq!(f.encode(), golden);
+    assert_eq!(Frame::decode(&golden).unwrap(), f);
+
+    let f = Frame::Hello(Hello {
+        heard: true,
+        release: true,
+    });
+    let golden = [6, 1, 3];
     assert_eq!(f.encode(), golden);
     assert_eq!(Frame::decode(&golden).unwrap(), f);
 }
@@ -659,7 +698,15 @@ fn hello_matches_the_adr_layout() {
 #[test]
 fn a_hello_is_three_bytes_and_names_no_node() {
     for heard in [false, true] {
-        assert_eq!(Frame::Hello(Hello { heard }).encode().len(), 3);
+        assert_eq!(
+            Frame::Hello(Hello {
+                heard,
+                release: false
+            })
+            .encode()
+            .len(),
+            3
+        );
     }
     let with_a_node = cat(&[&[6, 1, 1], &[0xbb; 2]]);
     assert!(Frame::decode(&with_a_node).is_err());
@@ -1095,7 +1142,13 @@ fn limits_match_the_adr() {
 
 #[test]
 fn oversized_non_data_frames_are_rejected_as_too_long() {
-    for f in [Frame::Hello(Hello { heard: false }), golden_lsa().unwrap()] {
+    for f in [
+        Frame::Hello(Hello {
+            heard: false,
+            release: false,
+        }),
+        golden_lsa().unwrap(),
+    ] {
         let mut bytes = f.encode();
         bytes.resize(MAX_FRAME_LEN + 1, 0);
         assert_eq!(
@@ -1187,4 +1240,82 @@ fn an_lsa_request_cut_short_or_with_a_trailing_byte_is_rejected() {
         Frame::decode(&longer).unwrap_err().kind(),
         DecodeErrorKind::TrailingBytes
     );
+}
+
+#[test]
+fn quality_bits_are_canonical_and_follow_sorted_neighbors() {
+    let Frame::Lsa(mut lsa) = lsa_frame((1..=9).rev().map(id).collect()).unwrap() else {
+        unreachable!()
+    };
+    lsa.body.neighbors.mark_degraded(id(2));
+    lsa.body.neighbors.mark_degraded(id(9));
+    assert!(lsa.body.neighbors.degraded(id(2)));
+    assert!(!lsa.body.neighbors.degraded(id(1)));
+    let frame = Frame::Lsa(lsa);
+    let mut bytes = frame.encode();
+    assert_eq!(Frame::decode(&bytes), Ok(frame));
+    let offset = NEIGHBORS_AT + 18;
+    assert_eq!(&bytes[offset..offset + 2], &[2, 1]);
+    bytes[offset + 1] = 2;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::NeighborsNotCanonical
+    );
+    bytes[offset] = 0;
+    bytes[offset + 1] = 0;
+    assert_eq!(
+        Frame::decode(&bytes).unwrap_err().kind(),
+        DecodeErrorKind::NeighborsNotCanonical
+    );
+}
+
+#[test]
+fn largest_quality_map_fits_and_truncation_is_rejected() {
+    let ns: Vec<_> = (0..MAX_NEIGHBORS)
+        .map(|i| NodeId::from_raw(u16::try_from(i).unwrap()))
+        .collect();
+    let Frame::Lsa(mut lsa) = lsa_frame(ns.clone()).unwrap() else {
+        unreachable!()
+    };
+    lsa.body.subscriptions = Subscriptions::new(longest_patterns().unwrap()).unwrap();
+    for node in ns {
+        lsa.body.neighbors.mark_degraded(node);
+    }
+    let f = Frame::Lsa(lsa);
+    let bytes = f.encode();
+    assert_eq!(bytes.len(), 6363 + MAX_NEIGHBORS.div_ceil(8));
+    assert!(bytes.len() <= MAX_FRAME_LEN);
+    assert_eq!(Frame::decode(&bytes), Ok(f));
+    for n in 0..MAX_NEIGHBORS.div_ceil(8) {
+        let cut = NEIGHBORS_AT + MAX_NEIGHBORS * NodeId::LEN + n;
+        assert_eq!(
+            Frame::decode(&bytes[..cut]).unwrap_err().kind(),
+            DecodeErrorKind::Truncated
+        );
+    }
+    let mut too_many = bytes.clone();
+    let invalid = u16::try_from(MAX_NEIGHBORS + 1).unwrap() | (1 << 15);
+    too_many[NEIGHBORS_AT - 2..NEIGHBORS_AT].copy_from_slice(&invalid.to_be_bytes());
+    assert_eq!(
+        Frame::decode(&too_many).unwrap_err().kind(),
+        DecodeErrorKind::TooManyNeighbors
+    );
+}
+
+proptest! {
+    #[test]
+    fn marked_neighbors_survive_canonicalization(pairs in proptest::collection::vec((node_id(),any::<bool>()),0..100)){
+        let ns=pairs.iter().map(|(id,_)|*id).collect();
+        let Frame::Lsa(mut lsa)=lsa_frame(ns).unwrap() else {unreachable!()};
+        let degraded:std::collections::BTreeSet<_>=pairs.iter().filter_map(|(id,b)| b.then_some(*id)).collect();
+        for &id in &degraded {
+            lsa.body.neighbors.mark_degraded(id);
+        }
+        let bytes=Frame::Lsa(lsa).encode();
+        let Frame::Lsa(decoded)=Frame::decode(&bytes).unwrap() else {unreachable!()};
+        for (id,_) in pairs{
+            prop_assert_eq!(decoded.body.neighbors.degraded(id),degraded.contains(&id));
+        }
+        prop_assert_eq!(Frame::Lsa(decoded).encode(),bytes);
+    }
 }
