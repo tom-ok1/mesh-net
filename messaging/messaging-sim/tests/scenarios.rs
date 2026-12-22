@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, LinkId};
-use messaging_sim::{Event, Preference, Sim, SplitMix64, Violation};
+use messaging_sim::{Event, MediumKind, Network, PeeringConfig, Sim, SplitMix64, Violation};
 use messaging_wire::{Frame, NeighborList, NodeId, Pattern, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -889,16 +889,24 @@ fn equal_cost_paths_prefer_the_lowest_next_hop_id() -> Result<(), String> {
     Ok(())
 }
 
-/// Of two links between the same two nodes, the one of the higher preference carries
+/// Two nodes and a network of cost 1 beside the default one of cost 10.
+fn beside_a_cheap_network(seed: u64) -> TestResult<(Sim, Network)> {
+    let cheap = Network::new("cheap", 1, MediumKind::Cable)?;
+    let peering = PeeringConfig::default();
+    let sim = Sim::with_fleet(seed, 2, FAST, peering, std::slice::from_ref(&cheap))?;
+    Ok((sim, cheap))
+}
+
+/// Of two links between the same two nodes, the one on the cheaper network carries
 /// what each node sends the other, though it was connected second; when it is cut,
 /// the other carries it at once.
 #[test]
-fn of_two_links_between_two_nodes_the_one_of_the_higher_preference_is_their_next_hop()
+fn of_two_links_between_two_nodes_the_one_on_the_cheaper_network_is_their_next_hop()
 -> Result<(), String> {
     for seed in SEEDS {
-        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        let (mut sim, cheap) = at(seed, beside_a_cheap_network(seed))?;
         let plain = sim.connect(0, 1);
-        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        let preferred = sim.connect_on(0, 1, cheap.name);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         let zero = sim.id(0).ok_or("no node 0")?;
         let one = sim.id(1).ok_or("no node 1")?;
@@ -918,15 +926,14 @@ fn of_two_links_between_two_nodes_the_one_of_the_higher_preference_is_their_next
 }
 
 /// A node revived while both its links to its peer stay up, as one that restarts in
-/// place, takes each back at the preference it had: the preferred link carries what it
-/// sends, though it takes the other first.
+/// place, dials each again: the link on the cheaper network carries what it sends,
+/// though it dials the other first.
 #[test]
-fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_preferences() -> Result<(), String>
-{
+fn a_node_revived_while_its_links_are_up_takes_them_back_at_their_costs() -> Result<(), String> {
     for seed in SEEDS {
-        let mut sim = at(seed, Sim::new(seed, 2, FAST))?;
+        let (mut sim, cheap) = at(seed, beside_a_cheap_network(seed))?;
         sim.connect(0, 1);
-        let preferred = sim.connect_with_preference(0, 1, Preference::from_raw(1));
+        let preferred = sim.connect_on(0, 1, cheap.name);
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
         at(seed, sim.revive(1))?;
         at(seed, settled_ok(&mut sim, SETTLE_MS))?;
@@ -1014,6 +1021,9 @@ fn link_disconnected_while_silent_stays_down_after_unsilence() {
     );
 }
 
+/// Longer than the 3 s after which a dial into silence sends its first packet again.
+const DIAL_REPEATED_WITHIN_MS: u64 = 3_500;
+
 #[test]
 fn link_closed_while_silent_is_redialed_after_unsilence() {
     let mut sim = Sim::new(0, 2, FAST).unwrap();
@@ -1023,7 +1033,7 @@ fn link_closed_while_silent_is_redialed_after_unsilence() {
     sim.run_for(1_000).unwrap();
     assert!(sim.node(0).unwrap().adjacent_peers().is_empty());
     sim.unsilence(link);
-    sim.run_for(1_000).unwrap();
+    sim.run_for(DIAL_REPEATED_WITHIN_MS).unwrap();
     assert!(
         sim.node(0)
             .unwrap()

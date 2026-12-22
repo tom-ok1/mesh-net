@@ -1,28 +1,34 @@
+mod checks;
+mod link;
 mod network;
 mod radio;
-pub use radio::{Reception, Traffic};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 
 pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_proto::{
-    AttachmentId, Core, CoreConfig, CoreOutput, Dial, DialFailure, DialTarget, LaneIndex, LinkKind,
-    Sending, StaticId,
+    AttachmentId, Core, CoreConfig, CoreOutput, DialFailure, DialTarget, LinkKind, StaticId,
 };
 pub use messaging_proto::{
     ChannelId, Config, Cost, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
     LinkId, MessageClass, MessageError, NetworkName, PeeringConfig, PublishDrop, RequestError,
     RequestId, ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
 };
-use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
+use messaging_wire::{Frame, MeshId, NodeId, Pattern, Payload, Topic};
+
+pub use link::Crossing;
+use link::{InFlight, Sender, SimLink, Uplink, WireId};
+use network::{Dialing, Medium, Static, attachment_of, medium_of};
+pub use network::{Load, MediumKind, Network, Path};
+pub use radio::{Reception, Traffic};
 
 const MAX_EVENTS_PER_INSTANT: u64 = 1_000_000;
 const EVENTS_PER_NODE_MS: u64 = 1;
 const EVENT_BUDGET_SLACK_MS: u64 = 1_000;
 const SEGMENT_LATENCY_MS: u64 = 2;
-const DIAL_MS: u64 = 5;
 const NEVER: Time = Time::from_millis(u64::MAX);
 const RUN_STREAM: u64 = 0x7275_6e73_7275_6e73;
 const NUMBER_STREAM: u64 = 0x6e75_6d62_6572_7321;
@@ -48,119 +54,58 @@ impl fmt::Display for Violation {
 
 impl std::error::Error for Violation {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediumKind {
-    Switched,
-    Radio,
-    Routed,
-}
-
-#[derive(Debug, Clone)]
-struct Medium {
-    radio: Option<radio::Radio>,
-    latency_ms: Option<u64>,
-    silent: bool,
-    kind: MediumKind,
-    attached: BTreeSet<usize>,
-    network: NetworkName,
-    in_range: BTreeSet<(usize, usize)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Dialed,
-    Fixture {
-        statics: [Option<StaticId>; 2],
-        cut: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct WireId(LinkId);
-
-#[derive(Debug, Clone, Copy)]
-struct SimLink {
-    a: usize,
-    b: usize,
-    latency_ms: u64,
-    up: bool,
-    epoch: u64,
-    silent: bool,
-    origin: Origin,
-    medium: Option<usize>,
-    network: NetworkName,
-    ends: [Option<LinkId>; 2],
-    last_arrival_at_a: Time,
-    last_arrival_at_b: Time,
-}
-
-impl SimLink {
-    fn usable(&self) -> bool {
-        self.up && !self.silent
-    }
-
-    fn side(&self, end: usize) -> Option<usize> {
-        if end == self.a {
-            Some(0)
-        } else if end == self.b {
-            Some(1)
-        } else {
-            None
-        }
-    }
-
-    fn local_at(&self, end: usize) -> Option<LinkId> {
-        self.side(end)
-            .and_then(|side| self.ends.get(side).copied().flatten())
-    }
-
-    fn other(&self, from: usize) -> Option<usize> {
-        if from == self.a {
-            Some(self.b)
-        } else if from == self.b {
-            Some(self.a)
-        } else {
-            None
-        }
-    }
-
-    fn static_at(&self, end: usize) -> Option<StaticId> {
-        match self.origin {
-            Origin::Fixture {
-                statics: [at_a, _], ..
-            } if end == self.a => at_a,
-            Origin::Fixture {
-                statics: [_, at_b], ..
-            } if end == self.b => at_b,
-            Origin::Fixture { .. } | Origin::Dialed => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Datagram {
     Announce {
+        from: usize,
         to: usize,
         attachment: AttachmentId,
         bytes: Vec<u8>,
     },
-    Dial {
+    Dial(Dialing),
+    Accept {
+        to: usize,
+        medium: usize,
+        dialing: Dialing,
+    },
+    Answer {
+        link: WireId,
+        dialing: Dialing,
+    },
+    OwnAnswer {
         from: usize,
-        dial: Dial,
+        medium: usize,
+        target: DialTarget,
+    },
+    DialFailed {
+        from: usize,
+        target: DialTarget,
+        why: DialFailure,
+    },
+    Closed {
+        to: usize,
+        link: WireId,
+        local: LinkId,
     },
     Expire {
         link: WireId,
         epoch: u64,
     },
-    Data {
-        to: usize,
-        link: WireId,
-        bytes: Vec<u8>,
-    },
-    Free {
-        from: usize,
-        link: WireId,
-    },
+    Held(InFlight),
+    Free(Uplink),
+}
+
+impl Datagram {
+    fn is_of(&self, node: usize) -> bool {
+        match self {
+            Self::Announce { to, .. } | Self::Closed { to, .. } => *to == node,
+            Self::Dial(dialing) | Self::Answer { dialing, .. } => dialing.from == node,
+            Self::OwnAnswer { from, .. } | Self::DialFailed { from, .. } => *from == node,
+            Self::Held(frame) => frame.to == node,
+            Self::Free(uplink) => uplink.from() == node,
+            Self::Accept { .. } | Self::Expire { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,70 +143,6 @@ impl fmt::Debug for DataFaultHook {
     }
 }
 
-#[derive(Debug, Clone)]
-struct InFlight {
-    to: usize,
-    link: WireId,
-    bytes: Vec<u8>,
-    application: bool,
-}
-
-#[derive(Debug)]
-struct OnAir {
-    seq: u64,
-    micro_bytes_left: u64,
-    frame: Option<InFlight>,
-    sending: Sending,
-}
-
-#[derive(Debug, Default)]
-struct Sender {
-    since_us: u64,
-    on_air: BTreeMap<LaneIndex, OnAir>,
-    wake: Option<Time>,
-}
-
-impl Sender {
-    fn next_done_us(&self, rate: NonZeroU64) -> Option<u64> {
-        let sharing = u64::try_from(self.on_air.len()).unwrap_or(u64::MAX);
-        self.on_air
-            .values()
-            .map(|f| {
-                f.micro_bytes_left
-                    .saturating_mul(sharing)
-                    .div_ceil(rate.get())
-            })
-            .min()
-            .map(|us| self.since_us.saturating_add(us))
-    }
-
-    fn advance(&mut self, to_us: u64, rate: NonZeroU64) -> Vec<OnAir> {
-        let elapsed_us = u128::from(to_us.saturating_sub(self.since_us));
-        let sharing = u128::try_from(self.on_air.len()).unwrap_or(u128::MAX);
-        let crossed = (elapsed_us.saturating_mul(u128::from(rate.get())))
-            .checked_div(sharing)
-            .map_or(0, |micro_bytes| {
-                u64::try_from(micro_bytes).unwrap_or(u64::MAX)
-            });
-        for f in self.on_air.values_mut() {
-            f.micro_bytes_left = f.micro_bytes_left.saturating_sub(crossed);
-        }
-        self.since_us = self.since_us.max(to_us);
-        let (done, on_air): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.on_air)
-            .into_iter()
-            .partition(|(_, f)| f.micro_bytes_left == 0);
-        self.on_air = on_air;
-        done.into_values().collect()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Cargo {
-    Control,
-    Publish(NodeId, u64),
-    Data { originated: bool },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Arrival {
@@ -287,6 +168,9 @@ impl Arrival {
 #[derive(Debug)]
 struct SimNode {
     open_wires: BTreeSet<WireId>,
+    statics: BTreeMap<StaticId, Static>,
+    costs: BTreeMap<NetworkName, Cost>,
+    dials_off_network: u64,
     seed: [u8; 32],
     id: NodeId,
     core: Core,
@@ -302,8 +186,16 @@ struct SimNode {
     diagnostics: Vec<(Time, Diagnostic)>,
 }
 
+#[derive(Debug, Clone)]
+struct FleetNetwork {
+    name: NetworkName,
+    cost: Cost,
+    seeds: Vec<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct Sim {
+    seed: u64,
     now: Time,
     config: Config,
     trusted: Membership,
@@ -312,12 +204,13 @@ pub struct Sim {
     links: BTreeMap<WireId, SimLink>,
     wires: BTreeMap<(usize, LinkId), WireId>,
     next_link: u64,
+    links_opened: u64,
     in_flight: BTreeMap<(Time, u64), InFlight>,
     datagrams: BTreeMap<(Time, u64), Datagram>,
     peering_config: PeeringConfig,
     peering_rng: SplitMix64,
     media: Vec<Medium>,
-    networks: BTreeMap<NetworkName, Cost>,
+    fleet: Vec<FleetNetwork>,
     blocked: BTreeSet<(usize, usize)>,
     distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
@@ -328,13 +221,14 @@ pub struct Sim {
     publish_transmissions: u64,
     data_originations: u64,
     data_transmissions: u64,
-    data_over: BTreeMap<Option<usize>, u64>,
+    crossings: Option<Vec<Crossing>>,
+    broken: Option<Violation>,
     transmissions: BTreeMap<(NodeId, u64), Vec<(usize, usize)>>,
     timers: BTreeSet<(Time, usize)>,
     rng: SplitMix64,
     data_fault: Option<DataFaultHook>,
     rates: BTreeMap<WireId, NonZeroU64>,
-    senders: BTreeMap<(WireId, usize), Sender>,
+    senders: BTreeMap<Uplink, Sender>,
 }
 
 impl Sim {
@@ -374,6 +268,9 @@ impl Sim {
                 )?;
                 Ok(SimNode {
                     open_wires: BTreeSet::new(),
+                    statics: BTreeMap::new(),
+                    costs: BTreeMap::new(),
+                    dials_off_network: 0,
                     seed,
                     id,
                     timer: core.poll_timeout(),
@@ -393,6 +290,7 @@ impl Sim {
         let timers = nodes.iter().map(|node| node.timer).zip(0..).collect();
         let index_of = nodes.iter().map(|node| node.id).zip(0..).collect();
         Ok(Self {
+            seed,
             now: Time::ZERO,
             config,
             trusted,
@@ -401,12 +299,13 @@ impl Sim {
             links: BTreeMap::new(),
             wires: BTreeMap::new(),
             next_link: 0,
+            links_opened: 0,
             in_flight: BTreeMap::new(),
             datagrams: BTreeMap::new(),
             peering_config,
             peering_rng,
             media: Vec::new(),
-            networks: BTreeMap::new(),
+            fleet: Vec::new(),
             blocked: BTreeSet::new(),
             distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
@@ -417,7 +316,8 @@ impl Sim {
             publish_transmissions: 0,
             data_originations: 0,
             data_transmissions: 0,
-            data_over: BTreeMap::new(),
+            crossings: None,
+            broken: None,
             transmissions: BTreeMap::new(),
             timers,
             rng,
@@ -433,8 +333,31 @@ impl Sim {
         config: Config,
         peering: PeeringConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_fleet(seed, n, config, peering, &[])
+    }
+
+    pub fn with_fleet(
+        seed: u64,
+        n: usize,
+        config: Config,
+        peering: PeeringConfig,
+        networks: &[Network],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut sim = Self::new(seed, n, config)?;
         sim.peering_config = peering;
+        for network in networks {
+            let medium = sim.new_medium(network.name, network.kind);
+            let seeds = network
+                .seeds
+                .iter()
+                .filter_map(|node| sim.address(*node, medium))
+                .collect();
+            sim.fleet.push(FleetNetwork {
+                name: network.name,
+                cost: network.cost,
+                seeds,
+            });
+        }
         let started_ms = wall_clock_ms(sim.now);
         for i in 0..n {
             let Some(run) = sim.run(i) else {
@@ -444,6 +367,16 @@ impl Sim {
             sim.drain(i);
         }
         Ok(sim)
+    }
+
+    pub fn set_cost(&mut self, network: NetworkName, cost: Cost) {
+        for listed in self
+            .fleet
+            .iter_mut()
+            .filter(|listed| listed.name == network)
+        {
+            listed.cost = cost;
+        }
     }
 
     pub fn on_segment(
@@ -465,16 +398,7 @@ impl Sim {
     }
 
     pub fn add_network(&mut self, network: NetworkName, kind: MediumKind) -> usize {
-        self.media.push(Medium {
-            radio: None,
-            latency_ms: None,
-            silent: false,
-            kind,
-            attached: BTreeSet::new(),
-            network,
-            in_range: BTreeSet::new(),
-        });
-        self.media.len().saturating_sub(1)
+        self.new_medium(network, kind)
     }
 
     pub fn attach(&mut self, node: usize, medium: usize) {
@@ -488,14 +412,13 @@ impl Sim {
             return;
         }
         let network = m.network;
+        let addresses = m.addresses(node);
         if self.is_running(node) {
             let now = self.now;
-            if let (Some(core), Some(attachment), Some(addrs)) = (
-                self.core_mut(node),
-                attachment_of(medium),
-                node_addrs(node, medium),
-            ) {
-                core.attachment_up(now, attachment, network, addrs, AddrList::default());
+            if let (Some(core), Some(attachment), Some((addrs, routable))) =
+                (self.core_mut(node), attachment_of(medium), addresses)
+            {
+                core.attachment_up(now, attachment, network, addrs, routable);
             }
             self.drain(node);
         }
@@ -539,12 +462,7 @@ impl Sim {
 
     #[must_use]
     pub fn hears(&self, medium: usize, a: usize, b: usize) -> bool {
-        a != b
-            && self.media.get(medium).is_some_and(|m| {
-                m.attached.contains(&a)
-                    && m.attached.contains(&b)
-                    && m.carries_unicast(m.in_range.contains(&pair(a, b)))
-            })
+        a != b && self.media.get(medium).is_some_and(|m| m.carries(a, b))
     }
 
     pub fn block_unicast(&mut self, a: usize, b: usize) {
@@ -561,40 +479,6 @@ impl Sim {
 
     pub fn trust(&mut self, a: usize, b: usize) {
         self.distrusted.remove(&pair(a, b));
-    }
-
-    pub fn set_link_rate(&mut self, link: LinkId, bytes_per_second: Option<NonZeroU64>) {
-        let link = WireId(link);
-        let ends: Vec<usize> = self
-            .senders
-            .keys()
-            .filter(|(id, _)| *id == link)
-            .map(|(_, end)| *end)
-            .collect();
-        if let Some(old) = self.rates.get(&link).copied() {
-            let until_us = if bytes_per_second.is_some() {
-                self.now.as_millis().saturating_mul(1_000)
-            } else {
-                u64::MAX
-            };
-            for end in &ends {
-                self.cross(*end, link, old, until_us);
-            }
-        }
-        if let Some(rate) = bytes_per_second {
-            self.rates.insert(link, rate);
-            for end in ends {
-                self.drain(end);
-            }
-            return;
-        }
-        self.rates.remove(&link);
-        self.senders.retain(|(id, _), _| *id != link);
-        if let Some(l) = self.links.get(&link).copied() {
-            for end in [l.a, l.b] {
-                self.drain(end);
-            }
-        }
     }
 
     pub fn set_link_lifetime(&mut self, a: usize, b: usize, lifetime_ms: Option<u64>) {
@@ -622,7 +506,7 @@ impl Sim {
     }
 
     #[must_use]
-    pub fn links_between(&self, a: usize, b: usize) -> Vec<(LinkId, Option<usize>)> {
+    pub fn links_between(&self, a: usize, b: usize) -> Vec<(LinkId, usize)> {
         self.links
             .iter()
             .filter(|(_, l)| self.carries(l) && l.other(a) == Some(b))
@@ -645,24 +529,43 @@ impl Sim {
     }
 
     pub fn crash(&mut self, i: usize) {
+        for (link, _) in self.stop(i) {
+            if let Some(l) = self.links.get_mut(&link) {
+                l.mark_cut(true);
+            }
+            if let Some(other) = self.links.get(&link).and_then(|l| l.other(i)) {
+                self.hang_up(link, other);
+            }
+        }
+    }
+
+    pub fn lose_power(&mut self, i: usize) {
+        self.stop(i);
+    }
+
+    fn stop(&mut self, i: usize) -> Vec<(WireId, LinkId)> {
+        let ended = self.leave_all(i);
         if let Some(node) = self.nodes.get_mut(i) {
             node.alive = false;
         }
-        let attached: Vec<WireId> = self
-            .links
-            .iter()
-            .filter(|(_, l)| l.up && l.other(i).is_some())
-            .map(|(id, _)| *id)
-            .collect();
-        for link in attached {
-            self.cut(link);
-        }
-        self.datagrams.retain(|_, d| match d {
-            Datagram::Announce { to, .. } | Datagram::Data { to, .. } => *to != i,
-            Datagram::Dial { from, .. } | Datagram::Free { from, .. } => *from != i,
-            Datagram::Expire { .. } => true,
-        });
+        self.datagrams.retain(|_, datagram| !datagram.is_of(i));
         self.refresh_timer(i);
+        ended
+    }
+
+    fn leave_all(&mut self, i: usize) -> Vec<(WireId, LinkId)> {
+        for l in self.links.values_mut().filter(|l| l.a == i) {
+            l.opening = false;
+        }
+        let held: Vec<WireId> = self
+            .nodes
+            .get(i)
+            .into_iter()
+            .flat_map(|node| node.open_wires.iter().copied())
+            .collect();
+        held.into_iter()
+            .filter_map(|link| Some((link, self.leave(link, i)?)))
+            .collect()
     }
 
     pub fn revive(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -701,84 +604,6 @@ impl Sim {
             node.alive = true;
         }
         self.drain(i);
-        Ok(())
-    }
-
-    pub fn check_links_maximal(&self) -> Result<(), Violation> {
-        let n = self.nodes.len();
-        let mut pairs: BTreeMap<(usize, usize), Vec<&SimLink>> = BTreeMap::new();
-        let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-        let mut static_peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-        for l in self.links.values().filter(|l| l.usable()) {
-            let (a, b) = (l.a, l.b);
-            let between = pairs.entry(pair(a, b)).or_default();
-            let ranks = |l: &SimLink| self.cost(l.network);
-            if let Some(other) = between
-                .iter()
-                .find(|other| other.medium == l.medium || ranks(other) == ranks(l))
-            {
-                return Err(Violation(format!(
-                    "two links between {a} and {b}, on media {:?} and {:?}, which their ends \
-                     prefer as {:?} and {:?}",
-                    other.medium,
-                    l.medium,
-                    ranks(other),
-                    ranks(l)
-                )));
-            }
-            between.push(l);
-            if let Some(m) = l.medium {
-                if !self.hears(m, a, b) {
-                    return Err(Violation(format!(
-                        "link between {a} and {b} on medium {m}, where they do not hear each other"
-                    )));
-                }
-                if self.blocked.contains(&pair(a, b)) {
-                    return Err(Violation(format!(
-                        "link between {a} and {b} whose unicast is blocked"
-                    )));
-                }
-            }
-            for (end, peer) in [(a, b), (b, a)] {
-                if let Some(set) = peers.get_mut(end) {
-                    set.insert(peer);
-                }
-                if matches!(l.origin, Origin::Fixture { .. })
-                    && let Some(set) = static_peers.get_mut(end)
-                {
-                    set.insert(peer);
-                }
-            }
-        }
-        let max = self.peering_config.max_neighbors;
-        let count = |i: usize| peers.get(i).map_or(0, BTreeSet::len);
-        for i in (0..n).filter(|i| self.is_running(*i)) {
-            let statics = static_peers.get(i).map_or(0, BTreeSet::len);
-            if count(i) > max + statics {
-                return Err(Violation(format!(
-                    "node {i} links to {} peers, limit {max} plus {statics} static",
-                    count(i)
-                )));
-            }
-        }
-        for a in (0..n).filter(|i| self.is_running(*i) && count(*i) < max) {
-            for b in (a + 1..n).filter(|i| self.is_running(*i) && count(*i) < max) {
-                if pairs.contains_key(&(a, b))
-                    || self.blocked.contains(&(a, b))
-                    || self.lifetimes.contains_key(&(a, b))
-                {
-                    continue;
-                }
-                if let Some(m) = (0..self.media.len()).find(|m| self.hears(*m, a, b)) {
-                    return Err(Violation(format!(
-                        "{a} ({} peers) and {b} ({} peers) hear each other on medium {m} at {:?}, are below the limit {max} and unlinked",
-                        count(a),
-                        count(b),
-                        self.now
-                    )));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -863,134 +688,7 @@ impl Sim {
 
     #[must_use]
     pub fn links_created(&self) -> u64 {
-        self.next_link
-    }
-
-    pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        self.connect_on(a, b, NetworkName::DEFAULT)
-    }
-
-    pub fn connect_on(&mut self, a: usize, b: usize, network: NetworkName) -> LinkId {
-        let now = self.now;
-        let statics =
-            [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now, network)));
-        let link = self.new_link(
-            a,
-            b,
-            Origin::Fixture {
-                statics,
-                cut: false,
-            },
-            None,
-            network,
-        );
-        self.set_up(link);
-        link.0
-    }
-
-    fn new_link(
-        &mut self,
-        a: usize,
-        b: usize,
-        origin: Origin,
-        medium: Option<usize>,
-        network: NetworkName,
-    ) -> WireId {
-        let id = self.next_wire();
-        self.next_link += 1;
-        let drawn = 1 + self.rng.below(10);
-        let latency_ms = self.medium_latency(medium).unwrap_or(drawn);
-        self.links.insert(
-            id,
-            SimLink {
-                a,
-                b,
-                latency_ms,
-                up: false,
-                epoch: 0,
-                silent: false,
-                origin,
-                medium,
-                network,
-                ends: [None, None],
-                last_arrival_at_a: self.now,
-                last_arrival_at_b: self.now,
-            },
-        );
-        id
-    }
-
-    fn next_wire(&self) -> WireId {
-        WireId(LinkId::from_raw(self.next_link))
-    }
-
-    pub fn disconnect(&mut self, link: LinkId) {
-        self.cut(WireId(link));
-    }
-
-    fn cut(&mut self, link: WireId) {
-        if let Some(SimLink {
-            origin: Origin::Fixture { cut, .. },
-            ..
-        }) = self.links.get_mut(&link)
-        {
-            *cut = true;
-        }
-        self.take_down(link, None);
-    }
-
-    fn take_down(&mut self, link: WireId, closed_by: Option<usize>) {
-        let Some(l) = self.links.get_mut(&link) else {
-            return;
-        };
-        if !l.up {
-            return;
-        }
-        l.up = false;
-        let (a, b) = (l.a, l.b);
-        for end in [a, b] {
-            if let Some(node) = self.nodes.get_mut(end) {
-                node.open_wires.remove(&link);
-            }
-        }
-        let ends = std::mem::take(&mut l.ends);
-        self.in_flight.retain(|_, f| f.link != link);
-        self.senders.retain(|(id, _), _| *id != link);
-        let now = self.now;
-        for (end, local) in [a, b].into_iter().zip(ends) {
-            if closed_by == Some(end) {
-                continue;
-            }
-            if let (Some(core), Some(local)) = (self.core_mut(end), local) {
-                core.link_down(now, local);
-            }
-            self.drain(end);
-        }
-    }
-
-    fn close(&mut self, i: usize, local: LinkId) {
-        let Some(link) = self.wires.get(&(i, local)).copied() else {
-            return;
-        };
-        if self
-            .links
-            .get(&link)
-            .is_some_and(|l| l.local_at(i) == Some(local))
-        {
-            self.take_down(link, Some(i));
-        }
-    }
-
-    pub fn silence(&mut self, link: LinkId) {
-        if let Some(l) = self.links.get_mut(&WireId(link)) {
-            l.silent = true;
-        }
-    }
-
-    pub fn unsilence(&mut self, link: LinkId) {
-        if let Some(l) = self.links.get_mut(&WireId(link)) {
-            l.silent = false;
-        }
+        self.links_opened
     }
 
     #[must_use]
@@ -1006,6 +704,15 @@ impl Sim {
         }
         self.receive(to, WireId(link), bytes);
         self.drain(to);
+    }
+
+    fn after(&mut self, ms: u64, datagram: Datagram) {
+        self.at(self.now.plus_millis(ms), datagram);
+    }
+
+    fn at(&mut self, at: Time, datagram: Datagram) {
+        self.datagrams.insert((at, self.next_event), datagram);
+        self.next_event += 1;
     }
 
     fn receive(&mut self, to: usize, link: WireId, bytes: &[u8]) {
@@ -1038,22 +745,6 @@ impl Sim {
             "LSAs still in flight after {max_ms} ms at {:?}",
             self.now
         )))
-    }
-
-    pub fn reconnect(&mut self, link: LinkId) {
-        let link = WireId(link);
-        let Some(SimLink {
-            up,
-            origin: Origin::Fixture { cut, .. },
-            ..
-        }) = self.links.get_mut(&link)
-        else {
-            return;
-        };
-        *cut = false;
-        if !*up {
-            self.set_up(link);
-        }
     }
 
     pub fn restart(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -1385,6 +1076,9 @@ impl Sim {
             } else {
                 self.fire_timers();
             }
+            if let Some(broken) = self.broken.take() {
+                return Err(broken);
+            }
             if stop_at_event && self.nodes.iter().any(|node| node.waiting > 0) {
                 break;
             }
@@ -1392,233 +1086,8 @@ impl Sim {
         self.check_diagnostics()
     }
 
-    pub fn check_converged(&self) -> Result<(), Violation> {
-        for component in self.components() {
-            let expected: BTreeSet<NodeId> = component.iter().filter_map(|i| self.id(*i)).collect();
-            let mut reference: Option<(usize, BTreeMap<NodeId, u64>)> = None;
-            for &i in &component {
-                let Some(node) = self.node(i) else {
-                    continue;
-                };
-                let view: BTreeMap<NodeId, u64> =
-                    node.lsdb().map(|body| (body.origin, body.seq)).collect();
-                let origins: BTreeSet<NodeId> = view.keys().copied().collect();
-                if origins != expected {
-                    return Err(Violation(format!(
-                        "node {i} at {:?} knows {} origins, its component has {}",
-                        self.now,
-                        origins.len(),
-                        expected.len()
-                    )));
-                }
-                match &reference {
-                    None => reference = Some((i, view)),
-                    Some((j, other)) if *other != view => {
-                        return Err(Violation(format!(
-                            "nodes {j} and {i} hold different LSA seqs at {:?}",
-                            self.now
-                        )));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn check_routes(&self) -> Result<(), Violation> {
-        let n = self.nodes.len();
-        for src in (0..n).filter(|i| self.is_running(*i)) {
-            let distances = self.hop_distances(src);
-            for dst in (0..n).filter(|d| *d != src && self.is_running(*d)) {
-                let Some(dst_id) = self.id(dst) else {
-                    continue;
-                };
-                let Some(&expected) = distances.get(&dst) else {
-                    if self.node(src).and_then(|s| s.next_hop(&dst_id)).is_some() {
-                        return Err(Violation(format!("{src} has a route to unreachable {dst}")));
-                    }
-                    continue;
-                };
-                let mut at = src;
-                let mut hops = 0usize;
-                while at != dst {
-                    if hops > n {
-                        return Err(Violation(format!("loop routing {src} -> {dst}")));
-                    }
-                    let link = self.next_hop(at, &dst_id).ok_or_else(|| {
-                        Violation(format!("{at} has no route to {dst} (from {src})"))
-                    })?;
-                    at = self
-                        .links
-                        .get(&WireId(link))
-                        .filter(|l| self.carries(l))
-                        .and_then(|l| l.other(at))
-                        .ok_or_else(|| Violation(format!("{at} routes {dst} over a down link")))?;
-                    hops += 1;
-                }
-                if hops != expected {
-                    return Err(Violation(format!(
-                        "{src} -> {dst} takes {hops} hops, shortest is {expected}"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn components(&self) -> Vec<BTreeSet<usize>> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for start in (0..self.nodes.len()).filter(|i| self.is_running(*i)) {
-            if seen.contains(&start) {
-                continue;
-            }
-            let component: BTreeSet<usize> = self.hop_distances(start).into_keys().collect();
-            seen.extend(component.iter().copied());
-            out.push(component);
-        }
-        out
-    }
-
-    fn carries(&self, l: &SimLink) -> bool {
-        l.usable() && self.reaches(l)
-    }
-
-    fn reaches(&self, l: &SimLink) -> bool {
-        !self.blocked.contains(&pair(l.a, l.b)) && l.medium.is_none_or(|m| self.hears(m, l.a, l.b))
-    }
-
-    fn set_up(&mut self, link: WireId) {
-        let Some(l) = self.links.get(&link).copied() else {
-            return;
-        };
-        let attachment = l.medium.and_then(attachment_of);
-        let now = self.now;
-        let mut ends = [None, None];
-        for (slot, (end, peer)) in ends.iter_mut().zip([(l.a, l.b), (l.b, l.a)]) {
-            let (Some(index), Some(key)) = (l.static_at(end), self.key_of(peer)) else {
-                continue;
-            };
-            let Some(core) = self.core_mut(end) else {
-                continue;
-            };
-            let kind = LinkKind::Dialed(DialTarget::Static(index));
-            if let Ok((local, _)) = core.link_up(now, &key, attachment, l.network, kind) {
-                *slot = Some(local);
-            }
-        }
-        self.open(link, ends);
-    }
-
-    fn open(&mut self, link: WireId, ends: [Option<LinkId>; 2]) {
-        let Some((a, b)) = self.links.get(&link).map(|l| (l.a, l.b)) else {
-            return;
-        };
-        for (end, local) in [a, b].into_iter().zip(ends) {
-            if let Some(local) = local {
-                self.wires.insert((end, local), link);
-            }
-        }
-        let now = self.now;
-        let ([Some(_), Some(_)], Some(l)) = (ends, self.links.get_mut(&link)) else {
-            for (end, local) in [a, b].into_iter().zip(ends) {
-                if let (Some(core), Some(local)) = (self.core_mut(end), local) {
-                    core.link_down(now, local);
-                }
-            }
-            for end in [a, b] {
-                self.drain(end);
-            }
-            return;
-        };
-        l.up = true;
-        for end in [a, b] {
-            if let Some(node) = self.nodes.get_mut(end) {
-                node.open_wires.insert(link);
-            }
-        }
-        l.epoch += 1;
-        l.ends = ends;
-        l.last_arrival_at_a = now;
-        l.last_arrival_at_b = now;
-        let epoch = l.epoch;
-        if let Some(ms) = self.lifetimes.get(&pair(a, b)) {
-            self.datagrams.insert(
-                (now.plus_millis(*ms), self.next_event),
-                Datagram::Expire { link, epoch },
-            );
-            self.next_event += 1;
-        }
-        for end in [a, b] {
-            self.drain(end);
-        }
-    }
-
     fn key_of(&self, i: usize) -> Option<[u8; 32]> {
         self.nodes.get(i).map(|node| public_key(node.seed))
-    }
-
-    fn deliver_next(&mut self) {
-        let Some((_, frame)) = self.in_flight.pop_first() else {
-            return;
-        };
-        if !self.links.get(&frame.link).is_some_and(|l| self.reaches(l)) {
-            return;
-        }
-        match self.data_fault_of(frame.to, &frame.bytes) {
-            DataFault::Deliver => {}
-            DataFault::Drop => return,
-            DataFault::Duplicate(ms) => {
-                self.hold_data(frame.to, frame.link, frame.bytes.clone(), ms);
-            }
-            DataFault::Delay(ms) => {
-                self.hold_data(frame.to, frame.link, frame.bytes, ms);
-                return;
-            }
-        }
-        self.receive(frame.to, frame.link, &frame.bytes);
-        self.drain(frame.to);
-    }
-
-    fn data_fault_of(&mut self, to: usize, bytes: &[u8]) -> DataFault {
-        let Some(hook) = self.data_fault.as_mut() else {
-            return DataFault::Deliver;
-        };
-        let Ok(Frame::Data(data)) = Frame::decode(bytes) else {
-            return DataFault::Deliver;
-        };
-        if self.nodes.get(to).map(|node| node.id) != Some(data.dst) {
-            return DataFault::Deliver;
-        }
-        let class = match data.class {
-            Class::Notification => DataClass::Notification,
-            Class::Request { .. } => DataClass::Request,
-            Class::Response(_) => DataClass::Response,
-        };
-        (hook.0)(&DataArrival {
-            to,
-            claimed: data.src,
-            class,
-            channel: data.channel.map(|stamp| stamp.id),
-        })
-    }
-
-    fn hold_data(&mut self, to: usize, link: WireId, bytes: Vec<u8>, ms: u64) {
-        self.datagrams.insert(
-            (self.now.plus_millis(ms), self.next_event),
-            Datagram::Data { to, link, bytes },
-        );
-        self.next_event += 1;
-    }
-
-    fn link_at(&self, to: usize, came_on: WireId) -> Option<WireId> {
-        let up_at = |l: &SimLink| l.up && l.other(to).is_some();
-        if self.links.get(&came_on).is_some_and(up_at) {
-            return Some(came_on);
-        }
-        self.links.iter().find(|(_, l)| up_at(l)).map(|(id, _)| *id)
     }
 
     fn fire_timers(&mut self) {
@@ -1651,7 +1120,13 @@ impl Sim {
             }
             progressed |= self.take_outputs(i, &mut scheduled);
             for output in scheduled {
-                self.schedule(i, output);
+                match output {
+                    CoreOutput::Announce { attachment, bytes } => {
+                        self.announce(i, attachment, &bytes);
+                    }
+                    CoreOutput::Dial(dial) => self.dial(i, dial),
+                    CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) => {}
+                }
             }
             if !progressed {
                 break;
@@ -1701,122 +1176,6 @@ impl Sim {
         }
     }
 
-    fn feed(&mut self, i: usize, link: WireId) -> bool {
-        let Some(local) = self.links.get(&link).and_then(|l| l.local_at(i)) else {
-            return false;
-        };
-        let now = self.now;
-        let mut fed = false;
-        let Some(rate) = self.rates.get(&link).copied() else {
-            while let Some(on_air) = self.transmit(i, link, local) {
-                fed = true;
-                self.crossed(i, on_air, now);
-            }
-            return fed;
-        };
-        let now_us = now.as_millis().saturating_mul(1_000);
-        let tick_end_us = now_us.saturating_add(1_000);
-        self.cross(i, link, rate, now_us);
-        loop {
-            while let Some(on_air) = self.transmit(i, link, local) {
-                fed = true;
-                let sender = self.senders.entry((link, i)).or_default();
-                sender.on_air.insert(on_air.sending.lane(), on_air);
-            }
-            match self
-                .senders
-                .get(&(link, i))
-                .and_then(|s| s.next_done_us(rate))
-            {
-                Some(done_us) if done_us < tick_end_us => self.cross(i, link, rate, done_us),
-                _ => break,
-            }
-        }
-        self.wake_when_next_done(i, link, rate);
-        fed
-    }
-
-    fn crossed(&mut self, i: usize, on_air: OnAir, sent: Time) {
-        let OnAir {
-            seq,
-            frame,
-            sending,
-            ..
-        } = on_air;
-        if let Some(frame) = frame {
-            self.launch(seq, frame, sent);
-        }
-        let now = self.now;
-        if let Some(core) = self.core_mut(i) {
-            core.sent(now, sending);
-        }
-    }
-
-    fn wake_when_next_done(&mut self, i: usize, link: WireId, rate: NonZeroU64) {
-        let Some(sender) = self.senders.get_mut(&(link, i)) else {
-            return;
-        };
-        let wake = sender
-            .next_done_us(rate)
-            .map(|done_us| Time::from_millis(done_us / 1_000));
-        if sender.wake == wake {
-            return;
-        }
-        sender.wake = wake;
-        if let Some(at) = wake {
-            self.datagrams
-                .insert((at, self.next_event), Datagram::Free { from: i, link });
-            self.next_event += 1;
-        }
-    }
-
-    fn cross(&mut self, i: usize, link: WireId, rate: NonZeroU64, to_us: u64) {
-        loop {
-            let sender = self.senders.entry((link, i)).or_default();
-            let due_us = sender
-                .next_done_us(rate)
-                .filter(|done_us| *done_us <= to_us);
-            let at_us = due_us.unwrap_or(to_us);
-            let done = sender.advance(at_us, rate);
-            let sent = Time::from_millis(at_us.div_ceil(1_000));
-            for on_air in done {
-                self.crossed(i, on_air, sent);
-            }
-            if due_us.is_none() {
-                return;
-            }
-        }
-    }
-
-    fn transmit(&mut self, i: usize, link: WireId, local: LinkId) -> Option<OnAir> {
-        let now = self.now;
-        let (sending, bytes) = self
-            .core_mut(i)
-            .and_then(|core| core.poll_transmit(now, local))?;
-        let frame = Frame::decode(&bytes).ok();
-        if let Some(Frame::Lsa(lsa)) = &frame {
-            self.count_origination(i, lsa.body.origin, lsa.body.seq);
-        }
-        let cargo = match &frame {
-            Some(Frame::Publish(publish)) => Cargo::Publish(publish.body.origin, publish.body.seq),
-            Some(Frame::Data(data)) => Cargo::Data {
-                originated: self.id(i) == Some(data.src),
-            },
-            _ => Cargo::Control,
-        };
-        let seq = self.next_event;
-        self.next_event += 1;
-        let micro_bytes_left = u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(1_000_000);
-        Some(OnAir {
-            seq,
-            micro_bytes_left,
-            frame: self.carry(i, link, bytes, cargo),
-            sending,
-        })
-    }
-
     fn count_origination(&mut self, i: usize, origin: NodeId, seq: u64) {
         let Some(node) = self.nodes.get_mut(i).filter(|node| node.id == origin) else {
             return;
@@ -1825,150 +1184,6 @@ impl Sim {
             node.last_own_lsa = Some(seq);
             node.lsa_originations += 1;
         }
-    }
-
-    fn schedule(&mut self, from: usize, output: CoreOutput) {
-        match output {
-            CoreOutput::Announce { attachment, bytes } => {
-                let Some(medium) = medium_of(attachment) else {
-                    return;
-                };
-
-                let hearers: Vec<usize> = self
-                    .media
-                    .get(medium)
-                    .filter(|m| m.carries_multicast())
-                    .map(|m| {
-                        m.attached
-                            .iter()
-                            .copied()
-                            .filter(|to| self.is_running(*to) && self.hears(medium, from, *to))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let latency = self
-                    .medium_latency(Some(medium))
-                    .unwrap_or(SEGMENT_LATENCY_MS);
-                let radio = self.media.get_mut(medium).and_then(|m| m.radio.as_mut());
-                let mut broadcast = match radio {
-                    Some(radio) => {
-                        let Some(sent) = radio.broadcast(self.now, from, bytes.len()) else {
-                            return;
-                        };
-                        Some((radio, sent))
-                    }
-                    None => None,
-                };
-                for to in hearers {
-                    let arrival = if let Some((radio, sent)) = broadcast.as_mut() {
-                        let Some(at) = radio.receive_broadcast(*sent, from, to) else {
-                            continue;
-                        };
-                        at
-                    } else {
-                        self.now.plus_millis(latency)
-                    };
-                    let bytes = bytes.clone();
-                    self.datagrams.insert(
-                        (arrival, self.next_event),
-                        Datagram::Announce {
-                            to,
-                            attachment,
-                            bytes,
-                        },
-                    );
-                    self.next_event += 1;
-                }
-            }
-            CoreOutput::Dial(dial) => {
-                let to = match dial.target() {
-                    DialTarget::Peer(peer) => self.index_of.get(&peer).copied(),
-                    DialTarget::Static(index) => self
-                        .fixture_of(from, index)
-                        .and_then(|link| self.links.get(&link)?.other(from)),
-                };
-                if let Some(to) = to {
-                    *self.dial_attempts.entry((from, to)).or_default() += 1;
-                }
-                let arrival = self.now.plus_millis(self.dial_ms(from, &dial));
-                self.datagrams
-                    .insert((arrival, self.next_event), Datagram::Dial { from, dial });
-                self.next_event += 1;
-            }
-            CoreOutput::Close { .. } | CoreOutput::Diagnostic(_) => {}
-        }
-    }
-
-    fn fixture_of(&self, end: usize, index: StaticId) -> Option<WireId> {
-        self.links
-            .iter()
-            .find(|(_, l)| l.static_at(end) == Some(index))
-            .map(|(id, _)| *id)
-    }
-
-    fn dial_static(&mut self, from: usize, index: StaticId) {
-        if !self.is_running(from) {
-            return;
-        }
-        let Some((link, l)) = self
-            .fixture_of(from, index)
-            .and_then(|link| Some((link, *self.links.get(&link)?)))
-        else {
-            return;
-        };
-        if l.up {
-            return;
-        }
-        let cut = matches!(l.origin, Origin::Fixture { cut: true, .. });
-        let answered = l.other(from).is_some_and(|to| self.is_running(to))
-            && !cut
-            && !l.silent
-            && self.reaches(&l);
-        let target = DialTarget::Static(index);
-        if !answered {
-            self.dial_failed(from, target, DialFailure::Unreachable);
-        } else if self.distrusted.contains(&pair(l.a, l.b)) {
-            self.dial_failed(from, target, DialFailure::Untrusted);
-        } else {
-            self.set_up(link);
-        }
-    }
-
-    fn dial_peer(&mut self, from: usize, peer: NodeId, attachment: AttachmentId, addr: &[u8]) {
-        let target = DialTarget::Peer(peer);
-        let reached = medium_of(attachment)
-            .and_then(|medium| Some((self.node_at(medium, addr)?, medium)))
-            .filter(|(to, medium)| {
-                self.is_running(from)
-                    && self.is_running(*to)
-                    && !self.blocked.contains(&pair(from, *to))
-                    && self.hears(*medium, from, *to)
-            });
-        match reached {
-            None => self.dial_failed(from, target, DialFailure::Unreachable),
-            Some((to, _)) if self.distrusted.contains(&pair(from, to)) => {
-                self.dial_failed(from, target, DialFailure::Untrusted);
-            }
-            Some((to, medium)) => {
-                if self
-                    .media
-                    .get_mut(medium)
-                    .and_then(|m| m.radio.as_mut())
-                    .is_some_and(|radio| !radio.handshake(from, to))
-                {
-                    self.dial_failed(from, target, DialFailure::Unreachable);
-                } else {
-                    self.admit(from, to, peer, medium);
-                }
-            }
-        }
-    }
-
-    fn node_at(&self, medium: usize, addr: &[u8]) -> Option<usize> {
-        (0..self.nodes.len()).find(|node| {
-            node_addrs(*node, medium)
-                .is_some_and(|addrs| addrs.as_slice().iter().any(|own| own.as_slice() == addr))
-        })
     }
 
     fn dial_failed(&mut self, from: usize, target: DialTarget, why: DialFailure) {
@@ -1983,98 +1198,107 @@ impl Sim {
         let Some((_, datagram)) = self.datagrams.pop_first() else {
             return;
         };
-        let now = self.now;
         match datagram {
             Datagram::Announce {
+                from,
                 to,
                 attachment,
                 bytes,
-            } => {
-                if !self.is_running(to) {
-                    return;
-                }
-                if let Some(core) = self.core_mut(to) {
-                    core.receive_announcement(now, attachment, &bytes);
-                }
-                self.drain(to);
-            }
-            Datagram::Dial {
+            } => self.announced(from, to, attachment, &bytes),
+            Datagram::Dial(dialing) => self.ring(dialing),
+            Datagram::Accept {
+                to,
+                medium,
+                dialing,
+            } => self.accept(to, medium, dialing),
+            Datagram::Answer { link, dialing } => self.answer(link, dialing),
+            Datagram::OwnAnswer {
                 from,
-                dial: Dial::Static(index),
-            } => self.dial_static(from, index),
-            Datagram::Dial {
-                from,
-                dial:
-                    Dial::Peer {
-                        peer,
-                        attachment,
-                        addr,
-                    },
-            } => self.dial_peer(from, peer, attachment, &addr),
+                medium,
+                target,
+            } => self.own_answer(from, medium, target),
+            Datagram::DialFailed { from, target, why } => self.dial_failed(from, target, why),
+            Datagram::Closed { to, link, local } => self.closed_by_peer(to, link, local),
             Datagram::Expire { link, epoch } => {
-                if self
-                    .links
-                    .get(&link)
-                    .is_some_and(|l| l.up && l.epoch == epoch)
-                {
-                    self.cut(link);
+                if self.links.get(&link).is_some_and(|l| l.epoch == epoch) {
+                    self.take_down(link);
                 }
             }
-            Datagram::Data { to, link, bytes } => {
-                let Some(link) = self.link_at(to, link).filter(|_| self.is_running(to)) else {
-                    return;
-                };
-                self.receive(to, link, &bytes);
-                self.drain(to);
+            Datagram::Held(frame) => {
+                if self.arrives(&frame) {
+                    self.hand_over(&frame);
+                }
             }
-            Datagram::Free { from, link } => {
-                let Some(sender) = self
+            Datagram::Free(uplink) => {
+                let now = self.now;
+                if let Some(sender) = self
                     .senders
-                    .get_mut(&(link, from))
-                    .filter(|s| s.wake == Some(now))
-                else {
-                    return;
-                };
-                sender.wake = None;
-                if self.is_running(from) && self.links.get(&link).is_some_and(|l| l.up) {
-                    self.drain(from);
+                    .get_mut(&uplink)
+                    .filter(|sender| sender.wake == Some(now))
+                {
+                    sender.wake = None;
+                    self.drain(uplink.from());
                 }
             }
         }
     }
 
-    fn admit(&mut self, from: usize, to: usize, peer: NodeId, medium: usize) {
+    fn announced(&mut self, from: usize, to: usize, attachment: AttachmentId, bytes: &[u8]) {
+        let Some(medium) = medium_of(attachment) else {
+            return;
+        };
+        if !self.is_running(to) || !self.hears(medium, from, to) {
+            return;
+        }
+        if let Err(violation) = self.check_reach(medium, from, to) {
+            self.break_rule(violation);
+            return;
+        }
         let now = self.now;
-        let (Some(from_key), Some(to_key)) = (self.key_of(from), self.key_of(to)) else {
+        if let Some(core) = self.core_mut(to) {
+            core.receive_announcement(now, attachment, bytes);
+        }
+        self.drain(to);
+    }
+
+    fn announce(&mut self, from: usize, attachment: AttachmentId, bytes: &[u8]) {
+        let Some(medium) = medium_of(attachment) else {
             return;
         };
-        let attachment = attachment_of(medium);
-        let network = self
-            .media
-            .get(medium)
-            .map_or(NetworkName::DEFAULT, |m| m.network);
-        let kind = LinkKind::Dialed(DialTarget::Peer(peer));
-        let Some(Ok((at_from, _))) = self
-            .core_mut(from)
-            .map(|core| core.link_up(now, &to_key, attachment, network, kind))
-        else {
-            self.drain(from);
+        let hearers: Vec<usize> = (0..self.nodes.len())
+            .filter(|to| self.is_running(*to) && self.hears(medium, from, *to))
+            .collect();
+        let now = self.now;
+        let Some(m) = self.media.get_mut(medium).filter(|m| m.carries_multicast()) else {
             return;
         };
-        self.wires.insert((from, at_from), self.next_wire());
-        let Some(Ok((at_to, _))) = self
-            .core_mut(to)
-            .map(|core| core.link_up(now, &from_key, attachment, network, LinkKind::Accepted))
-        else {
-            if let Some(core) = self.core_mut(from) {
-                core.link_down(now, at_from);
+        m.load.control_frames += 1;
+        m.load.control_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut arrivals = Vec::new();
+        if let Some(radio) = &mut m.radio {
+            let Some(sent) = radio.broadcast(now, from, bytes.len()) else {
+                return;
+            };
+            for to in hearers {
+                arrivals.extend(radio.receive_broadcast(sent, from, to).map(|at| (to, at)));
             }
-            self.drain(from);
-            self.drain(to);
-            return;
-        };
-        let link = self.new_link(from, to, Origin::Dialed, Some(medium), network);
-        self.open(link, [Some(at_from), Some(at_to)]);
+        } else {
+            for to in hearers {
+                arrivals.extend(m.datagram_ms(from, to).map(|ms| (to, now.plus_millis(ms))));
+            }
+        }
+        for (to, at) in arrivals {
+            let bytes = bytes.to_vec();
+            self.at(
+                at,
+                Datagram::Announce {
+                    from,
+                    to,
+                    attachment,
+                    bytes,
+                },
+            );
+        }
     }
 
     fn start_core(
@@ -2086,14 +1310,20 @@ impl Sim {
         let Some(seed) = self.nodes.get(i).map(|node| node.seed) else {
             return Ok(false);
         };
+        self.leave_all(i);
         let now = self.now;
+        let costs: BTreeMap<NetworkName, Cost> = self
+            .fleet
+            .iter()
+            .map(|network| (network.name, network.cost))
+            .collect();
         let mut core = Core::new(
             CoreConfig {
                 key: NodeKey::new(seed, &self.trusted)?,
                 members: self.trusted.clone(),
                 protocol: self.config,
                 peering: self.peering_config,
-                networks: self.networks.clone(),
+                networks: costs.clone(),
                 started_ms,
                 run,
                 rng_seed: self.peering_rng.next_u64(),
@@ -2101,57 +1331,40 @@ impl Sim {
             now,
         )?;
         self.wires.retain(|(end, _), _| *end != i);
-        let fixtures: Vec<(WireId, Option<[u8; 32]>)> = self
+        let seeds = self.fleet.iter().flat_map(|network| {
+            network.seeds.iter().map(|addr| Static::Seed {
+                network: network.name,
+                addr: addr.clone(),
+            })
+        });
+        let wires = self
             .links
             .iter()
-            .filter(|(_, l)| matches!(l.origin, Origin::Fixture { .. }))
-            .filter_map(|(id, l)| Some((*id, self.key_of(l.other(i)?))))
-            .collect();
-        for (link, key) in fixtures {
-            let Some(network) = self.links.get(&link).map(|l| l.network) else {
-                continue;
+            .filter(|(_, l)| l.is_by_hand() && l.other(i).is_some())
+            .map(|(link, _)| Static::Wire(*link));
+        let mut statics = BTreeMap::new();
+        for held in seeds.chain(wires) {
+            let network = match &held {
+                Static::Seed { network, .. } => Some(*network),
+                Static::Wire(link) => self.links.get(link).and_then(|l| self.network_of(l.medium)),
             };
-            let index = core.add_static(now, network);
-            let attachment = self.fixture_attachment(link);
-            let Some(l) = self.links.get_mut(&link) else {
-                continue;
-            };
-            let Some(side) = l.side(i) else {
-                continue;
-            };
-            if let Origin::Fixture { statics, .. } = &mut l.origin
-                && let Some(slot) = statics.get_mut(side)
-            {
-                *slot = Some(index);
-            }
-            let up = l.up;
-            if let Some(slot) = l.ends.get_mut(side) {
-                *slot = None;
-            }
-            if !up {
-                continue;
-            }
-            let kind = LinkKind::Dialed(DialTarget::Static(index));
-            if let Some(Ok((local, _))) =
-                key.map(|key| core.link_up(now, &key, attachment, network, kind))
-            {
-                if let Some(slot) = l.ends.get_mut(side) {
-                    *slot = Some(local);
-                }
-                self.wires.insert((i, local), link);
+            if let Some(network) = network {
+                statics.insert(core.add_static(now, network), held);
             }
         }
         for (index, medium) in self.media.iter().enumerate() {
             if medium.attached.contains(&i)
-                && let (Some(attachment), Some(addrs)) =
-                    (attachment_of(index), node_addrs(i, index))
+                && let (Some(attachment), Some((addrs, routable))) =
+                    (attachment_of(index), medium.addresses(i))
             {
-                core.attachment_up(now, attachment, medium.network, addrs, AddrList::default());
+                core.attachment_up(now, attachment, medium.network, addrs, routable);
             }
         }
         if let Some(node) = self.nodes.get_mut(i) {
             node.core = core;
             node.waiting = 0;
+            node.statics = statics;
+            node.costs = costs;
         }
         Ok(true)
     }
@@ -2168,84 +1381,6 @@ impl Sim {
         self.timers.remove(&(node.timer, i));
         node.timer = next;
         self.timers.insert((next, i));
-    }
-
-    fn carry(
-        &mut self,
-        from: usize,
-        link: WireId,
-        bytes: Vec<u8>,
-        cargo: Cargo,
-    ) -> Option<InFlight> {
-        let on = self.links.get(&link).filter(|l| self.carries(l))?;
-        let (to, medium) = (on.other(from)?, on.medium);
-        match cargo {
-            Cargo::Publish(origin, seq) => {
-                self.publish_transmissions += 1;
-                self.transmissions
-                    .entry((origin, seq))
-                    .or_default()
-                    .push((from, to));
-            }
-            Cargo::Data { originated } => {
-                *self.data_over.entry(medium).or_default() += 1;
-                self.data_transmissions += 1;
-                self.data_originations += u64::from(originated);
-            }
-            Cargo::Control => {}
-        }
-        Some(InFlight {
-            to,
-            link,
-            bytes,
-            application: !matches!(cargo, Cargo::Control),
-        })
-    }
-
-    fn launch(&mut self, seq: u64, frame: InFlight, sent: Time) {
-        let Some(l) = self.links.get_mut(&frame.link) else {
-            return;
-        };
-        let earliest = if let Some(radio) =
-            l.medium.and_then(|m| self.media.get_mut(m)?.radio.as_mut())
-        {
-            let Some(from) = l.other(frame.to) else {
-                return;
-            };
-            let Some(at) = radio.frame(sent, from, frame.to, frame.bytes.len(), frame.application)
-            else {
-                return;
-            };
-            at
-        } else {
-            sent.plus_millis(l.latency_ms)
-        };
-        let last = if frame.to == l.a {
-            &mut l.last_arrival_at_a
-        } else {
-            &mut l.last_arrival_at_b
-        };
-        let arrival = earliest.max(*last);
-        *last = arrival;
-        self.in_flight.insert((arrival, seq), frame);
-    }
-
-    fn hop_distances(&self, start: usize) -> BTreeMap<usize, usize> {
-        let mut dist = BTreeMap::from([(start, 0usize)]);
-        let mut queue = VecDeque::from([start]);
-        let carrying: Vec<&SimLink> = self.links.values().filter(|l| self.carries(l)).collect();
-        while let Some(u) = queue.pop_front() {
-            let d = dist.get(&u).copied().unwrap_or_default();
-            for l in &carrying {
-                if let Some(v) = l.other(u) {
-                    dist.entry(v).or_insert_with(|| {
-                        queue.push_back(v);
-                        d + 1
-                    });
-                }
-            }
-        }
-        dist
     }
 }
 
@@ -2340,16 +1475,4 @@ fn on_wire(mut diagnostic: Diagnostic, wire: impl Fn(LinkId) -> LinkId) -> Diagn
         | Diagnostic::LinkRefused { .. } => {}
     }
     diagnostic
-}
-
-fn attachment_of(medium: usize) -> Option<AttachmentId> {
-    u32::try_from(medium).ok().map(AttachmentId::from_raw)
-}
-
-fn medium_of(attachment: AttachmentId) -> Option<usize> {
-    usize::try_from(attachment.as_raw()).ok()
-}
-
-fn node_addrs(node: usize, medium: usize) -> Option<AddrList> {
-    AddrList::new([format!("n{node}m{medium}").into_bytes()]).ok()
 }

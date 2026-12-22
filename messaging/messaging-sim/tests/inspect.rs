@@ -275,6 +275,10 @@ fn a_link_slower_than_its_traffic_reports_what_waits_for_it() -> Result<(), Stri
     Ok(())
 }
 
+/// Longer than a dial that no one answers takes to fail, 18 s, and the discovery of the
+/// peer before it.
+const GIVEN_UP_WITHIN_MS: u64 = 20_000;
+
 #[test]
 fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(), String> {
     for seed in SEEDS {
@@ -292,7 +296,7 @@ fn a_static_address_that_reaches_no_one_waits_to_be_dialed_again() -> Result<(),
             );
 
             sim.disconnect(*links.first().ok_or("no link")?);
-            let waiting = run_until_candidate(&mut sim, 0, 5_000, |c| {
+            let waiting = run_until_candidate(&mut sim, 0, GIVEN_UP_WITHIN_MS, |c| {
                 c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })
             })?
@@ -401,7 +405,7 @@ fn a_peer_heard_but_unreachable_waits_at_the_dialer_and_is_left_to_it_by_the_oth
                 (1, 0)
             };
             let (low_id, high_id) = (id(&sim, low)?, id(&sim, high)?);
-            let waiting = run_until_candidate(&mut sim, low, 5_000, |c| {
+            let waiting = run_until_candidate(&mut sim, low, GIVEN_UP_WITHIN_MS, |c| {
                 c.peer == Some(high_id)
                     && c.last_failure == Some(DialFailure::Unreachable)
                     && matches!(c.state, CandidateState::Waiting { .. })

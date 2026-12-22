@@ -60,10 +60,24 @@ pub(super) struct Radio {
 impl Sim {
     pub fn add_radio(&mut self, seed: u64, bytes_per_second: NonZeroU64, retries: u8) -> usize {
         let id = self.add_medium(MediumKind::Radio);
-        if let Some(m) = self.media.get_mut(id) {
+        self.shape_radio(id, seed, bytes_per_second, retries);
+        id
+    }
+
+    pub fn shape_radio(
+        &mut self,
+        medium: usize,
+        seed: u64,
+        bytes_per_second: NonZeroU64,
+        retries: u8,
+    ) {
+        if let Some(m) = self
+            .media
+            .get_mut(medium)
+            .filter(|m| m.kind == MediumKind::Radio)
+        {
             m.radio = Some(Radio::new(seed, bytes_per_second, retries));
         }
-        id
     }
 
     pub fn set_reception(
@@ -143,6 +157,10 @@ impl Radio {
 
     fn profile(&self, from: usize, to: usize) -> Reception {
         self.profiles.get(&(from, to)).copied().unwrap_or_default()
+    }
+
+    pub(super) fn latency_ms(&self, from: usize, to: usize) -> u64 {
+        self.profile(from, to).latency_ms
     }
 
     fn heard(&mut self, from: usize, to: usize, application: bool) -> bool {

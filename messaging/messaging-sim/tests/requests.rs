@@ -775,11 +775,16 @@ fn a_relay_that_missed_the_lsa_too_sends_the_request_on_toward_the_restarted_nod
 /// node 0 misses a refresh of R's first run, so node 1 holds a later LSA of that
 /// run than node 0. Then R restarts while 0-1 and 1-2 are silent, so only node 2
 /// holds the live LSA. Node 1 must not answer node 0's request with its LSA of the
-/// run node 0 holds already: it sends the request on, and node 2 answers.
+/// run node 0 holds already: it sends the request on, and node 2 answers. The silences
+/// are shorter than the dead interval: no link ends, so none hands over its LSDB anew.
 #[test]
 fn a_relay_holding_a_later_lsa_of_the_old_run_sends_the_request_on() -> TestResult {
     for seed in 0..10 {
-        let mut sim = Sim::new(seed, 5, Config::default())?;
+        let patient = Config {
+            dead_interval_ms: 8_000,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(seed, 5, patient)?;
         let l01 = sim.connect(0, 1);
         let l12 = sim.connect(1, 2);
         sim.connect(2, 3);
