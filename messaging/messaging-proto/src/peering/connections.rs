@@ -133,11 +133,10 @@ impl Connections {
         );
         for (id, link) in self.linked(links) {
             let release = releases.contains(&id);
-            if link.offers_release() != release {
-                outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
-            }
             if release && link.peer_offers_release() {
                 outputs.push_back(PeeringOutput::Close { link: id });
+            } else if link.offers_release() != release {
+                outputs.push_back(PeeringOutput::OfferRelease { link: id, release });
             }
         }
         self.adaptive = Some(adaptive);
@@ -199,6 +198,9 @@ impl Connections {
             && (self.neighbours(links).len() >= messaging_wire::MAX_NEIGHBORS
                 || (!is_static && self.is_full(links)))
         {
+            if let Some(target @ DialTarget::Static(_)) = own_target {
+                self.back_off(now, target, None);
+            }
             return None;
         }
         if let Some(target @ DialTarget::Static(id)) = own_target {

@@ -595,4 +595,19 @@ mod tests {
             assert_eq!(offered.collect::<Vec<_>>(), [offer]);
         }
     }
+
+    #[test]
+    fn an_offer_is_said_at_once_and_not_again_before_the_next_hello_is_owed() {
+        let mut links = Links::default();
+        let id = LinkId::from_raw(1);
+        let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+        links.insert(id, link, Some(Time::ZERO));
+        assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
+        let owed = |links: &mut Links| links.sending(id)?.hello.take_owed();
+        assert_eq!(owed(&mut links), Some(says(true, false)));
+        assert_eq!(owed(&mut links), None);
+        links.offer_release(id, true);
+        assert_eq!(owed(&mut links), Some(says(true, true)));
+        assert_eq!(owed(&mut links), None);
+    }
 }

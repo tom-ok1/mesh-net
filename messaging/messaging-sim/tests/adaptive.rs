@@ -221,3 +221,21 @@ fn hundred_nodes_repeatedly_split_and_merge_on_a_moving_radio_network() -> Resul
     assert_eq!(links, s.up_links());
     delivery(&mut s)
 }
+
+#[test]
+fn peers_that_are_heard_but_cannot_be_dialled_do_not_starve_the_others() -> Result {
+    let mut s = Sim::with_peering(0, 28, config(), adaptive())?;
+    let lan = s.add_medium(MediumKind::Switched);
+    for reachable in 0..20 {
+        for stranger in 20..28 {
+            s.block_unicast(reachable, stranger);
+        }
+    }
+    for i in 0..28 {
+        s.attach(i, lan);
+    }
+    s.run_for(300_000)?;
+    let leaves: Vec<usize> = (0..20).filter(|i| s.linked_peers(*i).len() < 3).collect();
+    assert!(leaves.is_empty(), "fewer than three links: {leaves:?}");
+    Ok(())
+}

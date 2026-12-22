@@ -65,8 +65,8 @@ impl Adaptive {
             .min_by_key(|Candidate { peer, failed }| {
                 (
                     *failed,
-                    surroundings.reachable.contains(peer),
                     self.tried.get(peer).copied(),
+                    surroundings.reachable.contains(peer),
                     rank(me, *peer),
                 )
             })

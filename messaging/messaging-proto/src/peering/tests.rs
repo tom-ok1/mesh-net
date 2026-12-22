@@ -4,9 +4,9 @@ use messaging_identity::NodeKey;
 use messaging_testkit::members;
 use messaging_wire::{AddrList, Announce, Frame, Hello, NeighborList, NodeId, Subscriptions};
 
-use model::{AttachmentId, CandidateState, Preference};
+use model::{AttachmentId, CandidateState, DialFailure, Preference};
 
-use super::{LinkKind, Peering, PeeringConfig, PeeringOutput, Topology};
+use super::{Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringOutput, Topology};
 use crate::config::Config;
 use crate::node::{LinkId, Links, Node, Run};
 use crate::seq::MAX_SEQ;
@@ -219,6 +219,10 @@ fn hears(node: &mut Node, now: Time, release: bool) {
 }
 
 fn crowd(topology: Topology) -> TestResult<(Node, Peering)> {
+    crowd_with(topology, None)
+}
+
+fn crowd_with(topology: Topology, fixture: Option<u8>) -> TestResult<(Node, Peering)> {
     let everyone: Vec<u8> = (1..=CROWD).collect();
     let config = PeeringConfig {
         topology,
@@ -242,8 +246,13 @@ fn crowd(topology: Topology) -> TestResult<(Node, Peering)> {
         addresses,
         node.links(),
     );
+    let dialed = fixture.map(|_| peering.add_static(Time::ZERO, node.links()));
     for peer in 2..=CROWD {
         let link = LinkId::from_raw(u64::from(peer));
+        let kind = match dialed {
+            Some(target) if fixture == Some(peer) => LinkKind::Dialed(DialTarget::Static(target)),
+            _ => LinkKind::Accepted,
+        };
         let heard = announcement(peer, 1, "remote")?;
         peering.receive(Time::ZERO, ATTACHMENT, &heard, node.links());
         let up = peering
@@ -252,7 +261,7 @@ fn crowd(topology: Topology) -> TestResult<(Node, Peering)> {
                 link,
                 id(peer),
                 Some(ATTACHMENT),
-                LinkKind::Accepted,
+                kind,
                 node.links(),
             )
             .ok_or("refused")?;
@@ -353,5 +362,102 @@ fn an_adaptive_node_names_a_peer_without_an_address_as_such() -> TestResult {
         };
         assert_eq!(states, [expected]);
     }
+    Ok(())
+}
+
+fn offers_within_20_s(node: &mut Node, peering: &mut Peering) -> Vec<LinkId> {
+    (0..20)
+        .flat_map(|second| {
+            let now = Time::from_millis(second * 1_000);
+            hears(node, now, false);
+            review(node, peering, now).0
+        })
+        .collect()
+}
+
+#[test]
+fn a_static_link_and_parallel_links_are_never_offered() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let offered = offers_within_20_s(&mut node, &mut peering);
+    let kept = *offered.first().ok_or("nothing offered")?;
+    let peer = u8::try_from(kept.as_raw())?;
+
+    let (mut node, mut peering) = crowd_with(Topology::Adaptive, Some(peer))?;
+    let offered = offers_within_20_s(&mut node, &mut peering);
+    assert!(!offered.is_empty() && !offered.contains(&kept));
+
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let second = LinkId::from_raw(100);
+    let up = peering
+        .link_up(
+            Time::ZERO,
+            second,
+            id(peer),
+            Some(ATTACHMENT2),
+            LinkKind::Accepted,
+            node.links(),
+        )
+        .ok_or("refused")?;
+    node.link_up(Time::ZERO, second, up);
+    let offered = offers_within_20_s(&mut node, &mut peering);
+    assert!(!offered.is_empty() && !offered.contains(&kept) && !offered.contains(&second));
+    Ok(())
+}
+
+#[test]
+fn a_full_node_tries_the_next_address_of_a_better_path_to_a_linked_peer() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let config = PeeringConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    };
+    let trusted = members(&[1, 2])?;
+    let mut node = Node::new(
+        key(low)?,
+        trusted.clone(),
+        Config::default(),
+        1_000,
+        Run::from_raw(1),
+        Time::ZERO,
+    )?;
+    let mut d = Peering::new(key(low)?, trusted, config, 1_000, 1, Time::ZERO)?;
+    for (attachment, preference) in [(ATTACHMENT, 0), (ATTACHMENT2, 1)] {
+        d.attachment_up(
+            Time::ZERO,
+            attachment,
+            Preference::from_raw(preference),
+            addrs("here")?,
+            node.links(),
+        );
+    }
+    let link = LinkId::from_raw(1);
+    let up = d
+        .link_up(
+            Time::ZERO,
+            link,
+            id(high),
+            Some(ATTACHMENT),
+            LinkKind::Accepted,
+            node.links(),
+        )
+        .ok_or("refused")?;
+    node.link_up(Time::ZERO, link, up);
+    drain(&mut d);
+    let better = AddrList::new([b"one".to_vec(), b"two".to_vec()])?;
+    let heard = key(high)?.sign_announce(1, better).as_announce().encode();
+    d.receive(Time::ZERO, ATTACHMENT2, &heard, node.links());
+    let dialed = |d: &mut Peering| -> Vec<Vec<u8>> {
+        drain(d)
+            .into_iter()
+            .filter_map(|output| match output {
+                PeeringOutput::Dial(Dial::Peer { addr, .. }) => Some(addr),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(dialed(&mut d), [b"one".to_vec()]);
+    let target = DialTarget::Peer(id(high));
+    d.dial_failed(Time::ZERO, target, DialFailure::Unreachable, node.links());
+    assert_eq!(dialed(&mut d), [b"two".to_vec()]);
     Ok(())
 }
