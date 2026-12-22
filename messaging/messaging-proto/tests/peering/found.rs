@@ -1154,3 +1154,48 @@ fn the_same_address_on_another_attachment_is_dialed_soon_and_then_backs_off() ->
     );
     Ok(())
 }
+
+#[test]
+fn a_list_that_names_an_address_twice_does_not_shorten_the_backoff() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let mut rounds = Vec::new();
+    for names in [1, 2] {
+        let mut d = peering_side(low, &[1, 2])?;
+        let mut made = 0;
+        for ms in (0..60_000).step_by(10) {
+            if ms % 1_000 == 0 {
+                let word = AddrList::new(vec![b"old".to_vec(); names])?;
+                d.found(at(ms), ATTACHMENT, peer, word);
+            }
+            d.handle_timeout(at(ms));
+            let before = made;
+            while !dials(&drain(&mut d)).is_empty() {
+                made = before + 1;
+                d.dial_failed(at(ms), DialTarget::Peer(peer));
+            }
+        }
+        rounds.push(made);
+    }
+    assert!(rounds[0] > 0);
+    assert_eq!(rounds[0], rounds[1], "rounds for a list of one and of two");
+    Ok(())
+}
+
+#[test]
+fn a_peer_found_again_after_it_expired_is_dialed_at_once() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    let peer = id(high);
+    let (mut d, last) = backed_off(low, peer)?;
+    let mut now = last;
+    while d.known().count() > 0 {
+        now += 10;
+        d.handle_timeout(at(now));
+        while !dials(&drain(&mut d)).is_empty() {
+            d.dial_failed(at(now), DialTarget::Peer(peer));
+        }
+    }
+    d.found(at(now), ATTACHMENT, peer, addrs("old")?);
+    assert_eq!(dials(&drain(&mut d)), [(peer, addrs("old")?)]);
+    Ok(())
+}

@@ -221,17 +221,18 @@ impl Known {
         } else {
             Found::Again
         };
-        let mut before = on
+        let before = on
             .remove(&attachment)
             .map(|finding| finding.ids)
             .unwrap_or_default();
         let mut ids = BTreeMap::new();
         for addr in addrs.as_slice() {
-            let id = before.remove(addr).unwrap_or_else(|| {
-                self.findings += 1;
-                FindingId(self.findings)
+            ids.entry(addr.clone()).or_insert_with(|| {
+                before.get(addr).copied().unwrap_or_else(|| {
+                    self.findings += 1;
+                    FindingId(self.findings)
+                })
             });
-            ids.insert(addr.clone(), id);
         }
         on.insert(
             attachment,
