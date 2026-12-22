@@ -4,7 +4,8 @@ use std::sync::Arc;
 use messaging_identity::NodeKey;
 use messaging_testkit::{members, on_default, on_network};
 use messaging_wire::{
-    AddrList, Announce, Cost, Frame, Hello, LsaBody, NetworkTable, NodeId, Subscriptions,
+    AddrList, Announce, Class, Cost, Data, Event, Frame, Hello, LsaBody, NetworkTable, NodeId,
+    Payload, Subscriptions,
 };
 
 use model::{AttachmentId, CandidateState, NetworkName};
@@ -12,7 +13,7 @@ use model::{AttachmentId, CandidateState, NetworkName};
 use super::adaptive::{Adaptive, Candidate, Crowd};
 use super::{DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringOutput, Topology};
 use crate::config::Config;
-use crate::node::{LinkId, Links, Node, Run, Surroundings};
+use crate::node::{LinkId, Links, Node, Output, Run, Surroundings};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -339,53 +340,206 @@ fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Ve
         peering.review(now, &node.surroundings());
     }
     let mut offered = Vec::new();
-    let mut closed = Vec::new();
+    let mut retired = Vec::new();
     for output in drain(peering) {
         match output {
             PeeringOutput::OfferRelease { link, release } => {
                 node.offer_release(link, release);
                 offered.extend(release.then_some(link));
             }
-            PeeringOutput::Close { link, .. } => closed.push(link),
-            PeeringOutput::Announce { .. } | PeeringOutput::Dial(_) => {}
+            PeeringOutput::Retire { link } => {
+                node.retire(now, link);
+                retired.push(link);
+            }
+            PeeringOutput::Close { .. }
+            | PeeringOutput::Announce { .. }
+            | PeeringOutput::Dial(_) => {}
         }
     }
-    (offered, closed)
+    (offered, retired)
 }
 
 #[test]
-fn a_redundant_link_closes_only_once_both_ends_offer_it() -> TestResult {
+fn a_redundant_link_retires_only_once_both_ends_offer_it() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
     let mut offers = Vec::new();
     for second in 0..20 {
         let now = Time::from_millis(second * 1_000);
         hears(&mut node, now, false);
-        let (offered, closed) = review(&mut node, &mut peering, now);
+        let (offered, retired) = review(&mut node, &mut peering, now);
         assert!(offered.is_empty() || second >= 10, "offered at {second} s");
-        assert_eq!(closed, [], "closed alone at {second} s");
+        assert_eq!(retired, [], "retired alone at {second} s");
         offers.extend(offered);
     }
     assert!(!offers.is_empty() && offers.len() < usize::from(CROWD) - 1);
 
     let now = Time::from_millis(20_000);
     hears(&mut node, now, true);
-    let (_, closed) = review(&mut node, &mut peering, now);
-    assert_eq!(closed, offers);
+    let (_, retired) = review(&mut node, &mut peering, now);
+    assert_eq!(retired, offers);
     Ok(())
 }
 
 #[test]
-fn an_end_whose_peer_offered_first_closes_without_offering() -> TestResult {
+fn an_end_whose_peer_offered_first_offers_and_retires_at_once() -> TestResult {
     let (mut node, mut peering) = crowd(Topology::Adaptive)?;
-    let mut all_closed = Vec::new();
+    let mut all_retired = Vec::new();
     for second in 0..20 {
         let now = Time::from_millis(second * 1_000);
         hears(&mut node, now, true);
-        let (offered, closed) = review(&mut node, &mut peering, now);
-        assert_eq!(offered, [], "offered at {second} s");
-        all_closed.extend(closed);
+        let (offered, retired) = review(&mut node, &mut peering, now);
+        if !offered.is_empty() {
+            assert_eq!(offered, retired, "at {second} s");
+        }
+        all_retired.extend(offered);
     }
-    assert!(!all_closed.is_empty());
+    assert!(!all_retired.is_empty());
+    Ok(())
+}
+
+/// The first link that retires when both ends offer it.
+fn retired(node: &mut Node, peering: &mut Peering) -> TestResult<(LinkId, NodeId, Time)> {
+    for second in 0..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(node, now, true);
+        if let [link, ..] = review(node, peering, now).1[..] {
+            let peer = node.links().iter().find(|(id, _)| *id == link);
+            let peer = peer.map(|(_, link)| link.peer).ok_or("no such link")?;
+            return Ok((link, peer, now));
+        }
+    }
+    Err("no link retired".into())
+}
+
+/// The frames `link` takes, each sent before the next is asked for.
+fn taken(node: &mut Node, now: Time, link: LinkId) -> TestResult<Vec<Frame>> {
+    let mut frames = Vec::new();
+    while let Some((sending, bytes)) = node.poll_transmit(now, link) {
+        node.sent(sending);
+        frames.push(Frame::decode(&bytes)?);
+    }
+    Ok(frames)
+}
+
+fn is_closed(node: &mut Node, link: LinkId) -> bool {
+    std::iter::from_fn(|| node.poll_output())
+        .any(|output| matches!(output, Output::Close { link: closed, .. } if closed == link))
+}
+
+fn is_a_neighbour(node: &Node, peer: NodeId) -> bool {
+    let up = node.links().up_peers_on(NETWORK).any(|up| up == peer);
+    let own = node.lsdb().find(|body| body.origin == node.node_id());
+    let stated = own.is_some_and(|own| own.networks.neighbors().contains(&peer));
+    assert_eq!(up, stated, "a neighbour and stated as one");
+    up
+}
+
+fn payload(text: &[u8]) -> TestResult<Payload> {
+    Ok(Payload::new(text.to_vec())?)
+}
+
+/// A retiring link sends what waited for the peer, then says that nothing follows, and
+/// closes once the peer said the same. What arrives on it until then is handed over, and
+/// a new message goes another way.
+#[test]
+fn a_retiring_link_closes_once_both_ends_said_that_nothing_follows() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let peers: BTreeMap<LinkId, NodeId> = node.links().iter().map(|(id, l)| (id, l.peer)).collect();
+    let mut found = None;
+    hears(&mut node, Time::ZERO, true);
+    for second in 1..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(&mut node, now, true);
+        for (link, peer) in &peers {
+            taken(&mut node, now, *link)?;
+            node.notify(*peer, None, payload(b"before")?)?;
+        }
+        if let [link, ..] = review(&mut node, &mut peering, now).1[..] {
+            found = Some((link, now));
+            break;
+        }
+    }
+    let (link, now) = found.ok_or("no link retired")?;
+    let peer = peers[&link];
+    node.state_changes(now);
+    assert!(!is_a_neighbour(&node, peer));
+    assert_ne!(node.next_hop(peer), Some(link));
+    node.notify(peer, None, payload(b"after")?)?;
+
+    let said: Vec<Frame> = taken(&mut node, now, link)?;
+    let bodies: Vec<&[u8]> = said
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Data(data) => Some(data.payload.as_bytes()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies, [b"before"]);
+    assert_eq!(said.last(), Some(&Frame::Drained));
+    assert!(!is_closed(&mut node, link));
+
+    let late = Frame::Data(Data {
+        src: peer,
+        dst: node.node_id(),
+        ttl: 5,
+        class: Class::Notification,
+        channel: None,
+        payload: payload(b"late")?,
+    });
+    node.receive(now, link, &late.encode());
+    let handed = std::iter::from_fn(|| node.poll_output())
+        .any(|output| matches!(output, Output::Event(Event::Notification { .. })));
+    assert!(handed, "what arrived on a retiring link was dropped");
+    node.receive(now, link, &Frame::Drained.encode());
+    assert!(is_closed(&mut node, link));
+    Ok(())
+}
+
+/// The peer withdraws its offer while the link retires: the link is a neighbour's again,
+/// and what the peer said before it stayed closes nothing later.
+#[test]
+fn a_retiring_link_whose_peer_withdraws_is_used_again() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let (link, peer, now) = retired(&mut node, &mut peering)?;
+    node.state_changes(now);
+    taken(&mut node, now, link)?;
+    assert!(!is_a_neighbour(&node, peer));
+
+    hears(&mut node, now, false);
+    let later = now.plus_millis(Config::default().lsa_holddown_ms);
+    node.handle_timeout(later);
+    assert!(is_a_neighbour(&node, peer));
+    node.receive(later, link, &Frame::Drained.encode());
+    assert!(!is_closed(&mut node, link));
+    let frames = taken(&mut node, later, link)?;
+    assert!(!frames.contains(&Frame::Drained), "{frames:?}");
+    Ok(())
+}
+
+/// The end with the higher id says that nothing follows only after the other did, so the
+/// one that closes knows that all it sent has arrived.
+#[test]
+fn the_higher_id_says_that_nothing_follows_after_the_lower() -> TestResult {
+    let mut node = node(&[2, 1], Config::default())?;
+    let links = Links::default();
+    let on = PeerOn {
+        peer: id(1),
+        network: NETWORK,
+    };
+    let link = LinkId::from_raw(1);
+    let mut peering = Peering::new(key(2)?, members(&[1, 2])?, CONFIG, 1_000, 1, Time::ZERO)?;
+    let up = peering
+        .link_up(Time::ZERO, link, on, None, LinkKind::Accepted, &links)
+        .map_err(|refused| format!("{refused:?}"))?;
+    node.link_up(Time::ZERO, link, up);
+    let now = Time::from_millis(2_000);
+    hears(&mut node, now, true);
+    node.offer_release(link, true);
+    node.retire(now, link);
+    assert!(!taken(&mut node, now, link)?.contains(&Frame::Drained));
+    node.receive(now, link, &Frame::Drained.encode());
+    assert_eq!(taken(&mut node, now, link)?.last(), Some(&Frame::Drained));
+    assert!(!is_closed(&mut node, link), "the higher id closed");
     Ok(())
 }
 

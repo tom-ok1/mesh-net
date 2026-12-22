@@ -64,12 +64,20 @@ impl Link {
     }
 
     fn is_two_way(&self) -> bool {
-        self.quality().is_some()
+        self.hello
+            .as_ref()
+            .is_some_and(|hello| hello.state == HelloState::TwoWay)
     }
 
     fn quality(&self) -> Option<Quality> {
         let hello = self.hello.as_ref()?;
-        (hello.state == HelloState::TwoWay).then_some(hello.window.quality)
+        (hello.state == HelloState::TwoWay && !hello.intent.is_retiring())
+            .then_some(hello.window.quality)
+    }
+
+    pub(crate) fn is_retiring(&self) -> bool {
+        let hello = self.hello.as_ref();
+        hello.is_some_and(|hello| hello.intent.is_retiring())
     }
 
     pub(crate) fn two_way_since(&self) -> Option<Time> {
@@ -77,7 +85,9 @@ impl Link {
     }
 
     pub(crate) fn offers_release(&self) -> bool {
-        self.hello.as_ref().is_some_and(|hello| hello.release)
+        self.hello
+            .as_ref()
+            .is_some_and(|hello| hello.intent != Intent::Keep)
     }
 
     pub(crate) fn peer_offers_release(&self) -> bool {
@@ -147,6 +157,20 @@ impl HelloWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Keep,
+    Release,
+    Retire,
+    RetiredAndDrained,
+}
+
+impl Intent {
+    fn is_retiring(self) -> bool {
+        matches!(self, Self::Retire | Self::RetiredAndDrained)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Hello {
     state: HelloState,
@@ -154,8 +178,9 @@ pub(super) struct Hello {
     last_heard: Time,
     window: HelloWindow,
     two_way_since: Option<Time>,
-    release: bool,
+    intent: Intent,
     peer_releases: bool,
+    peer_drained: bool,
 }
 
 impl Hello {
@@ -166,23 +191,37 @@ impl Hello {
             last_heard: now,
             window: HelloWindow::new(),
             two_way_since: None,
-            release: false,
+            intent: Intent::Keep,
             peer_releases: false,
+            peer_drained: false,
         }
     }
 
     pub(super) fn take_owed(&mut self) -> Option<messaging_wire::Hello> {
         std::mem::take(&mut self.owed).then_some(messaging_wire::Hello {
             heard: self.state != HelloState::Unheard,
-            release: self.release,
+            release: self.intent != Intent::Keep,
         })
     }
 
     fn lose_two_way(&mut self, state: HelloState) {
         self.state = state;
         self.two_way_since = None;
-        self.release = false;
         self.peer_releases = false;
+        self.intend(Intent::Keep);
+    }
+
+    fn intend(&mut self, intent: Intent) {
+        self.intent = intent;
+        self.peer_drained = false;
+    }
+
+    pub(super) fn take_drained(&mut self, speaks_first: bool) -> bool {
+        let drained = self.intent == Intent::Retire && (speaks_first || self.peer_drained);
+        if drained {
+            self.intent = Intent::RetiredAndDrained;
+        }
+        drained
     }
 }
 
@@ -369,6 +408,12 @@ impl Links {
             hello.state = HelloState::TwoWay;
             hello.two_way_since.get_or_insert(now);
             hello.peer_releases = said.release;
+            if !said.release {
+                hello.peer_drained = false;
+                if hello.intent.is_retiring() {
+                    hello.intent = Intent::Release;
+                }
+            }
         } else {
             hello.lose_two_way(HelloState::OneWay);
         }
@@ -393,12 +438,13 @@ impl Links {
 
     pub(super) fn sending(&mut self, id: LinkId) -> Option<Sender<'_>> {
         let peer = self.peer(id)?;
-        let selected = self.link(peer) == Some(id);
+        let selected = self.link(peer);
         let Self { by_id, adjacencies } = self;
         let link = by_id.get_mut(&id)?;
+        let empties = selected.is_none() && link.is_retiring();
         let queue = adjacencies
             .get_mut(&peer)
-            .filter(|_| selected)
+            .filter(|_| selected == Some(id) || empties)
             .map(|adjacency| &mut adjacency.queue);
         Some(Sender {
             hello: link.hello.as_mut()?,
@@ -431,11 +477,52 @@ impl Links {
             .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (*id, hello.last_heard)))
     }
 
-    pub(super) fn offer_release(&mut self, id: LinkId, release: bool) {
-        if let Some(hello) = self.hello_mut(id) {
-            hello.release = release;
+    #[must_use]
+    pub(super) fn offer_release(&mut self, id: LinkId, release: bool) -> Peers {
+        self.changing(id, |hello| {
+            hello.intend(if release {
+                Intent::Release
+            } else {
+                Intent::Keep
+            });
             hello.owed = true;
+        })
+    }
+
+    #[must_use]
+    pub(super) fn retire(&mut self, id: LinkId) -> Peers {
+        self.changing(id, |hello| {
+            if hello.intent == Intent::Release && hello.peer_releases {
+                hello.intent = Intent::Retire;
+            }
+        })
+    }
+
+    #[must_use]
+    pub(super) fn hear_drained(&mut self, id: LinkId) -> bool {
+        let Some(link) = self.by_id.get_mut(&id) else {
+            return false;
+        };
+        let Some(hello) = &mut link.hello else {
+            return false;
+        };
+        hello.peer_drained = hello.intent != Intent::Keep && hello.peer_releases;
+        let is_over = hello.peer_drained && hello.intent == Intent::RetiredAndDrained;
+        link.carried_lsa &= !is_over;
+        is_over
+    }
+
+    fn changing(&mut self, id: LinkId, change: impl FnOnce(&mut Hello)) -> Peers {
+        let Some(link) = self.by_id.get_mut(&id) else {
+            return Peers::Same;
+        };
+        let (peer, before) = (link.peer, link.quality());
+        if let Some(hello) = &mut link.hello {
+            change(hello);
         }
+        let after = link.quality();
+        self.reselect(peer);
+        Peers::between(&before, &after)
     }
 
     fn quality(&self, peer: NodeId, network: NetworkName) -> Option<Quality> {
@@ -520,6 +607,12 @@ impl Links {
         self.adjacencies.get_mut(&peer)
     }
 
+    pub(super) fn is_two_way(&self, peer: NodeId) -> bool {
+        self.by_id
+            .values()
+            .any(|link| link.peer == peer && link.is_two_way())
+    }
+
     pub(super) fn is_up(&self, peer: NodeId) -> bool {
         self.link(peer).is_some()
     }
@@ -546,7 +639,7 @@ impl Links {
     pub(crate) fn up_peers_on(&self, network: NetworkName) -> impl Iterator<Item = NodeId> {
         self.by_id
             .values()
-            .filter(move |link| link.network == network && link.is_two_way())
+            .filter(move |link| link.network == network && link.quality().is_some())
             .map(|link| link.peer)
     }
 
@@ -587,7 +680,7 @@ mod tests {
     use messaging_wire::Hello;
 
     use super::{
-        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Quality, Time,
+        Cost, HelloWindow, Link, LinkId, LinkKind, Links, NetworkName, NodeId, Peers, Quality, Time,
     };
 
     #[test]
@@ -639,7 +732,7 @@ mod tests {
             );
             links.insert(id, link, Cost::DEFAULT, Some(Time::ZERO));
             assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
-            links.offer_release(id, true);
+            assert_eq!(links.offer_release(id, true), Peers::Same);
             let seen = |links: &Links| {
                 links.iter().next().map(|(_, link)| {
                     (
@@ -699,7 +792,7 @@ mod tests {
         let owed = |links: &mut Links| links.sending(id)?.hello.take_owed();
         assert_eq!(owed(&mut links), Some(says(true, false)));
         assert_eq!(owed(&mut links), None);
-        links.offer_release(id, true);
+        assert_eq!(links.offer_release(id, true), Peers::Same);
         assert_eq!(owed(&mut links), Some(says(true, true)));
         assert_eq!(owed(&mut links), None);
     }

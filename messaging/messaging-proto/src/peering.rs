@@ -179,6 +179,9 @@ pub(crate) enum PeeringOutput {
         link: LinkId,
         release: bool,
     },
+    Retire {
+        link: LinkId,
+    },
 }
 
 #[derive(Debug)]

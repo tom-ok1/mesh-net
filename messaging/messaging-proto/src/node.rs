@@ -293,7 +293,15 @@ impl Node {
     }
 
     pub(crate) fn offer_release(&mut self, id: LinkId, release: bool) {
-        self.links.offer_release(id, release);
+        let peers = self.links.offer_release(id, release);
+        self.after_adjacency_change(peers);
+    }
+
+    pub(crate) fn retire(&mut self, now: Time, id: LinkId) {
+        if now >= self.holddown_ends() || !self.restating.hastened {
+            let peers = self.links.retire(id);
+            self.after_adjacency_change(peers);
+        }
     }
 
     pub(crate) fn link_up(&mut self, now: Time, id: LinkId, link: Link) {
@@ -357,6 +365,14 @@ impl Node {
             Ok(Frame::Lsa(lsa)) => self.on_lsa(now, link, lsa),
             Ok(Frame::Data(data)) => self.on_data(now, link, data),
             Ok(Frame::Publish(publish)) => self.on_publish(now, link, publish),
+            Ok(Frame::Drained) => {
+                if self.links.hear_drained(link) {
+                    self.outputs.push_back(Output::Close {
+                        link,
+                        reason: CloseReason::Replaced,
+                    });
+                }
+            }
             Ok(Frame::LsaRequest(request)) => self.on_lsa_request(now, link, request),
             Err(_) => self.diagnose(Diagnostic::Malformed { link }),
         }
@@ -533,6 +549,8 @@ impl Node {
 
     pub(crate) fn poll_transmit(&mut self, now: Time, link: LinkId) -> Option<(Sending, Vec<u8>)> {
         let hop_decrement_ms = self.config.hop_decrement_ms;
+        let peer = self.links.peer(link)?;
+        let speaks_first = self.node_id() < peer;
         let mut sender = self.links.sending(link)?;
         let mut report = self.tally.report(&mut self.outputs);
         LANES
@@ -543,11 +561,11 @@ impl Node {
                     .then(|| sender.hello.take_owed())
                     .flatten()
                     .map(Frame::Hello);
-                let frame = hello.or_else(|| {
-                    sender
-                        .queue
-                        .as_deref_mut()?
-                        .take(now, hop_decrement_ms, lane, &mut report)
+                let queue = sender.queue.as_deref_mut();
+                let queued = || queue?.take(now, hop_decrement_ms, lane, &mut report);
+                let frame = hello.or_else(queued).or_else(|| {
+                    (lane == ORDERED && sender.hello.take_drained(speaks_first))
+                        .then_some(Frame::Drained)
                 })?;
                 Some((lane, frame))
             })

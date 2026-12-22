@@ -215,7 +215,7 @@ fn frame() -> impl Strategy<Value = Frame> {
             })
         },
     );
-    prop_oneof![hello, lsa, data, publish, lsa_request]
+    prop_oneof![hello, lsa, data, publish, lsa_request, Just(Frame::Drained)]
 }
 
 fn class() -> impl Strategy<Value = Class> {
@@ -494,8 +494,8 @@ fn unknown_kind_is_rejected() {
         DecodeErrorKind::UnknownKind(4)
     );
     assert_eq!(
-        Frame::decode(&[7, 7]).unwrap_err().kind(),
-        DecodeErrorKind::UnknownKind(7)
+        Frame::decode(&[7, 8]).unwrap_err().kind(),
+        DecodeErrorKind::UnknownKind(8)
     );
 }
 
@@ -1478,6 +1478,16 @@ fn golden_lsa_request() -> Frame {
         held_run: 0x1112_1314_1516_1718,
         ttl: 9,
     })
+}
+
+#[test]
+fn a_drained_frame_is_its_version_and_kind() {
+    assert_eq!(Frame::Drained.encode(), [7, 7]);
+    assert_eq!(Frame::decode(&[7, 7]), Ok(Frame::Drained));
+    assert_eq!(
+        Frame::decode(&[7, 7, 0]).unwrap_err().kind(),
+        DecodeErrorKind::TrailingBytes
+    );
 }
 
 #[test]
