@@ -141,7 +141,10 @@ fn an_announce_round_trips_through_encode_and_decode() -> Result<(), Box<dyn std
 
 #[test]
 fn a_hello_frame_round_trips_through_encode_and_decode() -> Result<(), DecodeError> {
-    let hello = Frame::Hello(Hello { heard: false });
+    let hello = Frame::Hello(Hello {
+        heard: false,
+        release: false,
+    });
     assert_eq!(Frame::decode(&hello.encode())?, hello);
     Ok(())
 }

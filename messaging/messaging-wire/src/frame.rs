@@ -18,6 +18,9 @@ pub(crate) const MAX_DATA_HEADER_LEN: usize =
 pub(crate) const PUBLISH_HEADER_LEN: usize =
     FRAME_HEADER_LEN + NodeId::LEN + 8 + 1 + 1 + MAX_TOPIC_LEN + Signature::LEN;
 
+const HELLO_UNHEARD: u8 = 0;
+const HELLO_HEARD: u8 = 1;
+const HELLO_HEARD_AND_RELEASES: u8 = 3;
 const KIND_HELLO: u8 = 1;
 const KIND_LSA: u8 = 2;
 const KIND_DATA: u8 = 3;
@@ -51,6 +54,7 @@ pub struct LsaRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub heard: bool,
+    pub release: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -369,7 +373,11 @@ impl Frame {
         match self {
             Frame::Hello(hello) => {
                 let mut out = header(KIND_HELLO, FRAME_HEADER_LEN + 1);
-                out.push(u8::from(hello.heard));
+                out.push(match (hello.heard, hello.release) {
+                    (false, _) => HELLO_UNHEARD,
+                    (true, false) => HELLO_HEARD,
+                    (true, true) => HELLO_HEARD_AND_RELEASES,
+                });
                 out
             }
             Frame::Lsa(lsa) => {
@@ -428,12 +436,13 @@ impl Frame {
         }
         let frame = match r.u8()? {
             KIND_HELLO => {
-                let heard = match r.u8()? {
-                    0 => false,
-                    1 => true,
+                let (heard, release) = match r.u8()? {
+                    HELLO_UNHEARD => (false, false),
+                    HELLO_HEARD => (true, false),
+                    HELLO_HEARD_AND_RELEASES => (true, true),
                     flag => return Err(DecodeError::new(DecodeErrorKind::InvalidHeardFlag(flag))),
                 };
-                Frame::Hello(Hello { heard })
+                Frame::Hello(Hello { heard, release })
             }
             KIND_LSA => {
                 let lifetime_ms = r.u32()?;

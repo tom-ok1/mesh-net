@@ -63,6 +63,18 @@ impl Link {
             .is_some_and(|hello| hello.state == HelloState::TwoWay)
     }
 
+    pub(crate) fn two_way_since(&self) -> Option<Time> {
+        self.hello.as_ref()?.two_way_since
+    }
+
+    pub(crate) fn offers_release(&self) -> bool {
+        self.hello.as_ref().is_some_and(|hello| hello.release)
+    }
+
+    pub(crate) fn peer_offers_release(&self) -> bool {
+        self.hello.as_ref().is_some_and(|hello| hello.peer_releases)
+    }
+
     fn handed(&self) -> u64 {
         u64::try_from(self.in_flight.len()).unwrap_or(u64::MAX)
     }
@@ -132,6 +144,9 @@ pub(super) struct Hello {
     owed: bool,
     last_heard: Time,
     window: HelloWindow,
+    two_way_since: Option<Time>,
+    release: bool,
+    peer_releases: bool,
 }
 
 impl Hello {
@@ -141,11 +156,24 @@ impl Hello {
             owed: true,
             last_heard: now,
             window: HelloWindow::new(),
+            two_way_since: None,
+            release: false,
+            peer_releases: false,
         }
     }
 
-    pub(super) fn take_owed(&mut self) -> Option<bool> {
-        std::mem::take(&mut self.owed).then_some(self.state != HelloState::Unheard)
+    pub(super) fn take_owed(&mut self) -> Option<messaging_wire::Hello> {
+        std::mem::take(&mut self.owed).then_some(messaging_wire::Hello {
+            heard: self.state != HelloState::Unheard,
+            release: self.release,
+        })
+    }
+
+    fn lose_two_way(&mut self, state: HelloState) {
+        self.state = state;
+        self.two_way_since = None;
+        self.release = false;
+        self.peer_releases = false;
     }
 }
 
@@ -296,7 +324,12 @@ impl Links {
     }
 
     #[must_use]
-    pub(super) fn hear(&mut self, id: LinkId, two_way: bool) -> Option<Heard> {
+    pub(super) fn hear(
+        &mut self,
+        now: Time,
+        id: LinkId,
+        said: messaging_wire::Hello,
+    ) -> Option<Heard> {
         let peer = self.peer(id)?;
         let before = self.quality(peer);
         let hello = self.hello_mut(id)?;
@@ -304,11 +337,13 @@ impl Links {
         if hello.state == HelloState::Unheard {
             hello.owed = true;
         }
-        hello.state = if two_way {
-            HelloState::TwoWay
+        if said.heard {
+            hello.state = HelloState::TwoWay;
+            hello.two_way_since.get_or_insert(now);
+            hello.peer_releases = said.release;
         } else {
-            HelloState::OneWay
-        };
+            hello.lose_two_way(HelloState::OneWay);
+        }
         self.reselect(peer);
         let after = self.quality(peer);
         Some(Heard {
@@ -369,6 +404,13 @@ impl Links {
             .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (*id, hello.last_heard)))
     }
 
+    pub(super) fn offer_release(&mut self, id: LinkId, release: bool) {
+        if let Some(hello) = self.hello_mut(id) {
+            hello.release = release;
+            hello.owed = true;
+        }
+    }
+
     pub(super) fn quality(&self, peer: NodeId) -> Option<Quality> {
         let link = self.link(peer)?;
         Some(self.by_id.get(&link)?.hello.as_ref()?.window.quality)
@@ -387,7 +429,7 @@ impl Links {
             if hello.state != HelloState::Unheard
                 && now.millis_since(hello.last_heard) >= silence_ms
             {
-                hello.state = HelloState::Unheard;
+                hello.lose_two_way(HelloState::Unheard);
                 stale.push(link.peer);
             }
             if before != after
@@ -437,7 +479,7 @@ impl Links {
             .collect()
     }
 
-    pub(super) fn up_peers(&self) -> impl Iterator<Item = NodeId> {
+    pub(crate) fn up_peers(&self) -> impl Iterator<Item = NodeId> {
         self.adjacencies
             .keys()
             .copied()
@@ -469,7 +511,9 @@ impl Links {
 
 #[cfg(test)]
 mod tests {
-    use super::{HelloWindow, Quality};
+    use messaging_wire::Hello;
+
+    use super::{HelloWindow, Link, LinkId, LinkKind, Links, NodeId, Quality, Time};
 
     #[test]
     fn paired_arrivals_across_tick_boundaries_do_not_look_like_loss() {
@@ -500,5 +544,55 @@ mod tests {
         window.observe();
         window.advance();
         assert_eq!(window.quality, Quality::Normal);
+    }
+
+    fn says(heard: bool, release: bool) -> Hello {
+        Hello { heard, release }
+    }
+
+    #[test]
+    fn a_one_way_hello_or_silence_withdraws_both_offers_and_restarts_the_two_way_clock() {
+        for silent in [false, true] {
+            let mut links = Links::default();
+            let id = LinkId::from_raw(1);
+            let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+            links.insert(id, link, Some(Time::ZERO));
+            assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
+            links.offer_release(id, true);
+            let seen = |links: &Links| {
+                links.iter().next().map(|(_, link)| {
+                    (
+                        link.two_way_since(),
+                        link.offers_release(),
+                        link.peer_offers_release(),
+                    )
+                })
+            };
+            assert_eq!(seen(&links), Some((Some(Time::ZERO), true, true)));
+
+            let later = Time::from_millis(400);
+            if silent {
+                let _ = links.review_contacts(later, 400);
+            } else {
+                assert!(links.hear(later, id, says(false, false)).is_some());
+            }
+            assert_eq!(seen(&links), Some((None, false, false)));
+
+            assert!(links.hear(later, id, says(true, false)).is_some());
+            assert_eq!(seen(&links), Some((Some(later), false, false)));
+        }
+    }
+
+    #[test]
+    fn the_latest_hello_of_the_peer_decides_whether_it_offers_release() {
+        let mut links = Links::default();
+        let id = LinkId::from_raw(1);
+        let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+        links.insert(id, link, Some(Time::ZERO));
+        for offer in [true, false, true] {
+            assert!(links.hear(Time::ZERO, id, says(true, offer)).is_some());
+            let offered = links.iter().map(|(_, link)| link.peer_offers_release());
+            assert_eq!(offered.collect::<Vec<_>>(), [offer]);
+        }
     }
 }

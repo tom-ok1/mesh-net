@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use messaging_identity::NodeKey;
 use messaging_testkit::members;
-use messaging_wire::{AddrList, Announce, NodeId};
+use messaging_wire::{AddrList, Announce, Frame, Hello, NeighborList, NodeId, Subscriptions};
 
-use model::{AttachmentId, Preference};
+use model::{AttachmentId, CandidateState, Preference};
 
-use super::{Peering, PeeringConfig, PeeringOutput};
-use crate::node::Links;
+use super::{LinkKind, Peering, PeeringConfig, PeeringOutput, Topology};
+use crate::config::Config;
+use crate::node::{LinkId, Links, Node, Run};
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
 
@@ -22,6 +23,7 @@ const CONFIG: PeeringConfig = PeeringConfig {
     backoff_max_ms: 4_000,
     probe_max_ms: 2_000,
     select_hold_ms: 0,
+    topology: crate::Topology::Fixed,
     max_neighbors: 10,
     stable_link_ms: 10_000,
 };
@@ -199,5 +201,157 @@ fn own_current_announcement_heard_on_another_attachment_of_the_same_link_is_igno
         next,
         "own current announcement moved the schedule"
     );
+    Ok(())
+}
+
+const CROWD: u8 = 16;
+
+fn hears(node: &mut Node, now: Time, release: bool) {
+    let hello = Frame::Hello(Hello {
+        heard: true,
+        release,
+    })
+    .encode();
+    for peer in 2..=CROWD {
+        node.receive(now, LinkId::from_raw(u64::from(peer)), &hello);
+    }
+    node.handle_timeout(now);
+}
+
+fn crowd(topology: Topology) -> TestResult<(Node, Peering)> {
+    let everyone: Vec<u8> = (1..=CROWD).collect();
+    let config = PeeringConfig {
+        topology,
+        max_neighbors: usize::from(CROWD),
+        ..CONFIG
+    };
+    let mut node = Node::new(
+        key(1)?,
+        members(&everyone)?,
+        Config::default(),
+        1_000,
+        Run::from_raw(1),
+        Time::ZERO,
+    )?;
+    let mut peering = Peering::new(key(1)?, members(&everyone)?, config, 1_000, 1, Time::ZERO)?;
+    let addresses = addrs("addr-1")?;
+    peering.attachment_up(
+        Time::ZERO,
+        ATTACHMENT,
+        Preference::default(),
+        addresses,
+        node.links(),
+    );
+    for peer in 2..=CROWD {
+        let link = LinkId::from_raw(u64::from(peer));
+        let heard = announcement(peer, 1, "remote")?;
+        peering.receive(Time::ZERO, ATTACHMENT, &heard, node.links());
+        let up = peering
+            .link_up(
+                Time::ZERO,
+                link,
+                id(peer),
+                Some(ATTACHMENT),
+                LinkKind::Accepted,
+                node.links(),
+            )
+            .ok_or("refused")?;
+        node.link_up(Time::ZERO, link, up);
+    }
+    hears(&mut node, Time::ZERO, false);
+    for peer in 2..=CROWD {
+        let others = everyone.iter().filter(|other| **other != peer);
+        let lsa = key(peer)?.sign_lsa(
+            1,
+            1,
+            NeighborList::new(others.map(|other| id(*other)))?,
+            Subscriptions::default(),
+            120_000,
+        );
+        let link = LinkId::from_raw(u64::from(peer));
+        node.receive(Time::ZERO, link, &Frame::Lsa(lsa.into_lsa()).encode());
+    }
+    drain(&mut peering);
+    Ok((node, peering))
+}
+
+fn review(node: &mut Node, peering: &mut Peering, now: Time) -> (Vec<LinkId>, Vec<LinkId>) {
+    if peering.review_due(now) {
+        peering.review(now, &node.surroundings());
+    }
+    let mut offered = Vec::new();
+    let mut closed = Vec::new();
+    for output in drain(peering) {
+        match output {
+            PeeringOutput::OfferRelease { link, release } => {
+                node.offer_release(link, release);
+                offered.extend(release.then_some(link));
+            }
+            PeeringOutput::Close { link } => closed.push(link),
+            PeeringOutput::Announce { .. } | PeeringOutput::Dial(_) => {}
+        }
+    }
+    (offered, closed)
+}
+
+#[test]
+fn a_redundant_link_closes_only_once_both_ends_offer_it() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Adaptive)?;
+    let mut offers = Vec::new();
+    for second in 0..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(&mut node, now, false);
+        let (offered, closed) = review(&mut node, &mut peering, now);
+        assert!(offered.is_empty() || second >= 10, "offered at {second} s");
+        assert_eq!(closed, [], "closed alone at {second} s");
+        offers.extend(offered);
+    }
+    assert!(!offers.is_empty() && offers.len() < usize::from(CROWD) - 1);
+
+    let now = Time::from_millis(20_000);
+    hears(&mut node, now, true);
+    let (_, closed) = review(&mut node, &mut peering, now);
+    assert_eq!(closed, offers);
+    Ok(())
+}
+
+#[test]
+fn a_fixed_node_never_offers_nor_closes_a_link_its_peers_offer() -> TestResult {
+    let (mut node, mut peering) = crowd(Topology::Fixed)?;
+    for second in 0..20 {
+        let now = Time::from_millis(second * 1_000);
+        hears(&mut node, now, true);
+        assert_eq!(review(&mut node, &mut peering, now), (vec![], vec![]));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_adaptive_node_names_a_peer_without_an_address_as_such() -> TestResult {
+    let (low, high) = two_seeds_low_first();
+    for topology in [Topology::Fixed, Topology::Adaptive] {
+        let config = PeeringConfig { topology, ..CONFIG };
+        let mut d = Peering::new(key(high)?, members(&[1, 2])?, config, 1_000, 1, Time::ZERO)?;
+        let none = AddrList::new([])?;
+        d.attachment_up(
+            Time::ZERO,
+            ATTACHMENT,
+            Preference::default(),
+            addrs("here")?,
+            &Links::default(),
+        );
+        let silent = key(low)?.sign_announce(1, none).as_announce().encode();
+        d.receive(Time::ZERO, ATTACHMENT, &silent, &Links::default());
+        let states: Vec<_> = d
+            .candidates(Time::ZERO, &Links::default())
+            .into_iter()
+            .map(|candidate| candidate.state)
+            .collect();
+        let expected = match topology {
+            Topology::Fixed => CandidateState::NotSelected,
+            Topology::Adaptive => CandidateState::NoAddress,
+        };
+        assert_eq!(states, [expected]);
+    }
     Ok(())
 }
