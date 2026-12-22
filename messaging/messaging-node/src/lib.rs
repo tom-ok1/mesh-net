@@ -13,7 +13,7 @@ use messaging_runtime::{LinkRuntime, random_run, wall_clock_ms};
 pub use messaging_identity::{Issuer, public_key};
 pub use messaging_link::{
     AttachmentId, Beacon as LinkBeacon, BeaconEvent, Lane, LaneSender, LinkError, LinkErrorKind,
-    LinkReceiver, MAX_MESSAGE_LEN, Preference, RawTransport,
+    LinkReceiver, MAX_MESSAGE_LEN, RawTransport,
 };
 pub use messaging_link_quinn::{
     DEFAULT_PORT as DEFAULT_BEACON_PORT, DEFAULT_SEND_WINDOW, InterfaceSelection,
@@ -22,10 +22,10 @@ pub use messaging_proto::{Config, MAX_OPEN_CHANNELS, PeeringConfig, Topology};
 pub use messaging_runtime::{Notice, Notices, RuntimeConfig};
 pub use messaging_wire::{HexError, MemberRecord, MeshId, RecordTextError};
 pub use model::{
-    CandidateSource, CandidateState, ChannelId, Counters, DialFailure, Event, LinkInfo, LinkOrigin,
-    LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, Messaging,
-    NextEvent, NodeId, Pattern, PeerCandidate, RequestError, RequestId, ResponseToken, Route,
-    RuntimeError, Status, Topic,
+    CandidateSource, CandidateState, ChannelId, Cost, Counters, DialFailure, Event, LinkInfo,
+    LinkOrigin, LinkSample, LinkStateRecord, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN,
+    Messaging, NetworkName, NetworkNameError, NextEvent, NodeId, Pattern, PeerCandidate,
+    RequestError, RequestId, ResponseToken, Route, RuntimeError, Status, Topic,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub struct MeshConfig {
     pub issuer: [u8; 32],
     pub members: Vec<MemberRecord>,
     pub neighbours: PeeringConfig,
+    pub networks: BTreeMap<NetworkName, Cost>,
     pub protocol: Config,
     pub runtime: RuntimeConfig,
 }
@@ -59,6 +60,7 @@ impl MeshConfig {
             issuer,
             members,
             neighbours: PeeringConfig::default(),
+            networks: BTreeMap::new(),
             protocol: Config::default(),
             runtime: RuntimeConfig::default(),
         }
@@ -72,7 +74,6 @@ pub struct QuicConfig<D = Discovery> {
     pub dial: Vec<SocketAddr>,
     pub discovery: D,
     pub send_window: NonZeroU64,
-    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl QuicConfig {
@@ -86,7 +87,6 @@ impl QuicConfig {
                 port: DEFAULT_BEACON_PORT,
             },
             send_window: DEFAULT_SEND_WINDOW,
-            interface_preference: BTreeMap::new(),
         }
     }
 
@@ -100,7 +100,6 @@ impl QuicConfig {
             dial: self.dial,
             discovery: beacon_at,
             send_window: self.send_window,
-            interface_preference: self.interface_preference,
         }
     }
 }
@@ -144,20 +143,16 @@ pub fn start(config: &MeshConfig, quic: QuicConfig) -> Result<(Started, SocketAd
             config,
             quic.with_beacon(|_| Ok::<_, StartError>(NoBeacon::default())),
         ),
-        Discovery::LinkLocal { interfaces, port } => {
-            let interface_preference = quic.interface_preference.clone();
-            start_quic_with(
-                config,
-                quic.with_beacon(|local_addr| {
-                    LinkLocalBeacon::bind(BeaconConfig {
-                        interfaces,
-                        port,
-                        quic_port: local_addr.port(),
-                        interface_preference,
-                    })
-                }),
-            )
-        }
+        Discovery::LinkLocal { interfaces, port } => start_quic_with(
+            config,
+            quic.with_beacon(|local_addr| {
+                LinkLocalBeacon::bind(BeaconConfig {
+                    interfaces,
+                    port,
+                    quic_port: local_addr.port(),
+                })
+            }),
+        ),
     }
 }
 
@@ -173,7 +168,6 @@ where
     let trusted = membership(config)?;
     let mut link = QuinnConfig::default();
     link.send_window = quic.send_window;
-    link.interface_preference = quic.interface_preference;
     let transport = QuinnTransport::bind_with(quic.listen, config.seed, &trusted, link)
         .map_err(StartError::new)?;
     let local_addr = transport.local_addr().map_err(StartError::new)?;
@@ -231,6 +225,7 @@ where
             members: trusted,
             protocol: config.protocol,
             peering: config.neighbours,
+            networks: config.networks.clone(),
             started_ms: wall_clock_ms(),
             run: Run::from_raw(random_run().map_err(StartError::new)?),
             rng_seed: u64::from(me.as_raw()),
@@ -238,6 +233,10 @@ where
         Time::ZERO,
     )
     .map_err(StartError::new)?;
+    let dial = dial
+        .into_iter()
+        .map(|addr| (NetworkName::DEFAULT, addr))
+        .collect();
     let (runtime, notices) = LinkRuntime::new(core, transport, beacon, dial, config.runtime);
     Ok(Started {
         node_id: me,

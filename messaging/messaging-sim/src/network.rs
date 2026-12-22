@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{DIAL_MS, Dial, Medium, MediumKind, Origin, Preference, Sim, StaticId, WireId};
+use super::{Cost, DIAL_MS, Dial, Medium, MediumKind, NetworkName, Origin, Sim, StaticId, WireId};
 use crate::{LinkId, attachment_of, medium_of};
 
 const HANDSHAKE_CROSSINGS: u64 = 3;
@@ -26,12 +26,17 @@ impl Sim {
 
     pub fn connect_over(&mut self, a: usize, b: usize, medium: usize) -> LinkId {
         let now = self.now;
-        let statics = [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now)));
+        let network = self
+            .media
+            .get(medium)
+            .map_or(NetworkName::DEFAULT, |m| m.network);
+        let statics =
+            [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now, network)));
         let origin = Origin::Fixture {
             statics,
             cut: false,
         };
-        let link = self.new_link(a, b, origin, Some(medium), [Preference::default(); 2]);
+        let link = self.new_link(a, b, origin, Some(medium), network);
         if self.links.get(&link).is_some_and(|l| self.reaches(l)) {
             self.set_up(link);
         }
@@ -39,6 +44,10 @@ impl Sim {
             self.drain(end);
         }
         link.0
+    }
+
+    pub(super) fn cost(&self, network: NetworkName) -> Cost {
+        self.networks.get(&network).copied().unwrap_or_default()
     }
 
     #[must_use]

@@ -18,8 +18,8 @@ use messaging_wire::{
     AddrList, ChannelId, Event, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
 use model::{
-    LinkInfo, LinkStateRecord, Messaging, NextEvent, PeerCandidate, RequestError, Route,
-    RuntimeError, Status,
+    LinkInfo, LinkStateRecord, Messaging, NetworkName, NextEvent, PeerCandidate, RequestError,
+    Route, RuntimeError, Status,
 };
 use tokio::sync::mpsc;
 use tracing::field::{Empty, display};
@@ -391,7 +391,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         mut core: Core,
         transport: T,
         beacon: B,
-        dial: Vec<T::Addr>,
+        dial: Vec<(NetworkName, T::Addr)>,
         config: RuntimeConfig,
     ) -> (Self, Notices) {
         let (events, inbox) = mpsc::channel(EVENT_QUEUE);
@@ -399,7 +399,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
         let clock = Clock::start();
         let dial = dial
             .into_iter()
-            .map(|addr| (core.add_static(clock.now()), addr))
+            .map(|(network, addr)| (core.add_static(clock.now(), network), addr))
             .collect();
         let span = info_span!(
             target: TARGET,
@@ -567,7 +567,7 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                     now,
                     link.peer.as_bytes(),
                     link.attachment,
-                    link.preference,
+                    link.network,
                     kind,
                 ) {
                     Ok((id, peer)) => self.attach(id, peer, link, kind),
@@ -635,11 +635,13 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
             }
             BeaconEvent::AttachmentUp {
                 attachment,
+                network,
                 addrs,
-                preference,
+                routable,
             } => {
-                if let Ok(addrs) = AddrList::new(addrs) {
-                    self.core.attachment_up(now, attachment, preference, addrs);
+                if let (Ok(addrs), Ok(routable)) = (AddrList::new(addrs), AddrList::new(routable)) {
+                    self.core
+                        .attachment_up(now, attachment, network, addrs, routable);
                 }
             }
             BeaconEvent::AttachmentDown { attachment } => {

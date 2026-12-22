@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -7,8 +7,8 @@ use messaging_wire::{
     AddrList, ChannelId, Event, LsaBody, NodeId, Pattern, Payload, RequestId, ResponseToken, Topic,
 };
 use model::{
-    AttachmentId, Counters, DialFailure, LinkInfo, LinkStateRecord, PeerCandidate, Preference,
-    RequestError, Route,
+    AttachmentId, Cost, Counters, DialFailure, LinkInfo, LinkStateRecord, NetworkName,
+    PeerCandidate, RequestError, Route,
 };
 
 use crate::config::{Config, ConfigError};
@@ -47,6 +47,7 @@ pub struct CoreConfig {
     pub members: Membership,
     pub protocol: Config,
     pub peering: PeeringConfig,
+    pub networks: BTreeMap<NetworkName, Cost>,
     pub started_ms: u64,
     pub run: Run,
     pub rng_seed: u64,
@@ -95,6 +96,7 @@ impl Core {
             members,
             protocol,
             peering,
+            networks,
             started_ms,
             run,
             rng_seed,
@@ -109,7 +111,7 @@ impl Core {
             now,
         )
         .map_err(|error| CoreConfigError(Invalid::Protocol(error)))?;
-        let peering = Peering::new(key, members, peering, started_ms, rng_seed, now)
+        let peering = Peering::new(key, members, peering, networks, started_ms, rng_seed, now)
             .map_err(|error| CoreConfigError(Invalid::Peering(error)))?;
         Ok(Self {
             node,
@@ -125,8 +127,8 @@ impl Core {
         self.settle(now);
     }
 
-    pub fn add_static(&mut self, now: Time) -> StaticId {
-        let id = self.peering.add_static(now, self.node.links());
+    pub fn add_static(&mut self, now: Time, network: NetworkName) -> StaticId {
+        let id = self.peering.add_static(now, network, self.node.links());
         self.settle(now);
         id
     }
@@ -136,7 +138,7 @@ impl Core {
         now: Time,
         key: &[u8; 32],
         attachment: Option<AttachmentId>,
-        preference: Preference,
+        network: NetworkName,
         kind: LinkKind,
     ) -> Result<(LinkId, NodeId), Refused> {
         let reached = self
@@ -156,16 +158,16 @@ impl Core {
             return Err(Refused::Untrusted);
         };
         let id = LinkId::from_raw(self.next_link);
-        let Some(link) = self
-            .peering
-            .link_up(now, id, peer, attachment, kind, self.node.links())
+        let Some(link) =
+            self.peering
+                .link_up(now, id, peer, attachment, network, kind, self.node.links())
         else {
             self.node.refused(peer);
             self.settle(now);
             return Err(Refused::NeighbourLimit { peer });
         };
         self.next_link += 1;
-        self.node.link_up(now, id, link.with_preference(preference));
+        self.node.link_up(now, id, link);
         self.settle(now);
         Ok((id, peer))
     }
@@ -202,11 +204,12 @@ impl Core {
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        preference: Preference,
+        network: NetworkName,
         addrs: AddrList,
+        routable: AddrList,
     ) {
         self.peering
-            .attachment_up(now, attachment, preference, addrs, self.node.links());
+            .attachment_up(now, attachment, network, addrs, routable, self.node.links());
         self.settle(now);
     }
 

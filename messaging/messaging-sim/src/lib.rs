@@ -12,9 +12,9 @@ use messaging_proto::{
     Sending, StaticId,
 };
 pub use messaging_proto::{
-    ChannelId, Config, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId,
-    MessageClass, MessageError, PeeringConfig, Preference, PublishDrop, RequestError, RequestId,
-    ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
+    ChannelId, Config, Cost, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
+    LinkId, MessageClass, MessageError, NetworkName, PeeringConfig, PublishDrop, RequestError,
+    RequestId, ResponseToken, Run, SplitMix64, Time, Timeout, Unroutable,
 };
 use messaging_wire::{AddrList, Class, Frame, MeshId, NodeId, Pattern, Payload, Topic};
 
@@ -62,14 +62,8 @@ struct Medium {
     silent: bool,
     kind: MediumKind,
     attached: BTreeSet<usize>,
-    preferences: BTreeMap<usize, Preference>,
+    network: NetworkName,
     in_range: BTreeSet<(usize, usize)>,
-}
-
-impl Medium {
-    fn preference_at(&self, node: usize) -> Preference {
-        self.preferences.get(&node).copied().unwrap_or_default()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +88,7 @@ struct SimLink {
     silent: bool,
     origin: Origin,
     medium: Option<usize>,
-    preferences: [Preference; 2],
+    network: NetworkName,
     ends: [Option<LinkId>; 2],
     last_arrival_at_a: Time,
     last_arrival_at_b: Time,
@@ -128,12 +122,6 @@ impl SimLink {
         } else {
             None
         }
-    }
-
-    fn preference_at(&self, end: usize) -> Preference {
-        self.side(end)
-            .and_then(|side| self.preferences.get(side).copied())
-            .unwrap_or_default()
     }
 
     fn static_at(&self, end: usize) -> Option<StaticId> {
@@ -329,6 +317,7 @@ pub struct Sim {
     peering_config: PeeringConfig,
     peering_rng: SplitMix64,
     media: Vec<Medium>,
+    networks: BTreeMap<NetworkName, Cost>,
     blocked: BTreeSet<(usize, usize)>,
     distrusted: BTreeSet<(usize, usize)>,
     lifetimes: BTreeMap<(usize, usize), u64>,
@@ -376,6 +365,7 @@ impl Sim {
                         members: trusted.clone(),
                         protocol: config,
                         peering: peering_config,
+                        networks: BTreeMap::new(),
                         started_ms: wall_clock_ms(Time::ZERO),
                         run,
                         rng_seed: peering_rng.next_u64(),
@@ -416,6 +406,7 @@ impl Sim {
             peering_config,
             peering_rng,
             media: Vec::new(),
+            networks: BTreeMap::new(),
             blocked: BTreeSet::new(),
             distrusted: BTreeSet::new(),
             lifetimes: BTreeMap::new(),
@@ -470,23 +461,23 @@ impl Sim {
     }
 
     pub fn add_medium(&mut self, kind: MediumKind) -> usize {
+        self.add_network(NetworkName::DEFAULT, kind)
+    }
+
+    pub fn add_network(&mut self, network: NetworkName, kind: MediumKind) -> usize {
         self.media.push(Medium {
             radio: None,
             latency_ms: None,
             silent: false,
             kind,
             attached: BTreeSet::new(),
-            preferences: BTreeMap::new(),
+            network,
             in_range: BTreeSet::new(),
         });
         self.media.len().saturating_sub(1)
     }
 
     pub fn attach(&mut self, node: usize, medium: usize) {
-        self.attach_with_preference(node, medium, Preference::default());
-    }
-
-    pub fn attach_with_preference(&mut self, node: usize, medium: usize, preference: Preference) {
         if node >= self.nodes.len() {
             return;
         }
@@ -496,7 +487,7 @@ impl Sim {
         if !m.attached.insert(node) {
             return;
         }
-        m.preferences.insert(node, preference);
+        let network = m.network;
         if self.is_running(node) {
             let now = self.now;
             if let (Some(core), Some(attachment), Some(addrs)) = (
@@ -504,7 +495,7 @@ impl Sim {
                 attachment_of(medium),
                 node_addrs(node, medium),
             ) {
-                core.attachment_up(now, attachment, preference, addrs);
+                core.attachment_up(now, attachment, network, addrs, AddrList::default());
             }
             self.drain(node);
         }
@@ -517,7 +508,6 @@ impl Sim {
         if !m.attached.remove(&node) {
             return;
         }
-        m.preferences.remove(&node);
         if self.is_running(node) {
             let now = self.now;
             if let (Some(core), Some(attachment)) = (self.core_mut(node), attachment_of(medium)) {
@@ -722,7 +712,7 @@ impl Sim {
         for l in self.links.values().filter(|l| l.usable()) {
             let (a, b) = (l.a, l.b);
             let between = pairs.entry(pair(a, b)).or_default();
-            let ranks = |l: &SimLink| [a, b].map(|end| l.preference_at(end));
+            let ranks = |l: &SimLink| self.cost(l.network);
             if let Some(other) = between
                 .iter()
                 .find(|other| other.medium == l.medium || ranks(other) == ranks(l))
@@ -877,17 +867,13 @@ impl Sim {
     }
 
     pub fn connect(&mut self, a: usize, b: usize) -> LinkId {
-        self.connect_with_preference(a, b, Preference::default())
+        self.connect_on(a, b, NetworkName::DEFAULT)
     }
 
-    pub fn connect_with_preference(
-        &mut self,
-        a: usize,
-        b: usize,
-        preference: Preference,
-    ) -> LinkId {
+    pub fn connect_on(&mut self, a: usize, b: usize, network: NetworkName) -> LinkId {
         let now = self.now;
-        let statics = [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now)));
+        let statics =
+            [a, b].map(|end| self.core_mut(end).map(|core| core.add_static(now, network)));
         let link = self.new_link(
             a,
             b,
@@ -896,7 +882,7 @@ impl Sim {
                 cut: false,
             },
             None,
-            [preference; 2],
+            network,
         );
         self.set_up(link);
         link.0
@@ -908,7 +894,7 @@ impl Sim {
         b: usize,
         origin: Origin,
         medium: Option<usize>,
-        preferences: [Preference; 2],
+        network: NetworkName,
     ) -> WireId {
         let id = self.next_wire();
         self.next_link += 1;
@@ -925,7 +911,7 @@ impl Sim {
                 silent: false,
                 origin,
                 medium,
-                preferences,
+                network,
                 ends: [None, None],
                 last_arrival_at_a: self.now,
                 last_arrival_at_b: self.now,
@@ -1519,8 +1505,7 @@ impl Sim {
                 continue;
             };
             let kind = LinkKind::Dialed(DialTarget::Static(index));
-            if let Ok((local, _)) = core.link_up(now, &key, attachment, l.preference_at(end), kind)
-            {
+            if let Ok((local, _)) = core.link_up(now, &key, attachment, l.network, kind) {
                 *slot = Some(local);
             }
         }
@@ -2064,31 +2049,23 @@ impl Sim {
             return;
         };
         let attachment = attachment_of(medium);
-        let preferences = self
+        let network = self
             .media
             .get(medium)
-            .map_or([Preference::default(); 2], |m| {
-                [from, to].map(|end| m.preference_at(end))
-            });
-        let [at_from_preference, at_to_preference] = preferences;
+            .map_or(NetworkName::DEFAULT, |m| m.network);
         let kind = LinkKind::Dialed(DialTarget::Peer(peer));
         let Some(Ok((at_from, _))) = self
             .core_mut(from)
-            .map(|core| core.link_up(now, &to_key, attachment, at_from_preference, kind))
+            .map(|core| core.link_up(now, &to_key, attachment, network, kind))
         else {
             self.drain(from);
             return;
         };
         self.wires.insert((from, at_from), self.next_wire());
-        let Some(Ok((at_to, _))) = self.core_mut(to).map(|core| {
-            core.link_up(
-                now,
-                &from_key,
-                attachment,
-                at_to_preference,
-                LinkKind::Accepted,
-            )
-        }) else {
+        let Some(Ok((at_to, _))) = self
+            .core_mut(to)
+            .map(|core| core.link_up(now, &from_key, attachment, network, LinkKind::Accepted))
+        else {
             if let Some(core) = self.core_mut(from) {
                 core.link_down(now, at_from);
             }
@@ -2096,7 +2073,7 @@ impl Sim {
             self.drain(to);
             return;
         };
-        let link = self.new_link(from, to, Origin::Dialed, Some(medium), preferences);
+        let link = self.new_link(from, to, Origin::Dialed, Some(medium), network);
         self.open(link, [Some(at_from), Some(at_to)]);
     }
 
@@ -2116,6 +2093,7 @@ impl Sim {
                 members: self.trusted.clone(),
                 protocol: self.config,
                 peering: self.peering_config,
+                networks: self.networks.clone(),
                 started_ms,
                 run,
                 rng_seed: self.peering_rng.next_u64(),
@@ -2130,7 +2108,10 @@ impl Sim {
             .filter_map(|(id, l)| Some((*id, self.key_of(l.other(i)?))))
             .collect();
         for (link, key) in fixtures {
-            let index = core.add_static(now);
+            let Some(network) = self.links.get(&link).map(|l| l.network) else {
+                continue;
+            };
+            let index = core.add_static(now, network);
             let attachment = self.fixture_attachment(link);
             let Some(l) = self.links.get_mut(&link) else {
                 continue;
@@ -2144,7 +2125,6 @@ impl Sim {
                 *slot = Some(index);
             }
             let up = l.up;
-            let preference = l.preference_at(i);
             if let Some(slot) = l.ends.get_mut(side) {
                 *slot = None;
             }
@@ -2153,7 +2133,7 @@ impl Sim {
             }
             let kind = LinkKind::Dialed(DialTarget::Static(index));
             if let Some(Ok((local, _))) =
-                key.map(|key| core.link_up(now, &key, attachment, preference, kind))
+                key.map(|key| core.link_up(now, &key, attachment, network, kind))
             {
                 if let Some(slot) = l.ends.get_mut(side) {
                     *slot = Some(local);
@@ -2166,7 +2146,7 @@ impl Sim {
                 && let (Some(attachment), Some(addrs)) =
                     (attachment_of(index), node_addrs(i, index))
             {
-                core.attachment_up(now, attachment, medium.preference_at(i), addrs);
+                core.attachment_up(now, attachment, medium.network, addrs, AddrList::default());
             }
         }
         if let Some(node) = self.nodes.get_mut(i) {

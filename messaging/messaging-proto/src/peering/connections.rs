@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use messaging_wire::NodeId;
-use model::{AttachmentId, CandidateSource, CandidateState, PeerCandidate, Preference};
+use model::{AttachmentId, CandidateSource, CandidateState, Cost, NetworkName, PeerCandidate};
 
 use super::adaptive::{Adaptive, Candidate, REVIEW_MS};
 use super::announcements::{Accepted, FindingId, Found, Heard, Known};
@@ -32,7 +32,8 @@ struct InFlight {
 pub(super) struct Connections {
     me: NodeId,
     config: PeeringConfig,
-    attachments: BTreeMap<AttachmentId, Preference>,
+    networks: BTreeMap<NetworkName, Cost>,
+    attachments: BTreeMap<AttachmentId, NetworkName>,
     serves: BTreeMap<LinkId, BTreeSet<DialTarget>>,
     replaced: BTreeSet<LinkId>,
     last_reached: BTreeMap<StaticId, NodeId>,
@@ -45,10 +46,16 @@ pub(super) struct Connections {
 }
 
 impl Connections {
-    pub(super) fn new(me: NodeId, config: PeeringConfig, rng: SplitMix64) -> Self {
+    pub(super) fn new(
+        me: NodeId,
+        config: PeeringConfig,
+        networks: BTreeMap<NetworkName, Cost>,
+        rng: SplitMix64,
+    ) -> Self {
         Self {
             me,
             config,
+            networks,
             attachments: BTreeMap::new(),
             serves: BTreeMap::new(),
             replaced: BTreeSet::new(),
@@ -65,15 +72,15 @@ impl Connections {
         }
     }
 
-    pub(super) fn add_static(&mut self, now: Time) -> StaticId {
+    pub(super) fn add_static(&mut self, now: Time, _network: NetworkName) -> StaticId {
         let id = StaticId(self.statics);
         self.statics += 1;
         self.targets.insert(DialTarget::Static(id), self.fresh(now));
         id
     }
 
-    pub(super) fn attachment_up(&mut self, attachment: AttachmentId, preference: Preference) {
-        self.attachments.insert(attachment, preference);
+    pub(super) fn attachment_up(&mut self, attachment: AttachmentId, network: NetworkName) {
+        self.attachments.insert(attachment, network);
     }
 
     pub(super) fn attachment_down(&mut self, attachment: AttachmentId) {
@@ -186,6 +193,7 @@ impl Connections {
         id: LinkId,
         peer: NodeId,
         attachment: Option<AttachmentId>,
+        network: NetworkName,
         kind: LinkKind,
         links: &Links,
     ) -> Option<(Link, Option<LinkId>)> {
@@ -237,7 +245,10 @@ impl Connections {
             schedule.not_before = now;
         }
         self.due_now(now, DialTarget::Peer(peer));
-        Some((Link::new(peer, attachment, kind, now), closed))
+        Some((
+            Link::new(peer, attachment, network, self.cost(network), kind, now),
+            closed,
+        ))
     }
 
     #[must_use]
@@ -423,9 +434,8 @@ impl Connections {
                 DialTarget::Peer(peer) => peer,
             };
             let mut heard: Vec<_> = self.dialable(peer, known, links).collect();
-            heard.sort_by_key(|(attachment, heard, preference)| {
-                (Reverse(*preference), Reverse(heard.last), *attachment)
-            });
+            heard
+                .sort_by_key(|(attachment, heard, cost)| (*cost, Reverse(heard.last), *attachment));
             let mut next: VecDeque<(AttachmentId, Vec<u8>)> = heard
                 .into_iter()
                 .flat_map(|(attachment, heard, _)| {
@@ -677,24 +687,24 @@ impl Connections {
         peer: NodeId,
         known: &'a Known,
         links: &'a Links,
-    ) -> impl Iterator<Item = (AttachmentId, &'a Heard, Preference)> + 'a {
+    ) -> impl Iterator<Item = (AttachmentId, &'a Heard, Cost)> + 'a {
         let to_peer = move || {
             self.linked(links)
                 .filter(move |(_, link)| link.peer == peer)
         };
-        let floor = to_peer().map(|(_, link)| link.preference).max();
+        let floor = to_peer().map(|(_, link)| link.cost).min();
         let unlinked = floor.is_none() && !self.reached_by_static(peer);
         let on = move |attachment: AttachmentId| {
             self.attachments
                 .get(&attachment)
-                .copied()
+                .map(|network| self.cost(*network))
                 .unwrap_or_default()
         };
         let announced = known
             .announced(peer)
             .map(move |(attachment, heard)| (attachment, heard, on(attachment)))
-            .filter(move |(attachment, _, preference)| {
-                let preferred = floor.is_some_and(|floor| *preference > floor)
+            .filter(move |(attachment, _, cost)| {
+                let preferred = floor.is_some_and(|floor| *cost < floor)
                     && !to_peer().any(|(_, link)| link.attachment == Some(*attachment));
                 (unlinked && self.initiates(peer)) || preferred
             });
@@ -703,6 +713,10 @@ impl Connections {
             .filter(move |_| unlinked)
             .map(move |(attachment, heard)| (attachment, heard, on(attachment)));
         announced.chain(found)
+    }
+
+    fn cost(&self, network: NetworkName) -> Cost {
+        self.networks.get(&network).copied().unwrap_or_default()
     }
 
     fn linked<'a>(&'a self, links: &'a Links) -> impl Iterator<Item = (LinkId, &'a Link)> {

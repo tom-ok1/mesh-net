@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use messaging_wire::NodeId;
-use model::{AttachmentId, LinkInfo, LinkOrigin, Preference};
+use model::{AttachmentId, Cost, LinkInfo, LinkOrigin, NetworkName};
 
 use super::LinkId;
 use super::lane::LaneIndex;
@@ -18,7 +18,8 @@ pub(crate) struct Link {
     kind: LinkKind,
     up_at: Time,
     pub(crate) adjacent_at: Option<Time>,
-    pub(crate) preference: Preference,
+    pub(crate) network: NetworkName,
+    pub(crate) cost: Cost,
     hello: Option<Hello>,
     in_flight: BytesInFlight,
     carried_lsa: bool,
@@ -30,6 +31,8 @@ impl Link {
     pub(crate) fn new(
         peer: NodeId,
         attachment: Option<AttachmentId>,
+        network: NetworkName,
+        cost: Cost,
         kind: LinkKind,
         up_at: Time,
     ) -> Self {
@@ -39,7 +42,8 @@ impl Link {
             kind,
             up_at,
             adjacent_at: None,
-            preference: Preference::default(),
+            network,
+            cost,
             hello: None,
             in_flight: BytesInFlight::new(),
             carried_lsa: false,
@@ -51,10 +55,6 @@ impl Link {
             LinkKind::Dialed(_) => me,
             LinkKind::Accepted => self.peer,
         }
-    }
-
-    pub(crate) fn with_preference(self, preference: Preference) -> Self {
-        Self { preference, ..self }
     }
 
     fn is_two_way(&self) -> bool {
@@ -257,6 +257,7 @@ impl Links {
                 peer: link.peer,
                 origin: link.origin(),
                 attachment: link.attachment.map(AttachmentId::as_raw),
+                network: link.network,
                 heard: heard.is_some(),
                 two_way: link.is_two_way(),
                 up_for: since(link.up_at),
@@ -503,7 +504,7 @@ impl Links {
             adjacency.current = by_id
                 .iter()
                 .filter(|(_, link)| link.peer == peer && link.is_two_way())
-                .max_by_key(|(id, link)| (link.preference, Some(**id) == current, Reverse(**id)))
+                .max_by_key(|(id, link)| (Reverse(link.cost), Some(**id) == current, Reverse(**id)))
                 .map(|(id, _)| *id);
         }
     }
@@ -555,7 +556,14 @@ mod tests {
         for silent in [false, true] {
             let mut links = Links::default();
             let id = LinkId::from_raw(1);
-            let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+            let link = Link::new(
+                NodeId::from_raw(8),
+                None,
+                NetworkName::DEFAULT,
+                Cost::DEFAULT,
+                LinkKind::Accepted,
+                Time::ZERO,
+            );
             links.insert(id, link, Some(Time::ZERO));
             assert!(links.hear(Time::ZERO, id, says(true, true)).is_some());
             links.offer_release(id, true);
@@ -587,7 +595,14 @@ mod tests {
     fn the_latest_hello_of_the_peer_decides_whether_it_offers_release() {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
-        let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+        let link = Link::new(
+            NodeId::from_raw(8),
+            None,
+            NetworkName::DEFAULT,
+            Cost::DEFAULT,
+            LinkKind::Accepted,
+            Time::ZERO,
+        );
         links.insert(id, link, Some(Time::ZERO));
         for offer in [true, false, true] {
             assert!(links.hear(Time::ZERO, id, says(true, offer)).is_some());
@@ -600,7 +615,14 @@ mod tests {
     fn an_offer_is_said_at_once_and_not_again_before_the_next_hello_is_owed() {
         let mut links = Links::default();
         let id = LinkId::from_raw(1);
-        let link = Link::new(NodeId::from_raw(8), None, LinkKind::Accepted, Time::ZERO);
+        let link = Link::new(
+            NodeId::from_raw(8),
+            None,
+            NetworkName::DEFAULT,
+            Cost::DEFAULT,
+            LinkKind::Accepted,
+            Time::ZERO,
+        );
         links.insert(id, link, Some(Time::ZERO));
         assert!(links.hear(Time::ZERO, id, says(true, false)).is_some());
         let owed = |links: &mut Links| links.sending(id)?.hello.take_owed();

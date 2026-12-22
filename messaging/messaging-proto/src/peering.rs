@@ -4,13 +4,13 @@ mod connections;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
-use model::{AttachmentId, DialFailure, PeerCandidate, Preference};
+use model::{AttachmentId, Cost, DialFailure, NetworkName, PeerCandidate};
 
 use self::announcements::Announcements;
 use self::connections::Connections;
@@ -181,6 +181,7 @@ impl Peering {
         key: Arc<NodeKey>,
         members: Membership,
         config: PeeringConfig,
+        networks: BTreeMap<NetworkName, Cost>,
         start_seq: u64,
         rng_seed: u64,
         now: Time,
@@ -195,6 +196,7 @@ impl Peering {
             connections: Connections::new(
                 key.node_id(),
                 config,
+                networks,
                 SplitMix64::new(rng_seed ^ DIAL_STREAM),
             ),
             announcements: Announcements::new(
@@ -209,8 +211,13 @@ impl Peering {
         })
     }
 
-    pub(crate) fn add_static(&mut self, now: Time, links: &Links) -> StaticId {
-        let id = self.connections.add_static(now);
+    pub(crate) fn add_static(
+        &mut self,
+        now: Time,
+        network: NetworkName,
+        links: &Links,
+    ) -> StaticId {
+        let id = self.connections.add_static(now, network);
         self.dial_due(now, links);
         id
     }
@@ -219,11 +226,12 @@ impl Peering {
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        preference: Preference,
+        network: NetworkName,
         addrs: AddrList,
+        _routable: AddrList,
         links: &Links,
     ) {
-        self.connections.attachment_up(attachment, preference);
+        self.connections.attachment_up(attachment, network);
         if self.announcements.attachment_up(now, attachment, addrs) {
             self.connections.attachment_changed(now);
             self.handle_timeout(now, links);
@@ -283,12 +291,13 @@ impl Peering {
         id: LinkId,
         peer: NodeId,
         attachment: Option<AttachmentId>,
+        network: NetworkName,
         kind: LinkKind,
         links: &Links,
     ) -> Option<Link> {
         let Some((link, replaced)) = self
             .connections
-            .link_up(now, id, peer, attachment, kind, links)
+            .link_up(now, id, peer, attachment, network, kind, links)
         else {
             self.dial_due(now, links);
             return None;

@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use coordination_node::{
-    Discovery, MemberRecord, MeshId, PeeringConfig, Preference, ProtocolConfig, QuicConfig,
-    RuntimeConfig, Topology,
+    Discovery, MemberRecord, MeshId, PeeringConfig, ProtocolConfig, QuicConfig, RuntimeConfig,
+    Topology,
 };
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _};
@@ -89,8 +89,6 @@ struct ProtocolSection {
 #[serde(deny_unknown_fields, default)]
 struct LinkSection {
     send_window: Option<u64>,
-    #[serde(deserialize_with = "interface_preference")]
-    interface_preference: Option<BTreeMap<String, Preference>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -155,25 +153,6 @@ fn records<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<MemberRecor
 }
 
 const LONGEST_INTERFACE_NAME: usize = 15;
-
-fn interface_preference<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<String, Preference>>, D::Error> {
-    BTreeMap::<String, i32>::deserialize(deserializer)?
-        .into_iter()
-        .map(|(name, preference)| {
-            if can_name_an_interface(&name) {
-                Ok((name, Preference::from_raw(preference)))
-            } else {
-                Err(D::Error::custom(format!(
-                    "{name:?} cannot name an interface: 1 to {LONGEST_INTERFACE_NAME} bytes, \
-                     without spaces, '/' or ':'"
-                )))
-            }
-        })
-        .collect::<Result<_, _>>()
-        .map(Some)
-}
 
 fn can_name_an_interface(name: &str) -> bool {
     (1..=LONGEST_INTERFACE_NAME).contains(&name.len())
@@ -354,7 +333,6 @@ pub fn resolve(
                 .ok_or_else(|| refused(&"invalid link config: link_send_window must be positive"))
         })
         .transpose()?;
-    let interface_preference = file.link.interface_preference.clone();
     let layer = flags.over(Layer::rust_log(rust_log)).over(file.layer());
     let seed_file = layer
         .seed_file
@@ -369,7 +347,6 @@ pub fn resolve(
         quic.discovery = Discovery::Off;
     }
     set(&mut quic.send_window, send_window);
-    set(&mut quic.interface_preference, interface_preference);
     let socket = SocketConfig {
         path: layer
             .socket

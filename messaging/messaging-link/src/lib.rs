@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 
-pub use model::{AttachmentId, LinkSample, NodeId, Preference};
+pub use model::{AttachmentId, LinkSample, NetworkName, NodeId};
 
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
@@ -131,7 +131,7 @@ pub trait LinkReceiver: Send + 'static {
 pub struct Link<S, R> {
     pub peer: PeerKey,
     pub attachment: Option<AttachmentId>,
-    pub preference: Preference,
+    pub network: NetworkName,
     pub sender: S,
     pub receiver: R,
 }
@@ -194,8 +194,9 @@ pub enum BeaconEvent {
     },
     AttachmentUp {
         attachment: AttachmentId,
+        network: NetworkName,
         addrs: Vec<Vec<u8>>,
-        preference: Preference,
+        routable: Vec<Vec<u8>>,
     },
     AttachmentDown {
         attachment: AttachmentId,

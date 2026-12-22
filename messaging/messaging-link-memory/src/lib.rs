@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use messaging_link::{
     AttachmentId, Beacon, BeaconEvent, LaneSender, LinkError, LinkErrorKind, LinkReceiver,
-    MAX_MESSAGE_LEN, Preference, RawTransport,
+    MAX_MESSAGE_LEN, NetworkName, RawTransport,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
@@ -505,8 +505,9 @@ impl Beacon for RadioBeacon {
             if let Some(events) = self.air.state().beacons.get(&self.me) {
                 drop(events.send(BeaconEvent::AttachmentUp {
                     attachment: RADIO,
+                    network: NetworkName::DEFAULT,
                     addrs: vec![self.me.to_be_bytes().to_vec()],
-                    preference: Preference::default(),
+                    routable: Vec::new(),
                 }));
             }
         }

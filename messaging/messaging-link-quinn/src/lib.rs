@@ -24,7 +24,7 @@ use futures_util::stream::FuturesUnordered;
 use messaging_identity::Membership;
 use messaging_link::{
     AttachmentId, Lane, LaneSender, Link, LinkError, LinkErrorKind, LinkReceiver, LinkSample,
-    LinkSender, MAX_MESSAGE_LEN, PeerKey, Preference, Transport,
+    LinkSender, MAX_MESSAGE_LEN, NetworkName, PeerKey, Transport,
 };
 use messaging_link_tls::{TlsConfigs, peer_key, tls_configs};
 use nix::errno::Errno;
@@ -100,14 +100,12 @@ const QUIC_DATAGRAM: u64 = 1_200;
 #[non_exhaustive]
 pub struct QuinnConfig {
     pub send_window: NonZeroU64,
-    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl Default for QuinnConfig {
     fn default() -> Self {
         Self {
             send_window: DEFAULT_SEND_WINDOW,
-            interface_preference: BTreeMap::new(),
         }
     }
 }
@@ -165,7 +163,6 @@ impl QuinnTransport {
             client_crypto_of: Arc::new(client_crypto_of),
             idle_timeout,
             send_window: config.send_window,
-            interface_preference: Arc::new(config.interface_preference),
         };
         let socket = dual_stack_socket(addr).map_err(|error| match addr {
             SocketAddr::V6(v6) => {
@@ -199,16 +196,9 @@ struct Links {
     client_crypto_of: Arc<BTreeMap<PeerKey, Arc<QuicClientConfig>>>,
     idle_timeout: quinn::IdleTimeout,
     send_window: NonZeroU64,
-    interface_preference: Arc<BTreeMap<String, Preference>>,
 }
 
 impl Links {
-    fn preference(&self, connection: &Connection) -> Preference {
-        attachment_of(connection.remote_address()).map_or_else(Preference::default, |attachment| {
-            interfaces::preference(&self.interface_preference, attachment.as_raw())
-        })
-    }
-
     fn transport(
         &self,
         factory: QueueDelayFactory,
@@ -445,7 +435,7 @@ fn link(
     Link {
         peer,
         attachment: attachment_of(connection.remote_address()),
-        preference: links.preference(&connection),
+        network: NetworkName::DEFAULT,
         sender: QuinnSender {
             outgoing: Arc::new(Outgoing {
                 connection: connection.clone(),

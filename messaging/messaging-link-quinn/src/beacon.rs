@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, Preference};
+use messaging_link::{AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, setsockopt, sockopt};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
@@ -35,7 +35,6 @@ pub struct BeaconConfig {
     pub interfaces: InterfaceSelection,
     pub port: u16,
     pub quic_port: u16,
-    pub interface_preference: BTreeMap<String, Preference>,
 }
 
 impl BeaconConfig {
@@ -45,7 +44,6 @@ impl BeaconConfig {
             interfaces: InterfaceSelection::All,
             port: DEFAULT_PORT,
             quic_port,
-            interface_preference: BTreeMap::new(),
         }
     }
 }
@@ -231,7 +229,8 @@ impl Beacon for LinkLocalBeacon {
                 state.events.push_back(BeaconEvent::AttachmentUp {
                     attachment: AttachmentId::from_raw(index),
                     addrs: self.announced(link_local),
-                    preference: interfaces::preference(&self.config.interface_preference, index),
+                    network: NetworkName::DEFAULT,
+                    routable: Vec::new(),
                 });
             }
         }

@@ -4,7 +4,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
-    ChannelId, Event, MAX_SUBSCRIPTIONS, NodeId, Pattern, RequestId, ResponseToken, Topic,
+    ChannelId, Event, MAX_SUBSCRIPTIONS, NetworkName, NodeId, Pattern, RequestId, ResponseToken,
+    Topic,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,27 +55,13 @@ impl AttachmentId {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Preference(i32);
-
-impl Preference {
-    #[must_use]
-    pub const fn from_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn as_raw(self) -> i32 {
-        self.0
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkInfo {
     pub link: u64,
     pub peer: NodeId,
     pub origin: LinkOrigin,
     pub attachment: Option<u32>,
+    pub network: NetworkName,
     pub heard: bool,
     pub two_way: bool,
     pub up_for: Duration,

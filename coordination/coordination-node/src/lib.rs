@@ -19,7 +19,7 @@ pub use coordination_proto::{
 use coordination_proto::{Engine, Output, ServerId};
 pub use messaging_node::{
     Config as ProtocolConfig, DEFAULT_SEND_WINDOW, Discovery, HexError, InterfaceSelection, Issuer,
-    MemberRecord, MeshConfig, MeshId, Notice, Notices, PeeringConfig, Preference, QuicConfig,
+    MemberRecord, MeshConfig, MeshId, NetworkName, Notice, Notices, PeeringConfig, QuicConfig,
     RecordTextError, RuntimeConfig, StartError as MessagingStartError, Topology, public_key,
 };
 use model::Event as MessagingEvent;
