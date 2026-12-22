@@ -16,7 +16,8 @@ use crate::diagnostic::Diagnostic;
 use crate::message::MessageError;
 use crate::node::{self, CloseReason, LinkId, Node, Run, Sending};
 use crate::peering::{
-    Dial, DialTarget, LinkKind, Peering, PeeringConfig, PeeringConfigError, PeeringOutput, StaticId,
+    Dial, DialTarget, LinkKind, PeerOn, Peering, PeeringConfig, PeeringConfigError, PeeringOutput,
+    StaticId,
 };
 use crate::time::Time;
 use crate::tree::DeliveryTree;
@@ -38,7 +39,9 @@ pub enum CoreOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     Untrusted,
+    Itself,
     NeighbourLimit { peer: NodeId },
+    OtherNetwork { peer: NodeId },
 }
 
 #[derive(Debug)]
@@ -106,12 +109,13 @@ impl Core {
             Arc::clone(&key),
             members.clone(),
             protocol,
+            networks,
             started_ms,
             run,
             now,
         )
         .map_err(|error| CoreConfigError(Invalid::Protocol(error)))?;
-        let peering = Peering::new(key, members, peering, networks, started_ms, rng_seed, now)
+        let peering = Peering::new(key, members, peering, started_ms, rng_seed, now)
             .map_err(|error| CoreConfigError(Invalid::Peering(error)))?;
         Ok(Self {
             node,
@@ -146,7 +150,7 @@ impl Core {
             .membership()
             .node_of(key)
             .filter(|peer| match kind {
-                LinkKind::Dialed(DialTarget::Peer(target)) => *peer == target,
+                LinkKind::Dialed(DialTarget::Peer(target)) => *peer == target.peer,
                 LinkKind::Dialed(DialTarget::Static(_)) | LinkKind::Accepted => true,
             });
         let Some(peer) = reached else {
@@ -157,14 +161,27 @@ impl Core {
             self.settle(now);
             return Err(Refused::Untrusted);
         };
-        let id = LinkId::from_raw(self.next_link);
-        let Some(link) =
-            self.peering
-                .link_up(now, id, peer, attachment, network, kind, self.node.links())
-        else {
-            self.node.refused(peer);
+        if peer == self.node.node_id() {
+            if let LinkKind::Dialed(DialTarget::Static(id)) = kind {
+                self.peering.reached_itself(now, id);
+            }
             self.settle(now);
-            return Err(Refused::NeighbourLimit { peer });
+            return Err(Refused::Itself);
+        }
+        let id = LinkId::from_raw(self.next_link);
+        let on = PeerOn { peer, network };
+        let taken = self
+            .peering
+            .link_up(now, id, on, attachment, kind, self.node.links());
+        let link = match taken {
+            Ok(link) => link,
+            Err(refused) => {
+                if matches!(refused, Refused::NeighbourLimit { .. }) {
+                    self.node.refused(peer);
+                }
+                self.settle(now);
+                return Err(refused);
+            }
         };
         self.next_link += 1;
         self.node.link_up(now, id, link);
@@ -210,12 +227,14 @@ impl Core {
     ) {
         self.peering
             .attachment_up(now, attachment, network, addrs, routable, self.node.links());
+        self.node.attached(now, self.peering.attached());
         self.settle(now);
     }
 
     pub fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
         self.peering
             .attachment_down(now, attachment, self.node.links());
+        self.node.attached(now, self.peering.attached());
         self.settle(now);
     }
 
@@ -436,9 +455,12 @@ impl Core {
 
     fn settle(&mut self, now: Time) {
         loop {
-            let (drained, ended) = self.take_node_outputs();
+            let (drained, ended) = self.take_node_outputs(now);
             for link in ended {
                 self.end(now, link);
+            }
+            if self.node.take_rerouted() {
+                self.peering.rerouted(now, &self.node.surroundings());
             }
             if !self.take_peering_outputs(now) && !drained {
                 return;
@@ -446,7 +468,7 @@ impl Core {
         }
     }
 
-    fn take_node_outputs(&mut self) -> (bool, Vec<LinkId>) {
+    fn take_node_outputs(&mut self, now: Time) -> (bool, Vec<LinkId>) {
         let mut drained = false;
         let mut ended = Vec::new();
         while let Some(output) = self.node.poll_output() {
@@ -455,6 +477,10 @@ impl Core {
                 node::Output::Close { link, reason } => {
                     ended.push(link);
                     self.outputs.push_back(CoreOutput::Close { link, reason });
+                }
+                node::Output::Stated { origin, networks } => {
+                    self.peering
+                        .stated(now, origin, networks, self.node.links());
                 }
                 node::Output::Event(event) => self.events.push_back(event),
                 node::Output::Diagnostic(diagnostic) => {
@@ -470,11 +496,8 @@ impl Core {
         while let Some(output) = self.peering.poll_output() {
             drained = true;
             match output {
-                PeeringOutput::Close { link } => {
-                    self.outputs.push_back(CoreOutput::Close {
-                        link,
-                        reason: CloseReason::Replaced,
-                    });
+                PeeringOutput::Close { link, reason } => {
+                    self.outputs.push_back(CoreOutput::Close { link, reason });
                     self.end(now, link);
                 }
                 PeeringOutput::OfferRelease { link, release } => {

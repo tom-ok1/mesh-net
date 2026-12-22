@@ -47,7 +47,13 @@ pub(super) fn dial_span(target: DialTarget) -> Span {
     let kind = LinkKind::Dialed(target);
     match target {
         DialTarget::Peer(peer) => {
-            info_span!(target: TARGET, "dial", peer = %peer, source = source(kind))
+            info_span!(
+                target: TARGET,
+                "dial",
+                peer = %peer.peer,
+                network = %peer.network,
+                source = source(kind)
+            )
         }
         DialTarget::Static(_) => {
             info_span!(target: TARGET, "dial", peer = Empty, source = source(kind))
@@ -68,7 +74,7 @@ pub(super) async fn dial_target<T: Transport>(
             DialTarget::Static(_) => transport.connect(&addr).await,
             DialTarget::Peer(peer) => {
                 let key = members
-                    .key_of(peer)
+                    .key_of(peer.peer)
                     .map(PeerKey::from_bytes)
                     .ok_or_else(|| LinkError::new(LinkErrorKind::Untrusted))?;
                 transport.connect_to(&addr, &key).await

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use messaging_wire::{LsaBody, NodeId};
+use messaging_wire::NodeId;
+use model::NetworkName;
 
+use super::PeerOn;
 use super::announcements::Known;
 use crate::node::{LinkId, Surroundings};
 use crate::rng::SplitMix64;
@@ -13,9 +15,9 @@ const REVIEWS_BEFORE_RELEASE: u8 = 3;
 #[derive(Debug, Default)]
 pub(super) struct Adaptive {
     due: Time,
-    selected: Option<NodeId>,
+    selected: BTreeMap<NetworkName, NodeId>,
     redundant: BTreeMap<LinkId, u8>,
-    tried: BTreeMap<NodeId, Time>,
+    tried: BTreeMap<PeerOn, Time>,
 }
 
 pub(super) struct Candidate {
@@ -23,18 +25,25 @@ pub(super) struct Candidate {
     pub(super) failed: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Crowd {
+    pub(super) known: usize,
+    pub(super) candidates: Vec<Candidate>,
+    pub(super) releasable: Vec<(LinkId, NodeId)>,
+}
+
 impl Adaptive {
     pub(super) fn due(&self) -> Time {
         self.due
     }
 
-    pub(super) fn selects(&self, peer: NodeId) -> bool {
-        self.selected == Some(peer)
+    pub(super) fn selects(&self, peer: PeerOn) -> bool {
+        self.selected.get(&peer.network) == Some(&peer.peer)
     }
 
-    pub(super) fn dialed(&mut self, now: Time, peer: NodeId) {
+    pub(super) fn dialed(&mut self, now: Time, peer: PeerOn) {
         if self.selects(peer) {
-            self.selected = None;
+            self.selected.remove(&peer.network);
             self.tried.insert(peer, now);
         }
     }
@@ -51,34 +60,43 @@ impl Adaptive {
     pub(super) fn review(
         &mut self,
         next: Time,
-        me: NodeId,
         surroundings: &Surroundings<'_>,
-        known: usize,
-        candidates: impl Iterator<Item = Candidate>,
-        releasable: &[(LinkId, NodeId)],
+        crowds: &BTreeMap<NetworkName, Crowd>,
     ) -> BTreeSet<LinkId> {
         self.due = next;
-        let graph = Graph::new(me, surroundings);
-        let redundant = |peer| known > FULL_MESH_DEGREE && graph.protected(peer);
-        self.selected = candidates
-            .filter(|candidate| !redundant(candidate.peer))
-            .min_by_key(|Candidate { peer, failed }| {
-                (
-                    *failed,
-                    self.tried.get(peer).copied(),
-                    surroundings.reachable.contains(peer),
-                    rank(me, *peer),
-                )
-            })
-            .map(|candidate| candidate.peer);
-        self.redundant = releasable
-            .iter()
-            .filter(|(_, peer)| redundant(*peer))
-            .map(|(id, _)| {
-                let before = self.redundant.get(id).copied().unwrap_or_default();
-                (*id, before.saturating_add(1))
-            })
-            .collect();
+        self.selected.clear();
+        let mut redundant = BTreeMap::new();
+        for (network, crowd) in crowds {
+            let me = surroundings.me;
+            let graph = Graph::new(*network, surroundings);
+            let is_redundant = |peer| crowd.known > FULL_MESH_DEGREE && graph.protected(peer);
+            let selected = crowd
+                .candidates
+                .iter()
+                .filter(|candidate| !is_redundant(candidate.peer))
+                .min_by_key(|Candidate { peer, failed }| {
+                    let on = PeerOn {
+                        peer: *peer,
+                        network: *network,
+                    };
+                    (
+                        *failed,
+                        self.tried.get(&on).copied(),
+                        graph.reached.contains(peer),
+                        rank(me, *peer),
+                    )
+                });
+            if let Some(selected) = selected {
+                self.selected.insert(*network, selected.peer);
+            }
+            for (id, peer) in &crowd.releasable {
+                if is_redundant(*peer) {
+                    let before = self.redundant.get(id).copied().unwrap_or_default();
+                    redundant.insert(*id, before.saturating_add(1));
+                }
+            }
+        }
+        self.redundant = redundant;
         self.redundant
             .iter()
             .filter(|(_, reviews)| **reviews >= REVIEWS_BEFORE_RELEASE)
@@ -95,48 +113,40 @@ fn rank(a: NodeId, b: NodeId) -> u64 {
 }
 
 struct Graph<'a> {
-    me: NodeId,
+    network: NetworkName,
     up: BTreeSet<NodeId>,
-    records: BTreeMap<NodeId, &'a LsaBody>,
+    reached: BTreeSet<NodeId>,
+    surroundings: &'a Surroundings<'a>,
 }
 
 impl<'a> Graph<'a> {
-    fn new(me: NodeId, surroundings: &Surroundings<'a>) -> Self {
+    fn new(network: NetworkName, surroundings: &'a Surroundings<'a>) -> Self {
         Self {
-            me,
-            up: surroundings.links.up_peers().collect(),
-            records: surroundings
-                .statements
-                .iter()
-                .map(|statement| (statement.origin, *statement))
-                .collect(),
+            network,
+            up: surroundings.links.up_peers_on(network).collect(),
+            reached: surroundings.reached_within(network),
+            surroundings,
         }
     }
 
     fn earlier(&self, a: NodeId, b: NodeId, before: u64) -> bool {
         rank(a, b) < before
-            && self
-                .records
-                .get(&a)
-                .is_some_and(|r| r.neighbors.contains(&b))
-            && self
-                .records
-                .get(&b)
-                .is_some_and(|r| r.neighbors.contains(&a))
+            && self.surroundings.lists(self.network, a, b)
+            && self.surroundings.lists(self.network, b, a)
     }
 
     fn path(&self, dst: NodeId, skip: Option<NodeId>) -> Option<(NodeId, NodeId)> {
-        let before = rank(self.me, dst);
-        let last = self.records.get(&dst)?.neighbors.as_slice();
+        let me = self.surroundings.me;
+        let before = rank(me, dst);
         for &a in &self.up {
-            if Some(a) == skip || !self.earlier(self.me, a, before) {
+            if Some(a) == skip || !self.earlier(me, a, before) {
                 continue;
             }
             if self.earlier(a, dst, before) {
                 return Some((a, a));
             }
-            for &b in last {
-                if b != self.me
+            for &b in self.surroundings.listed_by(self.network, dst) {
+                if b != me
                     && Some(b) != skip
                     && self.earlier(b, dst, before)
                     && self.earlier(a, b, before)

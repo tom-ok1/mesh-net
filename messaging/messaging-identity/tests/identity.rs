@@ -3,8 +3,9 @@ use messaging_identity::{
     Issuer, Membership, MembershipError, NodeKey, VerifyErrorKind, public_key,
 };
 use messaging_wire::{
-    AddrList, Announce, AnnounceBody, Frame, Lsa, MemberRecord, MeshId, NeighborList, NodeId,
-    Pattern, Payload, Publish, PublishBody, Signature, Subscriptions, Topic,
+    AddrList, Announce, AnnounceBody, CapacityError, Cost, Frame, Lsa, MemberRecord, MeshId,
+    NeighborList, NetworkName, NetworkStatement, NetworkTable, NodeId, Pattern, Payload, Publish,
+    PublishBody, Signature, Subscriptions, Topic,
 };
 use proptest::prelude::*;
 
@@ -28,6 +29,18 @@ fn id(seed: u8) -> NodeId {
 
 fn record(seed: u8) -> TestResult<MemberRecord> {
     Ok(Issuer::from_seed(ISSUER_SEED).issue(MESH, id(seed), public_key([seed; 32]), 1)?)
+}
+
+/// A table of one network on which the node has `neighbors`.
+fn on_default(neighbors: impl IntoIterator<Item = NodeId>) -> Result<NetworkTable, CapacityError> {
+    on_default_with(NetworkStatement {
+        neighbors: NeighborList::new(neighbors)?,
+        ..NetworkStatement::default()
+    })
+}
+
+fn on_default_with(network: NetworkStatement) -> Result<NetworkTable, CapacityError> {
+    NetworkTable::new([(NetworkName::DEFAULT, network)].into())
 }
 
 /// The members whose seeds are `[s; 32]` for each `s` of `seeds`, node `s` each.
@@ -68,7 +81,7 @@ fn signed(seed: u8, seq: u64, neighbors: &[NodeId]) -> TestResult<(NodeKey, Memb
         .sign_lsa(
             seq,
             7,
-            NeighborList::new(neighbors.iter().copied())?,
+            on_default(neighbors.iter().copied())?,
             Subscriptions::default(),
             30_000,
         )
@@ -369,7 +382,7 @@ fn a_signature_of_one_mesh_is_refused_in_another() -> TestResult<()> {
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -404,7 +417,7 @@ fn signed_lsa_verifies_after_a_wire_round_trip() {
     let verified = trusted.verify(received).unwrap();
     assert_eq!(verified.body().origin, key.node_id());
     assert_eq!(verified.body().seq, 7);
-    assert!(verified.body().neighbors.contains(&neighbor));
+    assert!(verified.body().networks.neighbors().contains(&neighbor));
 }
 
 #[test]
@@ -439,7 +452,7 @@ fn changed_run_is_rejected() {
 fn changed_neighbors_are_rejected() {
     let extra = id(3);
     let (_, trusted, mut lsa) = signed(1, 1, &[]).unwrap();
-    lsa.body.neighbors = NeighborList::new([extra]).unwrap();
+    lsa.body.networks = on_default([extra]).unwrap();
     assert_eq!(
         trusted.verify(lsa).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
@@ -455,7 +468,7 @@ fn lsa_claiming_another_trusted_origin_is_rejected() {
         .sign_lsa(
             1,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -575,7 +588,7 @@ fn every_member_of_a_membership_of_several_verifies() {
             .sign_lsa(
                 1,
                 0,
-                NeighborList::default(),
+                NetworkTable::default(),
                 Subscriptions::default(),
                 1_000,
             )
@@ -596,7 +609,7 @@ fn signature_with_small_order_r_is_rejected() {
         .sign_lsa(
             5,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -702,7 +715,7 @@ fn an_lsa_signature_is_not_valid_for_an_announce_with_the_same_bytes() -> TestRe
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -798,7 +811,7 @@ fn an_lsa_signature_is_not_valid_for_a_publish() -> TestResult<()> {
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -826,7 +839,7 @@ fn lsa_with_changed_subscriptions_is_rejected() -> TestResult<()> {
     let trusted = members(&[1]).unwrap();
     let subs = Subscriptions::new([Pattern::prefix(b"drone".to_vec())?])?;
     let mut lsa = key
-        .sign_lsa(3, 0, NeighborList::default(), subs, 1_000)
+        .sign_lsa(3, 0, NetworkTable::default(), subs, 1_000)
         .into_lsa();
     assert!(trusted.verify(lsa.clone()).is_ok());
     lsa.body.subscriptions = Subscriptions::new([Pattern::prefix(Vec::new())?])?;
@@ -848,7 +861,7 @@ fn a_remembered_signature_does_not_vouch_for_other_bytes_another_origin_or_anoth
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -894,7 +907,7 @@ fn a_signature_that_failed_is_not_remembered_as_valid() -> TestResult<()> {
         .sign_lsa(
             7,
             0,
-            NeighborList::default(),
+            NetworkTable::default(),
             Subscriptions::default(),
             1_000,
         )
@@ -919,7 +932,7 @@ proptest! {
         let remembering = plain.clone().remembering_valid_signatures();
         for (signed_seq, claimed_seq, through_a_clone) in seqs {
             let mut lsa = key
-                .sign_lsa(signed_seq, 0, NeighborList::default(), Subscriptions::default(), 1_000)
+                .sign_lsa(signed_seq, 0, NetworkTable::default(), Subscriptions::default(), 1_000)
                 .into_lsa();
             lsa.body.seq = claimed_seq;
             let expected = plain.verify(lsa.clone()).map_err(|e| e.kind());
@@ -936,9 +949,42 @@ proptest! {
 #[test]
 fn neighbor_quality_is_part_of_the_signed_statement() {
     let (_, trusted, mut lsa) = signed(1, 1, &[id(2)]).unwrap();
-    lsa.body.neighbors.mark_degraded(id(2));
+    let mut neighbors = NeighborList::new([id(2)]).unwrap();
+    neighbors.mark_degraded(id(2));
+    lsa.body.networks = on_default_with(NetworkStatement {
+        neighbors,
+        ..NetworkStatement::default()
+    })
+    .unwrap();
     assert_eq!(
         trusted.verify(lsa).unwrap_err().kind(),
         VerifyErrorKind::BadSignature
     );
+}
+
+#[test]
+fn the_name_cost_and_addresses_of_a_network_are_part_of_the_signed_statement() {
+    let (_, trusted, lsa) = signed(1, 1, &[id(2)]).unwrap();
+    let network = lsa.body.networks.get(NetworkName::DEFAULT).unwrap().clone();
+    let cheaper = NetworkStatement {
+        cost: Cost::new(1).unwrap(),
+        ..network.clone()
+    };
+    let elsewhere = NetworkStatement {
+        addrs: AddrList::new([b"elsewhere".to_vec()]).unwrap(),
+        ..network.clone()
+    };
+    let other = NetworkName::new("other").unwrap();
+    for (name, network) in [
+        (NetworkName::DEFAULT, cheaper),
+        (NetworkName::DEFAULT, elsewhere),
+        (other, network),
+    ] {
+        let mut forged = lsa.clone();
+        forged.body.networks = NetworkTable::new([(name, network)].into()).unwrap();
+        assert_eq!(
+            trusted.verify(forged).unwrap_err().kind(),
+            VerifyErrorKind::BadSignature
+        );
+    }
 }

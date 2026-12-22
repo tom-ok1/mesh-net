@@ -580,6 +580,21 @@ impl<T: Transport, B: Beacon<Addr = T::Addr>> LinkRuntime<T, B> {
                             "link refused"
                         );
                     }
+                    Err(Refused::Itself) => {
+                        drop(link);
+                        debug!(target: TARGET, source = source(kind), "reached itself");
+                    }
+                    Err(Refused::OtherNetwork { peer }) => {
+                        warn!(
+                            target: TARGET,
+                            peer = %peer,
+                            network = %link.network,
+                            source = source(kind),
+                            reason = Reason::OtherNetwork.as_str(),
+                            "link refused"
+                        );
+                        drop(link);
+                    }
                     Err(Refused::NeighbourLimit { peer }) => {
                         drop(link);
                         self.refused(peer, kind);

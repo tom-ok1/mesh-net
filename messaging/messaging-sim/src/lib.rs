@@ -9,7 +9,7 @@ pub use messaging_identity::NodeKey;
 use messaging_identity::{Issuer, Membership, public_key};
 use messaging_proto::{
     AttachmentId, Core, CoreConfig, CoreOutput, Dial, DialFailure, DialTarget, LaneIndex, LinkKind,
-    Sending, StaticId,
+    PeerOn, Sending, StaticId,
 };
 pub use messaging_proto::{
     ChannelId, Config, Cost, Counters, Diagnostic, Event, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES,
@@ -1882,7 +1882,7 @@ impl Sim {
             }
             CoreOutput::Dial(dial) => {
                 let to = match dial.target() {
-                    DialTarget::Peer(peer) => self.index_of.get(&peer).copied(),
+                    DialTarget::Peer(on) => self.index_of.get(&on.peer).copied(),
                     DialTarget::Static(index) => self
                         .fixture_of(from, index)
                         .and_then(|link| self.links.get(&link)?.other(from)),
@@ -1934,7 +1934,7 @@ impl Sim {
         }
     }
 
-    fn dial_peer(&mut self, from: usize, peer: NodeId, attachment: AttachmentId, addr: &[u8]) {
+    fn dial_peer(&mut self, from: usize, peer: PeerOn, attachment: AttachmentId, addr: &[u8]) {
         let target = DialTarget::Peer(peer);
         let reached = medium_of(attachment)
             .and_then(|medium| Some((self.node_at(medium, addr)?, medium)))
@@ -2007,10 +2007,11 @@ impl Sim {
                 dial:
                     Dial::Peer {
                         peer,
+                        network,
                         attachment,
                         addr,
                     },
-            } => self.dial_peer(from, peer, attachment, &addr),
+            } => self.dial_peer(from, PeerOn { peer, network }, attachment, &addr),
             Datagram::Expire { link, epoch } => {
                 if self
                     .links
@@ -2043,7 +2044,7 @@ impl Sim {
         }
     }
 
-    fn admit(&mut self, from: usize, to: usize, peer: NodeId, medium: usize) {
+    fn admit(&mut self, from: usize, to: usize, peer: PeerOn, medium: usize) {
         let now = self.now;
         let (Some(from_key), Some(to_key)) = (self.key_of(from), self.key_of(to)) else {
             return;

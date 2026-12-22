@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use model::{AttachmentId, LinkSample, NetworkName, NodeId};
 
@@ -221,12 +222,14 @@ pub trait Beacon: Send + Sync + 'static {
 
 pub struct NoBeacon<A> {
     addr: std::marker::PhantomData<fn() -> A>,
+    reported: AtomicBool,
 }
 
 impl<A> Default for NoBeacon<A> {
     fn default() -> Self {
         Self {
             addr: std::marker::PhantomData,
+            reported: AtomicBool::new(false),
         }
     }
 }
@@ -253,6 +256,14 @@ impl<A: Clone + fmt::Debug + Send + Sync + 'static> Beacon for NoBeacon<A> {
     }
 
     async fn recv(&self) -> Result<BeaconEvent, LinkError> {
-        std::future::pending().await
+        if self.reported.swap(true, Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
+        Ok(BeaconEvent::AttachmentUp {
+            attachment: AttachmentId::from_raw(0),
+            network: NetworkName::DEFAULT,
+            addrs: Vec::new(),
+            routable: Vec::new(),
+        })
     }
 }

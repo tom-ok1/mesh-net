@@ -16,6 +16,10 @@ pub enum DecodeErrorKind {
     InvalidClass(u8),
     InvalidChannelFlag(u8),
     ZeroChannelNumber,
+    TooManyNetworks,
+    NetworksNotCanonical,
+    InvalidNetworkName,
+    InvalidCost(u16),
     TooManyNeighbors,
     NeighborsNotCanonical,
     TooManyPatterns,
@@ -26,6 +30,7 @@ pub enum DecodeErrorKind {
     TrailingBytes,
     TooManyAddrs,
     AddrTooLong,
+    AddrsNotCanonical,
 }
 
 impl DecodeError {
@@ -52,6 +57,14 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::InvalidClass(c) => write!(f, "invalid Data class {c}"),
             DecodeErrorKind::InvalidChannelFlag(b) => write!(f, "invalid Data channel flag {b}"),
             DecodeErrorKind::ZeroChannelNumber => f.write_str("Data channel number 0"),
+            DecodeErrorKind::TooManyNetworks => {
+                write!(f, "LSA lists more than {} networks", crate::MAX_NETWORKS)
+            }
+            DecodeErrorKind::NetworksNotCanonical => {
+                f.write_str("LSA networks are not strictly ascending by name")
+            }
+            DecodeErrorKind::InvalidNetworkName => f.write_str("invalid network name"),
+            DecodeErrorKind::InvalidCost(cost) => write!(f, "invalid network cost {cost}"),
             DecodeErrorKind::TooManyNeighbors => {
                 write!(f, "LSA lists more than {} neighbors", crate::MAX_NEIGHBORS)
             }
@@ -80,6 +93,9 @@ impl fmt::Display for DecodeError {
                 "announced address longer than {} bytes",
                 crate::MAX_ADDR_LEN
             ),
+            DecodeErrorKind::AddrsNotCanonical => {
+                f.write_str("LSA addresses of a network are not strictly ascending")
+            }
         }
     }
 }

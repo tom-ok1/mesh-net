@@ -6,11 +6,11 @@ use std::num::NonZeroU64;
 use messaging_identity::NodeKey;
 use messaging_proto::{Config, Diagnostic, LinkId, Run, Time};
 use messaging_wire::{
-    CapacityError, ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList, NodeId,
-    Pattern, Payload, Subscriptions, Topic,
+    CapacityError, ChannelId, ChannelStamp, Class, Data, Event, Frame, Hello, NeighborList,
+    NetworkName, NetworkStatement, NetworkTable, NodeId, Pattern, Payload, Subscriptions, Topic,
 };
 
-pub use crate::node_side::{NodeSide, Output};
+pub use crate::node_side::{NodeSide, Output, network, second};
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -145,6 +145,21 @@ impl Harness {
         out
     }
 
+    /// Delivers on `link` the next LSA of `origin`, whose networks are `networks`.
+    pub fn states(
+        &mut self,
+        link: u64,
+        origin: usize,
+        networks: NetworkTable,
+    ) -> TestResult<Vec<Output>> {
+        let seq = self.seqs.get_mut(origin).ok_or("no such origin")?;
+        *seq += 1;
+        let seq = *seq;
+        let lsa = self.signed_table(origin, seq, networks, &[], PEER_RUN, LIFETIME_MS)?;
+        self.receive(link, &lsa);
+        Ok(self.drain())
+    }
+
     /// Delivers on `link` the next LSA of `origin`, listing `neighbors`, signed
     /// with `run`.
     pub fn lsa(
@@ -200,6 +215,8 @@ impl Harness {
         Ok(seq)
     }
 
+    /// The LSA of `origin` that lists `neighbors` on the default network. It lists node 0
+    /// on [`second`] too, where [`NodeSide::link_up`] puts a second link to a peer.
     fn signed_lsa(
         &self,
         origin: usize,
@@ -209,7 +226,35 @@ impl Harness {
         run: u64,
         lifetime_ms: u32,
     ) -> TestResult<Frame> {
-        let ids: Vec<NodeId> = neighbors.iter().map(|i| self.id(*i)).collect();
+        let names = [NetworkName::DEFAULT]
+            .into_iter()
+            .chain(neighbors.contains(&0).then(second));
+        let networks = names
+            .map(|name| {
+                let neighbors = neighbors
+                    .iter()
+                    .filter(|i| name == NetworkName::DEFAULT || **i == 0)
+                    .map(|i| self.id(*i));
+                let network = NetworkStatement {
+                    neighbors: NeighborList::new(neighbors)?,
+                    ..NetworkStatement::default()
+                };
+                Ok((name, network))
+            })
+            .collect::<Result<_, CapacityError>>()?;
+        let networks = NetworkTable::new(networks)?;
+        self.signed_table(origin, seq, networks, patterns, run, lifetime_ms)
+    }
+
+    fn signed_table(
+        &self,
+        origin: usize,
+        seq: u64,
+        networks: NetworkTable,
+        patterns: &[&str],
+        run: u64,
+        lifetime_ms: u32,
+    ) -> TestResult<Frame> {
         let patterns = patterns
             .iter()
             .map(|p| pattern(p))
@@ -217,7 +262,7 @@ impl Harness {
         let lsa = self.key(origin)?.sign_lsa(
             seq,
             run,
-            NeighborList::new(ids)?,
+            networks,
             Subscriptions::new(patterns)?,
             lifetime_ms,
         );

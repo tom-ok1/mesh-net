@@ -1,13 +1,14 @@
 use std::fmt;
 
-use crate::error::CapacityError;
+use crate::error::{CapacityError, DecodeError, DecodeErrorKind};
 use crate::frame::{MAX_DATA_HEADER_LEN, MAX_FRAME_LEN, PUBLISH_HEADER_LEN};
+use crate::reader::Reader;
 
 pub const MAX_NEIGHBORS: usize = 1024;
 
 pub use model::{
-    ChannelId, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NodeId, Pattern,
-    PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
+    ChannelId, Cost, Event, MAX_PAYLOAD_LEN, MAX_SUBSCRIPTIONS, MAX_TOPIC_LEN, NetworkName, NodeId,
+    Pattern, PatternKind, RequestId, ResponseToken, Subscriptions, Topic,
 };
 
 const _: () = assert!(MAX_PAYLOAD_LEN == MAX_FRAME_LEN - PUBLISH_HEADER_LEN);
@@ -62,26 +63,56 @@ impl NeighborList {
         })
     }
 
-    pub(crate) const DEGRADATION_FLAG: u16 = 1 << 15;
+    const DEGRADATION_FLAG: u16 = 1 << 15;
 
-    pub(crate) fn from_canonical(ids: Vec<NodeId>, count: u16, degraded: Vec<u8>) -> Self {
-        Self {
-            ids,
-            count,
-            degraded,
-        }
+    pub(crate) fn encoded_len(&self) -> usize {
+        2 + self.ids.len() * NodeId::LEN + self.degraded.len()
     }
 
-    pub(crate) fn wire_count(&self) -> u16 {
-        if self.degraded.is_empty() {
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = if self.degraded.is_empty() {
             self.count
         } else {
             self.count | Self::DEGRADATION_FLAG
+        };
+        out.extend_from_slice(&count.to_be_bytes());
+        for id in &self.ids {
+            out.extend_from_slice(&id.to_be_bytes());
         }
+        out.extend_from_slice(&self.degraded);
     }
 
-    pub(crate) fn mask(&self) -> &[u8] {
-        &self.degraded
+    pub(crate) fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let encoded = r.u16()?;
+        let count = encoded & !Self::DEGRADATION_FLAG;
+        if usize::from(count) > MAX_NEIGHBORS {
+            return Err(DecodeError::new(DecodeErrorKind::TooManyNeighbors));
+        }
+        let mut ids = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let id = NodeId::from_be_bytes(r.array()?);
+            if ids.last().is_some_and(|prev| *prev >= id) {
+                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
+            }
+            ids.push(id);
+        }
+        let degraded = if encoded & Self::DEGRADATION_FLAG == 0 {
+            Vec::new()
+        } else {
+            let mask = r.take(ids.len().div_ceil(8))?;
+            let tail = ids.len() % 8;
+            if mask.iter().all(|b| *b == 0)
+                || (tail != 0 && mask.last().is_some_and(|last| last >> tail != 0))
+            {
+                return Err(DecodeError::new(DecodeErrorKind::NeighborsNotCanonical));
+            }
+            mask.to_vec()
+        };
+        Ok(Self {
+            ids,
+            count,
+            degraded,
+        })
     }
 
     pub fn mark_degraded(&mut self, id: NodeId) {

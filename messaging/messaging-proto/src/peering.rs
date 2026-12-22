@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_wire::{AddrList, NodeId};
-use model::{AttachmentId, Cost, DialFailure, NetworkName, PeerCandidate};
+use model::{AttachmentId, DialFailure, NetworkName, PeerCandidate};
 
-use self::announcements::Announcements;
+use self::announcements::{Announcements, Found};
 use self::connections::Connections;
-use crate::node::{Link, LinkId, Links, Surroundings};
+use crate::core::Refused;
+use crate::node::{CloseReason, Link, LinkId, Links, Surroundings};
 use crate::rng::SplitMix64;
 use crate::seq::MAX_SEQ;
 use crate::time::Time;
@@ -122,9 +123,15 @@ impl std::error::Error for PeeringConfigError {}
 pub struct StaticId(u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerOn {
+    pub peer: NodeId,
+    pub network: NetworkName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DialTarget {
     Static(StaticId),
-    Peer(NodeId),
+    Peer(PeerOn),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +139,7 @@ pub enum Dial {
     Static(StaticId),
     Peer {
         peer: NodeId,
+        network: NetworkName,
         attachment: AttachmentId,
         addr: Vec<u8>,
     },
@@ -142,7 +150,10 @@ impl Dial {
     pub fn target(&self) -> DialTarget {
         match self {
             Dial::Static(id) => DialTarget::Static(*id),
-            Dial::Peer { peer, .. } => DialTarget::Peer(*peer),
+            Dial::Peer { peer, network, .. } => DialTarget::Peer(PeerOn {
+                peer: *peer,
+                network: *network,
+            }),
         }
     }
 }
@@ -162,6 +173,7 @@ pub(crate) enum PeeringOutput {
     Dial(Dial),
     Close {
         link: LinkId,
+        reason: CloseReason,
     },
     OfferRelease {
         link: LinkId,
@@ -181,7 +193,6 @@ impl Peering {
         key: Arc<NodeKey>,
         members: Membership,
         config: PeeringConfig,
-        networks: BTreeMap<NetworkName, Cost>,
         start_seq: u64,
         rng_seed: u64,
         now: Time,
@@ -196,7 +207,6 @@ impl Peering {
             connections: Connections::new(
                 key.node_id(),
                 config,
-                networks,
                 SplitMix64::new(rng_seed ^ DIAL_STREAM),
             ),
             announcements: Announcements::new(
@@ -228,26 +238,75 @@ impl Peering {
         attachment: AttachmentId,
         network: NetworkName,
         addrs: AddrList,
-        _routable: AddrList,
+        routable: AddrList,
         links: &Links,
     ) {
-        self.connections.attachment_up(attachment, network);
-        if self.announcements.attachment_up(now, attachment, addrs) {
-            self.connections.attachment_changed(now);
-            self.handle_timeout(now, links);
+        let moved = self.announcements.known().network_of(attachment);
+        if moved.is_some_and(|before| before != network) {
+            self.attachment_down(now, attachment, links);
         }
+        let Some(joined) = self
+            .announcements
+            .attachment_up(now, attachment, network, addrs, routable)
+        else {
+            return;
+        };
+        self.connections.attachment_changed(now);
+        for peer in joined {
+            self.connections
+                .found(now, peer, Found::First, self.announcements.known(), links);
+        }
+        self.handle_timeout(now, links);
     }
 
     pub(crate) fn attachment_down(&mut self, now: Time, attachment: AttachmentId, links: &Links) {
-        self.connections.attachment_down(attachment);
         let connections = &self.connections;
-        if self
+        let changed = self
             .announcements
-            .attachment_down(attachment, |peer| connections.is_linked(links, peer))
-        {
+            .attachment_down(attachment, |peer| connections.is_linked(links, peer));
+        for link in self.connections.links_on(links, attachment) {
+            self.outputs.push_back(PeeringOutput::Close {
+                link,
+                reason: CloseReason::Detached,
+            });
+        }
+        if changed {
+            self.connections.attachment_changed(now);
             self.connections.reselect(now, self.announcements.known());
             self.dial_due(now, links);
         }
+    }
+
+    #[must_use]
+    pub(crate) fn attached(&self) -> BTreeMap<NetworkName, AddrList> {
+        self.announcements.known().attached()
+    }
+
+    pub(crate) fn stated(
+        &mut self,
+        now: Time,
+        origin: NodeId,
+        networks: BTreeMap<NetworkName, AddrList>,
+        links: &Links,
+    ) {
+        let stated = self.announcements.stated(now, origin, networks);
+        if stated.forgot {
+            self.connections.reselect(now, self.announcements.known());
+        }
+        for (peer, found) in stated.found {
+            self.connections
+                .found(now, peer, found, self.announcements.known(), links);
+        }
+        self.dial_due(now, links);
+    }
+
+    pub(crate) fn rerouted(&mut self, now: Time, surroundings: &Surroundings<'_>) {
+        self.connections.rerouted(surroundings);
+        self.dial_due(now, surroundings.links);
+    }
+
+    pub(crate) fn reached_itself(&mut self, now: Time, id: StaticId) {
+        self.connections.reached_itself(now, id);
     }
 
     pub(crate) fn receive(
@@ -276,7 +335,7 @@ impl Peering {
         addrs: AddrList,
         links: &Links,
     ) {
-        let Some(found) = self.announcements.found(now, attachment, peer, addrs) else {
+        let Some((peer, found)) = self.announcements.found(now, attachment, peer, addrs) else {
             return;
         };
         self.connections
@@ -284,31 +343,34 @@ impl Peering {
         self.dial_due(now, links);
     }
 
-    #[must_use]
     pub(crate) fn link_up(
         &mut self,
         now: Time,
         id: LinkId,
-        peer: NodeId,
+        peer: PeerOn,
         attachment: Option<AttachmentId>,
-        network: NetworkName,
         kind: LinkKind,
         links: &Links,
-    ) -> Option<Link> {
-        let Some((link, replaced)) = self
+    ) -> Result<Link, Refused> {
+        let taken = self
             .connections
-            .link_up(now, id, peer, attachment, network, kind, links)
-        else {
-            self.dial_due(now, links);
-            return None;
+            .link_up(now, id, peer, attachment, kind, links);
+        let (link, replaced) = match taken {
+            Ok(taken) => taken,
+            Err(refused) => {
+                self.dial_due(now, links);
+                return Err(refused);
+            }
         };
-        if let Some(replaced) = replaced {
-            self.outputs
-                .push_back(PeeringOutput::Close { link: replaced });
+        if let Some(link) = replaced {
+            self.outputs.push_back(PeeringOutput::Close {
+                link,
+                reason: CloseReason::Replaced,
+            });
         }
-        self.announcements
-            .capacity_changed(now, self.connections.is_full_with(links, peer));
-        Some(link)
+        let full = self.connections.is_full_with(links, peer);
+        self.announcements.capacity_changed(now, peer.network, full);
+        Ok(link)
     }
 
     #[cfg(test)]
@@ -324,8 +386,8 @@ impl Peering {
             if self.announcements.expire_unlinked(now, peer) {
                 self.connections.reselect(now, self.announcements.known());
             }
-            self.announcements
-                .capacity_changed(now, self.connections.is_full(links));
+            let full = self.connections.is_full(links, peer.network);
+            self.announcements.capacity_changed(now, peer.network, full);
         }
         self.dial_due(now, links);
     }
@@ -364,8 +426,11 @@ impl Peering {
 
     pub(crate) fn handle_timeout(&mut self, now: Time, links: &Links) {
         let connections = &self.connections;
-        self.announcements
-            .handle_timeout(now, connections.is_full(links), &mut self.outputs);
+        self.announcements.handle_timeout(
+            now,
+            |network| connections.is_full(links, network),
+            &mut self.outputs,
+        );
         if self
             .announcements
             .expire(now, |peer| connections.is_linked(links, peer))
@@ -391,7 +456,7 @@ impl Peering {
     }
 
     pub(crate) fn known(&self) -> impl Iterator<Item = &NodeId> {
-        self.announcements.known().peers()
+        self.announcements.known().nodes().into_iter()
     }
 
     pub(crate) fn candidates(&self, now: Time, links: &Links) -> Vec<PeerCandidate> {
