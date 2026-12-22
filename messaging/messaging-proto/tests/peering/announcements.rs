@@ -3,8 +3,8 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dialed_at, dials, drain, id, key, limited, link, peering_side, run, seeds_ascending, started,
-    trusted, two_seeds_low_first, wakes_at,
+    dialed_at, dials, drain, id, key, limited, link, on, peering_side, run, seeds_ascending,
+    started, trusted, two_seeds_low_first, wakes_at,
 };
 use messaging_proto::{AttachmentId, Dial, DialTarget, LinkKind, Time};
 use messaging_wire::{AddrList, Announce};
@@ -60,7 +60,7 @@ fn stale_seq_is_dropped_and_a_restart_with_a_higher_start_seq_is_accepted() -> T
     let mut d = peering_side(low, &[1, 2])?;
     d.receive(Time::ZERO, ATTACHMENT, &announcement(high, 10, "first")?);
     assert_eq!(dials(&drain(&mut d)), vec![(peer, addrs("first")?)]);
-    d.dial_failed(Time::ZERO, DialTarget::Peer(peer));
+    d.dial_failed(Time::ZERO, DialTarget::Peer(on(peer)));
 
     d.receive(
         Time::from_millis(200),
@@ -111,7 +111,7 @@ fn when_a_node_announces_does_not_depend_on_how_often_its_dials_failed() -> Test
         assert_eq!(dials(&drain(d)).len(), 1);
     }
     for _ in 0..5 {
-        failing.dial_failed(Time::ZERO, DialTarget::Peer(peer));
+        failing.dial_failed(Time::ZERO, DialTarget::Peer(on(peer)));
     }
     let end = Time::from_millis(4 * CONFIG.announce_interval_ms);
     let quiet_at = announced_at(&mut quiet, Time::ZERO, end);
@@ -359,7 +359,7 @@ fn a_linked_peer_is_not_forgotten_while_the_link_is_up() -> TestResult {
         link(1),
         peer,
         None,
-        LinkKind::Dialed(DialTarget::Peer(peer))
+        LinkKind::Dialed(DialTarget::Peer(on(peer)))
     ));
     let later = Time::from_millis(3 * CONFIG.expiry_ms);
     d.handle_timeout(later);
@@ -583,7 +583,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         &announcement(high, 5_000, "before")?,
     );
     drain(&mut peer);
-    peer.dial_failed(Time::ZERO, DialTarget::Peer(id(high)));
+    peer.dial_failed(Time::ZERO, DialTarget::Peer(on(id(high))));
 
     let mut restarted = started(
         key(high)?,
@@ -602,7 +602,7 @@ fn a_restart_below_the_held_seq_is_readmitted_through_the_copy() -> TestResult {
         }
         let out = drain(&mut peer);
         for (to, at) in dials(&out) {
-            peer.dial_failed(now, DialTarget::Peer(to));
+            peer.dial_failed(now, DialTarget::Peer(on(to)));
             dialed.push((to, at));
         }
         for bytes in announces(&out) {
@@ -684,7 +684,7 @@ fn two_holders_at_different_seqs_are_both_overtaken_within_two_startup_intervals
                             if peer == r_id && i == 1 =>
                         {
                             p2_has_new_addrs |= addr == b"after";
-                            node.dial_failed(now, DialTarget::Peer(peer));
+                            node.dial_failed(now, DialTarget::Peer(on(peer)));
                         }
                         PeeringOutput::Dial(dial) => node.dial_failed(now, dial.target()),
                         PeeringOutput::Close { .. } => {}
@@ -841,7 +841,7 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
     d.receive(t, ATTACHMENT, &announcement(high, 20, "high-on-1")?);
     d.receive(t, ATTACHMENT2, &announcement(high, 21, "high-on-2")?);
     for (dialed, _) in dials(&drain(&mut d)) {
-        d.dial_failed(t, DialTarget::Peer(dialed));
+        d.dial_failed(t, DialTarget::Peer(on(dialed)));
     }
     let later = t.plus_millis(CONFIG.backoff_min_ms);
     d.handle_timeout(later);
@@ -850,7 +850,7 @@ fn honest_announcements_on_two_attachments_are_both_accepted_even_when_sent_toge
         [(ATTACHMENT, b"high-on-1".to_vec())],
         "the address heard most recently first, then by attachment"
     );
-    d.dial_failed(later, DialTarget::Peer(peer));
+    d.dial_failed(later, DialTarget::Peer(on(peer)));
     assert_eq!(
         dialed_at(&drain(&mut d), peer),
         [(ATTACHMENT2, b"high-on-2".to_vec())],
@@ -924,7 +924,7 @@ fn an_attachment_going_down_forgets_only_what_was_heard_there() -> TestResult {
     d.receive(Time::ZERO, ATTACHMENT2, &announcement(seeds[1], 11, "b2")?);
     d.receive(Time::ZERO, ATTACHMENT2, &announcement(seeds[2], 10, "c2")?);
     for (peer, _) in dials(&drain(&mut d)) {
-        d.dial_failed(Time::ZERO, DialTarget::Peer(peer));
+        d.dial_failed(Time::ZERO, DialTarget::Peer(on(peer)));
     }
     d.attachment_down(Time::from_millis(5), ATTACHMENT2);
     assert_eq!(d.known().copied().collect::<Vec<_>>(), vec![both]);

@@ -2,22 +2,23 @@
 //! hand-made announcements and links and inspecting what its peering decides: what it
 //! announces and which announcements it accepts in `announcements`, whom it dials and
 //! which links it keeps in `connections`, what it makes of peers a beacon found without
-//! an announcement in `found`, and here the side of a `Core` they drive and
+//! an announcement in `found`, how several networks share a node in `networks`, and here the side of a `Core` they drive and
 //! the rules of its config.
 
 mod announcements;
 mod connections;
 mod found;
+mod networks;
 
 use std::collections::BTreeMap;
 
 use messaging_identity::{Membership, NodeKey};
 use messaging_proto::{
     AttachmentId, Config, Core, CoreConfig, CoreConfigError, CoreOutput, Dial, DialFailure,
-    DialTarget, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, PeeringConfig,
-    Preference, Refused, Run, StaticId, Time,
+    DialTarget, LINK_MESSAGE_BYTES, LINK_PUBLISH_BYTES, LinkId, LinkKind, NetworkName, PeerOn,
+    PeeringConfig, Refused, Run, StaticId, Time,
 };
-use messaging_wire::{AddrList, Frame, Hello, NodeId};
+use messaging_wire::{AddrList, Frame, Hello, NetworkTable, NodeId, Subscriptions};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -60,6 +61,7 @@ struct PeeringSide {
     core: Core,
     given: BTreeMap<LinkId, LinkId>,
     named: BTreeMap<LinkId, LinkId>,
+    networks: BTreeMap<AttachmentId, NetworkName>,
 }
 
 impl PeeringSide {
@@ -77,6 +79,7 @@ impl PeeringSide {
                 members,
                 protocol: QUIET_NODE,
                 peering,
+                networks: BTreeMap::new(),
                 started_ms: start_seq,
                 run: Run::from_raw(1),
                 rng_seed,
@@ -87,25 +90,49 @@ impl PeeringSide {
             core,
             given: BTreeMap::new(),
             named: BTreeMap::new(),
+            networks: BTreeMap::new(),
         })
     }
 
     fn add_static(&mut self, now: Time) -> StaticId {
-        self.core.add_static(now)
+        self.add_static_on(now, NetworkName::DEFAULT)
+    }
+
+    fn add_static_on(&mut self, now: Time, network: NetworkName) -> StaticId {
+        self.core.add_static(now, network)
     }
 
     fn attachment_up(&mut self, now: Time, attachment: AttachmentId, addrs: AddrList) {
-        self.attachment_up_with(now, attachment, Preference::default(), addrs);
+        self.attachment_up_on(now, attachment, NetworkName::DEFAULT, addrs);
     }
 
-    fn attachment_up_with(
+    /// Attaches the node to `network` over `attachment`, where it announces `addrs`.
+    fn attachment_up_on(
         &mut self,
         now: Time,
         attachment: AttachmentId,
-        preference: Preference,
+        network: NetworkName,
         addrs: AddrList,
     ) {
-        self.core.attachment_up(now, attachment, preference, addrs);
+        self.networks.insert(attachment, network);
+        let routable = AddrList::default();
+        self.core
+            .attachment_up(now, attachment, network, addrs, routable);
+    }
+
+    /// Attaches the node to `network`, which carries no announcement, over `attachment`,
+    /// where any node on it can dial `routable`.
+    fn routed_up(
+        &mut self,
+        now: Time,
+        attachment: AttachmentId,
+        network: NetworkName,
+        routable: AddrList,
+    ) {
+        self.networks.insert(attachment, network);
+        let addrs = AddrList::default();
+        self.core
+            .attachment_up(now, attachment, network, addrs, routable);
     }
 
     fn attachment_down(&mut self, now: Time, attachment: AttachmentId) {
@@ -120,7 +147,8 @@ impl PeeringSide {
         self.core.peer_found(now, attachment, peer, addrs);
     }
 
-    /// Brings up a link to `peer` and names it `link`; whether the node took it.
+    /// Brings up a link to `peer` and names it `link`; whether the node took it. The
+    /// link is on the network of `attachment`, or on the default one without one.
     fn link_up(
         &mut self,
         now: Time,
@@ -129,23 +157,25 @@ impl PeeringSide {
         attachment: Option<AttachmentId>,
         kind: LinkKind,
     ) -> bool {
-        self.link_up_with(now, link, peer, attachment, Preference::default(), kind)
+        let network = attachment.and_then(|on| self.networks.get(&on).copied());
+        let network = network.unwrap_or(NetworkName::DEFAULT);
+        self.link_up_on(now, link, peer, attachment, network, kind)
     }
 
-    /// Like [`link_up`](Self::link_up), for a link of `preference`.
-    fn link_up_with(
+    /// Like [`link_up`](Self::link_up), for a link on `network`.
+    fn link_up_on(
         &mut self,
         now: Time,
         link: LinkId,
         peer: NodeId,
         attachment: Option<AttachmentId>,
-        preference: Preference,
+        network: NetworkName,
         kind: LinkKind,
     ) -> bool {
         let Some(key) = self.core.membership().key_of(peer) else {
             return false;
         };
-        let Ok((given, _)) = self.core.link_up(now, &key, attachment, preference, kind) else {
+        let Ok((given, _)) = self.core.link_up(now, &key, attachment, network, kind) else {
             return false;
         };
         self.given.insert(link, given);
@@ -168,6 +198,21 @@ impl PeeringSide {
         if let Some(given) = self.given.get(&link).copied() {
             self.core.link_down(now, given);
         }
+    }
+
+    /// Seed `origin` states `networks` on `link`, for `lifetime_ms`.
+    fn states(
+        &mut self,
+        now: Time,
+        link: LinkId,
+        (origin, seq, lifetime_ms): (u8, u64, u32),
+        networks: NetworkTable,
+    ) -> TestResult {
+        let given = *self.given.get(&link).ok_or("no such link")?;
+        let lsa = key(origin)?.sign_lsa(seq, 1, networks, Subscriptions::default(), lifetime_ms);
+        let frame = Frame::Lsa(lsa.into_lsa());
+        self.core.receive(now, given, &frame.encode());
+        Ok(())
     }
 
     /// The dial of `target` reached no one.
@@ -217,13 +262,17 @@ impl PeeringSide {
     /// Offers the node a link from `peer`, under no number, and returns its answer.
     /// A link it takes stays up.
     fn offer(&mut self, now: Time, peer: NodeId) -> Result<(), Refused> {
+        self.offer_on(now, peer, NetworkName::DEFAULT)
+    }
+
+    fn offer_on(&mut self, now: Time, peer: NodeId, network: NetworkName) -> Result<(), Refused> {
         let key = self
             .core
             .membership()
             .key_of(peer)
             .ok_or(Refused::Untrusted)?;
         self.core
-            .link_up(now, &key, None, Preference::default(), LinkKind::Accepted)
+            .link_up(now, &key, None, network, LinkKind::Accepted)
             .map(|_| ())
     }
 }
@@ -254,6 +303,26 @@ fn key(seed: u8) -> TestResult<NodeKey> {
 
 fn id(seed: u8) -> NodeId {
     NodeId::from_raw(u16::from(seed))
+}
+
+/// `peer` on the default network.
+fn on(peer: NodeId) -> PeerOn {
+    PeerOn {
+        peer,
+        network: NetworkName::DEFAULT,
+    }
+}
+
+/// A network beside the default one, on which [`ATTACHMENT2`] is in these tests.
+fn other_network() -> NetworkName {
+    NetworkName::new("other").unwrap_or(NetworkName::DEFAULT)
+}
+
+fn elsewhere(peer: NodeId) -> PeerOn {
+    PeerOn {
+        peer,
+        network: other_network(),
+    }
 }
 
 fn link(raw: u64) -> LinkId {
@@ -345,6 +414,7 @@ fn dialed_at(outputs: &[PeeringOutput], peer: NodeId) -> Vec<(AttachmentId, Vec<
                 peer: dialed,
                 attachment,
                 addr,
+                ..
             }) if *dialed == peer => Some((*attachment, addr.clone())),
             _ => None,
         })

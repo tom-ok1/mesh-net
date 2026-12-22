@@ -6,20 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use messaging_link::{
-    AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NoBeacon, Preference,
+    AttachmentId, Beacon, BeaconEvent, LinkError, LinkErrorKind, NetworkName, NoBeacon,
 };
 use messaging_proto::{Core, PeeringConfig};
 use messaging_runtime::{LinkRuntime, Notices, RuntimeConfig};
 use tokio::sync::mpsc;
 
-use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult};
+use crate::net::{FAST_PEERING, MESH_PROTO, MemTransport, Nodes, TestResult, seeds};
 
 #[derive(Debug)]
 pub struct Member {
     pub events: mpsc::UnboundedSender<BeaconEvent>,
     pub wanted: BTreeSet<u32>,
     pub reported: BTreeSet<u32>,
-    pub preferences: BTreeMap<u32, Preference>,
+    pub networks: BTreeMap<u32, NetworkName>,
     pub dialable: bool,
     pub sent: BTreeMap<u32, u64>,
     pub stalled: bool,
@@ -106,11 +106,18 @@ impl Beacon for MemBeacon {
             } else {
                 Vec::new()
             };
-            drop(me.events.send(BeaconEvent::AttachmentUp {
-                attachment: AttachmentId::from_raw(*index),
-                addrs,
-                preference: me.preferences.get(index).copied().unwrap_or_default(),
-            }));
+            drop(
+                me.events.send(BeaconEvent::AttachmentUp {
+                    attachment: AttachmentId::from_raw(*index),
+                    network: me
+                        .networks
+                        .get(index)
+                        .copied()
+                        .unwrap_or(NetworkName::DEFAULT),
+                    addrs,
+                    routable: Vec::new(),
+                }),
+            );
         }
         for index in me.reported.difference(&me.wanted) {
             drop(me.events.send(BeaconEvent::AttachmentDown {
@@ -135,8 +142,8 @@ impl Beacon for MemBeacon {
 pub struct Spec {
     pub start_seq: u64,
     pub attachments: Vec<u32>,
-    /// The preference the beacon reports each attachment with, the default if absent.
-    pub preferences: BTreeMap<u32, Preference>,
+    /// The network the beacon reports each attachment on, the default if absent.
+    pub networks: BTreeMap<u32, NetworkName>,
     pub dialable: bool,
     pub max_neighbors: usize,
     pub dial: Vec<usize>,
@@ -149,7 +156,7 @@ impl Spec {
         Self {
             start_seq,
             attachments: vec![1],
-            preferences: BTreeMap::new(),
+            networks: BTreeMap::new(),
             dialable: true,
             max_neighbors: FAST_PEERING.max_neighbors,
             dial: Vec::new(),
@@ -198,7 +205,7 @@ impl Segment {
                 events,
                 wanted: spec.attachments.into_iter().collect(),
                 reported: BTreeSet::new(),
-                preferences: spec.preferences,
+                networks: spec.networks,
                 dialable: spec.dialable,
                 sent: BTreeMap::new(),
                 stalled: false,
@@ -217,7 +224,7 @@ impl Segment {
             self.core(i, peering, spec.start_seq)?,
             self.nodes.transport(i)?,
             beacon,
-            spec.dial,
+            seeds(spec.dial),
             RuntimeConfig {
                 interface_poll_ms: spec.interface_poll_ms,
             },
@@ -233,7 +240,7 @@ impl Segment {
             self.core(i, PeeringConfig::default(), 1)?,
             self.nodes.transport(i)?,
             NoBeacon::default(),
-            dial,
+            seeds(dial),
             RuntimeConfig::default(),
         );
         Ok(runtime)

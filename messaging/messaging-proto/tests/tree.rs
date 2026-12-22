@@ -551,7 +551,7 @@ fn weighted(
     let mut costs = BTreeMap::new();
     let mut listed: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
     for (&(a, b), &bits) in edges.iter().zip(on) {
-        let bits = if bits & 7 == 0 { bits | 2 } else { bits };
+        let bits = if bits % 8 == 0 { bits | 2 } else { bits };
         for (i, (_, cost)) in NETWORKS.iter().enumerate() {
             if bits & (1 << i) == 0 {
                 continue;
@@ -568,9 +568,11 @@ fn weighted(
         let mut networks = BTreeMap::new();
         for (i, (name, cost)) in NETWORKS.iter().enumerate() {
             let links = listed.get(&(node, i)).cloned().unwrap_or_default();
-            let mut neighbors = NeighborList::new(links.iter().map(|(peer, _)| ids[*peer]))?;
-            for (peer, _) in links.iter().filter(|(_, degraded)| *degraded) {
-                neighbors.mark_degraded(ids[*peer]);
+            let mut neighbors =
+                NeighborList::new(links.iter().filter_map(|(peer, _)| ids.get(*peer).copied()))?;
+            let marked = links.iter().filter(|(_, degraded)| *degraded);
+            for peer in marked.filter_map(|(peer, _)| ids.get(*peer)) {
+                neighbors.mark_degraded(*peer);
             }
             let network = NetworkStatement {
                 cost: Cost::new(*cost)?,

@@ -20,7 +20,7 @@ use tracing::Level;
 
 use crate::net::{
     FAST_PEERING, MESH_PROTO, MemTransport, Nodes, QUIET_PROTO, TestResult, cut, data_len,
-    fail_dialed_sends_over, hold_messages_over, stall_dialed_links_of,
+    fail_dialed_sends_over, hold_messages_over, seeds, stall_dialed_links_of,
 };
 
 /// What the spans of the runtime say about where a span or an event was.
@@ -80,7 +80,7 @@ impl Plan {
             self.core(i, config, FAST_PEERING)?,
             self.nodes.transport(i)?,
             NoBeacon::default(),
-            dial,
+            seeds(dial),
             RuntimeConfig::default(),
         );
         Ok(runtime)

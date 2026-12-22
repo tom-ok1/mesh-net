@@ -4,11 +4,12 @@
 
 use crate::{
     ATTACHMENT, ATTACHMENT2, CONFIG, PeeringOutput, PeeringSide, TestResult, addrs, announcement,
-    dials, drain, id, key, link, peering_side, peering_side_with, run, two_seeds_low_first,
+    dials, drain, elsewhere, id, key, link, on, other_network, peering_side, peering_side_with,
+    run, two_seeds_low_first,
 };
 use messaging_proto::{
-    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkKind, PeeringConfig, Preference,
-    Time,
+    AttachmentId, CandidateSource, DialFailure, DialTarget, LinkKind, NetworkName, PeerOn,
+    PeeringConfig, Time,
 };
 use messaging_wire::{AddrList, NodeId};
 
@@ -34,7 +35,7 @@ fn failing(
         for (dialed, addr) in dials(&drain(d)) {
             assert_eq!(dialed, peer);
             made.push((ms, addr));
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     Ok(made)
@@ -88,7 +89,7 @@ fn a_found_address_never_replaces_a_signed_one_and_a_signed_one_replaces_it() ->
     d.found(Time::ZERO, ATTACHMENT, peer, addrs("found")?);
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("found")?)]);
     d.receive(at(10), ATTACHMENT, &announcement(high, 5, "signed")?);
-    d.dial_failed(at(20), DialTarget::Peer(peer));
+    d.dial_failed(at(20), DialTarget::Peer(on(peer)));
     let made = failing(&mut d, peer, (30, 10_000), |_| addrs("found"))?;
     assert!(!made.is_empty(), "the peer was never dialed again");
     assert!(
@@ -171,15 +172,15 @@ fn a_new_address_is_dialed_soon_however_long_the_backoff_grew_on_the_old() -> Te
                 if ms > 20_000 {
                     break;
                 }
-                d.dial_failed(at(ms), DialTarget::Peer(peer));
+                d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
             }
         }
         assert!(last > 20_000, "the backoff never grew");
         if found_while_dialing {
             d.found(at(last), ATTACHMENT, peer, addrs("new")?);
-            d.dial_failed(at(last), DialTarget::Peer(peer));
+            d.dial_failed(at(last), DialTarget::Peer(on(peer)));
         } else {
-            d.dial_failed(at(last), DialTarget::Peer(peer));
+            d.dial_failed(at(last), DialTarget::Peer(on(peer)));
             d.found(at(last), ATTACHMENT, peer, addrs("new")?);
         }
         d.handle_timeout(at(last + CONFIG.backoff_min_ms));
@@ -223,7 +224,7 @@ fn dialing_after_a_grown_backoff(
             if ms > 20_000 {
                 return Ok(ms);
             }
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     Err("the backoff never grew".into())
@@ -238,9 +239,9 @@ fn an_address_found_during_a_round_is_dialed_soon_after_the_last_of_the_round_fa
     let old = AddrList::new([b"first".to_vec(), b"second".to_vec()])?;
     let last = dialing_after_a_grown_backoff(&mut d, peer, &old)?;
     d.found(at(last), ATTACHMENT, peer, addrs("new")?);
-    d.dial_failed(at(last), DialTarget::Peer(peer));
+    d.dial_failed(at(last), DialTarget::Peer(on(peer)));
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("second")?)]);
-    d.dial_failed(at(last), DialTarget::Peer(peer));
+    d.dial_failed(at(last), DialTarget::Peer(on(peer)));
     d.handle_timeout(at(last + CONFIG.backoff_min_ms));
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("new")?)]);
     Ok(())
@@ -253,7 +254,7 @@ fn a_peer_found_on_another_attachment_is_dialed_soon_however_long_the_backoff_gr
     let mut d = peering_side(low, &[1, 2])?;
     d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
     let last = dialing_after_a_grown_backoff(&mut d, peer, &addrs("old")?)?;
-    d.dial_failed(at(last), DialTarget::Peer(peer));
+    d.dial_failed(at(last), DialTarget::Peer(on(peer)));
     d.found(at(last), ATTACHMENT2, peer, addrs("other")?);
     d.handle_timeout(at(last + CONFIG.backoff_min_ms));
     assert_eq!(dials(&drain(&mut d)).len(), 1);
@@ -298,7 +299,7 @@ fn the_higher_id_keeps_a_backoff_that_outlasts_its_patience_when_its_own_link_en
                 longest = longest.max(ms - ended);
             }
             links += 1;
-            let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+            let kind = LinkKind::Dialed(DialTarget::Peer(on(peer)));
             assert!(d.link_up(at(ms), link(links), peer, None, kind));
             d.link_down(at(ms), link(links));
             ended = Some(ms);
@@ -318,7 +319,7 @@ fn a_dial_that_failed_while_the_peer_was_linked_does_not_cut_the_patience_once_t
     d.handle_timeout(at(PATIENCE_MS));
     assert_eq!(dials(&drain(&mut d)).len(), 1);
     assert!(d.link_up(at(2_100), link(1), peer, None, LinkKind::Accepted));
-    d.dial_failed(at(2_200), DialTarget::Peer(peer));
+    d.dial_failed(at(2_200), DialTarget::Peer(on(peer)));
     d.link_down(at(20_000), link(1));
     d.found(at(20_000), ATTACHMENT, peer, addrs("new")?);
     let early = run(&mut d, at(20_000), at(20_000 + PATIENCE_MS - 10), 10);
@@ -352,12 +353,7 @@ fn a_link_the_transport_puts_on_another_attachment_than_the_beacon_is_not_dialed
     let (low, high) = two_seeds_low_first();
     let peer = id(high);
     let mut d = peering_side(low, &[1, 2])?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
     d.found(Time::ZERO, ATTACHMENT2, peer, addrs("found")?);
     let (mut links, mut closed) = (0, 0);
     for ms in (0..2_000).step_by(10) {
@@ -366,7 +362,7 @@ fn a_link_the_transport_puts_on_another_attachment_than_the_beacon_is_not_dialed
             match output {
                 PeeringOutput::Dial(_) => {
                     links += 1;
-                    let kind = LinkKind::Dialed(DialTarget::Peer(peer));
+                    let kind = LinkKind::Dialed(DialTarget::Peer(on(peer)));
                     assert!(d.link_up(at(ms), link(links), peer, Some(ATTACHMENT), kind));
                 }
                 PeeringOutput::Close { .. } => closed += 1,
@@ -378,22 +374,19 @@ fn a_link_the_transport_puts_on_another_attachment_than_the_beacon_is_not_dialed
     Ok(())
 }
 
+/// A finding serves the first link to its peer on its network, and no second.
 #[test]
-fn a_linked_peer_is_not_dialed_for_a_finding_on_a_more_preferred_attachment() -> TestResult {
+fn a_linked_peer_is_dialed_for_a_finding_on_another_network_only() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    for (me, peer) in [(low, high), (high, low)] {
-        let mut d = peering_side(me, &[1, 2])?;
-        assert!(d.link_up(Time::ZERO, link(1), id(peer), None, LinkKind::Accepted));
-        d.attachment_up_with(at(10), ATTACHMENT2, Preference::from_raw(1), addrs("me")?);
-        d.found(at(10), ATTACHMENT2, id(peer), addrs("found")?);
-        let linked = run(&mut d, at(10), at(20_000), 10);
-        assert_eq!(dials(&linked), [], "{me} dialed again");
-        d.receive(at(20_000), ATTACHMENT2, &announcement(peer, 5, "signed")?);
-        assert_eq!(
-            dials(&drain(&mut d)),
-            [(id(peer), addrs("signed")?)],
-            "{me} did not take the announced attachment"
-        );
+    for (me, peer, waits) in [(low, high, 0), (high, low, PATIENCE_MS)] {
+        for (network, dials_it) in [(NetworkName::DEFAULT, false), (other_network(), true)] {
+            let mut d = peering_side(me, &[1, 2])?;
+            assert!(d.link_up(Time::ZERO, link(1), id(peer), None, LinkKind::Accepted));
+            d.attachment_up_on(at(10), ATTACHMENT2, network, addrs("me")?);
+            d.found(at(10), ATTACHMENT2, id(peer), addrs("found")?);
+            let dialed = first_dial(&mut d, (10, 20_000));
+            assert_eq!(dialed, dials_it.then_some(10 + waits), "{me} on {network}");
+        }
     }
     Ok(())
 }
@@ -408,7 +401,7 @@ fn a_dial_that_fails_after_the_link_ended_does_not_cut_the_patience() -> TestRes
     assert_eq!(dials(&drain(&mut d)).len(), 1);
     assert!(d.link_up(at(2_100), link(1), peer, None, LinkKind::Accepted));
     d.link_down(at(20_000), link(1));
-    d.dial_failed(at(20_100), DialTarget::Peer(peer));
+    d.dial_failed(at(20_100), DialTarget::Peer(on(peer)));
     let early = run(&mut d, at(20_100), at(20_000 + PATIENCE_MS - 10), 10);
     assert_eq!(dials(&early), [], "the higher id did not wait again");
     d.handle_timeout(at(20_000 + PATIENCE_MS));
@@ -431,9 +424,9 @@ fn the_same_addresses_in_another_order_do_not_shorten_the_backoff() -> TestResul
         d.handle_timeout(at(ms));
         if !dials(&drain(&mut d)).is_empty() {
             rounds.push(ms);
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
             assert_eq!(dials(&drain(&mut d)).len(), 1);
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     let late: Vec<u64> = rounds
@@ -450,29 +443,26 @@ fn the_same_addresses_in_another_order_do_not_shorten_the_backoff() -> TestResul
 }
 
 #[test]
-fn a_peer_that_only_announced_itself_keeps_its_last_failure_when_its_link_ends() -> TestResult {
+fn a_peer_keeps_its_last_failure_on_one_network_when_its_link_on_another_ends() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = id(low);
-    let mut d = peering_side(high, &[1, 2])?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
-    d.receive(at(10), ATTACHMENT2, &announcement(low, 5, "signed")?);
-    assert!(d.link_up(at(20), link(1), peer, Some(ATTACHMENT), LinkKind::Accepted));
-    d.handle_timeout(at(20));
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    d.receive(at(10), ATTACHMENT2, &announcement(high, 5, "signed")?);
     assert_eq!(dials(&drain(&mut d)).len(), 1);
-    d.dial_failed(at(30), DialTarget::Peer(peer));
+    assert!(d.link_up(at(20), link(1), peer, Some(ATTACHMENT), LinkKind::Accepted));
+    d.dial_failed(at(30), DialTarget::Peer(elsewhere(peer)));
     d.link_down(at(40), link(1));
     let failures: Vec<_> = d
         .core
         .peering(at(40))
         .iter()
-        .map(|candidate| candidate.last_failure)
+        .map(|candidate| (candidate.network, candidate.last_failure))
         .collect();
-    assert_eq!(failures, [Some(DialFailure::Unreachable)]);
+    assert_eq!(
+        failures,
+        [(other_network(), Some(DialFailure::Unreachable))]
+    );
     Ok(())
 }
 
@@ -490,7 +480,7 @@ fn the_higher_id_waits_for_an_announced_peer_once_found_and_dials_only_where_it_
     let due = at(10_000 + PATIENCE_MS);
     d.handle_timeout(due);
     assert_eq!(dials(&drain(&mut d)), [(peer, addrs("found")?)]);
-    d.dial_failed(due, DialTarget::Peer(peer));
+    d.dial_failed(due, DialTarget::Peer(on(peer)));
     assert_eq!(dials(&drain(&mut d)), [], "went on to the signed address");
     Ok(())
 }
@@ -512,42 +502,34 @@ fn a_finding_does_not_shorten_a_hold_longer_than_the_backoff() -> TestResult {
 }
 
 #[test]
-fn the_wait_does_not_start_while_another_link_to_the_peer_holds() -> TestResult {
+fn the_end_of_a_link_on_one_network_does_not_put_off_the_dial_on_another() -> TestResult {
     let (low, high) = two_seeds_low_first();
     let peer = id(low);
     let mut d = peering_side(high, &[1, 2])?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
-    d.found(Time::ZERO, ATTACHMENT, peer, addrs("found")?);
-    for n in [1, 2] {
-        assert!(d.link_up(at(100), link(n), peer, None, LinkKind::Accepted));
-    }
-    d.link_down(at(300), link(2));
-    d.receive(at(310), ATTACHMENT2, &announcement(low, 5, "better")?);
-    assert_eq!(dials(&drain(&mut d)), [(peer, addrs("better")?)]);
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
+    d.found(Time::ZERO, ATTACHMENT, peer, addrs("here")?);
+    d.found(Time::ZERO, ATTACHMENT2, peer, addrs("there")?);
+    assert!(d.link_up(at(100), link(1), peer, Some(ATTACHMENT), LinkKind::Accepted));
+    d.link_down(at(PATIENCE_MS - 100), link(1));
+    let early = run(&mut d, at(PATIENCE_MS - 100), at(PATIENCE_MS - 10), 10);
+    assert_eq!(dials(&early), []);
+    d.handle_timeout(at(PATIENCE_MS));
+    assert_eq!(dials(&drain(&mut d)), [(peer, addrs("there")?)]);
     Ok(())
 }
 
 #[test]
-fn a_finding_about_a_linked_peer_does_not_put_off_the_link_it_announced_as_better() -> TestResult {
+fn a_finding_about_a_linked_peer_does_not_put_off_the_link_it_announced_on_another_network()
+-> TestResult {
     let (low, high) = two_seeds_low_first();
-    let peer = id(low);
-    let mut d = peering_side(high, &[1, 2])?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
+    let peer = id(high);
+    let mut d = peering_side(low, &[1, 2])?;
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
     assert!(d.link_up(Time::ZERO, link(1), peer, None, LinkKind::Accepted));
     d.found(at(10), ATTACHMENT, peer, addrs("found")?);
-    d.receive(at(20), ATTACHMENT2, &announcement(low, 5, "better")?);
+    d.receive(at(20), ATTACHMENT2, &announcement(high, 5, "there")?);
     let soon = run(&mut d, at(20), at(20 + CONFIG.select_hold_ms), 10);
-    assert_eq!(dials(&soon), [(peer, addrs("better")?)]);
+    assert_eq!(dials(&soon), [(peer, addrs("there")?)]);
     Ok(())
 }
 
@@ -570,7 +552,7 @@ fn an_announcement_does_not_shorten_the_backoff_of_the_higher_id_at_a_found_addr
         d.handle_timeout(at(ms));
         for _ in dials(&drain(&mut d)) {
             made.push(ms);
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     let gaps: Vec<u64> = made.windows(2).map(|two| two[1] - two[0]).collect();
@@ -594,7 +576,7 @@ fn an_address_found_after_a_late_failure_does_not_cut_the_patience() -> TestResu
     assert!(d.link_up(at(linked), link(1), peer, None, LinkKind::Accepted));
     let ended = 20_000;
     d.link_down(at(ended), link(1));
-    d.dial_failed(at(ended + 100), DialTarget::Peer(peer));
+    d.dial_failed(at(ended + 100), DialTarget::Peer(on(peer)));
     d.found(at(ended + 110), ATTACHMENT, peer, addrs("new")?);
     let early = run(&mut d, at(ended + 110), at(ended + PATIENCE_MS - 10), 10);
     assert_eq!(dials(&early), [], "the wait was cut short");
@@ -603,7 +585,7 @@ fn an_address_found_after_a_late_failure_does_not_cut_the_patience() -> TestResu
     Ok(())
 }
 
-/// Counts the upgrade dials of a linked peer whose better attachment never answers.
+/// Counts the dials of a linked peer on another network where it never answers.
 #[test]
 fn findings_about_a_linked_peer_add_no_dial_to_it() -> TestResult {
     let (low, high) = two_seeds_low_first();
@@ -611,12 +593,7 @@ fn findings_about_a_linked_peer_add_no_dial_to_it() -> TestResult {
     let mut counts = Vec::new();
     for finds in [false, true] {
         let mut d = peering_side(low, &[1, 2])?;
-        d.attachment_up_with(
-            Time::ZERO,
-            ATTACHMENT2,
-            Preference::from_raw(1),
-            addrs("me")?,
-        );
+        d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
         assert!(d.link_up(
             Time::ZERO,
             link(1),
@@ -633,18 +610,18 @@ fn findings_about_a_linked_peer_add_no_dial_to_it() -> TestResult {
             d.handle_timeout(at(ms));
             for _ in dials(&drain(&mut d)) {
                 made += 1;
-                d.dial_failed(at(ms), DialTarget::Peer(peer));
+                d.dial_failed(at(ms), DialTarget::Peer(elsewhere(peer)));
             }
         }
         counts.push(made);
     }
-    assert!(counts[0] > 0, "no upgrade was dialed");
+    assert!(counts[0] > 0, "nothing was dialed on the other network");
     assert_eq!(counts[0], counts[1], "without and with findings");
     Ok(())
 }
 
-/// `me` linked to `peer` on one attachment, with a better one up.
-fn linked_below_a_better_attachment(
+/// `me` linked to `peer` on one network and up on another, with room for a long backoff.
+fn linked_beside_another_network(
     me: u8,
     peer: NodeId,
     select_hold_ms: u64,
@@ -652,15 +629,11 @@ fn linked_below_a_better_attachment(
     let config = PeeringConfig {
         select_hold_ms,
         backoff_max_ms: 30_000,
+        expiry_ms: 1_000_000,
         ..CONFIG
     };
     let mut d = peering_side_with(me, &[1, 2], config)?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
+    d.attachment_up_on(Time::ZERO, ATTACHMENT2, other_network(), addrs("me")?);
     assert!(d.link_up(
         Time::ZERO,
         link(1),
@@ -671,13 +644,13 @@ fn linked_below_a_better_attachment(
     Ok(d)
 }
 
-/// Fails every dial for a minute, until the backoff has grown, and returns when the last
-/// one failed.
-fn fail_for_a_minute(d: &mut PeeringSide, peer: NodeId) -> TestResult<u64> {
+/// Fails every dial of `target` for a minute, until the backoff has grown, and returns
+/// when the last one failed.
+fn fail_for_a_minute(d: &mut PeeringSide, target: PeerOn) -> TestResult<u64> {
     for ms in (10..200_000).step_by(10) {
         d.handle_timeout(at(ms));
         if !dials(&drain(d)).is_empty() {
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(target));
             if ms > 60_000 {
                 return Ok(ms);
             }
@@ -695,81 +668,66 @@ fn first_dial(d: &mut PeeringSide, (from, to): (u64, u64)) -> Option<u64> {
 }
 
 #[test]
-fn a_finding_about_a_linked_peer_does_not_skip_the_hold_of_an_upgrade() -> TestResult {
+fn a_finding_about_a_linked_peer_does_not_skip_the_hold_on_another_network() -> TestResult {
     let (low, high) = two_seeds_low_first();
-    for (me, other) in [(low, high), (high, low)] {
-        let mut first = Vec::new();
-        for finds in [false, true] {
-            let mut d = linked_below_a_better_attachment(me, id(other), 1_000)?;
-            if finds {
-                d.found(at(10), ATTACHMENT, id(other), addrs("found")?);
-            }
-            d.receive(at(5_000), ATTACHMENT2, &announcement(other, 5, "better")?);
-            first.push(first_dial(&mut d, (5_000, 9_000)));
+    let mut first = Vec::new();
+    for finds in [false, true] {
+        let mut d = linked_beside_another_network(low, id(high), 1_000)?;
+        if finds {
+            d.found(at(10), ATTACHMENT, id(high), addrs("found")?);
         }
-        assert_eq!(first, [Some(6_000); 2], "without and with a finding");
+        d.receive(at(5_000), ATTACHMENT2, &announcement(high, 5, "there")?);
+        first.push(first_dial(&mut d, (5_000, 9_000)));
     }
+    assert_eq!(first, [Some(6_000); 2], "without and with a finding");
     Ok(())
 }
 
 #[test]
-fn a_finding_does_not_put_off_the_upgrade_to_a_linked_peer_that_has_room_again() -> TestResult {
+fn a_finding_does_not_put_off_the_link_on_another_network_to_a_peer_that_has_room_again()
+-> TestResult {
     let (low, high) = two_seeds_low_first();
-    for (me, other) in [(low, high), (high, low)] {
-        let peer = id(other);
-        let mut waited = Vec::new();
-        for finds in [false, true] {
-            let mut d = linked_below_a_better_attachment(me, peer, 0)?;
-            d.receive(at(1), ATTACHMENT2, &announcement(other, 5, "better")?);
-            let last = fail_for_a_minute(&mut d, peer)?;
-            if finds {
-                d.found(at(last + 10), ATTACHMENT, peer, addrs("found")?);
-            }
-            let full = key(other)?.sign_announce(6, AddrList::default());
-            d.receive(at(last + 200), ATTACHMENT2, &full.as_announce().encode());
-            d.receive(
-                at(last + 400),
-                ATTACHMENT2,
-                &announcement(other, 7, "better")?,
-            );
-            waited.push(first_dial(&mut d, (last + 400, last + 60_000)).map(|ms| ms - last));
+    let peer = id(high);
+    let mut waited = Vec::new();
+    for finds in [false, true] {
+        let mut d = linked_beside_another_network(low, peer, 0)?;
+        d.receive(at(1), ATTACHMENT2, &announcement(high, 5, "there")?);
+        let last = fail_for_a_minute(&mut d, elsewhere(peer))?;
+        if finds {
+            d.found(at(last + 10), ATTACHMENT, peer, addrs("found")?);
         }
-        assert_eq!(waited, [Some(400); 2], "without and with a finding");
+        let full = key(high)?.sign_announce(6, AddrList::default());
+        d.receive(at(last + 200), ATTACHMENT2, &full.as_announce().encode());
+        let room = announcement(high, 7, "there")?;
+        d.receive(at(last + 400), ATTACHMENT2, &room);
+        waited.push(first_dial(&mut d, (last + 400, last + 60_000)).map(|ms| ms - last));
     }
+    assert_eq!(waited, [Some(400); 2], "without and with a finding");
     Ok(())
 }
 
-/// The backoff grew on another address: the one found while linked was never tried.
+/// The backoff grew on another address before the link: the one found while linked was
+/// never tried.
 #[test]
 fn an_address_found_while_linked_is_dialed_soon_once_the_link_ends() -> TestResult {
-    let (low, high) = two_seeds_low_first();
-    for (me, other, soon) in [
-        (low, high, CONFIG.backoff_min_ms),
-        (high, low, CONFIG.announce_interval_ms),
-    ] {
+    for (me, other, soon) in soon_after_the_link() {
         let peer = id(other);
-        for (dialing, before) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut d = linked_below_a_better_attachment(me, peer, 0)?;
-            if before {
-                d.found(at(1), ATTACHMENT, peer, addrs("new")?);
-            }
-            d.receive(at(1), ATTACHMENT2, &announcement(other, 5, "better")?);
-            let mut now = fail_for_a_minute(&mut d, peer)?;
+        for dialing in [false, true] {
+            let (mut d, mut now) = backed_off(me, peer)?;
             if dialing {
-                now = first_dial(&mut d, (now, now + 60_000)).ok_or("no upgrade was dialed")?;
+                now = first_dial(&mut d, (now, now + 60_000)).ok_or("not dialed again")?;
             }
-            if !before {
-                d.found(at(now + 10), ATTACHMENT, peer, addrs("new")?);
-            }
+            assert!(d.link_up(at(now), link(1), peer, None, LinkKind::Accepted));
+            d.found(at(now + 10), ATTACHMENT, peer, addrs("new")?);
             d.link_down(at(now + 20), link(1));
             if dialing {
-                d.dial_failed(at(now + 20), DialTarget::Peer(peer));
+                d.dial_failed(at(now + 20), DialTarget::Peer(on(peer)));
             }
             let dialed = first_dial(&mut d, (now + 20, now + 90_000)).ok_or("never dialed")?;
             let waited = dialed - (now + 20);
             assert!(
                 waited <= soon + 10,
-                "waited {waited} ms, in flight: {dialing}, found before the backoff grew: {before}"
+                "waited {waited} ms, in flight: {dialing}"
             );
         }
     }
@@ -793,7 +751,7 @@ fn an_announcement_without_an_address_does_not_shorten_the_backoff_of_a_finding(
         d.handle_timeout(at(ms));
         for _ in dials(&drain(&mut d)) {
             made.push(ms);
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     let late = made.windows(2).skip(3).map(|two| two[1] - two[0]);
@@ -825,7 +783,7 @@ fn a_peer_with_room_again_does_not_shorten_the_backoff_of_the_higher_id() -> Tes
         d.handle_timeout(at(ms));
         for _ in dials(&drain(&mut d)) {
             made.push(ms);
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
     }
     let late = made.windows(2).skip(3).map(|two| two[1] - two[0]);
@@ -844,7 +802,7 @@ fn soon_after_the_link() -> [(u8, u8, u64); 2] {
 }
 
 /// A side whose dials to `peer` at the address "old" failed until the backoff had grown,
-/// and when the last one failed. Attachment 2 is up and preferred.
+/// and when the last one failed. Attachment 2 is up on the same network.
 fn backed_off(me: u8, peer: NodeId) -> TestResult<(PeeringSide, u64)> {
     let config = PeeringConfig {
         backoff_max_ms: 30_000,
@@ -852,14 +810,9 @@ fn backed_off(me: u8, peer: NodeId) -> TestResult<(PeeringSide, u64)> {
         ..CONFIG
     };
     let mut d = peering_side_with(me, &[1, 2], config)?;
-    d.attachment_up_with(
-        Time::ZERO,
-        ATTACHMENT2,
-        Preference::from_raw(1),
-        addrs("me")?,
-    );
+    d.attachment_up(Time::ZERO, ATTACHMENT2, addrs("me")?);
     d.found(Time::ZERO, ATTACHMENT, peer, addrs("old")?);
-    let last = fail_for_a_minute(&mut d, peer)?;
+    let last = fail_for_a_minute(&mut d, on(peer))?;
     Ok((d, last))
 }
 
@@ -873,7 +826,7 @@ fn an_address_the_round_did_not_reach_before_a_link_is_dialed_soon_once_the_link
         d.found(at(last + 10), ATTACHMENT, peer, two);
         let dialed = first_dial(&mut d, (last + 10, last + 5_000)).ok_or("not dialed")?;
         assert!(d.link_up(at(dialed + 10), link(1), peer, None, LinkKind::Accepted));
-        d.dial_failed(at(dialed + 20), DialTarget::Peer(peer));
+        d.dial_failed(at(dialed + 20), DialTarget::Peer(on(peer)));
         let ended = dialed + 1_000;
         d.link_down(at(ended), link(1));
         let next = first_dial(&mut d, (ended, ended + 90_000)).ok_or("never dialed")?;
@@ -883,23 +836,18 @@ fn an_address_the_round_did_not_reach_before_a_link_is_dialed_soon_once_the_link
 }
 
 #[test]
-fn an_untried_address_is_not_forgotten_when_another_link_to_the_peer_ends_stable() -> TestResult {
+fn an_untried_address_is_dialed_when_its_network_loses_its_link_though_another_holds() -> TestResult
+{
     for (me, other, soon) in soon_after_the_link() {
         let peer = id(other);
-        let mut d = linked_below_a_better_attachment(me, peer, 0)?;
-        let dialed = LinkKind::Dialed(DialTarget::Peer(peer));
-        d.found(at(10), ATTACHMENT, peer, addrs("old")?);
-        d.link_down(at(20), link(1));
-        first_dial(&mut d, (20, 9_000)).ok_or("not dialed")?;
-        assert!(d.link_up(at(9_000), link(2), peer, Some(ATTACHMENT), dialed));
-        assert!(d.link_up(at(9_000), link(3), peer, None, LinkKind::Accepted));
-        d.link_adjacent(at(9_000), link(2));
-        d.found(at(9_010), ATTACHMENT, peer, addrs("new")?);
-        d.link_down(at(9_000 + CONFIG.stable_link_ms), link(2));
-        d.receive(at(20_000), ATTACHMENT2, &announcement(other, 5, "better")?);
-        let last = fail_for_a_minute(&mut d, peer)?;
-        d.link_down(at(last + 10), link(3));
-        let ended = last + 10;
+        let mut d = linked_beside_another_network(me, peer, 0)?;
+        let there = Some(ATTACHMENT2);
+        assert!(d.link_up(at(10), link(2), peer, there, LinkKind::Accepted));
+        d.link_adjacent(at(10), link(1));
+        d.found(at(20), ATTACHMENT, peer, addrs("new")?);
+        let ended = 10 + CONFIG.stable_link_ms;
+        assert_eq!(first_dial(&mut d, (20, ended)), None);
+        d.link_down(at(ended), link(1));
         let next = first_dial(&mut d, (ended, ended + 90_000)).ok_or("never dialed")?;
         assert!(next - ended <= soon + 10, "waited {} ms", next - ended);
     }
@@ -925,7 +873,7 @@ fn a_found_address_that_is_gone_does_not_shorten_the_backoff_of_another() -> Tes
             Some(ATTACHMENT2),
             LinkKind::Accepted
         ));
-        d.dial_failed(at(linked), DialTarget::Peer(peer));
+        d.dial_failed(at(linked), DialTarget::Peer(on(peer)));
         if finds {
             d.found(at(linked + 10), ATTACHMENT2, peer, addrs("new")?);
         }
@@ -975,7 +923,7 @@ fn a_node_wakes_to_forget_a_found_peer() -> TestResult {
         now = d.poll_timeout().ok_or("never wakes")?;
         d.handle_timeout(now);
         for _ in dials(&drain(&mut d)) {
-            d.dial_failed(now, DialTarget::Peer(id(low)));
+            d.dial_failed(now, DialTarget::Peer(on(id(low))));
         }
     }
     assert_eq!(now, expires);
@@ -1002,7 +950,7 @@ fn an_address_found_again_after_the_beacon_dropped_it_is_dialed_soon() -> TestRe
     for ms in (linked + 30..linked + 60_000).step_by(10) {
         d.handle_timeout(at(ms));
         for _ in dials(&drain(&mut d)) {
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
             failed = ms;
         }
     }
@@ -1071,7 +1019,7 @@ fn an_address_dropped_and_found_again_is_dialed_soon_however_it_was_dropped() ->
             for ms in (70_000..300_000).step_by(10) {
                 d.handle_timeout(at(ms));
                 while !dials(&drain(&mut d)).is_empty() {
-                    d.dial_failed(at(ms), DialTarget::Peer(peer));
+                    d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
                     last = ms;
                 }
                 if last > 150_000 {
@@ -1113,7 +1061,7 @@ fn a_round_that_failed_at_every_address_backs_off() -> TestResult {
         let mut dialed = 0;
         while !dials(&drain(&mut d)).is_empty() {
             dialed += 1;
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
         }
         if dialed > 0 {
             assert_eq!(dialed, 2, "at {ms}");
@@ -1139,10 +1087,10 @@ fn the_same_address_on_another_attachment_is_dialed_soon_and_then_backs_off() ->
         next - last
     );
     let mut made = Vec::new();
-    d.dial_failed(at(next), DialTarget::Peer(peer));
+    d.dial_failed(at(next), DialTarget::Peer(on(peer)));
     for ms in (next..next + 90_000).step_by(10) {
         while !dials(&drain(&mut d)).is_empty() {
-            d.dial_failed(at(ms), DialTarget::Peer(peer));
+            d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
             made.push(ms);
         }
         d.handle_timeout(at(ms));
@@ -1172,7 +1120,7 @@ fn a_list_that_names_an_address_twice_does_not_shorten_the_backoff() -> TestResu
             let before = made;
             while !dials(&drain(&mut d)).is_empty() {
                 made = before + 1;
-                d.dial_failed(at(ms), DialTarget::Peer(peer));
+                d.dial_failed(at(ms), DialTarget::Peer(on(peer)));
             }
         }
         rounds.push(made);
@@ -1192,7 +1140,7 @@ fn a_peer_found_again_after_it_expired_is_dialed_at_once() -> TestResult {
         now += 10;
         d.handle_timeout(at(now));
         while !dials(&drain(&mut d)).is_empty() {
-            d.dial_failed(at(now), DialTarget::Peer(peer));
+            d.dial_failed(at(now), DialTarget::Peer(on(peer)));
         }
     }
     d.found(at(now), ATTACHMENT, peer, addrs("old")?);

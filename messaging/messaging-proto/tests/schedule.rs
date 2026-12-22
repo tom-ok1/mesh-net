@@ -14,7 +14,10 @@ use messaging_identity::NodeKey;
 use messaging_proto::{
     Config, Diagnostic, Event, LIVENESS, NetworkName, ORDERED, PublishDrop, Sending, Time, Timeout,
 };
-use messaging_wire::{Class, Data, Frame, Hello, LsaRequest, NodeId, Publish};
+use messaging_wire::{
+    Class, Cost, Data, Frame, Hello, LsaRequest, NeighborList, NetworkStatement, NetworkTable,
+    NodeId, Publish,
+};
 
 impl Harness {
     /// Node 0 linked two-way to every peer of `1..n`; each peer lists node 0 and
@@ -1345,6 +1348,62 @@ fn when_the_selected_link_ends_the_cheapest_two_way_link_left_takes_over() -> Te
         h.take_all(6)?.iter().map(kind).collect::<Vec<_>>(),
         ["hello", "lsa", "lsa", "lsa", "data"]
     );
+    Ok(())
+}
+
+/// The table of a peer that states node 0 on the default network and on `network`, at
+/// `cost` and with the link there marked degraded or not.
+fn beside_the_default(
+    me: NodeId,
+    network: NetworkName,
+    cost: u16,
+    degraded: bool,
+) -> TestResult<NetworkTable> {
+    let mut neighbors = NeighborList::new([me])?;
+    let plain = NetworkStatement {
+        neighbors: neighbors.clone(),
+        ..NetworkStatement::default()
+    };
+    if degraded {
+        neighbors.mark_degraded(me);
+    }
+    let stated = NetworkStatement {
+        cost: Cost::new(cost)?,
+        neighbors,
+        ..NetworkStatement::default()
+    };
+    let networks = [(NetworkName::DEFAULT, plain), (network, stated)];
+    Ok(NetworkTable::new(networks.into())?)
+}
+
+/// What the peer states about a network counts for the link there as it does for the
+/// routes: the larger cost of the two, five times that when it marks the link degraded.
+#[test]
+fn the_link_to_a_peer_follows_what_the_peer_states_about_each_network() -> TestResult {
+    let cheap = network(5, 'a');
+    let mut h = Harness::star(3, config(), &[])?;
+    link_to_1(&mut h, 5, cheap);
+    h.hello(5, true);
+    h.flush();
+    for (cost, degraded, carries) in [
+        (5, false, 5),
+        (9, false, 5),
+        (10, false, 5),
+        (11, false, 1),
+        (10, false, 1),
+        (1, false, 5),
+        (1, true, 1),
+        (1, false, 5),
+    ] {
+        let table = beside_the_default(h.me(), cheap, cost, degraded)?;
+        h.states(2, 1, table)?;
+        h.flush();
+        assert_eq!(
+            h.node.next_hop(&h.id(1)),
+            Some(link(carries)),
+            "stated {cost}, degraded {degraded}"
+        );
+    }
     Ok(())
 }
 

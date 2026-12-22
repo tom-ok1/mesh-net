@@ -113,11 +113,11 @@ fn marked_lsa(neighbors: Vec<NodeId>, degraded: &[NodeId]) -> Result<Frame, Capa
     for id in degraded {
         neighbors.mark_degraded(*id);
     }
-    lsa_of(on_default(neighbors)?)
+    Ok(lsa_of(on_default(neighbors)?))
 }
 
-fn lsa_of(networks: NetworkTable) -> Result<Frame, CapacityError> {
-    Ok(Frame::Lsa(Lsa {
+fn lsa_of(networks: NetworkTable) -> Frame {
+    Frame::Lsa(Lsa {
         lifetime_ms: 120_000,
         body: LsaBody {
             origin: id(9),
@@ -127,7 +127,7 @@ fn lsa_of(networks: NetworkTable) -> Result<Frame, CapacityError> {
             subscriptions: Subscriptions::default(),
         },
         signature: Signature::from_bytes([5; 64]),
-    }))
+    })
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
@@ -583,7 +583,7 @@ fn largest_table(marked: bool) -> Result<NetworkTable, Box<dyn std::error::Error
 }
 
 fn largest_lsa(marked: bool) -> Result<Frame, Box<dyn std::error::Error>> {
-    let Frame::Lsa(mut lsa) = lsa_of(largest_table(marked)?)? else {
+    let Frame::Lsa(mut lsa) = lsa_of(largest_table(marked)?) else {
         unreachable!()
     };
     lsa.body.subscriptions = Subscriptions::new(longest_patterns()?)?;
@@ -620,24 +620,27 @@ fn a_table_of_more_than_16_networks_cannot_be_built_nor_decoded() {
     );
 }
 
-/// The kind of error an LSA has whose table is written as `networks`, each a name, a
-/// cost and addresses, with no neighbour.
-fn table_error(networks: &[(&[u8], u16, &[&[u8]])]) -> Option<DecodeErrorKind> {
+/// A network of a table as written: a name, a cost and addresses, with no neighbour.
+type RawNetwork<'a> = (&'a [u8], u16, &'a [&'a [u8]]);
+
+/// The kind of error an LSA has whose table is written as `networks`.
+fn table_error(networks: &[RawNetwork<'_>]) -> Option<DecodeErrorKind> {
+    let count = |len: usize| u8::try_from(len).unwrap_or(u8::MAX);
     let mut bytes = cat(&[
         &[7, 2],
         &[0, 0, 0, 9],
         &[0xaa; 2],
         &[0; 8],
         &[0; 8],
-        &[u8::try_from(networks.len()).unwrap()],
+        &[count(networks.len())],
     ]);
     for (name, cost, addrs) in networks {
-        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.push(count(name.len()));
         bytes.extend_from_slice(name);
         bytes.extend_from_slice(&cost.to_be_bytes());
-        bytes.push(u8::try_from(addrs.len()).unwrap());
+        bytes.push(count(addrs.len()));
         for addr in *addrs {
-            bytes.push(u8::try_from(addr.len()).unwrap());
+            bytes.push(count(addr.len()));
             bytes.extend_from_slice(addr);
         }
         bytes.extend_from_slice(&[0, 0]);
@@ -685,9 +688,9 @@ fn a_network_table_that_is_not_canonical_is_rejected() {
             Some(DecodeErrorKind::AddrsNotCanonical)
         );
     }
-    let nine = [&b"x"[..]; 9];
+    let too_many = [&b"x"[..]; 9];
     assert_eq!(
-        table_error(&[(b"a", 1, &nine)]),
+        table_error(&[(b"a", 1, &too_many)]),
         Some(DecodeErrorKind::TooManyAddrs)
     );
     assert_eq!(
